@@ -215,6 +215,10 @@ pub fn resolve_socket(
 ) -> Result<PathBuf, String> {
     let display = display.map(str::trim).filter(|d| !d.is_empty());
     let display = display.unwrap_or("wayland-0");
+    // An empty or relative runtime dir is not a trust
+    // boundary: "" is a lexical prefix of every absolute
+    // path, and a relative dir resolves against cwd.
+    let runtime_dir = runtime_dir.filter(|r| r.is_absolute());
     let path = Path::new(display);
     if path.is_absolute() {
         let runtime = runtime_dir.ok_or_else(|| {
@@ -223,7 +227,12 @@ pub fn resolve_socket(
                  is unset; refusing to dial outside a known runtime dir"
             )
         })?;
-        if !path.starts_with(runtime) || path == runtime {
+        if !path.starts_with(runtime)
+            || path == runtime
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(format!(
                 "WAYLAND_DISPLAY {display:?} is outside XDG_RUNTIME_DIR {}; \
                  refusing to dial it",
@@ -978,6 +987,26 @@ pub fn read_identity_once() -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_socket_escape_via_empty_or_dotdot_runtime_refused() {
+        assert!(resolve_socket(Some("/etc/evil"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(
+            Some("/run/user/1000/../evil/wayland-0"),
+            Some(Path::new("/run/user/1000"))
+        )
+        .is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new("relative/run"))).is_err());
+        assert_eq!(
+            resolve_socket(
+                Some("/run/user/1000/wayland-1"),
+                Some(Path::new("/run/user/1000"))
+            )
+            .unwrap(),
+            PathBuf::from("/run/user/1000/wayland-1")
+        );
+    }
     use super::*;
 
     const H1: u32 = SERVER_ID_MIN + 10;

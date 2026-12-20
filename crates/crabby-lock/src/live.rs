@@ -198,6 +198,11 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         return Vec::new();
     }
     let mut rows: Vec<(u32, UserAccount)> = Vec::new();
+    // First row for a name claims it, even when filtered
+    // (nologin/system uid): NSS resolves the first row, so
+    // a later same-name login row is a different identity
+    // than the credential check would use.
+    let mut claimed_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in content.lines() {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded username/uid/shell is a different
@@ -215,6 +220,9 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // is a malformed row, not alice. Fields are exact, and
         // uid/gid must be canonical decimal spellings.
         let username = f[0];
+        if !claimed_names.insert(username.to_string()) {
+            continue;
+        }
         let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
             continue;
         };
@@ -436,7 +444,11 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
     // informative: a peripheral (scope=Device) battery or a
     // first entry with unreadable capacity/state must not
     // shadow a real, readable system battery.
-    let mut best: Option<(u8, BatteryStatus, String)> = None;
+    let mut best: Option<(
+        (bool, bool, bool, bool, std::cmp::Reverse<i64>),
+        BatteryStatus,
+        String,
+    )> = None;
     for dir in dirs {
         let kind = read_bounded(&dir.join("type"), 4096)
             .unwrap_or_default()
@@ -475,7 +487,16 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             state,
             minutes_remaining: minutes,
         };
-        let score = (capacity.is_some() as u8) * 2 + (state != BatteryState::Unknown) as u8;
+        // A low discharging battery outranks a full one: it
+        // is the one draining toward shutdown. Then prefer
+        // discharging, then informative, then lowest charge.
+        let score = (
+            status.is_low(),
+            state == BatteryState::Discharging,
+            capacity.is_some(),
+            state != BatteryState::Unknown,
+            std::cmp::Reverse(capacity.unwrap_or(101)),
+        );
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, status, format!("/sys/class/power_supply/{name}")));
         }
@@ -831,11 +852,25 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // read marker sat past the cap and hiding every newer
     // row. Hash sets keep this linear in file size.
     for line in lines {
-        if line.is_empty() || line.len() > 16384 {
+        if line.is_empty() {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 11 {
+        // A read row claims its id before any other
+        // validation (length, urgency, timestamp): a
+        // malformed read twin must not resurrect the unread
+        // row on the lock screen.
+        if f.len() >= 4 && f[3] == "1" {
+            if let Ok(id) = f[0].parse::<u64>() {
+                if f[0].bytes().all(|b| b.is_ascii_digit())
+                    && !(f[0].len() > 1 && f[0].starts_with('0'))
+                {
+                    seen_ids.insert(id);
+                    read_ids.insert(id);
+                }
+            }
+        }
+        if line.len() > 16384 || f.len() != 11 {
             continue;
         }
         // Strict flag fields: urgency 0..=2, read/resident
@@ -1501,6 +1536,59 @@ pub fn request_system_lock() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_filtered_passwd_row_shadows_later_identity() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1001:1001:Alice:/home/alice:/bin/bash\n";
+        assert!(parse_passwd_users(content, Some(1001)).is_empty());
+        assert_eq!(username_for_uid(content, 1001), None);
+    }
+
+    #[test]
+    fn proof8_malformed_read_row_still_suppresses_unread_twin() {
+        let now = 1_700_000_000;
+        let unread = format!("1\t{}\t1\t0\t0\tMail\tHello\tbody\t\t\t", now - 60);
+        // Read twin with a future timestamp / bad urgency /
+        // overlong line: each must still claim id 1.
+        for read in [
+            format!("1\t{}\t1\t1\t0\tMail\tHello\tbody\t\t\t", now + 10_000),
+            format!("1\t{}\t9\t1\t0\tMail\tHello\tbody\t\t\t", now - 30),
+            format!(
+                "1\t{}\t1\t1\t0\tMail\t{}\tbody\t\t\t",
+                now - 30,
+                "x".repeat(20_000)
+            ),
+        ] {
+            let content = format!("crabby-shell-notifications 1\n{unread}\n{read}\n");
+            assert!(
+                parse_notifications_at(&content, now).is_empty(),
+                "{read:.60}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof8_low_discharging_battery_not_hidden_by_full_one() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-batt8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, status, cap) in [("BAT0", "Full", "100"), ("BAT1", "Discharging", "5")] {
+            let bat = root.join(dir);
+            std::fs::create_dir_all(&bat).unwrap();
+            for (name, value) in [
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", status),
+                ("capacity", cap),
+            ] {
+                std::fs::write(bat.join(name), value).unwrap();
+            }
+        }
+        let (status, _label) = read_battery_from(&root);
+        assert!(status.is_low(), "{status:?}");
+        assert_eq!(status.percent, Some(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
     use crate::model::CredentialKind;
 

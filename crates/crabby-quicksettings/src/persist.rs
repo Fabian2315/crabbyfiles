@@ -78,12 +78,19 @@ fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
                 c.is_control()
                     || matches!(
                         c,
-                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
                     )
             })
     };
-    (ok(service) && ok(path) && path.starts_with('/'))
-        .then(|| (service.to_string(), path.to_string()))
+    // Object paths have no dot segments: `/../etc` is not a
+    // tray item path and must not consume the pin cap.
+    let path_ok = path.starts_with('/') && !path.split('/').any(|el| el == "." || el == "..");
+    (ok(service) && ok(path) && path_ok).then(|| (service.to_string(), path.to_string()))
 }
 
 /// Serialize the persistable part of `state`.
@@ -105,7 +112,13 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
         ));
     }
     for s in [Slider::Brightness, Slider::Volume] {
-        out.push_str(&format!("slider {} {}\n", s.id(), state.slider(s)));
+        // Canonicalise forged slider values at write time so
+        // save/reload is identity, not a silent repair.
+        out.push_str(&format!(
+            "slider {} {}\n",
+            s.id(),
+            s.clamp(i32::from(state.slider(s)))
+        ));
     }
     out.push_str(&format!(
         "muted {}\n",
@@ -117,11 +130,13 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
         ("dnd", state.dnd_schedule),
     ] {
         match schedule {
-            Some(s) if !s.is_empty() => out.push_str(&format!(
-                "schedule {id} {} {}\n",
-                DaySchedule::fmt_hhmm(s.start_min),
-                DaySchedule::fmt_hhmm(s.end_min)
-            )),
+            Some(s) if !s.is_empty() && s.start_min < 1440 && s.end_min < 1440 => {
+                out.push_str(&format!(
+                    "schedule {id} {} {}\n",
+                    DaySchedule::fmt_hhmm(s.start_min),
+                    DaySchedule::fmt_hhmm(s.end_min)
+                ))
+            }
             _ => out.push_str(&format!("schedule {id} off\n")),
         }
     }
@@ -728,6 +743,30 @@ pub fn save_state_with_tray_pins(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_serialize_canonicalises_forged_state_and_pins() {
+        let mut state = QuickState::default();
+        state.brightness = 255;
+        state.volume = 200;
+        state.night_schedule = Some(crate::model::DaySchedule {
+            start_min: 2040,
+            end_min: 60,
+        });
+        let mut pins: Vec<(String, String)> = (0..128)
+            .map(|i| (format!("not a bus name {i}!!"), "/../etc".to_string()))
+            .collect();
+        pins.push(("org.example.App".into(), "/StatusNotifierItem".into()));
+        let text = serialize_with_tray_pins(&state, &pins);
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "{text}"
+        );
+        let (back, repairs) = deserialize(&text).unwrap();
+        assert!(repairs.is_empty(), "{repairs:?}");
+        assert_eq!(back.brightness, 100);
+        assert!(back.volume <= 100);
+    }
     use super::*;
     use crate::model::Change;
 

@@ -90,6 +90,11 @@ pub struct Pattern {
     pub kind: MatchKind,
     pub text: String,
     pub case_sensitive: bool,
+    /// The constructor input exceeded the pattern cap and
+    /// `text` is a prefix of it. A truncated Exact/Suffix
+    /// pattern must never match: it would fire for a
+    /// different app/title sharing the prefix.
+    pub truncated: bool,
 }
 
 impl Pattern {
@@ -98,6 +103,7 @@ impl Pattern {
             kind,
             text: text.chars().take(MAX_PATTERN_CHARS).collect(),
             case_sensitive: false,
+            truncated: text.chars().count() > MAX_PATTERN_CHARS,
         }
     }
     pub fn exact(text: &str) -> Pattern {
@@ -121,6 +127,16 @@ impl Pattern {
     /// that, explicitly).
     pub fn matches(&self, subject: &str) -> bool {
         if self.text.is_empty() {
+            return false;
+        }
+        // Exact/Suffix compare whole strings: a truncated
+        // pattern or an over-cap subject would compare
+        // prefixes and false-match a different window.
+        if matches!(self.kind, MatchKind::Exact | MatchKind::Suffix)
+            && (self.truncated
+                || self.text.chars().count() > MAX_PATTERN_CHARS
+                || subject.chars().count() > MAX_SUBJECT_CHARS)
+        {
             return false;
         }
         let subject: String = subject.chars().take(MAX_SUBJECT_CHARS).collect();
@@ -605,7 +621,8 @@ pub fn apply_to_window(
         ..Default::default()
     };
     if wm.window(window_id).is_none() {
-        return report;
+        // Nothing applied: no focus/follow wants either.
+        return ApplyReport::default();
     }
     // Monitor first, so a workspace-current target reads the
     // right monitor and rect clamping uses the right area.
@@ -666,8 +683,15 @@ pub fn apply_to_window(
         }
         let _ = wm.set_state(window_id, state);
     }
-    // Clamp an explicit rect into the final monitor work area.
-    if resolved.rect.is_some() {
+    // Clamp an explicit rect into the final monitor work
+    // area, unless a fullscreen/maximized state owns the
+    // geometry (clamping would shrink it back).
+    if resolved.rect.is_some()
+        && !matches!(
+            resolved.initial_state,
+            Some(WindowState::Fullscreen) | Some(WindowState::Maximized)
+        )
+    {
         if let Some(mid) = monitor_id {
             if let Some(area) = wm.monitor(mid).map(|m| m.work_area) {
                 if let Some(w) = wm.window_mut(window_id) {
@@ -687,6 +711,39 @@ pub fn window_matches(rule: &WindowRule, window: &Window) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_exact_pattern_truncation_never_false_matches() {
+        assert!(!Pattern::exact(&"a".repeat(MAX_PATTERN_CHARS + 1))
+            .matches(&"a".repeat(MAX_PATTERN_CHARS)));
+        assert!(!Pattern::exact(&"a".repeat(MAX_SUBJECT_CHARS))
+            .matches(&"a".repeat(MAX_SUBJECT_CHARS + 1)));
+        assert!(!Pattern::new(MatchKind::Suffix, "end")
+            .matches(&format!("{}endx", "a".repeat(MAX_SUBJECT_CHARS))));
+        assert!(Pattern::exact("firefox").matches("Firefox"));
+    }
+
+    #[test]
+    fn proof8_apply_fullscreen_rect_not_clamped_and_missing_window_no_wants() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon_rect = wm.monitor(wm.window(id).unwrap().monitor).unwrap().rect;
+        let resolved = ResolvedPlacement {
+            rect: Some(Geo::new(10, 10, 400, 300)),
+            initial_state: Some(WindowState::Fullscreen),
+            ..Default::default()
+        };
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(wm.window(id).unwrap().state, WindowState::Fullscreen);
+        assert_eq!(wm.window(id).unwrap().rect, mon_rect);
+        let resolved = ResolvedPlacement {
+            focus_on_open: Some(true),
+            follow_on_open: Some(true),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, 999_999, &resolved, None);
+        assert!(!report.want_focus && !report.want_follow);
+    }
     use super::*;
     use crate::model::demo_wm;
 

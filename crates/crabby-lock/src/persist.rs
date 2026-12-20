@@ -347,8 +347,12 @@ impl LockPrefs {
             Some("crabby-lock\t1") => {}
             _ => return prefs,
         }
+        // First *valid* value wins per key, scanning the
+        // whole byte-bounded file: a malformed first key or
+        // a junk-line prefix must not block a later stricter
+        // valid value (shorter idle, hide-all privacy).
         let mut seen: Vec<&str> = Vec::new();
-        for line in lines.take(64) {
+        for line in lines {
             let parts: Vec<&str> = line.split('\t').collect();
             let Some(key) = parts.first().copied() else {
                 continue;
@@ -356,44 +360,51 @@ impl LockPrefs {
             if seen.contains(&key) {
                 continue;
             }
-            seen.push(key);
             match key {
                 "idle" if parts.len() == 2 => {
                     if parts[1] == "never" {
                         prefs.policy.idle_minutes = None;
+                        seen.push(key);
                     } else if let Ok(m) = parts[1].parse::<u32>() {
                         prefs.policy.idle_minutes = Some(m.clamp(1, 480));
+                        seen.push(key);
                     }
                     // Unparseable: keep the default timeout.
                 }
                 "suspend" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.lock_on_suspend = v;
+                        seen.push(key);
                     }
                 }
                 "lid" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.lock_on_lid_close = v;
+                        seen.push(key);
                     }
                 }
                 "grace" if parts.len() == 2 => {
                     if let Ok(g) = parts[1].parse::<i64>() {
                         prefs.policy.grace_secs = g.clamp(0, 300);
+                        seen.push(key);
                     }
                 }
                 "privacy" if parts.len() == 2 => {
                     if let Some(p) = parse_privacy(parts[1]) {
                         prefs.policy.privacy = p;
+                        seen.push(key);
                     }
                 }
                 "media" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.show_media_controls = v;
+                        seen.push(key);
                     }
                 }
                 "switching" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.allow_user_switching = v;
+                        seen.push(key);
                     }
                 }
                 "a11y" if parts.len() == 6 => {
@@ -406,6 +417,7 @@ impl LockPrefs {
                             announcements: b(4),
                             focus_credential_first: b(5),
                         };
+                        seen.push(key);
                     }
                 }
                 _ => continue,
@@ -657,10 +669,14 @@ impl IdleTracker {
         if should_lock(policy, LockTrigger::IdleTimeout, idle, since_wake) {
             return IdleDecision::LockNow;
         }
-        let remaining = limit - idle;
-        if remaining <= WARN_BEFORE_LOCK_SECS && since_wake > policy.grace_secs.clamp(0, 300) {
+        // Effective lock time is max(idle limit, grace end):
+        // warn 30s before that, so a long grace cannot skip
+        // the warning entirely.
+        let grace = policy.grace_secs.clamp(0, 300);
+        let lock_in = (limit - idle).max(grace - since_wake);
+        if lock_in <= WARN_BEFORE_LOCK_SECS {
             IdleDecision::Warn {
-                in_secs: remaining.max(0),
+                in_secs: lock_in.max(0),
             }
         } else {
             IdleDecision::KeepUnlocked
@@ -670,6 +686,40 @@ impl IdleTracker {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_prefs_first_valid_wins_and_junk_prefix() {
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
+        );
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
+        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        let mut text = String::from("crabby-lock\t1\n");
+        for i in 0..200 {
+            text.push_str(&format!("junk{i}\tx\n"));
+        }
+        text.push_str("idle\t2\n");
+        assert_eq!(LockPrefs::deserialize(&text).policy.idle_minutes, Some(2));
+    }
+
+    #[test]
+    fn proof8_grace_window_still_warns_before_lock() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 300,
+            ..AutoLockPolicy::default()
+        };
+        let mut tracker = IdleTracker::new(0);
+        assert_eq!(
+            tracker.decide(&policy, 270),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        assert_eq!(
+            tracker.decide(&policy, 271),
+            IdleDecision::Warn { in_secs: 29 }
+        );
+        assert_eq!(tracker.decide(&policy, 301), IdleDecision::LockNow);
+    }
     use super::*;
 
     #[test]

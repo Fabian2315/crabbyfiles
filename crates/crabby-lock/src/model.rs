@@ -334,6 +334,17 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         fold_for_sensitivity(body),
     ]
     .join(" ");
+    // Leet symbols fold to letters before word splitting,
+    // so `p@ssword`/`$ecret` are one word, not fragments.
+    let folded: String = folded
+        .chars()
+        .map(|c| match c {
+            '@' => 'a',
+            '$' => 's',
+            '!' => 'i',
+            _ => c,
+        })
+        .collect();
     // Word form: leet-folded, punctuation as separators.
     let words: Vec<String> = folded
         .split(|c: char| !c.is_alphanumeric())
@@ -423,12 +434,14 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         if digits[i].is_ascii_digit() {
             run += 1;
             i += 1;
-        } else if matches!(digits[i], ' ' | '-' | '.' | '/' | '(' | ')')
-            && run > 0
+        } else if matches!(
+            digits[i],
+            ' ' | '-' | '.' | '/' | '(' | ')' | ':' | '_' | ','
+        ) && run > 0
             && digits[i + 1..]
                 .iter()
                 .take(4)
-                .find(|c| !matches!(c, ' ' | '-' | '.' | '/' | '(' | ')'))
+                .find(|c| !matches!(c, ' ' | '-' | '.' | '/' | '(' | ')' | ':' | '_' | ','))
                 .is_some_and(|c| c.is_ascii_digit())
         {
             i += 1; // separator inside a digit run, e.g. "(123) 456"
@@ -561,6 +574,9 @@ pub struct MediaSession {
 
 impl MediaSession {
     pub fn toggle(&mut self) {
+        if !self.can_control || !self.can_play_pause {
+            return;
+        }
         self.state = match self.state {
             PlaybackState::Playing => PlaybackState::Paused,
             // Nothing to play: a stopped/empty session stays
@@ -570,14 +586,14 @@ impl MediaSession {
         };
     }
     pub fn next(&mut self) -> bool {
-        if !self.can_next {
+        if !self.can_control || !self.can_next {
             return false;
         }
         self.position_secs = 0;
         true
     }
     pub fn previous(&mut self) -> bool {
-        if !self.can_previous {
+        if !self.can_control || !self.can_previous {
             return false;
         }
         // Convention: restart the track if well into it.
@@ -585,6 +601,9 @@ impl MediaSession {
         true
     }
     pub fn seek(&mut self, position_secs: i64) {
+        if !self.can_control {
+            return;
+        }
         self.position_secs = position_secs.clamp(0, self.duration_secs.max(0));
     }
     /// Advance while playing; clamps at the end and pauses there.
@@ -683,7 +702,9 @@ impl BatteryStatus {
         self.state == BatteryState::Discharging && self.percent.map(|p| p <= 20).unwrap_or(false)
     }
     pub fn label(&self) -> String {
-        let pct = self.percent.map(|p| p.min(100));
+        // Forged out-of-range percent/minutes are unknown,
+        // not clamped into plausible facts.
+        let pct = self.percent.filter(|p| *p <= 100);
         match (self.state, pct) {
             (BatteryState::NoBattery, _) => "No battery".into(),
             (BatteryState::Unknown, None) => "Battery unknown".into(),
@@ -694,12 +715,16 @@ impl BatteryStatus {
                 format!("Battery {p}% · not charging")
             }
             (BatteryState::Charging, Some(p)) => match self.minutes_remaining {
-                Some(m) => format!("Battery {p}% · charging, {} to full", fmt_mins(m)),
-                None => format!("Battery {p}% · charging"),
+                Some(m) if (0..=7 * 24 * 60).contains(&m) => {
+                    format!("Battery {p}% · charging, {} to full", fmt_mins(m))
+                }
+                _ => format!("Battery {p}% · charging"),
             },
             (BatteryState::Discharging, Some(p)) => match self.minutes_remaining {
-                Some(m) => format!("Battery {p}% · {} left", fmt_mins(m)),
-                None => format!("Battery {p}%"),
+                Some(m) if (0..=7 * 24 * 60).contains(&m) => {
+                    format!("Battery {p}% · {} left", fmt_mins(m))
+                }
+                _ => format!("Battery {p}%"),
             },
             (_, Some(p)) => format!("Battery {p}%"),
             (_, None) => "Battery unknown".into(),
@@ -1635,6 +1660,45 @@ impl AccessibilitySettings {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_media_transport_respects_caps_and_battery_label_honest() {
+        let mut m = MediaSession {
+            title: "Song".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Paused,
+            position_secs: 10,
+            duration_secs: 100,
+            volume: Some(50),
+            can_next: true,
+            can_previous: true,
+            can_play_pause: false,
+            can_control: false,
+        };
+        m.toggle();
+        assert_eq!(m.state, PlaybackState::Paused);
+        assert!(!m.next() && !m.previous());
+        m.seek(90);
+        assert_eq!(m.position_secs, 10);
+        m.can_control = true;
+        m.toggle();
+        assert_eq!(
+            m.state,
+            PlaybackState::Paused,
+            "can_play_pause=false still gates"
+        );
+        let forged = BatteryStatus {
+            percent: Some(200),
+            state: BatteryState::Discharging,
+            minutes_remaining: Some(999_999),
+        };
+        assert_eq!(forged.label(), "Battery unknown");
+        assert!(notification_is_sensitive("Mail", "p@ssword 1234", "", ""));
+        assert!(notification_is_sensitive("Mail", "$ecret 1234", "", ""));
+        assert!(notification_is_sensitive("Mail", "code", "123:456", ""));
+        assert!(notification_is_sensitive("Mail", "code", "123_456", ""));
+    }
     use super::*;
 
     fn users() -> Vec<UserAccount> {

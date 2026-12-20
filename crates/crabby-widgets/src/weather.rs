@@ -123,7 +123,10 @@ impl WeatherReading {
     /// Readings older than an hour are stale and must be
     /// labelled as such.
     pub fn is_stale(&self, now_unix: i64) -> bool {
-        now_unix.saturating_sub(self.fetched_unix) > 3600
+        // Future-dated beyond small skew is stale, not
+        // fresh forever until wall time catches up.
+        self.fetched_unix > now_unix.saturating_add(300)
+            || now_unix.saturating_sub(self.fetched_unix) > 3600
     }
 
     pub fn age_secs(&self, now_unix: i64) -> i64 {
@@ -1419,7 +1422,9 @@ impl OpenMeteoProvider {
                 // Serve the cache labelled stale, if it is
                 // young enough to still mean something.
                 if let Some(entry) = self.lock_cache().get(&key) {
-                    if entry.reading.age_secs(now_unix) <= MAX_STALE_SECS {
+                    if entry.reading.fetched_unix <= now_unix.saturating_add(300)
+                        && entry.reading.age_secs(now_unix) <= MAX_STALE_SECS
+                    {
                         return WeatherState::Stale {
                             reading: entry.reading.clone(),
                             reason,
@@ -1495,6 +1500,24 @@ impl WeatherProvider for OpenMeteoProvider {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_future_dated_reading_is_stale() {
+        let mut r = WeatherReading {
+            location: "Berlin".into(),
+            temp_c: 20.0,
+            condition: "Clear".into(),
+            weather_code: Some(0),
+            humidity_percent: Some(50),
+            wind_kmh: Some(5.0),
+            source: "Open-Meteo".into(),
+            fetched_unix: 4_000_000_000,
+        };
+        assert!(r.is_stale(1_700_000_000));
+        assert!(r.freshness_label(1_700_000_000).starts_with("Stale"));
+        r.fetched_unix = 1_700_000_000;
+        assert!(!r.is_stale(1_700_000_060));
+    }
     use super::*;
     use std::cell::Cell;
 
@@ -1814,7 +1837,10 @@ mod tests {
         r.fetched_unix = i64::MIN;
         assert!(r.is_stale(i64::MAX));
         r.fetched_unix = i64::MAX;
-        assert!(!r.is_stale(i64::MIN));
+        assert!(
+            r.is_stale(i64::MIN),
+            "future-dated is stale, not fresh forever"
+        );
         assert_eq!(r.age_secs(i64::MIN), 0);
     }
 }

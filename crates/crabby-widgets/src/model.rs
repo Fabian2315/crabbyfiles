@@ -245,12 +245,37 @@ impl WidgetConfig {
         self.title = cap(&clean_line(self.title.trim()), MAX_TITLE_CHARS);
         self.location = cap(&clean_line(self.location.trim()), MAX_LOCATION_CHARS);
         self.note = cap(&clean_note(self.note.trim()), MAX_NOTE_CHARS);
-        self.todos.truncate(MAX_TODOS);
+        // Filter junk before capping: empty/spoof to-dos must
+        // not consume the budget and hide real ones. Scan is
+        // bounded well above the cap.
+        self.todos.truncate(MAX_TODOS * 16);
         for t in &mut self.todos {
             t.text = cap(&clean_line(t.text.trim()), MAX_TODO_CHARS);
         }
         self.todos.retain(|t| !t.text.is_empty());
+        self.todos.truncate(MAX_TODOS);
         self
+    }
+
+    /// Sanitised with kind relevance: fields a kind cannot
+    /// display (to-dos on a Clock, location on Notes) are
+    /// reset to defaults instead of being planted invisibly.
+    pub fn sanitised_for_kind(self, kind: WidgetKind) -> Self {
+        let mut cfg = self.sanitised();
+        let defaults = WidgetConfig::for_kind(kind);
+        if kind != WidgetKind::Clock {
+            cfg.hour12 = defaults.hour12;
+            cfg.show_seconds = defaults.show_seconds;
+        }
+        if kind != WidgetKind::Weather {
+            cfg.location = defaults.location;
+            cfg.units_celsius = defaults.units_celsius;
+        }
+        if kind != WidgetKind::Notes {
+            cfg.note = defaults.note;
+            cfg.todos = defaults.todos;
+        }
+        cfg
     }
 }
 
@@ -475,7 +500,8 @@ impl Board {
         let w = self
             .get_mut(id)
             .ok_or_else(|| format!("no widget with id {id}"))?;
-        let before = std::mem::replace(&mut w.config, config.sanitised());
+        let kind = w.kind;
+        let before = std::mem::replace(&mut w.config, config.sanitised_for_kind(kind));
         Ok(before)
     }
 
@@ -535,7 +561,7 @@ impl Board {
                     self.next_id, w.id
                 ));
             }
-            if w.config.clone().sanitised() != w.config {
+            if w.config.clone().sanitised_for_kind(w.kind) != w.config {
                 return Err(format!(
                     "widget {} config is not sanitised (oversized or unclean text)",
                     w.id
@@ -662,6 +688,50 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_kind_irrelevant_config_stripped_and_todos_filter_first() {
+        let mut board = Board::new();
+        let id = board.add(WidgetKind::Clock).unwrap();
+        let cfg = WidgetConfig {
+            todos: vec![TodoItem {
+                text: "planted".into(),
+                done: false,
+            }],
+            note: "planted".into(),
+            location: "planted".into(),
+            ..WidgetConfig::default()
+        };
+        board.configure(id, cfg).unwrap();
+        let w = board.get(id).unwrap();
+        assert!(
+            w.config.todos.is_empty() && w.config.note.is_empty() && w.config.location.is_empty()
+        );
+        assert!(board.validate().is_ok());
+        // Forged board with planted config does not validate.
+        let mut forged = Board::new();
+        let fid = forged.add(WidgetKind::Clock).unwrap();
+        forged.get_mut(fid).unwrap().config.todos = vec![TodoItem {
+            text: "planted".into(),
+            done: false,
+        }];
+        assert!(forged.validate().is_err());
+        // Junk to-dos do not consume the cap.
+        let mut cfg = WidgetConfig::default();
+        cfg.todos = (0..MAX_TODOS)
+            .map(|_| TodoItem {
+                text: "\u{200b}".into(),
+                done: false,
+            })
+            .collect();
+        cfg.todos.push(TodoItem {
+            text: "real".into(),
+            done: false,
+        });
+        let clean = cfg.sanitised();
+        assert_eq!(clean.todos.len(), 1);
+        assert_eq!(clean.todos[0].text, "real");
+    }
     use super::*;
 
     #[test]

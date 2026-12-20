@@ -303,19 +303,34 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
     let w = req.w.clamp(1, area.w.max(1));
     let h = req.h.clamp(1, area.h.max(1));
     let raw = match req.strategy {
-        PlacementStrategy::Center => {
-            Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
-        }
+        PlacementStrategy::Center => Geo::new(
+            area.x.saturating_add((area.w - w) / 2),
+            area.y.saturating_add((area.h - h) / 2),
+            w,
+            h,
+        ),
         PlacementStrategy::Cascade => cascade_rect(area, req.cascade_index, w, h),
         PlacementStrategy::Smart => smart_place(area, w, h, &req.existing),
         PlacementStrategy::UnderPointer => match req.pointer {
-            Some((px, py)) => Geo::new(px - w / 2, py - h / 2, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            Some((px, py)) => Geo::new(px.saturating_sub(w / 2), py.saturating_sub(h / 2), w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
-        PlacementStrategy::TopLeft => Geo::new(area.x + 16, area.y + 16, w, h),
+        PlacementStrategy::TopLeft => {
+            Geo::new(area.x.saturating_add(16), area.y.saturating_add(16), w, h)
+        }
         PlacementStrategy::AppRequested => match req.requested {
             Some(r) => Geo::new(r.x, r.y, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
     };
     let clamped = raw.clamped_inside(area);
@@ -692,6 +707,17 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_under_pointer_extreme_pointer_no_overflow() {
+        let mut r = request(PlacementStrategy::UnderPointer);
+        r.pointer = Some((i32::MIN, i32::MIN));
+        let out = place_window(&r);
+        assert_eq!((out.rect.x, out.rect.y), (0, 0));
+        r.pointer = Some((i32::MAX, i32::MAX));
+        let out = place_window(&r);
+        assert!(out.rect.right() <= 1920 && out.rect.bottom() <= 1080);
+    }
     use super::*;
     use crate::model::demo_wm;
 

@@ -82,6 +82,13 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{FFF9}'..='\u{FFFB}' | '\u{FFFC}'
                     | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
                     | '\u{17B4}' | '\u{17B5}'
+                    // Deprecated format controls, Mongolian
+                    // free variation selectors, shorthand /
+                    // musical / Egyptian format controls and
+                    // interlinear annotation anchors.
+                    | '\u{206A}'..='\u{206F}' | '\u{180B}'..='\u{180D}'
+                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D182}'
+                    | '\u{13430}'..='\u{1343F}' | '\u{FFF0}'..='\u{FFF8}'
                     | '\u{E0000}'..='\u{E007F}'
             );
         if c.is_whitespace() {
@@ -587,16 +594,12 @@ fn diag(severity: DiagnosticSeverity, code: &'static str, message: String) -> Di
 }
 
 fn duplicate_count(ids: &[u64]) -> usize {
-    let mut seen: Vec<u64> = Vec::new();
-    let mut dupes = 0;
-    for id in ids {
-        if seen.contains(id) {
-            dupes += 1;
-        } else {
-            seen.push(*id);
-        }
-    }
-    dupes
+    // Hash set: forged/restored models can carry tens of
+    // thousands of ids, and a linear scan per id made the
+    // health check quadratic on exactly the hostile state
+    // it exists to inspect.
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.iter().filter(|id| !seen.insert(**id)).count()
 }
 
 /// Validate WM state the way a shell health check would:
@@ -791,7 +794,9 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "z-order",
         ),
     ] {
-        let dangling = list.iter().filter(|id| !win_ids.contains(id)).count();
+        let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
+        let list_set: std::collections::HashSet<u64> = list.iter().copied().collect();
+        let dangling = list.iter().filter(|id| !win_set.contains(id)).count();
         if dangling > 0 {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -807,7 +812,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
                 format!("{what} contains {dupes} duplicate entr(ies)"),
             ));
         }
-        let missing = win_ids.iter().filter(|id| !list.contains(id)).count();
+        let missing = win_ids.iter().filter(|id| !list_set.contains(id)).count();
         if missing > 0 {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -971,6 +976,42 @@ pub fn is_healthy(diagnostics: &[Diagnostic]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_diagnose_forged_counts_stay_linear() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        wm.windows.clear();
+        wm.mru.clear();
+        wm.z_order.clear();
+        for i in 0..30_000u64 {
+            let mut w = base.clone();
+            w.id = 1_000_000 + i;
+            wm.windows.push(w);
+            wm.mru.push(1_000_000 + i);
+            wm.z_order.push(1_000_000 + i);
+        }
+        let started = std::time::Instant::now();
+        let diags = diagnose(&wm);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "diagnose took {:?}",
+            started.elapsed()
+        );
+        assert!(!diags.iter().any(|d| d.code.contains("duplicate")));
+    }
+
+    #[test]
+    fn proof8_sanitiser_covers_deprecated_format_blocks() {
+        assert_eq!(
+            sanitize_display_text(
+                "a\u{206a}b\u{180b}c\u{1bca0}d\u{1d173}e\u{13430}f\u{fff0}g",
+                80
+            ),
+            "abcdefg"
+        );
+        assert!(!is_clean_label("Fire\u{206a}fox", 80));
+    }
     use super::*;
     use crate::model::{demo_wm, LayoutKind};
 

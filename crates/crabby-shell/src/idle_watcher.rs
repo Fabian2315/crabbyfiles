@@ -203,6 +203,12 @@ impl IdleWatcher {
             .map(|last| now_secs.saturating_sub(last).max(0))
     }
 
+    /// Activity/retry stamps absurdly far in the future are
+    /// poison (or a clock that was wrong when stamped), not
+    /// a small backwards step: beyond this skew they stop
+    /// suppressing lock/sleep actions.
+    const MAX_FUTURE_SKEW_SECS: i64 = 7 * 24 * 3600;
+
     /// Advance the watcher to `now_secs`, returning every action
     /// whose deadline has passed and that has not yet fired in
     /// this idle period, in deadline order (ties break by
@@ -211,6 +217,18 @@ impl IdleWatcher {
     /// The first tick before any recorded activity only seeds
     /// the baseline and returns nothing.
     pub fn tick(&mut self, now_secs: i64) -> Vec<IdleAction> {
+        if let Some(last) = self.last_activity_secs {
+            if last > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS) {
+                self.last_activity_secs = Some(now_secs);
+            }
+        }
+        for retry in &mut self.retry_not_before {
+            if *retry
+                > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS + IDLE_RETRY_BACKOFF_SECS)
+            {
+                *retry = i64::MIN;
+            }
+        }
         let Some(idle) = self.idle_secs(now_secs) else {
             self.last_activity_secs = Some(now_secs);
             return Vec::new();
@@ -260,6 +278,25 @@ impl IdleWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_future_poisoned_activity_still_locks() {
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 300, true);
+        w.note_activity(10_000_000_000);
+        // Wall clock is far behind the recorded activity: the
+        // anchor is poison, not a small clock step, so idle
+        // time accrues from now instead of never.
+        assert!(w.tick(1_000).is_empty());
+        assert_eq!(w.tick(1_300), vec![IdleAction::Lock]);
+    }
+
+    #[test]
+    fn proof8_future_poisoned_retry_still_retries() {
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 300, true);
+        w.note_activity(0);
+        assert_eq!(w.tick(300), vec![IdleAction::Lock]);
+        assert!(w.rearm(IdleAction::Lock, 10_000_000_000));
+        assert_eq!(w.tick(400), vec![IdleAction::Lock]);
+    }
     use super::*;
 
     fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {

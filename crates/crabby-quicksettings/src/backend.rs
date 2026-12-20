@@ -489,11 +489,17 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 Some(radios.iter().all(|(soft, hard)| *soft || *hard))
             }
         }
-        (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("Powered:"))
-            .and_then(yes_no)
-            .map(|powered| powered == *on),
+        (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
+            // Exactly one Powered line: contradictory
+            // duplicates are ambiguous evidence, not proof.
+            let mut powered = text
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("Powered:"));
+            match (powered.next(), powered.next()) {
+                (Some(v), None) => yes_no(v).map(|p| p == *on),
+                _ => None,
+            }
+        }
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
             let radios = rfkill(text)?;
             if *on {
@@ -531,6 +537,13 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
         (Change::Slider(Slider::Volume, v), "pactl") => {
+            // Real pactl form is `Volume: front-left: N / P% /
+            // -x dB, ...`: require the Volume header and that
+            // every %-part parses; a bare `garbage / 50%` is
+            // not evidence.
+            if !text.trim_start().starts_with("Volume:") {
+                return None;
+            }
             let pcts: Vec<i64> = text
                 .split('/')
                 .filter_map(|part| part.trim().strip_suffix('%'))
@@ -547,22 +560,29 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         (Change::Muted(m), "wpctl") => {
             // Require a parseable volume first: "Volume: garbage"
             // must not read as unmuted.
-            let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
+            let mut tokens = text.strip_prefix("Volume:")?.split_whitespace();
+            let raw = tokens.next()?;
             let frac: f64 = raw.parse().ok()?;
             if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
                 return None;
             }
-            Some(text.contains("[MUTED]") == *m)
+            // Only `Volume: X` or `Volume: X [MUTED]` is
+            // evidence; trailing junk is ambiguous.
+            match (tokens.next(), tokens.next()) {
+                (None, None) => Some(!*m),
+                (Some("[MUTED]"), None) => Some(*m),
+                _ => None,
+            }
         }
         (Change::Muted(m), "pactl") => text
             .strip_prefix("Mute:")
             .and_then(yes_no)
             .map(|muted| muted == *m),
         (Change::PowerProfile(p), "powerprofilesctl") => {
-            if text.is_empty() {
-                None
-            } else {
-                Some(text.lines().next().unwrap_or("").trim() == p.id())
+            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+            match (lines.next(), lines.next()) {
+                (Some(line), None) => Some(line.trim() == p.id()),
+                _ => None,
             }
         }
         _ => None,
@@ -861,6 +881,24 @@ pub fn execute_and_apply(
     sysfs_root: &Path,
     dry_run: bool,
 ) -> (BackendOutcome, Option<Change>) {
+    // Confirmation spoof: the displayed title/command must
+    // describe the change that will execute. Regenerate the
+    // canonical plan for the change and refuse on mismatch
+    // before anything runs.
+    if let Some(expected) = state.plan_forced(plan.change.clone()) {
+        if plan.title != expected.title
+            || plan.command != expected.command
+            || plan.steps.first() != expected.steps.first()
+        {
+            return (
+                BackendOutcome::Failed {
+                    argv: Vec::new(),
+                    reason: "plan text does not match the change it would execute; refusing".into(),
+                },
+                None,
+            );
+        }
+    }
     let outcome = execute_plan(plan, runner, sysfs_root, dry_run);
     let fold = match &outcome {
         BackendOutcome::Applied {
@@ -895,6 +933,77 @@ pub fn execute_and_apply(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_forged_plan_text_cannot_spoof_confirmation() {
+        let mut state = QuickState::default();
+        state.wifi = false;
+        let forged = MutationPlan {
+            title: "Turn off Wi-Fi".into(),
+            summary: "Wi-Fi is currently on.".into(),
+            steps: vec!["Ask NetworkManager to disable the Wi-Fi radio".into()],
+            command: "nmcli radio wifi off".into(),
+            reversible: "Undo restores Wi-Fi off.".into(),
+            change: Change::Toggle(Toggle::Wifi, true),
+        };
+        let mut runner = FakeRunner::default();
+        let (outcome, inverse) = execute_and_apply(
+            &mut state,
+            &forged,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
+        assert!(
+            runner.calls.is_empty(),
+            "spoofed plan executed: {:?}",
+            runner.calls
+        );
+        assert!(!state.wifi);
+        assert!(inverse.is_none());
+        assert!(!outcome.hardware_changed());
+    }
+
+    #[test]
+    fn proof8_readback_ambiguous_evidence_never_verifies() {
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes\nPowered: no"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::PowerProfile(PowerProfile::Balanced),
+                "powerprofilesctl",
+                "balanced\ngarbage"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "garbage / 50%"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Muted(true), "wpctl", "Volume: 0.50 [MUTED] extra"),
+            None
+        );
+        // Clean evidence still verifies.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes"
+            ),
+            Some(true)
+        );
+    }
     use super::*;
     use crate::model::{PowerProfile, QuickState};
 

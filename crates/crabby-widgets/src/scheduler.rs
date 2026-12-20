@@ -122,9 +122,19 @@ impl RefreshScheduler {
     /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
         let old = std::mem::take(&mut self.entries);
+        // Forged boards bypass Board::add: cap and dedupe
+        // (first id wins) so sync stays linear-ish and due()
+        // never returns an id twice.
+        let mut seen: Vec<u64> = Vec::new();
         self.entries = board
             .widgets
             .iter()
+            .filter(|w| {
+                let first = !seen.contains(&w.id);
+                seen.push(w.id);
+                first
+            })
+            .take(crate::model::MAX_WIDGETS)
             .map(|w| {
                 old.iter()
                     .find(|e| e.widget_id == w.id && e.kind == w.kind)
@@ -302,6 +312,21 @@ impl RefreshScheduler {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_sync_board_caps_and_dedupes_forged_board() {
+        let board = Board {
+            widgets: (0..100)
+                .map(|_| crate::model::WidgetInstance::new(1, WidgetKind::Weather))
+                .collect(),
+            next_id: 2,
+        };
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let due = sched.due(1_700_000_000);
+        assert_eq!(due.iter().filter(|id| **id == 1).count(), 1, "{due:?}");
+        assert!(sched.entries.len() <= crate::model::MAX_WIDGETS);
+    }
     use super::*;
     use crate::model::Board;
 

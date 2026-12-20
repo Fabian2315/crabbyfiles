@@ -49,7 +49,7 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
         || matches!(
             c,
             '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
+                | '\u{2060}'..='\u{206f}' | '\u{00ad}' | '\u{034f}'
                 | '\u{180e}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
                 | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
                 | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
@@ -1306,6 +1306,11 @@ pub fn send_transport(session: &MediaSession, action: TransportAction) -> Result
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_media_spoof_range_covers_deprecated_format() {
+        assert_eq!(sanitize_media_text("So\u{206a}ng\u{206f}", 200), "Song");
+    }
     use super::*;
 
     fn dict(entries: Vec<(&str, Value)>) -> Value {

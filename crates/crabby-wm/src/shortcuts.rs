@@ -50,11 +50,12 @@ impl Chord {
     /// "Win"/"Meta"/"Cmd" are accepted aliases for Super.
     pub fn parse(s: &str) -> Result<Chord, String> {
         let mut chord = Chord::new("");
-        let parts: Vec<&str> = s
-            .split('+')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect();
+        // Empty parts are malformed (`Super++`, `Alt+`), not
+        // silently dropped into a different chord.
+        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err("chord has an empty part".into());
+        }
         if parts.is_empty() {
             return Err("empty chord".into());
         }
@@ -68,7 +69,7 @@ impl Chord {
             }
         }
         chord.key = canonical_key(parts[parts.len() - 1]);
-        if chord.key.is_empty() {
+        if chord.key.is_empty() || is_modifier_name(&chord.key) {
             return Err("chord has no key".into());
         }
         Ok(chord)
@@ -90,6 +91,28 @@ impl Chord {
         }
         out.push_str(&self.key);
         out
+    }
+}
+
+fn is_modifier_name(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
+    )
+}
+
+impl Chord {
+    /// Canonical form for registry comparisons: a forged
+    /// struct literal (`key: "tab"`) is the same physical
+    /// chord as `Chord::alt("Tab")` and must conflict.
+    fn canonical(&self) -> Chord {
+        Chord {
+            key: canonical_key(&self.key),
+            ..*self
+        }
+    }
+    fn is_valid(&self) -> bool {
+        !self.key.trim().is_empty() && !is_modifier_name(&self.key)
     }
 }
 
@@ -172,7 +195,11 @@ impl ShortcutRegistry {
     /// Register, refusing a chord that is already bound (the
     /// existing binding is named in the error).
     pub fn register(&mut self, chord: Chord, action: WmAction) -> Result<(), String> {
-        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| *c == chord) {
+        let chord = chord.canonical();
+        if !chord.is_valid() {
+            return Err(format!("invalid chord {:?}", chord.format()));
+        }
+        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| c.canonical() == chord) {
             return Err(format!(
                 "{} is already bound to {:?}",
                 chord.format(),
@@ -185,20 +212,23 @@ impl ShortcutRegistry {
 
     /// Rebind: replace any existing binding for the chord.
     pub fn rebind(&mut self, chord: Chord, action: WmAction) {
-        self.entries.retain(|(c, _)| *c != chord);
+        let chord = chord.canonical();
+        self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.push((chord, action));
     }
 
     pub fn unregister(&mut self, chord: &Chord) -> bool {
+        let chord = chord.canonical();
         let before = self.entries.len();
-        self.entries.retain(|(c, _)| c != chord);
+        self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.len() != before
     }
 
     pub fn lookup(&self, chord: &Chord) -> Option<&WmAction> {
+        let chord = chord.canonical();
         self.entries
             .iter()
-            .find(|(c, _)| c == chord)
+            .find(|(c, _)| c.canonical() == chord)
             .map(|(_, a)| a)
     }
 
@@ -282,6 +312,27 @@ impl ShortcutRegistry {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_noncanonical_chord_conflict_and_modifier_key_refused() {
+        let mut r = ShortcutRegistry::new();
+        let forged = Chord {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            sup: false,
+            key: "tab".into(),
+        };
+        r.register(forged, WmAction::AltTabNext).unwrap();
+        assert!(r.register(Chord::alt("Tab"), WmAction::AltTabPrev).is_err());
+        assert_eq!(
+            r.lookup(&Chord::alt("TAB")).map(|a| format!("{a:?}")),
+            Some("AltTabNext".into())
+        );
+        assert!(Chord::parse("Super++").is_err());
+        assert!(Chord::parse("Alt+").is_err());
+        assert!(Chord::parse("Super").is_err());
+    }
     use super::*;
 
     #[test]

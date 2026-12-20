@@ -390,7 +390,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let name = sanitize_display_text(&unesc(parts[2]), MAX_WORKSPACE_NAME_CHARS);
+                let raw_name = unesc(parts[2]);
+                let name = sanitize_display_text(&raw_name, MAX_WORKSPACE_NAME_CHARS);
+                if name != raw_name || name.is_empty() {
+                    report.clamped_values += 1;
+                }
                 wm.workspaces.push(Workspace {
                     id,
                     name: if name.is_empty() {
@@ -421,7 +425,20 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let name = sanitize_display_text(&unesc(parts[2]), MAX_MONITOR_NAME_CHARS);
+                let raw_name = unesc(parts[2]);
+                let name = sanitize_display_text(&raw_name, MAX_MONITOR_NAME_CHARS);
+                if name != raw_name || name.is_empty() {
+                    report.clamped_values += 1;
+                }
+                if rect.sanitized() != rect || work.sanitized() != work {
+                    report.clamped_values += 1;
+                }
+                if scale.clamp(250, 4000) != scale {
+                    report.clamped_values += 1;
+                }
+                if !matches!(parts[12], "0" | "1") {
+                    report.clamped_values += 1;
+                }
                 wm.monitors.push(Monitor {
                     id,
                     name: if name.is_empty() {
@@ -473,10 +490,33 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
+                let raw_title = unesc(parts[2]);
+                let raw_app = unesc(parts[3]);
+                let title = sanitize_display_text(&raw_title, MAX_TITLE_CHARS);
+                let app = sanitize_display_text(&raw_app, MAX_APP_CHARS);
+                if title != raw_title || app != raw_app {
+                    report.clamped_values += 1;
+                }
+                if rect.sanitized() != rect || restore.sanitized() != restore {
+                    report.clamped_values += 1;
+                }
+                if min_w.clamp(0, MAX_COORDINATE) != min_w
+                    || min_h.clamp(0, MAX_COORDINATE) != min_h
+                {
+                    report.clamped_values += 1;
+                }
+                if prev == WindowState::Minimized {
+                    report.clamped_values += 1;
+                }
+                for b in [parts[19], parts[20], parts[21]] {
+                    if !matches!(b, "0" | "1") {
+                        report.clamped_values += 1;
+                    }
+                }
                 wm.windows.push(Window {
                     id,
-                    title: sanitize_display_text(&unesc(parts[2]), MAX_TITLE_CHARS),
-                    app: sanitize_display_text(&unesc(parts[3]), MAX_APP_CHARS),
+                    title,
+                    app,
                     workspace: ws,
                     monitor: mon,
                     state,
@@ -833,6 +873,22 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_restore_report_counts_clamps_sanitise_and_bool_repairs() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\n\
+             workspace\t10\tCode\u{202e}\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t99999\tyes\t10\n\
+             window\t30\tTerm\u{202e}\txterm\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t-5\t0\t0\t0\tyes\n\
+             focused\t30\n\
+             mru\t30\n\
+             z\t30\n"
+        );
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(!report.is_clean(), "repaired restore claimed clean");
+        assert!(report.clamped_values >= 4, "{report:?}");
+    }
     use super::*;
     use crate::model::demo_wm;
 

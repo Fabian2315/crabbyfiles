@@ -486,7 +486,7 @@ fn discover_sessions_capped(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
+            if !meta.is_file() {
                 continue;
             }
             #[cfg(unix)]
@@ -496,7 +496,16 @@ fn discover_sessions_capped(
                     continue;
                 }
             }
+            // A trusted regular file claims its id even when
+            // oversize/unreadable: padding a Hidden=true file
+            // past the cap must not resurrect the
+            // lower-priority duplicate it masks.
+            if meta.len() > MAX_DESKTOP_BYTES {
+                seen_ids.insert(id.to_string());
+                continue;
+            }
             let Ok(content) = read_bounded(&path, MAX_DESKTOP_BYTES) else {
+                seen_ids.insert(id.to_string());
                 continue;
             };
             if let Some(session) =
@@ -536,6 +545,28 @@ pub fn discover_sessions() -> (Vec<DesktopSession>, String) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_oversize_hidden_session_still_masks_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-mask8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        let mut hidden = String::from("[Desktop Entry]\nName=Foo\nExec=foo\nHidden=true\n#");
+        hidden.push_str(&"x".repeat((MAX_DESKTOP_BYTES as usize) + 10));
+        std::fs::write(high.join("foo.desktop"), hidden).unwrap();
+        std::fs::write(
+            low.join("foo.desktop"),
+            "[Desktop Entry]\nName=Foo\nExec=foo\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(high, SessionKind::Wayland), (low, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "{sessions:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use super::*;
 
     const PASSWD: &str = "\

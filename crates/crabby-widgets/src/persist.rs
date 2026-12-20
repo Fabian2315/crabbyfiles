@@ -570,7 +570,7 @@ fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfi
             cfg.todos = parsed;
         }
     }
-    Ok(cfg.sanitised())
+    Ok(cfg.sanitised_for_kind(kind))
 }
 
 pub fn deserialize_board(text: &str) -> Result<Board, String> {
@@ -656,7 +656,35 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
     Ok(board)
 }
 
+/// Refuse when any existing ancestor component is a
+/// symlink: checking only the final component lets a
+/// planted `linkdir -> /victim` redirect save/load.
+fn refuse_symlinked_parent(path: &Path, what: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = path.components().collect();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        if *comp == std::path::Component::ParentDir {
+            return Err(format!(
+                "refusing to {what} {}: parent-directory component",
+                path.display()
+            ));
+        }
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to {what} {}: parent {} is a symlink",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
+    refuse_symlinked_parent(path, what)?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
             "refusing to {what} {}: it is a symlink",
@@ -881,6 +909,26 @@ pub fn load_board_or_recover(path: &Path, now_unix: i64) -> BoardLoad {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn proof8_board_store_refuses_symlinked_parent() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-widgets-link8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("victim.json"), "sentinel").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("linkdir")).unwrap();
+        let board = Board::starter();
+        assert!(save_board(&board, &base.join("linkdir/victim.json")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(real.join("victim.json")).unwrap(),
+            "sentinel"
+        );
+        assert!(load_board(&base.join("linkdir/victim.json")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use super::*;
     use crate::model::Board;
 
