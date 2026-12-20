@@ -79,6 +79,7 @@ pub mod proof4;
 pub mod proof5;
 pub mod proof6;
 pub mod proof7;
+pub mod proof8;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -92,7 +93,8 @@ pub use agent::{
     ImageSummary, MetadataReport, StripOutcome, ViewState,
 };
 pub use analysis::{
-    analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
+    analyze, duplicate_groups, duplicate_groups_checked, hamming, similarity_label, ImageAnalysis,
+    PaletteColor,
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use color::{apply_color_profile, color_info, ColorInfo, Conversion};

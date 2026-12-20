@@ -193,8 +193,16 @@ pub(crate) fn normalized_path(path: &std::path::Path) -> PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+                // Lexical: ".." cancels a normal component
+                // only — never a previous ".." (../.. merged
+                // with .) and never the root (/.. is /).
+                let last = out.components().next_back();
+                match last {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir) => {}
+                    _ => out.push(".."),
                 }
             }
             other => out.push(other.as_os_str()),
@@ -245,6 +253,23 @@ impl PhotoLibrary {
         photo.id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         photo.rating = photo.rating.min(5);
+        // Forged tags past the sidecar cap / duplicated /
+        // control-laden were kept raw and silently truncated
+        // by the next save; normalize like add_tag does.
+        let mut seen_tags: std::collections::HashSet<String> = Default::default();
+        photo.tags = photo
+            .tags
+            .iter()
+            .map(|t| {
+                t.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>()
+            })
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.to_ascii_lowercase()))
+            .take(MAX_PHOTO_TAGS)
+            .collect();
         let id = photo.id;
         self.path_index
             .insert(normalized_path(&photo.path), self.photos.len());
@@ -549,6 +574,17 @@ impl PhotoLibrary {
             let mut new_albums = 0usize;
             for record in &records {
                 if let SidecarRecord::Album { name, members } = record {
+                    // A reserved/dynamic-colliding album name
+                    // (that is not already a user album) was
+                    // silently dropped with Ok and erased by
+                    // the next save.
+                    let already_user = self
+                        .user_albums
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case(name));
+                    if !already_user && self.album_name_reserved(name) {
+                        return Err("library sidecar: album name is reserved; not applied".into());
+                    }
                     if album_names.insert(name.to_ascii_lowercase()) {
                         new_albums += 1;
                     }
@@ -599,7 +635,7 @@ impl PhotoLibrary {
                     rating,
                     tags,
                 } => {
-                    if let Some(&idx) = by_path.get(&path) {
+                    if let Some(&idx) = by_path.get(&normalized_path(&path)) {
                         let photo = &mut self.photos[idx];
                         photo.favorite = favorite;
                         photo.rating = rating;
@@ -608,6 +644,10 @@ impl PhotoLibrary {
                     }
                 }
                 SidecarRecord::Album { name, members } => {
+                    // Reserved/dynamic-colliding names were
+                    // silently dropped with Ok and erased by
+                    // the next save; refuse the whole sidecar
+                    // in preflight instead (see below).
                     self.create_album(&name);
                     let member_ids: Vec<u64> = members
                         .iter()
@@ -778,16 +818,41 @@ impl PhotoLibrary {
         albums
     }
 
+    /// Names a user album may not take: the static smart
+    /// albums plus every current folder/month album name —
+    /// a user "Coast" beside folder "Coast" made name
+    /// lookup ambiguous exactly like a user "Favorites".
+    fn album_name_reserved(&self, name: &str) -> bool {
+        if ["All Photos", "Favorites", "Top Rated", "Undated"]
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        self.photos.iter().any(|p| {
+            let folder = p
+                .path
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            if folder.is_some_and(|f| f.eq_ignore_ascii_case(name)) {
+                return true;
+            }
+            if p.taken_secs != 0 {
+                let (year, month) = year_month(p.taken_secs);
+                if format!("{} {}", month_name(month), year).eq_ignore_ascii_case(name) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     /// Create a user album; duplicate names (case-insensitive) are
     /// rejected so the Albums surface stays unambiguous.
     pub fn create_album(&mut self, name: &str) -> bool {
         let name = name.trim();
-        // Smart-album names are reserved: a user album also
-        // called "Favorites" made the Albums surface (and
-        // any name-based lookup) ambiguous.
-        let reserved = ["All Photos", "Favorites", "Top Rated", "Undated"]
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(name));
+        let reserved = self.album_name_reserved(name);
         if name.is_empty()
             || reserved
             || name.chars().count() > 128

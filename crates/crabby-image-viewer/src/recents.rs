@@ -32,7 +32,10 @@ impl Recents {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
         let mut written: Vec<&PathBuf> = Vec::new();
-        for p in self.paths.iter().take(MAX_RECENTS) {
+        for p in self.paths.iter() {
+            if written.len() >= MAX_RECENTS {
+                break;
+            }
             // Skip what the loader would drop or dedupe
             // (empty/duplicate paths) so the persisted list
             // matches the in-memory one, and stay inside the
@@ -94,8 +97,11 @@ impl Recents {
             }
             out.push('\n');
             if out.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+                // Skip this entry, not every later valid
+                // recent: one forged huge path dropped the
+                // rest of the list while save reported Ok.
                 out.truncate(mark);
-                break;
+                continue;
             }
             written.push(p);
         }
