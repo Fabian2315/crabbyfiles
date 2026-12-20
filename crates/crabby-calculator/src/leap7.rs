@@ -85,16 +85,21 @@ impl Quaternion {
         if !fin(angle_rad) || !axis.iter().all(|v| fin(*v)) {
             return None;
         }
-        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-        if n == 0.0 || !fin(n) {
+        // Scale the axis first: its squared norm over/
+        // underflows at 1e200 / 1e-200 though the unit axis
+        // is perfectly representable.
+        let scale = axis.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 {
             return None;
         }
+        let unit = [axis[0] / scale, axis[1] / scale, axis[2] / scale];
+        let n = (unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]).sqrt();
         let s = (angle_rad / 2.0).sin() / n;
         Self::new(
             (angle_rad / 2.0).cos(),
-            axis[0] * s,
-            axis[1] * s,
-            axis[2] * s,
+            unit[0] * s,
+            unit[1] * s,
+            unit[2] * s,
         )
     }
 
@@ -185,24 +190,62 @@ impl Quaternion {
     }
 
     pub fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
+        // Scaled: norm_sq over/underflows at extreme scale
+        // though the norm itself is representable.
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
+            return scale;
+        }
+        scale
+            * ((self.w / scale).powi(2)
+                + (self.x / scale).powi(2)
+                + (self.y / scale).powi(2)
+                + (self.z / scale).powi(2))
+            .sqrt()
     }
 
     pub fn normalized(self) -> Option<Self> {
-        let n = self.norm();
-        if n == 0.0 || !fin(n) {
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
             return None;
         }
-        self.scale(1.0 / n)
+        let unit = Self {
+            w: self.w / scale,
+            x: self.x / scale,
+            y: self.y / scale,
+            z: self.z / scale,
+        };
+        let n = unit.norm();
+        unit.scale(1.0 / n)
     }
 
     /// Multiplicative inverse `conj(q) / |q|²`.
     pub fn inverse(self) -> Option<Self> {
-        let ns = self.norm_sq();
-        if ns == 0.0 || !fin(ns) {
+        // conj(unit) / |q|, formed without |q|^2 (which
+        // over/underflows at extreme scale).
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
             return None;
         }
-        self.conjugate().scale(1.0 / ns)
+        let unit = Self {
+            w: self.w / scale,
+            x: self.x / scale,
+            y: self.y / scale,
+            z: self.z / scale,
+        };
+        let n = unit.norm();
+        // conj(q)/|q|^2 = conj(unit) / (scale * n^2); divide
+        // stepwise so no intermediate over/underflows.
+        unit.conjugate()
+            .scale(1.0 / n)?
+            .scale(1.0 / n)?
+            .scale(1.0 / scale)
     }
 
     pub fn dot(self, o: Self) -> f64 {
@@ -436,9 +479,13 @@ impl Dual {
         if o.v == 0.0 {
             return None;
         }
+        // Quotient-rule form without o.v^2, which overflows
+        // (silently zeroing the derivative) at 1e200 and
+        // underflows to a refusal at 1e-200.
+        let v = self.v / o.v;
         Self {
-            v: self.v / o.v,
-            d: (self.d * o.v - self.v * o.d) / (o.v * o.v),
+            v,
+            d: (self.d - v * o.d) / o.v,
         }
         .ok()
     }
@@ -778,6 +825,15 @@ pub fn mod_pow(base: u64, mut exp: u64, m: u64) -> Option<u64> {
         exp >>= 1;
     }
     Some(result as u64)
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 fn gcd_i128(a: i128, b: i128) -> i128 {
@@ -1655,11 +1711,14 @@ impl TriangularFuzzy {
         if self.b >= o.b {
             return 1.0;
         }
-        let denom = (o.b - o.a) + (self.c - self.b);
+        // Halve before differencing: endpoint differences
+        // overflow at opposite extremes and the ratio was
+        // inf/inf = NaN handed back as the answer.
+        let denom = (o.b / 2.0 - o.a / 2.0) + (self.c / 2.0 - self.b / 2.0);
         if denom <= 0.0 {
             return 0.0;
         }
-        ((self.c - o.a) / denom).clamp(0.0, 1.0)
+        ((self.c / 2.0 - o.a / 2.0) / denom).clamp(0.0, 1.0)
     }
 }
 
@@ -1716,8 +1775,21 @@ impl TrapezoidalFuzzy {
 
     /// Exact centroid of the trapezoid membership polygon.
     pub fn centroid(self) -> f64 {
-        // Polygon (a,0) (b,1) (c,1) (d,0); shoelace centroid.
-        let pts = [(self.a, 0.0), (self.b, 1.0), (self.c, 1.0), (self.d, 0.0)];
+        // Polygon (a,0) (b,1) (c,1) (d,0); shoelace centroid,
+        // scaled by the largest endpoint: unscaled cross
+        // terms overflow to inf - inf = NaN at 1e308.
+        let scale = [self.a, self.b, self.c, self.d]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 {
+            return 0.0;
+        }
+        let pts = [
+            (self.a / scale, 0.0),
+            (self.b / scale, 1.0),
+            (self.c / scale, 1.0),
+            (self.d / scale, 0.0),
+        ];
         let mut area2 = 0.0;
         let mut cx = 0.0;
         for i in 0..4 {
@@ -1731,7 +1803,7 @@ impl TrapezoidalFuzzy {
             // Degenerate (crisp) trapezoid.
             return self.b;
         }
-        cx / (3.0 * area2)
+        cx / (3.0 * area2) * scale
     }
 }
 
@@ -1821,7 +1893,19 @@ pub fn catalan_number(n: u32) -> Option<u128> {
     // stay integral: C(i) = C(i-1) * 2(2i-1) / (i+1).
     let mut c: u128 = 1;
     for i in 1..=n {
-        c = c.checked_mul(2 * (2 * i as u128 - 1))? / (i as u128 + 1);
+        // Divide out gcd factors before multiplying: the
+        // raw product overflows at n = 69 although C(69)
+        // itself fits in u128.
+        let mut num = 2 * (2 * i as u128 - 1);
+        let mut den = i as u128 + 1;
+        let g = gcd_u128(num, den);
+        num /= g;
+        den /= g;
+        let g = gcd_u128(c, den);
+        c /= g;
+        den /= g;
+        debug_assert_eq!(den, 1);
+        c = c.checked_mul(num)?;
     }
     Some(c)
 }
@@ -1875,15 +1959,21 @@ pub fn eulerian_number(n: u32, m: u32) -> Option<u128> {
     if m >= n {
         return None;
     }
+    // Symmetry A(n, m) = A(n, n-1-m), then prune the DP to
+    // columns that can still reach m: the full row's middle
+    // entries overflow around n = 35 even when the asked-for
+    // edge entry is 1.
+    let m = m.min(n - 1 - m);
     let mut row = vec![1u128]; // n = 1
     for i in 2..=n {
-        let mut next = vec![0u128; i as usize];
-        for j in 0..i as usize {
+        let hi = (i - 1).min(m) as usize;
+        let mut next = vec![0u128; hi + 1];
+        for j in 0..=hi {
             let mut v = 0u128;
             if j < row.len() {
                 v = v.checked_add((j as u128 + 1).checked_mul(row[j])?)?;
             }
-            if j > 0 {
+            if j > 0 && j - 1 < row.len() {
                 v = v.checked_add((i as u128 - j as u128).checked_mul(row[j - 1])?)?;
             }
             next[j] = v;
