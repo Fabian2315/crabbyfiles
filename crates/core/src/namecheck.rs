@@ -305,13 +305,13 @@ pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
             format!("file{cleaned}")
         };
     }
+    // Match audit_name's first-dot stem, including compound extensions.
+    let stem_end = cleaned.find('.').unwrap_or(cleaned.len());
+    if is_reserved_stem(cleaned[..stem_end].trim_end_matches(['.', ' '])) {
+        cleaned.insert(stem_end, '_');
+    }
     let (stem, ext) = split_extension(&cleaned);
-    let stem = if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
-        format!("{stem}_")
-    } else {
-        stem.to_string()
-    };
-    let base = truncate_component(&stem, ext);
+    let base = truncate_component(stem, ext);
     if !taken(&base) {
         return base;
     }
@@ -501,6 +501,18 @@ mod tests {
 
     fn tags(name: &str) -> Vec<&'static str> {
         audit_name(name).iter().map(|k| k.tag()).collect()
+    }
+
+    #[test]
+    fn suggestion_with_multiple_extensions_is_safe() {
+        let input = "CON.a.b";
+        let suggestion = suggest_safe_name(input, &|_| false);
+        assert_eq!(suggestion, "CON_.a.b", "input={input:?}");
+        let issues = audit_name(&suggestion);
+        assert!(
+            issues.is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+        );
     }
 
     #[test]

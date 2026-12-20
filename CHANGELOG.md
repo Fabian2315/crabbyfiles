@@ -7,6 +7,12 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: reserved names with compound extensions (2026-12-20, #754)
+- **Safe-name suggestions check the first-dot stem**: `CON.a.b`
+  now becomes `CON_.a.b`, matching the filename audit's reserved
+  device rule. Keep last-dot extension handling for truncation;
+  cover the mismatch with a named regression test.
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
