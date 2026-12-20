@@ -40,6 +40,7 @@
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::{
     blend_over, hsv_to_argb, rgb_to_hsv, sanitize_gamma, sanitize_levels,
     sanitize_posterize_levels, Canvas, SelectionTransform,
@@ -1635,9 +1636,7 @@ const MAX_LAYER_NAME_BYTES: usize = 256;
 pub fn sanitize_layer_name(name: &str) -> String {
     let mut out = String::new();
     for ch in name.chars() {
-        if ch.is_control()
-            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
+        if ch.is_control() || is_invisible_name_char(ch) {
             continue;
         }
         if out.len() + ch.len_utf8() > MAX_LAYER_NAME_BYTES {

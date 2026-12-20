@@ -31,6 +31,7 @@
 //! allocation, non-finite samples refused or sanitised to the
 //! domain, pixel counts capped, no panics.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
 
@@ -429,7 +430,7 @@ impl Lut3d {
         if let Some(title) = &self.title {
             let clean: String = title
                 .chars()
-                .filter(|c| !c.is_control() && *c != '"')
+                .filter(|c| !c.is_control() && !is_invisible_name_char(*c) && *c != '"')
                 .take(MAX_LUT_TITLE_CHARS)
                 .collect();
             out.push_str(&format!("TITLE \"{clean}\"\n"));
@@ -524,7 +525,7 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 let rest = line[head.len()..].trim().trim_matches('"');
                 title = Some(
                     rest.chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
                         .take(MAX_LUT_TITLE_CHARS)
                         .collect(),
                 );

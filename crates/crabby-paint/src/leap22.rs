@@ -56,6 +56,7 @@
 //! on sizes is checked or saturating, seeds are explicit and
 //! deterministic, pure std, no network.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
 
@@ -1217,7 +1218,11 @@ impl Pigment {
         if k.iter().chain(s.iter()).all(|v| *v == 0.0) {
             return None;
         }
-        let clean: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+        let clean: String = name
+            .chars()
+            .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
+            .take(48)
+            .collect();
         Some(Self {
             name: if clean.trim().is_empty() {
                 "pigment".to_string()

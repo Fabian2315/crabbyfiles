@@ -15,6 +15,7 @@
 //! the texture, it does not squash the stamp into an ellipse);
 //! hue jitter goes through HSV, so greys stay grey.
 
+use crate::canonical::{is_invisible_name_char, parse_canonical_f32, parse_canonical_u64};
 use crate::canvas::{blend_over, clamp_or, hsv_to_argb, rgb_to_hsv, Canvas};
 
 /// Largest brush radius (pixels) a preset may carry.
@@ -340,17 +341,12 @@ impl BrushPreset {
                 .split_once('=')
                 .ok_or_else(|| format!("line {}: expected key=value", i + 1))?;
             let (key, value) = (key.trim(), value.trim());
+            // Canonical spelling only (proof round 9):
+            // `+5`, `05`, `5.`, `.5`, `5e0`, `-0`, `NaN`
+            // and `inf` are spellings `to_text` never
+            // emits; refuse instead of reinterpreting.
             let num = |v: &str| -> Result<f32, String> {
-                let parsed = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("line {}: bad number {v:?}", i + 1))?;
-                if parsed.is_finite() {
-                    Ok(parsed)
-                } else {
-                    // NaN/inf parse as floats in Rust; refuse
-                    // instead of silently substituting defaults.
-                    Err(format!("line {}: non-finite number {v:?}", i + 1))
-                }
+                parse_canonical_f32(v).ok_or_else(|| format!("line {}: bad number {v:?}", i + 1))
             };
             // Duplicate known keys refuse instead of silently
             // taking the last value (a preset could display
@@ -396,9 +392,8 @@ impl BrushPreset {
                 "texture_scale" => p.texture_scale = num(value)?,
                 "texture_strength" => p.texture_strength = num(value)?,
                 "seed" => {
-                    p.seed = value
-                        .parse::<u64>()
-                        .map_err(|_| format!("line {}: bad seed {value:?}", i + 1))?
+                    p.seed = parse_canonical_u64(value)
+                        .ok_or_else(|| format!("line {}: bad seed {value:?}", i + 1))?
                 }
                 _ => {} // unknown key: ignore for forward compat
             }
@@ -415,7 +410,7 @@ pub fn sanitize_preset_name(name: &str) -> String {
         // '#' starts a comment in the preset text format, so
         // it cannot survive a round-trip; drop it here rather
         // than truncating the name at parse time.
-        .filter(|c| !c.is_control() && *c != '#')
+        .filter(|c| !c.is_control() && !is_invisible_name_char(*c) && *c != '#')
         .take(MAX_PRESET_NAME_CHARS)
         .collect();
     let trimmed = cleaned.trim();

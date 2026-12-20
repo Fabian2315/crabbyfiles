@@ -85,6 +85,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_paint::canonical::{
+    is_format_control, is_invisible_name_char, parse_canonical_bool, parse_canonical_f32,
+    parse_canonical_hex_color, parse_canonical_u64,
+};
 use crabby_paint::canvas::{
     decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas, SelectionTransform,
 };
@@ -454,14 +458,7 @@ fn status_safe(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
         .filter(|c| {
-            !c.is_control()
-                && !matches!(c,
-                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}')
+            !c.is_control() && !is_invisible_name_char(*c) && !matches!(c, '\u{200c}' | '\u{200d}')
         })
         .take(max_chars)
         .collect();
@@ -1227,7 +1224,7 @@ impl App {
             // Typed text searches the family list.
             let mut query = self.font_picker.query.clone();
             for c in s.chars() {
-                if !c.is_control() && query.chars().count() < 48 {
+                if !c.is_control() && !is_format_control(c) && query.chars().count() < 48 {
                     query.push(c);
                 }
             }
@@ -1236,13 +1233,13 @@ impl App {
             entry.commit_text(s);
         } else if self.focus_rename {
             for c in s.chars() {
-                if !c.is_control() && self.rename_text.len() < 256 {
+                if !c.is_control() && !is_invisible_name_char(c) && self.rename_text.len() < 256 {
                     self.rename_text.push(c);
                 }
             }
         } else if self.focus_path {
             for c in s.chars() {
-                if !c.is_control() && self.path.len() < 240 {
+                if !c.is_control() && !is_format_control(c) && self.path.len() < 240 {
                     self.path.push(c);
                 }
             }
@@ -6726,11 +6723,12 @@ fn encode_settings_full(st: &Settings) -> String {
 
 fn decode_settings_full(text: &str) -> Settings {
     let mut st = Settings::default();
-    let f32_in = |v: &str, lo: f32, hi: f32| {
-        v.parse::<f32>()
-            .ok()
-            .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
-    };
+    // Canonical spelling only (proof round 9): settings
+    // is Paint's own format, so `+1`/`01`/`1e1`/`-0`/`2`/
+    // short or upper-case hex are dropped, never
+    // reinterpreted as the value they resemble.
+    let f32_in =
+        |v: &str, lo: f32, hi: f32| parse_canonical_f32(v).filter(|x| *x >= lo && *x <= hi);
     for line in text.lines() {
         let Some((key, raw)) = line.split_once('\t') else {
             continue;
@@ -6741,30 +6739,38 @@ fn decode_settings_full(text: &str) -> Settings {
                 let family = value.trim().to_string();
                 if !family.is_empty()
                     && family.chars().count() <= 256
-                    && !family.chars().any(|c| c.is_control())
+                    && !family
+                        .chars()
+                        .any(|c| c.is_control() || is_invisible_name_char(c))
                 {
                     st.family = Some(family);
                 }
             }
-            "tool" => st.tool = value.parse().ok().filter(|i| *i < TOOLS.len()),
-            "color" => st.color = u32::from_str_radix(&value, 16).ok(),
-            "color2" => st.color2 = u32::from_str_radix(&value, 16).ok(),
+            "tool" => {
+                st.tool = parse_canonical_u64(&value)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| *i < TOOLS.len())
+            }
+            "color" => st.color = parse_canonical_hex_color(&value),
+            "color2" => st.color2 = parse_canonical_hex_color(&value),
             "brush-radius" => st.brush_radius = f32_in(&value, 1.0, 48.0),
-            "soft-brush" => st.soft_brush = value.parse::<u8>().ok().map(|v| v != 0),
-            "fill-shapes" => st.fill_shapes = value.parse::<u8>().ok().map(|v| v != 0),
-            "gradient-radial" => st.gradient_radial = value.parse::<u8>().ok().map(|v| v != 0),
+            "soft-brush" => st.soft_brush = parse_canonical_bool(&value),
+            "fill-shapes" => st.fill_shapes = parse_canonical_bool(&value),
+            "gradient-radial" => st.gradient_radial = parse_canonical_bool(&value),
             "dyn-opacity" => st.dynamics_opacity = f32_in(&value, 0.05, 1.0),
             "dyn-velocity" => st.velocity_thinning = f32_in(&value, 0.0, 1.0),
             "dyn-taper-in" => st.taper_in = f32_in(&value, 0.0, 0.5),
             "dyn-taper-out" => st.taper_out = f32_in(&value, 0.0, 0.5),
             "dyn-spacing" => st.spacing = f32_in(&value, 0.05, 1.0),
             "stabilizer" => st.stabilizer = f32_in(&value, 0.0, 0.95),
-            "fill-tolerance" => st.fill_tolerance = value.parse().ok(),
+            "fill-tolerance" => {
+                st.fill_tolerance = parse_canonical_u64(&value).and_then(|v| u8::try_from(v).ok())
+            }
             "gradient-angle" => st.gradient_angle = f32_in(&value, -360.0, 360.0),
             "text-size" => st.text_size = f32_in(&value, 12.0, 96.0),
-            "text-bold" => st.text_bold = value.parse::<u8>().ok().map(|v| v != 0),
+            "text-bold" => st.text_bold = parse_canonical_bool(&value),
             "recent-color" => {
-                if let Ok(c) = u32::from_str_radix(&value, 16) {
+                if let Some(c) = parse_canonical_hex_color(&value) {
                     if st.recent_colors.len() < 8 && !st.recent_colors.contains(&c) {
                         st.recent_colors.push(c);
                     }
@@ -6774,7 +6780,7 @@ fn decode_settings_full(text: &str) -> Settings {
                 let path = value.trim().to_string();
                 if !path.is_empty()
                     && path.len() <= 1024
-                    && !path.chars().any(|c| c.is_control())
+                    && !path.chars().any(|c| c.is_control() || is_format_control(c))
                     && st.recent_files.len() < 8
                     && !st.recent_files.contains(&path)
                 {
@@ -8463,6 +8469,55 @@ mod gui_wiring_tests {
             None
         );
         assert_eq!(decode_settings("text-family\tBad\u{7}Name\n"), None);
+    }
+
+    #[test]
+    fn settings_decode_refuses_noncanonical_spellings() {
+        // Proof round 9: settings is Paint's own format;
+        // only spellings the encoder emits decode. Anything
+        // else is dropped, never reinterpreted (`2` is not
+        // `true`, `FF0000` is not an 8-digit colour, `1e1`
+        // is not a radius spelling, format chars in a
+        // family/path refuse the record).
+        let good = decode_settings_full(
+            "tool\t1\ncolor\tffff0000\nsoft-brush\t1\nbrush-radius\t12.5\nfill-tolerance\t7\nrecent-color\tff00ff00\n",
+        );
+        assert_eq!(good.tool, Some(1));
+        assert_eq!(good.color, Some(0xffff_0000));
+        assert_eq!(good.soft_brush, Some(true));
+        assert_eq!(good.brush_radius, Some(12.5));
+        assert_eq!(good.fill_tolerance, Some(7));
+        assert_eq!(good.recent_colors, vec![0xff00_ff00]);
+        for bad in [
+            "tool\t01\n",
+            "tool\t+1\n",
+            "color\tFF0000\n",
+            "color\tffff000\n",
+            "color\t+fff0000\n",
+            "soft-brush\t2\n",
+            "soft-brush\t01\n",
+            "text-bold\t+1\n",
+            "brush-radius\t1e1\n",
+            "brush-radius\t012.5\n",
+            "gradient-angle\t-0\n",
+            "fill-tolerance\t07\n",
+            "recent-color\tFF00FF00\n",
+        ] {
+            let st = decode_settings_full(bad);
+            assert_eq!(st, Settings::default(), "settings accepted {bad:?}");
+        }
+        assert_eq!(
+            decode_settings("text-family\tBad\u{13430}Name\n"),
+            None,
+            "egyptian format char in family"
+        );
+        assert_eq!(
+            decode_settings("text-family\tBad\u{fdd0}Name\n"),
+            None,
+            "noncharacter in family"
+        );
+        let st = decode_settings_full("recent-file\t/tmp/a\u{fff0}b.png\n");
+        assert!(st.recent_files.is_empty(), "format char in recent file");
     }
 
     #[test]

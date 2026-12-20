@@ -34,6 +34,7 @@
 //! the caps. Malformed input is `Err`, skipped elements
 //! are counted in [`SvgDocument::skipped_elements`].
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::{blend_over, Canvas};
 use crate::imaging::is_consistent_canvas;
 use crate::palette::parse_hex_color;
@@ -236,6 +237,37 @@ fn parse_opacity(text: &str) -> Option<f32> {
     }
 }
 
+/// Decode one XML entity body. Outer `None`: not an entity
+/// we decode (stays literal). `Some(None)`: a numeric
+/// reference to a control/format character — consumed and
+/// dropped, so `&#x13430;` cannot smuggle an invisible
+/// character in, nor leak back as literal entity text.
+/// `Some(Some(c))`: the decoded character.
+fn decode_entity(entity: &str) -> Option<Option<char>> {
+    let ch = match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => entity
+            .strip_prefix('#')
+            .and_then(|n| {
+                if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    n.parse::<u32>().ok()
+                }
+            })
+            .and_then(char::from_u32)?,
+    };
+    if ch.is_control() || is_invisible_name_char(ch) {
+        Some(None)
+    } else {
+        Some(Some(ch))
+    }
+}
+
 /// Decode XML entities in an attribute value (`&#114;ed`
 /// is `red`). Unknown entities stay literal, so downstream
 /// parsers refuse/skip them honestly instead of guessing.
@@ -248,31 +280,15 @@ fn unescape_attr(value: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 1..];
-        let decoded = tail.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
-            let entity = &tail[..semi];
-            let ch = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ => entity
-                    .strip_prefix('#')
-                    .and_then(|n| {
-                        if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
-                            u32::from_str_radix(hex, 16).ok()
-                        } else {
-                            n.parse::<u32>().ok()
-                        }
-                    })
-                    .and_then(char::from_u32)
-                    .filter(|c| !c.is_control()),
-            };
-            ch.map(|c| (c, semi))
-        });
+        let decoded = tail
+            .find(';')
+            .filter(|&semi| semi <= 10)
+            .and_then(|semi| decode_entity(&tail[..semi]).map(|ch| (ch, semi)));
         match decoded {
             Some((ch, semi)) => {
-                out.push(ch);
+                if let Some(ch) = ch {
+                    out.push(ch);
+                }
                 rest = &tail[semi + 1..];
             }
             None => {
@@ -867,7 +883,7 @@ fn unescape_xml(text: &str) -> String {
             break;
         }
         if c != '&' {
-            if !c.is_control() {
+            if !c.is_control() && !is_invisible_name_char(c) {
                 out.push(c);
             }
             continue;
@@ -878,27 +894,11 @@ fn unescape_xml(text: &str) -> String {
             continue;
         };
         let entity = &rest[..semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix('#')
-                .and_then(|n| {
-                    if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        n.parse::<u32>().ok()
-                    }
-                })
-                .and_then(char::from_u32)
-                .filter(|c| !c.is_control()),
-        };
-        match decoded {
+        match decode_entity(entity) {
             Some(ch) => {
-                out.push(ch);
+                if let Some(ch) = ch {
+                    out.push(ch);
+                }
                 for _ in 0..=semi {
                     chars.next();
                 }
@@ -1407,7 +1407,7 @@ fn escape_xml(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            c if c.is_control() => out.push(' '),
+            c if c.is_control() || is_invisible_name_char(c) => out.push(' '),
             c => out.push(c),
         }
     }
