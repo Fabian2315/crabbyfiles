@@ -414,29 +414,19 @@ const DEFINITION_KEYWORDS: &[&str] = &[
     "mut",
 ];
 
-fn is_definition_guess(text: &str, start: usize, line_start: usize) -> bool {
-    // The identifier-ish word immediately before, skipping
-    // whitespace and a `mut`/`pub`-style qualifier chain is
-    // overkill; one word back is the honest heuristic, plus
-    // `name:` / `name =` at line start for Python/YAML-ish
-    // assignment definitions.
-    let before = text[..start].trim_end();
-    let prev_word: String = before
-        .chars()
-        .rev()
-        .take(64)
-        .take_while(|c| is_identifier_char(*c))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if DEFINITION_KEYWORDS.contains(&prev_word.as_str()) {
+fn is_definition_guess(text: &str, start: usize, prev_word: &str, line_has_non_ws: bool) -> bool {
+    // The identifier-ish word immediately before, plus
+    // `name =` at line start for Python/YAML-ish assignment
+    // definitions. Both facts come from the caller's
+    // incremental cursor: rescanning the whitespace run
+    // before each reference (trim_end + line-prefix trim)
+    // was quadratic on a space flood with many references.
+    if DEFINITION_KEYWORDS.contains(&prev_word) {
         return true;
     }
     // `pub fn name` — prev word is fn, covered. `let mut name`
     // — prev is mut, covered.
-    let at_line_start = text[line_start..start].trim().is_empty();
-    if at_line_start {
+    if !line_has_non_ws {
         let after = text[start..]
             .trim_start_matches(is_identifier_char)
             .trim_start();
@@ -473,6 +463,12 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
     // recounting newlines/columns over the whole prefix per
     // reference was quadratic.
     let mut cursor = (0usize, 0usize, 0usize, 0usize);
+    // Definition-guess facts maintained by the same cursor:
+    // whether the current line has non-whitespace before the
+    // cursor, and the last completed identifier word.
+    let mut line_has_non_ws = false;
+    let mut last_word = String::new();
+    let mut current_word = String::new();
     while let Some(found) = text[search_from..].find(name) {
         let start = search_from + found;
         let end = start + name.len();
@@ -500,22 +496,33 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
         while cursor.0 < start {
             let ch = text[cursor.0..].chars().next().unwrap_or('\0');
             cursor.0 += ch.len_utf8();
+            if is_identifier_char(ch) {
+                if current_word.len() < 64 {
+                    current_word.push(ch);
+                }
+            } else if !current_word.is_empty() {
+                last_word = std::mem::take(&mut current_word);
+            }
             if ch == '\n' {
                 cursor.1 += 1;
                 cursor.2 = 0;
                 cursor.3 = cursor.0;
+                line_has_non_ws = false;
             } else {
                 cursor.2 += 1;
+                if !ch.is_whitespace() {
+                    line_has_non_ws = true;
+                }
             }
         }
-        let (line, col, line_start) = (cursor.1, cursor.2, cursor.3);
+        let (line, col, _line_start) = (cursor.1, cursor.2, cursor.3);
         report.references.push(Reference {
             range: (start, end),
             line,
             col,
             kind,
             is_definition_guess: kind == ReferenceKind::Code
-                && is_definition_guess(text, start, line_start),
+                && is_definition_guess(text, start, &last_word, line_has_non_ws),
         });
     }
     report
@@ -553,6 +560,9 @@ pub fn prev_reference<'a>(report: &'a ReferenceReport, offset: usize) -> Option<
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameError {
+    InvalidOldName,
+    KeywordOldName,
+    NameCollision,
     InvalidNewName,
     KeywordNewName,
     SameName,
@@ -563,6 +573,9 @@ pub enum RenameError {
 impl std::fmt::Display for RenameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
+            RenameError::InvalidOldName => "old name is not a valid identifier",
+            RenameError::KeywordOldName => "old name is a keyword in this language",
+            RenameError::NameCollision => "new name already exists as an identifier in the text",
             RenameError::InvalidNewName => "new name is not a valid identifier",
             RenameError::KeywordNewName => "new name is a keyword in this language",
             RenameError::SameName => "new name is the same as the old name",
@@ -598,6 +611,16 @@ pub fn rename_preview(
     if old == new {
         return Err(RenameError::SameName);
     }
+    // The old name needs the same validation as the new:
+    // renaming a keyword or a phrase rewrote syntax, not a
+    // symbol. (Searching for a keyword stays legal in
+    // find_references; only rename refuses it.)
+    if lang.keywords().contains(&old) {
+        return Err(RenameError::KeywordOldName);
+    }
+    if !is_valid_identifier(old, lang) {
+        return Err(RenameError::InvalidOldName);
+    }
     if lang.keywords().contains(&new) {
         return Err(RenameError::KeywordNewName);
     }
@@ -615,6 +638,20 @@ pub fn rename_preview(
         .collect();
     if code.is_empty() {
         return Err(RenameError::NoCodeReferences);
+    }
+    // Renaming onto an existing code identifier would create
+    // duplicate/captured bindings; this lexical preview
+    // cannot prove the scopes are disjoint, so refuse.
+    let collision = find_references(text, new, lang);
+    if collision
+        .references
+        .iter()
+        .any(|r| r.kind == ReferenceKind::Code)
+    {
+        return Err(RenameError::NameCollision);
+    }
+    if collision.truncated {
+        return Err(RenameError::TooManyReferences);
     }
     let mut new_text = String::with_capacity(text.len() + code.len() * new.len());
     let mut cursor = 0usize;
@@ -837,5 +874,26 @@ mod tests {
         assert_eq!(r.code_count(), 1);
         let r = find_references("/* ééé count */ count", "count", Language::Rust);
         assert_eq!((r.code_count(), r.comment_count()), (1, 1));
+    }
+    #[test]
+    fn proof8_references_space_flood_and_rename_old_validation() {
+        // Definition guess rescanned the leading-whitespace
+        // run (and trim_end over it) per reference.
+        let text = " ".repeat(2_000_000) + &"count ".repeat(10_000);
+        let report = find_references(&text, "count", Language::Rust);
+        assert_eq!(report.references.len(), 10_000);
+        // Rename validated only the new name: keywords and
+        // phrases as `old` were rewritten, and renaming onto
+        // an existing identifier succeeded.
+        assert!(rename_preview("fn main() {}", "fn", "go", Language::Rust).is_err());
+        assert!(rename_preview("let count = 1;", "let count", "var", Language::Rust).is_err());
+        assert!(rename_preview(
+            "let count = 1; let total = 2; count;",
+            "count",
+            "total",
+            Language::Rust
+        )
+        .is_err());
+        assert!(rename_preview("let count = 1; count;", "count", "total", Language::Rust).is_ok());
     }
 }

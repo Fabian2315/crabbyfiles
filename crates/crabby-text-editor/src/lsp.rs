@@ -1171,10 +1171,12 @@ fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceEdit {
     pub changes: Vec<(String, Vec<TextEdit>)>,
-    /// Document version each `documentChanges` entry was computed
-    /// against, per URI (sorted like `changes`). `None` is the
-    /// spec's "version unknown" (null or absent); URIs that only
-    /// appear in the unversioned `changes` map have no entry.
+    /// Document version the edits for each URI were computed
+    /// against, per URI (sorted like `changes`). `None` means
+    /// unknown: null/absent version, unversioned `changes`
+    /// edits, or a mix — unknown always wins over a known
+    /// version, so a version is only reported when *every*
+    /// edit for the URI was computed against it.
     pub versions: Vec<(String, Option<i64>)>,
 }
 
@@ -1193,9 +1195,8 @@ impl WorkspaceEdit {
     pub fn is_empty(&self) -> bool {
         self.edit_count() == 0
     }
-    /// Version recorded for `uri`: outer `None` = the server gave
-    /// no version information for it at all, inner `None` = it
-    /// explicitly said the version is unknown.
+    /// Version recorded for `uri`: outer `None` = no edits for
+    /// it, inner `None` = version unknown (see `versions`).
     pub fn version_for(&self, uri: &str) -> Option<Option<i64>> {
         self.versions
             .iter()
@@ -1232,6 +1233,10 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
     }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
     let mut versions: Vec<(String, Option<i64>)> = Vec::new();
+    // URIs with edits from the unversioned `changes` map:
+    // their version is unknown no matter what a
+    // documentChanges entry claims.
+    let mut unversioned: Vec<String> = Vec::new();
     let mut total = 0usize;
     let mut total_bytes = 0usize;
     let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
@@ -1277,7 +1282,11 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
             let items = edits
                 .as_array()
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
+            let parsed = parse_text_edit_items(items)?;
+            if !parsed.is_empty() && !unversioned.iter().any(|u| u == uri) {
+                unversioned.push(uri.to_string());
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     if let Some(document_changes) = result.get("documentChanges") {
@@ -1325,28 +1334,43 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
                     ))
                 }
             };
-            match versions.iter_mut().find(|(u, _)| u == uri) {
-                Some((_, existing)) => match (*existing, version) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(format!(
-                            "{what} edits {uri} at two document versions ({a} and {b}); refused"
-                        ))
-                    }
-                    (None, Some(_)) => *existing = version,
-                    _ => {}
-                },
-                None => versions.push((uri.to_string(), version)),
-            }
             let edits = item
                 .get("edits")
                 .and_then(Json::as_array)
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
+            let parsed = parse_text_edit_items(edits)?;
+            // An entry with no edits must not supply (or
+            // downgrade) a version for other edits. Unknown
+            // wins over known; two different known versions
+            // still refuse as mixed snapshots.
+            if !parsed.is_empty() {
+                match versions.iter_mut().find(|(u, _)| u == uri) {
+                    Some((_, existing)) => match (*existing, version) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Err(format!(
+                                "{what} edits {uri} at two document versions ({a} and {b}); refused"
+                            ))
+                        }
+                        (Some(_), None) => *existing = None,
+                        _ => {}
+                    },
+                    None => versions.push((uri.to_string(), version)),
+                }
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     by_uri.retain(|(_, edits)| !edits.is_empty());
     by_uri.sort_by(|a, b| a.0.cmp(&b.0));
     versions.retain(|(uri, _)| by_uri.iter().any(|(u, _)| u == uri));
+    for uri in &unversioned {
+        if by_uri.iter().any(|(u, _)| u == uri) {
+            match versions.iter_mut().find(|(u, _)| u == uri) {
+                Some((_, existing)) => *existing = None,
+                None => versions.push((uri.clone(), None)),
+            }
+        }
+    }
     versions.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(WorkspaceEdit {
         changes: by_uri,
@@ -2616,21 +2640,24 @@ impl LspClient {
                                 }
                                 self.registered.insert(name.to_string());
                                 if name == "workspace/executeCommand" {
-                                    if let Some(commands) = item
-                                        .get("registerOptions")
-                                        .and_then(|o| o.get("commands"))
-                                        .and_then(Json::as_array)
-                                    {
-                                        self.dynamic_execute_commands = Some(
-                                            commands
-                                                .iter()
-                                                .filter_map(Json::as_str)
-                                                .filter(|c| c.len() <= 512)
-                                                .take(1024)
-                                                .map(str::to_string)
-                                                .collect(),
-                                        );
-                                    }
+                                    // Registration without a
+                                    // commands list declares an
+                                    // empty set, not allow-all.
+                                    self.dynamic_execute_commands = Some(
+                                        item.get("registerOptions")
+                                            .and_then(|o| o.get("commands"))
+                                            .and_then(Json::as_array)
+                                            .map(|commands| {
+                                                commands
+                                                    .iter()
+                                                    .filter_map(Json::as_str)
+                                                    .filter(|c| c.len() <= 512)
+                                                    .take(1024)
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default(),
+                                    );
                                 }
                                 if name == "textDocument/didChange" {
                                     if let Some(kind) = item
@@ -3065,7 +3092,7 @@ impl LspClient {
     /// never opened, or the server declared sync none.
     pub fn did_change(&mut self, uri: &str, text: &str) -> Result<bool, String> {
         let sync_kind = self.sync_kind();
-        let Some(doc) = self.open.get_mut(uri) else {
+        let Some(doc) = self.open.get(uri) else {
             return Ok(false);
         };
         if doc.text == text {
@@ -3087,26 +3114,31 @@ impl LspClient {
                 None => ContentChange::full(text),
             }),
         };
-        doc.version += 1;
-        let version = doc.version;
-        doc.text = text.to_string();
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        self.notify(
-            "textDocument/didChange",
-            Json::obj(vec![
-                (
-                    "textDocument",
-                    Json::obj(vec![
-                        ("uri", Json::Str(uri.into())),
-                        ("version", Json::Num(version as f64)),
-                    ]),
-                ),
-                ("contentChanges", Json::Array(vec![change.to_json()])),
-            ]),
-        )?;
-        Ok(true)
+        let version = doc.version + 1;
+        // Notify before mutating local state: mutating first
+        // meant a failed write left local text/version ahead
+        // of the server, and a retry reported "unchanged"
+        // and never sent the change (silent desync).
+        if let Some(change) = change {
+            self.notify(
+                "textDocument/didChange",
+                Json::obj(vec![
+                    (
+                        "textDocument",
+                        Json::obj(vec![
+                            ("uri", Json::Str(uri.into())),
+                            ("version", Json::Num(version as f64)),
+                        ]),
+                    ),
+                    ("contentChanges", Json::Array(vec![change.to_json()])),
+                ]),
+            )?;
+        }
+        if let Some(doc) = self.open.get_mut(uri) {
+            doc.version = version;
+            doc.text = text.to_string();
+        }
+        Ok(sync_kind != SyncKind::None)
     }
 
     /// Version last sent to the server for an open document, if
@@ -3131,17 +3163,22 @@ impl LspClient {
     }
 
     pub fn did_close(&mut self, uri: &str) -> Result<(), String> {
-        if self.open.remove(uri).is_none() {
+        if !self.open.contains_key(uri) {
             return Ok(());
         }
-        self.diagnostics.remove(uri);
+        // Notify before dropping local state, so a failed
+        // write can be retried instead of becoming a
+        // false-success no-op.
         self.notify(
             "textDocument/didClose",
             Json::obj(vec![(
                 "textDocument",
                 Json::obj(vec![("uri", Json::Str(uri.into()))]),
             )]),
-        )
+        )?;
+        self.open.remove(uri);
+        self.diagnostics.remove(uri);
+        Ok(())
     }
 
     pub fn is_open(&self, uri: &str) -> bool {
@@ -3428,10 +3465,12 @@ impl LspClient {
         command: &LspCommand,
         timeout: Duration,
     ) -> Result<(), String> {
-        // When the server declared its executable commands
-        // (static provider options or a dynamic registration),
-        // only those may run: a code action naming some other
-        // command is not executed on its say-so.
+        // Only commands the server declared (static provider
+        // options or a dynamic registration) may run. No
+        // declaration at all — absent provider, provider
+        // without a commands list, malformed commands — is
+        // not allow-all: absence was treated as permission
+        // and any command could be executed.
         let declared: Option<HashSet<String>> =
             if let Some(commands) = &self.dynamic_execute_commands {
                 Some(commands.clone())
@@ -3452,8 +3491,9 @@ impl LspClient {
             } else {
                 None
             };
-        if let Some(declared) = declared {
-            if !declared.contains(&command.command) {
+        match declared {
+            Some(declared) if declared.contains(&command.command) => {}
+            _ => {
                 return Err(format!(
                     "language server did not declare command {:?}; not executed",
                     sanitize_display(&command.command, 128)
@@ -5063,6 +5103,141 @@ mod tests {
         let tokens = client.semantic_tokens(uri, Duration::from_secs(5)).unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].type_name(), "keyword");
+    }
+    #[test]
+    fn proof8_execute_command_requires_declared_commands() {
+        // A server that never declared executeCommandProvider
+        // (or declared it without a commands list) could still
+        // get any command executed: absence of a declaration
+        // was treated as allow-all.
+        for caps in [
+            r#"{}"#,
+            r#"{"executeCommandProvider":{}}"#,
+            r#"{"executeCommandProvider":true}"#,
+            r#"{"executeCommandProvider":{"commands":"fix.all"}}"#,
+        ] {
+            let (mut client, written, tx) = test_client();
+            let caps = caps.to_string();
+            let caps_reply = caps.clone();
+            let seen = fake_server(written.clone(), tx, move |method| match method {
+                "initialize" => {
+                    Json::parse(&format!(r#"{{"capabilities":{caps_reply}}}"#)).unwrap()
+                }
+                _ => Json::Null,
+            });
+            client.initialize(None, Duration::from_secs(5)).unwrap();
+            let command = LspCommand {
+                title: "Fix".into(),
+                command: "fix.all".into(),
+                arguments: Vec::new(),
+            };
+            assert!(
+                client
+                    .execute_command(&command, Duration::from_secs(5))
+                    .is_err(),
+                "caps {caps} must not execute"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !seen.lock().unwrap().iter().any(|m| {
+                    m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+                }),
+                "caps {caps}: command was sent to the server"
+            );
+        }
+        // Dynamic registration without a commands list is not
+        // a declaration either.
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        tx.send(Ok(Json::parse(
+            r#"{"jsonrpc":"2.0","id":99,"method":"client/registerCapability",
+                "params":{"registrations":[{"id":"1",
+                  "method":"workspace/executeCommand",
+                  "registerOptions":{}}]}}"#,
+        )
+        .unwrap()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        client.poll();
+        let command = LspCommand {
+            title: "Fix".into(),
+            command: "fix.all".into(),
+            arguments: Vec::new(),
+        };
+        assert!(client
+            .execute_command(&command, Duration::from_secs(5))
+            .is_err());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!seen.lock().unwrap().iter().any(|m| {
+            m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+        }));
+    }
+
+    #[test]
+    fn proof8_workspace_edit_version_mixing_and_did_change_retry() {
+        // Unversioned `changes` merged with a versioned
+        // documentChanges entry reported the version as if it
+        // covered every edit.
+        let edit = Json::parse(
+            r#"{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":0},
+              "end":{"line":0,"character":1}},"newText":"x"}]},
+              "documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":999},
+              "edits":[]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // Versioned + unversioned documentChanges for one URI:
+        // unknown wins, never upgrades to the known version.
+        let edit = Json::parse(
+            r#"{"documentChanges":[
+              {"textDocument":{"uri":"file:///a.rs","version":null},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"x"}]},
+              {"textDocument":{"uri":"file:///a.rs","version":999},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"y"}]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // did_change mutated local text/version before notify:
+        // a failed write then a retry reported "unchanged" and
+        // the change was never sent. did_close likewise.
+        struct ToggleWriter(std::sync::Arc<std::sync::Mutex<bool>>);
+        impl Write for ToggleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if *self.0.lock().unwrap() {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "down"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failing = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let (_tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(ToggleWriter(failing.clone())), rx);
+        let uri = "file:///a.rs";
+        client.did_open(uri, Language::Rust, "one").unwrap();
+        *failing.lock().unwrap() = true;
+        assert!(client.did_change(uri, "two").is_err());
+        assert_eq!(client.document_version(uri), Some(1));
+        *failing.lock().unwrap() = false;
+        assert_eq!(client.did_change(uri, "two"), Ok(true));
+        assert_eq!(client.document_version(uri), Some(2));
+        *failing.lock().unwrap() = true;
+        assert!(client.did_close(uri).is_err());
+        assert!(client.is_open(uri));
+        *failing.lock().unwrap() = false;
+        client.did_close(uri).unwrap();
+        assert!(!client.is_open(uri));
     }
 }
 

@@ -110,10 +110,20 @@ impl RopeStats {
 }
 
 /// A chunked rope. See module docs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rope {
     chunks: Vec<Chunk>,
     bytes: usize,
+}
+
+impl Default for Rope {
+    /// An empty rope with its one empty chunk. The derived
+    /// Default gave zero chunks, violating the invariant
+    /// every method relies on (`line_of_offset`/`insert`
+    /// indexed `chunks[0]` and panicked).
+    fn default() -> Rope {
+        Rope::new()
+    }
 }
 
 fn snap_down(text: &str, mut offset: usize) -> usize {
@@ -295,6 +305,9 @@ impl Rope {
     /// 0-based line containing `offset` (clamped/snapped). An
     /// offset on a `\n` belongs to the line it terminates.
     pub fn line_of_offset(&self, offset: usize) -> usize {
+        if self.chunks.is_empty() {
+            return 0;
+        }
         let offset = self.snap(offset);
         let (idx, inner) = self.locate(offset);
         let before: usize = self.chunks[..idx].iter().map(|c| c.newlines).sum();
@@ -419,6 +432,9 @@ impl Rope {
             .ok_or("rope size overflow")?;
         if new_bytes > MAX_ROPE_BYTES {
             return Err("insert would exceed rope byte cap".into());
+        }
+        if self.chunks.is_empty() {
+            self.chunks.push(Chunk::new(String::new()));
         }
         let offset = self.snap(offset);
         let (idx, inner) = self.locate(offset);
@@ -1012,5 +1028,25 @@ mod tests {
         }
         rope.validate().unwrap();
         assert_eq!(rope.len_lines(), model.matches('\n').count() + 1);
+    }
+    #[test]
+    fn proof8_rope_default_is_usable() {
+        // Derived Default gave zero chunks, violating the
+        // non-empty-chunks invariant: line_of_offset/insert
+        // indexed chunks[0] and panicked.
+        let mut rope = Rope::default();
+        assert!(rope.is_empty());
+        assert_eq!(rope.line_of_offset(0), 0);
+        assert_eq!(rope.column_of_offset(0), 0);
+        assert_eq!(rope.char_at(0), None);
+        rope.insert(0, "héllo\nworld").unwrap();
+        assert_eq!(rope.to_string(), "héllo\nworld");
+        assert_eq!(rope.line_of_offset(rope.len_bytes()), 1);
+        rope.validate().unwrap();
+        let (left, right) = Rope::default().split_at(0);
+        assert!(left.is_empty() && right.is_empty());
+        let mut joined = Rope::default();
+        joined.concat(Rope::from_str("x").unwrap()).unwrap();
+        assert_eq!(joined.to_string(), "x");
     }
 }

@@ -139,10 +139,15 @@ impl QuickfixItem {
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+    // Take max+1 chars to decide truncation: counting every
+    // char first made each rejected colon-form candidate
+    // rescan its whole (possibly huge) prefix.
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_none() {
+        head
     } else {
-        s.chars().take(max).collect()
+        head
     }
 }
 
@@ -550,9 +555,17 @@ pub fn parse_output(text: &str) -> ParseReport {
         // `ValueError: bad input` at column 0 after frames.
         if !py_frames.is_empty() && !line.starts_with([' ', '\t']) {
             if let Some((exc, msg)) = split_exception(trimmed) {
+                // Truncate once, then clone the bounded
+                // message per frame: formatting the full
+                // exception text per frame amplified a huge
+                // message by the frame count.
+                let message = truncate_chars(
+                    &format!("{exc}: {}", truncate_chars(msg, MAX_MESSAGE_CHARS)),
+                    MAX_MESSAGE_CHARS,
+                );
                 for &idx in &py_frames {
                     if let Some(item) = report.items.get_mut(idx) {
-                        item.message = truncate_chars(&format!("{exc}: {msg}"), MAX_MESSAGE_CHARS);
+                        item.message = message.clone();
                     }
                 }
                 py_frames.clear();
@@ -1111,5 +1124,19 @@ ValueError: bad
         assert_eq!(list.group_by_path().len(), MAX_ITEMS);
         assert_eq!(list.dedupe(), 0);
         assert_eq!(list.len(), MAX_ITEMS);
+    }
+    #[test]
+    fn proof8_parse_output_colon_and_exception_floods() {
+        // Every ": " candidate counted chars over the whole
+        // ~700KB prefix before rejection; the Python exception
+        // message was formatted+counted per frame.
+        let report = parse_output(&"x x:1:1: error ".repeat(200_000));
+        assert!(report.items.is_empty(), "{:?}", report.items.first());
+        let mut s = "File \"a.py\", line 1, in f\n".repeat(10_000);
+        s.push_str("ValueError: ");
+        s.push_str(&"x".repeat(700_000));
+        let report = parse_output(&s);
+        assert!(!report.items.is_empty());
+        assert!(report.items[0].message.chars().count() <= MAX_MESSAGE_CHARS);
     }
 }

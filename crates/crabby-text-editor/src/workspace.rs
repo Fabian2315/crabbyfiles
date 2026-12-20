@@ -309,7 +309,15 @@ pub fn plan_restore(
             // A duplicate with recovery text is not a plain
             // dedupe: its unsaved text would be lost. Keep it
             // as a conflict for the host to surface.
-            if tab.recovery_bytes.is_some_and(|n| n > 0) {
+            if tab
+                .recovery_bytes
+                .is_some_and(|n| n > opts.max_recovery_bytes)
+            {
+                // The recovery cap applies on conflict paths
+                // too: Conflict is an eager load, so an over-cap
+                // recovery must not ride it past the budget.
+                classes.push(Class::DropRecovery(tab.recovery_bytes.unwrap_or(0)));
+            } else if tab.recovery_bytes.is_some_and(|n| n > 0) {
                 warnings.push(format!(
                     "tab {i}: duplicate of tab {kept} but holds recovery text; kept as conflict"
                 ));
@@ -379,7 +387,13 @@ pub fn plan_restore(
             }
             Some(f) => {
                 let dirty = tab.recovery_bytes.is_some_and(|n| n > 0);
-                if dirty && changed_on_disk(tab, f) {
+                if dirty
+                    && tab
+                        .recovery_bytes
+                        .is_some_and(|n| n > opts.max_recovery_bytes)
+                {
+                    Class::DropRecovery(tab.recovery_bytes.unwrap_or(0))
+                } else if dirty && changed_on_disk(tab, f) {
                     Class::Conflict
                 } else if dirty {
                     let n = tab.recovery_bytes.unwrap_or(0);
@@ -922,6 +936,53 @@ mod tests {
         assert!(matches!(
             plan.actions[0],
             RestoreAction::DropRecoveryTooLarge { tab: 0, .. }
+        ));
+    }
+    #[test]
+    fn proof8_recovery_cap_applies_on_conflict_paths() {
+        // Duplicate-with-recovery and dirty+changed-on-disk
+        // became Conflict (eager load) without the recovery
+        // size cap every other dirty path enforces.
+        let opts = RestoreOptions {
+            max_recovery_bytes: 1024,
+            ..Default::default()
+        };
+        let tab = |path: &str, recovery: usize, mtime: Option<i64>| DesiredTab {
+            path: path.into(),
+            cursor: 0,
+            scroll_line: 0,
+            pinned: false,
+            recovery_bytes: Some(recovery),
+            saved_mtime: mtime,
+            saved_size: None,
+            last_active: 0,
+        };
+        let fact = DiskFact {
+            path: "/a.rs".into(),
+            exists: true,
+            size: 10,
+            mtime: 2,
+            is_directory: false,
+            readable: true,
+        };
+        // Dirty + changed on disk, recovery over cap.
+        let plan = plan_restore(&[tab("/a.rs", usize::MAX, Some(1))], &[fact.clone()], &opts);
+        assert_eq!(
+            plan.actions,
+            vec![RestoreAction::DropRecoveryTooLarge {
+                tab: 0,
+                recovery_bytes: usize::MAX
+            }]
+        );
+        // Duplicate tab holding over-cap recovery.
+        let plan = plan_restore(
+            &[tab("/a.rs", 0, Some(2)), tab("/a.rs", usize::MAX, Some(2))],
+            &[fact],
+            &opts,
+        );
+        assert!(matches!(
+            plan.actions[1],
+            RestoreAction::DropRecoveryTooLarge { tab: 1, .. }
         ));
     }
 }

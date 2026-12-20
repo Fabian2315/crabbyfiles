@@ -651,6 +651,9 @@ pub fn apply_patch(
             || hunk.new_start > MAX_HUNK_START
             || (hunk.old_count > 0 && hunk.old_start == 0)
             || (hunk.new_count > 0 && hunk.new_start == 0)
+            // An empty hunk applies nothing; counting it as
+            // applied was a false success.
+            || (hunk.old_count == 0 && hunk.new_count == 0)
             || hunk.lines.iter().any(|l| l.text.contains('\n'))
         {
             return Err(format!("hunk {} is malformed", hunk_idx + 1));
@@ -696,7 +699,8 @@ pub fn apply_patch(
             .take_while(|l| l.kind == PatchLineKind::Context)
             .count()
             .min(old_side.len().saturating_sub(leading_ctx));
-        let expected = (hunk.expected_old_index() as isize + delta + last_offset).max(0) as usize;
+        let expected_signed = hunk.expected_old_index() as isize + delta + last_offset;
+        let expected = expected_signed.max(0) as usize;
 
         let mut applied: Option<(usize, usize, usize, usize)> = None; // (pos, trim_l, trim_r, fuzz)
         'fuzz: for fuzz in 0..=options.fuzz.min(8) {
@@ -712,7 +716,18 @@ pub fn apply_patch(
             // cannot turn the offset search quadratic-hostile:
             // the expected position is always tried first.
             let work_budget = 20_000_000usize / pattern.len().max(1);
-            let steps = max_offset.min(work_budget.max(1));
+            // An empty pattern (pure-insertion hunk, or fuzz
+            // trimmed every context line) matches *every*
+            // position, so drift search is meaningless: the
+            // header position (plus prior hunks' delta/drift)
+            // must be exact and in range. Searching let
+            // `@@ -100,0 +101 @@` insert at EOF of a 3-line
+            // file and report success.
+            let steps = if pattern.is_empty() {
+                0
+            } else {
+                max_offset.min(work_budget.max(1))
+            };
             // Lazy candidate order (expected, +1, -1, ...):
             // materialising 200k candidates per fuzz level
             // before trying the expected position was pure
@@ -722,7 +737,7 @@ pub fn apply_patch(
                     .flat_map(|step| [expected as isize + step, expected as isize - step]),
             );
             for cand in candidates {
-                if cand < 0 {
+                if cand < 0 || (pattern.is_empty() && expected_signed < 0) {
                     continue;
                 }
                 let pos = cand as usize + trim_l;
@@ -1156,5 +1171,24 @@ Subject: [PATCH] fix thing
         };
         let out = apply_patch("Z\nOLD\nB\n", &patch.files[0], fuzzy).unwrap();
         assert_eq!(out.text, "Z\nNEW\nNEW2\nB\n");
+    }
+    #[test]
+    fn proof8_pure_insertion_hunk_position_is_exact() {
+        // Empty old side matched every position: a hunk headed
+        // at line 100 of a 3-line file inserted at EOF and
+        // reported success with offset -97.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -100,0 +101 @@\n+inserted\n").unwrap();
+        assert!(apply_patch("one\ntwo\nthree\n", &p.files[0], ApplyOptions::default()).is_err());
+        // Empty hunk is not an applied hunk.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -1,0 +1,0 @@\n").unwrap();
+        assert!(apply_patch("one\n", &p.files[0], ApplyOptions::default()).is_err());
+        // A pure insertion at a real position still applies,
+        // including at EOF and at the start.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -2,0 +3 @@\n+inserted\n").unwrap();
+        let out = apply_patch("one\ntwo\nthree\n", &p.files[0], ApplyOptions::default()).unwrap();
+        assert_eq!(out.text, "one\ntwo\ninserted\nthree\n");
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+first\n").unwrap();
+        let out = apply_patch("one\n", &p.files[0], ApplyOptions::default()).unwrap();
+        assert_eq!(out.text, "first\none\n");
     }
 }
