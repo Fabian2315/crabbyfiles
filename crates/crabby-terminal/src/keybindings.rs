@@ -359,7 +359,11 @@ impl Chord {
             return match self.key {
                 Key::Char(c) => {
                     c.is_ascii_alphabetic()
-                        || matches!(c, '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
+                        // Char(' ') is Ctrl+Space (NUL) under
+                        // its U0020 spelling: reserved like
+                        // Key::Space below, or an override
+                        // could bind it dead-or-stealing.
+                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
                 }
                 Key::Space | Key::Enter | Key::Backspace | Key::Escape => true,
                 _ => false,

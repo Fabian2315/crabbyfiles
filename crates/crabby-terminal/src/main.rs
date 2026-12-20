@@ -5381,8 +5381,11 @@ fn main() {
                         };
                         if let Some(session) = session {
                             if session.wants_alternate_scroll() {
-                                session.send_wheel_keys(delta_y > 0.0, lines);
-                                handled = true;
+                                // Only handled when the keys
+                                // actually reached a live PTY;
+                                // a dead tab falls through to
+                                // scrollback scrolling below.
+                                handled = session.send_wheel_keys(delta_y > 0.0, lines);
                             }
                         }
                     }

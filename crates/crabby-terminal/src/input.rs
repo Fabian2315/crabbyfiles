@@ -744,6 +744,10 @@ enum TrackState {
     /// Over-cap OSC: consume to terminator, surface nothing.
     OscOverflow,
     OscOverflowEsc,
+    /// ESC ( / ) / * / + / # …: the grid consumes one more
+    /// byte as the charset final, even when it is ESC, so
+    /// `ESC ( ESC ] …` is ground text, not an OSC.
+    Charset,
 }
 
 /// Incremental scanner over PTY output. Feed arbitrary chunks;
@@ -851,7 +855,14 @@ impl ModeTracker {
                     }
                     self.state = TrackState::Ground;
                 }
-                0x1b => {} // stay: ESC ESC [ … still a CSI
+                b'(' | b')' | b'*' | b'+' | b'#' => {
+                    self.state = TrackState::Charset;
+                }
+                // ESC ESC is a dead escape in the grid (the
+                // second ESC is its final byte): what
+                // follows is ground text, not a sequence.
+                // The shell-mark scanner learned the same
+                // mirror in proof rounds 6/8.
                 _ => self.state = TrackState::Ground,
             },
             TrackState::Csi => match byte {
@@ -859,14 +870,22 @@ impl ModeTracker {
                     self.finish_csi(byte, events);
                     self.state = TrackState::Ground;
                 }
-                0x18 | 0x1a => {
-                    // CAN/SUB abort the sequence.
-                    self.dropped_sequences = self.dropped_sequences.saturating_add(1);
-                    self.state = TrackState::Ground;
-                }
-                0x1b => {
-                    self.dropped_sequences = self.dropped_sequences.saturating_add(1);
-                    self.state = TrackState::Esc;
+                // Mirror the grid: ESC and CAN/SUB inside a
+                // CSI are parameter bytes there, not aborts,
+                // so `CSI … ESC ] …` ends at `]` and the
+                // payload is ground text. Aborting here
+                // surfaced OSC/mode events for sequences
+                // the grid only printed (proof round 8).
+                // The poisoned parameter run simply fails
+                // the strict mode parsers at the final byte.
+                0x18 | 0x1a | 0x1b => {
+                    if self.csi.len() >= MAX_TRACKED_CSI_BYTES {
+                        self.dropped_sequences = self.dropped_sequences.saturating_add(1);
+                        self.csi.clear();
+                        self.state = TrackState::CsiOverflow;
+                    } else {
+                        self.csi.push(byte);
+                    }
                 }
                 0x20..=0x3f => {
                     if self.csi.len() >= MAX_TRACKED_CSI_BYTES {
@@ -879,12 +898,15 @@ impl ModeTracker {
                 }
                 _ => {} // C0 controls execute inside CSI; ignore
             },
+            // Over-cap CSI still runs to its final byte in
+            // the grid; ESC/CAN inside it start nothing.
             TrackState::CsiOverflow => match byte {
                 0x40..=0x7e => self.state = TrackState::Ground,
-                0x18 | 0x1a => self.state = TrackState::Ground,
-                0x1b => self.state = TrackState::Esc,
                 _ => {}
             },
+            TrackState::Charset => {
+                self.state = TrackState::Ground;
+            }
             TrackState::Osc => match byte {
                 0x07 | 0x9c => {
                     self.finish_osc(events);
@@ -961,14 +983,21 @@ impl ModeTracker {
         match final_byte {
             b'h' | b'l' if body.first() == Some(&b'?') => {
                 for part in body[1..].split(|b| *b == b';') {
-                    if events.len() >= MAX_EVENTS_PER_FEED {
-                        break;
-                    }
                     if let Some(mode) = parse_mode_param(part) {
-                        events.push(ModeEvent::DecMode {
-                            mode,
-                            set: final_byte == b'h',
-                        });
+                        if events.len() >= MAX_EVENTS_PER_FEED {
+                            // The sequence that crosses the
+                            // per-feed cap: remaining modes
+                            // are dropped *and counted*, like
+                            // events past the cap in `feed`
+                            // (proof round 6 counted those;
+                            // this break was silent).
+                            self.dropped_sequences = self.dropped_sequences.saturating_add(1);
+                        } else {
+                            events.push(ModeEvent::DecMode {
+                                mode,
+                                set: final_byte == b'h',
+                            });
+                        }
                     }
                 }
             }
@@ -1258,8 +1287,15 @@ mod tests {
         // Invalid UTF-8 OSC payload is dropped, not lossy.
         let events = tracker.feed(b"\x1b]9;\xff\xfe\x07");
         assert!(events.is_empty());
-        // CAN aborts a CSI; the next sequence still parses.
+        // CAN inside a CSI is a parameter byte in the
+        // grid, not an abort: the CSI ends at the `[`
+        // final byte and `?1006h` is ground text, so no
+        // mode is dispatched for a sequence the grid only
+        // printed (proof round 8). A fresh sequence after
+        // a real final byte still parses.
         let events = tracker.feed(b"\x1b[?1004\x18\x1b[?1006h");
+        assert_eq!(events, vec![]);
+        let events = tracker.feed(b"\x1b[?1006h");
         assert_eq!(
             events,
             vec![ModeEvent::DecMode {

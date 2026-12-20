@@ -141,7 +141,10 @@ pub struct PasteReport {
     pub lines: usize,
     /// Lines that would execute immediately on a plain paste
     /// (non-blank lines terminated by a newline). Zero when
-    /// bracketed paste will insert the text literally.
+    /// bracketed paste will insert the text literally. When
+    /// analysis truncated a plain paste this is at least 1:
+    /// the unanalysed tail may submit, and the report must
+    /// not claim otherwise.
     pub submitting_lines: usize,
     /// True when the clipboard exceeded [`MAX_ANALYZE_BYTES`]
     /// and only a prefix was analysed.
@@ -223,27 +226,131 @@ fn logical_lines(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+/// Wrappers that run the following word as a command:
+/// `curl … | sudo sh` is a download pipe into a shell, and
+/// `sudo rm -rf /` is a recursive delete, however the
+/// wrapper is spelled. The word after a wrapper (past its
+/// flags/assignments) is also a command-position word.
+const COMMAND_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf", "timeout",
+];
+
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
 /// Command-position words of one line: the first word, and the
 /// first word after each `;`, `&&`, `||`, `|`, `$(`, or
-/// backtick. This is a deliberately small shell lexer — enough
-/// to tell `echo sudo` (argument) from `x; sudo y` (command) —
-/// not a shell parser. Quotes are honoured for separators
-/// inside them; nothing is expanded.
+/// backtick. Assignment prefixes (`FOO=bar cmd`) and command
+/// wrappers (`sudo`/`env`/… `cmd`) keep the following word in
+/// command position. This is a deliberately small shell
+/// lexer — enough to tell `echo sudo` (argument) from
+/// `x; sudo y` (command) — not a shell parser. Quotes are
+/// honoured for separators inside them; nothing is expanded.
 fn command_words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut at_command = true;
+    // Just saw a wrapper: its flags, assignments and (for
+    // `timeout`) duration are not the command word.
+    let mut after_wrapper = false;
+    let mut wrapper_name = String::new();
+    // A wrapper flag that takes a separate argument
+    // (`sudo -u root sh`): the argument is not the command.
+    let mut skip_wrapper_arg = false;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
-    let flush = |cur: &mut String, at_command: &mut bool, words: &mut Vec<String>| {
-        if !cur.is_empty() {
-            if *at_command {
-                words.push(std::mem::take(cur));
-                *at_command = false;
-            } else {
-                cur.clear();
-            }
+    let flush = |cur: &mut String,
+                 at_command: &mut bool,
+                 after_wrapper: &mut bool,
+                 wrapper_name: &mut String,
+                 skip_wrapper_arg: &mut bool,
+                 words: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
         }
+        if !*at_command {
+            cur.clear();
+            return;
+        }
+        if *skip_wrapper_arg {
+            *skip_wrapper_arg = false;
+            cur.clear();
+            return;
+        }
+        if is_assignment(cur)
+            || (*after_wrapper
+                && ((cur.starts_with('-') && cur.len() > 1)
+                    || cur.chars().all(|c| c.is_ascii_digit())))
+        {
+            // Only flags that take a separate argument for
+            // *this* wrapper: `env -i sh` / `sudo -i sh`
+            // must not swallow the command word, while
+            // `stdbuf -e L sh` must swallow `L`.
+            let flag_takes_arg = match wrapper_name.as_str() {
+                "sudo" | "doas" => matches!(
+                    cur.as_str(),
+                    "-u" | "-g"
+                        | "-h"
+                        | "-p"
+                        | "-C"
+                        | "-T"
+                        | "-D"
+                        | "-R"
+                        | "-t"
+                        | "--user"
+                        | "--group"
+                        | "--host"
+                        | "--prompt"
+                ),
+                "env" => matches!(cur.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"),
+                "xargs" => matches!(
+                    cur.as_str(),
+                    "-I" | "-L"
+                        | "-n"
+                        | "-P"
+                        | "-s"
+                        | "-d"
+                        | "-a"
+                        | "--max-args"
+                        | "--max-procs"
+                        | "--delimiter"
+                        | "--arg-file"
+                ),
+                "nice" => matches!(cur.as_str(), "-n" | "--adjustment"),
+                "stdbuf" => matches!(
+                    cur.as_str(),
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ),
+                "timeout" => matches!(cur.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
+                "exec" => matches!(cur.as_str(), "-a"),
+                "time" => matches!(cur.as_str(), "-o" | "-f" | "--output" | "--format"),
+                _ => false,
+            };
+            if flag_takes_arg {
+                *skip_wrapper_arg = true;
+            }
+            cur.clear();
+            return;
+        }
+        let word = std::mem::take(cur);
+        let base = basename(&word).to_ascii_lowercase();
+        *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
+        if *after_wrapper {
+            *wrapper_name = base;
+        }
+        *at_command = *after_wrapper;
+        words.push(word);
     };
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
@@ -264,23 +371,48 @@ fn command_words(line: &str) -> Vec<String> {
                 }
             }
             ';' | '|' | '&' | '`' => {
-                flush(&mut cur, &mut at_command, &mut words);
+                flush(
+                    &mut cur,
+                    &mut at_command,
+                    &mut after_wrapper,
+                    &mut wrapper_name,
+                    &mut skip_wrapper_arg,
+                    &mut words,
+                );
                 // `&&`/`||`: swallow the second char; a single
                 // `&` (background) also starts a new command.
                 if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
                     let _ = chars.next();
                 }
                 at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
             }
             '(' if cur.ends_with('$') => {
                 cur.clear();
                 at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
             }
-            c if c.is_whitespace() => flush(&mut cur, &mut at_command, &mut words),
+            c if c.is_whitespace() => flush(
+                &mut cur,
+                &mut at_command,
+                &mut after_wrapper,
+                &mut wrapper_name,
+                &mut skip_wrapper_arg,
+                &mut words,
+            ),
             _ => cur.push(c),
         }
     }
-    flush(&mut cur, &mut at_command, &mut words);
+    flush(
+        &mut cur,
+        &mut at_command,
+        &mut after_wrapper,
+        &mut wrapper_name,
+        &mut skip_wrapper_arg,
+        &mut words,
+    );
     words
 }
 
@@ -392,6 +524,11 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         .collect();
     let submitting = if bracketed {
         0
+    } else if truncated {
+        // The tail past the analysis cap was never seen: it
+        // may contain submitting lines even when the
+        // analysed prefix is one unterminated line.
+        non_blank.iter().filter(|(_, _, t)| *t).count().max(1)
     } else {
         non_blank.iter().filter(|(_, _, t)| *t).count()
     };
@@ -496,7 +633,11 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     // An unanalysed tail that would execute on paste is
     // Danger until proven otherwise: truncation must not
     // hide the submitting lines past the analysis cap.
-    let risk = if truncated && submitting > 0 {
+    // (Round 6 required the *prefix* to already submit;
+    // a submitting tail behind one huge unterminated line
+    // read as merely "very long".) Bracketed paste inserts
+    // the tail literally, so it stays a notice there.
+    let risk = if truncated && !bracketed {
         PasteRisk::Danger
     } else {
         max_risk

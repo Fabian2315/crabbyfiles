@@ -266,6 +266,37 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Invalid-input refusal from a planner verb: audited
+    /// like a permission refusal (successes were audited,
+    /// these were not — the trail had holes exactly where
+    /// a caller was probing), with a counts-free detail
+    /// that never carries the refused input. The error
+    /// returned to the caller is sanitised and capped:
+    /// several underlying parsers echo the hostile input
+    /// (ESC/bidi) in their messages.
+    fn planner_refuse<T>(&mut self, action: &str, now: i64, err: String) -> Result<T, String> {
+        self.log(
+            now,
+            action,
+            "refused: invalid input".into(),
+            false,
+            "no state changed",
+        );
+        Err(sanitize_text(&err, 256))
+    }
+
+    fn planner_try<T>(
+        &mut self,
+        action: &str,
+        now: i64,
+        result: Result<T, String>,
+    ) -> Result<T, String> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(err) => self.planner_refuse(action, now, err),
+        }
+    }
+
     fn read_gate(&self) -> Result<(), String> {
         if self.permissions.can_read {
             Ok(())
@@ -518,7 +549,7 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("invalid search pattern: {e}"));
+                return Err(sanitize_text(&format!("invalid search pattern: {e}"), 256));
             }
         };
         let total = matches.len();
@@ -573,8 +604,12 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let dialect = ShellDialect::from_name(dialect_name)
-            .ok_or_else(|| format!("unknown shell dialect '{dialect_name}'"))?;
+        let dialect = self.planner_try(
+            "plan_drop_quote",
+            now,
+            ShellDialect::from_name(dialect_name)
+                .ok_or_else(|| "unknown shell dialect".to_string()),
+        )?;
         let plan = plan_drop(items, dialect, true);
         self.log(
             now,
@@ -583,7 +618,7 @@ impl AgentApi {
                 "planned {} item(s) for {}, {} refused",
                 plan.items.len(),
                 dialect.name(),
-                plan.refused.len()
+                plan.refused.len() + plan.refused_dropped
             ),
             true,
             "read-only",
@@ -664,7 +699,8 @@ impl AgentApi {
                 )
             })
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+        let summary = self.planner_try("describe_graphics", now, summary)?;
         self.log(
             now,
             "describe_graphics",
@@ -690,8 +726,12 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let ids = crate::mode_report::parse_query(query.as_bytes())
-            .ok_or_else(|| "not a DECRQM mode query (expected CSI ? Pm $ p)".to_string())?;
+        let ids = self.planner_try(
+            "plan_mode_query",
+            now,
+            crate::mode_report::parse_query(query.as_bytes())
+                .ok_or_else(|| "not a DECRQM mode query (expected CSI ? Pm $ p)".to_string()),
+        )?;
         let state = crate::mode_report::ModeState::new();
         let summary = crate::mode_report::describe_query(&state, &ids);
         self.log(
@@ -720,8 +760,13 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let op = crate::window_ops::parse(sequence.as_bytes())
-            .ok_or_else(|| "not an XTWINOPS sequence (expected CSI Ps ; Ps ; Ps t)".to_string())?;
+        let op = self.planner_try(
+            "describe_window_op",
+            now,
+            crate::window_ops::parse(sequence.as_bytes()).ok_or_else(|| {
+                "not an XTWINOPS sequence (expected CSI Ps ; Ps ; Ps t)".to_string()
+            }),
+        )?;
         let plan = crate::window_ops::plan(
             op,
             &crate::window_ops::WindowGeometry::default(),
@@ -753,7 +798,11 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let plan = crate::macro_plan::parse_definition(definition).map_err(|e| e.0)?;
+        let plan = self.planner_try(
+            "check_macro",
+            now,
+            crate::macro_plan::parse_definition(definition).map_err(|e| e.0),
+        )?;
         self.log(
             now,
             "check_macro",
@@ -797,7 +846,11 @@ impl AgentApi {
         }
         let report = crate::ssh_config::parse(config_text);
         let ctx = crate::ssh_config::ResolveContext::default();
-        let plan = crate::ssh_config::plan_connection(&report.config, alias, &ctx)?;
+        let plan = self.planner_try(
+            "plan_ssh_host",
+            now,
+            crate::ssh_config::plan_connection(&report.config, alias, &ctx),
+        )?;
         self.log(
             now,
             "plan_ssh_host",
@@ -844,10 +897,11 @@ impl AgentApi {
         let node = match crate::mux_layout::Preset::from_name(spec) {
             Some(preset) => {
                 if panes == 0 || panes > crate::mux_layout::MAX_PANES {
-                    return Err(format!(
-                        "pane count must be 1..={}",
-                        crate::mux_layout::MAX_PANES
-                    ));
+                    return self.planner_refuse(
+                        "describe_mux_layout",
+                        now,
+                        format!("pane count must be 1..={}", crate::mux_layout::MAX_PANES),
+                    );
                 }
                 let ids: Vec<u32> = (0..panes as u32).collect();
                 crate::mux_layout::preset_layout(
@@ -855,10 +909,11 @@ impl AgentApi {
                     &ids,
                     crate::mux_layout::Rect::new(cols, rows, 0, 0),
                     0,
-                )?
+                )
             }
-            None => crate::mux_layout::parse_layout(spec)?,
+            None => crate::mux_layout::parse_layout(spec),
         };
+        let node = self.planner_try("describe_mux_layout", now, node)?;
         self.log(
             now,
             "describe_mux_layout",
@@ -899,10 +954,14 @@ impl AgentApi {
             exit_status: Some(0),
             ..Default::default()
         };
-        let rendered = crate::prompt_theme::render(
-            format,
-            &ctx,
-            &crate::prompt_theme::RenderOptions::default(),
+        let rendered = self.planner_try(
+            "check_prompt_theme",
+            now,
+            crate::prompt_theme::render(
+                format,
+                &ctx,
+                &crate::prompt_theme::RenderOptions::default(),
+            ),
         )?;
         self.log(
             now,
@@ -937,7 +996,8 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let report = crate::terminfo::parse_entry(source)?;
+        let report =
+            self.planner_try("plan_terminfo", now, crate::terminfo::parse_entry(source))?;
         self.log(
             now,
             "plan_terminfo",
@@ -983,7 +1043,7 @@ impl AgentApi {
             support,
             ..Default::default()
         };
-        let plan = crate::image_plan::plan_image(&request)?;
+        let plan = self.planner_try("plan_image", now, crate::image_plan::plan_image(&request))?;
         self.log(
             now,
             "plan_image",
@@ -1014,10 +1074,18 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let target = crate::remote_session::parse_target(target)?;
-        let plan = crate::remote_session::plan_session(
-            &target,
-            &crate::remote_session::LinkFacts::default(),
+        let target = self.planner_try(
+            "plan_remote_session",
+            now,
+            crate::remote_session::parse_target(target),
+        )?;
+        let plan = self.planner_try(
+            "plan_remote_session",
+            now,
+            crate::remote_session::plan_session(
+                &target,
+                &crate::remote_session::LinkFacts::default(),
+            ),
         )?;
         self.log(
             now,
@@ -1051,9 +1119,17 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let state = crate::persistence::SessionState::parse(session_text)?;
+        let state = self.planner_try(
+            "plan_workspace_restore",
+            now,
+            crate::persistence::SessionState::parse(session_text),
+        )?;
         let facts = crate::workspace_restore::RestoreFacts::new(std::path::PathBuf::from("/"));
-        let plan = crate::workspace_restore::plan_restore(&state, &facts)?;
+        let plan = self.planner_try(
+            "plan_workspace_restore",
+            now,
+            crate::workspace_restore::plan_restore(&state, &facts),
+        )?;
         self.log(
             now,
             "plan_workspace_restore",
@@ -1118,12 +1194,12 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read terminal state".into());
         }
-        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
-            format!(
-                "unknown colour depth: {}",
-                depth.chars().take(32).collect::<String>()
-            )
-        })?;
+        let depth = self.planner_try(
+            "quantize_color",
+            now,
+            crate::color_quantize::ColorDepth::parse(depth)
+                .ok_or_else(|| "unknown colour depth".to_string()),
+        )?;
         let q = crate::color_quantize::quantize(crate::color_scheme::Rgb::new(r, g, b), depth);
         self.log(
             now,
@@ -1159,9 +1235,13 @@ impl AgentApi {
             return Err("permission denied: agent may not read terminal state".into());
         }
         let mut session = crate::ime_plan::ImeSession::new();
-        session
-            .update_preedit(text, cursor, Vec::new())
-            .map_err(|e| e.to_string())?;
+        self.planner_try(
+            "check_ime_preedit",
+            now,
+            session
+                .update_preedit(text, cursor, Vec::new())
+                .map_err(|e| e.to_string()),
+        )?;
         self.log(
             now,
             "check_ime_preedit",
@@ -1262,12 +1342,12 @@ impl AgentApi {
             None
         } else {
             Some(
-                crate::history_file::HistoryFormat::parse(format).ok_or_else(|| {
-                    format!(
-                        "unknown history format: {}",
-                        format.chars().take(32).collect::<String>()
-                    )
-                })?,
+                self.planner_try(
+                    "check_history_file",
+                    now,
+                    crate::history_file::HistoryFormat::parse(format)
+                        .ok_or_else(|| "unknown history format".to_string()),
+                )?,
             )
         };
         let report = crate::history_file::parse(content.as_bytes(), format);
@@ -1340,18 +1420,26 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.planner_gate("plan_sgr_transition", now)?;
-        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
-            format!(
-                "unknown colour depth: {}",
-                depth.chars().take(32).collect::<String>()
-            )
-        })?;
+        let depth = self.planner_try(
+            "plan_sgr_transition",
+            now,
+            crate::color_quantize::ColorDepth::parse(depth)
+                .ok_or_else(|| "unknown colour depth".to_string()),
+        )?;
         let mut from = crate::sgr_state::Attrs::default();
-        from.apply_params(from_params)
-            .map_err(|e| format!("bad from_params: {e}"))?;
+        self.planner_try(
+            "plan_sgr_transition",
+            now,
+            from.apply_params(from_params)
+                .map_err(|e| format!("bad from_params: {e}")),
+        )?;
         let mut to = crate::sgr_state::Attrs::default();
-        to.apply_params(to_params)
-            .map_err(|e| format!("bad to_params: {e}"))?;
+        self.planner_try(
+            "plan_sgr_transition",
+            now,
+            to.apply_params(to_params)
+                .map_err(|e| format!("bad to_params: {e}")),
+        )?;
         let transition = crate::sgr_state::transition(from, to, depth);
         let text = format!(
             "sgr transition: {:?}, {} param byte(s), saved {} vs reset-rebuild at {}",
@@ -1427,8 +1515,12 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.planner_gate("plan_cast_playback", now)?;
-        let parsed = crate::recording::parse_asciicast(cast_text)
-            .map_err(|e| format!("bad cast: {}", e.chars().take(80).collect::<String>()))?;
+        let parsed = self.planner_try(
+            "plan_cast_playback",
+            now,
+            crate::recording::parse_asciicast(cast_text)
+                .map_err(|e| format!("bad cast: {}", e.chars().take(80).collect::<String>())),
+        )?;
         let policy = crate::cast_playback::PlaybackPolicy {
             speed_x100,
             ..Default::default()
@@ -1542,12 +1634,20 @@ impl AgentApi {
     pub fn plan_text_sizing(&mut self, payload: &str, now: i64) -> Result<String, String> {
         self.planner_gate("plan_text_sizing", now)?;
         let mut tally = crate::leap16::text_sizing::SizingTally::new();
-        let sized = tally
-            .feed(payload)
-            .ok_or_else(|| "refused: invalid OSC 66 payload".to_string())?;
+        let sized = self.planner_try(
+            "plan_text_sizing",
+            now,
+            tally
+                .feed(payload)
+                .ok_or_else(|| "refused: invalid OSC 66 payload".to_string()),
+        )?;
         let base = sized.text.chars().count().min(4096) as u32;
-        let span = crate::leap16::text_sizing::plan_span(&sized.sizing, base)
-            .ok_or_else(|| "refused: span out of range".to_string())?;
+        let span = self.planner_try(
+            "plan_text_sizing",
+            now,
+            crate::leap16::text_sizing::plan_span(&sized.sizing, base)
+                .ok_or_else(|| "refused: span out of range".to_string()),
+        )?;
         let text = format!(
             "{}; span {}x{} capped={}",
             crate::leap16::text_sizing::summary(&tally),
