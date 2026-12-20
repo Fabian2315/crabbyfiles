@@ -405,13 +405,25 @@ pub fn barycentric(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -
     {
         return None;
     }
-    let denom = (b.1 - c.1) * (a.0 - c.0) + (c.0 - b.0) * (a.1 - c.1);
-    if denom.abs() < 1e-12 {
+    // f64 throughout (proof round 8): finite f32
+    // coordinates near 1e38 overflowed the products to
+    // inf, and inf/inf returned Some([NaN, NaN, NaN]).
+    let (px, py) = (p.0 as f64, p.1 as f64);
+    let (ax, ay) = (a.0 as f64, a.1 as f64);
+    let (bx, by) = (b.0 as f64, b.1 as f64);
+    let (cx, cy) = (c.0 as f64, c.1 as f64);
+    let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if !denom.is_finite() || denom.abs() < 1e-12 {
         return None;
     }
-    let w0 = ((b.1 - c.1) * (p.0 - c.0) + (c.0 - b.0) * (p.1 - c.1)) / denom;
-    let w1 = ((c.1 - a.1) * (p.0 - c.0) + (a.0 - c.0) * (p.1 - c.1)) / denom;
-    Some([w0, w1, 1.0 - w0 - w1])
+    let w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom;
+    let w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom;
+    let weights = [w0 as f32, w1 as f32, (1.0 - w0 - w1) as f32];
+    if weights.iter().all(|w| w.is_finite()) {
+        Some(weights)
+    } else {
+        None
+    }
 }
 
 /// Interpolate per-point scalar `values` at `p` over the

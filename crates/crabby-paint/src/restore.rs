@@ -655,11 +655,17 @@ pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canva
 pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
     let (w, h, rgb) = channels(canvas)?;
     let max_r = max_radius.clamp(1, 8) as i32;
-    let work = (w * h).checked_mul((2 * max_r as usize + 1).pow(2))?;
+    // Charge what actually runs (proof round 8): 3
+    // channels x every radius 1..=max_r (a flat image
+    // grows the window at every pixel), not one max-size
+    // window. The old charge undercounted by ~10x.
+    let window_taps: usize = (1..=max_r as usize).map(|r| (2 * r + 1).pow(2)).sum();
+    let work = (w * h).checked_mul(window_taps)?.checked_mul(3)?;
     if work > 268_435_456 {
         return None;
     }
     let mut out = rgb.clone();
+    let mut window: Vec<f32> = Vec::new();
     for ch in 0..3 {
         let field = &rgb[ch];
         for y in 0..h as i32 {
@@ -667,7 +673,7 @@ pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
                 let centre = field[y as usize * w + x as usize];
                 let mut r = 1i32;
                 loop {
-                    let mut window: Vec<f32> = Vec::new();
+                    window.clear();
                     for wy in (y - r).max(0)..=(y + r).min(h as i32 - 1) {
                         for wx in (x - r).max(0)..=(x + r).min(w as i32 - 1) {
                             window.push(field[wy as usize * w + wx as usize]);

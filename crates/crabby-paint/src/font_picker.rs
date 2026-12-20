@@ -780,7 +780,12 @@ impl FontPicker {
     /// rank — the first row is the best match, not merely
     /// the alphabetically first substring hit.
     pub fn visible(&self, families: &[FontFamily]) -> Vec<usize> {
-        let query = normalize_search(&self.query);
+        // Enforce the query cap here too, not only in
+        // set_query: `query` is a pub field, and a forged
+        // 200k-char query made token matching quadratic
+        // (tokens x families).
+        let capped: String = self.query.chars().take(MAX_QUERY_CHARS).collect();
+        let query = normalize_search(&capped);
         let tokens: Vec<&str> = query.split_whitespace().collect();
         if tokens.is_empty() {
             return (0..families.len()).collect();

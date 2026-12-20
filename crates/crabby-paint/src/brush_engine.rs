@@ -27,6 +27,11 @@ pub const MAX_PATH_POINTS: usize = 8_192;
 pub const MAX_PRESET_BYTES: usize = 8_192;
 /// Longest preset name kept (chars).
 pub const MAX_PRESET_NAME_CHARS: usize = 64;
+/// Work budget for one [`apply_stamps`] batch: summed
+/// clipped stamp-bbox area. Stamps (65,536) and radius
+/// (1,024 after clamping) were capped separately, but
+/// their product was ~68B pixel visits on a large canvas.
+pub const MAX_BRUSH_WORK: u64 = 536_870_912;
 
 /// Procedural texture mask applied inside a stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +330,7 @@ impl BrushPreset {
             return Err(format!("preset text over {MAX_PRESET_BYTES} bytes"));
         }
         let mut p = BrushPreset::default();
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -346,6 +352,32 @@ impl BrushPreset {
                     Err(format!("line {}: non-finite number {v:?}", i + 1))
                 }
             };
+            // Duplicate known keys refuse instead of silently
+            // taking the last value (a preset could display
+            // one radius and apply another); unknown keys
+            // stay ignored for forward compatibility.
+            const KNOWN_KEYS: [&str; 14] = [
+                "name",
+                "radius",
+                "hardness",
+                "opacity",
+                "spacing",
+                "size_jitter",
+                "opacity_jitter",
+                "hue_jitter",
+                "scatter",
+                "angle_jitter",
+                "texture",
+                "texture_scale",
+                "texture_strength",
+                "seed",
+            ];
+            if KNOWN_KEYS.contains(&key) {
+                if seen_keys.contains(&key) {
+                    return Err(format!("line {}: duplicate key {key:?}", i + 1));
+                }
+                seen_keys.push(key);
+            }
             match key {
                 "name" => p.name = value.to_string(),
                 "radius" => p.radius = num(value)?,
@@ -433,6 +465,10 @@ impl Rng {
 }
 
 fn hue_shifted(color: u32, deg: f32) -> u32 {
+    if color >> 24 == 0 {
+        // Transparent: stored RGB is not a colour to shift.
+        return 0;
+    }
     if deg == 0.0 {
         return color;
     }
@@ -448,6 +484,11 @@ fn hue_shifted(color: u32, deg: f32) -> u32 {
 fn with_alpha_scale(color: u32, scale: f32) -> u32 {
     let a = ((color >> 24) & 0xff) as f32;
     let scaled = (a * clamp_or(scale, 0.0, 1.0, 0.0)).round() as u32;
+    if scaled == 0 {
+        // Alpha-0 stamps carry no colour: canonicalise
+        // instead of leaking the hidden RGB into the plan.
+        return 0;
+    }
     (scaled.min(255) << 24) | (color & 0x00ff_ffff)
 }
 
@@ -532,14 +573,50 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
 /// hardness/texture. Returns the number of pixels whose value
 /// actually changed. Stamp bounding boxes are intersected
 /// with the canvas, so off-canvas/huge stamps stay cheap.
+/// The summed clipped bbox area is charged against
+/// [`MAX_BRUSH_WORK`] before painting: an over-budget batch
+/// refuses whole and unmutated rather than drawing a prefix.
 pub fn apply_stamps(canvas: &mut Canvas, preset: &BrushPreset, stamps: &[Stamp]) -> usize {
     let p = preset.clone().sanitized();
     if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
         return 0;
     }
+    // Work budget (proof round 8): stamps x bbox area was
+    // uncharged. Only stamps that would actually paint are
+    // charged, at their canvas-clipped bbox area.
+    {
+        let mut work: u64 = 0;
+        for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
+            if !stamp.x.is_finite()
+                || !stamp.y.is_finite()
+                || !stamp.radius.is_finite()
+                || !stamp.angle_deg.is_finite()
+                || stamp.color >> 24 == 0
+            {
+                continue;
+            }
+            let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);
+            let x0 = ((stamp.x - r - 1.0).floor() as i64).max(0);
+            let x1 = ((stamp.x + r + 1.0).ceil() as i64).min(canvas.width as i64 - 1);
+            let y0 = ((stamp.y - r - 1.0).floor() as i64).max(0);
+            let y1 = ((stamp.y + r + 1.0).ceil() as i64).min(canvas.height as i64 - 1);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+            let area = ((x1 - x0 + 1) as u64).saturating_mul((y1 - y0 + 1) as u64);
+            work = work.saturating_add(area);
+            if work > MAX_BRUSH_WORK {
+                return 0;
+            }
+        }
+    }
     let mut changed = 0usize;
     for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
-        if !stamp.x.is_finite() || !stamp.y.is_finite() || !stamp.radius.is_finite() {
+        if !stamp.x.is_finite()
+            || !stamp.y.is_finite()
+            || !stamp.radius.is_finite()
+            || !stamp.angle_deg.is_finite()
+        {
             continue;
         }
         let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);

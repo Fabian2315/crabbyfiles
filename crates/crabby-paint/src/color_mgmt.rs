@@ -29,6 +29,14 @@ pub const MAX_METADATA_ITEMS: usize = 1_024;
 pub const MAX_EXIF_ENTRIES: usize = 512;
 /// Longest metadata string kept (chars).
 pub const MAX_METADATA_STRING_CHARS: usize = 256;
+/// Most pixels one soft-proof/gamut pass processes. A
+/// consistent canvas can be 8192x8192 (67M px); sibling
+/// modules cap canvas passes at 16.7M px.
+pub const MAX_COLOR_MGMT_PIXELS: usize = 16_777_216;
+
+fn canvas_ok(canvas: &Canvas) -> bool {
+    crate::imaging::is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_COLOR_MGMT_PIXELS
+}
 
 /// ICC rendering intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +248,12 @@ fn naive_srgb(c: f32, m: f32, y: f32, k: f32, alpha: u32) -> u32 {
 }
 
 /// Total ink coverage 0..=4 for a colour's naive CMYK.
+/// A fully transparent pixel lays down no ink: its stored
+/// RGB is invisible and must not report an ink load.
 pub fn naive_total_ink(color: u32) -> f32 {
+    if color >> 24 == 0 {
+        return 0.0;
+    }
     let (c, m, y, k) = naive_cmyk(color);
     c + m + y + k
 }
@@ -251,11 +264,12 @@ pub fn naive_total_ink(color: u32) -> f32 {
 /// the simulation slightly: Saturation boosts saturation
 /// before conversion, Perceptual compresses towards mid-grey
 /// by 5%, colorimetric intents pass through. Alpha preserved;
-/// fully transparent pixels pass through untouched.
+/// fully transparent pixels canonicalise to transparent
+/// black (their stored RGB is not a colour to proof).
 pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> u32 {
     let alpha = (color >> 24) & 0xff;
     if alpha == 0 {
-        return color;
+        return 0;
     }
     let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
     let prepared = match intent {
@@ -293,7 +307,7 @@ pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> 
 /// Apply [`soft_proof_pixel`] to every pixel; returns how
 /// many changed. Inconsistent canvases are left alone.
 pub fn apply_soft_proof(canvas: &mut Canvas, intent: RenderingIntent, ink_limit: f32) -> usize {
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    if !canvas_ok(canvas) {
         return 0;
     }
     let mut changed = 0;
@@ -323,7 +337,9 @@ impl GamutReport {
         if self.total_pixels == 0 {
             0.0
         } else {
-            self.out_of_gamut as f32 / self.total_pixels as f32
+            // Fields are pub: a forged report cannot claim
+            // a fraction past 1.
+            (self.out_of_gamut as f64 / self.total_pixels as f64).min(1.0) as f32
         }
     }
 }
@@ -336,7 +352,7 @@ pub fn gamut_report(canvas: &Canvas, ink_limit: f32) -> GamutReport {
         max_ink: 0.0,
         ink_limit: limit,
     };
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    if !canvas_ok(canvas) {
         return report;
     }
     for &px in &canvas.pixels {
@@ -360,7 +376,7 @@ pub fn gamut_warning_mask(canvas: &Canvas, ink_limit: f32) -> Option<Canvas> {
     // Full consistency, not just buffer length: Canvas::new
     // clamps dimensions, so a 10000x1 hand-built canvas
     // would otherwise yield a silently truncated 8192x1 mask.
-    if !crate::imaging::is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) {
         return None;
     }
     let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
@@ -767,9 +783,11 @@ mod tests {
             naive_total_ink(proofed)
         );
         assert_eq!(proofed >> 24, 0xff);
+        // Fully transparent canonicalises (proof round 8):
+        // stored RGB is not a colour to proof.
         assert_eq!(
             soft_proof_pixel(0x0012_3456, RenderingIntent::Perceptual, 2.0),
-            0x0012_3456
+            0
         );
         // Generous limit: colorimetric proof is identity-ish.
         assert_eq!(

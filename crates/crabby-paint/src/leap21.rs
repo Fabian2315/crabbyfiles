@@ -920,13 +920,19 @@ pub fn render_raytraced(
     // Charge pixels * samples * casts: each reflection
     // level casts a primary ray plus one shadow ray per
     // light, so the factor is (depth + 1) * (lights + 1),
-    // not lights + depth + 1 (proof round 7).
+    // not lights + depth + 1 (proof round 7). The
+    // per-cast factor also prices primitives (proof
+    // round 8): concentric/overlapping primitives defeat
+    // BVH pruning (65,536 spheres at one centre collapse
+    // to a single leaf tested by every ray), so assume
+    // at best ~2x pruning over a linear scan.
+    let prim_factor = (scene.primitives.len().div_ceil(2)).max(16);
     if !work_ok(&[
         n,
         samples as usize,
         depth as usize + 1,
         scene.lights.len() + 1,
-        16,
+        prim_factor,
     ]) {
         return None;
     }
@@ -2385,6 +2391,58 @@ pub fn render_cloth(
     let project = |p: [f64; 3]| -> (f64, f64) {
         (4.0 + (p[0] - lo[0]) * scale, 4.0 + (hi[1] - p[1]) * scale)
     };
+    // Charge cumulative rasterisation (proof round 8):
+    // only particle count was charged, but a forged
+    // cloth whose particles alternate across the sheet
+    // makes every quad's triangles scan a full-canvas
+    // bbox (~2e12 iterations). Sum clipped triangle
+    // bbox areas (plus wireframe steps) before drawing.
+    {
+        let projected: Vec<(f64, f64)> = cloth.positions.iter().map(|&p| project(p)).collect();
+        let tri_area = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> u64 {
+            let min_x = a.0.min(b.0).min(c.0).floor().max(0.0);
+            let max_x = a.0.max(b.0).max(c.0).ceil().min(w as f64 - 1.0);
+            let min_y = a.1.min(b.1).min(c.1).floor().max(0.0);
+            let max_y = a.1.max(b.1).max(c.1).ceil().min(h as f64 - 1.0);
+            ((max_x - min_x + 1.0).max(0.0) * (max_y - min_y + 1.0).max(0.0)) as u64
+        };
+        let mut work = 0u64;
+        for y in 0..gh.saturating_sub(1) {
+            for x in 0..gw.saturating_sub(1) {
+                let a = projected[y * gw + x];
+                let b = projected[y * gw + x + 1];
+                let c = projected[(y + 1) * gw + x];
+                let d = projected[(y + 1) * gw + x + 1];
+                work = work
+                    .saturating_add(tri_area(a, b, d))
+                    .saturating_add(tri_area(a, d, c));
+                if work > MAX_LEAP21_WORK as u64 {
+                    return None;
+                }
+            }
+        }
+        if wireframe {
+            // Charge actual wireframe steps per grid edge
+            // (each clamped to 4096 in the draw loop).
+            let steps = |a: (f64, f64), b: (f64, f64)| -> u64 {
+                ((b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil() as i64).clamp(1, 4096) as u64
+            };
+            for y in 0..gh {
+                for x in 0..gw {
+                    let i = y * gw + x;
+                    if x + 1 < gw {
+                        work = work.saturating_add(steps(projected[i], projected[i + 1]));
+                    }
+                    if y + 1 < gh {
+                        work = work.saturating_add(steps(projected[i], projected[i + gw]));
+                    }
+                    if work > MAX_LEAP21_WORK as u64 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     let mut pixels = vec![pack_rgb(0.07, 0.08, 0.12); n];
     let light = vnorm([0.4, 0.6, 0.75]).unwrap_or([0.0, 0.0, 1.0]);
     // Filled triangles (two per quad), barycentric fill over
