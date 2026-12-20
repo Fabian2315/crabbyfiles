@@ -12,6 +12,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   now becomes `CON_.a.b`, matching the filename audit's reserved
   device rule. Keep last-dot extension handling for truncation;
   cover the mismatch with a named regression test.
+- **Truncation cannot expose a reserved first segment**: recheck
+  the trimmed result, protecting a newly exposed device name
+  within the byte and UTF-16 component budgets.
 
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from

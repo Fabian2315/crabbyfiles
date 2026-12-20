@@ -359,7 +359,25 @@ fn truncate_component(stem: &str, ext: &str) -> String {
     if out.is_empty() {
         out.push_str("file");
     }
-    format!("{}{}", out.trim_end_matches(['.', ' ']), ext)
+    let mut out = out.trim_end_matches(['.', ' ']).to_string();
+    // Truncation and trimming can expose a reserved first-dot stem.
+    let stem_end = out.find('.').unwrap_or(out.len());
+    if is_reserved_stem(out[..stem_end].trim_end_matches(['.', ' '])) {
+        out.insert(stem_end, '_');
+        if !fits(&format!("{out}{ext}")) {
+            // The added ASCII '_' costs one byte/unit. Remove one original
+            // stem character, keeping both the correction and the extension.
+            let end = if stem_end + 1 == out.len() {
+                stem_end
+            } else {
+                out.len()
+            };
+            if let Some((i, _)) = out[..end].char_indices().next_back() {
+                out.remove(i);
+            }
+        }
+    }
+    format!("{out}{ext}")
 }
 
 /// Audit a sibling set (one directory's names): per-name checks
@@ -512,6 +530,54 @@ mod tests {
         assert!(
             issues.is_empty(),
             "input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+        );
+    }
+
+    #[test]
+    fn suggestion_truncation_does_not_expose_reserved_stem() {
+        let input = format!("CON{}x", " ".repeat(252));
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(suggestion, "CON_", "input={input:?}");
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
+    fn suggestion_reserved_stem_correction_respects_exact_component_limit() {
+        let input = format!("CONx.{}", "a".repeat(251));
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(
+            suggestion,
+            format!("CO_.{}", "a".repeat(251)),
+            "input={input:?}"
+        );
+        assert_eq!(suggestion.len(), MAX_COMPONENT, "input={input:?}");
+        assert_eq!(
+            suggestion.encode_utf16().count(),
+            MAX_COMPONENT,
+            "input={input:?}"
+        );
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
+    fn suggestion_multibyte_truncation_does_not_expose_reserved_stem() {
+        let input = format!("NUL{}é", " ".repeat(251));
+        assert_eq!(input.len(), 256, "input={input:?}");
+        assert_eq!(input.encode_utf16().count(), 255, "input={input:?}");
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(suggestion, "NUL_", "input={input:?}");
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
         );
     }
 
