@@ -610,6 +610,214 @@ mod tests {
         }
     }
 
+    fn assert_safe_suggestion(input: &str) -> String {
+        let suggestion = suggest_safe_name(input, &|_| false);
+        let issues = audit_name(&suggestion);
+        assert!(
+            issues.is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+        );
+        suggestion
+    }
+
+    #[test]
+    fn reserved_device_spellings_and_extensions() {
+        let mut reserved = vec!["CON".to_string(), "PRN".into(), "AUX".into(), "NUL".into()];
+        for prefix in ["COM", "LPT"] {
+            for digit in 1..=9 {
+                reserved.push(format!("{prefix}{digit}"));
+            }
+            for digit in ['¹', '²', '³'] {
+                reserved.push(format!("{prefix}{digit}"));
+            }
+        }
+        reserved.extend(["CONIN$".into(), "CONOUT$".into()]);
+        for device in reserved {
+            let mixed: String = device
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for spelling in [device.clone(), device.to_lowercase(), mixed] {
+                for extension in ["", ".txt", ".tar.gz"] {
+                    let input = format!("{spelling}{extension}");
+                    assert_eq!(
+                        audit_name(&input),
+                        vec![NameIssueKind::ReservedDevice],
+                        "input={input:?}"
+                    );
+                    assert_safe_suggestion(&input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_inputs_do_not_panic_and_suggestions_are_clean() {
+        for input in [
+            "",
+            ".",
+            "..",
+            "........",
+            " ",
+            "        ",
+            "é漢🦀",
+            "\u{0300}\u{0301}\u{0308}",
+            "\u{202e}\u{202c}\u{2066}\u{2069}",
+            "\u{200b}\u{200c}\u{200d}\u{feff}",
+        ] {
+            // Calling both APIs directly makes any panic fail with this case's input.
+            let result = std::panic::catch_unwind(|| {
+                let _ = audit_name(input);
+                assert_safe_suggestion(input)
+            });
+            assert!(result.is_ok(), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn component_length_boundaries_preserve_unicode_and_safety() {
+        for (unit, counts) in [
+            ("a", [254, 255, 256]),
+            ("é", [127, 128, 255]),
+            ("🦀", [63, 64, 128]),
+        ] {
+            for count in counts {
+                let input = unit.repeat(count);
+                let bytes = input.len();
+                let utf16_units = input.encode_utf16().count();
+                let expected = if bytes > MAX_COMPONENT || utf16_units > MAX_COMPONENT {
+                    vec![NameIssueKind::ComponentTooLong { bytes, utf16_units }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(audit_name(&input), expected, "input={input:?}");
+                assert_safe_suggestion(&input);
+            }
+        }
+        assert_safe_suggestion(&format!("CON{}x", " ".repeat(252)));
+    }
+
+    fn seeded_adversarial_cases() -> Vec<(usize, String)> {
+        // Xorshift64, fixed seed: no dependency, clock, filesystem or network.
+        let mut state = 0x5a17_754c_0ffe_e123u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let devices = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "COM¹", "LPT³",
+        ];
+        let unicode = [
+            '\u{202a}', '\u{202b}', '\u{202d}', '\u{202e}', '\u{202c}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', 'א', 'ع',
+        ];
+        let mut cases = Vec::new();
+        for category in 0..8 {
+            for _ in 0..64 {
+                let token = next();
+                let input = match category {
+                    0 | 5 => {
+                        let device = devices[(token as usize) % devices.len()];
+                        let mixed: String = device
+                            .chars()
+                            .map(|c| {
+                                if next() & 1 == 0 {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        let extension = if category == 5 {
+                            ".tar.gz"
+                        } else if token & 1 == 0 {
+                            ""
+                        } else {
+                            ".txt"
+                        };
+                        format!("{mixed}{extension}")
+                    }
+                    1 => format!(
+                        "name{token}{}",
+                        [".", " ", ". . ", "..."][(token as usize) % 4]
+                    ),
+                    2 => format!("file{token}.txt:stream:$DATA"),
+                    3 => format!(
+                        "a{}{}z",
+                        unicode[(token as usize) % unicode.len()],
+                        unicode[(next() as usize) % unicode.len()]
+                    ),
+                    4 => {
+                        let unit = ["a", "é", "🦀"][(token as usize) % 3];
+                        format!("{}.txt", unit.repeat(255 + (next() as usize) % 64))
+                    }
+                    6 => format!(" \u{0}<file{token}>|?*\"/\\\u{1f}. "),
+                    _ => {
+                        if token & 1 == 0 {
+                            format!("🦀.{}", "a".repeat(251 + (next() as usize) % 6))
+                        } else {
+                            format!("CON{}x", " ".repeat(252 + (next() as usize) % 8))
+                        }
+                    }
+                };
+                cases.push((category, input));
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn seeded_adversarial_suggestions_are_clean() {
+        let cases = seeded_adversarial_cases();
+        assert_eq!(cases.len(), 512);
+        let mut active_cases = 0;
+        for (case_index, (category, input)) in cases.iter().enumerate() {
+            let suggestion = suggest_safe_name(input, &|_| false);
+            let issues = audit_name(&suggestion);
+            assert!(
+                issues.is_empty(),
+                "case_index={case_index}, completed_cases={active_cases}, category={category}, input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+            );
+            active_cases += 1;
+        }
+        assert!(active_cases >= 200, "active_cases={active_cases}");
+        assert_eq!(active_cases, 512);
+    }
+
+    #[test]
+    fn case_only_collisions_are_explicit_and_suggestions_avoid_taken_names() {
+        let names = vec!["Readme.md".to_string(), "README.md".to_string()];
+        let issues = audit_names(&names);
+        assert_eq!(issues.len(), 1, "input={names:?}, issues={issues:?}");
+        assert_eq!(
+            issues[0].kind,
+            NameIssueKind::CaseCollision {
+                other: names[0].clone()
+            },
+            "input={names:?}, issues={issues:?}"
+        );
+        // Case-only collisions require a human choice; audit_names supplies no rename.
+        assert_eq!(issues[0].suggestion, None, "input={names:?}");
+        let input = "Readme.md";
+        let original_key = windows_equivalence_key(input);
+        let taken = |candidate: &str| windows_equivalence_key(candidate) == original_key;
+        let suggestion = suggest_safe_name(input, &taken);
+        assert!(
+            audit_name(&suggestion).is_empty() && !taken(&suggestion),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
     #[test]
     fn reserved_devices_with_and_without_extension() {
         for name in [
