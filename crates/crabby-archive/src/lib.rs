@@ -141,6 +141,8 @@ mod proof5;
 mod proof6;
 #[cfg(test)]
 mod proof7;
+#[cfg(test)]
+mod proof8;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -261,8 +263,8 @@ pub(crate) fn sanitize_metadata_line(text: &str) -> String {
             if c.is_control()
                 || matches!(c,
                     '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
                     | '\u{feff}')
             {
                 '?'
@@ -906,6 +908,28 @@ impl EntryView {
     pub fn is_refused_kind(&self) -> bool {
         self.is_link || self.special.is_some()
     }
+    /// Directory entry carrying payload bytes extraction/
+    /// conversion would silently drop: declared data, or a
+    /// packed extent past empty-stream/crypto overhead with
+    /// declared size 0 (stored payload hidden in a folder).
+    pub(crate) fn dir_carries_payload(&self) -> bool {
+        if !self.is_dir {
+            return false;
+        }
+        if self.size > 0 {
+            return true;
+        }
+        let overhead = if self.encryption == Encryption::No {
+            match self.method.as_str() {
+                "Stored" => 0,
+                "Deflate" => 8,
+                _ => 64,
+            }
+        } else {
+            64
+        };
+        self.packed_size.is_some_and(|packed| packed > overhead)
+    }
     pub fn ratio_percent(&self) -> Option<f64> {
         match self.packed_size {
             Some(p) if self.size > 0 => Some(p as f64 * 100.0 / self.size as f64),
@@ -1244,6 +1268,22 @@ fn open_regular_file(path: &Path) -> std::io::Result<fs::File> {
 /// then judges completeness). A missing first/middle volume is
 /// `MissingVolume` naming the expected file. RAR sets are
 /// sequenced by core and never reach here.
+/// Discovered sibling volumes must be regular files, not
+/// symlinks: a planted `x.zip.002 -> /elsewhere` must not
+/// inject bytes from outside the set. The explicitly opened
+/// path itself may be a symlink (the user's choice).
+fn refuse_symlink_siblings(paths: &[PathBuf], opened: &Path) -> Result<()> {
+    for vol in paths {
+        if vol != opened && fs::symlink_metadata(vol).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(ArchiveError::UnsafePath(format!(
+                "split volume {} is a symlink; refusing to follow it outside the set",
+                vol.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return Ok(None);
@@ -1325,6 +1365,7 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                             .into_owned(),
                     ));
                 }
+                refuse_symlink_siblings(&paths, path)?;
                 return Ok(Some(paths));
             }
         }
@@ -1419,6 +1460,7 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                 ));
             }
             paths.push(last);
+            refuse_symlink_siblings(&paths, path)?;
             return Ok(Some(paths));
         }
         if lower.contains(".z") && !lower.ends_with(".zip") {
@@ -1471,7 +1513,15 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     // relative to the disk the directory starts on; a
     // numeric split is the original archive cut in pieces,
     // so its offsets are already absolute.
-    if paths.len() > 1 && data.len() >= 22 {
+    // Only a joined set that actually detects as ZIP gets
+    // disk-field normalization: a split tar whose payload
+    // ends in a crafted EOCD had payload bytes zeroed.
+    let joined_is_zip = data.starts_with(b"PK\x07\x08")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x06\x06")
+        || ArchiveKind::detect(&data) == Some(ArchiveKind::Core(ArchiveFormat::Zip));
+    if paths.len() > 1 && data.len() >= 22 && joined_is_zip {
         let spanned_sig = data.starts_with(b"PK\x07\x08");
         let search_start = data.len().saturating_sub(22 + 65536);
         let eocd = (search_start..=data.len() - 22).rev().find(|&i| {
@@ -1504,7 +1554,9 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                         data[loc + 8..loc + 16].copy_from_slice(&(at as u64).to_le_bytes());
                     }
                 }
-                if data.get(at..at + 4) == Some(b"PK\x06\x06".as_slice()) {
+                if data.get(at..at + 4) == Some(b"PK\x06\x06".as_slice())
+                    && at.checked_add(56).is_some_and(|end| end <= data.len())
+                {
                     record = Some(at);
                 }
                 data[loc + 4..loc + 8].copy_from_slice(&0u32.to_le_bytes());
@@ -1561,7 +1613,9 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
             // entry on the joined disk.
             if let Ok(mut pos) = usize::try_from(cd_offset) {
                 for _ in 0..total.min(100_000) {
-                    if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+                    if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice())
+                        || pos.checked_add(46).is_none_or(|end| end > data.len())
+                    {
                         break;
                     }
                     let name_len = u16at(&data, pos + 28) as usize;
@@ -1592,7 +1646,13 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                         }
                     }
                     data[pos + 34..pos + 36].copy_from_slice(&0u16.to_le_bytes());
-                    pos += 46 + name_len + extra_len + comment_len;
+                    let Some(next) = pos
+                        .checked_add(46 + name_len + extra_len + comment_len)
+                        .filter(|&next| next > pos && next <= data.len())
+                    else {
+                        break;
+                    };
+                    pos = next;
                 }
             }
         }
@@ -1640,7 +1700,14 @@ impl PreparedQuery {
             .map(|raw| {
                 let token = raw.to_lowercase();
                 if let Some(ext) = token.strip_prefix("ext:") {
-                    return QueryToken::Ext(ext.trim_start_matches('.').to_string());
+                    let ext = ext.trim_start_matches('.');
+                    if ext.is_empty() {
+                        // `ext:` names no extension; treat it
+                        // as literal text like other malformed
+                        // key tokens, not a match-all filter.
+                        return QueryToken::Substring(token);
+                    }
+                    return QueryToken::Ext(ext.to_string());
                 }
                 if let Some(kind) = token.strip_prefix("type:") {
                     return match kind {
@@ -1678,10 +1745,11 @@ impl PreparedQuery {
             }
             QueryToken::Ext(ext) => {
                 !entry.is_dir
-                    && entry
-                        .file_name()
-                        .rsplit_once('.')
-                        .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+                    && entry.file_name().rsplit_once('.').is_some_and(|(stem, e)| {
+                        // A hidden file (`.txt`) has no
+                        // extension; its whole name is the stem.
+                        !stem.is_empty() && e.eq_ignore_ascii_case(ext)
+                    })
             }
             QueryToken::Kind(kind) => match *kind {
                 "dir" => entry.is_dir,
@@ -2095,6 +2163,16 @@ impl ArchiveDoc {
         })
     }
 
+    /// Archive byte size derived from retained bytes / RAR
+    /// set, never the public `archive_size` field: a forged
+    /// huge field must not launder ratio budgets.
+    pub(crate) fn effective_archive_size(&self) -> u64 {
+        match &self.rar_set {
+            Some(set) => set.total_bytes(),
+            None => self.data.len() as u64,
+        }
+    }
+
     pub fn total_unpacked(&self) -> u64 {
         // Saturating: declared sizes are attacker-controlled and
         // their sum must never panic/wrap in a listing summary.
@@ -2149,7 +2227,7 @@ impl ArchiveDoc {
 
     pub fn has_decryptable_encrypted(&self) -> bool {
         let zip_kinds = self.zip_encryptions();
-        self.entries.iter().any(|e| {
+        self.entries.iter().enumerate().any(|(pos, e)| {
             e.encryption.is_encrypted()
                 && match self.format {
                     ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => {
@@ -2157,7 +2235,7 @@ impl ArchiveDoc {
                     }
                     ArchiveKind::Core(ArchiveFormat::Zip) => zip_kinds
                         .as_ref()
-                        .and_then(|kinds| kinds.get(e.index))
+                        .and_then(|kinds| kinds.get(pos))
                         .is_some_and(|kind| {
                             matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
                         }),
@@ -2370,11 +2448,19 @@ impl ArchiveDoc {
     /// case-insensitive substring behavior.
     pub fn visible_entries(&self, query: &str, sort: SortKey) -> Vec<EntryView> {
         let prepared = PreparedQuery::new(query);
+        // Index is position in the doc, re-stamped here:
+        // the public field may be forged/stale, and callers
+        // feed it back into read/extract by position.
         let mut out: Vec<EntryView> = self
             .entries
             .iter()
-            .filter(|e| prepared.matches(e))
-            .cloned()
+            .enumerate()
+            .filter(|(_, e)| prepared.matches(e))
+            .map(|(pos, e)| {
+                let mut e = e.clone();
+                e.index = pos;
+                e
+            })
             .collect();
         match sort {
             SortKey::ArchiveOrder => {}
@@ -2549,9 +2635,10 @@ impl ArchiveDoc {
         // ratio-checked against the whole archive instead of not
         // at all; the denominator is larger, so this only catches
         // the classic small-archive/huge-entry bomb shape.
-        let packed = entry
-            .packed_size
-            .or_else(|| (self.archive_size > 0).then_some(self.archive_size));
+        let packed = entry.packed_size.or_else(|| {
+            let size = self.effective_archive_size();
+            (size > 0).then_some(size)
+        });
         ExtractionBudget::default().check_single(entry.size, packed)?;
         let bytes = if self.format == ArchiveKind::Core(ArchiveFormat::Rar) {
             // Core re-lists with the password (header-encrypted
@@ -2789,8 +2876,13 @@ impl ArchiveDoc {
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        if entry.is_refused_kind() {
+            // Link/special directory-shaped entries preview
+            // as refusals, like read, not plain Directory.
+            return Err(link_refusal(entry));
+        }
         if entry.is_dir {
-            if entry.size > 0 {
+            if entry.dir_carries_payload() {
                 return Err(ArchiveError::Invalid(
                     "directory entry carries data; preview would hide it",
                 ));
@@ -2826,8 +2918,8 @@ impl ArchiveDoc {
                 (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                     || matches!(c,
                         '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
                         | '\u{feff}')
             })
         });
@@ -2874,7 +2966,7 @@ impl ArchiveDoc {
         cache: &mut PayloadCache,
     ) -> IntegrityReport {
         let zip_kinds = self.zip_encryptions();
-        let decryptable = |entry: &EntryView| {
+        let decryptable = |pos: usize, entry: &EntryView| {
             entry.encryption.is_encrypted()
                 && password.is_some()
                 && ((self.format == ArchiveKind::Core(ArchiveFormat::SevenZip)
@@ -2882,7 +2974,7 @@ impl ArchiveDoc {
                     || (self.format == ArchiveKind::Core(ArchiveFormat::Rar) && entry.decryptable)
                     || zip_kinds
                         .as_ref()
-                        .and_then(|kinds| kinds.get(entry.index))
+                        .and_then(|kinds| kinds.get(pos))
                         .is_some_and(|kind| {
                             matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
                         }))
@@ -2893,11 +2985,11 @@ impl ArchiveDoc {
         // with the limit, not decoded.
         let mut budget = ExtractionBudget::default();
         let mut budget_error: Option<String> = None;
-        for entry in &self.entries {
+        for (pos, entry) in self.entries.iter().enumerate() {
             if entry.is_dir
                 || entry.is_refused_kind()
                 || matches!(entry.encryption, Encryption::Unknown(_))
-                || (entry.encryption.is_encrypted() && !decryptable(entry))
+                || (entry.encryption.is_encrypted() && !decryptable(pos, entry))
             {
                 continue;
             }
@@ -2906,8 +2998,10 @@ impl ArchiveDoc {
                 break;
             }
         }
-        if budget_error.is_none() && self.archive_size > 0 {
-            if let Err(e) = budget.check_archive_ratio(budget.total_bytes(), self.archive_size) {
+        if budget_error.is_none() && self.effective_archive_size() > 0 {
+            if let Err(e) =
+                budget.check_archive_ratio(budget.total_bytes(), self.effective_archive_size())
+            {
                 budget_error = Some(e.to_string());
             }
         }
@@ -2915,24 +3009,25 @@ impl ArchiveDoc {
         // One payload cache for the whole test: DEB/RPM/LZ4/
         // CAB payloads and the ZIP central directory
         // decode/list once, not per entry.
-        for entry in &self.entries {
-            let status = if entry.is_dir && entry.size > 0 {
-                EntryStatus::Failed(format!(
-                    "directory entry carries {} data byte(s) extraction would drop",
-                    entry.size
-                ))
+        for (pos, entry) in self.entries.iter().enumerate() {
+            let status = if entry.is_refused_kind() {
+                EntryStatus::LinkSkipped
+            } else if entry.dir_carries_payload() {
+                EntryStatus::Failed(
+                    "directory entry carries payload bytes extraction would drop".into(),
+                )
             } else if entry.is_dir {
                 EntryStatus::Directory
             } else if matches!(entry.encryption, Encryption::Unknown(_)) {
                 EntryStatus::EncryptedSkipped
-            } else if entry.encryption.is_encrypted() && !decryptable(entry) {
+            } else if entry.encryption.is_encrypted() && !decryptable(pos, entry) {
                 EntryStatus::EncryptedSkipped
             } else if entry.is_refused_kind() {
                 EntryStatus::LinkSkipped
             } else if let Some(e) = &budget_error {
                 EntryStatus::Failed(format!("not tested: {e}"))
             } else {
-                match self.read_entry_cached(entry.index, password, cache) {
+                match self.read_entry_cached(pos, password, cache) {
                     Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
                     Ok(bytes) => EntryStatus::Failed(format!(
                         "size mismatch: listed {}, decoded {}",
@@ -3037,7 +3132,7 @@ impl ArchiveDoc {
         // One central-directory pass for every selected
         // encrypted ZIP entry, not one re-parse per entry.
         let zip_kinds = self.zip_encryptions();
-        let mut entries: Vec<&EntryView> = Vec::new();
+        let mut entries: Vec<(usize, &EntryView)> = Vec::new();
         for &index in indices {
             let entry = self
                 .entries
@@ -3052,10 +3147,10 @@ impl ArchiveDoc {
                     entry.name
                 )));
             }
-            if entry.is_dir && entry.size > 0 {
+            if entry.dir_carries_payload() {
                 return Err(ArchiveError::UnsafePath(format!(
-                    "{} (directory entry carries {} data byte(s) extraction would drop)",
-                    entry.name, entry.size
+                    "{} (directory entry carries payload bytes extraction would drop)",
+                    entry.name
                 )));
             }
             if matches!(entry.encryption, Encryption::Unknown(_)) && !entry.is_dir {
@@ -3084,7 +3179,7 @@ impl ArchiveDoc {
                         ));
                     }
                 } else if self.format == ArchiveKind::Core(ArchiveFormat::Zip) {
-                    match zip_kinds.as_ref().and_then(|kinds| kinds.get(entry.index)) {
+                    match zip_kinds.as_ref().and_then(|kinds| kinds.get(index)) {
                         Some(kind) => {
                             if let Some(refusal) = kind.refusal() {
                                 return Err(refusal);
@@ -3120,7 +3215,7 @@ impl ArchiveDoc {
                 )));
             }
             safe_join(dest, &entry.name)?;
-            entries.push(entry);
+            entries.push((index, entry));
         }
         let mut missing_dest: Vec<PathBuf> = Vec::new();
         {
@@ -3142,12 +3237,12 @@ impl ArchiveDoc {
         // drives rollback: a mid-write failure removes files and
         // directories this extraction created, never pre-existing
         // ones (replaced files cannot be restored; see below).
-        let mut plan: Vec<(&EntryView, PathBuf, bool)> = Vec::new();
+        let mut plan: Vec<(usize, &EntryView, PathBuf, bool)> = Vec::new();
         let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
         let mut folded: std::collections::HashMap<String, PathBuf> =
             std::collections::HashMap::new();
         let mut budget = ExtractionBudget::default();
-        for entry in entries {
+        for (index, entry) in entries {
             let path = safe_join(&dest, &entry.name)?;
             // An existing ancestor that is not a directory (a
             // regular file, fifo, ...) can never become the
@@ -3242,12 +3337,12 @@ impl ArchiveDoc {
                     return Err(ArchiveError::Invalid("destination file exists"));
                 }
             }
-            plan.push((entry, path, existed));
+            plan.push((index, entry, path, existed));
         }
         // Whole-archive ratio for formats without per-entry packed
         // sizes (solid 7z): per-entry checks above cannot see it.
-        if self.archive_size > 0 {
-            budget.check_archive_ratio(budget.total_bytes(), self.archive_size)?;
+        if self.effective_archive_size() > 0 {
+            budget.check_archive_ratio(budget.total_bytes(), self.effective_archive_size())?;
         }
         // A file entry that is also an ancestor of another entry
         // can never extract cleanly; refuse before writing. The
@@ -3259,10 +3354,10 @@ impl ArchiveDoc {
         let fold_of = |p: &Path| crate::analysis::destination_fold(&p.to_string_lossy());
         let file_folds: HashSet<String> = plan
             .iter()
-            .filter(|(e, _, _)| !e.is_dir)
-            .map(|(_, p, _)| fold_of(p))
+            .filter(|(_, e, _, _)| !e.is_dir)
+            .map(|(_, _, p, _)| fold_of(p))
             .collect();
-        for (_, path, _) in &plan {
+        for (_, _, path, _) in &plan {
             let folded = fold_of(path);
             let mut ancestor = folded.as_str();
             while let Some((parent, _)) = ancestor.rsplit_once('/') {
@@ -3279,7 +3374,7 @@ impl ArchiveDoc {
         // rollback candidates, deepest first.
         let mut new_dirs: Vec<PathBuf> = Vec::new();
         let mut new_dir_set: HashSet<PathBuf> = HashSet::new();
-        for (_, path, _) in &plan {
+        for (_, _, path, _) in &plan {
             let mut cur = path.parent().map(|p| p.to_path_buf());
             while let Some(dir) = cur {
                 if dir == dest || !dir.starts_with(&dest) {
@@ -3291,7 +3386,7 @@ impl ArchiveDoc {
                 cur = dir.parent().map(|p| p.to_path_buf());
             }
         }
-        for (entry, path, existed) in &plan {
+        for (_, entry, path, existed) in &plan {
             if entry.is_dir && !existed && new_dir_set.insert(path.clone()) {
                 new_dirs.push(path.clone());
             }
@@ -3311,7 +3406,7 @@ impl ArchiveDoc {
         // One payload cache across verify and write passes:
         // package payloads decode once per extraction.
         let mut cache = PayloadCache::default();
-        for (entry, _path, existed) in &plan {
+        for (index, entry, _path, existed) in &plan {
             if entry.is_dir {
                 continue;
             }
@@ -3322,7 +3417,7 @@ impl ArchiveDoc {
             if *existed && overwrite == Overwrite::Skip {
                 continue;
             }
-            let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
+            let bytes = self.read_entry_cached(*index, password, &mut cache)?;
             if bytes.len() as u64 != entry.size {
                 return Err(ArchiveError::Invalid(
                     "decoded entry size does not match the listing",
@@ -3336,7 +3431,7 @@ impl ArchiveDoc {
                              mtimes: &mut MtimeRestorer,
                              created_files: &mut Vec<PathBuf>|
          -> Result<()> {
-            for (entry, path, existed) in &plan {
+            for (index, entry, path, existed) in &plan {
                 if entry.is_dir {
                     let dir = create_contained_dir(&dest, &entry.name)?;
                     mtimes.dir(&dir, entry.modified_unix);
@@ -3371,7 +3466,7 @@ impl ArchiveDoc {
                 if *existed && !now_exists {
                     existed_now = false;
                 }
-                let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
+                let bytes = self.read_entry_cached(*index, password, &mut cache)?;
                 if bytes.len() as u64 != entry.size {
                     return Err(ArchiveError::Invalid(
                         "decoded entry size does not match the listing",
@@ -4460,14 +4555,15 @@ pub(crate) fn verify_reopened(
     reopened
         .entries
         .iter()
+        .enumerate()
         .zip(items.iter())
-        .all(|(entry, item)| {
+        .all(|((pos, entry), item)| {
             key(&entry.name) == key(&item.archive_name)
                 && entry.is_dir == item.is_dir
                 && entry.size == item.data.len() as u64
                 && (item.is_dir
                     || reopened
-                        .read_entry_cached(entry.index, None, &mut cache)
+                        .read_entry_cached(pos, None, &mut cache)
                         .is_ok_and(|bytes| bytes == item.data))
         })
 }
@@ -4588,8 +4684,8 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             if c.is_control()
                 || matches!(c,
                     '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
                     | '\u{feff}'
                     // Windows-illegal filename characters
                     // (the colon is also the ADS separator):
@@ -4641,6 +4737,7 @@ impl ArchiveDoc {
     /// with a password (mirrors the read/extract gates).
     pub(crate) fn entry_decryptable(
         &self,
+        pos: usize,
         entry: &EntryView,
         zip_kinds: Option<&[ZipEncryption]>,
     ) -> bool {
@@ -4650,7 +4747,7 @@ impl ArchiveDoc {
         match self.format {
             ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => entry.decryptable,
             ArchiveKind::Core(ArchiveFormat::Zip) => zip_kinds
-                .and_then(|kinds| kinds.get(entry.index))
+                .and_then(|kinds| kinds.get(pos))
                 .is_some_and(|kind| {
                     matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
                 }),
@@ -4756,6 +4853,29 @@ impl ArchiveDoc {
             }
             _ => {}
         }
+        // Executable bits on non-ZIP sources (tar mode in
+        // entry detail) drop silently unless named, exactly
+        // as ZIP exec bits are named above.
+        if self.format != ArchiveKind::Core(ArchiveFormat::Zip) {
+            let executable = self
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .filter(|e| {
+                    e.detail
+                        .strip_prefix("mode ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+                        .is_some_and(|mode| mode & 0o111 != 0)
+                })
+                .count();
+            if executable > 0 {
+                warnings.push(format!(
+                    "executable permission bits on {executable} entr{} are not carried into the converted archive",
+                    if executable == 1 { "y" } else { "ies" }
+                ));
+            }
+        }
         warnings.iter().map(|w| sanitize_metadata_line(w)).collect()
     }
 
@@ -4779,6 +4899,7 @@ impl ArchiveDoc {
         wanted.sort_unstable();
         wanted.dedup();
         let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
         let zip_kinds = self.zip_encryptions();
         let mut shells: Vec<CreateItem> = Vec::new();
         // Per-entry bomb budget, mirroring extraction exactly:
@@ -4796,6 +4917,17 @@ impl ArchiveDoc {
                 plan.problems.push(format!("no entry with index {index}"));
                 continue;
             };
+            // Duplicate directory entries (routine in tar)
+            // dedupe like extraction, instead of convert
+            // refusing a shape extract accepts. Payload/link
+            // dirs are judged below, never deduped away.
+            if entry.is_dir
+                && !entry.is_refused_kind()
+                && !entry.dir_carries_payload()
+                && !seen_dirs.insert(crate::analysis::destination_key(&entry.name))
+            {
+                continue;
+            }
             plan.indices.push(index);
             if entry.is_dir {
                 plan.directories += 1;
@@ -4815,10 +4947,10 @@ impl ArchiveDoc {
                     entry.name
                 ));
             }
-            if entry.is_dir && entry.size > 0 {
+            if entry.dir_carries_payload() {
                 plan.problems.push(format!(
-                    "{} is a directory entry carrying {} data byte(s) conversion would drop",
-                    entry.name, entry.size
+                    "{} is a directory entry carrying payload bytes conversion would drop",
+                    entry.name
                 ));
             }
             if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
@@ -4836,7 +4968,7 @@ impl ArchiveDoc {
                 Encryption::Yes if entry.is_dir => {}
                 Encryption::Yes => {
                     plan.encrypted += 1;
-                    if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
+                    if !self.entry_decryptable(index, entry, zip_kinds.as_deref()) {
                         plan.problems.push(format!(
                             "{} is password-protected with encryption that cannot be decrypted here",
                             entry.name
@@ -4876,12 +5008,12 @@ impl ArchiveDoc {
                 "more than {MAX_CREATE_ITEMS} entries selected for one archive"
             ));
         }
-        if self.archive_size > 0 {
+        if self.effective_archive_size() > 0 {
             // Same whole-archive bomb ratio as extraction, so a
             // solid-archive bomb cannot be laundered through
             // convert (which decodes every entry into memory).
             if let Err(e) = ExtractionBudget::default()
-                .check_archive_ratio(plan.total_unpacked, self.archive_size)
+                .check_archive_ratio(plan.total_unpacked, self.effective_archive_size())
             {
                 plan.problems.push(e.to_string());
             }
@@ -5189,7 +5321,16 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                 prefs.recent.push(PathBuf::from(path));
             }
             _ => {
-                if prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES {
+                // Duplicate unknown keys are as ambiguous
+                // as duplicate scalars: two values for one
+                // future setting must fail closed, not be
+                // preserved for a later build to split on.
+                if prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES
+                    || prefs
+                        .unknown_lines
+                        .iter()
+                        .any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+                {
                     return failed();
                 }
                 prefs.unknown_lines.push(line.to_string());
@@ -5243,6 +5384,7 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
             && text.trim() == text
             && !text.chars().any(|c| c.is_control())
             && !written_recents.iter().any(|w| w == text.as_ref())
+            && (out.len() + text.len() + 8) as u64 <= MAX_PREFS_BYTES
         {
             written_recents.push(text.clone().into_owned());
             out.push_str(&format!("recent={text}\n"));
@@ -5251,6 +5393,7 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
     // Preserved future-build lines, verbatim. Parse guarantees
     // they are single-line key=value with an unknown key, so they
     // can never masquerade as a known setting on re-load.
+    let mut written_unknown_keys: Vec<String> = Vec::new();
     for line in prefs.unknown_lines.iter().take(MAX_PRESERVED_PREF_LINES) {
         // Fields are public, so re-validate at serialize time:
         // an unknown line must never masquerade as a known
@@ -5267,7 +5410,21 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
                 && k.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         });
-        if !known && key_ok && line.trim() == line && !line.chars().any(|c| c.is_control()) {
+        let unknown_key = line
+            .split_once('=')
+            .map(|(k, _)| k.trim().to_string())
+            .unwrap_or_default();
+        // Never emit past the prefs byte cap or a duplicate
+        // unknown key: either poisons the next strict load,
+        // and the serializer re-validates forged structs.
+        if !known
+            && key_ok
+            && line.trim() == line
+            && !line.chars().any(|c| c.is_control())
+            && !written_unknown_keys.contains(&unknown_key)
+            && (out.len() + line.len() + 1) as u64 <= MAX_PREFS_BYTES
+        {
+            written_unknown_keys.push(unknown_key);
             out.push_str(line);
             out.push('\n');
         }
@@ -5615,7 +5772,11 @@ impl DropQueue {
             );
         }
         for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
-            expand_path(
+            // One vanished/unreadable subtree skips with a
+            // warning like symlinks/specials, instead of
+            // aborting expansion of everything else. Limit
+            // errors still propagate (budget, not shape).
+            match expand_path(
                 &item.path,
                 &item.archive_name,
                 0,
@@ -5623,7 +5784,18 @@ impl DropQueue {
                 &mut out,
                 &mut warnings,
                 &mut suppressed,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(e @ ArchiveError::LimitExceeded(_)) => return Err(e),
+                Err(e) => expand_warn(
+                    &mut warnings,
+                    &mut suppressed,
+                    format!(
+                        "skipped unreadable queued item {}: {e}",
+                        item.path.display()
+                    ),
+                ),
+            }
         }
         // Judge the resulting set, not just each source:
         // a tree colliding with itself (A.txt + a.txt)
@@ -5801,7 +5973,7 @@ fn expand_path(
                 );
                 continue;
             };
-            expand_path(
+            match expand_path(
                 &child,
                 &format!("{archive_name}/{name}"),
                 depth + 1,
@@ -5809,7 +5981,15 @@ fn expand_path(
                 out,
                 warnings,
                 suppressed,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(e @ ArchiveError::LimitExceeded(_)) => return Err(e),
+                Err(e) => expand_warn(
+                    warnings,
+                    suppressed,
+                    format!("skipped unreadable entry {}: {e}", child.display()),
+                ),
+            }
         }
     } else {
         // Bounded, no-follow read: check the declared size

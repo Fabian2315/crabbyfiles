@@ -448,6 +448,12 @@ pub struct TarProbe {
     /// Pax (`x`) headers whose records did not parse: the
     /// overrides they claimed cannot be trusted or walked.
     pub malformed_pax_headers: usize,
+    /// No end-of-archive zero blocks at all (exact EOF
+    /// after the last entry): the stream may be truncated,
+    /// as the strict audit's tar.no-end-marker warns.
+    pub missing_end_marker: bool,
+    /// A single zero block where two are required.
+    pub short_end_marker: bool,
 }
 
 const MAX_PROBE_TAR_HEADERS: usize = 8192;
@@ -536,6 +542,8 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         scan_capped: false,
         trailing_nonzero_bytes: 0,
         malformed_pax_headers: 0,
+        missing_end_marker: false,
+        short_end_marker: false,
     };
     let mut pos = 0usize;
     let mut pending_pax_size: Option<u64> = None;
@@ -555,10 +563,15 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             // by readers, anything else is truncation.
             if pos != data.len() {
                 probe.truncated = true;
+            } else if probe.headers_scanned > 0 {
+                probe.missing_end_marker = true;
             }
             break;
         };
         if block.iter().all(|&b| b == 0) {
+            if data.len() - pos < 1024 {
+                probe.short_end_marker = true;
+            }
             probe.trailing_nonzero_bytes = data[pos..].iter().filter(|&&b| b != 0).count();
             break;
         }
@@ -816,6 +829,9 @@ impl ArchiveProbe {
             if t.trailing_nonzero_bytes > 0 {
                 parts.push("data after end-of-archive marker".to_string());
             }
+            if t.missing_end_marker || t.short_end_marker {
+                parts.push("missing/short end-of-archive marker".to_string());
+            }
         }
         parts.join(", ")
     }
@@ -963,7 +979,10 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                     .into(),
             );
         }
-        if z.encrypted_entries.is_none() && z.entries_total > 0 && !z.multi_disk {
+        if z.encrypted_entries.is_none()
+            && (z.entries_total > 0 || z.central_dir_size > 0)
+            && !z.multi_disk
+        {
             // The directory could not be walked (over the
             // probe cap, or forged extents): encryption state
             // is unknown, and saying nothing beside the other
@@ -1008,6 +1027,16 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 "{} malformed pax header(s): claimed overrides cannot be trusted",
                 t.malformed_pax_headers
             ));
+        }
+        if t.missing_end_marker {
+            probe
+                .warnings
+                .push("tar has no end-of-archive marker: the stream may be truncated".into());
+        }
+        if t.short_end_marker {
+            probe
+                .warnings
+                .push("tar end-of-archive marker is a single zero block, not two".into());
         }
         if t.sparse_entries > 0 {
             probe.warnings.push(format!(
