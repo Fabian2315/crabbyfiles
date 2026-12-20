@@ -357,7 +357,13 @@ fn truncate_component(stem: &str, ext: &str) -> String {
         out.push(c);
     }
     if out.is_empty() {
-        out.push_str("file");
+        // A retained extension can leave fewer than four bytes for the fallback.
+        for c in "file".chars() {
+            if !fits(&format!("{out}{c}{ext}")) {
+                break;
+            }
+            out.push(c);
+        }
     }
     let mut out = out.trim_end_matches(['.', ' ']).to_string();
     // Truncation and trimming can expose a reserved first-dot stem.
@@ -579,6 +585,29 @@ mod tests {
             "input={input:?}, suggestion={suggestion:?}, issues={:?}",
             audit_name(&suggestion)
         );
+    }
+
+    #[test]
+    fn fallback_stem_fits_with_long_extension() {
+        for (length, fallback) in [(251, "fil"), (252, "fi"), (253, "f")] {
+            let extension = "a".repeat(length);
+            let input = format!("🦀.{extension}");
+            let suggestion = suggest_safe_name(&input, &|_| false);
+            assert_eq!(
+                suggestion,
+                format!("{fallback}.{extension}"),
+                "input={input:?}"
+            );
+            assert_eq!(suggestion.len(), MAX_COMPONENT, "input={input:?}");
+            assert!(
+                suggestion.encode_utf16().count() <= MAX_COMPONENT,
+                "input={input:?}"
+            );
+            assert!(
+                audit_name(&suggestion).is_empty(),
+                "input={input:?}, suggestion={suggestion:?}"
+            );
+        }
     }
 
     #[test]
