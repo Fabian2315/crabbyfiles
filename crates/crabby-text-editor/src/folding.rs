@@ -1533,7 +1533,11 @@ pub fn fold_report(folds: &[FoldRange], state: &FoldState, total_lines: usize) -
         FoldKind::Tag,
         FoldKind::Marker,
     ];
-    let visible = state.visible_lines(folds, total_lines).len();
+    // Arithmetic, not materialised (proof9): a forged
+    // total_lines of usize::MAX made the report allocate
+    // until OOM even though hidden_line_count was already
+    // interval arithmetic.
+    let visible = total_lines.saturating_sub(state.hidden_line_count(folds, total_lines));
     FoldReport {
         total_folds: folds.len(),
         collapsed: folds
@@ -1567,11 +1571,22 @@ impl FoldState {
         if line >= total_lines || self.is_hidden(folds, line) {
             return None;
         }
-        Some(
-            self.visible_lines(folds, total_lines)
-                .binary_search(&line)
-                .ok()?,
-        )
+        // Line minus hidden lines before it, over intervals —
+        // materialising the projection was O(total_lines)
+        // allocation for one index (proof9).
+        let hidden_before: usize = self
+            .hidden_intervals(folds)
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(line.saturating_sub(1));
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        Some(line - hidden_before.min(line))
     }
 
     /// Document line at visible-projection `index`
@@ -1582,11 +1597,24 @@ impl FoldState {
         total_lines: usize,
         index: usize,
     ) -> Option<usize> {
-        let visible = self.visible_lines(folds, total_lines);
-        visible
-            .get(index)
-            .copied()
-            .or_else(|| visible.last().copied())
+        if total_lines == 0 {
+            return None;
+        }
+        // Interval arithmetic inverse of visible_index_of_line
+        // (proof9); over-large indices clamp to the last
+        // visible line as before.
+        let visible_count = total_lines.saturating_sub(self.hidden_line_count(folds, total_lines));
+        if visible_count == 0 {
+            return None;
+        }
+        let mut line = index.min(visible_count - 1);
+        for (start, end) in self.hidden_intervals(folds) {
+            if line < start {
+                break;
+            }
+            line = line.saturating_add(end.saturating_sub(start).saturating_add(1));
+        }
+        Some(line.min(total_lines - 1))
     }
 
     /// Collapse exactly the folds at `level`, leaving other
@@ -1801,5 +1829,29 @@ mod leap8_tests {
         assert_eq!(state.hidden_line_count(&[], usize::MAX), 0);
         assert_eq!(state.visible_step(&[], usize::MAX, 5, 1), 6);
         assert_eq!(state.visible_lines(&[], 3), vec![0, 1, 2]);
+    }
+    #[test]
+    fn proof9_fold_report_and_projection_arithmetic_at_huge_total() {
+        let folds = vec![FoldRange {
+            start_line: 0,
+            end_line: 2,
+            level: 0,
+            kind: FoldKind::Brace,
+            fingerprint: 7,
+        }];
+        let mut state = FoldState::new();
+        state.set_collapsed([(0, 7)]);
+        let report = fold_report(&folds, &state, usize::MAX);
+        assert_eq!(report.hidden_lines, 2);
+        assert_eq!(report.visible_lines, usize::MAX - 2);
+        assert_eq!(
+            state.visible_index_of_line(&folds, usize::MAX, usize::MAX - 1),
+            Some(usize::MAX - 3)
+        );
+        assert_eq!(
+            state.line_at_visible_index(&folds, usize::MAX, usize::MAX - 3),
+            Some(usize::MAX - 1)
+        );
+        assert_eq!(state.visible_index_of_line(&folds, usize::MAX, 1), None);
     }
 }

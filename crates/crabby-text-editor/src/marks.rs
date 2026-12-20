@@ -25,7 +25,7 @@ pub const MAX_JUMP_HISTORY: usize = 256;
 fn sanitise_label(label: &str) -> String {
     label
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
         .take(MAX_BOOKMARK_LABEL_CHARS)
         .collect::<String>()
         .trim()
@@ -403,5 +403,9 @@ mod tests {
         history.push(JumpLocation { line: 5, col: 0 });
         history.apply_edit(0, 0, usize::MAX);
         assert_eq!(history.current().unwrap().line, usize::MAX);
+    }
+    #[test]
+    fn proof9_bookmark_label_strips_format_spoofing() {
+        assert_eq!(sanitise_label("a\u{202e}b\u{e0041}c"), "abc");
     }
 }

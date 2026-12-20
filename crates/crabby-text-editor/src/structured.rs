@@ -20,6 +20,8 @@
 //! is linear-ish and char-boundary safe; nothing panics on
 //! truncated or adversarial input.
 
+use crate::leap17::valid_json_number;
+
 /// Most input one structured check will examine.
 pub const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
 /// Deepest JSON/XML nesting accepted before an error.
@@ -416,10 +418,14 @@ impl JsonValue {
         }
     }
 
-    /// Numeric value if the lexeme parses as a finite f64.
+    /// Numeric value if the lexeme is a JSON number with a
+    /// finite f64 view. A forged lexeme (`+1`, `01`, `NaN`)
+    /// is not a number just because Rust's parser is lax.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            JsonValue::Number(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()),
+            JsonValue::Number(n) if valid_json_number(n) => {
+                n.parse::<f64>().ok().filter(|v| v.is_finite())
+            }
             _ => None,
         }
     }
@@ -550,10 +556,21 @@ impl JsonValue {
                     JsonValue::Null => out.push_str("null"),
                     JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
                     JsonValue::Number(n) => {
-                        if n.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                        // Never render a forged lexeme verbatim
+                        // (proof9: `1,2` injected structure,
+                        // `NaN` emitted invalid JSON). An
+                        // invalid lexeme renders as null, the
+                        // same honesty rule as a truncated render
+                        // being marked.
+                        let rendered = if valid_json_number(n) {
+                            n.as_str()
+                        } else {
+                            "null"
+                        };
+                        if rendered.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
                             return false;
                         }
-                        out.push_str(n);
+                        out.push_str(rendered);
                     }
                     JsonValue::String(s) => {
                         if s.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
@@ -2073,5 +2090,16 @@ mod tests {
             assert!(!check_xml(bad).valid, "{bad}");
         }
         assert!(check_xml("<r>&#65;&#x42;</r>").valid);
+    }
+    #[test]
+    fn proof9_forged_number_lexeme_never_renders_verbatim() {
+        for bad in ["NaN", "1,2", "", "+1", "01", "1e", "--1"] {
+            let v = JsonValue::Number(bad.into());
+            assert_eq!(v.to_minified(), "null", "{bad:?}");
+            assert_eq!(v.as_f64(), None, "{bad:?}");
+        }
+        let arr = JsonValue::Array(vec![JsonValue::Number("1,2".into())]);
+        assert_eq!(arr.to_minified(), "[null]");
+        assert_eq!(JsonValue::Number("-1.5e3".into()).to_minified(), "-1.5e3");
     }
 }

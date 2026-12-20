@@ -189,7 +189,12 @@ pub fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 4096 {
         return false;
     }
-    if path.starts_with('/') || path.contains('\\') || path.chars().any(|c| c.is_control()) {
+    // Format chars in a component spoof the joined name
+    // (report<RTLO>cod.exe) exactly as in a basename.
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(crate::unicode_audit::is_display_hostile)
+    {
         return false;
     }
     let bytes = path.as_bytes();
@@ -1190,5 +1195,18 @@ Subject: [PATCH] fix thing
         let p = parse_patch("--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+first\n").unwrap();
         let out = apply_patch("one\n", &p.files[0], ApplyOptions::default()).unwrap();
         assert_eq!(out.text, "first\none\n");
+    }
+    #[test]
+    fn proof9_safe_path_rejects_format_spoofing() {
+        for path in [
+            "src/report\u{202e}cod.exe",
+            "src/a\u{e0041}.txt",
+            "src/a\u{13430}.txt",
+            "src/a\u{2061}.txt",
+            "src/a\u{1fffe}.txt",
+        ] {
+            assert!(!is_safe_relative_path(path), "{path:?} accepted");
+        }
+        assert!(is_safe_relative_path("src/résumé.txt"));
     }
 }
