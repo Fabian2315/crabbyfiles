@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Terminal: document shipped shortcuts (2026-12-20, #776)
+- **Terminal README keybindings audited against code**: document
+  the default bindings and override format, including
+  fresh-shell reopen/duplicate behavior, active-tab find and
+  secondary-pane closing. State the Windows punctuation-event
+  limitation and the X11 bookmark-key layout verification gap.
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
