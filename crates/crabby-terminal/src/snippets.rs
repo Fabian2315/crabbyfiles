@@ -77,6 +77,16 @@ impl Snippet {
         if body.contains('\0') {
             return Err("snippet body contains NUL".to_string());
         }
+        // The body is typed into a live prompt: ESC/OSC and
+        // spoof-format characters in it are terminal control,
+        // not command text (proof round 9). Tab/newline/CR
+        // stay: multiline bodies are flagged, not banned.
+        if body.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::proof3::is_spoof_format(c)
+        }) {
+            return Err("snippet body contains control characters".to_string());
+        }
         // Validate placeholders eagerly so a broken snippet
         // fails at save time, not at 2 a.m. during an incident.
         parse_placeholders(body)?;
@@ -217,6 +227,38 @@ pub struct Expansion {
     pub quoted: Vec<String>,
 }
 
+/// Is the placeholder at byte `at` inside single/double
+/// quotes in the template? Small shell-quote scan: backslash
+/// escapes outside single quotes.
+fn placeholder_is_quoted(body: &str, at: usize) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = body[..at].chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            _ => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+        }
+    }
+    quote.is_some()
+}
+
 /// Expand `snippet` with `values`. When `quote_dialect` is
 /// given, supplied values (not defaults, which are part of
 /// the authored template) are quoted for that shell.
@@ -226,6 +268,23 @@ pub fn expand(
     quote_dialect: Option<ShellDialect>,
 ) -> Result<Expansion, String> {
     let placeholders = parse_placeholders(&snippet.body)?;
+    // A placeholder inside template quotes is not a bare
+    // argument: inserting a quoted value there leaves it
+    // inside the template's quotes, where `$(…)` still
+    // executes in double quotes and a crafted value breaks
+    // out of single quotes (proof round 9). Quoting was
+    // requested precisely to make the value inert, so
+    // refuse rather than pretend.
+    if quote_dialect.is_some() {
+        for ph in &placeholders {
+            if placeholder_is_quoted(&snippet.body, ph.span.0) {
+                return Err(format!(
+                    "placeholder '{}' is inside template quotes;                      quoted expansion needs a bare placeholder",
+                    ph.name
+                ));
+            }
+        }
+    }
     // Bound the expansion: 32 placeholders naming one huge
     // value must not multiply it into an unbounded insert.
     const MAX_EXPANSION_BYTES: usize = 256 * 1024;
@@ -244,6 +303,22 @@ pub fn expand(
             Some((_, value)) => {
                 if value.contains('\0') {
                     return Err(format!("value for '{}' contains NUL", ph.name));
+                }
+                if value.chars().any(|c| {
+                    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                        || crate::proof3::is_spoof_format(c)
+                }) {
+                    return Err(format!(
+                        "value for '{}' contains control characters",
+                        ph.name
+                    ));
+                }
+                // Cmd values that cannot be made inert are
+                // refused here too, not just in plan_drop.
+                if quote_dialect == Some(ShellDialect::Cmd) {
+                    if let Some(reason) = crate::drop_quote::cmd_refusal_reason(value) {
+                        return Err(format!("value for '{}': {reason}", ph.name));
+                    }
                 }
                 match quote_dialect {
                     Some(dialect) => {
@@ -371,10 +446,22 @@ impl SnippetLibrary {
         if self.snippets.len() >= MAX_SNIPPETS {
             return Err(format!("snippet library full (cap {MAX_SNIPPETS})"));
         }
-        if self.get(&snippet.name).is_some() {
-            return Err(format!("duplicate snippet name '{}'", snippet.name));
+        // Revalidate through the constructors: `Snippet`'s
+        // fields are pub, so a forged value can carry a name
+        // or description that injects whole records into
+        // `to_text`, a NUL body, or spoof-format tags that
+        // `Snippet::new`/`with_tags` would have refused
+        // (proof round 9). The stored snippet is the
+        // normalised one; frecency is preserved.
+        let tag_refs: Vec<&str> = snippet.tags.iter().map(|s| s.as_str()).collect();
+        let mut clean = Snippet::new(&snippet.name, &snippet.body)?.with_tags(&tag_refs)?;
+        clean.description = clean_description(&snippet.description)?;
+        clean.uses = snippet.uses;
+        clean.last_used_ms = snippet.last_used_ms;
+        if self.get(&clean.name).is_some() {
+            return Err(format!("duplicate snippet name '{}'", clean.name));
         }
-        self.snippets.push(snippet);
+        self.snippets.push(clean);
         Ok(())
     }
 
@@ -465,7 +552,20 @@ impl SnippetLibrary {
                 out.push_str(&format!("last_used_ms: {}\n", s.last_used_ms));
             }
             out.push_str("body:\n");
-            out.push_str(&s.body);
+            // Escape body lines that would read as the record
+            // separator (or an escaped separator): a body
+            // containing `---` used to truncate on reload
+            // (proof round 9).
+            for (i, line) in s.body.split('\n').enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                let bare = line.trim_start_matches('\\');
+                if bare.trim() == "---" && line.trim() == line {
+                    out.push('\\');
+                }
+                out.push_str(line);
+            }
             if !s.body.ends_with('\n') {
                 out.push('\n');
             }
@@ -514,6 +614,33 @@ impl SnippetLibrary {
     }
 }
 
+/// Description discipline, shared by import and `add`: the
+/// palette shows it, so it gets the name's control/spoof
+/// refusal (it previously bypassed both), capped at 256
+/// chars as the importer always did.
+fn clean_description(description: &str) -> Result<String, String> {
+    if description
+        .chars()
+        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    {
+        return Err("snippet description contains control characters".to_string());
+    }
+    Ok(description.chars().take(256).collect())
+}
+
+/// The writer's integer spelling: ASCII digits, no sign, no
+/// leading zero unless the value is exactly `0`. `+5`/`005`
+/// are spellings `to_text` never emits (proof round 9).
+fn parse_canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let mut name: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
@@ -521,6 +648,7 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let mut uses: u64 = 0;
     let mut last_used_ms: u64 = 0;
     let mut body: Option<String> = None;
+    let mut seen: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -528,18 +656,39 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
             // Body is verbatim to the end of the record; one
             // trailing newline (the record terminator) is not
             // part of it.
-            let mut text = lines[i + 1..].join("\n");
+            let mut text = lines[i + 1..]
+                .iter()
+                .map(|line| {
+                    // Inverse of to_text's separator escape.
+                    let bare = line.trim_start_matches('\\');
+                    if line.starts_with('\\') && bare.trim() == "---" && line.trim() == *line {
+                        &line[1..]
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             if text.ends_with('\n') {
                 text.pop();
             }
             body = Some(text);
             break;
         }
+        // Never echo the line: it is exactly the hostile text.
         let (key, value) = line
             .split_once(':')
-            .ok_or_else(|| format!("bad snippet field line '{line}'"))?;
+            .ok_or_else(|| "bad snippet field line".to_string())?;
         let value = value.trim();
-        match key.trim() {
+        // Duplicate fields are refused, not last-wins: a
+        // second `name:`/`uses:` silently replacing the first
+        // is how a reviewed record becomes a different one.
+        let key = key.trim();
+        if seen.contains(&key) {
+            return Err(format!("duplicate snippet field '{key}'"));
+        }
+        seen.push(key);
+        match key {
             "name" => name = Some(value.to_string()),
             "tags" => {
                 tags = value
@@ -549,9 +698,9 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     .collect()
             }
             "description" => description = value.to_string(),
-            "uses" => uses = value.parse().map_err(|_| "bad uses count".to_string())?,
+            "uses" => uses = parse_canonical_u64(value).ok_or("bad uses count".to_string())?,
             "last_used_ms" => {
-                last_used_ms = value.parse().map_err(|_| "bad last_used_ms".to_string())?
+                last_used_ms = parse_canonical_u64(value).ok_or("bad last_used_ms".to_string())?
             }
             // Refused by name: importing a snippet must never
             // import code that runs around it.
@@ -561,7 +710,8 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     key.trim()
                 ));
             }
-            other => return Err(format!("unknown snippet field '{other}'")),
+            // Do not echo the unknown key either.
+            _other => return Err("unknown snippet field".to_string()),
         }
         i += 1;
     }
@@ -569,7 +719,7 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let body = body.ok_or("snippet record without a body")?;
     let tag_refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
     let mut snippet = Snippet::new(&name, &body)?.with_tags(&tag_refs)?;
-    snippet.description = description.chars().take(256).collect();
+    snippet.description = clean_description(&description)?;
     snippet.uses = uses;
     snippet.last_used_ms = last_used_ms;
     Ok(snippet)

@@ -418,14 +418,16 @@ impl SessionState {
                     // Exactly the writer's decimal spelling:
                     // `+1`/`01`/extra spaces are malformed
                     // (skipped, slot not consumed), not a reset
-                    // to 0. An overflowing digit string
-                    // saturates and is clamped to the last tab
-                    // below.
-                    state.active = rest
+                    // to 0. An out-of-domain index (the writer
+                    // emits < MAX_TABS) is a clamped fallback
+                    // only: it must not claim the slot and
+                    // block a later in-domain record (proof 9).
+                    let value = rest
                         .parse::<u64>()
                         .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
                         .unwrap_or(usize::MAX);
-                    seen_active = true;
+                    state.active = value;
+                    seen_active = value < MAX_TABS;
                 }
                 continue;
             }
@@ -436,8 +438,12 @@ impl SessionState {
                     // to parse, claim the singleton slot, and
                     // block the real record after them.
                     if let Some(size) = parse_points(rest) {
+                        // Out-of-domain sizes clamp as a
+                        // fallback but do not claim the slot:
+                        // `font-size 100` before the writer's
+                        // `font-size 16` must not win (proof 9).
                         state.font_size = clamp_font_size(size);
-                        seen_font = true;
+                        seen_font = (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size);
                     }
                 }
                 continue;
@@ -497,17 +503,25 @@ impl SessionState {
                     }
                 }
                 ["custom-title", index, title] => {
-                    if custom_titles.len() < MAX_TABS && canonical_decimal(index) {
+                    // Empty titles and out-of-range indices do
+                    // not claim a slot/cap entry: they blocked
+                    // the real title after them (proof 9).
+                    let title = sanitize_title(&unescape(title));
+                    if custom_titles.len() < MAX_TABS
+                        && canonical_decimal(index)
+                        && !title.trim().is_empty()
+                    {
                         if let Ok(index) = index.parse::<usize>() {
-                            if !custom_titles.iter().any(|(i, _)| *i == index) {
-                                custom_titles.push((index, sanitize_title(&unescape(title))));
+                            if index < MAX_TABS && !custom_titles.iter().any(|(i, _)| *i == index) {
+                                custom_titles.push((index, title));
                             }
                         }
                     }
                 }
                 ["split-custom-title", title] => {
-                    if split_custom_title.is_none() {
-                        split_custom_title = Some(sanitize_title(&unescape(title)));
+                    let title = sanitize_title(&unescape(title));
+                    if split_custom_title.is_none() && !title.trim().is_empty() {
+                        split_custom_title = Some(title);
                     }
                 }
                 ["split", orient, ratio, focus, profile, cwd]
@@ -547,7 +561,9 @@ impl SessionState {
                                 custom_title: false,
                             },
                         });
-                        seen_split = true;
+                        // Out-of-domain ratio clamps as a
+                        // fallback without claiming the slot.
+                        seen_split = (200..=800).contains(&milli);
                     }
                 }
                 _ => {} // unknown/malformed line: skip, keep the rest

@@ -97,18 +97,35 @@ pub fn parse_small_decimal(raw: &str, max: u32) -> Option<u32> {
 /// surroundings: bidi overrides/isolates, zero-width marks,
 /// variation selectors, tag characters, shorthand and
 /// musical format controls, Mongolian free variation
-/// selectors. Never valid in host-facing text, a key name, or
-/// an echoed config error — they exist to make one string
-/// look like another on a surface the program does not own.
+/// selectors, the remaining Cf controls (Arabic/Syriac format
+/// marks, Egyptian hieroglyph format controls U+13430–1343F),
+/// the Specials block (U+FDD0–FDEF and U+FFF0–FFF8), and
+/// every plane's noncharacters (U+*FFFE/U+*FFFF). Never valid
+/// in host-facing text, a key name, or an echoed config
+/// error — they exist to make one string look like another
+/// on a surface the program does not own (proof round 9:
+/// the Egyptian/Specials/noncharacter families passed every
+/// sanitizer built on this set).
 pub fn is_hidden_format(ch: char) -> bool {
+    let n = ch as u32;
+    // Plane noncharacters: U+FFFE/U+FFFF in every plane.
+    if n & 0xfffe == 0xfffe {
+        return true;
+    }
     matches!(ch,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        '\u{00ad}' | '\u{034f}'
+        | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}' | '\u{0891}' | '\u{08e2}'
+        | '\u{115f}' | '\u{1160}'
         | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180d}' | '\u{180e}' | '\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{fdd0}'..='\u{fdef}'
+        | '\u{fff0}'..='\u{fff8}' | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
         | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
@@ -443,28 +460,22 @@ mod tests {
 
     #[test]
     fn mode_tracker_sees_c1_introducers() {
-        // A program speaking C1 must not evade mode tracking
-        // or the OSC gate while the grid honours it.
+        // Superseded in proof round 9: the grid prints C1
+        // bytes as text (they are also UTF-8 continuation
+        // bytes), so the acting tracker must not dispatch
+        // modes/OSC for them. Replay classifiers (vt) keep
+        // the ECMA reading; this tracker mirrors the grid.
         let mut tracker = ModeTracker::new();
-        let events = tracker.feed(b"\x9b?1004h");
-        assert_eq!(
-            events,
-            vec![ModeEvent::DecMode {
-                mode: 1004,
-                set: true
-            }]
-        );
-        let events = tracker.feed(b"\x9d52;c;?\x9c");
-        assert_eq!(events, vec![ModeEvent::Osc("52;c;?".into())]);
-        // C1 ST also terminates an ESC-introduced OSC.
-        let events = tracker.feed(b"\x1b]0;title\x9c");
-        assert_eq!(events, vec![ModeEvent::Osc("0;title".into())]);
+        assert!(tracker.feed(b"\x9b?1004h").is_empty());
+        assert!(tracker.feed(b"\x9d52;c;?\x9c").is_empty());
+        // C1 ST does not terminate an ESC OSC either; the
+        // payload runs to BEL (and is dropped here as
+        // invalid UTF-8, never dispatched as `0;title`).
+        let events = tracker.feed(b"\x1b]0;title\x9c\x07");
+        assert!(events.is_empty(), "{events:?}");
         // Empty OSC surfaces as empty, not swallowed.
         let events = tracker.feed(b"\x1b]\x07");
         assert_eq!(events, vec![ModeEvent::Osc(String::new())]);
-        // DCS via C1 is consumed to ST, next OSC still seen.
-        let events = tracker.feed(b"\x90garbage\x9c\x1b]9;hi\x07");
-        assert_eq!(events, vec![ModeEvent::Osc("9;hi".into())]);
     }
 
     #[test]

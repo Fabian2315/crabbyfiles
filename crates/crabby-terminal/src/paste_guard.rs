@@ -173,14 +173,26 @@ impl PasteReport {
         if self.risk == PasteRisk::Clean {
             return None;
         }
-        let mut labels: Vec<&'static str> = Vec::new();
+        // Highest risk first: three notices must not crowd
+        // the Danger finding (or "runs on paste") out of the
+        // three-label summary (proof round 9).
+        let mut ranked: Vec<(PasteRisk, &'static str)> = Vec::new();
         for f in &self.findings {
             let label = f.kind.label();
-            if !labels.contains(&label) {
-                labels.push(label);
+            if !ranked.iter().any(|(_, l)| *l == label) {
+                ranked.push((f.risk, label));
             }
+        }
+        ranked.sort_by_key(|(risk, _)| std::cmp::Reverse(*risk));
+        let mut labels: Vec<&'static str> = ranked.iter().take(3).map(|(_, l)| *l).collect();
+        if self.submitting_lines > 0
+            && self.risk == PasteRisk::Danger
+            && !labels.contains(&FindingKind::AutoSubmits.label())
+        {
             if labels.len() == 3 {
-                break;
+                labels[2] = FindingKind::AutoSubmits.label();
+            } else {
+                labels.push(FindingKind::AutoSubmits.label());
             }
         }
         let head = match self.risk {
@@ -343,6 +355,16 @@ fn command_words(line: &str) -> Vec<String> {
             cur.clear();
             return;
         }
+        // Shell keywords introduce a command position; they
+        // are not themselves the command (`if curl … | sh`).
+        if matches!(
+            cur.as_str(),
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
+        ) {
+            cur.clear();
+            *at_command = true;
+            return;
+        }
         let word = std::mem::take(cur);
         let base = basename(&word).to_ascii_lowercase();
         *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
@@ -388,8 +410,24 @@ fn command_words(line: &str) -> Vec<String> {
                 after_wrapper = false;
                 skip_wrapper_arg = false;
             }
-            '(' if cur.ends_with('$') => {
+            '(' => {
+                // Subshell / command substitution / grouping:
+                // what follows is a command position
+                // (`(curl … | sh)`).
                 cur.clear();
+                at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
+            }
+            ')' | '{' | '}' => {
+                flush(
+                    &mut cur,
+                    &mut at_command,
+                    &mut after_wrapper,
+                    &mut wrapper_name,
+                    &mut skip_wrapper_arg,
+                    &mut words,
+                );
                 at_command = true;
                 after_wrapper = false;
                 skip_wrapper_arg = false;
@@ -430,6 +468,29 @@ fn tokens(line: &str) -> Vec<String> {
 
 fn basename(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+/// Command-name normalisation for shape checks: `curl.exe`,
+/// `sh.exe` and versioned interpreters (`python3.12`) are the
+/// same commands as their bare names.
+fn normalize_cmd(name: &str) -> String {
+    let base = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".com"))
+        .unwrap_or(name);
+    // Cut a trailing version (`python3.12` -> `python`,
+    // `node18` -> `node`) only when a letter stem remains.
+    let stem_end = base
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(i, _)| i)
+        .filter(|i| *i > 0 && base[..*i].chars().all(|c| c.is_ascii_alphabetic()));
+    match stem_end {
+        Some(i) if base[i..].chars().all(|c| c.is_ascii_digit() || c == '.') => {
+            base[..i].to_string()
+        }
+        _ => base.to_string(),
+    }
 }
 
 const SHELLS: &[&str] = &[
@@ -544,12 +605,35 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     }
 
+    // Join shell continuations before shape analysis: a
+    // backslash-newline or a trailing pipe/`&&`/`||` makes
+    // the next physical line part of the same command, and
+    // analysing the halves separately hid
+    // `curl … \\` + `| sh` (proof round 9). Counts and
+    // submitting lines above stay physical.
+    let mut joined: Vec<(usize, String)> = Vec::new();
     for (idx, line, _) in &non_blank {
+        if let Some((_, current)) = joined.last_mut() {
+            let trimmed = current.trim_end().to_string();
+            let backslashes = trimmed.chars().rev().take_while(|c| *c == '\\').count();
+            if backslashes % 2 == 1 {
+                *current = format!("{} {}", &trimmed[..trimmed.len() - 1], line.trim());
+                continue;
+            }
+            if trimmed.ends_with('|') || trimmed.ends_with("&&") {
+                *current = format!("{trimmed} {}", line.trim());
+                continue;
+            }
+        }
+        joined.push((*idx, line.to_string()));
+    }
+    for (idx, line) in &joined {
         let idx = *idx;
+        let line = line.as_str();
         let lower = line.to_ascii_lowercase();
         let cmds: Vec<String> = command_words(line)
             .iter()
-            .map(|w| basename(w).to_ascii_lowercase())
+            .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
             .collect();
         let toks = tokens(line);
 

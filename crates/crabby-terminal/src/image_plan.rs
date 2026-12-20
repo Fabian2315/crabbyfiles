@@ -420,6 +420,21 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
     if request.encoded_bytes > MAX_IMAGE_BYTES {
         return Err("encoded image exceeds cap".into());
     }
+    // Forged dimensions bypass `Dimension::parse`'s domain:
+    // zero/over-100% axes planned a 0px image as Ok.
+    for dim in [request.want_width, request.want_height] {
+        let valid = match dim {
+            Dimension::Auto => true,
+            Dimension::Cells(n) | Dimension::Pixels(n) => n >= 1,
+            Dimension::Percent(n) => (1..=100).contains(&n),
+        };
+        if !valid {
+            return Err("requested image dimension out of range".into());
+        }
+    }
+    if request.cell_w_px > MAX_IMAGE_DIM || request.cell_h_px > MAX_IMAGE_DIM {
+        return Err("cell size out of range".into());
+    }
 
     let mut warnings = Vec::new();
     let max_w_px = request.viewport_cols.saturating_mul(request.cell_w_px);
@@ -517,17 +532,27 @@ pub fn wire_cost(
     display_w_px: u32,
     display_h_px: u32,
 ) -> (u64, u64) {
-    let base64_chars = (encoded_bytes as u64).div_ceil(3) * 4;
+    // Saturating throughout: forged extremes must not
+    // overflow-panic or wrap to a small estimate.
+    let base64_chars = (encoded_bytes as u64).div_ceil(3).saturating_mul(4);
     match protocol {
         ImageProtocol::None => (0, 0),
-        ImageProtocol::ITerm2 => (base64_chars + 64, 1),
+        ImageProtocol::ITerm2 => (base64_chars.saturating_add(64), 1),
         ImageProtocol::Kitty => {
             let chunks = base64_chars.div_ceil(KITTY_CHUNK_CHARS as u64).max(1);
-            (base64_chars + chunks * 32, chunks)
+            (
+                base64_chars.saturating_add(chunks.saturating_mul(32)),
+                chunks,
+            )
         }
         ImageProtocol::Sixel => {
             let bands = u64::from(display_h_px).div_ceil(6);
-            (u64::from(display_w_px) * bands + 1024, 1)
+            (
+                u64::from(display_w_px)
+                    .saturating_mul(bands)
+                    .saturating_add(1024),
+                1,
+            )
         }
     }
 }
