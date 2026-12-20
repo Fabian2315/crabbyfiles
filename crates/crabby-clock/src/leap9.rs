@@ -26,7 +26,7 @@
 //! times are exact UTC; habit strength is the common
 //! exponential-smoothing heuristic, not a clinical measure.
 
-use crate::leap6::{expand_rrule, interval_gaps, merge_intervals, parse_rrule, TimeInterval};
+use crate::leap6::{expand_rrule, parse_rrule, TimeInterval};
 use crate::leap7::parse_iso_duration;
 use crate::planner::CivilDate;
 use crate::time::{civil_from_unix, days_in_month, is_leap_year, is_valid_date};
@@ -691,8 +691,8 @@ impl TzParser<'_> {
                 }
                 self.pos += 1;
             }
-            if self.peek() != Some('>') || self.pos - start < 3 {
-                return Err("TZ <...> name needs at least 3 characters".into());
+            if self.peek() != Some('>') || !(3..=64).contains(&(self.pos - start)) {
+                return Err("TZ <...> name needs 3..=64 characters".into());
             }
             let name: String = self.chars[start..self.pos].iter().collect();
             self.pos += 1;
@@ -702,8 +702,8 @@ impl TzParser<'_> {
             while matches!(self.peek(), Some(c) if c.is_ascii_alphabetic()) {
                 self.pos += 1;
             }
-            if self.pos - start < 3 {
-                return Err("TZ name needs at least 3 letters".into());
+            if !(3..=64).contains(&(self.pos - start)) {
+                return Err("TZ name needs 3..=64 letters".into());
             }
             Ok(self.chars[start..self.pos].iter().collect())
         }
@@ -1626,7 +1626,12 @@ pub fn ics_event_occurrences(
 
 /// Merged busy intervals of a whole calendar inside
 /// `[from_unix, to_unix)` (occurrences clipped to the
-/// window, overlaps coalesced).
+/// window, overlaps coalesced). Every event (up to
+/// [`MAX_ICS_EVENTS`]) contributes up to 512 occurrences, so
+/// the raw set is bounded by construction; it is merged
+/// here rather than through `leap6::merge_intervals`, whose
+/// 4096-input cap silently dropped later events' busy time
+/// (proof round 8).
 pub fn ics_busy_intervals(
     cal: &IcsCalendar,
     from_unix: i64,
@@ -1651,12 +1656,19 @@ pub fn ics_busy_intervals(
             if let Some(iv) = TimeInterval::new(s, e) {
                 raw.push(iv);
             }
-            if raw.len() >= 8192 {
-                break;
-            }
         }
     }
-    merge_intervals(&raw)
+    raw.sort_unstable();
+    let mut out: Vec<TimeInterval> = Vec::with_capacity(raw.len());
+    for iv in raw {
+        match out.last_mut() {
+            Some(last) if last.touches_or_overlaps(iv) => {
+                last.end = last.end.max(iv.end);
+            }
+            _ => out.push(iv),
+        }
+    }
+    out
 }
 
 /// Free gaps of at least `min_gap_secs` inside a window,
@@ -1671,20 +1683,41 @@ pub fn ics_free_slots(
     let Some(window) = TimeInterval::new(from_unix, to_unix) else {
         return Vec::new();
     };
+    // Gaps are walked off the already-merged busy list
+    // directly: `leap6::interval_gaps` re-merges through the
+    // 4096-input cap and would invent free time past it.
     let busy = ics_busy_intervals(cal, from_unix, to_unix, offset_min);
-    interval_gaps(window, &busy)
-        .into_iter()
-        .filter(|g| g.len_secs() >= min_gap_secs.max(0))
-        .collect()
+    let mut out = Vec::new();
+    let mut cursor = window.start;
+    for iv in busy {
+        if iv.start > cursor {
+            if let Some(gap) = TimeInterval::new(cursor, iv.start.min(window.end)) {
+                if gap.len_secs() >= min_gap_secs.max(0) {
+                    out.push(gap);
+                }
+            }
+        }
+        cursor = cursor.max(iv.end);
+        if cursor >= window.end {
+            break;
+        }
+    }
+    if cursor < window.end {
+        if let Some(gap) = TimeInterval::new(cursor, window.end) {
+            if gap.len_secs() >= min_gap_secs.max(0) {
+                out.push(gap);
+            }
+        }
+    }
+    out
 }
 
 /// Total busy seconds of a calendar inside a window
-/// (overlaps counted once).
+/// (overlaps counted once, saturating).
 pub fn ics_busy_secs(cal: &IcsCalendar, from_unix: i64, to_unix: i64, offset_min: i32) -> i64 {
     ics_busy_intervals(cal, from_unix, to_unix, offset_min)
         .iter()
-        .map(|iv| iv.len_secs())
-        .sum()
+        .fold(0i64, |acc, iv| acc.saturating_add(iv.len_secs()))
 }
 
 // ---------- Schedule optimisation ----------
@@ -1794,7 +1827,11 @@ pub fn weighted_interval_scheduling(intervals: &[WeightedInterval]) -> WeightedS
     chosen.reverse();
     WeightedSchedule {
         total_weight: best[n],
-        busy_min: chosen.iter().map(|iv| iv.end_min - iv.start_min).sum(),
+        // Each span is representable, their sum need not
+        // be: saturate rather than wrap negative.
+        busy_min: chosen.iter().fold(0i64, |acc, iv| {
+            acc.saturating_add(iv.end_min - iv.start_min)
+        }),
         chosen_ids: chosen.iter().map(|iv| iv.id).collect(),
     }
 }
@@ -1873,14 +1910,43 @@ pub fn smith_rule_order(jobs: &[SchedJob]) -> Vec<u64> {
 /// Weighted sum of completion times for an explicit order
 /// of job ids (unknown ids are skipped, jobs run back to
 /// back from minute 0). Lets callers score any heuristic
-/// against [`smith_rule_order`].
+/// against [`smith_rule_order`]. Only the first
+/// [`MAX_SCHEDULE_JOBS`] order ids are considered and a
+/// repeated id counts once (a job cannot run twice); the
+/// job slice itself is uncapped, so it is scanned once
+/// against the bounded wanted set instead of once per id
+/// (proof round 8). With duplicate job ids the first wins,
+/// as the old linear `find` behaved.
 pub fn weighted_completion_sum(jobs: &[SchedJob], order_ids: &[u64]) -> u64 {
+    let mut wanted: Vec<u64> = Vec::new();
+    for id in order_ids.iter().take(MAX_SCHEDULE_JOBS) {
+        if !wanted.contains(id) {
+            wanted.push(*id);
+        }
+    }
+    let mut sorted = wanted.clone();
+    sorted.sort_unstable();
+    let mut found: Vec<Option<&SchedJob>> = vec![None; sorted.len()];
+    let mut remaining = sorted.len();
+    for job in jobs {
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(at) = sorted.binary_search(&job.id) {
+            if found[at].is_none() {
+                found[at] = Some(job);
+                remaining -= 1;
+            }
+        }
+    }
     let mut clock: u64 = 0;
     let mut total: u64 = 0;
-    for id in order_ids.iter().take(MAX_SCHEDULE_JOBS) {
-        if let Some(job) = jobs.iter().find(|j| j.id == *id) {
-            clock += u64::from(job.duration_min);
-            total = total.saturating_add(clock.saturating_mul(u64::from(job.weight)));
+    for id in &wanted {
+        if let Ok(at) = sorted.binary_search(id) {
+            if let Some(job) = found[at] {
+                clock = clock.saturating_add(u64::from(job.duration_min));
+                total = total.saturating_add(clock.saturating_mul(u64::from(job.weight)));
+            }
         }
     }
     total
@@ -2125,25 +2191,42 @@ pub fn critical_path(tasks: &[DagTask]) -> Option<(u64, Vec<CpmEntry>)> {
     if tasks.len() > MAX_SCHEDULE_JOBS {
         return None;
     }
-    let index_of = |id: u64| tasks.iter().position(|t| t.id == id);
-    for (i, t) in tasks.iter().enumerate() {
-        if tasks[..i].iter().any(|o| o.id == t.id) || t.depends_on.len() > MAX_SCHEDULE_JOBS {
+    // Id -> index via a sorted table: resolving every
+    // dependency with a linear scan made duplicate-heavy
+    // graphs cubic (proof round 8). The deduplicated
+    // dependency lists are computed once and reused by the
+    // topological sort and the earliest-start pass.
+    let mut by_id: Vec<(u64, usize)> = tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    by_id.sort_unstable();
+    if by_id.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None; // duplicate ids
+    }
+    let index_of = |id: u64| {
+        by_id
+            .binary_search_by_key(&id, |&(task_id, _)| task_id)
+            .ok()
+            .map(|at| by_id[at].1)
+    };
+    let n = tasks.len();
+    let mut deps_of: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for t in tasks {
+        if t.depends_on.len() > MAX_SCHEDULE_JOBS {
             return None;
         }
+        let mut deps: Vec<usize> = Vec::with_capacity(t.depends_on.len());
         for dep in &t.depends_on {
-            index_of(*dep)?;
+            deps.push(index_of(*dep)?);
         }
-    }
-    // Kahn topological sort.
-    let n = tasks.len();
-    let mut indegree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, t) in tasks.iter().enumerate() {
-        let mut deps: Vec<usize> = t.depends_on.iter().filter_map(|d| index_of(*d)).collect();
         deps.sort_unstable();
         deps.dedup();
+        deps_of.push(deps);
+    }
+    // Kahn topological sort.
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, deps) in deps_of.iter().enumerate() {
         indegree[i] = deps.len();
-        for d in deps {
+        for &d in deps {
             dependents[d].push(i);
         }
     }
@@ -2167,13 +2250,7 @@ pub fn critical_path(tasks: &[DagTask]) -> Option<(u64, Vec<CpmEntry>)> {
     let mut es = vec![0u64; n];
     let mut ef = vec![0u64; n];
     for &i in &topo {
-        es[i] = tasks[i]
-            .depends_on
-            .iter()
-            .filter_map(|d| index_of(*d))
-            .map(|d| ef[d])
-            .max()
-            .unwrap_or(0);
+        es[i] = deps_of[i].iter().map(|&d| ef[d]).max().unwrap_or(0);
         ef[i] = es[i] + u64::from(tasks[i].duration_min);
     }
     let project = ef.iter().copied().max().unwrap_or(0);

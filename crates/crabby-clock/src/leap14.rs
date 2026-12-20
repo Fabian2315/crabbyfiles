@@ -772,10 +772,29 @@ pub const LEAP_SECOND_TABLE: &[LeapSecondEntry] = &[
 ];
 
 /// TAI−UTC in effect at `unix` from an explicit table.
-/// `None` before the table starts.
+/// `None` before the table starts, and `None` for a table
+/// that is not a leap-second table at all: the same entry
+/// rules the NTP file parser/formatter enforce (bounded
+/// instants, corrections within ±1,000, strictly
+/// increasing instants, correction stepping by exactly
+/// one second per entry). A hand-built out-of-order or
+/// wild-step table previously answered from whichever
+/// entry a reverse scan happened to hit first.
 pub fn tai_minus_utc_from(table: &[LeapSecondEntry], unix: i64) -> Option<i64> {
     if table.len() > MAX_LEAP_FILE_ENTRIES || !bounded_unix(unix) {
         return None;
+    }
+    let mut prev: Option<&LeapSecondEntry> = None;
+    for e in table {
+        if !bounded_unix(e.unix) || e.tai_minus_utc.unsigned_abs() > 1_000 {
+            return None;
+        }
+        if let Some(prev) = prev {
+            if e.unix <= prev.unix || (e.tai_minus_utc - prev.tai_minus_utc).unsigned_abs() != 1 {
+                return None;
+            }
+        }
+        prev = Some(e);
     }
     table
         .iter()
@@ -2248,10 +2267,13 @@ impl BusinessCalendar14 {
             && self.holidays.binary_search(&date).is_err()
     }
     /// `false` for every date when the calendar itself is
-    /// invalid (see `valid`); the `Option`-returning entry
-    /// points refuse such a calendar with `None`.
+    /// invalid (see `valid`), and for a forged `date`
+    /// (2023-02-29 built through the public fields, whose
+    /// weekday arithmetic would otherwise launder it into
+    /// a plausible answer); the `Option`-returning entry
+    /// points refuse either with `None`.
     pub fn is_business_day(&self, date: CivilDate) -> bool {
-        self.valid() && self.is_business_day_validated(date)
+        self.valid() && date.is_valid() && self.is_business_day_validated(date)
     }
     fn next_business_day_validated(&self, date: CivilDate) -> Option<CivilDate> {
         let mut d = date;
@@ -2277,22 +2299,23 @@ impl BusinessCalendar14 {
     /// search: a year of consecutive non-business days is
     /// refused rather than looped over).
     pub fn next_business_day(&self, date: CivilDate) -> Option<CivilDate> {
-        if !self.valid() {
+        if !self.valid() || !date.is_valid() {
             return None;
         }
         self.next_business_day_validated(date)
     }
     pub fn prev_business_day(&self, date: CivilDate) -> Option<CivilDate> {
-        if !self.valid() {
+        if !self.valid() || !date.is_valid() {
             return None;
         }
         self.prev_business_day_validated(date)
     }
     /// Shift by `n` business days (negative moves back;
     /// zero returns `date` unchanged even if not a
-    /// business day, the settlement convention).
+    /// business day, the settlement convention — but a
+    /// forged `date` is refused even for zero).
     pub fn add_business_days(&self, date: CivilDate, n: i64) -> Option<CivilDate> {
-        if !self.valid() || n.unsigned_abs() > MAX_SETTLE_DAYS as u64 {
+        if !self.valid() || !date.is_valid() || n.unsigned_abs() > MAX_SETTLE_DAYS as u64 {
             return None;
         }
         let mut d = date;
@@ -2309,7 +2332,7 @@ impl BusinessCalendar14 {
     /// Business days in `(from, to]` (negative when
     /// `to < from`, counting `(to, from]`).
     pub fn business_days_between(&self, from: CivilDate, to: CivilDate) -> Option<i64> {
-        if !self.valid() {
+        if !self.valid() || !from.is_valid() || !to.is_valid() {
             return None;
         }
         let span = from.days_until(to);
@@ -2375,7 +2398,10 @@ pub fn adjust_date(
     date: CivilDate,
     convention: DateAdjustment,
 ) -> Option<CivilDate> {
-    if !calendar.valid() {
+    // A forged date is refused under every convention,
+    // including Unadjusted: returning it unchanged would
+    // launder it into a settlement date downstream.
+    if !calendar.valid() || !date.is_valid() {
         return None;
     }
     if calendar.is_business_day_validated(date) || convention == DateAdjustment::Unadjusted {
@@ -2474,8 +2500,16 @@ pub fn day_count_fraction(from: CivilDate, to: CivilDate, convention: DayCount) 
             let mut total = 0.0;
             let mut cursor = from;
             while cursor < to {
-                let year_end = CivilDate::new(cursor.year + 1, 1, 1)?;
-                let slice_end = year_end.min(to);
+                // The final slice ends at `to` itself; do
+                // not construct next year's 1 January for
+                // it, which does not exist when `to` is in
+                // year 9999 (the top of the supported
+                // range) and refused the whole fraction.
+                let slice_end = if cursor.year == to.year {
+                    to
+                } else {
+                    CivilDate::new(cursor.year + 1, 1, 1)?.min(to)
+                };
                 let days = cursor.days_until(slice_end) as f64;
                 total += days
                     / if gregorian_leap(cursor.year) {
