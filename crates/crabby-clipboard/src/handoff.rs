@@ -382,8 +382,28 @@ pub fn build_frames(
                 planned.id
             ));
         }
+        // The plan's declared size/frame counts must
+        // match the actual entry before any chunking: a
+        // forged plan claiming 1 byte for a huge entry
+        // (with its correct checksum) must not
+        // materialise far past the planned budget.
+        if entry.text.len() != planned.bytes {
+            return Err(format!(
+                "entry {} size does not match the plan; plan again",
+                planned.id
+            ));
+        }
         let bytes = entry.text.as_bytes();
         let parts = frames_for(bytes.len(), plan.channel);
+        if parts != planned.frames {
+            return Err(format!(
+                "entry {} frame count does not match the plan; plan again",
+                planned.id
+            ));
+        }
+        if frames.len().saturating_add(parts) > MAX_HANDOFF_FRAMES {
+            return Err("plan exceeds the frame limit".into());
+        }
         for part in 0..parts {
             let start = part.saturating_mul(payload_size);
             let end = start.saturating_add(payload_size).min(bytes.len());

@@ -461,10 +461,30 @@ fn parse_exif(tiff_data: &[u8]) -> Option<ExifSummary> {
         if visited > 4 {
             break;
         }
-        let count = match tiff.u16_at(off) {
-            Some(c) => (c as usize).min(MAX_EXIF_ENTRIES),
+        let declared = match tiff.u16_at(off) {
+            Some(c) => c as usize,
             None => continue,
         };
+        let count = declared.min(MAX_EXIF_ENTRIES);
+        // Pointer tags past the harvesting cap still
+        // count: a GPS pointer at entry 129+ must not
+        // read as "no GPS" on a share-safety surface.
+        // The declared count is a u16 and reads are
+        // bounds-checked, so this scan is bounded.
+        if kind == 0 && declared > count {
+            for idx in count..declared {
+                let entry = off + 2 + idx * 12;
+                match tiff.u16_at(entry) {
+                    Some(0x8825) => summary.has_gps = true,
+                    Some(0x8769) => {
+                        if let Some(sub) = tiff.u32_at(entry + 8) {
+                            ifds.push((sub as usize, 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for idx in 0..count {
             let entry = off + 2 + idx * 12;
             let (Some(tag), Some(ty), Some(n)) = (

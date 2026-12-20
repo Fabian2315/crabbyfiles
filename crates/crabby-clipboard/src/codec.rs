@@ -62,11 +62,14 @@ fn check_output(len: usize) -> Result<(), String> {
 /// True when decoded bytes are UTF-8 text that the model
 /// would classify sensitive. Hosts decoding an entry must
 /// refuse to surface/store such output as a fresh
-/// non-sensitive entry.
+/// non-sensitive entry. Non-UTF-8 output fails closed
+/// (reads sensitive): one invalid byte must not launder
+/// an otherwise plainly sensitive decoded secret, and
+/// binary payloads are not text to surface anyway.
 pub fn decode_looks_sensitive(decoded: &[u8]) -> bool {
     match std::str::from_utf8(decoded) {
         Ok(text) => looks_sensitive(text),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
@@ -1119,6 +1122,7 @@ mod tests {
     fn sensitive_decode_flagged() {
         assert!(decode_looks_sensitive(b"ghp_1234567890abcdefghij"));
         assert!(!decode_looks_sensitive(b"hello world"));
-        assert!(!decode_looks_sensitive(&[0xff, 0xfe]));
+        // Non-UTF-8 fails closed (proof8).
+        assert!(decode_looks_sensitive(&[0xff, 0xfe]));
     }
 }

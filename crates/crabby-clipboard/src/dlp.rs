@@ -180,6 +180,7 @@ pub enum DlpReason {
     RuleMatched,
     DefaultAction,
     DestinationFloor,
+    InvalidPolicy,
 }
 
 impl DlpReason {
@@ -189,6 +190,7 @@ impl DlpReason {
             DlpReason::RuleMatched => "rule-matched",
             DlpReason::DefaultAction => "default-action",
             DlpReason::DestinationFloor => "destination-floor",
+            DlpReason::InvalidPolicy => "invalid-policy",
         }
     }
 }
@@ -357,13 +359,26 @@ impl DlpPolicy {
     }
 
     /// Evaluate one entry. Sensitive content blocks
-    /// ahead of every rule and floor.
+    /// ahead of every rule and floor. A hand-built policy
+    /// that fails validation (over the rule cap,
+    /// contradictory matchers, oversized names) also
+    /// blocks: an invalid policy must never fail open to
+    /// its default action.
     pub fn evaluate(
         &self,
         entry: &Entry,
         destination: Destination,
         channel: Channel,
     ) -> DlpDecision {
+        if self.validate().is_err() {
+            return DlpDecision {
+                action: DlpAction::Block,
+                reason: DlpReason::InvalidPolicy,
+                rule: None,
+                destination,
+                channel,
+            };
+        }
         if entry.is_sensitive() {
             return DlpDecision {
                 action: DlpAction::Block,

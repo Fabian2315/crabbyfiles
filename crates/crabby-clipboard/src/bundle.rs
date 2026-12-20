@@ -357,13 +357,41 @@ pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
             bundle.entries.len()
         ));
     }
+    // Every invariant the parser enforces is re-checked
+    // here, so serialising a hand-built bundle can never
+    // emit a bundle its own parser rejects (empty
+    // payload lists, duplicate ids/representations,
+    // checksums that do not match the payload text).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     for entry in &bundle.entries {
+        if !seen_ids.insert(entry.id) {
+            return Err(format!("duplicate entry id {} in bundle", entry.id));
+        }
+        if entry.payloads.is_empty() {
+            return Err(format!("entry {} has no payloads", entry.id));
+        }
         if entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS {
             return Err("bundle entry has too many payloads".into());
         }
+        let mut seen_reps: Vec<Representation> = Vec::new();
         for payload in &entry.payloads {
+            if seen_reps.contains(&payload.representation) {
+                return Err(format!(
+                    "duplicate {} payload for entry {}",
+                    payload.representation.token(),
+                    entry.id
+                ));
+            }
+            seen_reps.push(payload.representation);
             if payload.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
                 return Err("bundle payload exceeds the size cap".into());
+            }
+            if !payload.checksum.matches(&payload.text) {
+                return Err(format!(
+                    "entry {} {} payload checksum does not match its text",
+                    entry.id,
+                    payload.representation.token()
+                ));
             }
             if looks_sensitive(&payload.text) {
                 return Err("sensitive payload is refused".into());
@@ -596,8 +624,21 @@ pub struct BundleVerification {
 pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
     let mut corrupted = Vec::new();
     let mut sensitive = Vec::new();
-    for entry in &bundle.entries {
-        if entry.payloads.iter().any(|p| !p.checksum.matches(&p.text)) {
+    // Structural invariants count as corruption: a
+    // hand-built bundle with empty payload lists,
+    // duplicate ids, or over-cap entries/payloads must
+    // not verify `ok` just because its checksums match.
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    for (index, entry) in bundle.entries.iter().enumerate() {
+        let structural = index >= MAX_BUNDLE_ENTRIES
+            || !seen_ids.insert(entry.id)
+            || entry.payloads.is_empty()
+            || entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS
+            || entry
+                .payloads
+                .iter()
+                .any(|p| p.text.len() > MAX_BUNDLE_PAYLOAD_BYTES);
+        if structural || entry.payloads.iter().any(|p| !p.checksum.matches(&p.text)) {
             corrupted.push(entry.id);
         }
         if entry.payloads.iter().any(|p| looks_sensitive(&p.text)) {
@@ -710,7 +751,12 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
         match old_by_id.get(&entry.id) {
             None => diff.added_ids.push(entry.id),
             Some(prev) => {
+                // Over-cap hand-built payload lists are
+                // never "unchanged", and skipping the
+                // any-any scan keeps diff linear in the
+                // entry count.
                 let same = prev.payloads.len() == entry.payloads.len()
+                    && entry.payloads.len() <= MAX_BUNDLE_REPRESENTATIONS
                     && entry.payloads.iter().all(|p| {
                         prev.payloads.iter().any(|q| {
                             q.representation == p.representation && q.checksum == p.checksum
