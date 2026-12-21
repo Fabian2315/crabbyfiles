@@ -133,8 +133,12 @@ enum Marker {
     Close,
 }
 
-/// `(kind, label)` when `line` is a conflict marker.
-fn marker(line: &str) -> Option<(Marker, String)> {
+/// `(kind, label, run)` when `line` is a conflict marker.
+/// Inside a block, only markers whose run length matches the
+/// opening marker are structural; shorter/longer
+/// marker-shaped lines are content (merge3 emits a longer
+/// run when the content itself contains marker lines).
+fn marker(line: &str) -> Option<(Marker, String, usize)> {
     let bytes = line.as_bytes();
     if bytes.len() < 7 {
         return None;
@@ -153,7 +157,7 @@ fn marker(line: &str) -> Option<(Marker, String)> {
     // label; a labelled ======= is prose, not a marker.
     if ch == b'=' {
         return if rest.trim().is_empty() {
-            Some((Marker::Separator, String::new()))
+            Some((Marker::Separator, String::new(), run))
         } else {
             None
         };
@@ -167,7 +171,7 @@ fn marker(line: &str) -> Option<(Marker, String)> {
         b'>' => Marker::Close,
         _ => Marker::Base,
     };
-    Some((kind, label))
+    Some((kind, label, run))
 }
 
 /// Split into lines without endings, plus a per-line flag
@@ -235,6 +239,7 @@ pub fn conflict_report(text: &str) -> ConflictReport {
         Theirs,
     }
     let mut state = State::Outside;
+    let mut open_run = 0usize;
     let mut start_line = 0usize;
     let mut ours_label = String::new();
     let mut base_label: Option<String> = None;
@@ -243,10 +248,16 @@ pub fn conflict_report(text: &str) -> ConflictReport {
     let mut theirs: Vec<String> = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
-        let found = marker(line);
+        let found = marker(line).filter(|(_, _, run)| {
+            // Inside a block, non-opening markers must match
+            // the opening run length; marker-shaped content of
+            // another length is just content.
+            state == State::Outside || *run == open_run
+        });
         match (&state, &found) {
-            (State::Outside, Some((Marker::Open, label))) => {
+            (State::Outside, Some((Marker::Open, label, run))) => {
                 state = State::Ours;
+                open_run = *run;
                 start_line = idx;
                 ours_label = label.clone();
                 base_label = None;
@@ -254,31 +265,31 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 base = None;
                 theirs = Vec::new();
             }
-            (State::Outside, Some((Marker::Close, _))) => {
+            (State::Outside, Some((Marker::Close, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "closing marker with no open conflict",
                 });
             }
-            (State::Outside, Some((Marker::Base, _))) => {
+            (State::Outside, Some((Marker::Base, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "base marker with no open conflict",
                 });
             }
             (State::Outside, _) => {}
-            (State::Ours, Some((Marker::Base, label))) => {
+            (State::Ours, Some((Marker::Base, label, _))) => {
                 state = State::Base;
                 base_label = Some(label.clone());
                 base = Some(Vec::new());
             }
-            (State::Ours, Some((Marker::Separator, _))) => {
+            (State::Ours, Some((Marker::Separator, _, _))) => {
                 state = State::Theirs;
             }
-            (State::Base, Some((Marker::Separator, _))) => {
+            (State::Base, Some((Marker::Separator, _, _))) => {
                 state = State::Theirs;
             }
-            (State::Theirs, Some((Marker::Close, label))) => {
+            (State::Theirs, Some((Marker::Close, label, _))) => {
                 report.total_conflicts += 1;
                 if report.conflicts.len() < MAX_CONFLICTS {
                     report.conflicts.push(Conflict {
@@ -301,7 +312,7 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 }
                 state = State::Outside;
             }
-            (_, Some((Marker::Open, _))) => {
+            (_, Some((Marker::Open, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "nested opening marker inside a conflict",
@@ -316,35 +327,35 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                     State::Outside => unreachable!(),
                 }
             }
-            (State::Ours, Some((Marker::Close, _))) => {
+            (State::Ours, Some((Marker::Close, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "closing marker before the ======= separator",
                 });
                 ours.push(line.clone());
             }
-            (State::Base, Some((Marker::Close, _))) => {
+            (State::Base, Some((Marker::Close, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "closing marker before the ======= separator",
                 });
                 base.as_mut().expect("base state").push(line.clone());
             }
-            (State::Theirs, Some((Marker::Separator, _))) => {
+            (State::Theirs, Some((Marker::Separator, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "second ======= separator inside a conflict",
                 });
                 theirs.push(line.clone());
             }
-            (State::Theirs, Some((Marker::Base, _))) => {
+            (State::Theirs, Some((Marker::Base, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "base marker after the ======= separator",
                 });
                 theirs.push(line.clone());
             }
-            (State::Base, Some((Marker::Base, _))) => {
+            (State::Base, Some((Marker::Base, _, _))) => {
                 report.malformed.push(MalformedMarker {
                     line: idx,
                     reason: "second base marker inside a conflict",

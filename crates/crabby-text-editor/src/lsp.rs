@@ -975,6 +975,9 @@ pub struct CompletionItem {
 /// Most completion items kept from one response.
 pub const MAX_COMPLETION_ITEMS: usize = 4096;
 
+/// Most diagnostics retained across all URIs combined.
+pub const MAX_TOTAL_DIAGNOSTICS: usize = 16_384;
+
 /// Parse a `textDocument/completion` result: bare array or
 /// CompletionList. Returns items plus the `isIncomplete` flag.
 /// Capped: labels/details are display text (sanitised and
@@ -1002,15 +1005,19 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
         if label.is_empty() {
             continue;
         }
-        let insert_text = item
+        // Fallback is the sanitised label: inserting the raw
+        // label put exactly the bidi/format characters the
+        // display hid into the document.
+        let insert_text: &str = item
             .get("textEdit")
             .and_then(|edit| edit.get("newText"))
             .and_then(Json::as_str)
             .or_else(|| item.get("insertText").and_then(Json::as_str))
-            .unwrap_or(raw_label);
+            .unwrap_or(&label);
         if insert_text.len() > 65_536 {
             continue;
         }
+        let insert_text = insert_text.to_string();
         parsed.push(CompletionItem {
             label,
             detail: item
@@ -1018,7 +1025,7 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
                 .and_then(Json::as_str)
                 .map(|d| sanitize_display(d, 1024))
                 .filter(|d| !d.is_empty()),
-            insert_text: insert_text.to_string(),
+            insert_text,
             kind: item.get("kind").and_then(Json::as_i64),
         });
     }
@@ -2742,17 +2749,35 @@ impl LspClient {
                     return None;
                 }
                 let uri = uri.to_string();
-                let diags: Vec<Diagnostic> = params
-                    .get("diagnostics")
-                    .and_then(Json::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Diagnostic::from_json)
-                            .take(4096)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // Aggregate budgets across all URIs: per-URI
+                // caps alone (512 URIs x 4096 diagnostics x
+                // ~4k-char messages) retained gigabytes.
+                const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
+                let diag_bytes = |d: &Diagnostic| {
+                    d.message.len()
+                        + d.code.as_ref().map_or(0, String::len)
+                        + d.source.as_ref().map_or(0, String::len)
+                };
+                let (mut total_count, mut total_bytes) = (0usize, 0usize);
+                for (other_uri, diags) in &self.diagnostics {
+                    if other_uri != &uri {
+                        total_count += diags.len();
+                        total_bytes += diags.iter().map(diag_bytes).sum::<usize>();
+                    }
+                }
+                let mut diags: Vec<Diagnostic> = Vec::new();
+                if let Some(items) = params.get("diagnostics").and_then(Json::as_array) {
+                    for diag in items.iter().filter_map(Diagnostic::from_json) {
+                        if diags.len() >= 4096
+                            || total_count + diags.len() >= MAX_TOTAL_DIAGNOSTICS
+                            || total_bytes + diag_bytes(&diag) > MAX_DIAGNOSTIC_BYTES
+                        {
+                            break;
+                        }
+                        total_bytes += diag_bytes(&diag);
+                        diags.push(diag);
+                    }
+                }
                 self.diagnostics.insert(uri.clone(), diags);
                 Some(LspEvent::Diagnostics { uri })
             }
@@ -2821,6 +2846,9 @@ impl LspClient {
     /// `initialize` handshake + `initialized` notification.
     /// Advertises only capabilities this client really implements.
     pub fn initialize(&mut self, root_uri: Option<&str>, timeout: Duration) -> Result<(), String> {
+        if self.initialized {
+            return Err("language server already initialized".into());
+        }
         let text_document = Json::obj(vec![
             (
                 "synchronization",
@@ -3014,6 +3042,18 @@ impl LspClient {
         if !matches!(capabilities, Json::Object(_)) {
             return Err("initialize capabilities is not an object".into());
         }
+        // We offer only utf-16. A server selecting another
+        // encoding would interpret every position differently
+        // from how we compute it; refuse rather than silently
+        // landing edits at wrong offsets on non-ASCII lines.
+        if let Some(encoding) = capabilities.get("positionEncoding") {
+            if encoding.as_str() != Some("utf-16") {
+                return Err(format!(
+                    "language server selected unsupported positionEncoding {}; only utf-16 was offered",
+                    sanitize_display(&format!("{encoding:?}"), 64)
+                ));
+            }
+        }
         self.capabilities = capabilities.clone();
         self.sync_kind = SyncKind::from_capabilities(&self.capabilities);
         if let Some(info) = result.get("serverInfo") {
@@ -3055,6 +3095,7 @@ impl LspClient {
     }
 
     pub fn did_open(&mut self, uri: &str, language: Language, text: &str) -> Result<(), String> {
+        self.require_initialized()?;
         if self.open.contains_key(uri) {
             return self.did_change(uri, text).map(|_| ());
         }
@@ -3091,6 +3132,9 @@ impl LspClient {
     /// nothing) when the text is unchanged, the document was
     /// never opened, or the server declared sync none.
     pub fn did_change(&mut self, uri: &str, text: &str) -> Result<bool, String> {
+        if self.open.contains_key(uri) {
+            self.require_initialized()?;
+        }
         let sync_kind = self.sync_kind();
         let Some(doc) = self.open.get(uri) else {
             return Ok(false);
@@ -3152,6 +3196,7 @@ impl LspClient {
         if !self.open.contains_key(uri) {
             return Ok(());
         }
+        self.require_initialized()?;
         let mut fields = vec![(
             "textDocument",
             Json::obj(vec![("uri", Json::Str(uri.into()))]),
@@ -3166,6 +3211,7 @@ impl LspClient {
         if !self.open.contains_key(uri) {
             return Ok(());
         }
+        self.require_initialized()?;
         // Notify before dropping local state, so a failed
         // write can be retried instead of becoming a
         // false-success no-op.
@@ -3201,6 +3247,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Option<Hover>, String> {
+        self.require_offered("hoverProvider", "textDocument/hover")?;
         let result = self.call(
             "textDocument/hover",
             Self::position_params(uri, position),
@@ -3215,6 +3262,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<(Vec<CompletionItem>, bool), String> {
+        self.require_offered("completionProvider", "textDocument/completion")?;
         let result = self.call(
             "textDocument/completion",
             Self::position_params(uri, position),
@@ -3229,6 +3277,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Vec<Location>, String> {
+        self.require_offered("definitionProvider", "textDocument/definition")?;
         let result = self.call(
             "textDocument/definition",
             Self::position_params(uri, position),
@@ -3251,7 +3300,58 @@ impl LspClient {
         }
     }
 
+    /// Gate for request methods: initialized, alive, and the
+    /// capability actually offered (static or dynamic). The
+    /// supports_* predicates alone relied on caller convention;
+    /// a server that never offered a method must not be asked,
+    /// and nothing goes out before initialize / after shutdown.
+    fn require_offered(&self, capability_key: &str, method: &str) -> Result<(), String> {
+        if !self.initialized {
+            return Err("language server not initialized".into());
+        }
+        if let Some(reason) = &self.dead {
+            return Err(format!("language server unavailable: {reason}"));
+        }
+        if !self.server_offers(capability_key, method) {
+            return Err(format!(
+                "language server does not offer {method}; not requested"
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_initialized(&self) -> Result<(), String> {
+        if !self.initialized {
+            return Err("language server not initialized".into());
+        }
+        if let Some(reason) = &self.dead {
+            return Err(format!("language server unavailable: {reason}"));
+        }
+        Ok(())
+    }
+
+    pub fn supports_hover(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("hoverProvider", "textDocument/hover")
+    }
+
+    pub fn supports_completion(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("completionProvider", "textDocument/completion")
+    }
+
+    pub fn supports_definition(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("definitionProvider", "textDocument/definition")
+    }
+
     pub fn supports_references(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("referencesProvider", "textDocument/references")
     }
 
@@ -3269,6 +3369,7 @@ impl LspClient {
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<(Vec<Location>, bool), String> {
+        self.require_offered("referencesProvider", "textDocument/references")?;
         let mut params = Self::position_params(uri, position);
         if let Json::Object(fields) = &mut params {
             fields.push((
@@ -3289,6 +3390,9 @@ impl LspClient {
     }
 
     pub fn supports_rename(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("renameProvider", "textDocument/rename")
     }
 
@@ -3297,6 +3401,9 @@ impl LspClient {
     /// (or it dynamically registered prepareRename) — servers
     /// without it must not be asked.
     pub fn supports_prepare_rename(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         if self.registered.contains("textDocument/prepareRename") {
             return true;
         }
@@ -3316,6 +3423,11 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Option<PrepareRename>, String> {
+        if !self.supports_prepare_rename() {
+            return Err(
+                "language server does not offer textDocument/prepareRename; not requested".into(),
+            );
+        }
         let result = self.call(
             "textDocument/prepareRename",
             Self::position_params(uri, position),
@@ -3335,6 +3447,7 @@ impl LspClient {
         new_name: &str,
         timeout: Duration,
     ) -> Result<WorkspaceEdit, String> {
+        self.require_offered("renameProvider", "textDocument/rename")?;
         let mut params = Self::position_params(uri, position);
         if let Json::Object(fields) = &mut params {
             fields.push(("newName".into(), Json::Str(new_name.into())));
@@ -3344,10 +3457,16 @@ impl LspClient {
     }
 
     pub fn supports_formatting(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("documentFormattingProvider", "textDocument/formatting")
     }
 
     pub fn supports_range_formatting(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers(
             "documentRangeFormattingProvider",
             "textDocument/rangeFormatting",
@@ -3362,6 +3481,7 @@ impl LspClient {
         options: FormattingOptions,
         timeout: Duration,
     ) -> Result<Vec<TextEdit>, String> {
+        self.require_offered("documentFormattingProvider", "textDocument/formatting")?;
         let params = Json::obj(vec![
             (
                 "textDocument",
@@ -3382,6 +3502,10 @@ impl LspClient {
         options: FormattingOptions,
         timeout: Duration,
     ) -> Result<Vec<TextEdit>, String> {
+        self.require_offered(
+            "documentRangeFormattingProvider",
+            "textDocument/rangeFormatting",
+        )?;
         let params = Json::obj(vec![
             (
                 "textDocument",
@@ -3394,6 +3518,9 @@ impl LspClient {
         parse_text_edits(&result)
     }
     pub fn supports_code_actions(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("codeActionProvider", "textDocument/codeAction")
     }
 
@@ -3408,6 +3535,7 @@ impl LspClient {
         diagnostics: &[Diagnostic],
         timeout: Duration,
     ) -> Result<CodeActions, String> {
+        self.require_offered("codeActionProvider", "textDocument/codeAction")?;
         let context_diags: Vec<Json> = diagnostics
             .iter()
             .filter(|d| d.range.start <= range.end && range.start <= d.range.end)
@@ -3452,6 +3580,9 @@ impl LspClient {
     }
 
     pub fn supports_execute_command(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("executeCommandProvider", "workspace/executeCommand")
     }
 
@@ -3465,6 +3596,7 @@ impl LspClient {
         command: &LspCommand,
         timeout: Duration,
     ) -> Result<(), String> {
+        self.require_initialized()?;
         // Only commands the server declared (static provider
         // options or a dynamic registration) may run. No
         // declaration at all — absent provider, provider
@@ -3528,6 +3660,9 @@ impl LspClient {
     }
 
     pub fn supports_semantic_tokens(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.semantic_tokens_legend().is_some()
     }
 
@@ -3539,6 +3674,7 @@ impl LspClient {
         uri: &str,
         timeout: Duration,
     ) -> Result<Vec<crate::semantic_tokens::SemanticToken>, String> {
+        self.require_initialized()?;
         let (types, modifiers) = self
             .semantic_tokens_legend()
             .ok_or("language server does not offer semantic tokens")?;
@@ -4259,6 +4395,10 @@ mod tests {
         let (mut client, written, tx) = test_client();
         let _seen = fake_server(written, tx, |method| {
             match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"hoverProvider":true,"completionProvider":{},"definitionProvider":true}}"#,
+            )
+            .unwrap(),
             "textDocument/hover" => {
                 Json::parse(r#"{"contents":{"kind":"plaintext","value":"fn open()"}}"#).unwrap()
             }
@@ -4272,6 +4412,7 @@ mod tests {
             _ => Json::Null,
         }
         });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
         let pos = Position {
             line: 0,
             character: 3,
@@ -4292,6 +4433,8 @@ mod tests {
 
         // A server that never answers times out and gets cancelled.
         let (mut silent, written, _tx) = test_client();
+        silent.initialized = true;
+        silent.capabilities = Json::parse(r#"{"hoverProvider":true}"#).unwrap();
         let err = silent
             .hover("file:///a.rs", pos, Duration::from_millis(60))
             .unwrap_err();
@@ -4503,6 +4646,7 @@ mod tests {
         // No static provider: dynamic registration offers it,
         // unregister withdraws it again.
         let (mut dyn_client, _written, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_formatting());
         dyn_tx
             .send(Ok(Json::parse(
@@ -4635,6 +4779,7 @@ mod tests {
         // No static provider: dynamic registration offers it,
         // unregister withdraws it again.
         let (mut dyn_client, _written, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_references());
         dyn_tx
             .send(Ok(Json::parse(
@@ -4854,6 +4999,7 @@ mod tests {
 
         // Dynamic registration offers rename, unregister withdraws.
         let (mut dyn_client, _w, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_rename());
         dyn_tx
             .send(Ok(Json::parse(
@@ -5224,6 +5370,7 @@ mod tests {
         let failing = std::sync::Arc::new(std::sync::Mutex::new(false));
         let (_tx, rx) = channel();
         let mut client = LspClient::from_transport(Box::new(ToggleWriter(failing.clone())), rx);
+        client.initialized = true;
         let uri = "file:///a.rs";
         client.did_open(uri, Language::Rust, "one").unwrap();
         *failing.lock().unwrap() = true;
@@ -5238,6 +5385,103 @@ mod tests {
         *failing.lock().unwrap() = false;
         client.did_close(uri).unwrap();
         assert!(!client.is_open(uri));
+    }
+    #[test]
+    fn proof10_diagnostics_aggregate_cap() {
+        // Caps were per-URI count x URI count x message size
+        // with no aggregate: 512 URIs x 4096 diagnostics of
+        // ~4k chars retained gigabytes from one server.
+        let (mut client, _written, _tx) = test_client();
+        let diag = Json::parse(
+            r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"m"}"#,
+        )
+        .unwrap();
+        for u in 0..64 {
+            let params = Json::obj(vec![
+                ("uri", Json::Str(format!("file:///f{u}.rs"))),
+                ("diagnostics", Json::Array(vec![diag.clone(); 4096])),
+            ]);
+            client.handle_notification("textDocument/publishDiagnostics", &params);
+        }
+        let total: usize = client.diagnostics.values().map(Vec::len).sum();
+        assert!(
+            total <= MAX_TOTAL_DIAGNOSTICS,
+            "retained {total} diagnostics"
+        );
+    }
+
+    #[test]
+    fn proof10_position_encoding_and_capability_gates() {
+        // A server selecting an encoding we never offered
+        // (utf-8) was accepted, after which every position was
+        // computed in UTF-16 against a UTF-8 server.
+        let (mut client, written, tx) = test_client();
+        let _seen = fake_server(written.clone(), tx, |method| match method {
+            "initialize" => {
+                Json::parse(r#"{"capabilities":{"positionEncoding":"utf-8","hoverProvider":true}}"#)
+                    .unwrap()
+            }
+            _ => Json::Null,
+        });
+        assert!(
+            client.initialize(None, Duration::from_secs(5)).is_err(),
+            "utf-8 positionEncoding accepted"
+        );
+        assert!(!client.is_initialized());
+
+        // Requests for capabilities the server never offered
+        // (and any request before initialize) must not be sent.
+        let (mut client2, written2, tx2) = test_client();
+        let pos = Position {
+            line: 0,
+            character: 0,
+        };
+        assert!(client2
+            .hover("file:///a.rs", pos, Duration::from_millis(50))
+            .is_err());
+        assert!(written2.lock().unwrap().is_empty());
+        let _seen2 = fake_server(written2.clone(), tx2, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"hoverProvider":true}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client2.initialize(None, Duration::from_secs(5)).unwrap();
+        let before = written2.lock().unwrap().len();
+        assert!(client2
+            .rename("file:///a.rs", pos, "x", Duration::from_millis(50))
+            .is_err());
+        assert!(client2
+            .formatting(
+                "file:///a.rs",
+                FormattingOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                },
+                Duration::from_millis(50)
+            )
+            .is_err());
+        assert_eq!(
+            written2.lock().unwrap().len(),
+            before,
+            "unoffered request was sent"
+        );
+        // Second initialize is a protocol error, not a
+        // capability overwrite.
+        assert!(client2.initialize(None, Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn proof10_completion_insert_fallback_matches_display() {
+        // The label was sanitised for display but the insert
+        // fallback used the raw label, so a bidi/format-spoofed
+        // label inserted exactly the characters the UI hid.
+        let result = Json::parse(r#"[{"label":"safe\u202eevil\ue0041"}]"#).unwrap();
+        let (items, _) = parse_completion(&result);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insert_text, items[0].label);
+        assert!(!items[0]
+            .insert_text
+            .chars()
+            .any(crate::unicode_audit::is_display_hostile));
     }
 }
 

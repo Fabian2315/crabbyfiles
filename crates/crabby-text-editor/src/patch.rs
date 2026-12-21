@@ -532,10 +532,13 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             // mean the header counts lied; refuse rather than
             // silently dropping them as preamble.
             if let Some(body) = lines.get(i) {
+                // A context line here is just as stray: the
+                // header counts said the hunk was complete.
                 let stray = (body.starts_with('+') && !body.starts_with("+++ "))
                     || (body.starts_with('-')
                         && !body.starts_with("--- ")
-                        && !body.starts_with("-- "));
+                        && !body.starts_with("-- "))
+                    || (body.starts_with(' ') && body.trim().len() > 0);
                 if stray {
                     return Err(format!(
                         "patch line {}: body line after a complete hunk (header counts too small)",
@@ -684,6 +687,30 @@ pub fn apply_patch(
     let mut prev_end = 0usize;
 
     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        // Header honesty: new_start is determined by old_start
+        // plus the cumulative delta of earlier hunks (with the
+        // zero-count conventions: a pure insertion's new_start
+        // is the first inserted line, a pure deletion's is the
+        // line before the gap). It was never validated, so a
+        // header claiming the result lands at line 999 applied
+        // cleanly at line 1.
+        let expected_new_start = hunk.old_start as isize
+            + delta
+            + if hunk.old_count == 0 && hunk.new_count > 0 {
+                1
+            } else if hunk.new_count == 0 && hunk.old_count > 0 {
+                -1
+            } else {
+                0
+            };
+        if hunk.new_start as isize != expected_new_start {
+            return Err(format!(
+                "hunk {} header new_start {} inconsistent with old_start {} and prior delta {delta}",
+                hunk_idx + 1,
+                hunk.new_start,
+                hunk.old_start
+            ));
+        }
         let old_side: Vec<&PatchLine> = hunk
             .lines
             .iter()
@@ -1208,5 +1235,16 @@ Subject: [PATCH] fix thing
             assert!(!is_safe_relative_path(path), "{path:?} accepted");
         }
         assert!(is_safe_relative_path("src/résumé.txt"));
+    }
+
+    #[test]
+    fn proof10_new_start_validated_and_stray_context_refused() {
+        // new_start was never validated: a header claiming the
+        // result lands at line 999 applied cleanly at line 1.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +999,1 @@\n-old\n+new\n").unwrap();
+        assert!(apply_patch("old\n", &p.files[0], ApplyOptions::default()).is_err());
+        // A stray context line after a complete hunk was
+        // silently dropped as preamble (stray +/- already err).
+        assert!(parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n").is_err());
     }
 }

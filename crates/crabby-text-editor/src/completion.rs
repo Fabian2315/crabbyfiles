@@ -484,58 +484,106 @@ impl Signature {
     /// split on top-level commas (nested `()<>[]` respected).
     /// `None` if there's no parenthesised parameter list.
     pub fn parse(label: &str) -> Option<Signature> {
-        let open = label.find('(')?;
-        let mut depth = 0i32;
-        let mut close = None;
-        let mut prev = '\0';
-        for (i, c) in label.char_indices().skip_while(|(i, _)| *i < open) {
-            if c == '>' && prev == '-' {
-                prev = c;
-                continue; // arrow, not a generic close
-            }
-            prev = c;
-            match c {
-                '(' | '[' | '<' => depth += 1,
-                ')' | ']' | '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let close = close?;
-        let inner = &label[open + 1..close];
-        let mut params = Vec::new();
-        if !inner.trim().is_empty() {
-            let mut depth = 0i32;
-            let mut start = 0usize;
-            let mut parts: Vec<&str> = Vec::new();
+        // Bracket-kind stack with string awareness: a `)`
+        // inside a string default or a mismatched `]` used to
+        // close the list early and silently drop the remaining
+        // params. Param collection stops at MAX_PARAMS (the
+        // parts Vec was materialised whole first) and param
+        // labels are capped like the signature label.
+        fn scan(text: &str, from: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+            // Returns (close byte idx, top-level comma spans
+            // of the inner text) for the '(' at `from`.
+            let mut stack: Vec<char> = Vec::new();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            let mut part_start = from + 1;
+            let mut in_str: Option<char> = None;
+            let mut escaped = false;
             let mut prev = '\0';
-            for (i, c) in inner.char_indices() {
-                if c == '>' && prev == '-' {
+            for (i, c) in text.char_indices().skip_while(|(i, _)| *i < from) {
+                if let Some(q) = in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == q {
+                        in_str = None;
+                    }
                     prev = c;
                     continue;
                 }
+                if c == '"' || c == '\'' {
+                    // A lone apostrophe in a lifetime (`&'a T`)
+                    // is not a string opener: only treat ' as a
+                    // quote when a closing ' exists on the line
+                    // before any comma/bracket at this level.
+                    if c == '"' {
+                        in_str = Some(c);
+                    } else {
+                        let rest = &text[i + 1..];
+                        let closes = rest
+                            .chars()
+                            .take_while(|&ch| {
+                                !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
+                            })
+                            .any(|ch| ch == '\'');
+                        if closes {
+                            in_str = Some(c);
+                        }
+                    }
+                    prev = c;
+                    continue;
+                }
+                if c == '>' && prev == '-' {
+                    prev = c;
+                    continue; // arrow, not a generic close
+                }
                 prev = c;
                 match c {
-                    '(' | '[' | '<' | '{' => depth += 1,
-                    ')' | ']' | '>' | '}' => depth -= 1,
-                    ',' if depth == 0 => {
-                        parts.push(&inner[start..i]);
-                        start = i + 1;
+                    '(' | '[' | '<' | '{' => {
+                        if stack.len() >= 256 {
+                            return None;
+                        }
+                        stack.push(match c {
+                            '(' => ')',
+                            '[' => ']',
+                            '<' => '>',
+                            _ => '}',
+                        });
+                    }
+                    ')' | ']' | '>' | '}' => {
+                        if stack.last() != Some(&c) {
+                            return None;
+                        }
+                        stack.pop();
+                        if stack.is_empty() {
+                            if c != ')' {
+                                return None;
+                            }
+                            spans.push((part_start, i));
+                            return Some((i, spans));
+                        }
+                    }
+                    ',' if stack.len() == 1 => {
+                        if spans.len() < MAX_PARAMS {
+                            spans.push((part_start, i));
+                        }
+                        part_start = i + 1;
                     }
                     _ => {}
                 }
             }
-            parts.push(&inner[start..]);
-            for part in parts.into_iter().take(MAX_PARAMS) {
-                let label = part.trim().to_string();
-                if !label.is_empty() {
+            None
+        }
+        let open = label.find('(')?;
+        let (close, spans) = scan(label, open)?;
+        let inner = &label[open + 1..close];
+        let mut params = Vec::new();
+        if !inner.trim().is_empty() {
+            for (a, b) in spans.into_iter().take(MAX_PARAMS) {
+                let part = label[a..b].trim();
+                if !part.is_empty() {
                     params.push(Param {
-                        label,
+                        label: part.chars().take(512).collect(),
                         documentation: String::new(),
                     });
                 }
@@ -785,5 +833,20 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].insert_text.len() <= 4096);
         assert!(items[0].detail.len() <= 512);
+    }
+
+    #[test]
+    fn proof10_signature_parse_caps_and_bracket_honesty() {
+        // Param labels were cloned uncapped; a ')' inside a
+        // string closed the list early, silently dropping the
+        // remaining params; mismatched ']' closed it too.
+        let sig = Signature::parse(&format!("f({})", "a".repeat(100_000))).unwrap();
+        assert!(sig.params[0].label.chars().count() <= 512);
+        let sig = Signature::parse("f(a=\")\", b)").unwrap();
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
+        assert!(Signature::parse("f(a], b)").is_none());
+        let many = format!("f({}a)", "a,".repeat(100_000));
+        let sig = Signature::parse(&many).unwrap();
+        assert!(sig.params.len() <= MAX_PARAMS);
     }
 }

@@ -141,7 +141,9 @@ impl OpBuilder {
     }
     pub fn retain(&mut self, n: usize) -> &mut Self {
         match (self.base_len.checked_add(n), self.target_len.checked_add(n)) {
-            (Some(b), Some(t)) if b <= MAX_DOC_CHARS => {
+            // Target cap too: checking only base let insert(1M)
+            // + retain(2M) build a 3M-char target past the cap.
+            (Some(b), Some(t)) if b <= MAX_DOC_CHARS && t <= MAX_DOC_CHARS => {
                 self.base_len = b;
                 self.target_len = t;
                 self.push(Component::Retain(n));
@@ -289,6 +291,9 @@ impl Operation {
                     prev_delete = true;
                 }
             }
+        }
+        if base > MAX_DOC_CHARS || target > MAX_DOC_CHARS {
+            return Err("operation exceeds document cap".to_string());
         }
         if base != self.base_len || target != self.target_len {
             return Err(format!(
@@ -521,6 +526,21 @@ pub fn transform(
 ) -> Result<(Operation, Operation), String> {
     a.validate()?;
     b.validate()?;
+    // Identity fast path: transforming against an identity
+    // otherwise clones/recounts the whole insert text, so
+    // rebasing over many identity ops was ops x insert-size.
+    if b.is_identity() && a.base_len == b.base_len {
+        return Ok((
+            a.clone(),
+            Operation::identity(a.target_len, &b.author, b.seq)?,
+        ));
+    }
+    if a.is_identity() && a.base_len == b.base_len {
+        return Ok((
+            Operation::identity(b.target_len, &a.author, a.seq)?,
+            b.clone(),
+        ));
+    }
     if a.base_len != b.base_len {
         return Err(format!(
             "transform: base lengths differ ({} vs {})",
@@ -592,8 +612,27 @@ pub fn rebase(op: &Operation, over: &[Operation], op_priority: bool) -> Result<O
     if over.len() > MAX_COMPONENTS {
         return Err("too many operations to rebase over".to_string());
     }
+    // Aggregate work budget: each transform copies the insert
+    // text, so op count alone did not bound rebase cost.
+    const MAX_REBASE_WORK_CHARS: usize = 64_000_000;
+    let insert_chars = |op: &Operation| -> usize {
+        op.components
+            .iter()
+            .map(|c| match c {
+                Component::Insert(t) => t.chars().count(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let mut work = 0usize;
     let mut current = op.clone();
     for other in over {
+        if !other.is_identity() && !current.is_identity() {
+            work = work.saturating_add(insert_chars(&current) + insert_chars(other));
+            if work > MAX_REBASE_WORK_CHARS {
+                return Err("rebase work budget exceeded".to_string());
+            }
+        }
         let (rebased, _) = transform(&current, other, op_priority)?;
         current = rebased;
     }
@@ -909,5 +948,32 @@ mod tests {
         let doc = "z".repeat(1_500_000);
         let inv = del.invert(&doc).unwrap();
         assert_eq!(inv.target_len, 1_500_000);
+    }
+
+    #[test]
+    fn proof10_retain_target_cap_and_rebase_identity_fast_path() {
+        // retain checked only base_len against MAX_DOC_CHARS:
+        // insert 1M then retain 2M built Ok with target 3M,
+        // validate() passed, apply emitted a 3M-char document.
+        let mut b = OpBuilder::new();
+        b.insert(&"x".repeat(MAX_INSERT_CHARS));
+        b.retain(MAX_DOC_CHARS);
+        assert!(b.build("a", 1).is_err());
+        // Rebase over identity ops cloned/recounted the whole
+        // insert per op: 10k identities x 1M chars for a no-op.
+        let mut b = OpBuilder::new();
+        b.insert(&"y".repeat(MAX_INSERT_CHARS));
+        let op = b.build("a", 1).unwrap();
+        let over: Vec<Operation> = (0..10_000)
+            .map(|i| Operation::identity(0, "b", i).unwrap())
+            .collect();
+        let start = std::time::Instant::now();
+        let rebased = rebase(&op, &over, true).unwrap();
+        assert_eq!(rebased.target_len(), MAX_INSERT_CHARS);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }
