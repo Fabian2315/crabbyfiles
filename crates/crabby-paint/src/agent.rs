@@ -180,9 +180,21 @@ fn canvas_consistent(canvas: &Canvas) -> bool {
 
 /// Repair a canvas to the invariant: clamp dimensions and
 /// resize the pixel buffer (truncate / pad transparent).
+/// Most pixels the repair below will materialise: each
+/// side was capped separately, so a forged 65536x65536
+/// canvas with an empty buffer forced a 256 MiB
+/// allocation in `AgentApi::new` (proof round 14).
+pub const MAX_AGENT_CANVAS_PIXELS: u64 = 16_777_216;
+
 fn sanitize_canvas(canvas: &mut Canvas) {
     canvas.width = canvas.width.clamp(1, MAX_AGENT_CANVAS_DIM);
     canvas.height = canvas.height.clamp(1, MAX_AGENT_CANVAS_DIM);
+    // Only the repair allocation is capped: a canvas whose
+    // buffer already backs a larger geometry keeps it.
+    let declared = canvas.width as u64 * canvas.height as u64;
+    if declared > MAX_AGENT_CANVAS_PIXELS && canvas.pixels.len() as u64 != declared {
+        canvas.height = (MAX_AGENT_CANVAS_PIXELS / canvas.width as u64).max(1) as u32;
+    }
     let want = canvas.width as usize * canvas.height as usize;
     canvas.pixels.resize(want, 0);
 }

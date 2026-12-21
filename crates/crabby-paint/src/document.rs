@@ -341,7 +341,19 @@ impl Adjustment {
                 scale: finite(scale, 1.0).clamp(0.0, 4.0),
             },
             Adjustment::HueShift { degrees } => Adjustment::HueShift {
-                degrees: finite(degrees, 0.0).rem_euclid(360.0),
+                // rem_euclid of a tiny negative rounds to
+                // exactly 360.0, which is not in [0, 360):
+                // the project encoder stored it and the
+                // strict decoder then refused its own file
+                // (proof round 14).
+                degrees: {
+                    let d = finite(degrees, 0.0).rem_euclid(360.0);
+                    if d >= 360.0 {
+                        0.0
+                    } else {
+                        d
+                    }
+                },
             },
             Adjustment::Levels { black, white } => {
                 let (black, white) = sanitize_levels(finite(black, 0.0), finite(white, 1.0));

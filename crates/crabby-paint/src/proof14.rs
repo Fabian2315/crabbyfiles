@@ -224,6 +224,7 @@ mod tests {
             (7, 0.9, 0.1),           // Levels black > white
             (18, 99.0, 0.0),         // Median radius
             (4, 5.0, 1.0),           // Brightness out of range
+            (6, 360.0, 0.0),         // HueShift a full turn is 0
         ] {
             assert!(
                 decode_project(&mutate(tag, p1, p2)).is_err(),
@@ -263,7 +264,7 @@ mod tests {
         // placements must honour it on every side, as
         // pack_sprites emits.
         assert!(parse_manifest("# crabby-atlas 1 64x64 padding=4\na 0 0 8 8\n").is_err());
-        assert!(parse_manifest("# crabby-atlas 1 64x64 padding=4\na 4 4 56 56\n").is_err());
+        assert!(parse_manifest("# crabby-atlas 1 64x64 padding=4\na 4 4 57 56\n").is_err());
         assert!(parse_manifest("# crabby-atlas 1 64x64 padding=4\na 4 4 8 8\n").is_ok());
     }
 

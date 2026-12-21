@@ -108,6 +108,17 @@ fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
+/// Alpha-0 stored RGB is invisible, not a colour: every
+/// codec boundary canonicalises it to transparent black
+/// (proof round 14, as PPM/PGM already composited it away).
+fn canonical_px(px: u32) -> u32 {
+    if px >> 24 == 0 {
+        0
+    } else {
+        px
+    }
+}
+
 fn channels(px: u32) -> (u8, u8, u8, u8) {
     (
         (px >> 24) as u8,
@@ -204,10 +215,11 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
     if bytes.len() < 18 {
         return false;
     }
-    // TGA 2.0 footer signature.
-    if bytes.len() >= 26 && &bytes[bytes.len() - 18..bytes.len() - 2] == b"TRUEVISION-XFILE" {
-        return true;
-    }
+    // A TGA 2.0 footer signature alone does not make a
+    // TGA (proof round 14): the header must also be one
+    // the decoder accepts, or sniffing and decoding
+    // disagree about the same bytes.
+    let has_footer = is_tga_footer(&bytes[bytes.len().saturating_sub(26)..]) && bytes.len() >= 26;
     let id_len = bytes[0] as usize;
     let cmap_type = bytes[1];
     let image_type = bytes[2];
@@ -226,12 +238,29 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
     if matches!(image_type, 3 | 11) && bpp != 8 {
         return false;
     }
-    // Uncompressed: exact length is strong evidence.
-    if matches!(image_type, 2 | 3) && cmap_type == 0 {
+    // Descriptor/cmap-spec agreement, as decode_tga checks:
+    // a 24bpp file claiming 8 alpha bits is refused there,
+    // so it must not sniff as TGA here.
+    let descriptor = bytes[17];
+    let want_alpha_bits = if bpp == 32 { 8 } else { 0 };
+    if descriptor & 0x0f != want_alpha_bits || descriptor & 0xc0 != 0 {
+        return false;
+    }
+    if cmap_type == 0 && bytes[3..8].iter().any(|&b| b != 0) {
+        return false;
+    }
+    if cmap_type == 1 {
+        // Colour-mapped: header plausibility plus footer is
+        // the evidence available without walking the map.
+        return has_footer;
+    }
+    // Uncompressed: exact length (plus optional footer) is
+    // strong evidence.
+    if matches!(image_type, 2 | 3) {
         let want = 18usize
             .checked_add(id_len)
             .and_then(|n| n.checked_add(width.checked_mul(height)?.checked_mul(bpp / 8)?));
-        return want == Some(bytes.len());
+        return want == Some(bytes.len()) || (has_footer && want == Some(bytes.len() - 26));
     }
     // RLE without a footer (proof round 10): walk the
     // packet stream exactly as decode_tga validates it —
@@ -310,7 +339,10 @@ fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize {
 /// fully opaque, else 3; colours space byte is 0 (sRGB).
 pub fn encode_qoi(canvas: &Canvas) -> Result<Vec<u8>, String> {
     check_canvas(canvas)?;
-    let has_alpha = canvas.pixels.iter().any(|&px| px >> 24 != 0xff);
+    let has_alpha = canvas
+        .pixels
+        .iter()
+        .any(|&px| canonical_px(px) >> 24 != 0xff);
     let mut out = Vec::with_capacity(canvas.pixels.len() / 2 + 22);
     out.extend_from_slice(QOI_MAGIC);
     out.extend_from_slice(&canvas.width.to_be_bytes());
@@ -321,7 +353,8 @@ pub fn encode_qoi(canvas: &Canvas) -> Result<Vec<u8>, String> {
     let mut prev = argb(0xff, 0, 0, 0);
     let mut run: u32 = 0;
     let n = canvas.pixels.len();
-    for (i, &px) in canvas.pixels.iter().enumerate() {
+    for (i, &raw_px) in canvas.pixels.iter().enumerate() {
+        let px = canonical_px(raw_px);
         if px == prev {
             run += 1;
             if run == 62 || i + 1 == n {
@@ -473,6 +506,9 @@ pub fn decode_qoi(bytes: &[u8]) -> Result<Canvas, String> {
     if channels_byte == 3 && pixels.iter().any(|px| px >> 24 != 0xff) {
         return Err("QOI 3-channel stream contains non-opaque pixels".into());
     }
+    for px in &mut pixels {
+        *px = canonical_px(*px);
+    }
     Canvas::from_pixels(width, height, pixels)
         .ok_or_else(|| "decoded QOI geometry is inconsistent".into())
 }
@@ -486,7 +522,10 @@ pub fn encode_tga(canvas: &Canvas) -> Result<Vec<u8>, String> {
     if canvas.width > u16::MAX as u32 || canvas.height > u16::MAX as u32 {
         return Err("canvas exceeds TGA's 16-bit dimension fields".into());
     }
-    let has_alpha = canvas.pixels.iter().any(|&px| px >> 24 != 0xff);
+    let has_alpha = canvas
+        .pixels
+        .iter()
+        .any(|&px| canonical_px(px) >> 24 != 0xff);
     let bpp: u8 = if has_alpha { 32 } else { 24 };
     let mut out = Vec::with_capacity(18 + canvas.pixels.len() * (bpp as usize / 8));
     out.extend_from_slice(&[
@@ -501,7 +540,7 @@ pub fn encode_tga(canvas: &Canvas) -> Result<Vec<u8>, String> {
     out.push(bpp);
     out.push(if has_alpha { 0x28 } else { 0x20 }); // top origin + alpha bits
     for &px in &canvas.pixels {
-        let (a, r, g, b) = channels(px);
+        let (a, r, g, b) = channels(canonical_px(px));
         out.extend_from_slice(&[b, g, r]);
         if has_alpha {
             out.push(a);
@@ -581,7 +620,7 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
         match bytes_per_px {
             1 => argb(0xff, chunk[0], chunk[0], chunk[0]),
             3 => argb(0xff, chunk[2], chunk[1], chunk[0]),
-            _ => argb(chunk[3], chunk[2], chunk[1], chunk[0]),
+            _ => canonical_px(argb(chunk[3], chunk[2], chunk[1], chunk[0])),
         }
     };
     if matches!(image_type, 2 | 3) {
@@ -1051,7 +1090,18 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         }
         if matches!(
             kind,
-            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"iCCP" | b"eXIf" | b"PLTE" | b"tRNS"
+            b"pHYs"
+                | b"gAMA"
+                | b"sRGB"
+                | b"cHRM"
+                | b"tIME"
+                | b"iCCP"
+                | b"eXIf"
+                | b"PLTE"
+                | b"tRNS"
+                | b"bKGD"
+                | b"sBIT"
+                | b"hIST"
         ) {
             if seen_singletons.contains(&kind) {
                 return Err(format!("PNG has a duplicate {name} chunk"));
@@ -1065,6 +1115,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         }
         if kind == b"pHYs" && seen_idat {
             return Err("PNG pHYs chunk is out of order".into());
+        }
+        // sBIT precedes PLTE/IDAT; bKGD/hIST follow PLTE
+        // (when present) and precede IDAT (proof round 14).
+        if kind == b"sBIT" && (seen_plte || seen_idat) {
+            return Err("PNG sBIT chunk is out of order".into());
+        }
+        if matches!(kind, b"bKGD" | b"hIST") && seen_idat {
+            return Err(format!("PNG {name} chunk is out of order"));
         }
         if kind == b"IDAT" {
             if idat_ended {
@@ -1115,6 +1173,42 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     return Err("PNG tRNS chunk is invalid for the colour type".into());
                 }
             }
+            b"bKGD" => {
+                // Length is fixed by colour type; palette
+                // images name a PLTE entry (proof round 14:
+                // a wrong-length bKGD was silently ignored).
+                let ok = match meta.color_type {
+                    0 | 4 => len == 2,
+                    2 | 6 => len == 6,
+                    3 => seen_plte && len == 1 && (data[0] as usize) < plte_entries,
+                    _ => false,
+                };
+                if !ok {
+                    return Err("PNG bKGD chunk is invalid for the colour type".into());
+                }
+            }
+            b"sBIT" => {
+                let want = match meta.color_type {
+                    0 => 1,
+                    2 | 3 => 3,
+                    4 => 2,
+                    6 => 4,
+                    _ => 0,
+                };
+                let max_bit = if meta.color_type == 3 {
+                    8
+                } else {
+                    meta.bit_depth
+                };
+                if len != want || data.iter().any(|&v| v == 0 || v > max_bit) {
+                    return Err("PNG sBIT chunk is invalid for the colour type".into());
+                }
+            }
+            b"hIST" => {
+                if !seen_plte || len != 2 * plte_entries {
+                    return Err("PNG hIST chunk does not match the palette".into());
+                }
+            }
             b"IDAT" => {}
             b"IHDR" => {
                 if seen_ihdr || len != 13 {
@@ -1154,7 +1248,10 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if data[8] > 1 {
                     return Err("PNG pHYs unit is not 0 or 1".into());
                 }
-                if data[8] == 1 && ppux > 0 && ppuy > 0 {
+                if data[8] == 1 && (ppux == 0 || ppuy == 0) {
+                    return Err("PNG pHYs pixels-per-unit is zero".into());
+                }
+                if data[8] == 1 {
                     meta.dpi = Some((ppux as f32 * 0.0254, ppuy as f32 * 0.0254));
                 }
             }
@@ -1189,13 +1286,30 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                         data[i * 8 + 6],
                         data[i * 8 + 7],
                     ]);
+                    // A chromaticity has x>0, y>0, x+y<1;
+                    // (0,0) is not a white point (proof 14).
+                    if x == 0 || y == 0 || x as u64 + y as u64 >= 100_000 {
+                        return Err("PNG cHRM chromaticity is impossible".into());
+                    }
                     *pt = (x as f32 / 100_000.0, y as f32 / 100_000.0);
                 }
                 meta.chromaticities = Some(pts);
             }
             b"tIME" if len == 7 => {
+                // A real calendar date, not just field ranges:
+                // 2023-02-31 never happened (proof round 14).
+                let year = u16::from_be_bytes([data[0], data[1]]) as u32;
+                let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                let days_in_month = match data[2] {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if leap => 29,
+                    2 => 28,
+                    _ => 0,
+                };
                 if !(1..=12).contains(&data[2])
-                    || !(1..=31).contains(&data[3])
+                    || data[3] == 0
+                    || data[3] > days_in_month
                     || data[4] > 23
                     || data[5] > 59
                     || data[6] > 60

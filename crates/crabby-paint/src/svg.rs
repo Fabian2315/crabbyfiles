@@ -1437,6 +1437,21 @@ pub fn rasterize_svg(
     if !vx.is_finite() || !vy.is_finite() {
         return Err("SVG viewBox origin is not finite".into());
     }
+    // Hand-built documents get the parser's coordinate cap
+    // too: past it the scale factors overflow and shapes
+    // paint through saturated casts (proof round 14).
+    if vx.abs() > MAX_SVG_COORD
+        || vy.abs() > MAX_SVG_COORD
+        || vw > MAX_SVG_COORD
+        || vh > MAX_SVG_COORD
+        || doc
+            .shapes
+            .iter()
+            .flat_map(|sh| sh.contours.iter().flatten())
+            .any(|&(x, y)| x.abs() > MAX_SVG_COORD || y.abs() > MAX_SVG_COORD)
+    {
+        return Err("SVG coordinates exceed the parser cap".into());
+    }
     // Hand-built shapes: non-finite points would paint
     // through saturated casts; refuse them.
     if doc
@@ -1651,11 +1666,14 @@ pub fn export_svg(doc: &SvgDocument) -> String {
     // parser (and every other) refuses. Sanitise to a
     // finite viewBox and skip non-finite shapes below.
     let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    // Clamp into the parser's coordinate cap as well as
+    // finiteness: a 1e30 viewBox exported text parse_svg
+    // refuses, so the export did not round-trip (proof 14).
     let (vx, vy, vw, vh) = (
-        finite(doc.view_box.0, 0.0),
-        finite(doc.view_box.1, 0.0),
-        finite(doc.view_box.2, 100.0).max(1.0),
-        finite(doc.view_box.3, 100.0).max(1.0),
+        finite(doc.view_box.0, 0.0).clamp(-MAX_SVG_COORD, MAX_SVG_COORD),
+        finite(doc.view_box.1, 0.0).clamp(-MAX_SVG_COORD, MAX_SVG_COORD),
+        finite(doc.view_box.2, 100.0).clamp(1.0, MAX_SVG_COORD),
+        finite(doc.view_box.3, 100.0).clamp(1.0, MAX_SVG_COORD),
     );
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx} {vy} {vw} {vh}\" width=\"{vw}\" height=\"{vh}\">\n"
@@ -1663,16 +1681,21 @@ pub fn export_svg(doc: &SvgDocument) -> String {
     if let Some(title) = &doc.title {
         out.push_str(&format!("<title>{}</title>\n", escape_xml(title)));
     }
-    for shape in &doc.shapes {
+    let mut exported_points = 0usize;
+    for shape in doc.shapes.iter().take(MAX_SVG_SHAPES) {
         if shape.point_count() < 2
-            || shape
-                .contours
-                .iter()
-                .flatten()
-                .any(|p| !p.0.is_finite() || !p.1.is_finite())
+            || shape.point_count() > MAX_SVG_POINTS
+            || exported_points + shape.point_count() > MAX_SVG_TOTAL_POINTS
+            || shape.contours.iter().flatten().any(|p| {
+                !p.0.is_finite()
+                    || !p.1.is_finite()
+                    || p.0.abs() > MAX_SVG_COORD
+                    || p.1.abs() > MAX_SVG_COORD
+            })
         {
             continue;
         }
+        exported_points += shape.point_count();
         let mut d = String::new();
         for contour in &shape.contours {
             if contour.len() < 2 {
