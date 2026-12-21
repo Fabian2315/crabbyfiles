@@ -172,6 +172,10 @@ pub fn serialize_board(board: &Board) -> String {
 enum Json {
     Null,
     Bool(bool),
+    /// Integer-spelled numbers only (`1`, not `1.0`/`1e0`):
+    /// version/id fields must not accept float spellings
+    /// other JSON readers type differently.
+    Int(i64),
     Num(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -202,11 +206,7 @@ impl Json {
             // Only exactly-representable integers: a hostile
             // 9007199254740993 must not silently round to a
             // different id than the file claims.
-            Json::Num(n)
-                if *n >= 0.0
-                    && n.fract() == 0.0
-                    && *n <= (crate::model::MAX_WIDGET_ID + 1) as f64 =>
-            {
+            Json::Int(n) if *n >= 0 && *n as u64 <= crate::model::MAX_WIDGET_ID + 1 => {
                 Some(*n as u64)
             }
             _ => None,
@@ -369,6 +369,11 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| self.error("short unicode escape"))?;
+        // from_str_radix accepts a leading '+': `\u+041` is
+        // not a JSON escape. Hex digits only.
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.error("bad unicode escape"));
+        }
         let text = std::str::from_utf8(slice).map_err(|_| self.error("bad unicode escape"))?;
         let value = u32::from_str_radix(text, 16).map_err(|_| self.error("bad unicode escape"))?;
         self.pos += 4;
@@ -419,6 +424,11 @@ impl<'a> Parser<'a> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("bad number"))?;
+        if !text.contains(['.', 'e', 'E']) {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Json::Int(value));
+            }
+        }
         let value: f64 = text.parse().map_err(|_| self.error("bad number"))?;
         if !value.is_finite() {
             return Err(self.error("number out of range"));
@@ -623,8 +633,13 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
             .ok_or_else(|| format!("widget {i}: missing kind"))?;
         let kind = WidgetKind::from_id(kind_id)
             .ok_or_else(|| format!("widget {i}: unknown kind {kind_id:?}"))?;
-        let size = match w.get("size").and_then(Json::as_str) {
-            Some(s) => {
+        // Present-but-wrong-typed size refuses; only a
+        // missing size defaults.
+        let size = match w.get("size") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("widget {i}: size is not a string"))?;
                 WidgetSize::from_id(s).ok_or_else(|| format!("widget {i}: unknown size {s:?}"))?
             }
             None => kind.default_size(),

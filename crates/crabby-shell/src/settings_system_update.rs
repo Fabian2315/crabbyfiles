@@ -1476,11 +1476,14 @@ pub fn redact_secrets(text: &str) -> String {
             next = Next::Mask;
             continue;
         }
-        let lower = trimmed.to_lowercase();
+        // ASCII-only lowering preserves byte offsets; Unicode
+        // lowering (İ -> i̇) shifted them and sliced inside
+        // the next character.
+        let lower = trimmed.to_ascii_lowercase();
         let mut handled = false;
         for k in KEYS {
             if let Some(pos) = lower.find(k) {
-                let rest = &trimmed[pos + k.len()..];
+                let rest = trimmed[pos + k.len()..].trim_start_matches(['"', '\'']);
                 if rest == "=" || rest == ":" {
                     out.push_str(&format!("{}=[redacted]", &trimmed[..pos + k.len()]));
                     out.push_str(suffix);
@@ -3760,11 +3763,13 @@ mod proof12_tests {
 
     #[test]
     fn proof12_redact_secrets_unicode_offset_no_panic_no_leak() {
+        // No separator: not an assignment, but must not panic
+        // slicing at Unicode-lowered offsets.
         let out = redact_secrets("\u{130}password\u{e9} hunter2");
-        assert!(
-            !out.contains("hunter2") || out.contains("[redacted]"),
-            "{out:?}"
-        );
+        assert!(out.contains("password"), "{out:?}");
+        for text in ["--password=hunter2", "{\"password\":\"hunter2\"}"] {
+            assert!(!redact_secrets(text).contains("hunter2"), "{text} leaked");
+        }
         let out = redact_secrets("\u{130}password=hunter2");
         assert!(!out.contains("hunter2"), "secret leaked: {out:?}");
     }

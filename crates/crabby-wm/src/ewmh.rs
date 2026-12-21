@@ -189,36 +189,42 @@ pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
 /// `_NET_WORKAREA`: (x, y, width, height) cardinal quads.
 /// A trailing partial quad is dropped, not guessed.
 pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
-    // Coordinates/sizes that wrap negative as i32, or a
-    // zero/oversize extent, are not a workarea: drop the
-    // quad instead of inventing geometry.
-    values
-        .chunks_exact(4)
-        .filter_map(|q| {
-            let (x, y, w, h) = (
-                i32::try_from(q[0]).ok()?,
-                i32::try_from(q[1]).ok()?,
-                i32::try_from(q[2]).ok()?,
-                i32::try_from(q[3]).ok()?,
-            );
-            if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 {
-                return None;
-            }
-            Some(Geo::new(x, y, w, h))
-        })
-        .collect()
+    // Positional data: an invalid quad refuses the whole
+    // property. Dropping it shifted every later desktop's
+    // workarea into the previous desktop's slot.
+    // A trailing partial quad is dropped (it shifts
+    // nothing); an invalid complete quad refuses all.
+    let mut out = Vec::new();
+    for q in values.chunks_exact(4) {
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            i32::try_from(q[0]),
+            i32::try_from(q[1]),
+            i32::try_from(q[2]),
+            i32::try_from(q[3]),
+        ) else {
+            return Vec::new();
+        };
+        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 {
+            return Vec::new();
+        }
+        out.push(Geo::new(x, y, w, h));
+    }
+    out
 }
 
 /// Decode a format-32 property payload as cardinals. Xlib
 /// returns format-32 data as `c_ulong` array regardless of
 /// the wire size, so callers pass already-widened values.
 pub fn cardinals(values: &[u64]) -> Vec<u32> {
-    // Never truncate: a value above u32 would alias another
-    // window/desktop id. Drop it instead.
+    // Never truncate, and never compact: a value above u32
+    // would alias another id, and dropping it shifts every
+    // later positional value into the wrong slot. The whole
+    // property refuses.
     values
         .iter()
-        .filter_map(|v| u32::try_from(*v).ok())
-        .collect()
+        .map(|v| u32::try_from(*v).ok())
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 // ---------- model sync ----------
@@ -944,7 +950,10 @@ mod proof10_tests {
         assert_eq!(cardinals(&[1, 0xFFFF_FFFF]), vec![1, 0xFFFF_FFFF]);
         // A value above u32 must not wrap into another window id.
         assert_eq!(cardinals(&[0x1_0000_0001]), Vec::<u32>::new());
-        assert_eq!(cardinals(&[7, 0x1_0000_0000, 9]), vec![7, 9]);
+        assert!(
+            cardinals(&[7, 0x1_0000_0000, 9]).is_empty(),
+            "positional shift"
+        );
     }
     #[test]
     fn proof10_workareas_and_names_bounded() {

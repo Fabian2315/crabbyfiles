@@ -102,8 +102,33 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
         return None;
     }
     let raw: i64 = cap.parse().ok()?;
-    let percent = raw.min(100) as u8;
+    // Over-100 is a broken/forged readout, not "full":
+    // clamping it hid exactly the state low-battery logic
+    // needs to distrust.
+    if raw > 100 {
+        return None;
+    }
+    let percent = raw as u8;
     let status = status.trim();
+    // Exact sysfs status vocabulary; garbage status is no
+    // readout, not a discharging battery.
+    if !["Charging", "Discharging", "Full", "Not charging", "Unknown"]
+        .iter()
+        .any(|s| status.eq_ignore_ascii_case(s))
+    {
+        return None;
+    }
+    // The name becomes a path component in `source`; a
+    // traversal name must not mint a fake sysfs path.
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || name.starts_with('.')
+    {
+        return None;
+    }
     Some(Battery {
         percent,
         charging: status.eq_ignore_ascii_case("Charging"),
@@ -136,9 +161,10 @@ pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
 pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
     // sysfs integers in canonical decimal only: float /
     // scientific / signed spellings are not brightness values.
-    let canonical = |v: &str| -> Option<f64> {
+    let canonical = |v: &str| -> Option<u64> {
         let v = v.trim();
         if v.is_empty()
+            || v.len() > 10
             || !v.bytes().all(|b| b.is_ascii_digit())
             || (v.len() > 1 && v.starts_with('0'))
         {
@@ -148,10 +174,12 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
     };
     let a = canonical(actual)?;
     let m = canonical(max)?;
-    if m <= 0.0 {
+    // actual > max is incoherent, not "100%": refuse rather
+    // than clamp a forged/broken readout into full bright.
+    if m == 0 || a > m {
         return None;
     }
-    Some(((a / m) * 100.0).round().clamp(0.0, 100.0) as u8)
+    Some(((a as f64 / m as f64) * 100.0).round() as u8)
 }
 
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
@@ -184,6 +212,16 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
     };
     let (running, total) = fields[3].split_once('/')?;
     if !canonical(running) || !canonical(total) || !canonical(fields[4]) {
+        return None;
+    }
+    // Coherence: running cannot exceed total, total and the
+    // last pid are never zero in a real /proc/loadavg.
+    let (running, total, pid): (u64, u64, u64) = (
+        running.parse().ok()?,
+        total.parse().ok()?,
+        fields[4].parse().ok()?,
+    );
+    if total == 0 || running > total || pid == 0 {
         return None;
     }
     Some((plain(fields[0])?, plain(fields[1])?, plain(fields[2])?))
@@ -508,16 +546,9 @@ mod tests {
     }
     #[test]
     fn hostile_probe_values_are_refused_not_displayed() {
-        assert_eq!(
-            parse_battery("150", "Charging", "BAT0").unwrap().percent,
-            100
-        );
-        assert_eq!(
-            parse_battery("999999999999", "Charging", "BAT0")
-                .unwrap()
-                .percent,
-            100
-        );
+        assert!(parse_battery("150", "Charging", "BAT0").is_none());
+        // Proof12: over-100 capacity refuses, never clamps.
+        assert!(parse_battery("999999999999", "Charging", "BAT0").is_none());
         assert!(parse_battery("-5", "Charging", "BAT0").is_none());
         assert!(parse_battery("NaN", "Charging", "BAT0").is_none());
         assert_eq!(estimate_minutes(f64::NAN, 10.0), None);
@@ -526,7 +557,7 @@ mod tests {
         assert_eq!(parse_brightness("-1", "100"), None);
         assert_eq!(parse_brightness("nan", "100"), None);
         assert_eq!(parse_brightness("50", "inf"), None);
-        assert_eq!(parse_brightness("150", "100"), Some(100));
+        assert_eq!(parse_brightness("150", "100"), None); // proof12: no clamp
         assert_eq!(parse_loadavg("nan 0.1 0.2 1/2 3"), None);
         assert_eq!(parse_loadavg("-1 0.1 0.2 1/2 3"), None);
         assert_eq!(parse_loadavg("inf 0.1 0.2 1/2 3"), None);
@@ -536,8 +567,8 @@ mod tests {
     fn depth_unknown_battery_status_and_adapter_presence_are_not_claims() {
         let b = parse_battery("50", "Unknown", "BAT0").unwrap();
         assert!(!b.plugged && !b.charging);
-        let b = parse_battery("50", "garbage", "BAT0").unwrap();
-        assert!(!b.plugged && !b.charging);
+        // Proof12: garbage status is no readout at all.
+        assert!(parse_battery("50", "garbage", "BAT0").is_none());
         assert!(parse_battery("50", "Not charging", "BAT0").unwrap().plugged);
         assert!(parse_battery("50", "Full", "BAT0").unwrap().plugged);
         let probe = Probe {

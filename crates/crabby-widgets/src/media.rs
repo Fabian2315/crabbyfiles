@@ -1040,10 +1040,21 @@ fn variant<'a>(
     props: &'a [(String, platform::dbus::Value)],
     key: &str,
 ) -> Option<&'a platform::dbus::Value> {
-    props.iter().find(|(k, _)| k == key).map(|(_, v)| match v {
-        platform::dbus::Value::Variant { value, .. } => value.as_ref(),
-        other => other,
-    })
+    // Duplicate property keys are ambiguous evidence:
+    // `CanControl=true` followed by `false` must not read
+    // as controllable (proof12). Exactly one occurrence.
+    let mut found = props.iter().filter(|(k, _)| k == key);
+    match (found.next(), found.next()) {
+        (Some((_, v)), None) => Some(match v {
+            platform::dbus::Value::Variant { value, .. } => value.as_ref(),
+            other => other,
+        }),
+        _ => None,
+    }
+}
+
+fn variant_present(props: &[(String, platform::dbus::Value)], key: &str) -> bool {
+    props.iter().any(|(k, _)| k == key)
 }
 
 /// Build a session from MPRIS `Properties.GetAll` output for
@@ -1076,10 +1087,16 @@ pub fn session_from_mpris_properties(
     let mut duration_secs = None;
     let mut track_id = None;
     let mut seen_keys: Vec<&str> = Vec::new();
-    for item in metadata.iter().take(64) {
+    // Scan all entries but retain only known keys: junk
+    // entries must not crowd the title out of a raw cap.
+    for item in metadata.iter() {
         let V::DictEntry(k, v) = item else { continue };
         let V::String(key) = k.as_ref() else { continue };
-        if seen_keys.contains(&key.as_str()) {
+        if !matches!(
+            key.as_str(),
+            "xesam:title" | "xesam:album" | "xesam:artist" | "mpris:length" | "mpris:trackid"
+        ) || seen_keys.contains(&key.as_str())
+        {
             continue;
         }
         seen_keys.push(key.as_str());
@@ -1131,7 +1148,9 @@ pub fn session_from_mpris_properties(
         (p, _) => p,
     };
     let can_control = match variant(props, "CanControl") {
-        None => true,
+        // Absent defaults true; present-but-duplicate or
+        // wrong-typed fails closed.
+        None => !variant_present(props, "CanControl"),
         Some(V::Bool(b)) => *b,
         Some(_) => false,
     };

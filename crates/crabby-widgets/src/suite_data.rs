@@ -578,11 +578,32 @@ pub fn parse_calendar_ics(
             logical.push(raw.trim_end_matches('\r').to_string());
         }
     }
-    if !logical
+    // Strict structure: BEGIN:VCALENDAR first, END:VCALENDAR
+    // last, exactly once each. Events outside that envelope
+    // are not a calendar (proof12).
+    let meaningful: Vec<&str> = logical
         .iter()
-        .any(|l| l.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if meaningful
+        .first()
+        .is_none_or(|l| !l.eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+        || meaningful
+            .last()
+            .is_none_or(|l| !l.eq_ignore_ascii_case("END:VCALENDAR"))
+        || meaningful
+            .iter()
+            .filter(|l| l.eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+            .count()
+            != 1
+        || meaningful
+            .iter()
+            .filter(|l| l.eq_ignore_ascii_case("END:VCALENDAR"))
+            .count()
+            != 1
     {
-        return Err("not an ICS calendar file (no BEGIN:VCALENDAR)".into());
+        return Err("not an ICS calendar file (bad VCALENDAR envelope)".into());
     }
     let mut upcoming: Vec<UpcomingEvent> = Vec::new();
     let mut recurring_series = 0usize;
@@ -594,16 +615,28 @@ pub fn parse_calendar_ics(
     let mut start_seen = false;
     let mut recurring = false;
     let mut cancelled = false;
+    let mut summary_seen = false;
+    let mut status_seen = false;
+    let mut rrule_seen = false;
     for line in &logical {
         let line = line.trim();
         if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            if in_event {
+                return Err("ics: nested BEGIN:VEVENT".into());
+            }
             in_event = true;
             title.clear();
             start = None;
             start_seen = false;
             recurring = false;
             cancelled = false;
+            summary_seen = false;
+            status_seen = false;
+            rrule_seen = false;
             continue;
+        }
+        if line.eq_ignore_ascii_case("END:VCALENDAR") && in_event {
+            return Err("ics: VEVENT not closed before END:VCALENDAR".into());
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
             if in_event && !cancelled {
@@ -644,14 +677,25 @@ pub fn parse_calendar_ics(
             Some((n, p)) => (n, p),
             None => (name_params, ""),
         };
+        // First occurrence wins: appended duplicate fields
+        // must not hide, move, cancel, or recur an event.
         match name.to_ascii_uppercase().as_str() {
-            "SUMMARY" => title = sanitize_card_title(&unescape_ics_text(value), ""),
-            "DTSTART" => {
+            "SUMMARY" if !summary_seen => {
+                summary_seen = true;
+                title = sanitize_card_title(&unescape_ics_text(value), "");
+            }
+            "DTSTART" if !start_seen => {
                 start_seen = true;
                 start = parse_dtstart(params, value, offset_min);
             }
-            "RRULE" => recurring = true,
-            "STATUS" if value.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
+            "RRULE" if !rrule_seen => {
+                rrule_seen = true;
+                recurring = !value.trim().is_empty();
+            }
+            "STATUS" if !status_seen => {
+                status_seen = true;
+                cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+            }
             _ => {}
         }
     }

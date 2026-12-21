@@ -835,9 +835,15 @@ impl SearchHistory {
         // and stop at MAX_HISTORY valid distinct entries;
         // scanning is capped so a planted file with millions
         // of corrupt/duplicate lines is not folded whole.
+        // The v1 header is mandatory: foreign text is not
+        // search history and must not become searchable rows.
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby search history v1") {
+            return SearchHistory::new();
+        }
         let mut history = SearchHistory::new();
         let mut scanned = 0usize;
-        for line in text.lines() {
+        for line in lines {
             if history.entries.len() >= MAX_HISTORY {
                 break;
             }
@@ -1130,7 +1136,7 @@ impl SearchOverlay {
             return None;
         }
         let cur = self.selected.min(count - 1) as isize;
-        self.selected = (cur + delta).rem_euclid(count as isize) as usize;
+        self.selected = (cur as i128 + delta as i128).rem_euclid(count as i128) as usize;
         Some(self.selected)
     }
 

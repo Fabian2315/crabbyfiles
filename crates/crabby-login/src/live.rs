@@ -278,8 +278,26 @@ fn is_executable_file(path: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && program_trusted(path, m.permissions().mode(), m.uid()))
+        // A symlink named `session` pointing at `env`/the
+        // loader is still env/loader injection: judge the
+        // canonical target's name and trust, and the named
+        // path's scope, both.
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_loader_or_env_program)
+        {
+            return false;
+        }
+        std::fs::metadata(&canonical)
+            .map(|m| {
+                m.is_file()
+                    && program_trusted(path, m.permissions().mode(), m.uid())
+                    && program_trusted(&canonical, m.permissions().mode(), m.uid())
+            })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]

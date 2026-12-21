@@ -1783,6 +1783,7 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
     }
     let mut module = Wasm4Module::default();
     let mut at = 8usize;
+    let mut last_section = 0u8;
     while at < bytes.len() {
         let id = bytes[at];
         at += 1;
@@ -1793,11 +1794,20 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
             .checked_add(size)
             .filter(|e| *e <= bytes.len())
             .ok_or_else(|| Wasm4Trap::Malformed("section overrun".into()))?;
+        if id != 0 {
+            if id <= last_section {
+                return Err(Wasm4Trap::Malformed(
+                    "duplicate or out-of-order section".into(),
+                ));
+            }
+            last_section = id;
+        }
         let sec = &bytes[at..end];
         let mut p = 0usize;
         match id {
             1 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
                 if count > 64 {
                     return Err(Wasm4Trap::Malformed("type count cap".into()));
                 }
@@ -1823,7 +1833,8 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                 }
             }
             3 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
                 if count > 64 {
                     return Err(Wasm4Trap::Malformed("func count cap".into()));
                 }
@@ -1835,7 +1846,8 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                 }
             }
             4 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
                 if count > 1 {
                     return Err(Wasm4Trap::Malformed("multi-table refused".into()));
                 }
@@ -1844,7 +1856,11 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                         return Err(Wasm4Trap::Malformed("only funcref tables".into()));
                     }
                     p += 1;
-                    let flags = leb_u32_4(sec, &mut p).unwrap_or(0);
+                    let flags = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("table flags".into()))?;
+                    if flags > 1 {
+                        return Err(Wasm4Trap::Malformed("bad table limits flags".into()));
+                    }
                     module.table_min = leb_u32_4(sec, &mut p)
                         .ok_or_else(|| Wasm4Trap::Malformed("table min".into()))?;
                     if module.table_min > 1024 {
@@ -1852,44 +1868,85 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                     }
                     if flags & 1 != 0 {
                         module.table_max = leb_u32_4(sec, &mut p);
+                        if module
+                            .table_max
+                            .is_none_or(|m| m < module.table_min || m > 1024)
+                        {
+                            return Err(Wasm4Trap::Malformed("table max incoherent".into()));
+                        }
                     }
                 }
             }
             5 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
                 if count > 1 {
                     return Err(Wasm4Trap::Malformed("multi-memory refused".into()));
                 }
                 if count == 1 {
-                    let _flags = leb_u32_4(sec, &mut p).unwrap_or(0);
+                    let mem_flags = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("memory flags".into()))?;
+                    if mem_flags > 1 {
+                        return Err(Wasm4Trap::Malformed("bad memory limits flags".into()));
+                    }
                     module.memory_pages = leb_u32_4(sec, &mut p)
                         .ok_or_else(|| Wasm4Trap::Malformed("memory min".into()))?;
                     if module.memory_pages > 16 {
                         return Err(Wasm4Trap::Malformed("memory size cap".into()));
                     }
+                    if mem_flags & 1 != 0 {
+                        let max = leb_u32_4(sec, &mut p)
+                            .ok_or_else(|| Wasm4Trap::Malformed("memory max".into()))?;
+                        if max < module.memory_pages || max > 16 {
+                            return Err(Wasm4Trap::Malformed("memory max incoherent".into()));
+                        }
+                    }
                 }
             }
             7 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
-                for _ in 0..count.min(64) {
-                    let name_len = leb_u32_4(sec, &mut p).unwrap_or(0) as usize;
-                    if p + name_len > sec.len() {
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
+                if count > 64 {
+                    return Err(Wasm4Trap::Malformed("export count cap".into()));
+                }
+                for _ in 0..count {
+                    let name_len = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("export name".into()))?
+                        as usize;
+                    if name_len > 128 || p + name_len > sec.len() {
                         return Err(Wasm4Trap::Malformed("export name".into()));
                     }
-                    let name = String::from_utf8_lossy(&sec[p..p + name_len]).to_string();
+                    let name = std::str::from_utf8(&sec[p..p + name_len])
+                        .map_err(|_| Wasm4Trap::Malformed("export name not utf8".into()))?
+                        .to_string();
                     p += name_len;
-                    let kind = *sec.get(p).unwrap_or(&0xff);
+                    let kind = *sec
+                        .get(p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("export kind".into()))?;
                     p += 1;
-                    let index = leb_u32_4(sec, &mut p).unwrap_or(0);
-                    if kind == 0 {
-                        module.exports.push((name, index));
+                    let index = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("export index".into()))?;
+                    if kind != 0 {
+                        return Err(Wasm4Trap::Malformed("non-function export refused".into()));
                     }
+                    if module.exports.iter().any(|(n, _)| *n == name) {
+                        return Err(Wasm4Trap::Malformed("duplicate export name".into()));
+                    }
+                    module.exports.push((name, index));
                 }
             }
             9 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
-                for _ in 0..count.min(16) {
-                    let flags = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
+                if count > 16 {
+                    return Err(Wasm4Trap::Malformed("elem count cap".into()));
+                }
+                for _ in 0..count {
+                    let flags = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("table flags".into()))?;
+                    if flags > 1 {
+                        return Err(Wasm4Trap::Malformed("bad table limits flags".into()));
+                    }
                     if flags != 0 {
                         return Err(Wasm4Trap::Malformed(
                             "only active funcref elem segments".into(),
@@ -1905,7 +1962,8 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                         return Err(Wasm4Trap::Malformed("elem offset".into()));
                     }
                     p += 1;
-                    let n = leb_u32_4(sec, &mut p).unwrap_or(0);
+                    let n = leb_u32_4(sec, &mut p)
+                        .ok_or_else(|| Wasm4Trap::Malformed("elem count".into()))?;
                     if n > 1024 {
                         return Err(Wasm4Trap::Malformed("elem count cap".into()));
                     }
@@ -1920,7 +1978,8 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                 }
             }
             10 => {
-                let count = leb_u32_4(sec, &mut p).unwrap_or(0);
+                let count = leb_u32_4(sec, &mut p)
+                    .ok_or_else(|| Wasm4Trap::Malformed("section count truncated".into()))?;
                 if count > 64 {
                     return Err(Wasm4Trap::Malformed("code count cap".into()));
                 }
@@ -1933,22 +1992,37 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
                         .filter(|e| *e <= sec.len())
                         .ok_or_else(|| Wasm4Trap::Malformed("code overrun".into()))?;
                     let mut q = p;
-                    let local_groups = leb_u32_4(sec, &mut q).unwrap_or(0);
+                    let local_groups = leb_u32_4(&sec[..body_end], &mut q)
+                        .ok_or_else(|| Wasm4Trap::Malformed("locals truncated".into()))?;
+                    if local_groups > 16 {
+                        return Err(Wasm4Trap::Malformed("locals cap".into()));
+                    }
                     let mut locals = Vec::new();
-                    for _ in 0..local_groups.min(16) {
-                        let n = leb_u32_4(sec, &mut q).unwrap_or(0);
-                        let ty = *sec.get(q).unwrap_or(&0x7f);
+                    for _ in 0..local_groups {
+                        let n = leb_u32_4(&sec[..body_end], &mut q)
+                            .ok_or_else(|| Wasm4Trap::Malformed("locals truncated".into()))?;
+                        let ty = *sec[..body_end]
+                            .get(q)
+                            .ok_or_else(|| Wasm4Trap::Malformed("locals truncated".into()))?;
                         q += 1;
                         if locals.len() + n as usize > 64 {
                             return Err(Wasm4Trap::Malformed("locals cap".into()));
                         }
                         locals.extend(std::iter::repeat_n(ty, n as usize));
                     }
+                    if q > body_end {
+                        return Err(Wasm4Trap::Malformed("locals overrun body".into()));
+                    }
                     module.codes.push((locals, sec[q..body_end].to_vec()));
                     p = body_end;
                 }
             }
             0 | 2 | 6 | 8 | 11 | 12 => {
+                if id == 8 {
+                    return Err(Wasm4Trap::Malformed(
+                        "start section refused: no instantiation side effects".into(),
+                    ));
+                }
                 // Custom/import/global/start/data/datacount:
                 // imports and globals are refused outright
                 // (no host surface); custom/data tolerated
@@ -1961,9 +2035,23 @@ pub fn wasm4_parse(bytes: &[u8]) -> Result<Wasm4Module, Wasm4Trap> {
             }
             _ => return Err(Wasm4Trap::Malformed(format!("section {id} refused"))),
         }
+        if matches!(id, 1 | 3 | 4 | 5 | 7 | 9 | 10) && p != sec.len() {
+            return Err(Wasm4Trap::Malformed("trailing bytes in section".into()));
+        }
         at = end;
     }
-    if module.codes.len() != module.func_types.len() {
+    if module.types.is_empty()
+        || module.func_types.is_empty()
+        || module.codes.len() != module.func_types.len()
+        || module
+            .func_types
+            .iter()
+            .any(|t| *t as usize >= module.types.len())
+        || module
+            .exports
+            .iter()
+            .any(|(_, f)| *f as usize >= module.func_types.len())
+    {
         return Err(Wasm4Trap::Malformed("code/function count mismatch".into()));
     }
     Ok(module)
@@ -3110,7 +3198,7 @@ pub struct PrinterReasons {
 
 pub fn ipp_classify_reasons(reasons: &[&str]) -> PrinterReasons {
     let mut out = PrinterReasons::default();
-    for reason in reasons.iter().take(64) {
+    for reason in reasons.iter() {
         let (base, severity) = if let Some(b) = reason.strip_suffix("-error") {
             (b, "error")
         } else if let Some(b) = reason.strip_suffix("-warning") {
@@ -3130,7 +3218,9 @@ pub fn ipp_classify_reasons(reasons: &[&str]) -> PrinterReasons {
             _ => out.reports += 1,
         }
     }
-    out.ready = out.errors == 0;
+    // Unknown reasons and an over-long reason list are not
+    // evidence of readiness; errors past any cap still count.
+    out.ready = out.errors == 0 && out.unknown == 0 && reasons.len() <= 64;
     out
 }
 

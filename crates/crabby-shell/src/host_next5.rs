@@ -1157,13 +1157,27 @@ pub struct PointerAxis {
 
 impl PointerAxis {
     pub fn accumulate(&mut self, delta_milli: i64, step_milli: i64) -> Result<i64, String> {
-        if step_milli <= 0 || delta_milli.abs() > 1_000_000 {
+        // checked_abs: i64::MIN.abs() panics in debug and wraps
+        // negative in release, slipping past the cap.
+        if step_milli <= 0
+            || delta_milli.checked_abs().is_none_or(|d| d > 1_000_000)
+            || self
+                .remainder_milli
+                .checked_abs()
+                .is_none_or(|r| r > 1_000_000)
+        {
             return Err("pointer axis refused: delta/step outside caps".into());
         }
-        self.remainder_milli += delta_milli;
-        let whole = self.remainder_milli / step_milli;
-        self.remainder_milli -= whole * step_milli;
-        self.steps += whole;
+        let remainder = self
+            .remainder_milli
+            .checked_add(delta_milli)
+            .ok_or("pointer axis refused: remainder overflow")?;
+        let whole = remainder / step_milli;
+        self.remainder_milli = remainder - whole * step_milli;
+        self.steps = self
+            .steps
+            .checked_add(whole)
+            .ok_or("pointer axis refused: steps overflow")?;
         Ok(whole)
     }
 }
@@ -1505,8 +1519,12 @@ pub fn wasm5_parse(bytes: &[u8]) -> Result<Wasm5Module, Wasm5Trap> {
     if bytes.len() > 256 * 1024 {
         return Err(Wasm5Trap::Malformed("module oversize".into()));
     }
+    if bytes[4..8] != [1, 0, 0, 0] {
+        return Err(Wasm5Trap::Malformed("unsupported core version".into()));
+    }
     let mut module = Wasm5Module::default();
     let mut at = 8usize;
+    let mut last_section = 0u8;
     while at < bytes.len() {
         let section = bytes[at];
         at += 1;
@@ -1515,6 +1533,18 @@ pub fn wasm5_parse(bytes: &[u8]) -> Result<Wasm5Module, Wasm5Trap> {
             .checked_add(size)
             .filter(|e| *e <= bytes.len())
             .ok_or_else(|| Wasm5Trap::Malformed("section oversize".into()))?;
+        // Strict section order, subset only: duplicate or
+        // out-of-order sections and non-subset sections
+        // (import/memory/global/start/...) refuse instead of
+        // being skipped by size into a false-ready module.
+        if section != 0 {
+            if section <= last_section || !matches!(section, 1 | 3 | 7 | 10) {
+                return Err(Wasm5Trap::Malformed(
+                    "duplicate/out-of-order/non-subset section".into(),
+                ));
+            }
+            last_section = section;
+        }
         match section {
             1 => {
                 let count = wasm5_leb_u32(bytes, &mut at)?;
@@ -1579,9 +1609,13 @@ pub fn wasm5_parse(bytes: &[u8]) -> Result<Wasm5Module, Wasm5Trap> {
                         .ok_or_else(|| Wasm5Trap::Malformed("export kind truncated".into()))?;
                     at += 1;
                     let index = wasm5_leb_u32(bytes, &mut at)?;
-                    if kind == 0 {
-                        module.exports.push((name, index));
+                    if kind != 0 {
+                        return Err(Wasm5Trap::Malformed("non-function export refused".into()));
                     }
+                    if module.exports.iter().any(|(n, _)| *n == name) {
+                        return Err(Wasm5Trap::Malformed("duplicate export name".into()));
+                    }
+                    module.exports.push((name, index));
                 }
             }
             10 => {
@@ -1600,9 +1634,22 @@ pub fn wasm5_parse(bytes: &[u8]) -> Result<Wasm5Module, Wasm5Trap> {
                     if local_groups > 16 {
                         return Err(Wasm5Trap::Malformed("locals over cap".into()));
                     }
+                    let mut total_locals = 0u32;
                     for _ in 0..local_groups {
-                        let _n = wasm5_leb_u32(bytes, &mut at)?;
-                        at += 1; // valtype
+                        let n = wasm5_leb_u32(bytes, &mut at)?;
+                        total_locals = total_locals
+                            .checked_add(n)
+                            .ok_or_else(|| Wasm5Trap::Malformed("locals over cap".into()))?;
+                        if total_locals > 64 {
+                            return Err(Wasm5Trap::Malformed("locals over cap".into()));
+                        }
+                        let vt = *bytes.get(at).ok_or_else(|| {
+                            Wasm5Trap::Malformed("local valtype truncated".into())
+                        })?;
+                        if vt != 0x7f && vt != 0x7b {
+                            return Err(Wasm5Trap::Malformed("bad local valtype".into()));
+                        }
+                        at += 1;
                     }
                     if at > body_end {
                         return Err(Wasm5Trap::Malformed("locals oversize".into()));
@@ -1612,14 +1659,27 @@ pub fn wasm5_parse(bytes: &[u8]) -> Result<Wasm5Module, Wasm5Trap> {
                 }
             }
             _ => {
-                // Unknown/other sections are skipped by size;
-                // imports/memory/globals are not in the subset
-                // and first-party fixtures never emit them.
+                // Custom section only (order check above
+                // refused every other non-subset id).
             }
+        }
+        if section != 0 && at != end {
+            return Err(Wasm5Trap::Malformed("trailing bytes in section".into()));
         }
         at = end;
     }
-    if module.bodies.len() != module.func_types.len() {
+    if module.types.is_empty()
+        || module.func_types.is_empty()
+        || module.bodies.len() != module.func_types.len()
+        || module
+            .func_types
+            .iter()
+            .any(|t| *t as usize >= module.types.len())
+        || module
+            .exports
+            .iter()
+            .any(|(_, f)| *f as usize >= module.func_types.len())
+    {
         return Err(Wasm5Trap::Malformed("func/code count mismatch".into()));
     }
     Ok(module)
@@ -1703,6 +1763,9 @@ fn wasm5_call(
             }
             0x21 => {
                 let idx = wasm5_leb_u32(body, &mut at)? as usize;
+                if idx >= 64 {
+                    return Err(Wasm5Trap::Malformed("local index over cap".into()));
+                }
                 let v = stack.pop().ok_or(Wasm5Trap::StackUnderflow)?;
                 if idx >= locals.len() {
                     locals.resize(idx + 1, Wasm5Val::I32(0));
@@ -2177,20 +2240,47 @@ pub fn ipp_negotiate_defaults(
 ) -> (JobTemplate, Vec<&'static str>) {
     let mut out = requested.clone();
     let mut substituted = Vec::new();
-    if out.copies < 1 || out.copies > supported.copies_max {
-        out.copies = defaults.copies.clamp(1, supported.copies_max);
+    // A supported set that claims copies_max < 1 is itself
+    // incoherent: clamp(1, 0) panicked. Fall back to a single
+    // copy, and never substitute a default the printer does
+    // not support either — take the first supported value.
+    let copies_max = supported.copies_max.max(1);
+    if out.copies < 1 || out.copies > copies_max {
+        out.copies = defaults.copies.clamp(1, copies_max);
         substituted.push("copies");
     }
     if !supported.sides.contains(&out.sides.as_str()) {
-        out.sides = defaults.sides.clone();
+        out.sides = if supported.sides.contains(&defaults.sides.as_str()) {
+            defaults.sides.clone()
+        } else {
+            supported
+                .sides
+                .first()
+                .copied()
+                .unwrap_or("one-sided")
+                .to_string()
+        };
         substituted.push("sides");
     }
     if !supported.media.contains(&out.media.as_str()) {
-        out.media = defaults.media.clone();
+        out.media = if supported.media.contains(&defaults.media.as_str()) {
+            defaults.media.clone()
+        } else {
+            supported
+                .media
+                .first()
+                .copied()
+                .unwrap_or("iso_a4_210x297mm")
+                .to_string()
+        };
         substituted.push("media");
     }
     if !supported.qualities.contains(&out.quality) {
-        out.quality = defaults.quality;
+        out.quality = if supported.qualities.contains(&defaults.quality) {
+            defaults.quality
+        } else {
+            supported.qualities.first().copied().unwrap_or(3)
+        };
         substituted.push("print-quality");
     }
     if out.color && !supported.color_supported {
@@ -2211,12 +2301,12 @@ pub struct SubscriptionLease {
 
 impl SubscriptionLease {
     pub fn expires_at(&self) -> i64 {
-        self.started_at + self.granted_secs
+        self.started_at.saturating_add(self.granted_secs)
     }
     pub fn state(&self, now: i64) -> &'static str {
         if now >= self.expires_at() {
             "expired"
-        } else if self.expires_at() - now <= self.granted_secs / 4 {
+        } else if self.expires_at().saturating_sub(now) <= self.granted_secs / 4 {
             "renew-soon"
         } else {
             "active"
@@ -2228,7 +2318,7 @@ impl SubscriptionLease {
             format!(
                 "subscription lease state={} expires-in={}s (plan only)",
                 self.state(now),
-                (self.expires_at() - now).max(0)
+                self.expires_at().saturating_sub(now).max(0)
             ),
             "renewal would re-request the same event set before expiry; no subscription op is encodable here".to_string(),
         ]

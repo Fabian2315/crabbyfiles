@@ -332,6 +332,17 @@ pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
 /// Freedesktop trash target for `path` inside `trash_files_dir`,
 /// de-duplicated (`name`, `name.2`, …) like gio/Nautilus.
 pub fn trash_target(trash_files_dir: &Path, file_name: &str) -> PathBuf {
+    // A single plain component only: a traversal or absolute
+    // name must never resolve outside the trash directory.
+    let file_name = if file_name.is_empty()
+        || matches!(file_name, "." | "..")
+        || file_name.contains(['/', '\\'])
+        || file_name.chars().any(|c| c.is_control())
+    {
+        "unnamed"
+    } else {
+        file_name
+    };
     let first = trash_files_dir.join(file_name);
     if !first.exists() {
         return first;

@@ -77,14 +77,22 @@ impl Chord {
         let raw_key = parts[parts.len() - 1];
         // Bounded plain key name: no controls, spaces or
         // absurd function-key numbers.
-        if raw_key.len() > 16
-            || raw_key.chars().any(|c| c.is_control() || c.is_whitespace())
-            || (raw_key.len() > 1
-                && raw_key[..1].eq_ignore_ascii_case("f")
-                && raw_key[1..].bytes().all(|b| b.is_ascii_digit())
-                && raw_key[1..]
+        // ASCII key names only: slicing a multibyte key at
+        // byte 1 panicked, and a non-ASCII "key" is not a
+        // key name this registry can bind. F-keys are
+        // canonical (F1..F35, no leading zero).
+        let f_key_bad = raw_key.len() > 1
+            && raw_key.as_bytes()[0].eq_ignore_ascii_case(&b'f')
+            && raw_key[1..].bytes().all(|b| b.is_ascii_digit())
+            && (raw_key[1..].starts_with('0')
+                || raw_key[1..]
                     .parse::<u32>()
-                    .map_or(true, |n| !(1..=35).contains(&n)))
+                    .map_or(true, |n| !(1..=35).contains(&n)));
+        if raw_key.len() > 16
+            || !raw_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || f_key_bad
         {
             return Err(format!("bad key {raw_key:?}"));
         }

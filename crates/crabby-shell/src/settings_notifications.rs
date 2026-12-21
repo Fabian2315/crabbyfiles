@@ -1881,7 +1881,21 @@ impl NotificationsSettings {
                 ));
                 continue;
             };
-            let key = key.trim().to_string();
+            // Dynamic ids are case-insensitive identities:
+            // canonicalize the whole dynamic key so
+            // `app.Foo.enabled=false` cannot be accepted as
+            // known and then discarded when the lowercase
+            // record is built (and case-alias duplicates are
+            // caught as duplicates).
+            let raw_key = key.trim();
+            let key = if ["app.", "focus.", "schedule."]
+                .iter()
+                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+            {
+                raw_key.to_ascii_lowercase()
+            } else {
+                raw_key.to_string()
+            };
             let Some(value) = unescape_value(value.trim()) else {
                 errors.push(ConfigError::new(key, "invalid backslash escape in value"));
                 continue;

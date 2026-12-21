@@ -156,11 +156,48 @@ fn sanitize(detail: &str) -> String {
         .collect()
 }
 
+/// Leg/action are journal fields too: a `|` or newline in
+/// either would forge extra journal lines that
+/// `journal_tail` then surfaces as another leg's entry.
+fn sanitize_field(field: &str) -> String {
+    let cleaned: String = field
+        .chars()
+        .map(|c| if c.is_control() || c == '|' { ' ' } else { c })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Bounded journal read: a planted multi-GB journal must not
+/// be slurped whole to append one line or read the tail.
+fn read_journal(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_STATE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Append a redacted journal entry (counts/module names
 /// only) to the scoped journal, 0600.
 pub fn journal(dir: &Path, leg: &str, action: &str, detail: &str, now: i64) {
     let path = dir.join(JOURNAL_FILE);
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_journal(&path).unwrap_or_default();
     // Bounded journal: keep the newest 400 lines.
     let mut lines: Vec<&str> = existing.lines().collect();
     if lines.len() > 400 {
@@ -170,21 +207,35 @@ pub fn journal(dir: &Path, leg: &str, action: &str, detail: &str, now: i64) {
     if !text.is_empty() {
         text.push('\n');
     }
-    text.push_str(&format!("{now}|{leg}|{action}|{}\n", sanitize(detail)));
+    text.push_str(&format!(
+        "{now}|{}|{}|{}\n",
+        sanitize_field(leg),
+        sanitize_field(action),
+        sanitize(detail)
+    ));
     let _ = write_atomic_0600(&path, &text);
 }
 
 /// Last journal entry per leg, for panel cards. Counts and
 /// module names only (that is all the journal ever holds).
 pub fn journal_tail(dir: &Path, leg: &str) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(JOURNAL_FILE)).ok()?;
-    text.lines()
-        .rev()
-        .find(|l| l.split('|').nth(1) == Some(leg))
-        .map(|l| {
-            let p: Vec<&str> = l.splitn(4, '|').collect();
-            format!("{} {} (at {})", p[2], p.get(3).copied().unwrap_or(""), p[0])
-        })
+    let text = read_journal(&dir.join(JOURNAL_FILE))?;
+    // Only well-formed entries count: `now|leg|action|detail`
+    // with a canonical timestamp. A forged short line
+    // (`|leg`, `2|leg`) is not an entry and must not panic
+    // or shadow the last real one.
+    text.lines().rev().find_map(|l| {
+        let mut p = l.splitn(4, '|');
+        let (now, entry_leg, action, detail) = (p.next()?, p.next()?, p.next()?, p.next()?);
+        if entry_leg != leg
+            || now.is_empty()
+            || !now.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            || action.is_empty()
+        {
+            return None;
+        }
+        Some(format!("{action} {detail} (at {now})"))
+    })
 }
 
 fn read_scoped_file(path: &Path) -> Result<Option<String>, String> {

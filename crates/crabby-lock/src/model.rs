@@ -390,6 +390,18 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "mfa",
         "totp",
         "passkey",
+        // Plural forms are the same claim ("your codes",
+        // "PINs", "secrets" leaked past singular terms).
+        "codes",
+        "pins",
+        "secrets",
+        "passwords",
+        "passcodes",
+        "passphrases",
+        "tokens",
+        "passkeys",
+        "otps",
+        "logins",
     ];
     if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
         return true;

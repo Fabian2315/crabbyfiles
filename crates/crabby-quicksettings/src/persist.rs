@@ -167,9 +167,11 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
 }
 
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
+    // Only the writer's spellings: true/1/false/0 aliases
+    // are not records this store produced.
     match s {
-        Some("on") | Some("true") | Some("1") => Some(true),
-        Some("off") | Some("false") | Some("0") => Some(false),
+        Some("on") => Some(true),
+        Some("off") => Some(false),
         _ => None,
     }
 }
@@ -248,15 +250,10 @@ pub fn deserialize_with_tray_pins(
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let trailing_note = |expected: usize, repairs: &mut Vec<String>| {
-            if parts.len() > expected {
-                repairs.push(format!(
-                    "line {}: extra fields after {} record ignored",
-                    lineno + 1,
-                    parts[0]
-                ));
-            }
-        };
+        // Exact field counts: a record with trailing fields
+        // is malformed and does not apply (proof12; it used
+        // to apply with a note).
+        let exact = |expected: usize| parts.len() == expected;
         match parts[0] {
             "crabby-quicksettings" => {
                 if saw_header {
@@ -275,13 +272,18 @@ pub fn deserialize_with_tray_pins(
                         ));
                     }
                 }
+                if parts.len() != 2 {
+                    repairs.push(format!(
+                        "line {}: extra fields after store header ignored",
+                        lineno + 1
+                    ));
+                }
                 saw_header = true;
             }
             _ if !saw_header => {
                 return Err("not a crabby-quicksettings store (header must come first)".into());
             }
-            "toggle" => {
-                trailing_note(3, &mut repairs);
+            "toggle" if exact(3) => {
                 match (
                     parts.get(1).and_then(|id| Toggle::from_id(id)),
                     parse_on_off(parts.get(2).copied()),
@@ -297,26 +299,22 @@ pub fn deserialize_with_tray_pins(
                     )),
                 }
             }
-            "slider" => {
-                trailing_note(3, &mut repairs);
-                match (
-                    parts.get(1).and_then(|id| Slider::from_id(id)),
-                    parts.get(2).and_then(|v| v.parse::<i64>().ok()),
-                ) {
-                    (Some(s), Some(v)) => {
+            "slider" if exact(3) => {
+                // Canonical in-range integer only: +250/0250/
+                // 999 refuse instead of clamping into a value
+                // the store never declared.
+                let value = parts.get(2).and_then(|v| {
+                    let canonical = !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && !(v.len() > 1 && v.starts_with('0'));
+                    canonical.then(|| v.parse::<i64>().ok()).flatten()
+                });
+                match (parts.get(1).and_then(|id| Slider::from_id(id)), value) {
+                    (Some(s), Some(v)) if v >= s.floor() as i64 && v <= 100 => {
                         if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
                             continue;
                         }
-                        let clamped = s.clamp(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-                        if clamped as i64 != v {
-                            repairs.push(format!(
-                                "{} {}% clamped to {}% (allowed range)",
-                                s.label(),
-                                v,
-                                clamped
-                            ));
-                        }
-                        state.set_persisted_slider(s, clamped);
+                        state.set_persisted_slider(s, v as u8);
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed slider record ignored",
@@ -324,36 +322,29 @@ pub fn deserialize_with_tray_pins(
                     )),
                 }
             }
-            "muted" => {
-                trailing_note(2, &mut repairs);
-                match parse_on_off(parts.get(1).copied()) {
-                    Some(m) => {
-                        if !is_duplicate("muted", &mut repairs) {
-                            state.muted = m;
-                        }
+            "muted" if exact(2) => match parse_on_off(parts.get(1).copied()) {
+                Some(m) => {
+                    if !is_duplicate("muted", &mut repairs) {
+                        state.muted = m;
                     }
-                    None => repairs.push(format!(
-                        "line {}: malformed muted record ignored",
-                        lineno + 1
-                    )),
                 }
-            }
-            "profile" => {
-                trailing_note(2, &mut repairs);
-                match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
-                    Some(p) => {
-                        if !is_duplicate("profile", &mut repairs) {
-                            state.power_profile = p;
-                        }
+                None => repairs.push(format!(
+                    "line {}: malformed muted record ignored",
+                    lineno + 1
+                )),
+            },
+            "profile" if exact(2) => match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
+                Some(p) => {
+                    if !is_duplicate("profile", &mut repairs) {
+                        state.power_profile = p;
                     }
-                    None => repairs.push(format!(
-                        "line {}: unknown power profile ignored",
-                        lineno + 1
-                    )),
                 }
-            }
-            "saved-radios" => {
-                trailing_note(3, &mut repairs);
+                None => repairs.push(format!(
+                    "line {}: unknown power profile ignored",
+                    lineno + 1
+                )),
+            },
+            "saved-radios" if exact(3) => {
                 match (
                     parse_on_off(parts.get(1).copied()),
                     parse_on_off(parts.get(2).copied()),
@@ -376,8 +367,8 @@ pub fn deserialize_with_tray_pins(
                     _ => None,
                 };
                 let parsed = match (parts.get(2).copied(), parts.get(3).copied()) {
-                    (Some("off"), _) => Some(None),
-                    (Some(start), Some(end)) => {
+                    (Some("off"), None) if parts.len() == 3 => Some(None),
+                    (Some(start), Some(end)) if parts.len() == 4 => {
                         match (DaySchedule::parse_hhmm(start), DaySchedule::parse_hhmm(end)) {
                             (Some(a), Some(b)) if a != b => Some(Some(DaySchedule {
                                 start_min: a,
@@ -390,7 +381,6 @@ pub fn deserialize_with_tray_pins(
                 };
                 match (target, parsed) {
                     (Some(id), Some(schedule)) => {
-                        trailing_note(if schedule.is_some() { 4 } else { 3 }, &mut repairs);
                         if !is_duplicate(&format!("schedule {id}"), &mut repairs) {
                             if id == "night-light" {
                                 state.night_schedule = schedule;
@@ -405,8 +395,7 @@ pub fn deserialize_with_tray_pins(
                     )),
                 }
             }
-            "tray-pin" => {
-                trailing_note(3, &mut repairs);
+            "tray-pin" if exact(3) => {
                 let pin = match (parts.get(1), parts.get(2)) {
                     (Some(svc), Some(path)) => match (unesc_tray_id(svc), unesc_tray_id(path)) {
                         (Some(svc), Some(path)) => clean_tray_pin(&svc, &path),
@@ -430,6 +419,14 @@ pub fn deserialize_with_tray_pins(
                     )),
                 }
             }
+            "toggle" | "slider" | "muted" | "profile" | "saved-radios" | "schedule"
+            | "tray-pin" => {
+                repairs.push(format!(
+                    "line {}: malformed {} record ignored",
+                    lineno + 1,
+                    parts[0]
+                ));
+            }
             // Unknown record: ignore for forward compatibility,
             // but say so instead of dropping it silently.
             other => {
@@ -452,9 +449,9 @@ pub fn deserialize_with_tray_pins(
     Ok((state, repairs, tray_pins))
 }
 
-/// Parse raw store bytes, recovering from non-UTF-8 corruption
-/// (torn writes, disk errors) by lossy decoding: intact ASCII
-/// records survive, damaged lines become repair notes.
+/// Parse raw store bytes. Non-UTF-8 bytes refuse whole
+/// (proof12): lossy decoding applied records from a file
+/// that was never a store this writer produced.
 pub fn deserialize_bytes(bytes: &[u8]) -> Result<(QuickState, Vec<String>), String> {
     let (state, repairs, _pins) = deserialize_bytes_with_tray_pins(bytes)?;
     Ok((state, repairs))
@@ -469,17 +466,12 @@ pub fn deserialize_bytes_with_tray_pins(
             bytes.len()
         ));
     }
+    // Invalid UTF-8 refuses whole: lossy repair applied
+    // intact-looking records from a file that was never a
+    // store this writer produced.
     match std::str::from_utf8(bytes) {
         Ok(text) => deserialize_with_tray_pins(text),
-        Err(_) => {
-            let text = String::from_utf8_lossy(bytes);
-            let (state, mut repairs, pins) = deserialize_with_tray_pins(&text)?;
-            repairs.insert(
-                0,
-                "store contained invalid UTF-8; damaged bytes were replaced".into(),
-            );
-            Ok((state, repairs, pins))
-        }
+        Err(_) => Err("quick-settings store is not valid UTF-8; refusing".into()),
     }
 }
 
@@ -807,8 +799,9 @@ future-record xyz
             !state.wifi && !state.bluetooth,
             "airplane invariant repaired"
         );
-        assert_eq!(state.brightness, Slider::Brightness.floor());
-        assert_eq!(state.volume, 100);
+        // Proof12: out-of-range sliders refuse, defaults stand.
+        assert_eq!(state.brightness, QuickState::default().brightness);
+        assert_eq!(state.volume, QuickState::default().volume);
         assert!(repairs.len() >= 3, "{repairs:?}");
         // Turning airplane off restores the radios the file claimed.
         let mut state = state;
@@ -858,8 +851,12 @@ future-thing xyz
             !state.wifi,
             "first duplicate wins; appended record cannot override"
         );
-        assert_eq!(state.volume, 100, "huge slider clamps, not wraps");
-        assert!(state.dnd, "valid record with trailing junk still applies");
+        assert_eq!(
+            state.volume,
+            QuickState::default().volume,
+            "proof12: huge slider refuses, not clamps"
+        );
+        assert!(!state.dnd, "proof12: trailing-junk record does not apply");
         assert_eq!(state.night_schedule, None);
         // duplicate + gps + loud + clamp + turbo + muted + 2 schedule + trailing
         assert!(repairs.len() >= 8, "{repairs:?}");
@@ -893,9 +890,8 @@ future-thing xyz
     fn non_utf8_and_oversized_stores() {
         let mut bytes = b"crabby-quicksettings 1\ntoggle dnd on\n".to_vec();
         bytes.extend_from_slice(b"toggle wifi \xff\xfe\n");
-        let (state, repairs) = deserialize_bytes(&bytes).unwrap();
-        assert!(state.dnd, "intact records survive corruption");
-        assert!(repairs.iter().any(|r| r.contains("UTF-8")), "{repairs:?}");
+        // Proof12: invalid UTF-8 refuses whole.
+        assert!(deserialize_bytes(&bytes).is_err());
         let huge = vec![b'x'; MAX_STORE_BYTES + 1];
         assert!(deserialize_bytes(&huge).is_err());
         let long_line = format!(

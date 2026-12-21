@@ -442,31 +442,101 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             _ => None,
         }
     }
-    // rfkill entries as (soft_blocked, hard_blocked); any
-    // malformed blocked line makes the whole probe unverifiable.
-    let rfkill = |t: &str| -> Option<Vec<(bool, bool)>> {
-        let mut soft: Vec<bool> = Vec::new();
-        let mut hard: Vec<bool> = Vec::new();
+    // rfkill entries as (type, soft_blocked, hard_blocked).
+    // Type matters: a Bluetooth block must not verify
+    // wifi-off (proof12). Any malformed blocked line makes
+    // the whole probe unverifiable.
+    let rfkill = |t: &str| -> Option<Vec<(Option<String>, bool, bool)>> {
+        let mut entries: Vec<(Option<String>, Option<bool>, Option<bool>)> = Vec::new();
         for line in t.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("Soft blocked:") {
-                soft.push(yes_no(v)?);
+                if entries.last().is_none_or(|e| e.1.is_some()) {
+                    entries.push((None, None, None));
+                }
+                let entry = entries.last_mut().unwrap();
+                entry.1 = Some(yes_no(v)?);
             } else if let Some(v) = line.strip_prefix("Hard blocked:") {
-                hard.push(yes_no(v)?);
+                let entry = entries.last_mut()?;
+                if entry.2.is_some() {
+                    return None;
+                }
+                entry.2 = Some(yes_no(v)?);
+            } else if !line.is_empty() {
+                // Header: `0: phy0: Wireless LAN`. Anything
+                // else starts an untyped entry whose blocked
+                // lines count only for airplane (all radios).
+                let ty = line
+                    .splitn(3, ": ")
+                    .nth(2)
+                    .filter(|_| {
+                        line.split(':')
+                            .next()
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                    .map(str::to_string);
+                entries.push((ty, None, None));
             }
         }
-        if soft.is_empty() {
+        if entries.is_empty() || entries.iter().any(|e| e.1.is_none()) {
             return None;
         }
-        // Missing hard lines are treated as unknown=false only
-        // when no hard lines appear at all (older rfkill); a
-        // partial set is malformed.
-        if hard.is_empty() {
-            hard = vec![false; soft.len()];
-        } else if hard.len() != soft.len() {
+        // Missing hard lines are unknown=false only when no
+        // hard lines appear at all (older rfkill).
+        let any_hard = entries.iter().any(|e| e.2.is_some());
+        if any_hard && entries.iter().any(|e| e.2.is_none()) {
             return None;
         }
-        Some(soft.into_iter().zip(hard).collect())
+        Some(
+            entries
+                .into_iter()
+                .map(|(ty, soft, hard)| (ty, soft.unwrap(), hard.unwrap_or(false)))
+                .collect(),
+        )
+    };
+    let rfkill_for = |t: &str, types: &[&str]| -> Option<Vec<(bool, bool)>> {
+        let radios: Vec<(bool, bool)> = rfkill(t)?
+            .into_iter()
+            .filter(|(ty, _, _)| {
+                types.is_empty()
+                    || ty
+                        .as_deref()
+                        .is_some_and(|ty| types.iter().any(|want| ty.eq_ignore_ascii_case(want)))
+            })
+            .map(|(_, soft, hard)| (soft, hard))
+            .collect();
+        (!radios.is_empty()).then_some(radios)
+    };
+    // wpctl `Volume: 0.50` / `Volume: 0.50 [MUTED]`, exactly
+    // one line, plain decimal only (no scientific/signed).
+    let wpctl_volume = |t: &str| -> Option<(f64, bool)> {
+        let mut lines = t.lines().filter(|l| !l.trim().is_empty());
+        let line = lines.next()?;
+        if lines.next().is_some() {
+            return None;
+        }
+        let mut tokens = line.trim().strip_prefix("Volume:")?.split_whitespace();
+        let raw = tokens.next()?;
+        let (whole, frac) = raw.split_once('.')?;
+        if whole.is_empty()
+            || frac.is_empty()
+            || frac.len() > 4
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+        {
+            return None;
+        }
+        let value: f64 = raw.parse().ok()?;
+        if !(0.0..=1.5).contains(&value) {
+            return None;
+        }
+        let muted = match (tokens.next(), tokens.next()) {
+            (None, None) => false,
+            (Some("[MUTED]"), None) => true,
+            _ => return None,
+        };
+        Some((value, muted))
     };
     match (change, program) {
         (Change::Toggle(Toggle::Wifi, on), "nmcli") => match text {
@@ -474,9 +544,20 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             "disabled" => Some(!*on),
             _ => None,
         },
-        (Change::Toggle(Toggle::Wifi, on), "rfkill")
-        | (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
-            let radios = rfkill(text)?;
+        (Change::Toggle(Toggle::Wifi, on), "rfkill") => {
+            let radios = rfkill_for(text, &["Wireless LAN", "WLAN"])?;
+            if *on {
+                if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                Some(radios.iter().all(|(soft, hard)| *soft || *hard))
+            }
+        }
+        (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
+            let radios = rfkill_for(text, &["Bluetooth"])?;
             if *on {
                 // Unblocked is not powered on: rfkill alone can
                 // only disprove "on" (blocked), never verify it.
@@ -501,7 +582,7 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
-            let radios = rfkill(text)?;
+            let radios = rfkill_for(text, &[])?;
             if *on {
                 Some(radios.iter().all(|(soft, _)| *soft))
             } else {
@@ -528,28 +609,62 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
-            let frac: f64 = raw.parse().ok()?;
-            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
-                return None;
-            }
+            let (frac, _muted) = wpctl_volume(text)?;
             let pct = (frac * 100.0).round() as i64;
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
         (Change::Slider(Slider::Volume, v), "pactl") => {
-            // Real pactl form is `Volume: front-left: N / P% /
-            // -x dB, ...`: require the Volume header and that
-            // every %-part parses; a bare `garbage / 50%` is
-            // not evidence.
-            if !text.trim_start().starts_with("Volume:") {
+            // Real form, exactly one Volume line:
+            // `Volume: front-left: N / P% / -x dB, ...`
+            // (an optional balance line may follow). Junk
+            // channels, signed/leading-zero percents, missing
+            // dB structure, or a second Volume line refuse.
+            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+            let line = lines.next()?.trim();
+            if lines.any(|l| !l.trim_start().starts_with("balance")) {
                 return None;
             }
-            let pcts: Vec<i64> = text
-                .split('/')
-                .filter_map(|part| part.trim().strip_suffix('%'))
-                .map(|n| n.trim().parse::<i64>().ok())
-                .collect::<Option<Vec<_>>>()?;
-            if pcts.is_empty() || pcts.iter().any(|pct| !(0..=150).contains(pct)) {
+            let body = line.strip_prefix("Volume:")?.trim();
+            let canonical = |s: &str| {
+                !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && !(s.len() > 1 && s.starts_with('0'))
+            };
+            let mut pcts: Vec<i64> = Vec::new();
+            for channel in body.split(',') {
+                let (name, rest) = channel.trim().split_once(':')?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return None;
+                }
+                let fields: Vec<&str> = rest.split('/').map(str::trim).collect();
+                if fields.len() != 3 || !canonical(fields[0]) {
+                    return None;
+                }
+                let pct = fields[1].strip_suffix('%')?;
+                if !canonical(pct) {
+                    return None;
+                }
+                let pct: i64 = pct.parse().ok()?;
+                if !(0..=150).contains(&pct) {
+                    return None;
+                }
+                let db = fields[2].strip_suffix(" dB")?;
+                let db_digits = db.strip_prefix('-').unwrap_or(db);
+                let (whole, frac) = db_digits.split_once('.')?;
+                if !canonical(whole)
+                    || frac.is_empty()
+                    || frac.len() > 2
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                pcts.push(pct);
+            }
+            if pcts.is_empty() {
                 return None;
             }
             Some(
@@ -558,21 +673,8 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             )
         }
         (Change::Muted(m), "wpctl") => {
-            // Require a parseable volume first: "Volume: garbage"
-            // must not read as unmuted.
-            let mut tokens = text.strip_prefix("Volume:")?.split_whitespace();
-            let raw = tokens.next()?;
-            let frac: f64 = raw.parse().ok()?;
-            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
-                return None;
-            }
-            // Only `Volume: X` or `Volume: X [MUTED]` is
-            // evidence; trailing junk is ambiguous.
-            match (tokens.next(), tokens.next()) {
-                (None, None) => Some(!*m),
-                (Some("[MUTED]"), None) => Some(*m),
-                _ => None,
-            }
+            let (_frac, muted) = wpctl_volume(text)?;
+            Some(muted == *m)
         }
         (Change::Muted(m), "pactl") => text
             .strip_prefix("Mute:")
@@ -1403,7 +1505,7 @@ mod tests {
             parse_readback(
                 &Change::Toggle(Toggle::Wifi, true),
                 "rfkill",
-                "Soft blocked: no\nHard blocked: yes"
+                "0: phy0: Wireless LAN\nSoft blocked: no\nHard blocked: yes"
             ),
             Some(false)
         );

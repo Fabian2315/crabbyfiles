@@ -273,6 +273,27 @@ impl LockPolicy {
     /// that field, never to a permissive value: a hand-edited file
     /// cannot disable lockout or enable previews by accident.
     pub fn from_text(text: &str) -> LockPolicy {
+        // The header is mandatory: headerless text is not a
+        // lock policy, and safe defaults stand whole rather
+        // than applying stray permissive lines.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-lock-policy\t1") {
+            return LockPolicy::default();
+        }
+        // Canonical decimal only (the writer's spelling):
+        // signed/leading-zero/padded numbers refuse the field
+        // instead of being clamped or repaired into policy.
+        fn canonical(v: &str) -> Option<i64> {
+            let digits = v.strip_prefix('-').unwrap_or(v);
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || (digits.len() > 1 && digits.starts_with('0'))
+                || v == "-0"
+            {
+                return None;
+            }
+            v.parse().ok()
+        }
         let mut p = LockPolicy::default();
         // First VALID occurrence of each key stands: a later
         // duplicate line must not weaken an earlier strict
@@ -280,7 +301,7 @@ impl LockPolicy {
         // line must not block a later stricter valid one
         // (`idle garbage` then `idle 60`) either.
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for line in text.lines().take(256) {
+        for line in lines.take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
             if let Some(key) = parts.first() {
                 if matches!(
@@ -300,16 +321,13 @@ impl LockPolicy {
                 }
             }
             let applied = match parts.as_slice() {
-                ["idle", v] => match v.parse::<i64>() {
-                    Ok(n) => {
-                        p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
+                ["idle", v] => match canonical(v) {
+                    Some(n) if (0..=MAX_IDLE_TIMEOUT_SECS).contains(&n) => {
+                        p.idle_timeout_secs = n;
                         true
                     }
-                    Err(_) => false,
+                    _ => false,
                 },
-                // Strict booleans only: a non-"0"/"1" value is
-                // corrupt and keeps the safe default, it does
-                // not flip the flag either way.
                 ["lock_on_sleep", v] => match parse_flag(v) {
                     Some(b) => {
                         p.lock_on_sleep = b;
@@ -317,52 +335,58 @@ impl LockPolicy {
                     }
                     None => false,
                 },
-                ["require", v] => match RequireSignIn::parse(v) {
+                ["require", v] => match RequireSignIn::parse(v).filter(|r| r.as_str() == *v) {
                     Some(r) => {
                         p.require_sign_in_after_sleep = r;
                         true
                     }
                     None => false,
                 },
+                // All-or-nothing: a partial dynamic line must
+                // not enable dynamic lock with guessed fields
+                // or block a later complete line.
                 ["dynamic", on, rssi, grace] => {
-                    let mut any = false;
-                    if let Some(b) = parse_flag(on) {
-                        p.dynamic_lock = b;
-                        any = true;
+                    match (parse_flag(on), canonical(rssi), canonical(grace)) {
+                        (Some(b), Some(r), Some(g))
+                            if (-120..=-30).contains(&r) && (0..=3600).contains(&g) =>
+                        {
+                            p.dynamic_lock = b;
+                            p.dynamic_lock_rssi_dbm = r as i32;
+                            p.dynamic_lock_grace_secs = g;
+                            true
+                        }
+                        _ => false,
                     }
-                    if let Ok(n) = rssi.parse::<i32>() {
-                        p.dynamic_lock_rssi_dbm = n.clamp(-120, -30);
-                        any = true;
-                    }
-                    if let Ok(n) = grace.parse::<i64>() {
-                        p.dynamic_lock_grace_secs = n.clamp(0, 3600);
-                        any = true;
-                    }
-                    any
                 }
-                ["attempts", max, base] => {
-                    let mut any = false;
-                    if let Ok(n) = max.parse::<u32>() {
-                        p.max_attempts = n.clamp(1, 20);
-                        any = true;
-                    }
-                    if let Ok(n) = base.parse::<i64>() {
-                        p.base_lockout_secs = n.clamp(1, MAX_LOCKOUT_SECS);
-                        any = true;
-                    }
-                    any
-                }
-                ["methods", v] => {
-                    let set: BTreeSet<AuthMethod> =
-                        v.split(',').filter_map(AuthMethod::parse).collect();
-                    if set.is_empty() {
-                        false
-                    } else {
-                        p.configured_methods = set;
+                ["attempts", max, base] => match (canonical(max), canonical(base)) {
+                    (Some(m), Some(b))
+                        if (1..=20).contains(&m) && (1..=MAX_LOCKOUT_SECS).contains(&b) =>
+                    {
+                        p.max_attempts = m as u32;
+                        p.base_lockout_secs = b;
                         true
                     }
+                    _ => false,
+                },
+                ["methods", v] => {
+                    // Every named method must be exact and
+                    // distinct; junk is not filtered into a
+                    // policy the file did not declare.
+                    let mut set = BTreeSet::new();
+                    let ok = !v.is_empty()
+                        && v.split(',').all(|part| {
+                            AuthMethod::parse(part)
+                                .filter(|m| m.as_str() == part)
+                                .is_some_and(|m| set.insert(m))
+                        });
+                    if ok {
+                        p.configured_methods = set;
+                        true
+                    } else {
+                        false
+                    }
                 }
-                ["preview", v] => match PreviewMode::parse(v) {
+                ["preview", v] => match PreviewMode::parse(v).filter(|m| m.as_str() == *v) {
                     Some(m) => {
                         p.preview_mode = m;
                         true
@@ -816,14 +840,15 @@ mod tests {
         // Corrupt attempts line cannot disable lockout; empty
         // methods cannot wipe the configured fallback; garbage
         // preview cannot enable showing contents.
+        // Headerless/corrupt text is not a policy at all:
+        // safe defaults stand whole (proof12; previously
+        // fields were clamped into a weaker policy).
         let corrupt = "attempts\t0\t0\nmethods\t\npreview\tshow-everything\nidle\t-5\n";
         let q = LockPolicy::from_text(corrupt);
-        assert_eq!(q.max_attempts, 1);
-        assert!(q.base_lockout_secs >= 1);
-        assert!(!q.configured_methods.is_empty());
-        assert_eq!(q.preview_mode, PreviewMode::HideAll);
-        assert_eq!(q.idle_timeout_secs, 0);
-        assert!(!q.warnings().is_empty());
+        assert_eq!(q, LockPolicy::default());
+        let corrupt = "crabby-lock-policy\t1\nattempts\t0\t0\nmethods\t\npreview\tshow-everything\nidle\t-5\n";
+        let q = LockPolicy::from_text(corrupt);
+        assert_eq!(q, LockPolicy::default());
     }
 
     #[test]
