@@ -1830,11 +1830,21 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                 let (_, scale_exp) = frexp(max_abs);
                 let scaled: Vec<f64> = args.iter().map(|a| scalbn(*a, -scale_exp)).collect();
                 let n = args.len() as f64;
-                let mean = exact_sum(&scaled) / n;
+                // Pivot on an actual input before forming the
+                // mean: the rounded mean can differ by 1 ulp
+                // from every identical input, and squaring
+                // that ulp at huge exponent fabricated
+                // dispersion (variance of five copies of
+                // f64::MAX read Overflow, stdev ~2e292).
+                // Deviations from the pivot are exact for
+                // identical/adjacent values.
+                let pivot = scaled[0];
+                let deviations: Vec<f64> = scaled.iter().map(|a| a - pivot).collect();
+                let mean_dev = exact_sum(&deviations) / n;
                 let scaled_var = exact_sum(
-                    &scaled
+                    &deviations
                         .iter()
-                        .map(|a| (a - mean).powi(2))
+                        .map(|d| (d - mean_dev).powi(2))
                         .collect::<Vec<_>>(),
                 ) / n;
                 if name == "stdev" || name == "sd" {
@@ -2936,7 +2946,9 @@ pub fn plain_number(v: f64) -> String {
         return "Error".into();
     }
     if v == 0.0 {
-        return "0".into();
+        // Preserve the sign: -0 chained into atan2(-0,-1)
+        // must stay -180, not flip to +180.
+        return if v.is_sign_negative() { "-0" } else { "0" }.into();
     }
     // Shortest round-trip form: chaining a result or recalling
     // memory preserves the full f64, never a 12-decimal-place

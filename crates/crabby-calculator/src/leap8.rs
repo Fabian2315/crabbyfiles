@@ -56,6 +56,25 @@ fn fin(v: f64) -> bool {
     v.is_finite()
 }
 
+/// Multiply by `2^e` in chunks, so exponents outside the
+/// range of a single `powi` factor (subnormal inputs) still
+/// scale exactly instead of through an infinite/zero factor.
+fn scale_pow2(v: f64, e: i32) -> f64 {
+    let mut v = v;
+    let mut e = e;
+    while e > 0 {
+        let step = e.min(512);
+        v *= 2f64.powi(step);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        v /= 2f64.powi(step);
+        e += step;
+    }
+    v
+}
+
 // ---------- Option pricing ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,6 +499,12 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
     let mut dist: Vec<Option<f64>> = vec![None; nodes];
     let mut overflowed = vec![false; nodes];
     dist[source] = Some(0.0);
+    // Largest magnitude along the chosen path to each node:
+    // the negative-cycle tolerance below is relative to it,
+    // so a -1e-13 cycle is caught while rounding on paths
+    // through huge cancelling weights is not read as a
+    // cycle, and an unrelated huge edge cannot mask it.
+    let mut path_scale = vec![0.0f64; nodes];
     for _ in 0..nodes.saturating_sub(1) {
         let mut changed = false;
         for e in edges {
@@ -498,6 +523,7 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
                 }
                 if dist[e.to].map_or(true, |d| cand < d) {
                     dist[e.to] = Some(cand);
+                    path_scale[e.to] = path_scale[e.from].max(cand.abs()).max(e.weight.abs());
                     overflowed[e.to] = false;
                     changed = true;
                 }
@@ -510,12 +536,15 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
     if overflowed.iter().zip(&dist).any(|(o, d)| *o && d.is_none()) {
         return None;
     }
-    // One more relaxation round: any improvement means a
-    // reachable negative cycle.
+    // One more relaxation round: any improvement beyond a
+    // few ulps of the path scale means a reachable negative
+    // cycle. (An absolute 1e-12 here accepted a -1e-13 cycle.)
     for e in edges {
         if let Some(du) = dist[e.from] {
             let cand = du + e.weight;
-            if dist[e.to].map_or(false, |d| cand < d - 1e-12) {
+            let scale = path_scale[e.from].max(path_scale[e.to]).max(e.weight.abs());
+            let tol = 16.0 * f64::EPSILON * scale;
+            if dist[e.to].map_or(false, |d| cand < d - tol) {
                 return None;
             }
         }
@@ -774,12 +803,18 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
         }
     }
     let mut overflowed = vec![vec![false; nodes]; nodes];
+    // Per-row path-magnitude scale for the relative
+    // negative-cycle tolerance below (as in bellman_ford).
+    let mut scale = vec![0.0f64; nodes];
     for k in 0..nodes {
         for i in 0..nodes {
             if let Some(dik) = dist[i][k] {
                 for j in 0..nodes {
                     if let Some(dkj) = dist[k][j] {
                         let cand = dik + dkj;
+                        if fin(cand) {
+                            scale[i] = scale[i].max(cand.abs());
+                        }
                         if !fin(cand) {
                             if cand < 0.0 {
                                 return None;
@@ -805,7 +840,10 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
     {
         return None;
     }
-    if (0..nodes).any(|i| dist[i][i].map_or(false, |d| d < -1e-12)) {
+    // Relative tolerance: an absolute 1e-12 accepted a
+    // -1e-13 cycle, while a few ulps of the path scale is
+    // the rounding a zero cycle through huge weights makes.
+    if (0..nodes).any(|i| dist[i][i].map_or(false, |d| d < -16.0 * f64::EPSILON * scale[i])) {
         return None;
     }
     Some(dist)
@@ -869,12 +907,50 @@ pub fn convex_hull(points: &[Point]) -> Option<Vec<Point>> {
     if pts.len() < 3 {
         return Some(pts);
     }
+    // Orientation sign, computed on power-of-two-scaled
+    // differences: the raw cross product underflowed to 0
+    // for a 1e-200 triangle (vertex popped as collinear) and
+    // overflowed at 1e200. Scaling by a power of two is
+    // exact, so ordinary collinearity decisions are unchanged.
+    let cross = |a: Point, b: Point, p: Point| -> f64 {
+        let u = b.sub(a);
+        let v = p.sub(a);
+        if fin(u.x) && fin(u.y) && fin(v.x) && fin(v.y) {
+            let m = u.x.abs().max(u.y.abs()).max(v.x.abs()).max(v.y.abs());
+            if m == 0.0 {
+                return 0.0;
+            }
+            let e = m.log2().floor() as i32;
+            let us = Point {
+                x: scale_pow2(u.x, -e),
+                y: scale_pow2(u.y, -e),
+            };
+            let vs = Point {
+                x: scale_pow2(v.x, -e),
+                y: scale_pow2(v.y, -e),
+            };
+            us.cross(vs)
+        } else {
+            // A difference overflowed (opposite-extreme
+            // coordinates): scale the points themselves first.
+            let m = [a, b, p]
+                .iter()
+                .fold(0.0f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
+            let e = m.log2().floor() as i32;
+            let scaled = |q: Point| Point {
+                x: scale_pow2(q.x, -e),
+                y: scale_pow2(q.y, -e),
+            };
+            let (a, b, p) = (scaled(a), scaled(b), scaled(p));
+            b.sub(a).cross(p.sub(a))
+        }
+    };
     let mut lower: Vec<Point> = Vec::new();
     for &p in &pts {
         while lower.len() >= 2 {
             let a = lower[lower.len() - 2];
             let b = lower[lower.len() - 1];
-            if b.sub(a).cross(p.sub(a)) <= 0.0 {
+            if cross(a, b, p) <= 0.0 {
                 lower.pop();
             } else {
                 break;
@@ -887,7 +963,7 @@ pub fn convex_hull(points: &[Point]) -> Option<Vec<Point>> {
         while upper.len() >= 2 {
             let a = upper[upper.len() - 2];
             let b = upper[upper.len() - 1];
-            if b.sub(a).cross(p.sub(a)) <= 0.0 {
+            if cross(a, b, p) <= 0.0 {
                 upper.pop();
             } else {
                 break;
@@ -934,14 +1010,33 @@ pub enum PointLocation {
 }
 
 /// Point-in-polygon by ray casting, with an explicit
-/// boundary answer (within 1e-12 of an edge).
+/// boundary answer (within 1e-12 of the polygon's extent
+/// of an edge).
 pub fn point_in_polygon(point: Point, polygon: &[Point]) -> Option<PointLocation> {
     if !fin(point.x) || !fin(point.y) || !points_ok(polygon) || polygon.len() < 3 {
         return None;
     }
+    // Boundary tolerance relative to the polygon's extent:
+    // an absolute 1e-12 swallowed a whole 1e-13 square (its
+    // centre read OnBoundary). Formed as a difference of
+    // scaled extremes so opposite-extreme vertices cannot
+    // overflow the extent itself.
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in polygon {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let tol = (1e-12 * max_x - 1e-12 * min_x).max(1e-12 * max_y - 1e-12 * min_y);
     let n = polygon.len();
     for i in 0..n {
-        if point_segment_distance(point, polygon[i], polygon[(i + 1) % n])? < 1e-12 {
+        if point_segment_distance(point, polygon[i], polygon[(i + 1) % n])? <= tol {
             return Some(PointLocation::OnBoundary);
         }
     }
@@ -1139,6 +1234,15 @@ impl CubicBezier {
         if !fin(t) || !(0.0..=1.0).contains(&t) {
             return None;
         }
+        // Forged non-finite control points (the fields are
+        // public) split into NaN halves reported as success;
+        // eval already refuses them via Point::new.
+        if ![self.p0, self.p1, self.p2, self.p3]
+            .iter()
+            .all(|p| fin(p.x) && fin(p.y))
+        {
+            return None;
+        }
         // Convex-combination form: a + t*(b-a) overflowed
         // for opposite-extreme control points, returning
         // inf/NaN points from split.
@@ -1152,6 +1256,9 @@ impl CubicBezier {
         let d = lerp(a, b);
         let e = lerp(b, c);
         let m = lerp(d, e);
+        if ![a, b, c, d, e, m].iter().all(|p| fin(p.x) && fin(p.y)) {
+            return None;
+        }
         Some((
             Self {
                 p0: self.p0,

@@ -786,6 +786,9 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
     // Append slack / surplus / artificial columns.
     let mut basis: Vec<usize> = Vec::with_capacity(m0);
     let mut artificial: Vec<bool> = vec![false; n_exp];
+    // Constraint each artificial column was created for;
+    // its value is measured in that row's units.
+    let mut artificial_row: Vec<Option<usize>> = vec![None; n_exp];
     let mut next_col = n_exp;
     for i in 0..m0 {
         match senses[i] {
@@ -795,6 +798,7 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 }
                 a[i][next_col] = 1.0;
                 artificial.push(false);
+                artificial_row.push(None);
                 basis.push(next_col);
                 next_col += 1;
             }
@@ -807,6 +811,8 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 a[i][next_col + 1] = 1.0;
                 artificial.push(false);
                 artificial.push(true);
+                artificial_row.push(None);
+                artificial_row.push(Some(i));
                 basis.push(next_col + 1);
                 next_col += 2;
             }
@@ -816,6 +822,7 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 }
                 a[i][next_col] = 1.0;
                 artificial.push(true);
+                artificial_row.push(Some(i));
                 basis.push(next_col);
                 next_col += 1;
             }
@@ -846,28 +853,42 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
             SimplexOutcome::Unbounded => return None,
         }
         let binv = basis_inverse(&a, &basis)?;
-        let artificial_sum: f64 = basis
+        let xb: Vec<f64> = binv
             .iter()
-            .enumerate()
-            .filter(|(_, &bj)| artificial[bj])
-            .map(|(i, _)| {
-                binv[i]
-                    .iter()
-                    .zip(&rhs)
-                    .map(|(u, v)| u * v)
-                    .sum::<f64>()
-                    .max(0.0)
-            })
-            .sum();
-        if !finite(artificial_sum) {
+            .map(|row| row.iter().zip(&rhs).map(|(u, v)| u * v).sum())
+            .collect();
+        if !all_finite(&xb) {
             return None;
         }
-        // Relative to the rhs scale: absolute 1e-7 called
-        // x>=2e-8, x<=1e-8 feasible (artificial sum 1e-8)
-        // and certified an infeasible point Optimal.
-        let rhs_scale = rhs.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        if artificial_sum > 1e-7 * rhs_scale.max(1e-300) {
-            return Some(empty_solution(GeneralLpStatus::Infeasible, iterations));
+        let mut x_std = vec![0.0; n_std];
+        for (i, &bj) in basis.iter().enumerate() {
+            x_std[bj] = xb[i];
+        }
+        // Per-constraint tolerance: each artificial is
+        // measured against its own row's scale (rhs and
+        // the terms actually present at the phase-I
+        // optimum). A single global rhs scale let an
+        // unrelated y <= 1e9 constraint inflate the
+        // tolerance so a unit-scale x >= 2, x <= 1 conflict
+        // certified Optimal; an absolute tolerance called
+        // x>=2e-8, x<=1e-8 feasible the same way.
+        for (i, &bj) in basis.iter().enumerate() {
+            if !artificial[bj] {
+                continue;
+            }
+            let Some(row) = artificial_row[bj] else {
+                return None;
+            };
+            let row_scale = a[row]
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| !artificial[*j])
+                .fold(rhs[row].abs(), |acc, (j, coeff)| {
+                    acc.max((coeff * x_std[j]).abs())
+                });
+            if xb[i].abs() > 1e-7 * row_scale.max(1e-300) {
+                return Some(empty_solution(GeneralLpStatus::Infeasible, iterations));
+            }
         }
         // Drive basic artificials out; drop redundant rows.
         let mut i = 0;
@@ -1142,13 +1163,23 @@ impl BSpline {
         n[0] = 1.0;
         let mut left = vec![0.0; d + 1];
         let mut right = vec![0.0; d + 1];
+        // At huge spans left+right below overflowed to inf
+        // even when each difference was finite, zeroing
+        // the basis. Halve every difference consistently
+        // (the common scale cancels in the ratios); halving
+        // only the overflowing entries would mix scales
+        // inside one denominator.
+        let halve = self.knots[span - d..=span + d]
+            .iter()
+            .fold(u.abs(), |acc, t| acc.max(t.abs()))
+            > f64::MAX / 4.0;
         for j in 1..=d {
-            left[j] = u - self.knots[span + 1 - j];
-            right[j] = self.knots[span + j] - u;
-            if !left[j].is_finite() || !right[j].is_finite() {
-                // Common scale cancels in the ratios below.
+            if halve {
                 left[j] = u / 2.0 - self.knots[span + 1 - j] / 2.0;
                 right[j] = self.knots[span + j] / 2.0 - u / 2.0;
+            } else {
+                left[j] = u - self.knots[span + 1 - j];
+                right[j] = self.knots[span + j] - u;
             }
             let mut saved = 0.0;
             for r in 0..j {

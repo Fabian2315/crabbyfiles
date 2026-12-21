@@ -137,6 +137,10 @@ impl ScaledFloat {
         self.mantissa == 0.0
     }
 
+    pub(crate) fn is_negative(self) -> bool {
+        self.mantissa < 0.0
+    }
+
     pub(crate) fn abs(self) -> ScaledFloat {
         ScaledFloat {
             mantissa: self.mantissa.abs(),
@@ -3547,6 +3551,44 @@ fn check_complex_slice(values: &[Complex]) -> Option<()> {
         .then_some(())
 }
 
+/// Power-of-two down-scaling exponent for a transform of
+/// length `n` whose largest input component is `max_abs`:
+/// zero unless the unscaled sums/butterflies could overflow
+/// (so ordinary and subnormal inputs keep their exact old
+/// arithmetic), otherwise just enough that even a fully
+/// coherent sum of `n` terms stays inside f64 range. The
+/// caller scales the output back up by the same power of
+/// two, which is exact; a genuinely overflowing bin then
+/// still refuses instead of wrapping through infinity.
+/// This is what lets the inverse transform of
+/// `[1e308, 1e308]` return `[1e308, 0]` instead of
+/// overflowing in the butterfly before the `1/n` division.
+fn transform_scale_exp(max_abs: f64, n: usize) -> i64 {
+    if max_abs == 0.0 {
+        return 0;
+    }
+    // max_abs in [2^(e-1), 2^e); n <= 2^bits.
+    let e = frexp(max_abs).1;
+    let bits = (usize::BITS - (n - 1).leading_zeros()) as i64;
+    // Scaled terms are below 2^(1022-bits), so a coherent
+    // sum of n of them (with the sqrt(2) from a complex
+    // magnitude) stays below 2^1023.
+    (e + bits + 2 - 1024).max(0)
+}
+
+fn scaled_complex_slice(values: &[Complex], exp: i64) -> Vec<Complex> {
+    if exp == 0 {
+        return values.to_vec();
+    }
+    values
+        .iter()
+        .map(|z| Complex {
+            re: scale_pow2(z.re, -exp),
+            im: scale_pow2(z.im, -exp),
+        })
+        .collect()
+}
+
 /// Naive DFT for arbitrary lengths (capped); the reference
 /// the FFT is tested against, and the honest route for
 /// non-power-of-two lengths.
@@ -3556,6 +3598,11 @@ pub fn dft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
     }
     check_complex_slice(values)?;
     let n = values.len();
+    let max_abs = values
+        .iter()
+        .fold(0.0f64, |m, z| m.max(z.re.abs()).max(z.im.abs()));
+    let scale_exp = transform_scale_exp(max_abs, n);
+    let values = scaled_complex_slice(values, scale_exp);
     let sign = if inverse { 1.0 } else { -1.0 };
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
@@ -3570,7 +3617,10 @@ pub fn dft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
             re /= n as f64;
             im /= n as f64;
         }
-        out.push(Complex::new(re, im)?);
+        out.push(Complex::new(
+            scale_pow2(re, scale_exp),
+            scale_pow2(im, scale_exp),
+        )?);
     }
     Some(out)
 }
@@ -3585,14 +3635,20 @@ pub fn fft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
         return None;
     }
     check_complex_slice(values)?;
-    let mut a = values.to_vec();
+    let max_abs = values
+        .iter()
+        .fold(0.0f64, |m, z| m.max(z.re.abs()).max(z.im.abs()));
+    let scale_exp = transform_scale_exp(max_abs, n);
+    let mut a = scaled_complex_slice(values, scale_exp);
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
-    for i in 0..n {
-        let j = (i as u32).reverse_bits() >> (32 - bits);
-        let j = j as usize;
-        if j > i {
-            a.swap(i, j);
+    if bits > 0 {
+        for i in 0..n {
+            let j = (i as u32).reverse_bits() >> (32 - bits);
+            let j = j as usize;
+            if j > i {
+                a.swap(i, j);
+            }
         }
     }
     let sign = if inverse { 1.0 } else { -1.0 };
@@ -3618,13 +3674,26 @@ pub fn fft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
             z.im /= n as f64;
         }
     }
+    if scale_exp != 0 {
+        for z in &mut a {
+            z.re = scale_pow2(z.re, scale_exp);
+            z.im = scale_pow2(z.im, scale_exp);
+        }
+    }
     check_complex_slice(&a)?;
     Some(a)
 }
 
-/// Linear convolution of two real sequences via zero-padded
-/// FFT. `None` on empty/non-finite input or when the padded
-/// length would exceed [`MAX_FFT_LEN`].
+/// Linear convolution of two real sequences. Small inputs
+/// are summed directly in scaled arithmetic, so cancelling
+/// products such as `1e308 - 1e308` stay exact and never
+/// overflow through the individual terms; larger inputs
+/// use the zero-padded FFT with both sequences scaled by
+/// powers of two first, so transform bins and their
+/// products cannot overflow when the convolution itself is
+/// representable. `None` on empty/non-finite input, when
+/// the padded length would exceed [`MAX_FFT_LEN`], or when
+/// a true output value overflows f64.
 pub fn convolution(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     if a.is_empty() || b.is_empty() {
         return None;
@@ -3633,24 +3702,71 @@ pub fn convolution(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let need = a.len().checked_add(b.len())?.checked_sub(1)?;
-    let n = need.next_power_of_two();
-    if n > MAX_FFT_LEN {
+    if need > MAX_FFT_LEN {
         return None;
     }
-    let pad = |seq: &[f64]| -> Vec<Complex> {
-        let mut v: Vec<Complex> = seq.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let n = need.next_power_of_two();
+    // Direct route: exact where the FFT route only has
+    // relative accuracy (its rounding at 1e308 scale is
+    // ~1e292 absolute, so a cancelling middle term would
+    // not come out as the exact 0).
+    if a.len().checked_mul(b.len()).is_some_and(|p| p <= 262_144) {
+        let mut out = Vec::with_capacity(need);
+        for k in 0..need {
+            let lo = k.saturating_sub(b.len() - 1);
+            let hi = k.min(a.len() - 1);
+            let sum = scaled_sum(
+                (lo..=hi).map(|i| ScaledFloat::from_f64(a[i]).mul(ScaledFloat::from_f64(b[k - i]))),
+            );
+            out.push(sum.to_f64()?);
+        }
+        return Some(out);
+    }
+    // FFT route. Scale each sequence down by a power of
+    // two, but only by as much as the bin/product bound
+    // requires, so ordinary magnitudes are untouched.
+    let max_of = |seq: &[f64]| seq.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let (max_a, max_b) = (max_of(a), max_of(b));
+    let exp_of = |m: f64| if m == 0.0 { 0 } else { frexp(m).1 };
+    let (ea, eb) = (exp_of(max_a), exp_of(max_b));
+    let bits = n.trailing_zeros() as i64;
+    // Bins are bounded by n * max, so bin products by
+    // 2^(ea + eb + 2*bits); keep that below 2^1022.
+    let excess = ea + eb + 2 * bits + 2 - 1024;
+    let (scale_a, scale_b) = if excess <= 0 {
+        (0, 0)
+    } else {
+        // Split the down-scaling between the sequences
+        // without pushing either maximum into the
+        // subnormal range (which would flush it to zero).
+        let lo = (excess - (eb + 1000)).max(0);
+        let hi = excess.min(ea + 1000);
+        let scale_a = (excess / 2).clamp(lo, hi.max(lo));
+        (scale_a, excess - scale_a)
+    };
+    let pad = |seq: &[f64], scale_exp: i64| -> Vec<Complex> {
+        let mut v: Vec<Complex> = seq
+            .iter()
+            .map(|&re| Complex {
+                re: scale_pow2(re, -scale_exp),
+                im: 0.0,
+            })
+            .collect();
         v.resize(n, Complex { re: 0.0, im: 0.0 });
         v
     };
-    let fa = fft(&pad(a), false)?;
-    let fb = fft(&pad(b), false)?;
+    let fa = fft(&pad(a, scale_a), false)?;
+    let fb = fft(&pad(b, scale_b), false)?;
     let product: Vec<Complex> = fa
         .iter()
         .zip(&fb)
         .map(|(x, y)| x.mul(*y))
         .collect::<Option<_>>()?;
     let back = fft(&product, true)?;
-    let out: Vec<f64> = back[..need].iter().map(|z| z.re).collect();
+    let out: Vec<f64> = back[..need]
+        .iter()
+        .map(|z| scale_pow2(z.re, scale_a + scale_b))
+        .collect();
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 

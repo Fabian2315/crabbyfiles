@@ -84,6 +84,26 @@ fn ok_vec(vs: Vec<f64>) -> Option<Vec<f64>> {
     }
 }
 
+/// Split a positive finite value into `(mantissa, exponent)`
+/// with `value = mantissa * 2^exponent` and the mantissa in
+/// `[0.5, 1)`, exactly (bit manipulation, subnormals first
+/// scaled into the normal range). Zero maps to `(0, 0)`.
+fn frexp(v: f64) -> (f64, i32) {
+    if v == 0.0 {
+        return (0.0, 0);
+    }
+    let mut v = v;
+    let mut adjust = 0i32;
+    if v < f64::MIN_POSITIVE {
+        v *= 2f64.powi(64);
+        adjust = -64;
+    }
+    let bits = v.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022 + adjust;
+    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1022u64 << 52));
+    (mantissa, exponent)
+}
+
 // ---------------------------------------------------------------------
 // Exact symbolic polynomials over the rationals
 // ---------------------------------------------------------------------
@@ -634,11 +654,29 @@ pub fn nelder_mead<F: FnMut(&[f64]) -> f64>(
     let mut simplex: Vec<Vec<f64>> = vec![x0.to_vec()];
     for i in 0..n {
         let mut p = x0.to_vec();
-        p[i] += if p[i] == 0.0 {
-            step
+        // Enlarge a step below the representable spacing at
+        // x0[i] to that spacing: x0 + step rounded straight
+        // back to x0 (ulp at 1e16 is 2, step was 1), and the
+        // zero-diameter simplex then reported convergence at
+        // the start value.
+        let spacing = if p[i] == 0.0 {
+            0.0
         } else {
-            step * p[i].signum()
+            2f64.powf(p[i].abs().log2().floor() - 52.0)
         };
+        let direction = if p[i] == 0.0 {
+            step.signum()
+        } else {
+            step.signum() * p[i].signum()
+        };
+        let offset = direction * step.abs().max(spacing);
+        p[i] += offset;
+        if !finite(p[i]) {
+            // Stepping outward overflowed (x0 near f64::MAX):
+            // step inward by the same offset instead of
+            // seeding the simplex with an infinite point.
+            p[i] = x0[i] - offset;
+        }
         simplex.push(p);
     }
     let mut values: Vec<f64> = simplex.iter().map(|p| eval(&mut f, p)).collect();
@@ -1951,12 +1989,32 @@ pub fn r_squared(y: &[f64], predicted: &[f64]) -> Option<f64> {
     if !all_finite(y) || !all_finite(predicted) {
         return None;
     }
-    let mean = y.iter().sum::<f64>() / y.len() as f64;
-    let ss_tot: f64 = y.iter().map(|v| (v - mean) * (v - mean)).sum();
+    // R² is invariant under a common scaling of y and the
+    // predictions; scale by the largest magnitude first so
+    // the sums of squares neither underflow (both read 0 at
+    // 1e-200 scale, a perfect score for any fit) nor overflow.
+    let scale = y
+        .iter()
+        .chain(predicted)
+        .fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(1.0);
+    }
+    let mean = y.iter().map(|v| v / scale).sum::<f64>() / y.len() as f64;
+    let ss_tot: f64 = y
+        .iter()
+        .map(|v| {
+            let d = v / scale - mean;
+            d * d
+        })
+        .sum();
     let ss_res: f64 = y
         .iter()
         .zip(predicted)
-        .map(|(a, p)| (a - p) * (a - p))
+        .map(|(a, p)| {
+            let d = a / scale - p / scale;
+            d * d
+        })
         .sum();
     if ss_tot == 0.0 {
         return if ss_res == 0.0 { Some(1.0) } else { Some(0.0) };
@@ -2125,22 +2183,55 @@ fn knn_neighbours(train_x: &[&[f64]], query: &[f64], k: usize) -> Option<Vec<usi
     if k == 0 || k > train_x.len() || !all_finite(query) {
         return None;
     }
-    let mut distances: Vec<(f64, usize)> = Vec::with_capacity(train_x.len());
+    // Order by distance as an (exponent, mantissa) pair:
+    // squared distances underflowed to a tie at 1e-200 scale
+    // (broken by training order, not closeness) and
+    // overflowed at 1e200, refusing a representable label.
+    // The pair ordering is the distance ordering at any
+    // scale, including distances beyond f64 range.
+    let mut distances: Vec<((i32, f64), usize)> = Vec::with_capacity(train_x.len());
     for (i, row) in train_x.iter().enumerate() {
         if row.len() != features || !all_finite(row) {
             return None;
         }
-        let d: f64 = row
-            .iter()
-            .zip(query)
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            .sqrt();
-        distances.push((ok(d)?, i));
+        let mut diffs: Vec<f64> = row.iter().zip(query).map(|(a, b)| a - b).collect();
+        let mut factor = 1.0f64;
+        if diffs.iter().any(|d| !finite(*d)) {
+            // A difference overflowed (opposite-extreme
+            // coordinates): recompute it on coordinates scaled
+            // by their largest magnitude, carried in `factor`.
+            factor = row.iter().chain(query).fold(0.0f64, |m, v| m.max(v.abs()));
+            diffs = row
+                .iter()
+                .zip(query)
+                .map(|(a, b)| a / factor - b / factor)
+                .collect();
+        }
+        let m = diffs.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        if m == 0.0 {
+            distances.push(((i32::MIN, 0.0), i));
+            continue;
+        }
+        let s = diffs.iter().map(|d| (d / m) * (d / m)).sum::<f64>().sqrt();
+        let (fm, em) = frexp(m);
+        let (fs, es) = frexp(s);
+        let (ff, ef) = frexp(factor);
+        let mut mantissa = fm * fs * ff;
+        let mut exponent = em + es + ef;
+        while mantissa < 0.5 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+        distances.push(((exponent, mantissa), i));
     }
     distances.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        a.0 .0
+            .cmp(&b.0 .0)
+            .then(
+                a.0 .1
+                    .partial_cmp(&b.0 .1)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
             .then(a.1.cmp(&b.1))
     });
     Some(distances[..k].iter().map(|&(_, i)| i).collect())

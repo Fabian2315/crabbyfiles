@@ -12,6 +12,8 @@
 //! infinity only where the return type has no `None` channel
 //! for them (sum/range/variance), never as NaN.
 
+use crate::numeric::ScaledFloat;
+
 /// Most values accepted from a typed dataset. The GUI field is
 /// far smaller; this bounds pasted/agent-supplied input so a
 /// huge paste cannot force an unbounded allocation/sort.
@@ -1542,12 +1544,18 @@ pub fn npv(rate: f64, cash_flows: &[f64]) -> Option<f64> {
     {
         return None;
     }
-    // Horner from the last flow: stable and O(n).
-    let mut acc = 0.0;
+    // Horner from the last flow: stable and O(n). The
+    // accumulator is a scaled float (mantissa plus a wide
+    // exponent) because a suffix partial sum can overflow
+    // f64 although later flows cancel it back into range:
+    // [1e308, 1e308, -1e308, -1e308] at rate 0 is exactly
+    // 0, not a refusal. A result that truly overflows
+    // still converts to `None`.
+    let mut acc = ScaledFloat::zero();
     for cf in cash_flows.iter().rev() {
-        acc = acc / (1.0 + rate) + cf;
+        acc = acc.div_f64(1.0 + rate).add(ScaledFloat::from_f64(*cf));
     }
-    acc.is_finite().then_some(acc)
+    acc.to_f64()
 }
 
 /// Internal rate of return: the per-period rate where NPV is
@@ -1867,9 +1875,18 @@ pub fn mean_confidence_interval(values: &[f64], confidence: f64) -> Option<(f64,
         return Some((s.mean, s.mean));
     }
     let tcrit = student_t_inverse_cdf(0.5 + confidence / 2.0, (values.len() - 1) as f64)?;
-    let margin = tcrit * sd / (values.len() as f64).sqrt();
-    let (lo, hi) = (s.mean - margin, s.mean + margin);
-    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    // Scaled arithmetic for the margin and endpoints:
+    // tcrit * sd overflows for sd ~ 1e308 although dividing
+    // by sqrt(n) brings the margin back into range (and a
+    // huge tcrit with a tiny sd is the mirror image). An
+    // endpoint that truly overflows still refuses.
+    let margin = ScaledFloat::from_f64(tcrit)
+        .mul(ScaledFloat::from_f64(sd))
+        .div_f64((values.len() as f64).sqrt());
+    let mean = ScaledFloat::from_f64(s.mean);
+    let lo = mean.sub(margin).to_f64()?;
+    let hi = mean.add(margin).to_f64()?;
+    Some((lo, hi))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2183,7 +2200,18 @@ pub fn weibull_cdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    let t = (x / scale).powf(shape);
+    let ratio = x / scale;
+    let t = if ratio > 0.0 && ratio.is_finite() {
+        ratio.powf(shape)
+    } else {
+        // x / scale itself over/underflowed, but a tiny
+        // shape can still rescue a moderate (x/scale)^shape:
+        // x = 1e308, scale = 5e-324, shape = 1e-300 gives
+        // t ~ 1 and a CDF of 1 - 1/e. Form t in log space.
+        // (A log t past the exp range saturates the CDF at
+        // 1 or 0, which the clamp below reports honestly.)
+        (shape * (x.ln() - scale.ln())).exp()
+    };
     if !t.is_finite() {
         return Some(1.0);
     }
@@ -2329,36 +2357,41 @@ pub fn quadratic_roots(a: f64, b: f64, c: f64) -> Option<QuadraticRoots> {
         let r = -c / b;
         return r.is_finite().then_some(QuadraticRoots::Linear(r));
     }
-    // Scale coefficients only when b*b / 4ac could overflow
-    // or underflow: the roots are unchanged by a common
-    // factor, but unconditional scaling would round exact
-    // textbook cases (x^2 - 3x + 2) off their exact roots.
-    let scale = a.abs().max(b.abs()).max(c.abs());
-    let (a, b, c) = if scale > 1e100 || scale < 1e-100 {
-        (a / scale, b / scale, c / scale)
-    } else {
-        (a, b, c)
-    };
-    let disc = b * b - 4.0 * a * c;
-    if disc > 0.0 {
+    // Discriminant and roots in scaled arithmetic
+    // (mantissa plus a wide exponent): a common-factor
+    // rescaling cannot cover coefficients at disparate
+    // scales, where 4ac underflows to -0 and fabricates a
+    // double root (a = 5e-324, c = -1e-100 has roots near
+    // +/-4.5e111), or one coefficient flushes to zero when
+    // the others are scaled down. Scaled products keep
+    // every coefficient's mantissa intact, so textbook
+    // cases keep their exact roots, and a root that truly
+    // overflows f64 still refuses.
+    let (sa, sb, sc) = (
+        ScaledFloat::from_f64(a),
+        ScaledFloat::from_f64(b),
+        ScaledFloat::from_f64(c),
+    );
+    let disc = sb.mul(sb).sub(sa.mul(sc).mul_f64(4.0));
+    if disc.is_zero() {
+        let r = sb.neg().div(sa.mul_f64(2.0)).to_f64()?;
+        Some(QuadraticRoots::Double(r))
+    } else if !disc.is_negative() {
         let sqrt_disc = disc.sqrt();
+        // Cancellation-safe q, as before.
         let q = if b >= 0.0 {
-            -0.5 * (b + sqrt_disc)
+            sb.add(sqrt_disc)
         } else {
-            -0.5 * (b - sqrt_disc)
-        };
-        let (r1, r2) = (q / a, c / q);
-        if !r1.is_finite() || !r2.is_finite() {
-            return None;
+            sb.sub(sqrt_disc)
         }
+        .mul_f64(-0.5);
+        let r1 = q.div(sa).to_f64()?;
+        let r2 = sc.div(q).to_f64()?;
         Some(QuadraticRoots::TwoReal(r1.min(r2), r1.max(r2)))
-    } else if disc == 0.0 {
-        let r = -b / (2.0 * a);
-        r.is_finite().then_some(QuadraticRoots::Double(r))
     } else {
-        let re = -b / (2.0 * a);
-        let im = (-disc).sqrt() / (2.0 * a.abs());
-        (re.is_finite() && im.is_finite()).then_some(QuadraticRoots::Complex { re, im })
+        let re = sb.neg().div(sa.mul_f64(2.0)).to_f64()?;
+        let im = disc.neg().sqrt().div(sa.abs().mul_f64(2.0)).to_f64()?;
+        Some(QuadraticRoots::Complex { re, im })
     }
 }
 

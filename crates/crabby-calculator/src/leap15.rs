@@ -2568,6 +2568,20 @@ pub fn split_rhat(chains: &[&[f64]]) -> Option<f64> {
     if halves.iter().any(|h| h.len() as f64 != n) {
         return None;
     }
+    // R-hat is scale-invariant, but the squared SDs and
+    // mean deviations below over/underflowed at extreme
+    // chain scales. Work in units of the largest entry.
+    let scale = halves
+        .iter()
+        .flat_map(|h| h.iter())
+        .fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let halves: Vec<Vec<f64>> = halves
+        .iter()
+        .map(|h| h.iter().map(|x| x / scale).collect())
+        .collect();
     let mut means = Vec::with_capacity(halves.len());
     let mut within = 0.0f64;
     for h in &halves {

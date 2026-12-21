@@ -839,11 +839,24 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         x
     }
     let mut chosen: Vec<usize> = Vec::new();
-    let mut total = 0.0f64;
     let mut components = n;
     // Borůvka at least halves the component count per phase.
     for _phase in 0..64 {
         if components == 1 {
+            // Sum in units of a power of two near the
+            // largest chosen weight: merge order added
+            // 1e308 + 1e308 before a -1.7e308 edge and
+            // refused a representable total of 3e307.
+            // A power-of-two scale is exact, so ordinary
+            // totals are unchanged.
+            let max_abs = chosen
+                .iter()
+                .fold(0.0f64, |acc, &i| acc.max(edges[i].2.abs()));
+            if max_abs == 0.0 {
+                return Some((0.0, chosen));
+            }
+            let scale = max_abs.log2().floor().exp2();
+            let total = chosen.iter().map(|&i| edges[i].2 / scale).sum::<f64>() * scale;
             return if total.is_finite() {
                 Some((total, chosen))
             } else {
@@ -876,12 +889,11 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         let mut merged_any = false;
         for r in 0..n {
             if let Some(i) = best[r] {
-                let (u, v, w) = edges[i];
+                let (u, v, _) = edges[i];
                 let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
                 if ru != rv {
                     parent[ru] = rv;
                     chosen.push(i);
-                    total += w;
                     components -= 1;
                     merged_any = true;
                 }
@@ -2329,7 +2341,9 @@ fn bin_packing(items: &[f64], capacity: f64, first_fit: bool) -> Option<Vec<Vec<
         let size = items[item];
         let mut target: Option<usize> = None;
         for (i, &rem) in remaining.iter().enumerate() {
-            if rem + 1e-12 >= size {
+            // Slack relative to capacity: an absolute
+            // 1e-12 overfilled a 1e-13 bin.
+            if rem + 1e-12 * capacity >= size {
                 if first_fit {
                     target = Some(i);
                     break;
@@ -2372,8 +2386,14 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
     }
     let mut sizes: Vec<f64> = items.to_vec();
     sizes.sort_by(|a, b| b.total_cmp(a));
-    let total: f64 = sizes.iter().sum();
-    let lower = (total / capacity).ceil() as usize;
+    // Total in units of capacity: the raw sum overflowed
+    // to inf, the lower bound became usize::MAX, and the
+    // FFD upper bound was returned as "exact". The small
+    // subtraction keeps rounding in the scaled sum from
+    // raising the bound past a feasible packing (an
+    // underestimated bound only costs a search round).
+    let total_scaled: f64 = sizes.iter().map(|size| size / capacity).sum();
+    let lower = ((total_scaled - 1e-9).ceil() as usize).max(1);
     let upper = bin_packing_ffd(items, capacity)?.len();
     // Decision problem: can `k` bins hold everything?
     fn search(
@@ -2393,14 +2413,17 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         let size = sizes[idx];
         let mut tried: Vec<f64> = Vec::new();
         for i in 0..remaining.len() {
-            if remaining[i] + 1e-12 < size {
+            if remaining[i] + 1e-12 * capacity < size {
                 continue;
             }
-            if tried.iter().any(|&r| (r - remaining[i]).abs() < 1e-12) {
+            if tried
+                .iter()
+                .any(|&r| (r - remaining[i]).abs() < 1e-12 * capacity)
+            {
                 continue;
             }
             tried.push(remaining[i]);
-            let was_empty = (remaining[i] - capacity).abs() < 1e-12;
+            let was_empty = (remaining[i] - capacity).abs() < 1e-12 * capacity;
             remaining[i] -= size;
             if search(sizes, idx + 1, remaining, capacity, nodes)? {
                 return Some(true);
@@ -2444,7 +2467,10 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
     for job in order {
         scheduled.push(job);
         total += jobs[job].0;
-        if total > jobs[job].1 + 1e-12 {
+        // Slack relative to the deadline: an absolute
+        // 1e-12 declared a 6e-13 job with a 5e-13
+        // deadline on-time.
+        if total > jobs[job].1 + 1e-12 * jobs[job].1 {
             // Drop the longest job scheduled so far.
             let mut worst = 0usize;
             for (i, &j) in scheduled.iter().enumerate() {
@@ -2587,7 +2613,10 @@ pub fn critical_path(
     // Walk one critical path: start at a zero-slack source, then
     // follow zero-slack successors that start exactly when this
     // task finishes.
-    let eps = 1e-9 * (1.0 + project);
+    // Relative to the project duration: the absolute
+    // floor read a task with slack equal to half a
+    // 1e-12 project as critical.
+    let eps = 1e-9 * project;
     let mut path: Vec<usize> = Vec::new();
     if let Some(start) = (0..n).find(|&u| slack[u].abs() <= eps && earliest[u].abs() <= eps) {
         let mut cur = start;

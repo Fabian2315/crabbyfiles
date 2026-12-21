@@ -30,12 +30,26 @@ fn proof11_variance_identical_huge_values() {
     // fabricated dispersion (Overflow / stdev ~2e292).
     let big = "17976931348623157e292";
     let expr = format!("variance({big},{big},{big},{big},{big})");
-    close(evaluate(&expr, AngleMode::Rad).unwrap(), 0.0, 0.0, "var identical");
+    close(
+        evaluate(&expr, AngleMode::Rad).unwrap(),
+        0.0,
+        0.0,
+        "var identical",
+    );
     let expr = format!("stdev({big},{big},{big},{big},{big})");
-    close(evaluate(&expr, AngleMode::Rad).unwrap(), 0.0, 0.0, "sd identical");
+    close(
+        evaluate(&expr, AngleMode::Rad).unwrap(),
+        0.0,
+        0.0,
+        "sd identical",
+    );
     // Adjacent values at 2^53: deviations are exactly +-1.
     close(
-        evaluate("variance(9007199254740992,9007199254740994)", AngleMode::Rad).unwrap(),
+        evaluate(
+            "variance(9007199254740992,9007199254740994)",
+            AngleMode::Rad,
+        )
+        .unwrap(),
         1.0,
         0.0,
         "var adjacent",
@@ -194,11 +208,7 @@ fn proof11_markov_steady_slow_chain() {
     // Absolute per-step change < 1e-14 was read as converged
     // on a chain whose mixing rate is ~1e-15: returned the
     // uniform start instead of [2/3, 1/3].
-    let m = Matrix::from_rows(&[
-        &[1.0 - 1e-15, 1e-15],
-        &[2e-15, 1.0 - 2e-15],
-    ])
-    .unwrap();
+    let m = Matrix::from_rows(&[&[1.0 - 1e-15, 1e-15], &[2e-15, 1.0 - 2e-15]]).unwrap();
     let pi = markov_steady_state(&m).unwrap();
     close(pi[0], 2.0 / 3.0, 1e-9, "pi0");
     close(pi[1], 1.0 / 3.0, 1e-9, "pi1");
@@ -209,10 +219,30 @@ fn proof11_location_scale_cdf_opposite_extremes() {
     use crate::applied::{cauchy_cdf, gumbel_cdf, laplace_cdf, logistic_cdf};
     // (x - mu) overflowed before dividing by the huge scale:
     // every CDF reported 1.0 at z = 2.
-    close(cauchy_cdf(1e308, -1e308, 1e308).unwrap(), 0.8524163823, 1e-9, "cauchy");
-    close(laplace_cdf(1e308, -1e308, 1e308).unwrap(), 0.9323323584, 1e-9, "laplace");
-    close(logistic_cdf(1e308, -1e308, 1e308).unwrap(), 0.8807970780, 1e-9, "logistic");
-    close(gumbel_cdf(1e308, -1e308, 1e308).unwrap(), 0.8734230180, 1e-9, "gumbel");
+    close(
+        cauchy_cdf(1e308, -1e308, 1e308).unwrap(),
+        0.8524163823,
+        1e-9,
+        "cauchy",
+    );
+    close(
+        laplace_cdf(1e308, -1e308, 1e308).unwrap(),
+        0.9323323584,
+        1e-9,
+        "laplace",
+    );
+    close(
+        logistic_cdf(1e308, -1e308, 1e308).unwrap(),
+        0.8807970780,
+        1e-9,
+        "logistic",
+    );
+    close(
+        gumbel_cdf(1e308, -1e308, 1e308).unwrap(),
+        0.8734230180,
+        1e-9,
+        "gumbel",
+    );
 }
 
 #[test]
@@ -232,7 +262,12 @@ fn proof11_quadratic_disparate_scales() {
 fn proof11_npv_cancelling_overflow() {
     use crate::analysis::npv;
     // Horner partial sums overflowed on flows that cancel.
-    close(npv(0.0, &[1e308, 1e308, -1e308, -1e308]).unwrap(), 0.0, 0.0, "npv cancel");
+    close(
+        npv(0.0, &[1e308, 1e308, -1e308, -1e308]).unwrap(),
+        0.0,
+        0.0,
+        "npv cancel",
+    );
 }
 
 #[test]
@@ -247,14 +282,22 @@ fn proof11_weibull_gamma_cdf_log_space() {
         1e-9,
         "weibull cdf",
     );
-    close(gamma_cdf(5e-324, 1e-300, 1e308).unwrap(), 1.0, 1e-9, "gamma cdf");
+    close(
+        gamma_cdf(5e-324, 1e-300, 1e308).unwrap(),
+        1.0,
+        1e-9,
+        "gamma cdf",
+    );
 }
 
 #[test]
 fn proof11_fft_inverse_and_convolution_overflow() {
     use crate::numeric::{convolution, dft, fft, Complex};
     // Unscaled butterflies overflowed before the 1/n division.
-    let v = [Complex { re: 1e308, im: 0.0 }, Complex { re: 1e308, im: 0.0 }];
+    let v = [
+        Complex { re: 1e308, im: 0.0 },
+        Complex { re: 1e308, im: 0.0 },
+    ];
     let out = fft(&v, true).unwrap();
     rel_close(out[0].re, 1e308, 1e-12, "ifft0");
     close(out[1].re, 0.0, 0.0, "ifft1");
@@ -271,8 +314,7 @@ fn proof11_deming_large_lambda() {
     use crate::applied::deming_regression;
     // Catastrophic cancellation at large lambda returned
     // slope 2 instead of the lambda->inf limit 0.5.
-    let (slope, intercept) =
-        deming_regression(&[-1.0, 0.0, 1.0], &[-0.5, 0.0, 0.5], 1e16).unwrap();
+    let (slope, intercept) = deming_regression(&[-1.0, 0.0, 1.0], &[-0.5, 0.0, 0.5], 1e16).unwrap();
     close(slope, 0.5, 1e-12, "deming slope");
     close(intercept, 0.0, 1e-12, "deming intercept");
 }
@@ -282,7 +324,12 @@ fn proof11_beta_pdf_huge_shapes() {
     use crate::applied::beta_pdf;
     // Raw lgamma route overflowed for huge shapes although
     // the density peak is finite.
-    rel_close(beta_pdf(0.5, 1e308, 1e308).unwrap(), 1.12838e154, 1e-4, "beta pdf");
+    rel_close(
+        beta_pdf(0.5, 1e308, 1e308).unwrap(),
+        1.12838e154,
+        1e-4,
+        "beta pdf",
+    );
 }
 
 #[test]
@@ -397,8 +444,16 @@ fn proof11_tiny_negative_cycle() {
     use crate::leap8::{bellman_ford, floyd_warshall, Edge};
     // Absolute 1e-12 tolerance accepted a -1e-13 cycle.
     let edges = [
-        Edge { from: 0, to: 1, weight: 0.0 },
-        Edge { from: 1, to: 0, weight: -1e-13 },
+        Edge {
+            from: 0,
+            to: 1,
+            weight: 0.0,
+        },
+        Edge {
+            from: 1,
+            to: 0,
+            weight: -1e-13,
+        },
     ];
     assert!(bellman_ford(2, &edges, 0).is_none(), "bellman-ford cycle");
     assert!(floyd_warshall(2, &edges).is_none(), "floyd-warshall cycle");
@@ -461,7 +516,10 @@ fn proof11_bezier_split_forged_nan() {
     // Forged non-finite control points split into NaN halves
     // reported as success (eval already refuses).
     let forged = CubicBezier {
-        p0: Point { x: f64::NAN, y: 0.0 },
+        p0: Point {
+            x: f64::NAN,
+            y: 0.0,
+        },
         p1: Point { x: 0.0, y: 0.0 },
         p2: Point { x: 1.0, y: 0.0 },
         p3: Point { x: 2.0, y: 0.0 },
@@ -489,7 +547,10 @@ fn proof11_general_lp_disparate_rhs_infeasible() {
         ],
         free_vars: vec![],
     };
-    assert_eq!(solve_general_lp(&lp).unwrap().status, GeneralLpStatus::Infeasible);
+    assert_eq!(
+        solve_general_lp(&lp).unwrap().status,
+        GeneralLpStatus::Infeasible
+    );
 }
 
 #[test]
@@ -517,7 +578,12 @@ fn proof11_expr_display_fractional_base_round_trip() {
     let e = Expr::parse("(2/3)^x").unwrap();
     let printed = e.to_string();
     let reparsed = Expr::parse(&printed).unwrap();
-    close(reparsed.eval(2.0).unwrap(), 4.0 / 9.0, 1e-12, "expr round trip");
+    close(
+        reparsed.eval(2.0).unwrap(),
+        4.0 / 9.0,
+        1e-12,
+        "expr round trip",
+    );
 }
 
 #[test]
@@ -567,9 +633,19 @@ fn proof11_split_rhat_extreme_scale() {
     // Squared SDs over/underflowed although R-hat is
     // scale-invariant.
     let huge = [0.0, 1e200, 0.0, 1e200];
-    close(split_rhat(&[&huge, &huge]).unwrap(), 0.7071067811865476, 1e-9, "rhat huge");
+    close(
+        split_rhat(&[&huge, &huge]).unwrap(),
+        0.7071067811865476,
+        1e-9,
+        "rhat huge",
+    );
     let tiny = [0.0, 1e-200, 0.0, 1e-200];
-    close(split_rhat(&[&tiny, &tiny]).unwrap(), 0.7071067811865476, 1e-9, "rhat tiny");
+    close(
+        split_rhat(&[&tiny, &tiny]).unwrap(),
+        0.7071067811865476,
+        1e-9,
+        "rhat tiny",
+    );
 }
 
 #[test]
@@ -655,11 +731,7 @@ fn proof11_boruvka_total_ordering() {
     use crate::leap19::boruvka_mst;
     // Merge order added 1e308 + 1e308 before the negative
     // edge: representable total 3e307 refused.
-    let (total, edges) = boruvka_mst(
-        4,
-        &[(0, 2, 1e308), (1, 3, 1e308), (2, 3, -1.7e308)],
-    )
-    .unwrap();
+    let (total, edges) = boruvka_mst(4, &[(0, 2, 1e308), (1, 3, 1e308), (2, 3, -1.7e308)]).unwrap();
     rel_close(total, 3e307, 1e-12, "mst total");
     assert_eq!(edges.len(), 3);
 }
