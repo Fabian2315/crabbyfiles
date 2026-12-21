@@ -187,6 +187,19 @@ impl Palette {
                 // Unknown header (e.g. from another editor):
                 // a `Key: value` line whose key is not numeric.
                 if let Some((key, _)) = line.split_once(':') {
+                    // A case/space variant of a known header
+                    // is not an unknown header: swallowing
+                    // `name:`/`Columns :` imported the palette
+                    // with the default name / unvalidated
+                    // columns and bypassed duplicate checks
+                    // (proof round 11).
+                    if key.trim().eq_ignore_ascii_case("name")
+                        || key.trim().eq_ignore_ascii_case("columns")
+                    {
+                        return Err(format!(
+                            "line {line_no}: header {key:?} is not the canonical spelling"
+                        ));
+                    }
                     if !key.trim().is_empty()
                         && key
                             .trim()
@@ -212,6 +225,28 @@ impl Palette {
                     return Err(format!("line {line_no}: channel {v} out of range 0..=255"));
                 }
                 *slot = v as u32;
+            }
+            // Trailing free-text name, but not a second,
+            // contradictory specification: a `#RRGGBB`
+            // token must agree with the triple and a
+            // purely numeric token is a would-be fourth
+            // channel, not a name (proof round 11).
+            for tok in parts {
+                if tok.len() == 7
+                    && tok.starts_with('#')
+                    && tok[1..].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    let hex = u32::from_str_radix(&tok[1..], 16).unwrap_or(0);
+                    if hex != (chan[0] << 16) | (chan[1] << 8) | chan[2] {
+                        return Err(format!(
+                            "line {line_no}: hex {tok:?} contradicts the RGB triple"
+                        ));
+                    }
+                } else if tok.parse::<i64>().is_ok() {
+                    return Err(format!(
+                        "line {line_no}: unexpected numeric token {tok:?} after RGB triple"
+                    ));
+                }
             }
             seen_color = true;
             if colors.len() >= MAX_PALETTE_COLORS {

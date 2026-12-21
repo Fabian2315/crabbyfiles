@@ -3375,6 +3375,14 @@ impl GpSpec {
     }
     fn kernel(&self, dist: f64) -> f64 {
         let r = dist / self.length_scale;
+        // A finite-but-huge query distance overflows to
+        // infinity; (1+inf)*exp(-inf) is NaN, which
+        // poisoned the posterior mean while .max(0.0)
+        // masked the variance as perfect confidence
+        // (proof round 11). Infinitely far is prior-only.
+        if !r.is_finite() {
+            return 0.0;
+        }
         match self.kernel {
             GpKernel::Rbf => self.signal_variance * (-0.5 * r * r).exp(),
             GpKernel::Matern32 => {
@@ -3458,6 +3466,9 @@ impl GpModel {
                 v[i] = s / diag;
             }
             let var = (self.spec.signal_variance - v.iter().map(|x| x * x).sum::<f64>()).max(0.0);
+            if !mean.is_finite() || !var.is_finite() {
+                return None;
+            }
             out.push((mean, var));
         }
         Some(out)

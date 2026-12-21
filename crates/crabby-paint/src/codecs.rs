@@ -996,6 +996,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     // silently overwrite the first, so the report could
     // describe a different file than a strict reader sees.
     let mut seen_singletons: Vec<&[u8]> = Vec::new();
+    // Structural state (proof round 11): an inspector
+    // `Ok` must mean a decoder could render the file —
+    // IDAT present and consecutive, PLTE present exactly
+    // where the colour type requires/allows it, ordering
+    // rules for the colour chunks honoured.
+    let mut seen_plte = false;
+    let mut seen_idat = false;
+    let mut idat_ended = false;
     for _ in 0..MAX_PNG_CHUNKS {
         if pos + 8 > bytes.len() {
             return Err("PNG chunk header is truncated".into());
@@ -1005,6 +1013,19 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         let kind = &bytes[pos + 4..pos + 8];
         if !kind.iter().all(|c| c.is_ascii_alphabetic()) {
             return Err("PNG chunk type is not alphabetic".into());
+        }
+        // Reserved bit (third letter) must be uppercase;
+        // an unknown critical chunk (first letter
+        // uppercase) is one a decoder must refuse, so
+        // the inspector must not certify it either.
+        if kind[2].is_ascii_lowercase() {
+            return Err("PNG chunk type has the reserved bit set".into());
+        }
+        if kind[0].is_ascii_uppercase() && !matches!(kind, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND") {
+            return Err(format!(
+                "PNG has unknown critical chunk {}",
+                String::from_utf8_lossy(kind)
+            ));
         }
         let data_start = pos + 8;
         let data_end = data_start
@@ -1035,7 +1056,44 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
             }
             seen_singletons.push(kind);
         }
+        // Ordering: colour chunks precede PLTE and IDAT;
+        // pHYs precedes IDAT; IDATs are consecutive.
+        if matches!(kind, b"gAMA" | b"cHRM" | b"sRGB" | b"iCCP") && (seen_plte || seen_idat) {
+            return Err(format!("PNG {name} chunk is out of order"));
+        }
+        if kind == b"pHYs" && seen_idat {
+            return Err("PNG pHYs chunk is out of order".into());
+        }
+        if kind == b"IDAT" {
+            if idat_ended {
+                return Err("PNG IDAT chunks are not consecutive".into());
+            }
+            if meta.color_type == 3 && !seen_plte {
+                return Err("PNG palette image has no PLTE chunk".into());
+            }
+            seen_idat = true;
+        } else if seen_idat {
+            idat_ended = true;
+        }
         match kind {
+            b"PLTE" => {
+                if seen_idat {
+                    return Err("PNG PLTE chunk after IDAT".into());
+                }
+                if matches!(meta.color_type, 0 | 4) {
+                    return Err("PNG greyscale image must not have PLTE".into());
+                }
+                let entries = len / 3;
+                if len % 3 != 0
+                    || entries == 0
+                    || entries > 256
+                    || entries > (1usize << meta.bit_depth)
+                {
+                    return Err("PNG PLTE length is invalid for the bit depth".into());
+                }
+                seen_plte = true;
+            }
+            b"IDAT" => {}
             b"IHDR" => {
                 if seen_ihdr || len != 13 {
                     return Err("PNG has a duplicate or malformed IHDR".into());
@@ -1129,54 +1187,80 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 ));
             }
             b"iCCP" => {
-                if let Some(nul) = data.iter().position(|&b| b == 0) {
-                    meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
-                    // 1 compression-method byte follows the NUL.
-                    meta.icc_compressed_bytes = Some(data.len().saturating_sub(nul + 2));
+                // Malformed framing is an error, never a
+                // silently dropped profile (proof 11):
+                // keyword NUL, compression method 0, and a
+                // non-empty compressed payload are required.
+                let nul = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("PNG iCCP has no keyword separator")?;
+                if !png_keyword_ok(&data[..nul]) {
+                    return Err("PNG iCCP profile name is not a valid keyword".into());
                 }
+                if data.len() < nul + 3 || data[nul + 1] != 0 {
+                    return Err("PNG iCCP compression method/payload is invalid".into());
+                }
+                meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
+                meta.icc_compressed_bytes = Some(data.len() - (nul + 2));
             }
             b"eXIf" => meta.exif_bytes = Some(len),
             b"tEXt" | b"zTXt" => {
-                if let Some(nul) = data.iter().position(|&b| b == 0) {
-                    push_text(
-                        &mut meta,
-                        sanitize_text(&data[..nul]),
-                        if kind == b"tEXt" {
-                            sanitize_text(&data[nul + 1..])
-                        } else {
-                            String::new() // compressed; key only
-                        },
-                    );
+                let nul = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("PNG text chunk has no keyword separator")?;
+                if !png_keyword_ok(&data[..nul]) {
+                    return Err("PNG text keyword is invalid".into());
                 }
+                let value = if kind == b"tEXt" {
+                    sanitize_text(&data[nul + 1..])
+                } else {
+                    if data.len() < nul + 3 || data[nul + 1] != 0 {
+                        return Err("PNG zTXt compression method/payload is invalid".into());
+                    }
+                    String::new() // compressed; key only
+                };
+                push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
             b"iTXt" => {
                 // keyword NUL compression-flag compression-method
-                // language NUL translated NUL text
-                if let Some(nul) = data.iter().position(|&b| b == 0) {
-                    let key = sanitize_text(&data[..nul]);
-                    let rest = &data[nul + 1..];
-                    let value = if rest.len() >= 2 && rest[0] == 0 {
-                        // Uncompressed: skip language + translated.
-                        let after_lang = rest[2..]
-                            .iter()
-                            .position(|&b| b == 0)
-                            .map(|p| p + 3)
-                            .unwrap_or(rest.len());
-                        let after_translated = rest[after_lang.min(rest.len())..]
-                            .iter()
-                            .position(|&b| b == 0)
-                            .map(|p| after_lang + p + 1)
-                            .unwrap_or(rest.len());
-                        sanitize_text(&rest[after_translated.min(rest.len())..])
-                    } else {
-                        String::new()
-                    };
-                    push_text(&mut meta, key, value);
+                // language NUL translated NUL text — every
+                // separator and flag validated (proof 11).
+                let nul = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("PNG iTXt has no keyword separator")?;
+                if !png_keyword_ok(&data[..nul]) {
+                    return Err("PNG iTXt keyword is invalid".into());
                 }
+                let rest = &data[nul + 1..];
+                if rest.len() < 2 || rest[0] > 1 || rest[1] != 0 {
+                    return Err("PNG iTXt compression flag/method is invalid".into());
+                }
+                let lang_end = rest[2..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| p + 2)
+                    .ok_or("PNG iTXt language is not NUL-terminated")?;
+                let translated_end = rest[lang_end + 1..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| lang_end + 1 + p)
+                    .ok_or("PNG iTXt translated keyword is not NUL-terminated")?;
+                let value = if rest[0] == 0 {
+                    sanitize_text(&rest[translated_end + 1..])
+                } else {
+                    String::new()
+                };
+                push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
             b"IEND" => {
                 if !seen_ihdr {
                     return Err("PNG has no IHDR".into());
+                }
+                if !seen_idat {
+                    return Err("PNG has no IDAT chunk".into());
                 }
                 if len != 0 {
                     return Err("PNG IEND chunk is not empty".into());
@@ -1196,14 +1280,23 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     Err(format!("PNG has more than {MAX_PNG_CHUNKS} chunks"))
 }
 
+/// PNG keyword grammar: 1..=79 printable Latin-1 bytes,
+/// no leading/trailing or consecutive spaces.
+fn png_keyword_ok(keyword: &[u8]) -> bool {
+    !keyword.is_empty()
+        && keyword.len() <= 79
+        && keyword.first() != Some(&b' ')
+        && keyword.last() != Some(&b' ')
+        && keyword.iter().all(|&b| (32..=126).contains(&b) || b >= 161)
+        && !keyword.windows(2).any(|w| w == b"  ")
+}
+
 fn push_text(meta: &mut PngMetadata, key: String, value: String) {
-    if meta.text.len() >= MAX_PNG_TEXT_ENTRIES {
+    if meta.text.len() >= MAX_PNG_TEXT_ENTRIES || key.is_empty() {
         meta.text_dropped += 1;
         return;
     }
-    if !key.is_empty() {
-        meta.text.push(PngTextEntry { key, value });
-    }
+    meta.text.push(PngTextEntry { key, value });
 }
 
 #[cfg(test)]
@@ -1391,6 +1484,10 @@ mod tests {
         png.extend(png_chunk(b"tEXt", b"Title\x00Hello\x07World"));
         png.extend(png_chunk(b"iCCP", b"sRGB IEC\x00\x00\x78\x9c\x00"));
         png.extend(png_chunk(b"eXIf", &[0u8; 20]));
+        // Proof round 11 (chief-call): the inspector now
+        // requires a structurally renderable file, so the
+        // fixture carries an IDAT like a real PNG.
+        png.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
         png.extend(png_chunk(b"IEND", &[]));
         let meta = parse_png_metadata(&png).unwrap();
         assert_eq!((meta.width, meta.height, meta.bit_depth), (640, 480, 8));

@@ -1351,6 +1351,7 @@ pub fn texture_distance(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     let mut sum = 0f64;
+    let (mut mass_a, mut mass_b) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
         // Negative entries are not a histogram: they made
         // the denominator <= 0 and reported opposites as
@@ -1358,11 +1359,18 @@ pub fn texture_distance(a: &[f32], b: &[f32]) -> Option<f64> {
         if !x.is_finite() || !y.is_finite() || *x < 0.0 || *y < 0.0 {
             return None;
         }
+        mass_a += *x as f64;
+        mass_b += *y as f64;
         let denom = *x as f64 + *y as f64;
         if denom > 0.0 {
             let d = *x as f64 - *y as f64;
             sum += d * d / denom;
         }
+    }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if mass_a <= 0.0 || mass_b <= 0.0 {
+        return None;
     }
     Some(sum)
 }

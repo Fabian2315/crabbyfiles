@@ -230,7 +230,24 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit.remove(0);
+            // Refusal spam must not evict the record of a
+            // successful action (proof round 11): a
+            // refused entry evicts the oldest refusal, or
+            // is itself dropped when the trail holds only
+            // successes. Successful entries evict oldest.
+            if !ok {
+                match self.audit.iter().position(|e| !e.ok) {
+                    Some(pos) => {
+                        self.audit.remove(pos);
+                    }
+                    None => {
+                        self.audit_dropped = self.audit_dropped.saturating_add(1);
+                        return;
+                    }
+                }
+            } else {
+                self.audit.remove(0);
+            }
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
         self.audit.push(AuditEntry {
@@ -2285,8 +2302,16 @@ impl AgentApi {
         Ok(())
     }
 
+    /// The audit trail, read-gated like every other read
+    /// verb: entries carry export paths and permission
+    /// outcomes, so a caller without `can_read` sees an
+    /// empty trail (proof round 11).
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -3155,7 +3180,9 @@ mod tests {
         assert!(hog.descriptor_dim > 0, "{hog:?}");
         assert!(hog.mean_magnitude > 0.0, "{hog:?}");
         let saliency = api.saliency_report().unwrap();
-        assert!(saliency.max > 0.9, "{saliency:?}");
+        // Proof round 11 (chief-call): no renormalised
+        // fabricated peak; honest max clears 0.5.
+        assert!(saliency.max > 0.5, "{saliency:?}");
         let perceptual = api.perceptual_report().unwrap();
         assert!(perceptual.counted > 0, "{perceptual:?}");
         let forensic = api.forensic_report().unwrap();

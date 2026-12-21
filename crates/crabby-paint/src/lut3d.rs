@@ -133,10 +133,13 @@ impl Lut3d {
         for entry in &mut lut.data {
             let input = *entry;
             let out = f(input);
+            // Cap at the parser's magnitude bound so
+            // to_cube_string never emits a value
+            // parse_cube refuses (proof round 11).
             *entry = [
-                finite_or(out[0], input[0]),
-                finite_or(out[1], input[1]),
-                finite_or(out[2], input[2]),
+                finite_or(out[0], input[0]).clamp(-1.0e6, 1.0e6),
+                finite_or(out[1], input[1]).clamp(-1.0e6, 1.0e6),
+                finite_or(out[2], input[2]).clamp(-1.0e6, 1.0e6),
             ];
         }
         lut
@@ -522,9 +525,22 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 if title.is_some() {
                     return Err("duplicate TITLE".into());
                 }
-                let rest = line[head.len()..].trim().trim_matches('"');
+                // Exactly one quoted string: unquoted
+                // titles, doubled quotes and trailing junk
+                // were trim-repaired into a title the file
+                // does not quite say (proof round 11).
+                let rest = line[head.len()..].trim();
+                let inner = rest
+                    .strip_prefix('"')
+                    .and_then(|r| r.strip_suffix('"'))
+                    .filter(|r| !r.contains('"'))
+                    .ok_or("TITLE is not a single quoted string")?;
+                // Title content is external text landing in
+                // the UI: format/control chars strip and
+                // length caps, as proof round 9 pinned.
                 title = Some(
-                    rest.chars()
+                    inner
+                        .chars()
                         .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
                         .take(MAX_LUT_TITLE_CHARS)
                         .collect(),
@@ -577,10 +593,44 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
             "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
                 return Err("1D/input-range LUT stages are not supported".into());
             }
-            // LUT_1D_SIZE and vendor keywords: a 1D-only file
-            // has no 3D size and is refused below; anything
-            // else before the data block is ignored per spec.
-            _ => {}
+            // Vendor keywords before the data block are
+            // ignored per spec, but only keyword-shaped
+            // ones: `NaN 0 0` is a data row that failed to
+            // parse, `GARBAGE !!!` is junk, and a near-miss
+            // of a known keyword (`DOMAIN_MINX`) looks
+            // authoritative while doing nothing — all were
+            // silently dropped (proof round 11).
+            _ => {
+                const KNOWN: [&str; 7] = [
+                    "TITLE",
+                    "LUT_3D_SIZE",
+                    "LUT_1D_SIZE",
+                    "LUT_1D_INPUT_RANGE",
+                    "LUT_3D_INPUT_RANGE",
+                    "DOMAIN_MIN",
+                    "DOMAIN_MAX",
+                ];
+                let upper = head.to_ascii_uppercase();
+                let keyword_shaped = head.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && head
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                let number_like = matches!(upper.as_str(), "NAN" | "INF" | "INFINITY");
+                let near_miss = KNOWN
+                    .iter()
+                    .any(|k| upper.starts_with(k) || k.starts_with(&upper));
+                let args_shaped = parts.all(|t| {
+                    t.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | ':')
+                    })
+                });
+                if !keyword_shaped || number_like || near_miss || !args_shaped {
+                    return Err(format!(
+                        "line {}: unrecognised keyword {head:?}",
+                        lineno + 1
+                    ));
+                }
+            }
         }
     }
     let size = size.ok_or("missing LUT_3D_SIZE")?;

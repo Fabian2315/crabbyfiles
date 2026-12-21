@@ -693,6 +693,12 @@ impl Canvas {
             return None;
         }
         let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255) as u32;
+        if a == 0 {
+            // Averaged alpha rounded to zero: canonical
+            // transparent, never alpha-0 with stored RGB
+            // riding along as a colour (proof round 11).
+            return Some(0);
+        }
         let chan = |v: u64| (((v + sums[0] / 2) / sums[0]).min(255)) as u32;
         Some((a << 24) | (chan(sums[1]) << 16) | (chan(sums[2]) << 8) | chan(sums[3]))
     }

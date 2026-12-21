@@ -303,15 +303,20 @@ impl SsimMap {
     /// Re-validate a (possibly hand-built) map before use.
     pub fn validate(&self) -> bool {
         let (w, h) = (self.width as usize, self.height as usize);
+        // Range and mean-consistency, not just finiteness:
+        // a forged mean=999 / values=[-50] map validated
+        // and to_canvas silently clamped it (proof 11).
         w >= 1
             && h >= 1
             && w.checked_mul(h)
                 .map_or(false, |n| n <= MAX_LEAP19_PIXELS && n == self.values.len())
-            && self.mean.is_finite()
-            && self.luminance.is_finite()
-            && self.contrast.is_finite()
-            && self.structure.is_finite()
-            && self.values.iter().all(|v| v.is_finite())
+            && (-1.0..=1.0).contains(&self.mean)
+            && (-1.0..=1.0).contains(&self.luminance)
+            && (-1.0..=1.0).contains(&self.contrast)
+            && (-1.0..=1.0).contains(&self.structure)
+            && self.values.iter().all(|v| (-1.0..=1.0).contains(v))
+            && (self.values.iter().sum::<f64>() / self.values.len() as f64 - self.mean).abs()
+                <= 1e-6
     }
 
     /// Fraction of pixels whose SSIM is below `threshold`
@@ -2658,18 +2663,52 @@ pub fn quality_verdict(report: &QualityReport19) -> Option<QualityVerdict> {
         && report.changed_fraction.is_finite()
         && report.channel_ssim.iter().all(|v| v.is_finite())
         && report.psnr_db.map_or(true, |v| v.is_finite());
+    // Cross-field consistency (proof round 11): the
+    // fields of an honest report constrain each other —
+    // mae <= max_abs, mae <= 255 * changed_fraction (only
+    // changed pixels contribute error), rmse <= max_abs,
+    // PSNR is infinite exactly when rmse is 0, and the
+    // SSIM-family fields live in their ranges. A forged
+    // report mixing Identical markers with huge errors
+    // previously earned Identical by early return.
+    // Tolerances reflect the producer: errors are
+    // premultiplied per channel, max_abs is rounded, and
+    // a pixel counts as changed only past 0.5, so
+    // unchanged pixels contribute at most 0.5 to mae.
+    let eps = 0.5 + 1e-6;
     if !finite
         || report.mae < 0.0
+        || report.mae > report.max_abs as f64 + eps
+        || report.mae > 255.0 * report.changed_fraction + eps
         || report.rmse < report.mae - 1e-9
+        || report.rmse > report.max_abs as f64 + eps
         || !(-1.0..=1.0).contains(&report.ssim)
+        || report
+            .channel_ssim
+            .iter()
+            .any(|v| !(-1.0..=1.0).contains(v))
         || !(0.0..=1.0).contains(&report.ms_ssim)
+        || report.ms_scales == 0
+        || report.ms_scales > 16
         || report.gmsd < 0.0
+        || report.gmsd > 1.0
+        || !(0.0..=1.0).contains(&report.mean_gms)
         || !(0.0..=1.0).contains(&report.changed_fraction)
         || report.max_abs > 255
+        || (report.rmse == 0.0) != report.psnr_db.is_none()
     {
         return None;
     }
-    if report.changed_fraction == 0.0 && report.max_abs == 0 {
+    if report.changed_fraction == 0.0
+        && report.max_abs == 0
+        && report.mae == 0.0
+        && report.rmse == 0.0
+        && report.ssim == 1.0
+        && report.channel_ssim.iter().all(|&v| v == 1.0)
+        && report.ms_ssim == 1.0
+        && report.gmsd == 0.0
+    {
+        // Identical means every error field agrees.
         return Some(QualityVerdict::Identical);
     }
     let mut band = if report.ssim >= 0.99 {

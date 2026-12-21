@@ -336,6 +336,23 @@ impl BrushPreset {
         let mut p = BrushPreset::default();
         let mut seen_keys: Vec<&str> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
+            // A '#' glued to the name value is not a
+            // comment: the parser truncated `A#B` to `A`
+            // while the sanitiser deletes '#' on encode
+            // (`AB`) — one name, two presets (proof 11).
+            // `name=Ink # comment` stays legal.
+            if let Some((k, v)) = raw.split_once('=') {
+                if k.trim() == "name" {
+                    if let Some(pos) = v.find('#') {
+                        if pos == 0 || !v[..pos].ends_with(char::is_whitespace) {
+                            return Err(format!(
+                                "line {}: '#' in preset name is not a comment here",
+                                i + 1
+                            ));
+                        }
+                    }
+                }
+            }
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -350,6 +367,17 @@ impl BrushPreset {
             // emits; refuse instead of reinterpreting.
             let num = |v: &str| -> Result<f32, String> {
                 parse_canonical_f32(v).ok_or_else(|| format!("line {}: bad number {v:?}", i + 1))
+            };
+            // Values the sanitiser would clamp are refused,
+            // not repaired into a different brush than the
+            // file displays (proof round 11).
+            let ranged = |v: &str, lo: f32, hi: f32| -> Result<f32, String> {
+                let x = num(v)?;
+                if (lo..=hi).contains(&x) {
+                    Ok(x)
+                } else {
+                    Err(format!("line {}: value {v:?} outside {lo}..={hi}", i + 1))
+                }
             };
             // Duplicate known keys refuse instead of silently
             // taking the last value (a preset could display
@@ -391,22 +419,31 @@ impl BrushPreset {
                 ));
             }
             match key {
-                "name" => p.name = value.to_string(),
-                "radius" => p.radius = num(value)?,
-                "hardness" => p.hardness = num(value)?,
-                "opacity" => p.opacity = num(value)?,
-                "spacing" => p.spacing_frac = num(value)?,
-                "size_jitter" => p.size_jitter = num(value)?,
-                "opacity_jitter" => p.opacity_jitter = num(value)?,
-                "hue_jitter" => p.hue_jitter_deg = num(value)?,
-                "scatter" => p.scatter_px = num(value)?,
-                "angle_jitter" => p.angle_jitter_deg = num(value)?,
+                "name" => {
+                    // A name the sanitiser would rewrite
+                    // (empty, over-long, invisible/control
+                    // characters) refuses instead of
+                    // importing under a different name.
+                    if sanitize_preset_name(value) != value {
+                        return Err(format!("line {}: name {value:?} is not sanitised", i + 1));
+                    }
+                    p.name = value.to_string();
+                }
+                "radius" => p.radius = ranged(value, 0.5, MAX_BRUSH_RADIUS)?,
+                "hardness" => p.hardness = ranged(value, 0.0, 1.0)?,
+                "opacity" => p.opacity = ranged(value, 0.0, 1.0)?,
+                "spacing" => p.spacing_frac = ranged(value, 0.02, 2.0)?,
+                "size_jitter" => p.size_jitter = ranged(value, 0.0, 1.0)?,
+                "opacity_jitter" => p.opacity_jitter = ranged(value, 0.0, 1.0)?,
+                "hue_jitter" => p.hue_jitter_deg = ranged(value, 0.0, 180.0)?,
+                "scatter" => p.scatter_px = ranged(value, 0.0, MAX_BRUSH_RADIUS)?,
+                "angle_jitter" => p.angle_jitter_deg = ranged(value, 0.0, 180.0)?,
                 "texture" => {
                     p.texture = TextureKind::from_label(value)
                         .ok_or_else(|| format!("line {}: unknown texture {value:?}", i + 1))?
                 }
-                "texture_scale" => p.texture_scale = num(value)?,
-                "texture_strength" => p.texture_strength = num(value)?,
+                "texture_scale" => p.texture_scale = ranged(value, 1.0, 256.0)?,
+                "texture_strength" => p.texture_strength = ranged(value, 0.0, 1.0)?,
                 "seed" => {
                     p.seed = parse_canonical_u64(value)
                         .ok_or_else(|| format!("line {}: bad seed {value:?}", i + 1))?

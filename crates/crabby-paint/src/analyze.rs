@@ -207,12 +207,24 @@ pub fn equalize_histogram(canvas: &Canvas) -> Option<Canvas> {
         }
     }
     let total: u64 = hist.iter().sum();
+    // Early returns canonicalise alpha-0 like the main
+    // path: cloning verbatim preserved invisible stored
+    // RGB into exports/filters (proof round 11).
+    let canonical_clone = |canvas: &Canvas| Canvas {
+        width: canvas.width,
+        height: canvas.height,
+        pixels: canvas
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect(),
+    };
     if total == 0 {
-        return Some(canvas.clone());
+        return Some(canonical_clone(canvas));
     }
     let cdf_min = hist.iter().find(|&&c| c > 0).copied().unwrap_or(0);
     if cdf_min == total {
-        return Some(canvas.clone()); // single luma value
+        return Some(canonical_clone(canvas)); // single luma value
     }
     let mut lut = [0u8; 256];
     let mut cdf = 0u64;
