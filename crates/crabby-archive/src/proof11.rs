@@ -361,11 +361,23 @@ fn proof11_edit_plan_resulting_shape_judged() {
         ..Default::default()
     };
     for (resulting, total, why) in [
-        (vec![("../evil.txt".to_string(), false, 1)], 1, "unsafe name"),
-        (vec![("CON.txt".to_string(), false, 1)], 1, "windows-hostile"),
+        (
+            vec![("../evil.txt".to_string(), false, 1)],
+            1,
+            "unsafe name",
+        ),
+        (
+            vec![("CON.txt".to_string(), false, 1)],
+            1,
+            "windows-hostile",
+        ),
         (vec![("a.txt".to_string(), false, 999)], 1, "total mismatch"),
         (vec![("d/".to_string(), true, 5)], 5, "dir carrying data"),
-        (vec![("a.txt/".to_string(), false, 1)], 1, "folder-shaped file"),
+        (
+            vec![("a.txt/".to_string(), false, 1)],
+            1,
+            "folder-shaped file",
+        ),
     ] {
         let plan = EditPlan {
             resulting,
@@ -494,7 +506,9 @@ fn proof11_forged_problem_summaries_bounded() {
     // Problem lists are capped where plans are built,
     // but the public structs accept any length: summary
     // joined every problem (10k x 512-char lines).
-    let problems: Vec<String> = (0..10_000).map(|i| format!("problem {i} {}", "x".repeat(400))).collect();
+    let problems: Vec<String> = (0..10_000)
+        .map(|i| format!("problem {i} {}", "x".repeat(400)))
+        .collect();
     let plan = ConvertPlan {
         problems: problems.clone(),
         ..Default::default()
@@ -558,10 +572,19 @@ fn proof11_invisible_format_default_ignorables() {
     // variation selectors proper. A name differing only
     // by one is a visual spoof of the plain name.
     for c in [
-        '\u{180b}', '\u{180c}', '\u{180d}', '\u{180f}', '\u{fe00}', '\u{fe0f}',
+        '\u{180b}',
+        '\u{180c}',
+        '\u{180d}',
+        '\u{180f}',
+        '\u{fe00}',
+        '\u{fe0f}',
         '\u{e0101}',
     ] {
-        assert!(is_invisible_format(c), "U+{:04X} not invisible-format", c as u32);
+        assert!(
+            is_invisible_format(c),
+            "U+{:04X} not invisible-format",
+            c as u32
+        );
         let name = format!("evil{c}.txt");
         assert!(unsafe_entry_name(&name), "{name:?} not unsafe");
         assert!(
@@ -582,10 +605,10 @@ fn proof11_fold_cyrillic_and_latin_ext_b() {
     // letters APFS/NTFS unify with their decomposed
     // spellings.
     let pairs = [
-        ("\u{04d0}.txt", "\u{0410}\u{0306}.txt"), // Ӑ = А + breve
-        ("\u{04d2}.txt", "\u{0410}\u{0308}.txt"), // Ӓ
-        ("\u{0450}.txt", "\u{0435}\u{0300}.txt"), // ѐ = е + grave
-        ("\u{045d}.txt", "\u{0438}\u{0300}.txt"), // ѝ
+        ("\u{04d0}.txt", "\u{0410}\u{0306}.txt"),  // Ӑ = А + breve
+        ("\u{04d2}.txt", "\u{0410}\u{0308}.txt"),  // Ӓ
+        ("\u{0450}.txt", "\u{0435}\u{0300}.txt"),  // ѐ = е + grave
+        ("\u{045d}.txt", "\u{0438}\u{0300}.txt"),  // ѝ
         ("\u{01de}.txt", "A\u{0308}\u{0304}.txt"), // Ǟ
         ("\u{01e0}.txt", "A\u{0304}\u{0307}.txt"), // Ǡ
         ("\u{01e4}.txt", "G\u{0304}.txt"),         // Ǥ
@@ -595,7 +618,7 @@ fn proof11_fold_cyrillic_and_latin_ext_b() {
         ("\u{01f8}.txt", "N\u{0300}.txt"),         // Ǹ
         ("\u{01fa}.txt", "A\u{030a}\u{0301}.txt"), // Ǻ
         ("\u{022a}.txt", "O\u{0308}\u{0304}.txt"), // Ȫ
-        ("\u{023b}.txt", "C\u{0326}.txt"),         // Ȼ
+        ("\u{01ec}.txt", "O\u{0328}\u{0304}.txt"), // Ǭ
     ];
     for (a, b) in pairs {
         assert!(
@@ -617,10 +640,10 @@ fn proof11_fold_combining_singletons() {
     // decompositions: grave/acute tone marks, koronis,
     // and dialytika-tonos fold onto their expansions.
     let pairs = [
-        ("a\u{0340}.txt", "\u{00e0}.txt"),             // a + tone grave = à
-        ("a\u{0341}.txt", "\u{00e1}.txt"),             // a + tone acute = á
-        ("\u{03b1}\u{0343}.txt", "\u{1f00}.txt"),      // α + koronis = ἀ
-        ("a\u{0344}.txt", "a\u{0308}\u{0301}.txt"),    // dialytika tonos
+        ("a\u{0340}.txt", "\u{00e0}.txt"),          // a + tone grave = à
+        ("a\u{0341}.txt", "\u{00e1}.txt"),          // a + tone acute = á
+        ("\u{03b1}\u{0343}.txt", "\u{1f00}.txt"),   // α + koronis = ἀ
+        ("a\u{0344}.txt", "a\u{0308}\u{0301}.txt"), // dialytika tonos
     ];
     for (a, b) in pairs {
         assert!(
@@ -725,7 +748,10 @@ fn proof11_duplicate_dir_spellings_not_collision() {
         "duplicate dir spellings collided: {:?}",
         health.case_collisions
     );
-    assert!(health.is_clean(), "duplicate dir spellings not clean: {health:?}");
+    assert!(
+        health.is_clean(),
+        "duplicate dir spellings not clean: {health:?}"
+    );
     let audit = audit_destinations(&entries);
     assert!(
         audit.is_shape_clean(),
@@ -787,7 +813,10 @@ fn proof11_agent_sensitive_ads_stem() {
         .into_iter()
         .find(|a| a.name == "extract")
         .unwrap();
-    assert!(!extract.allowed, "catalog allowed extract of VS-spelled .env");
+    assert!(
+        !extract.allowed,
+        "catalog allowed extract of VS-spelled .env"
+    );
     assert!(
         api.extract(None, &dir.join("out"), Overwrite::Skip, true, 2)
             .is_err(),
@@ -912,7 +941,12 @@ fn proof11_zip_unix_extra_shape_judged() {
     // singleton with no shape judging: a truncated body
     // (not atime+mtime[+uid+gid]) audited clean while
     // readers split on the timestamps/ids it claims.
-    for body in [&[1u8, 2, 3][..], &[0u8; 5][..], &[0u8; 9][..], &[0u8; 20][..]] {
+    for body in [
+        &[1u8, 2, 3][..],
+        &[0u8; 5][..],
+        &[0u8; 9][..],
+        &[0u8; 20][..],
+    ] {
         let data = manual_zip11("a.txt", &extra11(0x000d, body), 0, b"hi");
         assert!(
             any_non_info(&audit_zip(&data).findings),
@@ -966,10 +1000,14 @@ fn proof11_ar_symbol_table_position_judged() {
     // regular members is a shape linkers split on
     // (index-first readers miss it, walkers honour it).
     let member = ar_member11(b"a.o/", b"\x7fELFdata");
+    // Symbol offset lands on the a.o member header,
+    // past the table member itself.
+    let table_len = 60 + 12; // header + table data
     let mut table_data = 1u32.to_be_bytes().to_vec();
-    table_data.extend_from_slice(&8u32.to_be_bytes());
+    table_data.extend_from_slice(&((8 + table_len) as u32).to_be_bytes());
     table_data.extend_from_slice(b"sym\0");
     let table = ar_member11(b"/", &table_data);
+    assert_eq!(table.len(), table_len);
     let mut clean = b"!<arch>\n".to_vec();
     clean.extend_from_slice(&table);
     clean.extend_from_slice(&member);

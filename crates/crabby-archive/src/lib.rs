@@ -272,8 +272,10 @@ pub fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{00ad}' | '\u{034f}' | '\u{061c}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180e}'
+        | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0100}'..='\u{e01ef}'
         | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}'
         | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
@@ -326,6 +328,30 @@ pub(crate) fn cap_problems(problems: &mut Vec<String>) {
         problems.truncate(MAX_PROBLEMS);
         problems.push(format!("... and {more} more problem(s) (truncated)"));
     }
+}
+
+/// Join a plan problem list for a one-line summary:
+/// bounded however long the (public, forgeable) list
+/// is, with the tail counted, never silently dropped.
+/// An empty list states that the verdict itself is
+/// inconsistent instead of trailing off after a colon.
+pub(crate) fn bounded_problem_summary(problems: &[String]) -> String {
+    if problems.is_empty() {
+        return "inconsistent plan counts (no problem recorded)".into();
+    }
+    const SHOWN: usize = 8;
+    let mut parts: Vec<String> = problems
+        .iter()
+        .take(SHOWN)
+        .map(|p| sanitize_metadata_line(p))
+        .collect();
+    if problems.len() > SHOWN {
+        parts.push(format!(
+            "... and {} more problem(s)",
+            problems.len() - SHOWN
+        ));
+    }
+    parts.join("; ")
 }
 
 /// Cabinet shape facts the listing alone does not show:
@@ -955,10 +981,17 @@ impl EntryView {
             return true;
         }
         let overhead = if self.encryption == Encryption::No {
-            match self.method.as_str() {
-                "Stored" => 0,
-                "Deflate" => 8,
-                _ => 64,
+            // Method spelling is listing-controlled: a
+            // lowercase/padded "stored" folder must not
+            // earn the generic overhead allowance and
+            // hide its payload under it.
+            let method = self.method.trim();
+            if method.eq_ignore_ascii_case("stored") {
+                0
+            } else if method.eq_ignore_ascii_case("deflate") {
+                8
+            } else {
+                64
             }
         } else {
             64
@@ -985,9 +1018,12 @@ impl EntryView {
         })
     }
     pub fn file_name(&self) -> &str {
+        // Backslash is a separator in entry names too: a
+        // `dir\\evil.txt` entry's file name is not its
+        // whole path.
         self.name
-            .trim_end_matches('/')
-            .rsplit('/')
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&self.name)
     }
@@ -1051,7 +1087,28 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
     {
         return LinkEscape::Absolute;
     }
-    let mut depth: i64 = if link_kind == Some("hardlink") {
+    // Control/bidi/format bytes in a stored target are
+    // not a plain path any reader resolves the same
+    // way, and an ADS colon component (`a.txt:evil`)
+    // names a stream of another file on Windows, not
+    // the internal file it spells. Neither is Internal.
+    if target
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format(c))
+        || normalized.split('/').any(|comp| comp.contains(':'))
+    {
+        return LinkEscape::Unknown;
+    }
+    // Kind spelling is listing-controlled: "Hardlink" /
+    // "hard link" must not demote a root-relative
+    // hardlink target to symlink-relative judging.
+    let is_hardlink = link_kind.is_some_and(|kind| {
+        kind.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .eq_ignore_ascii_case("hardlink")
+    });
+    let mut depth: i64 = if is_hardlink {
         0
     } else {
         // Parent depth in destination components: `.`/`..`/
@@ -1063,16 +1120,32 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
             .trim_end_matches(['/', '\\'])
             .rsplit_once(['/', '\\'])
             .map(|(parent, _)| {
-                parent
-                    .split(['/', '\\'])
-                    .filter(|c| {
-                        let t = c.trim_end_matches(['.', ' ']);
-                        !t.is_empty()
-                    })
-                    .count() as i64
+                // Net depth: a `..` component in the
+                // entry's own parent path spends depth
+                // (`a/../b/link` lives at depth 1); an
+                // already-unsafe entry name must not
+                // launder an escaping target.
+                let mut net: i64 = 0;
+                for comp in parent.split(['/', '\\']) {
+                    if comp.is_empty() {
+                        continue;
+                    }
+                    if comp.trim_end_matches(['.', ' ']).is_empty() {
+                        if comp.starts_with("..") {
+                            net -= 1;
+                        }
+                    } else {
+                        net += 1;
+                    }
+                }
+                net
             })
             .unwrap_or(0)
     };
+    if depth < 0 {
+        // The link itself already sits above the root.
+        return LinkEscape::Escapes;
+    }
     for comp in normalized.split('/') {
         // Windows strips trailing dots/spaces per component:
         // `..`, `.. `, `...`, and `.. .` are all traversal
@@ -2392,7 +2465,18 @@ impl ArchiveDoc {
         let shown = methods.len().min(8);
         let mut method_text = methods[..shown]
             .iter()
-            .map(|(m, n)| format!("{} ({n})", sanitize_metadata_line(m)))
+            .map(|(m, n)| {
+                // Method strings are archive-controlled:
+                // a 5000-char method must not flood the
+                // one-line summary eight times over.
+                let label = sanitize_metadata_line(m);
+                let label: String = if label.chars().count() > 64 {
+                    label.chars().take(64).collect::<String>() + "…"
+                } else {
+                    label
+                };
+                format!("{label} ({n})")
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if methods.len() > shown {
@@ -3860,6 +3944,17 @@ impl IntegrityReport {
         if links > 0 {
             s += &format!(", {links} link/special (not tested)");
         }
+        let directories = self
+            .results
+            .iter()
+            .filter(|(_, s)| *s == EntryStatus::Directory)
+            .count();
+        if directories > 0 {
+            s += &format!(
+                ", {directories} director{}",
+                if directories == 1 { "y" } else { "ies" }
+            );
+        }
         s
     }
 }
@@ -4853,13 +4948,15 @@ impl ConvertPlan {
         // internally inconsistent one (counts that do not
         // describe the selection, duplicate indices) is
         // not ready either.
-        let mut sorted = self.indices.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
         self.problems.is_empty()
             && !self.indices.is_empty()
-            && self.files + self.directories == self.indices.len()
-            && sorted.len() == self.indices.len()
+            && self
+                .files
+                .checked_add(self.directories)
+                .is_some_and(|n| n == self.indices.len())
+            // Deduplicated in archive order, as documented:
+            // strictly increasing, never a forged reorder.
+            && self.indices.windows(2).all(|w| w[0] < w[1])
             && self.encrypted <= self.files
             && self.indices.len() <= MAX_CREATE_ITEMS
             && self.total_unpacked <= MAX_CREATE_BYTES
@@ -4883,11 +4980,7 @@ impl ConvertPlan {
         } else {
             format!(
                 "Cannot convert: {}",
-                self.problems
-                    .iter()
-                    .map(|p| sanitize_metadata_line(p))
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                bounded_problem_summary(&self.problems)
             )
         }
     }

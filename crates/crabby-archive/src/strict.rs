@@ -208,6 +208,22 @@ pub fn classify_entry_name(name: &str) -> NameClass {
     NameClass::Safe
 }
 
+/// Name class judged with the entry kind: a directory
+/// entry spelled `a/./` denotes folder `a` unambiguously
+/// (health/create judge it so); the name-only classifier
+/// calls the dot component unsafe because a *file* so
+/// named has an ambiguous destination kind.
+fn classify_for_kind(name: &str, is_dir: bool) -> NameClass {
+    match classify_entry_name(name) {
+        NameClass::Unsafe("name ends in a dot component")
+            if is_dir && !destination_key(name).is_empty() =>
+        {
+            NameClass::Safe
+        }
+        other => other,
+    }
+}
+
 /// The name as Windows effectively sees it: case-folded, with
 /// trailing dots/spaces stripped from every component and
 /// backslashes unified. Two names with the same fold are one
@@ -365,8 +381,21 @@ impl DestinationAudit {
         // is not clean, and neither is one whose totals do
         // not describe a listing or whose duplicate /
         // collision lists contradict a clean verdict.
+        // Truncated findings are unexamined evidence,
+        // overflowed totals describe no listing, and
+        // data-carrying folders / extreme ratios are
+        // not a clean shape however the findings read.
         self.totals.entries > 0
-            && self.totals.files + self.totals.directories == self.totals.entries
+            && self
+                .totals
+                .files
+                .checked_add(self.totals.directories)
+                .is_some_and(|n| n == self.totals.entries)
+            && self.totals.total_unpacked.is_some()
+            && self.totals.total_packed_known.is_some()
+            && self.totals.dirs_with_data == 0
+            && self.totals.extreme_ratio == 0
+            && !self.findings_truncated
             && self.duplicate_names.is_empty()
             && self.collisions.is_empty()
             && self.file_is_parent.is_empty()
@@ -405,7 +434,23 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
             format!("duplicate destination {name:?}: one entry would replace another"),
         );
     }
-    let collisions = find_name_collisions(entries.iter().map(|e| e.name.as_str()));
+    // Spelling variants of one payload-free folder
+    // (`a/` + `a/./`) dedupe like exact duplicate dirs,
+    // as health judges them; a file or differently-cased
+    // folder in the group still collides.
+    let collisions: Vec<CollisionGroup> =
+        find_name_collisions(entries.iter().map(|e| e.name.as_str()))
+            .into_iter()
+            .filter(|group| {
+                let key0 = destination_key(&group.names[0]);
+                !(group.names.iter().all(|name| destination_key(name) == key0)
+                    && group.names.iter().all(|name| {
+                        exact
+                            .get(name.trim_end_matches('/'))
+                            .is_some_and(|(_, all_dirs)| *all_dirs)
+                    }))
+            })
+            .collect();
     for group in &collisions {
         f.refusal(
             "dest.windows-collision",
@@ -450,7 +495,7 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
             ancestor = parent;
         }
     }
-    let mut class_cache: HashMap<&str, NameClass> = HashMap::new();
+    let mut class_cache: HashMap<(&str, bool), NameClass> = HashMap::new();
     for e in entries {
         // Root spellings judged by kind, as listing health
         // does: `.`/`./` as a directory is the payload root
@@ -469,8 +514,8 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
             }
         } else {
             match *class_cache
-                .entry(e.name.as_str())
-                .or_insert_with(|| classify_entry_name(&e.name))
+                .entry((e.name.as_str(), e.is_dir))
+                .or_insert_with(|| classify_for_kind(&e.name, e.is_dir))
             {
                 NameClass::Unsafe(why) => f.refusal(
                     "dest.unsafe-name",
@@ -634,8 +679,13 @@ pub struct CreateAudit {
 impl CreateAudit {
     pub fn is_ready(&self) -> bool {
         // A default/forged audit examined nothing.
-        self.files + self.directories > 0
-            && self.files + self.directories <= crate::MAX_CREATE_ITEMS
+        // Truncated findings are unexamined evidence:
+        // the dropped tail cannot be assumed info-only.
+        !self.findings_truncated
+            && self
+                .files
+                .checked_add(self.directories)
+                .is_some_and(|n| n > 0 && n <= crate::MAX_CREATE_ITEMS)
             && self
                 .total_bytes
                 .is_some_and(|total| total <= crate::MAX_CREATE_BYTES)
@@ -693,7 +743,7 @@ pub fn audit_create_items(items: &[CreateItem]) -> CreateAudit {
         match if root_dir {
             NameClass::Safe
         } else {
-            classify_entry_name(&item.archive_name)
+            classify_for_kind(&item.archive_name, item.is_dir)
         } {
             NameClass::Unsafe(why) => f.refusal(
                 "create.unsafe-name",
@@ -987,6 +1037,20 @@ fn judge_extra_singletons(
                     f.refusal(
                         "zip.extra-malformed",
                         format!("entry {name:?} {where_} Unix UID/GID (0x7855) extra is malformed"),
+                    );
+                }
+            }
+            0x000d => {
+                // Info-ZIP Unix: atime + mtime (8 bytes),
+                // optionally uid + gid (12). Any other
+                // length is a body readers split on.
+                if !matches!(body.len(), 8 | 12) {
+                    f.refusal(
+                        "zip.extra-malformed",
+                        format!(
+                            "entry {name:?} {where_} Unix (0x000d) extra is {} byte(s), not atime+mtime[+uid+gid]",
+                            body.len()
+                        ),
                     );
                 }
             }
@@ -1557,6 +1621,24 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     "zip.kind-mismatch",
                     format!("entry {name:?} stores a regular-file mode but is named like a folder"),
                 ),
+                // Undefined type bits list as special in
+                // the app; standalone they must not audit
+                // clean either. Type 0 (permissions only,
+                // Windows-created) is not a kind claim.
+                t if t != 0
+                    && !matches!(
+                        t,
+                        0o040000 | 0o100000 | 0o120000 | 0o020000 | 0o060000 | 0o010000
+                            | 0o140000
+                    ) =>
+                {
+                    f.warning(
+                        "zip.unknown-mode-type",
+                        format!(
+                            "entry {name:?} stores an undefined Unix mode type ({t:o}); kind is unjudged by readers that ignore it"
+                        ),
+                    )
+                }
                 _ => {}
             }
             if mode & 0o6000 != 0 {
@@ -2330,6 +2412,17 @@ pub(crate) fn parse_pax_pairs(data: &[u8]) -> Result<Vec<(String, String)>, Stri
         // one an extractor may read.
         let value = std::str::from_utf8(value)
             .map_err(|_| format!("pax record at {pos} value is not UTF-8"))?;
+        // C1 controls and bidi/variation format
+        // characters forge/repaint lines exactly as the
+        // ASCII controls refused above.
+        if value
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || crate::is_invisible_format(c))
+        {
+            return Err(format!(
+                "pax record at {pos} value contains control/format characters"
+            ));
+        }
         // Duplicate keys are a checker/extractor split: one
         // reader takes the first path=, another the last.
         // Sparse 0.0 legitimately repeats offset/numbytes
@@ -2656,6 +2749,49 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 }
             }
         }
+        // Owner name fields and device numbers: control/
+        // bidi/non-UTF-8 uname/gname repaint every
+        // surface that shows them, and devmajor/devminor
+        // on a non-device entry are forged identity
+        // fields readers split on. ustar-only fields;
+        // the GNU sparse header reuses the region.
+        if block[257..263].starts_with(b"ustar") && typeflag != b'S' {
+            for (field, what) in [
+                (&block[265..297], "user name"),
+                (&block[297..329], "group name"),
+            ] {
+                let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+                let raw = &field[..end];
+                let judged = match std::str::from_utf8(raw) {
+                    Ok(text) => text
+                        .chars()
+                        .any(|c| c.is_control() || crate::is_invisible_format(c)),
+                    Err(_) => true,
+                };
+                if judged {
+                    f.warning(
+                        "tar.bad-owner-field",
+                        format!(
+                            "header at {pos} {what} field is not plain UTF-8 text; readers decode/show it differently"
+                        ),
+                    );
+                }
+            }
+            if !matches!(typeflag, b'3' | b'4') {
+                for (field, what) in [
+                    (&block[329..337], "devmajor"),
+                    (&block[337..345], "devminor"),
+                ] {
+                    let blank = field.iter().all(|&b| b == 0 || b == b' ');
+                    if !blank && tar_octal(field).is_none_or(|v| v != 0) {
+                        f.warning(
+                            "tar.dev-fields",
+                            format!("header at {pos} carries a {what} value on a non-device entry"),
+                        );
+                    }
+                }
+            }
+        }
         match typeflag {
             b'x' | b'g' => match parse_pax_records(body) {
                 Ok(records) => {
@@ -2725,6 +2861,32 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                                 "tar.sparse-major",
                                 format!(
                                     "GNU.sparse.major {major:?} is not a sparse format version readers implement"
+                                ),
+                            );
+                        }
+                    }
+                    // Identity overrides: non-numeric uid/gid
+                    // and a non-UTF-8 hdrcharset (readers
+                    // split on how path bytes decode) are
+                    // forged overrides, not metadata.
+                    for key in ["uid", "gid", "SCHILY.devmajor", "SCHILY.devminor"] {
+                        if let Some(value) = records.get(key) {
+                            if pax_u64(value).is_none() {
+                                f.refusal(
+                                    "tar.pax-bad-id",
+                                    format!("pax {key} override {value:?} is not a number"),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(charset) = records.get("hdrcharset") {
+                        if !charset.eq_ignore_ascii_case("UTF-8")
+                            && !charset.eq_ignore_ascii_case("UTF8")
+                        {
+                            f.warning(
+                                "tar.pax-hdrcharset",
+                                format!(
+                                    "pax hdrcharset {charset:?} is not UTF-8; readers split on how header bytes decode"
                                 ),
                             );
                         }
@@ -3234,6 +3396,19 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             "gzip.reserved-flags",
             format!("reserved flag bits set ({flags:#04x})"),
         );
+    }
+    // XFL is defined only as 0 (none), 2 (maximum), and
+    // 4 (fastest); OS ids are assigned 0-18 plus 255
+    // (unknown). Other values are shapes readers split
+    // on and a fingerprint channel in a clean header.
+    if !matches!(data[8], 0 | 2 | 4) {
+        f.warning(
+            "gzip.header-field",
+            format!("undefined XFL value {}", data[8]),
+        );
+    }
+    if (19..=254).contains(&data[9]) {
+        f.warning("gzip.header-field", format!("unassigned OS id {}", data[9]));
     }
     let mut pos = 10usize;
     // BGZF `BC` subfield BSIZE claims, judged once the
@@ -3816,6 +3991,13 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             // one archive: linkers split on which index
             // counts.
             let symbol_table = raw_name != "//";
+            if symbol_table && audit.members_walked > 1 {
+                f.warning(
+                    "ar.symbol-table-late",
+                    "symbol table is not the first member; linkers split on whether the index counts"
+                        .into(),
+                );
+            }
             if symbol_table
                 && tables_seen
                     .iter()
@@ -4708,6 +4890,17 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
         };
         audit.entries_walked += 1;
         aggregate = aggregate.and_then(|acc| acc.checked_add(filesize));
+        // rdevmajor/rdevminor name the device a device
+        // node refers to; on any other kind they are
+        // forged identity fields.
+        if !matches!(mode & 0o170000, 0o020000 | 0o060000)
+            && (field(9).unwrap_or(0) != 0 || field(10).unwrap_or(0) != 0)
+        {
+            f.warning(
+                "cpio.rdev-fields",
+                format!("entry {name:?} carries rdev fields on a non-device entry"),
+            );
+        }
         if header.starts_with(b"070701") && check != 0 {
             f.warning(
                 "cpio.check-field",
@@ -5048,11 +5241,21 @@ impl StrictAudit {
             ""
         };
         let kind = crate::sanitize_metadata_line(self.kind);
+        let kind = if kind.trim().is_empty() {
+            "archive".to_string()
+        } else {
+            kind
+        };
         if self.findings.is_empty() {
             format!("{kind}: no findings in the structure examined{examined}{capped}{truncated}")
         } else {
+            let info = self
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Info)
+                .count();
             format!(
-                "{kind}: {} refusal(s), {} warning(s){examined}{capped}{truncated}",
+                "{kind}: {} refusal(s), {} warning(s), {info} info finding(s){examined}{capped}{truncated}",
                 self.refusals(),
                 self.warnings()
             )
