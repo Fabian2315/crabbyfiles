@@ -232,17 +232,27 @@ impl Palette {
             // purely numeric token is a would-be fourth
             // channel, not a name (proof round 11).
             for tok in parts {
-                if tok.len() == 7
+                // Any hex-looking token is a second colour
+                // specification, not a name: only the exact
+                // agreeing #RRGGBB spelling is tolerated
+                // (proof round 13: #F00 / #FF0000FF posed as
+                // names while contradicting the triple).
+                if tok.len() > 1
                     && tok.starts_with('#')
                     && tok[1..].chars().all(|c| c.is_ascii_hexdigit())
                 {
-                    let hex = u32::from_str_radix(&tok[1..], 16).unwrap_or(0);
-                    if hex != (chan[0] << 16) | (chan[1] << 8) | chan[2] {
+                    let agrees = tok.len() == 7
+                        && u32::from_str_radix(&tok[1..], 16).unwrap_or(0)
+                            == (chan[0] << 16) | (chan[1] << 8) | chan[2];
+                    if !agrees {
                         return Err(format!(
                             "line {line_no}: hex {tok:?} contradicts the RGB triple"
                         ));
                     }
-                } else if tok.parse::<i64>().is_ok() {
+                } else if is_numeric_token(tok) {
+                    // Floats, exponents, signed and overflowing
+                    // integers are would-be fourth channels too,
+                    // not names (proof round 13).
                     return Err(format!(
                         "line {line_no}: unexpected numeric token {tok:?} after RGB triple"
                     ));
@@ -259,6 +269,20 @@ impl Palette {
         }
         Ok(Palette { name, colors })
     }
+}
+
+/// A token that reads as a number (integer, float,
+/// exponent, signed, or overflowing) rather than a name.
+fn is_numeric_token(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') => {}
+        _ => return false,
+    }
+    tok.chars().any(|c| c.is_ascii_digit())
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
 }
 
 /// Strip control characters/newlines and cap length, so a

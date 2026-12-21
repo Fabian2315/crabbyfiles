@@ -2699,6 +2699,19 @@ pub fn quality_verdict(report: &QualityReport19) -> Option<QualityVerdict> {
     {
         return None;
     }
+    // Perfect similarity markers cannot coexist with
+    // material error (proof round 13: SSIM/MS-SSIM/GMS
+    // all perfect with mae=rmse=max_abs=255 earned
+    // Excellent). Near-perfect honest reports have
+    // markers strictly below 1 or near-zero error.
+    let perfect_markers = report.ssim == 1.0
+        && report.channel_ssim.iter().all(|&v| v == 1.0)
+        && report.ms_ssim == 1.0
+        && report.gmsd == 0.0
+        && report.mean_gms == 1.0;
+    if perfect_markers && (report.mae > eps || report.rmse > eps || report.max_abs > 1) {
+        return None;
+    }
     if report.changed_fraction == 0.0
         && report.max_abs == 0
         && report.mae == 0.0

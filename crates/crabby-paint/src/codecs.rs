@@ -1002,7 +1002,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     // where the colour type requires/allows it, ordering
     // rules for the colour chunks honoured.
     let mut seen_plte = false;
+    let mut plte_entries = 0usize;
     let mut seen_idat = false;
+    let mut idat_bytes = 0usize;
     let mut idat_ended = false;
     for _ in 0..MAX_PNG_CHUNKS {
         if pos + 8 > bytes.len() {
@@ -1049,7 +1051,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         }
         if matches!(
             kind,
-            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"iCCP" | b"eXIf" | b"PLTE"
+            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"iCCP" | b"eXIf" | b"PLTE" | b"tRNS"
         ) {
             if seen_singletons.contains(&kind) {
                 return Err(format!("PNG has a duplicate {name} chunk"));
@@ -1072,6 +1074,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 return Err("PNG palette image has no PLTE chunk".into());
             }
             seen_idat = true;
+            idat_bytes += len;
         } else if seen_idat {
             idat_ended = true;
         }
@@ -1092,6 +1095,25 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     return Err("PNG PLTE length is invalid for the bit depth".into());
                 }
                 seen_plte = true;
+                plte_entries = entries;
+            }
+            b"tRNS" => {
+                // Transparency chunk rules (proof round 13):
+                // forbidden on alpha types, fixed length on
+                // grey/RGB, bounded by the palette on type 3,
+                // and it precedes IDAT.
+                if seen_idat {
+                    return Err("PNG tRNS chunk after IDAT".into());
+                }
+                let ok = match meta.color_type {
+                    0 => len == 2,
+                    2 => len == 6,
+                    3 => seen_plte && len >= 1 && len <= plte_entries,
+                    _ => false,
+                };
+                if !ok {
+                    return Err("PNG tRNS chunk is invalid for the colour type".into());
+                }
             }
             b"IDAT" => {}
             b"IHDR" => {
@@ -1144,6 +1166,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 meta.gamma = Some(raw as f32 / 100_000.0);
             }
             b"sRGB" if len == 1 => {
+                if seen_singletons.contains(&b"iCCP".as_slice()) {
+                    return Err("PNG has both sRGB and iCCP chunks".into());
+                }
                 if data[0] > 3 {
                     return Err("PNG sRGB rendering intent is outside 0..=3".into());
                 }
@@ -1187,6 +1212,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 ));
             }
             b"iCCP" => {
+                if seen_singletons.contains(&b"sRGB".as_slice()) {
+                    return Err("PNG has both sRGB and iCCP chunks".into());
+                }
                 // Malformed framing is an error, never a
                 // silently dropped profile (proof 11):
                 // keyword NUL, compression method 0, and a
@@ -1259,8 +1287,10 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if !seen_ihdr {
                     return Err("PNG has no IHDR".into());
                 }
-                if !seen_idat {
-                    return Err("PNG has no IDAT chunk".into());
+                if !seen_idat || idat_bytes == 0 {
+                    // An empty IDAT carries no image data a
+                    // decoder could render (proof round 13).
+                    return Err("PNG has no IDAT image data".into());
                 }
                 if len != 0 {
                     return Err("PNG IEND chunk is not empty".into());

@@ -1171,10 +1171,22 @@ pub fn estimate_illuminant(canvas: &Canvas, method: ConstancyMethod) -> Option<[
                     if canvas.pixels[i] >> 24 < 128 {
                         continue;
                     }
-                    let dx = channels01(canvas.pixels[i + 1]);
-                    let dx0 = channels01(canvas.pixels[i - 1]);
-                    let dy = channels01(canvas.pixels[i + w]);
-                    let dy0 = channels01(canvas.pixels[i - w]);
+                    // Near-transparent neighbours carry no
+                    // visible colour: their stored RGB must
+                    // not drive the derivative (proof 13:
+                    // alpha-1 red neighbours invented an
+                    // illuminant on a black canvas).
+                    let visible = |px: u32| {
+                        if px >> 24 < 128 {
+                            [0.0; 3]
+                        } else {
+                            channels01(px)
+                        }
+                    };
+                    let dx = visible(canvas.pixels[i + 1]);
+                    let dx0 = visible(canvas.pixels[i - 1]);
+                    let dy = visible(canvas.pixels[i + w]);
+                    let dy0 = visible(canvas.pixels[i - w]);
                     for c in 0..3 {
                         let gx = (dx[c] - dx0[c]) as f64;
                         let gy = (dy[c] - dy0[c]) as f64;
@@ -1482,24 +1494,30 @@ pub fn glaze_reflectance(
             out[c] = rg * (-2.0 * k * thickness).exp();
             continue;
         }
-        let a = 1.0 + k / s;
+        // f64 and b*coth(b*s*t) as one quantity: for a
+        // pure scatterer (k=0) b=0 and the old f32 form
+        // collapsed b*coth to 0, jumping any positive
+        // thickness to white. The limit b->0 is
+        // 1/(s*t) (proof round 13).
+        let (k64, s64, rg64, t64) = (k as f64, s as f64, rg as f64, thickness as f64);
+        let a = 1.0 + k64 / s64;
         let b = (a * a - 1.0).max(0.0).sqrt();
-        let bsx = b * s * thickness;
-        // coth, guarded against overflow for opaque layers.
-        let coth = if bsx > 20.0 {
-            1.0
-        } else if bsx < 1e-6 {
-            1.0 / bsx.max(1e-12)
+        let x = b * s64 * t64;
+        let b_coth = if x > 20.0 {
+            b
+        } else if x < 1.0e-3 {
+            // b*coth(x) = 1/(s*t) * (1 + x^2/3 - ...)
+            (1.0 / (s64 * t64)) * (1.0 + x * x / 3.0)
         } else {
-            let e = (2.0 * bsx).exp();
-            (e + 1.0) / (e - 1.0)
+            let e = (2.0 * x).exp();
+            b * (e + 1.0) / (e - 1.0)
         };
-        let numerator = 1.0 - rg * (a - b * coth);
-        let denominator = a - rg + b * coth;
+        let numerator = 1.0 - rg64 * (a - b_coth);
+        let denominator = a - rg64 + b_coth;
         out[c] = if denominator.abs() < 1e-12 {
             reflectance_from_ks(k, s)
         } else {
-            (numerator / denominator).clamp(0.0, 1.0)
+            (numerator / denominator).clamp(0.0, 1.0) as f32
         };
     }
     out.iter().all(|v| v.is_finite()).then_some(out)

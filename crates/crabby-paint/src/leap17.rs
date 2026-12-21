@@ -727,12 +727,16 @@ fn descriptor_ok(d: &KeypointDescriptor) -> bool {
     }
     let mut norm2 = 0.0f64;
     for &v in &d.values {
-        if !v.is_finite() || v.abs() > 1.0 {
+        // Histogram descriptors are non-negative and
+        // (after normalise-clip-renormalise) near unit
+        // norm; an all-zero flat-patch descriptor matched
+        // itself at distance 0 (proof round 13).
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
             return false;
         }
         norm2 += v as f64 * v as f64;
     }
-    norm2 <= 1.02
+    (0.25..=1.02).contains(&norm2)
 }
 
 /// Compute SIFT-like descriptors for keypoints on a canvas.
@@ -3199,7 +3203,9 @@ mod tests {
             keypoint: good,
             values,
         };
-        let valid = forged(vec![0.0; DESCRIPTOR_DIM]);
+        let mut unit_values = vec![0.0; DESCRIPTOR_DIM];
+        unit_values[0] = 1.0;
+        let valid = forged(unit_values);
         assert!(descriptor_distance(&forged(vec![1.0; DESCRIPTOR_DIM]), &valid).is_none());
         assert!(descriptor_distance(&forged(vec![0.0; 64]), &valid).is_none());
         let mut nan_values = vec![0.0; DESCRIPTOR_DIM];

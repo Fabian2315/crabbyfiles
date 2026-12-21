@@ -45,6 +45,11 @@ pub const MAX_LEAP20_PIXELS: usize = 4_194_304;
 /// Work budget: checked products of cost factors must stay
 /// under this bound.
 pub const MAX_LEAP20_WORK: usize = 536_870_912;
+/// Largest SGM disparity volume (pixels x disparities).
+/// Cost + aggregate + per-pass previous volumes are three
+/// live u32 volumes, so the work cap alone allowed
+/// ~1.3 GiB of allocation (proof round 13).
+pub const MAX_SGM_VOLUME_ENTRIES: usize = 33_554_432;
 /// Largest stereo disparity searched (pixels).
 pub const MAX_DISPARITY: u32 = 256;
 /// Largest census window radius (7x7 window, 48-bit signature).
@@ -528,6 +533,12 @@ pub fn sgm_disparity(left: &Canvas, right: &Canvas, spec: &StereoSpec) -> Option
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     // pixels x disparities x (4 SGM paths + cost volume).
     if !work_ok(&[w * h, disparities, 5]) {
         return None;
@@ -554,6 +565,12 @@ pub fn stereo_consistency_check(
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     if !work_ok(&[w * h, disparities, 10]) {
         return None;
     }
@@ -2578,6 +2595,11 @@ impl DbscanResult {
 
     /// Size of each cluster, in label order.
     pub fn cluster_sizes(&self) -> Vec<usize> {
+        // Forged cluster counts must not allocate/panic
+        // (proof round 13: clusters = usize::MAX).
+        if !self.validate() {
+            return Vec::new();
+        }
         let mut sizes = vec![0usize; self.clusters];
         for &label in &self.labels {
             if label >= 0 && (label as usize) < self.clusters {

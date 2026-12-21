@@ -847,6 +847,34 @@ impl DlaResult {
             }
             seen[a as usize] = true;
         }
+        // Age-order realizability (proof round 13): each
+        // particle after the seed stuck to an existing
+        // cluster, so it must touch a strictly earlier
+        // age. Connectivity alone allowed a forged order
+        // where age 1 teleported far from the seed and
+        // later ages filled the gap.
+        for (idx, &a) in self.age.iter().enumerate() {
+            if a <= 0 {
+                continue;
+            }
+            let (x, y) = (idx % w, idx / w);
+            let touches_earlier = [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ]
+            .iter()
+            .any(|&(nx, ny)| {
+                nx < w && ny < h && self.age[ny * w + nx] >= 0 && self.age[ny * w + nx] < a
+            });
+            if !touches_earlier {
+                return false;
+            }
+        }
+        if self.particle_count > 1 && self.steps_used == 0 {
+            return false;
+        }
         let (count, rg, max_r) = dla_radii(&self.age, w, self.seed_x, self.seed_y);
         if count != self.particle_count
             || (rg - self.radius_of_gyration).abs() > 1e-6 + 1e-9 * rg
@@ -1414,19 +1442,34 @@ mod tests {
         assert!(dla_dimension_estimate(&result).is_none());
     }
 
-    /// Synthetic result from an occupancy predicate; ages in
-    /// scan order with the seed forced to age 0.
+    /// Synthetic result from an occupancy predicate; ages
+    /// in breadth-first order from the seed so the growth
+    /// order is realizable (proof round 13 validate).
     fn synthetic_dla(seed: (u32, u32), occupied: impl Fn(u32, u32) -> bool) -> DlaResult {
         let (width, height) = (101u32, 101u32);
         let w = width as usize;
         let mut age = vec![-1i64; w * height as usize];
         age[seed.1 as usize * w + seed.0 as usize] = 0;
+        let mut queue = vec![seed];
         let mut next_age = 1i64;
-        for y in 0..height {
-            for x in 0..width {
-                if (x, y) != seed && occupied(x, y) {
-                    age[y as usize * w + x as usize] = next_age;
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (x, y) = queue[head];
+            head += 1;
+            for (nx, ny) in [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ] {
+                if nx < width
+                    && ny < height
+                    && age[ny as usize * w + nx as usize] == -1
+                    && occupied(nx, ny)
+                {
+                    age[ny as usize * w + nx as usize] = next_age;
                     next_age += 1;
+                    queue.push((nx, ny));
                 }
             }
         }
@@ -1440,7 +1483,7 @@ mod tests {
             seed_y: seed.1,
             radius_of_gyration: rg,
             max_radius: max_r,
-            steps_used: 0,
+            steps_used: count as u64,
         }
     }
 
