@@ -999,7 +999,11 @@ pub fn to_nfkd(text: &str) -> String {
 }
 
 pub fn is_normalized(text: &str, form: NormForm) -> bool {
-    normalize(text, form) == text
+    // Over the cap normalize() returns its input unchanged,
+    // so every over-cap string claimed to be normalized in
+    // every form. Fail closed (proof14).
+    text.chars().take(MAX_LEAP15_CHARS + 1).count() <= MAX_LEAP15_CHARS
+        && normalize(text, form) == text
 }
 
 /// Canonically equivalent (same NFD) within the bounded table.
@@ -3198,7 +3202,11 @@ impl BkTree {
 
 /// All strings obtained by deleting up to `depth` chars from
 /// `word` (including `word` itself at depth 0), deduplicated
-/// and sorted. Capped: depth clamped to 3, results to 4,096.
+/// and sorted. Capped: depth clamped to 3, results to 8,192
+/// (enough for every word/query the delete index accepts at
+/// depth 3: a 35-char query has 7,176 variants; the old 4,096
+/// cap silently dropped variants and broke the index's
+/// no-false-negatives guarantee, proof14).
 /// Words over 64 chars return only themselves: generating
 /// thousands of near-copies of a huge word was an unbounded
 /// allocation, and the indexes reject words over
@@ -3219,12 +3227,12 @@ pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
                 let variant: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
                 if seen.insert(variant.clone()) {
                     next.push(variant);
-                    if seen.len() >= 4_096 {
+                    if seen.len() >= 8_192 {
                         break;
                     }
                 }
             }
-            if seen.len() >= 4_096 {
+            if seen.len() >= 8_192 {
                 break;
             }
         }
@@ -3291,7 +3299,7 @@ impl DeleteIndex {
             let mut term = 1usize;
             for k in 1..=max_depth {
                 term = term * (n + 1 - k) / k;
-                estimate = estimate.saturating_add(term).min(4_096);
+                estimate = estimate.saturating_add(term).min(8_192);
             }
             if entries.saturating_add(estimate) > MAX_INDEX_ENTRIES {
                 stats.skipped_over_cap += 1;
@@ -4077,5 +4085,26 @@ mod tests {
             .is_err());
         let ok = ac.replace_all("aaa", &["b"]).unwrap();
         assert_eq!(ok.output, "bbb");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_delete_index_radius3_no_false_negative() {
+        let word = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        let (index, stats) = DeleteIndex::build([word], 3);
+        assert_eq!(stats.inserted, 1);
+        let report = index.search("abcdefghijklmnopqrstuvwxyzABC", 3);
+        assert_eq!(report.total, 1, "hits {:?}", report.hits);
+        assert_eq!(report.hits[0].distance, 3);
+    }
+    #[test]
+    fn proof14_is_normalized_over_cap_fails_closed() {
+        let text = "e\u{301}".repeat(600_000);
+        assert!(!is_normalized(&text, NormForm::Nfc));
+        let text = "a".repeat(MAX_LEAP15_CHARS + 1);
+        assert!(!is_normalized(&text, NormForm::Nfc));
     }
 }

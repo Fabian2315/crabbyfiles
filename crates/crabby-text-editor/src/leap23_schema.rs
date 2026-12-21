@@ -718,13 +718,13 @@ pub fn check_schema(schema: &JsonValue) -> Vec<SchemaIssue> {
         }
         // Queue subschemas (never following $ref: tree is finite):
         // object-of-schemas, single-schema, then combinators.
-        for k in "properties patternProperties $defs definitions dependentSchemas items contains propertyNames not if then else additionalProperties allOf anyOf oneOf".split_whitespace() {
+        for k in "properties patternProperties $defs definitions dependentSchemas items contains propertyNames not if then else additionalProperties allOf anyOf oneOf prefixItems".split_whitespace() {
             match k {
                 "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
                     get(k).and_then(as_obj).into_iter().flatten()
                         .for_each(|(name, sub)| queue.push((sub, sub_path(&segs, k, name))));
                 }
-                "allOf" | "anyOf" | "oneOf" => {
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
                     get(k).and_then(as_arr).into_iter().flatten().enumerate()
                         .for_each(|(i, sub)| queue.push((sub, sub_path(&segs, k, &i.to_string()))));
                 }
@@ -1465,5 +1465,16 @@ mod tests {
         let schema = infer_schema(&samples("5;; 1e999")).unwrap();
         assert!(schema.get("maximum").is_none(), "{schema:?}");
         assert!(validate(&schema, &j("1e999")).unwrap().valid);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_check_schema_inspects_prefix_items() {
+        let schema = crate::leap17::parse_json(r#"{"prefixItems":[{"type":"bogus"},42]}"#).unwrap();
+        let issues = check_schema(&schema);
+        assert!(issues.len() >= 2, "issues {issues:?}");
     }
 }

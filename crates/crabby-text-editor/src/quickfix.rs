@@ -454,12 +454,17 @@ impl QuickfixList {
                         }
                     }
                 } else if let Some(end_line) = item.end_line {
-                    // Span end inside the removed lines: clamp
-                    // to the last replacement line instead of
-                    // pointing into shifted text.
-                    if removed > 0 && end_line >= start_line && end_line < end {
+                    if end_line >= end {
+                        // Span starts before the edit but ends
+                        // below it: the end moves with the
+                        // text below (proof14).
+                        item.end_line = Some(shift(end_line));
+                    } else if removed > 0 && end_line >= start_line {
+                        // Span end inside the removed lines:
+                        // clamp to the last replacement line
+                        // instead of pointing into shifted text.
                         item.end_line = Some(if inserted > 0 {
-                            start_line + inserted - 1
+                            start_line.saturating_add(inserted - 1)
                         } else {
                             start_line.saturating_sub(1)
                         });
@@ -1256,5 +1261,30 @@ ValueError: bad
             report.unparsed_lines >= 1,
             "dropped header counted: {report:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_edit_shifts_span_end_below_edit() {
+        let item = QuickfixItem {
+            path: "a.rs".into(),
+            line: 1,
+            col: 1,
+            end_line: Some(10),
+            end_col: Some(1),
+            severity: Severity::Error,
+            message: "m".into(),
+            source: None,
+            code: None,
+        };
+        let mut list = QuickfixList::from_items("t", vec![item]);
+        // Insert 2 lines at line 5, inside the span: the end
+        // must move with the text below the edit.
+        list.apply_edit("a.rs", 5, 0, 2);
+        assert_eq!(list.items()[0].line, 1);
+        assert_eq!(list.items()[0].end_line, Some(12));
     }
 }

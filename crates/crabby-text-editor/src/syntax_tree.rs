@@ -937,11 +937,17 @@ impl Tree {
         let mut after: Vec<Node> = Vec::new();
         let mut damaged_start: Option<usize> = None;
         for child in &self.root.children {
-            if child.end <= edit.start {
+            // A child touching the edit boundary is not reused:
+            // deleting the separator in "a b" -> "ab" left two
+            // identifier leaves where a full parse has one, and
+            // losslessness could not detect the wrong shape
+            // (proof14). Boundary neighbours reparse with the
+            // damaged region; interior children still reuse.
+            if child.end < edit.start {
                 reused_nodes += child.node_count();
                 reused_bytes += child.len();
                 children.push(child.clone());
-            } else if child.start >= edit.old_end {
+            } else if child.start > edit.old_end {
                 let mut shifted = child.clone();
                 shifted.shift(delta);
                 reused_nodes += shifted.node_count();
@@ -1420,5 +1426,38 @@ mod tests {
         assert!(format!("{node:?}").len() < 100_000);
         drop(cloned);
         drop(node);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_edit_boundary_tokens_merge() {
+        let tree = parse("a b").unwrap();
+        let (tree, _) = tree
+            .apply_edit(
+                Edit {
+                    start: 1,
+                    old_end: 2,
+                    new_end: 1,
+                },
+                "ab",
+            )
+            .unwrap();
+        assert_eq!(tree.leaves(), parse("ab").unwrap().leaves());
+        // Deleting a separator between numbers merges too.
+        let tree = parse("1 2").unwrap();
+        let (tree, _) = tree
+            .apply_edit(
+                Edit {
+                    start: 1,
+                    old_end: 2,
+                    new_end: 1,
+                },
+                "12",
+            )
+            .unwrap();
+        assert_eq!(tree.leaves(), parse("12").unwrap().leaves());
     }
 }

@@ -1293,6 +1293,23 @@ impl Document {
         &self.text[s..e]
     }
 
+    /// Count cap and aggregate byte cap for a snapshot
+    /// stack: snapshots are full-text clones, so 200 of
+    /// them on a 32MiB document retained ~6.4GiB. Oldest
+    /// snapshots drop first; at least the newest always
+    /// stays, so one undo step survives even for a huge
+    /// document. Shared by every path that pushes a
+    /// snapshot — apply_formatted_text pushed manually and
+    /// bypassed the byte cap (proof14).
+    fn prune_snapshots(stack: &mut Vec<Snapshot>) {
+        while stack.len() > 200
+            || (stack.len() > 1
+                && stack.iter().map(|s| s.text.len()).sum::<usize>() > MAX_UNDO_SNAPSHOT_BYTES)
+        {
+            stack.remove(0);
+        }
+    }
+
     fn snapshot(&mut self, kind: EditKind) {
         if !(kind == EditKind::Typing && self.last_edit == EditKind::Typing) {
             self.undo.push(Snapshot {
@@ -1300,18 +1317,7 @@ impl Document {
                 cursor: self.cursor,
                 anchor: self.anchor,
             });
-            // Count cap and aggregate byte cap: snapshots are
-            // full-text clones, so 200 of them on a 32MiB
-            // document retained ~6.4GiB. Oldest snapshots drop
-            // first; at least the newest always stays, so one
-            // undo step survives even for a huge document.
-            while self.undo.len() > 200
-                || (self.undo.len() > 1
-                    && self.undo.iter().map(|s| s.text.len()).sum::<usize>()
-                        > MAX_UNDO_SNAPSHOT_BYTES)
-            {
-                self.undo.remove(0);
-            }
+            Self::prune_snapshots(&mut self.undo);
         }
         self.redo.clear();
         self.last_edit = kind;
@@ -2148,6 +2154,24 @@ impl Document {
         case_sensitive: bool,
         whole_word: bool,
     ) -> usize {
+        // Expansion cap first, counted before building
+        // anything: matches x replacement was unbounded
+        // (1M matches x 1MiB replacement built ~1TiB), while
+        // regex replace-all already caps total expansion at
+        // 16 MiB (proof14). Refusing returns 0 and changes
+        // nothing; the signature cannot distinguish that
+        // from "no matches" (chief-call).
+        let mut matches = 0usize;
+        self.scan_matches(query, case_sensitive, whole_word, &mut |_| {
+            matches += 1;
+        });
+        if matches == 0
+            || matches
+                .checked_mul(replacement.len())
+                .is_none_or(|expansion| expansion > 16 * 1_048_576)
+        {
+            return 0;
+        }
         // Single forward pass building the output: replacing
         // range-by-range would memmove the tail per match,
         // O(matches x doc). Capacity is only the old length:
@@ -2481,9 +2505,7 @@ impl Document {
             cursor: self.cursor,
             anchor: self.anchor,
         });
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
-        }
+        Self::prune_snapshots(&mut self.undo);
         self.redo.clear();
         self.break_coalesce();
         self.cursor = clamp_boundary(&self.text, cursor);
@@ -3688,5 +3710,32 @@ mod tests {
         assert_eq!(editor.doc().text, "");
         editor.doc_mut().insert("x");
         assert_eq!(editor.doc().text, "x");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_formatted_text_respects_undo_byte_cap() {
+        let a = "a".repeat(17 * 1024 * 1024);
+        let b = "b".repeat(17 * 1024 * 1024);
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), a.clone());
+        for text in [b.clone(), a.clone(), b.clone(), a.clone(), b] {
+            assert!(doc.apply_formatted_text(text, 0, 0));
+        }
+        let retained: usize = doc.undo.iter().map(|s| s.text.len()).sum();
+        assert!(
+            retained <= MAX_UNDO_SNAPSHOT_BYTES,
+            "retained {retained} undo bytes"
+        );
+    }
+    #[test]
+    fn proof14_replace_all_expansion_cap_refuses_whole() {
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), "a".repeat(20_000));
+        let replacement = "x".repeat(1024);
+        assert_eq!(doc.replace_all("a", &replacement, true, false), 0);
+        assert_eq!(doc.text.len(), 20_000);
+        assert!(doc.text.starts_with('a'));
     }
 }

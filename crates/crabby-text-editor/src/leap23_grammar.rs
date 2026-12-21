@@ -1097,7 +1097,13 @@ impl Grammar {
             }
             cnf.push(pr(&lhs, p.1[i..].to_vec()));
         }
-        grammar_from(s0, cnf)
+        let cnf = grammar_from(s0, cnf)?;
+        // Pruning a non-generating start emptied the grammar;
+        // returning Ok with zero productions (which itself
+        // fails validate()) was false-ready (proof14). The
+        // epsilon-start case keeps S0 -> epsilon and passes.
+        cnf.validate()?;
+        Ok(cnf)
     }
     /// CYK membership + one tree (CNF names); `Ok(None)` = rejection.
     pub fn parse_cyk(&self, toks: &[String]) -> Result<Option<ParseTree>> {
@@ -1532,5 +1538,15 @@ mod tests {
         let gr = g("S ::= 'a' ;");
         let r = gr.parse_earley_capped(&toks(&["a"]), usize::MAX).unwrap();
         assert!(r.0 && r.2 >= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_to_cnf_non_generating_start_refused() {
+        let g = Grammar::parse_bnf("S ::= S 'a' ;").unwrap();
+        assert!(g.to_cnf().is_err());
     }
 }

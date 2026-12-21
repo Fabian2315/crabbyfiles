@@ -2229,6 +2229,10 @@ pub fn language_id(language: Language) -> &'static str {
 /// `file://` URI for a path (relative paths resolve against the
 /// current directory). Non-ASCII and reserved bytes are
 /// percent-encoded; Windows drive paths become `file:///C:/...`.
+/// On Unix a backslash is a filename character and a colon is
+/// ordinary, so both percent-encode instead of being rewritten
+/// into a different path; non-UTF-8 names encode byte-wise
+/// rather than lossy-replacing (proof14).
 pub fn uri_for_path(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -2237,16 +2241,34 @@ pub fn uri_for_path(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let raw = absolute.to_string_lossy().replace('\\', "/");
+    #[cfg(unix)]
+    let raw: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        absolute.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let raw: Vec<u8> = absolute.to_string_lossy().replace('\\', "/").into_bytes();
     let mut uri = String::from("file://");
-    if !raw.starts_with('/') {
+    if !raw.starts_with(b"/") {
         uri.push('/');
     }
-    for byte in raw.bytes() {
+    for (i, &byte) in raw.iter().enumerate() {
+        // A drive colon (C:) stays literal so the URI is the
+        // canonical file:///C:/... form; any other colon
+        // encodes, so a Unix /c:/tmp cannot be mistaken for
+        // a drive path on the way back.
+        let drive_colon = byte == b':'
+            && i == 2
+            && raw[0] == b'/'
+            && raw[1].is_ascii_alphabetic()
+            && cfg!(not(unix));
+        let drive_colon = drive_colon
+            || (byte == b':' && i == 1 && raw[0].is_ascii_alphabetic() && cfg!(not(unix)));
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'.' | b'_' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
                 uri.push(byte as char)
             }
+            b':' if drive_colon => uri.push(':'),
             _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -2266,12 +2288,19 @@ pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
     } else {
         return None;
     };
+    // A literal /C:/ prefix is a Windows drive URI; an
+    // encoded /c%3A/ is a Unix path whose first component
+    // contains a colon. Decide on the encoded form, before
+    // decoding erases the distinction (proof14).
+    let drive_uri =
+        rest.len() > 2 && rest.as_bytes()[1].is_ascii_alphabetic() && rest.as_bytes()[2] == b':';
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
+        if raw[i] == b'%' {
+            // A bare/truncated % is malformed, not literal.
+            let hex = std::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
             bytes.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -2279,16 +2308,18 @@ pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    let mut path = String::from_utf8(bytes).ok()?;
-    // file:///C:/... -> C:/... on Windows-style URIs.
-    if path.len() > 2
-        && path.as_bytes()[0] == b'/'
-        && path.as_bytes()[2] == b':'
-        && path.as_bytes()[1].is_ascii_alphabetic()
-    {
-        path.remove(0);
+    if drive_uri && bytes.first() == Some(&b'/') {
+        bytes.remove(0);
     }
-    Some(PathBuf::from(path))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8(bytes).ok()?))
+    }
 }
 
 // ----------------------------------------------------------------- client
@@ -6085,5 +6116,28 @@ mod proof_tests {
             "{shown:?}"
         );
         assert_eq!(sanitize_multiline("a\u{e0080}b\nc", 100), "a b\nc");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof14_file_uri_roundtrips_unix_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        for path in [
+            PathBuf::from("/tmp/a\\b"),
+            PathBuf::from("/c:/tmp"),
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.txt")),
+        ] {
+            let uri = uri_for_path(&path);
+            assert_eq!(path_for_uri(&uri), Some(path), "uri {uri}");
+        }
+        // A literal Windows drive URI still strips the slash.
+        assert_eq!(
+            path_for_uri("file:///C:/Users/u/a%20b.rs"),
+            Some(PathBuf::from("C:/Users/u/a b.rs"))
+        );
     }
 }

@@ -767,6 +767,11 @@ impl Cidr {
             return Err(err("bad cidr prefix"));
         }
         let prefix: u32 = prefix_text.parse().map_err(|_| err("bad cidr prefix"))?;
+        // Validate before the u8 cast: /256 wrapped to /0 and
+        // /384 to /128, both passing validation (proof14).
+        if prefix > addr.bits() {
+            return Err(err("cidr prefix longer than address"));
+        }
         let cidr = Cidr {
             addr,
             prefix: prefix as u8,
@@ -861,7 +866,11 @@ impl Cidr {
             return Err(err("split would produce too many subnets"));
         }
         let base = self.network()?.to_u128();
-        let step = 1u128 << (self.addr.bits() - new_prefix as u32);
+        // ::/0 split at /0 has 128 host bits; 1 << 128
+        // panicked/wrapped. Count is 1 there, so step 0.
+        let step = 1u128
+            .checked_shl(self.addr.bits() - new_prefix as u32)
+            .unwrap_or(0);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let addr = base
@@ -1752,6 +1761,12 @@ pub fn parse_http_message(bytes: &[u8]) -> Res<(HttpMessage, usize)> {
     if !transfer_encodings.is_empty() && !chunked {
         return Err(err("unsupported transfer-encoding"));
     }
+    if chunked && transfer_encodings.len() > 1 {
+        // Codings before the final chunked (gzip, chunked)
+        // are not decoded here; presenting the still-coded
+        // bytes as the body was false-ready (proof14).
+        return Err(err("unsupported transfer-encoding before chunked"));
+    }
     if chunked && !content_lengths.is_empty() {
         return Err(err(
             "content-length with chunked encoding refused (smuggling risk)",
@@ -1766,6 +1781,11 @@ pub fn parse_http_message(bytes: &[u8]) -> Res<(HttpMessage, usize)> {
     if no_body_status {
         if content_lengths.first().copied().unwrap_or(0) > 0 {
             return Err(err("bodyless http status carries content-length"));
+        }
+        if chunked {
+            // Leaving the chunks unconsumed hands them to the
+            // next-message parser (smuggling shape, proof14).
+            return Err(err("bodyless http status carries chunked body"));
         }
         body = Vec::new();
     } else if chunked {
@@ -1832,6 +1852,19 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
     if message.headers.len() > MAX_HTTP_HEADERS || message.trailers.len() > MAX_HTTP_HEADERS {
         return Err(err("too many http headers"));
     }
+    let bodyless = matches!(
+        &message.kind,
+        HttpKind::Response { status, .. }
+            if (100..200).contains(status) || *status == 204 || *status == 304
+    );
+    if bodyless && (!message.body.is_empty() || !message.trailers.is_empty()) {
+        return Err(err("bodyless http status carries a body"));
+    }
+    for (name, value) in &message.trailers {
+        if !is_token(name) || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(err("bad http trailer"));
+        }
+    }
     check_len(message.body.len(), MAX_LEAP19_BYTES, "http body")?;
     let mut out = String::new();
     match &message.kind {
@@ -1880,17 +1913,43 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         }
         push_capped(&mut out, &format!("{name}: {value}\r\n"))?;
     }
-    push_capped(
-        &mut out,
-        &format!("Content-Length: {}\r\n\r\n", message.body.len()),
-    )?;
+    // Trailers only exist in chunked framing: silently
+    // dropping them under Content-Length lost data on
+    // round-trip (proof14), so their presence selects
+    // chunked framing and they are emitted after the
+    // terminating chunk.
+    let chunked = !message.trailers.is_empty();
+    if chunked {
+        push_capped(&mut out, "Transfer-Encoding: chunked\r\n\r\n")?;
+    } else {
+        push_capped(
+            &mut out,
+            &format!("Content-Length: {}\r\n\r\n", message.body.len()),
+        )?;
+    }
     let mut bytes = out.into_bytes();
     if bytes.len().checked_add(message.body.len()).is_none()
         || bytes.len() + message.body.len() > MAX_LEAP19_OUTPUT
     {
         return Err(err("http output exceeds cap"));
     }
-    bytes.extend_from_slice(&message.body);
+    if chunked {
+        if !message.body.is_empty() {
+            bytes.extend_from_slice(format!("{:x}\r\n", message.body.len()).as_bytes());
+            bytes.extend_from_slice(&message.body);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(b"0\r\n");
+        for (name, value) in &message.trailers {
+            bytes.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+            if bytes.len() > MAX_LEAP19_OUTPUT {
+                return Err(err("http output exceeds cap"));
+            }
+        }
+        bytes.extend_from_slice(b"\r\n");
+    } else {
+        bytes.extend_from_slice(&message.body);
+    }
     Ok(bytes)
 }
 
@@ -4454,5 +4513,60 @@ mod tests {
         // Forged wide array: node cap charged on push.
         let wide = CborValue::Array(vec![CborValue::Null; MAX_CBOR_NODES + 1]);
         assert!(cbor_encode(&wide).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_cidr_prefix_never_wraps_through_u8() {
+        assert!(Cidr::parse("10.0.0.0/256").is_err());
+        assert!(Cidr::parse("::1/384").is_err());
+        assert!(Cidr::parse("10.0.0.0/33").is_err());
+        let pieces = Cidr::parse("::/0").unwrap().split(0).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].prefix, 0);
+    }
+    #[test]
+    fn proof14_http_transfer_coding_and_trailers_honest() {
+        // Non-chunked codings before chunked are not decoded,
+        // so they must be refused, not presented as body.
+        assert!(parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Trailers must not vanish on serialize.
+        let (msg, _) = parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-Sum: abc\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(msg.trailers.len(), 1);
+        let out = serialize_http_message(&msg).unwrap();
+        let (again, _) = parse_http_message(&out).unwrap();
+        assert_eq!(again.body, msg.body);
+        assert_eq!(again.trailers, msg.trailers);
+        // A bodyless status with chunked framing is refused,
+        // not left for the next-message parser.
+        assert!(parse_http_message(
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Forged bodyless status carrying a body refuses.
+        let forged = HttpMessage {
+            kind: HttpKind::Response {
+                version: (1, 1),
+                status: 204,
+                reason: "No Content".into(),
+            },
+            headers: Vec::new(),
+            body: b"x".to_vec(),
+            trailers: Vec::new(),
+        };
+        assert!(serialize_http_message(&forged).is_err());
     }
 }

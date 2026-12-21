@@ -3119,8 +3119,11 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, String> {
         days_of_month: [false; 32],
         months: [false; 13],
         days_of_week: [false; 7],
-        dom_restricted: fields[2] != "*" && fields[2] != "?",
-        dow_restricted: fields[4] != "*" && fields[4] != "?",
+        // Vixie star flag: a field starting with '*' (*/1,
+        // */2) is unrestricted for the dom/dow OR rule, even
+        // though its value set is a step subset (proof14).
+        dom_restricted: !fields[2].starts_with('*') && fields[2] != "?",
+        dow_restricted: !fields[4].starts_with('*') && fields[4] != "?",
     };
     expr.minutes.copy_from_slice(&minutes[..60]);
     expr.hours.copy_from_slice(&hours[..24]);
@@ -4228,5 +4231,22 @@ mod tests {
             preview: String::new(),
         };
         assert_eq!(group.duplicated_lines(), usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_cron_star_step_dom_is_unrestricted() {
+        // 2026-12-21 is a Monday, 2026-12-22 a Tuesday (UTC).
+        let monday = 1_797_811_200;
+        let tuesday = 1_797_897_600;
+        let expr = parse_cron("0 0 */1 * 1").unwrap();
+        assert!(expr.matches(monday));
+        assert!(!expr.matches(tuesday));
+        // A genuinely restricted dom still ORs with dow.
+        let expr = parse_cron("0 0 1-31 * 1").unwrap();
+        assert!(expr.matches(tuesday));
     }
 }

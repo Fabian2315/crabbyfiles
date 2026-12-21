@@ -1053,6 +1053,32 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
             continue;
         }
 
+        // Case operators double with their own spelling:
+        // guu / gUU / g~~ are linewise. Without this the
+        // second key fell through to Undo / toggle-char /
+        // unsupported (proof14).
+        if let Some((pending_op, op_count, reg)) = operator.take() {
+            let spelling = match pending_op {
+                Operator::LowerCase => Some('u'),
+                Operator::UpperCase => Some('U'),
+                Operator::ToggleCase => Some('~'),
+                _ => None,
+            };
+            if spelling == Some(c) {
+                let n = op_count
+                    .saturating_mul(take_count(&mut count))
+                    .min(MAX_COUNT);
+                plan.actions.push(PlannedAction::Operate {
+                    operator: pending_op,
+                    target: Target::Line { to_line_end: false },
+                    count: n,
+                    register: reg,
+                });
+                continue;
+            }
+            operator = Some((pending_op, op_count, reg));
+        }
+
         // Operators.
         if let Some(op) = operator_for(c) {
             if mode == VimMode::Visual || mode == VimMode::VisualLine {
@@ -2515,5 +2541,36 @@ mod proof11_tests {
         );
         let report = analyze_bindings(&[binding(d(), "delete")]);
         assert!(report.is_clean());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_vim_case_operator_linewise_doubling() {
+        for (input, op) in [
+            ("guu", Operator::LowerCase),
+            ("gUU", Operator::UpperCase),
+            ("g~~", Operator::ToggleCase),
+        ] {
+            let plan = plan_vim(input, VimMode::Normal).unwrap();
+            assert!(plan.complete, "{input}: {plan:?}");
+            assert_eq!(
+                plan.actions,
+                vec![PlannedAction::Operate {
+                    operator: op,
+                    target: Target::Line { to_line_end: false },
+                    count: 1,
+                    register: None,
+                }],
+                "{input}"
+            );
+        }
+        let plan = plan_vim("2guu", VimMode::Normal).unwrap();
+        assert!(matches!(
+            plan.actions[0],
+            PlannedAction::Operate { count: 2, .. }
+        ));
     }
 }
