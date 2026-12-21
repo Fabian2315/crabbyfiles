@@ -107,9 +107,10 @@ impl Animation {
     /// Info-panel / chip summary, e.g. "WebP \u{b7} 12 frames \u{b7} 1.2 s \u{b7} loops forever".
     pub fn summary(&self) -> String {
         format!(
-            "{} \u{b7} {} frames \u{b7} {:.1} s \u{b7} {}",
+            "{} \u{b7} {} frame{} \u{b7} {:.1} s \u{b7} {}",
             self.kind.label(),
             self.frames.len(),
+            if self.frames.len() == 1 { "" } else { "s" },
             self.pass_duration_ms() as f64 / 1000.0,
             self.loop_label()
         )
@@ -872,7 +873,7 @@ impl Player {
     pub fn new(anim: Animation) -> Self {
         // A zero loop count plays zero times: finished from
         // the start, not "play once".
-        let zero_plays = anim.loop_count == Some(0);
+        let zero_plays = anim.loop_count == Some(0) || anim.frames.is_empty();
         Self {
             anim,
             frame: 0,
@@ -907,8 +908,9 @@ impl Player {
         self.frame = 0;
         self.passes_done = 0;
         self.carry_ms = 0;
-        // Zero loops plays zero times even on restart.
-        let zero_plays = self.anim.loop_count == Some(0);
+        // Zero loops (or no frames) plays zero times even
+        // on restart.
+        let zero_plays = self.anim.loop_count == Some(0) || self.anim.frames.is_empty();
         self.finished = zero_plays;
         self.playing = !zero_plays;
     }
@@ -922,7 +924,8 @@ impl Player {
             return 0;
         }
         self.playing = false;
-        self.finished = false;
+        // Stepping must not resurrect a zero-loop animation.
+        self.finished = self.anim.loop_count == Some(0);
         self.carry_ms = 0;
         // i64 math: frame/n as i32 truncates for huge values.
         let cur = self.frame.min(n - 1) as i64;
@@ -935,6 +938,21 @@ impl Player {
     /// Large elapsed values skip whole passes arithmetically
     /// instead of iterating frame by frame.
     pub fn advance(&mut self, elapsed_ms: u64) -> bool {
+        if self.anim.frames.is_empty() {
+            let changed = !self.finished || self.playing;
+            self.finished = true;
+            self.playing = false;
+            return changed;
+        }
+        // Forged passes_done at/past the total: finish now,
+        // do not play a whole extra pass first.
+        if let Some(total) = self.anim.loop_count.filter(|&n| n > 0) {
+            if self.passes_done >= total && !self.finished {
+                self.finished = true;
+                self.playing = false;
+                return true;
+            }
+        }
         if self.anim.loop_count == Some(0) && !self.finished {
             self.finished = true;
             self.playing = false;
@@ -951,8 +969,8 @@ impl Player {
             // delay * loops; it never finished before.
             if self.anim.frames.len() == 1 {
                 if let Some(loops) = self.anim.loop_count.filter(|&n| n > 0) {
-                    let total =
-                        (self.anim.frames[0].delay_ms.max(1) as u64).saturating_mul(loops as u64);
+                    let total = (self.anim.frames[0].effective_delay_ms() as u64)
+                        .saturating_mul(loops as u64);
                     self.carry_ms = self.carry_ms.saturating_add(elapsed_ms);
                     if self.carry_ms >= total {
                         self.passes_done = loops;

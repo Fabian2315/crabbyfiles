@@ -119,7 +119,11 @@ fn consistent(img: &Image) -> bool {
 pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) -> Image {
     // A non-finite kernel/bias produced a black image
     // reported as a successful filter.
-    if !consistent(img) || !bias.is_finite() || kernel.iter().flatten().any(|v| !v.is_finite()) {
+    if !consistent(img)
+        || !bias.is_finite()
+        || (divisor != 0.0 && !divisor.is_finite())
+        || kernel.iter().flatten().any(|v| !v.is_finite())
+    {
         return Image::new(0, 0, Vec::new());
     }
     let sum: f32 = kernel.iter().flatten().sum();

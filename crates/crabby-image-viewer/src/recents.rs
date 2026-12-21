@@ -91,6 +91,10 @@ impl Recents {
                         '\\' => out.push_str("\\\\"),
                         '\n' => out.push_str("\\n"),
                         '\r' => out.push_str("\\r"),
+                        // Raw control bytes (NUL, ESC, tab)
+                        // in the file are log/terminal
+                        // injection; \xNN round-trips them.
+                        c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
                         c => out.push(c),
                     }
                 }
@@ -109,6 +113,9 @@ impl Recents {
     }
 
     pub fn from_text(text: &str) -> Self {
+        if text.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+            return Self::default();
+        }
         let mut r = Recents::default();
         for line in text.lines() {
             // No trimming and no comment skipping beyond the

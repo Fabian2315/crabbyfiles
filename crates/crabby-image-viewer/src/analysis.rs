@@ -157,6 +157,7 @@ pub fn hamming(a: u64, b: u64) -> u32 {
 /// perceptual-hash rules of thumb, labelled as estimates.
 pub fn similarity_label(distance: u32) -> &'static str {
     match distance {
+        65.. => "unknown",
         0 => "identical hash",
         1..=5 => "near-duplicate",
         6..=10 => "very similar",
@@ -181,6 +182,19 @@ pub fn duplicate_groups_checked(
             "{} pairs exceeds the 5000-pair duplicate-grouping cap",
             ids_hashes.len()
         ));
+    }
+    if max_distance > 64 {
+        return Err(format!(
+            "max_distance {max_distance} exceeds the 64-bit hash width"
+        ));
+    }
+    // One id with two hashes is conflicting input, not a
+    // first-wins coin flip.
+    let mut by_id: HashMap<u64, u64> = HashMap::new();
+    for &(id, hash) in ids_hashes {
+        if by_id.insert(id, hash).is_some_and(|prev| prev != hash) {
+            return Err(format!("duplicate id {id} with conflicting hashes"));
+        }
     }
     Ok(duplicate_groups(ids_hashes, max_distance))
 }
@@ -233,7 +247,9 @@ pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec
 }
 
 pub fn sharpness_label(sharpness: f32) -> &'static str {
-    if !sharpness.is_finite() || sharpness < 0.02 {
+    if !sharpness.is_finite() || !(0.0..=1.0).contains(&sharpness) {
+        "unknown"
+    } else if sharpness < 0.02 {
         "soft / flat"
     } else if sharpness < 0.10 {
         "moderate detail"
@@ -245,7 +261,10 @@ pub fn sharpness_label(sharpness: f32) -> &'static str {
 }
 
 pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) -> &'static str {
-    if !mean_luma.is_finite() || !clipped_black.is_finite() || !clipped_white.is_finite() {
+    if !(0.0..=255.0).contains(&mean_luma)
+        || !(0.0..=1.0).contains(&clipped_black)
+        || !(0.0..=1.0).contains(&clipped_white)
+    {
         // NaN comparisons are all false: NaN exposure
         // fell through to "balanced".
         "unknown"
@@ -426,13 +445,25 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
 impl ImageAnalysis {
     /// One-line accessible summary (Info panel / AT label).
     pub fn summary(&self) -> String {
-        if self.orientation == "empty" {
+        // Forged fields (pub struct) must not reach the
+        // panel/agent verbatim: geometry and orientation
+        // are derived from the dimensions, fractions are
+        // range-checked.
+        if self.width == 0 || self.height == 0 {
             return "No image to analyse".to_string();
         }
-        if self.transparent_fraction >= 1.0 {
+        let orientation = if self.width > self.height {
+            "landscape"
+        } else if self.height > self.width {
+            "portrait"
+        } else {
+            "square"
+        };
+        let megapixels = self.width as f64 * self.height as f64 / 1_000_000.0;
+        if self.transparent_fraction >= 1.0 && self.transparent_fraction.is_finite() {
             return format!(
                 "{} {}x{} ({:.1} MP), fully transparent",
-                self.orientation, self.width, self.height, self.megapixels
+                orientation, self.width, self.height, megapixels
             );
         }
         let palette = self
@@ -447,14 +478,19 @@ impl ImageAnalysis {
         } else {
             format!(", palette {palette}")
         };
+        let mean_luma = if self.mean_luma.is_finite() {
+            self.mean_luma
+        } else {
+            0.0
+        };
         format!(
             "{} {}x{} ({:.1} MP), {}, mean luma {:.0}, {}{}",
-            self.orientation,
+            orientation,
             self.width,
             self.height,
-            self.megapixels,
+            megapixels,
             sharpness_label(self.sharpness),
-            self.mean_luma,
+            mean_luma,
             exposure_label(self.mean_luma, self.clipped_black, self.clipped_white),
             palette
         )

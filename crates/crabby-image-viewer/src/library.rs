@@ -134,14 +134,17 @@ impl PhotoQuery {
         if self.favorites_only && !photo.favorite {
             return false;
         }
-        if photo.rating < self.min_rating.min(5) {
+        // A query past the 5-star scale matches nothing;
+        // clamping it matched every 5-star photo. A forged
+        // rating past the scale is not a 5-star photo.
+        if self.min_rating > 5 || photo.rating > 5 || photo.rating < self.min_rating {
             return false;
         }
         if let Some(tag) = &self.tag {
             if !photo
                 .tags
                 .iter()
-                .any(|t| t.to_lowercase() == tag.to_lowercase())
+                .any(|t| t.trim().to_lowercase() == tag.trim().to_lowercase())
             {
                 return false;
             }
@@ -325,7 +328,7 @@ impl PhotoLibrary {
     /// curation can never serialize into an unloadable sidecar.
     pub fn add_tag(&mut self, id: u64, tag: &str) -> bool {
         let tag = tag.trim();
-        if tag.is_empty() || tag.chars().count() > 128 {
+        if tag.is_empty() || tag.chars().count() > 128 || tag.chars().any(|c| c.is_control()) {
             return false;
         }
         match self.get_mut(id) {
@@ -333,7 +336,7 @@ impl PhotoLibrary {
                 if p.tags.len() >= MAX_PHOTO_TAGS
                     || p.tags
                         .iter()
-                        .any(|t| t.to_lowercase() == tag.to_lowercase())
+                        .any(|t| t.trim().to_lowercase() == tag.trim().to_lowercase())
                 {
                     return false;
                 }
@@ -469,6 +472,7 @@ impl PhotoLibrary {
             for tag in &p.tags {
                 let tag = tag.trim();
                 if tag.is_empty()
+                    || tag.chars().any(|c| c.is_control())
                     || tag.chars().count() > 128
                     || written_tags >= MAX_PHOTO_TAGS
                     || !seen_tags.insert(tag.to_lowercase())
@@ -502,6 +506,7 @@ impl PhotoLibrary {
         for album in self.user_albums.iter().take(MAX_LIBRARY_ALBUMS) {
             let name = album.name.trim();
             if name.is_empty()
+                || name.chars().any(|c| c.is_control())
                 || name.chars().count() > 128
                 || !seen_albums.insert(name.to_lowercase())
             {
@@ -836,16 +841,47 @@ impl PhotoLibrary {
         {
             return true;
         }
-        self.photos.iter().any(|p| {
-            let folder = p
+        // Folder albums: the qualified name used when
+        // basenames collide (`Coast (/a/Coast)`) is taken
+        // exactly like the bare basename.
+        let mut folders: std::collections::BTreeMap<PathBuf, ()> = Default::default();
+        for p in &self.photos {
+            let parent = p
                 .path
                 .parent()
-                .and_then(|d| d.file_name())
-                .map(|n| n.to_string_lossy().into_owned());
-            if folder.is_some_and(|f| f.to_lowercase() == name.to_lowercase()) {
+                .map(|d| normalized_path(d))
+                .unwrap_or_else(|| PathBuf::from("Library"));
+            folders.entry(parent).or_default();
+        }
+        let mut basename_counts: HashMap<String, usize> = HashMap::new();
+        for parent in folders.keys() {
+            let base = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Library".to_string());
+            *basename_counts.entry(base).or_default() += 1;
+        }
+        for parent in folders.keys() {
+            let base = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Library".to_string());
+            let qualified = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
+                format!("{base} ({})", parent.display())
+            } else {
+                base.clone()
+            };
+            if base.to_lowercase() == name.to_lowercase()
+                || qualified.to_lowercase() == name.to_lowercase()
+            {
                 return true;
             }
-            if p.taken_secs != 0 {
+        }
+        // Month albums exist only for dated photos; a
+        // pre-1970 photo is Undated, so its civil month
+        // name is not reserved.
+        self.photos.iter().any(|p| {
+            if p.taken_secs > 0 {
                 let (year, month) = year_month(p.taken_secs);
                 if format!("{} {}", month_name(month), year).to_lowercase() == name.to_lowercase() {
                     return true;
@@ -861,6 +897,7 @@ impl PhotoLibrary {
         let name = name.trim();
         let reserved = self.album_name_reserved(name);
         if name.is_empty()
+            || name.chars().any(|c| c.is_control())
             || reserved
             || name.chars().count() > 128
             || self.user_albums.len() >= MAX_LIBRARY_ALBUMS
@@ -927,18 +964,27 @@ impl PhotoLibrary {
 
     /// Tag cloud: (tag, count), most-used first.
     pub fn tags(&self) -> Vec<(String, usize)> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        // First-seen casing is the display tag; empty or
+        // control-laden forged tags are not cloud entries.
+        let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut seen: HashSet<(u64, String)> = HashSet::new();
         for p in &self.photos {
             for tag in &p.tags {
+                let tag = tag.trim();
+                if tag.is_empty() || tag.chars().any(|c| c.is_control()) {
+                    continue;
+                }
                 let key = tag.to_lowercase();
                 if seen.insert((p.id, key.clone())) {
-                    *counts.entry(key).or_default() += 1;
+                    counts.entry(key).or_insert_with(|| (tag.to_string(), 0)).1 += 1;
                 }
             }
         }
-        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut out: Vec<(String, usize)> = counts.into_values().collect();
+        out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
         out
     }
 
@@ -1092,15 +1138,22 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                     "1" => true,
                     _ => return Err("library sidecar: bad favorite flag".into()),
                 };
-                let rating: u8 = fields[3]
-                    .parse()
-                    .ok()
-                    .filter(|r| *r <= 5)
-                    .ok_or("library sidecar: bad rating")?;
+                // Canonical single digit: `+5`/`05` are not
+                // what the writer emits.
+                let rating: u8 = match fields[3].as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    "4" => 4,
+                    "5" => 5,
+                    _ => return Err("library sidecar: bad rating".into()),
+                };
                 let mut seen_tags: std::collections::HashSet<String> = Default::default();
                 for tag in &fields[4..] {
                     if tag.trim() != tag.as_str()
                         || tag.is_empty()
+                        || tag.chars().any(|c| c.is_control())
                         || tag.chars().count() > 128
                         || !seen_tags.insert(tag.to_lowercase())
                     {
@@ -1121,6 +1174,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 let name = &fields[1];
                 if name.trim() != name.as_str()
                     || name.is_empty()
+                    || name.chars().any(|c| c.is_control())
                     || name.chars().count() > 128
                     || !seen_albums.insert(name.to_lowercase())
                 {
@@ -1152,7 +1206,9 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
 /// (year, month 1..=12) in UTC from Unix seconds, via the
 /// civil-from-days algorithm (no date crate).
 pub fn year_month(secs: i64) -> (i64, u32) {
-    let days = secs.div_euclid(86_400);
+    // i128 intermediates: extreme timestamps overflowed
+    // the i64 civil-from-days arithmetic.
+    let days = (secs as i128).div_euclid(86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1162,7 +1218,7 @@ pub fn year_month(secs: i64) -> (i64, u32) {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32)
+    (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32)
 }
 
 pub fn month_name(month: u32) -> &'static str {
