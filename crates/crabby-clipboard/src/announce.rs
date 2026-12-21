@@ -83,7 +83,39 @@ impl ShellSurface {
 /// What happened, in surface-neutral terms. Entry-carrying
 /// variants hold the entry so sensitivity is re-detected at
 /// render time, never trusted from a caller-supplied flag.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: caller strings (titles, labels,
+/// error messages) and entry payloads must never ride a
+/// `{:?}` into logs. Variant name and counts only.
+impl std::fmt::Debug for AnnounceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            AnnounceEvent::Copied { .. } => "Copied",
+            AnnounceEvent::Pasted { .. } => "Pasted",
+            AnnounceEvent::Pinned { .. } => "Pinned",
+            AnnounceEvent::Unpinned { .. } => "Unpinned",
+            AnnounceEvent::Deleted { .. } => "Deleted",
+            AnnounceEvent::ClearedUnpinned { .. } => "ClearedUnpinned",
+            AnnounceEvent::ClearedSensitive { .. } => "ClearedSensitive",
+            AnnounceEvent::SearchResults { .. } => "SearchResults",
+            AnnounceEvent::TransformApplied { .. } => "TransformApplied",
+            AnnounceEvent::Exported { .. } => "Exported",
+            AnnounceEvent::Imported { .. } => "Imported",
+            AnnounceEvent::SettingToggled { .. } => "SettingToggled",
+            AnnounceEvent::WidgetUpdated { .. } => "WidgetUpdated",
+            AnnounceEvent::Locked => "Locked",
+            AnnounceEvent::Unlocked => "Unlocked",
+            AnnounceEvent::SignInFailed { .. } => "SignInFailed",
+            AnnounceEvent::WindowFocused { .. } => "WindowFocused",
+            AnnounceEvent::WindowClosed { .. } => "WindowClosed",
+            AnnounceEvent::Error { .. } => "Error",
+        };
+        f.debug_struct("AnnounceEvent")
+            .field("variant", &name)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum AnnounceEvent {
     Copied {
         entry: Option<Entry>,
@@ -418,13 +450,38 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
     sanitize_spoken(&text, MAX_ANNOUNCE_CHARS)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for TimedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedEvent")
+            .field("at_ms", &self.at_ms)
+            .field("event", &self.event)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct TimedEvent {
     pub at_ms: i64,
     pub event: AnnounceEvent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PlannedAnnouncement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedAnnouncement")
+            .field("speak_at_ms", &self.speak_at_ms)
+            .field("priority", &self.priority)
+            .field("text_bytes", &self.text.len())
+            .field("covers", &self.covers)
+            .field("involves_sensitive", &self.involves_sensitive)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct PlannedAnnouncement {
     pub speak_at_ms: i64,
     pub priority: Priority,

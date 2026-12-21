@@ -328,7 +328,21 @@ impl Default for AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action_bytes", &self.action.len())
+            .field("detail_bytes", &self.detail.len())
+            .field("ok", &self.ok)
+            .field("undo_note_bytes", &self.undo_note.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -337,7 +351,20 @@ pub struct AuditEntry {
     pub undo_note: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("reason_bytes", &self.reason.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -1117,6 +1144,22 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent has read-only access".into());
+        }
+        // Length first: no sensitivity scan (or oracle)
+        // for text too large to store at all.
+        if text.len() > crate::model::MAX_ENTRY_BYTES {
+            self.log(
+                now,
+                "add",
+                "refused: entry too large".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "refused: entry is {} bytes; the limit is {}",
+                text.len(),
+                crate::model::MAX_ENTRY_BYTES
+            ));
         }
         if looks_sensitive(text) {
             self.log(

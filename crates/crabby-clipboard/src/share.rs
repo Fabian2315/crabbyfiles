@@ -202,7 +202,18 @@ pub struct RedactionSpan {
 }
 
 /// Result of a redaction pass.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for RedactionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionReport")
+            .field("text_bytes", &self.text.len())
+            .field("spans", &self.spans.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct RedactionReport {
     pub text: String,
     pub spans: Vec<RedactionSpan>,
@@ -1156,7 +1167,21 @@ impl TargetCaps {
 
 /// The negotiated payload plus why: rejected alternatives
 /// and fidelity notes are reported, not hidden.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for NegotiatedPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NegotiatedPayload")
+            .field("format", &self.format)
+            .field("body_bytes", &self.body.len())
+            .field("truncated", &self.truncated)
+            .field("notes", &self.notes.len())
+            .field("rejected", &self.rejected.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct NegotiatedPayload {
     pub format: ShareFormat,
     pub body: String,

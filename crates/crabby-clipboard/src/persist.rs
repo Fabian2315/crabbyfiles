@@ -185,12 +185,33 @@ pub fn serialize_history(history: &History) -> (String, usize) {
     let mut out = String::from(HEADER);
     out.push('\n');
     let mut withheld = 0;
+    // Only entries the loader would read back whole are
+    // written: a forged history (duplicate/zero ids,
+    // duplicate texts, empty/oversize entries, more
+    // entries/bytes than a load considers) must not
+    // serialise into a store that silently drops lines
+    // on reload, nor scan/escape unbounded text.
+    // Everything not written counts as withheld.
+    let mut ids = std::collections::HashSet::new();
+    let mut texts = std::collections::HashSet::new();
+    let mut written = 0usize;
     for e in &history.entries {
+        if written >= MAX_STORE_ENTRIES
+            || e.id == 0
+            || e.id == u64::MAX
+            || e.text.trim().is_empty()
+            || e.text.len() > MAX_ENTRY_BYTES
+            || ids.contains(&e.id)
+            || texts.contains(e.text.as_str())
+        {
+            withheld += 1;
+            continue;
+        }
         if e.sensitive || looks_sensitive(&e.text) {
             withheld += 1;
             continue;
         }
-        out.push_str(&format!(
+        let line = format!(
             "entry {} {} {} {} {} {}\n",
             e.id,
             e.created_unix,
@@ -198,7 +219,15 @@ pub fn serialize_history(history: &History) -> (String, usize) {
             e.copy_count,
             e.source.token(),
             escape(&e.text)
-        ));
+        );
+        if (out.len() + line.len()) as u64 > MAX_STORE_BYTES {
+            withheld += 1;
+            continue;
+        }
+        ids.insert(e.id);
+        texts.insert(e.text.as_str());
+        written += 1;
+        out.push_str(&line);
     }
     (out, withheld)
 }
@@ -1276,8 +1305,13 @@ mod tests {
                 copy_count: 0,
             });
         }
-        let (text, _) = serialize_history(&h);
-        assert!(text.len() as u64 > MAX_STORE_BYTES);
+        // Proof12: serialize itself now stays inside the
+        // store cap (excess counted withheld); the save
+        // still refuses whole rather than writing a
+        // truncated store.
+        let (text, withheld) = serialize_history(&h);
+        assert!(text.len() as u64 <= MAX_STORE_BYTES);
+        assert!(withheld > 0);
         let err = save_history(&h, &path).unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         assert_eq!(

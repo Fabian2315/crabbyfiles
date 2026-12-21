@@ -176,10 +176,19 @@ impl Entry {
         }
         let t = self.text.trim();
         let mut facts = Vec::new();
-        match self.kind {
+        // Re-derive the kind from the text: fields are
+        // public, and a forged kind must not turn
+        // ordinary text into a "Host" fact (or a URL
+        // into an email domain).
+        match classify(t) {
             EntryKind::Url => {
                 let rest = t.split("://").nth(1).unwrap_or(t);
-                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+                // Userinfo never rides the Host fact.
+                let host = authority
+                    .rsplit_once('@')
+                    .map(|(_, host)| host)
+                    .unwrap_or(authority);
                 facts.push(("Host", host.to_string()));
                 facts.push(("Scheme", t.split("://").next().unwrap_or("").to_string()));
             }
@@ -452,6 +461,39 @@ pub fn looks_sensitive(text: &str) -> bool {
             })
         {
             return false;
+        }
+    }
+    // A semicolon key=value config with no secret-named
+    // key and only plain short values
+    // (`AccountName=acct;EndpointSuffix=core.windows.net`)
+    // is a long mixed token to the core rule but carries
+    // no credential. Any secret-named key or
+    // credential-shaped value goes through the full
+    // detector.
+    {
+        let t = text.trim();
+        if t.contains(';') && !t.contains(char::is_whitespace) {
+            let fields: Vec<&str> = t.split(';').filter(|f| !f.is_empty()).collect();
+            if fields.len() >= 2
+                && fields.iter().all(|field| {
+                    field.split_once('=').is_some_and(|(key, value)| {
+                        !key.is_empty()
+                            && key.bytes().all(|b| b.is_ascii_alphabetic())
+                            && secret_key_strength(key).is_none()
+                            && !has_secret_marker(key)
+                            && (1..=32).contains(&value.len())
+                            && value
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic())
+                            && value.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+                            })
+                    })
+                })
+            {
+                return false;
+            }
         }
     }
     if looks_sensitive_core(text) {
@@ -1521,6 +1563,18 @@ fn assignment_value_counts(
     // carry no credential; a real token after the scheme,
     // or a credential-shaped token later on the line,
     // still counts.
+    // Digest auth carries its credential in the
+    // `response=` parameter; a parameter list without
+    // one (`Digest username="bob"`) names no secret.
+    if token.eq_ignore_ascii_case("digest")
+        && bare
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|second| second.contains('='))
+        && !bare.to_ascii_lowercase().contains("response=")
+    {
+        return false;
+    }
     if matches!(
         token.to_ascii_lowercase().as_str(),
         "bearer" | "basic" | "token" | "apikey" | "api-key" | "digest"
@@ -2175,6 +2229,14 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "--pass",
             // chap-secrets line (`bob * <secret> *`).
             " * ",
+            // Round-12 CLI/config credential shapes.
+            "certutil",
+            "signtool",
+            "ncftp",
+            "nmcli",
+            "masterauth",
+            "ospf",
+            "standby",
         ],
     ) {
         return false;
@@ -2622,8 +2684,17 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             {
                 return true;
             }
-            if bare == "requirepass" && tokens.get(i + 1).is_some_and(|v| real_value(v)) {
-                return true;
+            // `requirepass <v>` / `masterauth <v>` (Redis
+            // config): the value must be credential-shaped
+            // so prose (`requirepass is a directive`)
+            // stays visible.
+            if matches!(bare, "requirepass" | "masterauth") {
+                if let Some(value) = tokens.get(i + 1) {
+                    let value = value.trim_end_matches(['.', ',', ';']);
+                    if credential_shaped(value) && real_value(value) {
+                        return true;
+                    }
+                }
             }
             if bare == "auth" {
                 // `AUTH user pass` and Redis `AUTH pass`.
@@ -2724,14 +2795,45 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 }
             }
         }
-        // AAA key directives: `tacacs-server key <v>`,
-        // `radius-server key <v>`.
-        if matches!(word(i), "tacacs-server" | "radius-server") && word(i + 1) == "key" {
-            if tokens
-                .get(i + 2)
-                .is_some_and(|v| v.len() >= 4 && real_value(v))
-            {
-                return true;
+        // AAA key directives: `tacacs-server [host <ip>]
+        // key <v>`, `radius-server host <ip> auth-port
+        // <n> key <v>` — the key field may follow host
+        // and port fields.
+        if matches!(word(i), "tacacs-server" | "radius-server") {
+            for j in i + 1..(i + 8).min(tokens.len()) {
+                if word(j) == "key"
+                    && tokens
+                        .get(j + 1)
+                        .is_some_and(|v| v.len() >= 4 && real_value(v))
+                {
+                    return true;
+                }
+            }
+        }
+        // OSPF/HSRP authentication: `ip ospf
+        // message-digest-key <id> md5 <v>`, `standby <n>
+        // authentication <v>` (a bare priority line
+        // stays visible).
+        if word(i) == "message-digest-key" {
+            for j in i + 1..(i + 5).min(tokens.len()) {
+                if word(j) == "md5"
+                    && tokens
+                        .get(j + 1)
+                        .is_some_and(|v| v.len() >= 4 && real_value(v))
+                {
+                    return true;
+                }
+            }
+        }
+        if word(i) == "standby" {
+            for j in i + 1..(i + 5).min(tokens.len()) {
+                if word(j) == "authentication"
+                    && tokens
+                        .get(j + 1)
+                        .is_some_and(|v| v.len() >= 4 && real_value(v))
+                {
+                    return true;
+                }
             }
         }
         // Round-11 config/protocol shapes.
@@ -2895,6 +2997,32 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 }
             }
             "docker" if word(i + 1) == "login" => {
+                // `--password-stdin` with the password
+                // carried inline (`<<< <pw>`, `echo <pw> |`)
+                // is a leak; the bare prompting form stays
+                // visible.
+                if tokens[i + 2..(i + 16).min(tokens.len())]
+                    .iter()
+                    .any(|t| *t == "--password-stdin")
+                {
+                    for j in i + 2..(i + 16).min(tokens.len()) {
+                        if tokens[j] == "<<<"
+                            && tokens
+                                .get(j + 1)
+                                .is_some_and(|v| v.len() >= 4 && real_value(v))
+                        {
+                            return true;
+                        }
+                    }
+                    if let Some(pipe) = tokens[..i].iter().rposition(|t| *t == "|") {
+                        if pipe >= 2 && word(pipe - 2) == "echo" {
+                            let value = tokens[pipe - 1];
+                            if value.len() >= 4 && real_value(value) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 let mut j = i + 2;
                 while j < (i + 16).min(tokens.len()) {
                     let flag = lower[j].as_str();
@@ -3122,8 +3250,19 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                     }
                 }
             }
-            // `smbclient //host/share -U user%pass`.
+            // `smbclient //host/share -U user%pass`, and
+            // the positional form `smbclient //host/share
+            // <pw> -U user`.
             "smbclient" => {
+                if let Some(share) = tokens.get(i + 1) {
+                    if share.starts_with("//") {
+                        if let Some(value) = tokens.get(i + 2) {
+                            if !value.starts_with('-') && value.len() >= 4 && real_value(value) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 for j in i + 1..(i + 16).min(tokens.len()) {
                     let candidate = if matches!(lower[j].as_str(), "-u" | "--user") {
                         tokens.get(j + 1).copied()
@@ -3465,6 +3604,26 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             // `--secret-string`; show/get forms and
             // non-secret names stay visible.
             "az" | "aws" | "gcloud" => {
+                // `az login --service-principal -u <id>
+                // -p <secret> --tenant …`; the interactive
+                // login form carries no `-p` value.
+                if tok == "az"
+                    && tokens[i + 1..(i + 6).min(tokens.len())]
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("login"))
+                {
+                    for j in i + 1..(i + 16).min(tokens.len()) {
+                        if matches!(lower[j].as_str(), "-p" | "--password") {
+                            if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                                return true;
+                            }
+                        } else if let Some(v) = lower[j].strip_prefix("--password=") {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 let mut secret_named = false;
                 let mut carried: Option<&str> = None;
                 // `aws ssm put-parameter --type SecureString
@@ -3496,6 +3655,50 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 }
                 if secret_named && carried.is_some_and(|v| real_value(v)) {
                     return true;
+                }
+            }
+            // Round-12 tool credential flags. Each arm
+            // requires the tool name; prompt forms and
+            // `$VAR` references stay visible via
+            // `real_value`.
+            "certutil" | "ncftp" => {
+                // `certutil -p <pw> -importpfx …`,
+                // `ncftp -u bob -p <pw> host`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "signtool" => {
+                // `signtool sign /f cert.pfx /p <pw> app`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if lower[j] == "/p" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "nmcli" => {
+                // `nmcli … wifi-sec.psk <pw>`, `nmcli device
+                // wifi connect <ssid> password <pw>`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(
+                        word(j),
+                        "wifi-sec.psk" | "802-11-wireless-security.psk" | "password"
+                    ) && tokens
+                        .get(j + 1)
+                        .is_some_and(|v| v.len() >= 4 && real_value(v))
+                    {
+                        return true;
+                    }
                 }
             }
             // Round-11 tool/config credential shapes.
@@ -5508,6 +5711,12 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
             // credential. A real token after the scheme, or
             // a credential-shaped token later on the line,
             // still counts.
+            || (first_token == "digest"
+                && value
+                    .split_whitespace()
+                    .nth(1)
+                    .is_some_and(|second| second.contains('='))
+                && !value.to_ascii_lowercase().contains("response="))
             || (matches!(
                 first_token,
                 "bearer" | "basic" | "token" | "apikey" | "api-key" | "digest"
@@ -6281,9 +6490,18 @@ impl History {
     /// by re-detection — are skipped, never imported.
     /// Returns (added, skipped).
     pub fn merge(&mut self, other: &History) -> (usize, usize) {
-        let (mut added, mut skipped) = (0, 0);
+        let mut skipped = 0usize;
+        // A forged other-history must not turn merge
+        // into an unbounded sensitivity scan / dedupe
+        // walk; entries past the examined cap are
+        // counted skipped, never silently dropped.
+        const MAX_MERGE_EXAMINED: usize = 10_000;
+        if other.entries.len() > MAX_MERGE_EXAMINED {
+            skipped += other.entries.len() - MAX_MERGE_EXAMINED;
+        }
+        let mut landed: Vec<u64> = Vec::new();
         // Oldest first so add() leaves newest at the front.
-        for entry in other.entries.iter().rev() {
+        for entry in other.entries.iter().rev().take(MAX_MERGE_EXAMINED) {
             if entry.is_sensitive() {
                 skipped += 1;
                 continue;
@@ -6307,11 +6525,17 @@ impl History {
                         e.copy_count = entry.copy_count;
                         e.pinned = entry.pinned;
                     }
-                    added += 1;
+                    landed.push(id);
                 }
                 AddOutcome::Deduped(_) | AddOutcome::Rejected(_) => skipped += 1,
             }
         }
+        // `added` counts only entries still present at
+        // the end: later adds can evict earlier ones
+        // under the cap, and reporting those as added
+        // would be false-ready.
+        let added = landed.iter().filter(|id| self.get(**id).is_some()).count();
+        skipped += landed.len() - added;
         (added, skipped)
     }
 

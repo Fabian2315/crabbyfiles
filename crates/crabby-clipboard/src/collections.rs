@@ -25,6 +25,8 @@ pub const MAX_TAGS_PER_ENTRY: usize = 16;
 pub const MAX_TAG_BYTES: usize = 48;
 /// Cap on distinct collections.
 pub const MAX_COLLECTIONS: usize = 256;
+/// Cap on distinct tagged entry records.
+pub const MAX_TAGGED_ENTRIES: usize = 10_000;
 /// Cap on lines per side in a diff.
 pub const MAX_DIFF_LINES: usize = 2_000;
 /// Cap on ranked-search query bytes.
@@ -75,6 +77,9 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collections {
     tags: HashMap<u64, Vec<String>>,
+    /// Distinct tags, maintained incrementally (rebuilding
+    /// it per `tag` call was quadratic in record count).
+    distinct: std::collections::HashSet<String>,
 }
 
 impl Collections {
@@ -84,9 +89,11 @@ impl Collections {
 
     pub fn tag(&mut self, entry_id: u64, raw_tag: &str) -> Result<String, String> {
         let tag = normalize_tag(raw_tag)?;
-        let distinct: std::collections::HashSet<&String> = self.tags.values().flatten().collect();
-        if !distinct.contains(&tag) && distinct.len() >= MAX_COLLECTIONS {
+        if !self.distinct.contains(&tag) && self.distinct.len() >= MAX_COLLECTIONS {
             return Err(format!("collection cap of {MAX_COLLECTIONS} reached"));
+        }
+        if !self.tags.contains_key(&entry_id) && self.tags.len() >= MAX_TAGGED_ENTRIES {
+            return Err(format!("tagged-entry cap of {MAX_TAGGED_ENTRIES} reached"));
         }
         let entry_tags = self.tags.entry(entry_id).or_default();
         if entry_tags.contains(&tag) {
@@ -97,19 +104,29 @@ impl Collections {
         }
         entry_tags.push(tag.clone());
         entry_tags.sort();
+        self.distinct.insert(tag.clone());
         Ok(tag)
     }
 
     pub fn untag(&mut self, entry_id: u64, raw_tag: &str) -> Result<bool, String> {
         let tag = normalize_tag(raw_tag)?;
-        match self.tags.get_mut(&entry_id) {
+        let removed = match self.tags.get_mut(&entry_id) {
             Some(tags) => {
                 let before = tags.len();
                 tags.retain(|t| t != &tag);
-                Ok(tags.len() != before)
+                tags.len() != before
             }
-            None => Ok(false),
+            None => false,
+        };
+        if removed {
+            if self.tags.get(&entry_id).is_some_and(|tags| tags.is_empty()) {
+                self.tags.remove(&entry_id);
+            }
+            if !self.tags.values().any(|tags| tags.contains(&tag)) {
+                self.distinct.remove(&tag);
+            }
         }
+        Ok(removed)
     }
 
     pub fn tags_for(&self, entry_id: u64) -> Vec<String> {
@@ -149,6 +166,7 @@ impl Collections {
         let live: std::collections::HashSet<u64> = history.entries.iter().map(|e| e.id).collect();
         let before = self.tags.len();
         self.tags.retain(|id, _| live.contains(id));
+        self.distinct = self.tags.values().flatten().cloned().collect();
         before - self.tags.len()
     }
 
@@ -639,9 +657,14 @@ pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction>
             (Some(_), None) => actions.push(SyncAction::Push(fp)),
             (None, Some(_)) => actions.push(SyncAction::Pull(fp)),
             (Some(l), Some(r)) => {
+                // Kind/bytes are part of the record: a
+                // forged/corrupt replica differing only
+                // there is divergent, never InSync.
                 if l.pinned == r.pinned
                     && l.copy_count == r.copy_count
                     && l.created_unix == r.created_unix
+                    && l.kind == r.kind
+                    && l.bytes == r.bytes
                 {
                     actions.push(SyncAction::InSync(fp));
                 } else {
@@ -651,7 +674,7 @@ pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction>
                         pinned: l.pinned || r.pinned,
                         copy_count: l.copy_count.max(r.copy_count),
                         kind: l.kind,
-                        bytes: l.bytes,
+                        bytes: l.bytes.max(r.bytes),
                     }));
                 }
             }

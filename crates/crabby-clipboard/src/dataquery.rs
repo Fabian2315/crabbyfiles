@@ -46,7 +46,25 @@ pub const MAX_QUERY_RESULTS: usize = 1_000;
 const MAX_YAML_CLONE_BYTES: usize = 1_048_576;
 const MAX_QUERY_VISITS: usize = 100_000;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: values are clipboard content and
+/// must never ride a `{:?}` into logs; also non-recursive,
+/// so a forged deeply-nested value cannot overflow the
+/// stack through formatting. Shape and counts only.
+impl std::fmt::Debug for DataValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DataValue::Null => f.write_str("Null"),
+            DataValue::Bool(b) => write!(f, "Bool({b})"),
+            DataValue::Int(n) => write!(f, "Int({n})"),
+            DataValue::Float(n) => write!(f, "Float({n})"),
+            DataValue::Str(text) => f.debug_struct("Str").field("bytes", &text.len()).finish(),
+            DataValue::Arr(items) => f.debug_struct("Arr").field("items", &items.len()).finish(),
+            DataValue::Obj(pairs) => f.debug_struct("Obj").field("pairs", &pairs.len()).finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum DataValue {
     Null,
     Bool(bool),

@@ -252,7 +252,8 @@ pub struct CaptureReport {
 }
 
 fn sanitize_app(app: &str) -> String {
-    app.chars()
+    let cleaned: String = app
+        .chars()
         .map(|c| {
             if c.is_control()
                 || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
@@ -265,7 +266,16 @@ fn sanitize_app(app: &str) -> String {
         .take(MAX_APP_LABEL_CHARS)
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    // An app label is caller-supplied text headed for
+    // logs/UI; a sensitive-looking label is redacted
+    // whole (only the retained prefix is checked, so
+    // the scan is bounded by the label cap).
+    if looks_sensitive(&cleaned) {
+        "<redacted>".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// FNV-1a over trimmed text. Internal only; never

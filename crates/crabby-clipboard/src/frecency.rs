@@ -206,12 +206,33 @@ pub struct RankedEntry {
 }
 
 fn considered(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_FRECENCY_ENTRIES)
-        .collect()
+    // Byte budget charged before the sensitivity scan:
+    // filter-then-take let a forged history scan
+    // megabytes before the entry cap tripped. The walk
+    // stops at the budget (a prefix of the history, like
+    // the other history scans).
+    const MAX_FRECENCY_SCAN_BYTES: usize = 4 << 20;
+    let mut charged = 0usize;
+    let mut out = Vec::new();
+    for entry in &history.entries {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_FRECENCY_SCAN_BYTES
+        {
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        out.push(entry);
+        if out.len() >= MAX_FRECENCY_ENTRIES {
+            break;
+        }
+    }
+    out
 }
 
 fn rank_entries(

@@ -139,7 +139,19 @@ impl PasteRisk {
 }
 
 /// One thing the user should know before pasting.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteWarning")
+            .field("code", &self.code)
+            .field("message_bytes", &self.message.len())
+            .field("risk", &self.risk)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteWarning {
     /// Stable machine-readable code for UI/tests.
     pub code: &'static str,
@@ -150,7 +162,24 @@ pub struct PasteWarning {
 /// A paste plan: what to paste instead, what changed, and
 /// what to warn about. `suggested_text` is empty when the
 /// plan is blocked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PastePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastePlan")
+            .field("target", &self.target)
+            .field("original_chars", &self.original_chars)
+            .field("original_lines", &self.original_lines)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("changed", &self.changed)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .field("steps", &self.steps)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PastePlan {
     pub target: PasteTarget,
     pub original_chars: usize,
@@ -776,7 +805,24 @@ impl Default for PasteSequenceOptions {
 /// entries are withheld (counted for the caller, who selected
 /// the ids and can already see the sensitive flag in list
 /// views; their content is never included or grouped).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteSequencePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteSequencePlan")
+            .field("target", &self.target)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("included_ids", &self.included_ids)
+            .field("withheld_sensitive", &self.withheld_sensitive)
+            .field("skipped_duplicates", &self.skipped_duplicates)
+            .field("skipped_blocked", &self.skipped_blocked)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteSequencePlan {
     pub target: PasteTarget,
     pub suggested_text: String,

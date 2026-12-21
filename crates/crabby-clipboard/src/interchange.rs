@@ -36,7 +36,29 @@ pub const MAX_CONTAINER_ITEMS: usize = 512;
 /// extracted and does not look sensitive; when the
 /// fragment looks sensitive it is withheld
 /// (`fragment_withheld`) and only its length is reported.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CfHtml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CfHtml")
+            .field("version", &self.version)
+            .field("start_html", &self.start_html)
+            .field("end_html", &self.end_html)
+            .field("start_fragment", &self.start_fragment)
+            .field("end_fragment", &self.end_fragment)
+            .field(
+                "source_url_bytes",
+                &self.source_url.as_ref().map(|u| u.len()),
+            )
+            .field("source_url_had_userinfo", &self.source_url_had_userinfo)
+            .field("fragment_bytes", &self.fragment_bytes)
+            .field("fragment_withheld", &self.fragment_withheld)
+            .field("diagnostics", &self.diagnostics.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CfHtml {
     pub version: Option<String>,
     pub start_html: Option<usize>,

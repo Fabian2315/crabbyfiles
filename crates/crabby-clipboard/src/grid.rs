@@ -673,7 +673,23 @@ pub fn select_grid_columns(table: &Table, names: &[&str]) -> Result<Table, Strin
 
 /// Result of converting one entry's table, with profiles and
 /// warnings a UI should surface alongside the output.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for GridConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GridConversion")
+            .field("output_bytes", &self.output.len())
+            .field("format", &self.format)
+            .field("rows", &self.rows)
+            .field("columns", &self.columns)
+            .field("delimiter_label", &self.delimiter_label)
+            .field("profiles", &self.profiles.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct GridConversion {
     pub output: String,
     pub format: GridFormat,
