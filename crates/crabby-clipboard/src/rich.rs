@@ -598,6 +598,7 @@ const RTF_SKIP_DESTINATIONS: &[&str] = &[
     "latentstyles", "listtable", "listoverridetable", "rsidtbl", "mmathPr", "wgrffmtfilter",
     "datastore", "xmlnstbl", "filetbl", "revtbl", "bkmkstart", "bkmkend", "nonshppict", "shpinst",
     "shprslt", "do", "background", "keycode", "password", "protusertbl", "shppict", "pgptbl",
+    "comment", "atnauthor", "atndate", "atnicn", "atnparent", "atnref", "atntime", "chatn",
 ];
 
 /// Windows-1252 mapping for the 0x80..=0x9F range (RTF `\'hh`
@@ -828,7 +829,15 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                     // embedded payloads into plain text, and
                     // braces inside them would corrupt group
                     // tracking even in skipped destinations.
-                    let count = number.unwrap_or(0).clamp(0, bytes.len() as i64) as usize;
+                    // A malformed count (missing/negative)
+                    // must not repair to zero and emit the
+                    // binary payload as document text:
+                    // skip to the end of the group payload
+                    // conservatively (rest of input).
+                    let count = match number {
+                        Some(n) if n >= 0 => (n as usize).min(bytes.len()),
+                        _ => bytes.len(),
+                    };
                     i = (i + count).min(bytes.len());
                     while i < bytes.len() && !input.is_char_boundary(i) {
                         i += 1;

@@ -274,7 +274,10 @@ mod tests {
         let rendered = format!("{:?} {:?}", explained.reasons, explained.failures);
         assert!(!rendered.contains(&secret.len().to_string()), "{rendered}");
         assert!(!rendered.contains("7 times"), "{rendered}");
-        assert!(explained.matches);
+        // Round 10: metadata filters never match a
+        // sensitive entry at all (exact-threshold oracle),
+        // and explain agrees with search.
+        assert!(!explained.matches);
     }
 
     #[test]

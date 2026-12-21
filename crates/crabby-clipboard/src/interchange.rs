@@ -454,21 +454,30 @@ fn parse_one_uri(raw: &str) -> ParsedUri {
         };
     }
     let local_path = if kind == UriKind::LocalFile {
-        let rest = clean
-            .strip_prefix("file://")
-            .or_else(|| clean.strip_prefix("file:"))
-            .unwrap_or(&clean);
-        // file://host/path — a non-empty, non-localhost host
-        // is a network path; keep it visible in the path.
-        let path = if let Some(stripped) = rest.strip_prefix("localhost") {
-            stripped
-        } else if !rest.starts_with('/') {
-            // host/path form
-            rest
+        // Parse the authority properly (scheme is
+        // case-insensitive): only an empty authority or
+        // exact `localhost` is a local path. A remote
+        // host (`file://evilhost/etc/passwd`,
+        // `file://localhost.evil.com/path`) is a network
+        // path and must not be reported as a local file.
+        let after_scheme = clean.split_once(':').map(|(_, r)| r).unwrap_or(&clean);
+        let path = if let Some(rest) = after_scheme.strip_prefix("//") {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Empty authority: file:///path
+                Some(format!("/{path}"))
+            } else if let Some(path) = rest
+                .strip_prefix("localhost/")
+                .or_else(|| rest.strip_prefix("LOCALHOST/"))
+            {
+                Some(format!("/{path}"))
+            } else {
+                None
+            }
         } else {
-            rest
+            // file:/path or file:path forms.
+            Some(after_scheme.to_string())
         };
-        Some(percent_decode(path))
+        path.map(|p| percent_decode(&p))
     } else {
         None
     };

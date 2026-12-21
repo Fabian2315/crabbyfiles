@@ -192,6 +192,7 @@ pub mod mime;
 pub mod model;
 pub mod paste;
 pub mod persist;
+pub mod proof10;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;

@@ -88,10 +88,16 @@ pub enum RedactionCategory {
     /// Hex string of 32+ characters (hashes, ids, keys that
     /// did not trip sensitive detection).
     LongHex,
+    /// MAC address (`aa:bb:cc:dd:ee:ff`, hyphen or Cisco
+    /// dotted form): a stable device identifier.
+    MacAddress,
+    /// Latitude/longitude pair (`51.5074,-0.1278`) with
+    /// at least three decimal places: precise location.
+    Coordinates,
 }
 
 impl RedactionCategory {
-    pub const ALL: [RedactionCategory; 8] = [
+    pub const ALL: [RedactionCategory; 10] = [
         RedactionCategory::Email,
         RedactionCategory::Phone,
         RedactionCategory::Ipv4,
@@ -100,6 +106,8 @@ impl RedactionCategory {
         RedactionCategory::HomePathUser,
         RedactionCategory::Uuid,
         RedactionCategory::LongHex,
+        RedactionCategory::MacAddress,
+        RedactionCategory::Coordinates,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -111,6 +119,8 @@ impl RedactionCategory {
             RedactionCategory::HomePathUser => "home-path-user",
             RedactionCategory::Uuid => "uuid",
             RedactionCategory::LongHex => "long-hex",
+            RedactionCategory::MacAddress => "mac-address",
+            RedactionCategory::Coordinates => "coordinates",
         }
     }
 }
@@ -141,6 +151,8 @@ pub struct RedactionPolicy {
     pub home_path_user: bool,
     pub uuid: bool,
     pub long_hex: bool,
+    pub mac_address: bool,
+    pub coordinates: bool,
 }
 
 impl Default for RedactionPolicy {
@@ -157,6 +169,8 @@ impl Default for RedactionPolicy {
             home_path_user: true,
             uuid: true,
             long_hex: true,
+            mac_address: true,
+            coordinates: true,
         }
     }
 }
@@ -172,6 +186,8 @@ impl RedactionPolicy {
             RedactionCategory::HomePathUser => self.home_path_user,
             RedactionCategory::Uuid => self.uuid,
             RedactionCategory::LongHex => self.long_hex,
+            RedactionCategory::MacAddress => self.mac_address,
+            RedactionCategory::Coordinates => self.coordinates,
         }
     }
 }
@@ -347,6 +363,97 @@ fn is_uuid(token: &str) -> bool {
             .all(|(len, g)| g.len() == *len && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn is_mac_address(token: &str) -> bool {
+    // Colon/hyphen form: six groups of two hex digits
+    // with one consistent separator.
+    for sep in [':', '-'] {
+        if token.contains(sep) {
+            let groups: Vec<&str> = token.split(sep).collect();
+            return groups.len() == 6
+                && groups
+                    .iter()
+                    .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+    // Cisco dotted form: three groups of four hex digits.
+    let groups: Vec<&str> = token.split('.').collect();
+    groups.len() == 3
+        && groups
+            .iter()
+            .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        && token.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Parse one coordinate component at `bytes[start..]`:
+/// optional `-`, 1-3 integer digits, `.`, at least three
+/// fraction digits. Returns (end, value).
+fn parse_coordinate(bytes: &[u8], start: usize) -> Option<(usize, f64)> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    // Bounded scan: a coordinate has at most three
+    // integer digits, so a long digit run refuses in
+    // O(1) instead of rescanning the run.
+    while i - int_start <= 3 && bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    }
+    if !(1..=3).contains(&(i - int_start)) || bytes.get(i) != Some(&b'.') {
+        return None;
+    }
+    i += 1;
+    let frac_start = i;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    }
+    if i - frac_start < 3 {
+        return None;
+    }
+    let value: f64 = std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()?;
+    Some((i, value))
+}
+
+/// Embedded `lat,lon` pairs in a token (`pos=51.5074,
+/// -0.1278` without the space). Precision-gated (>= 3
+/// decimal places, in-range values) so ratios and plain
+/// decimal pairs stay visible.
+fn coordinate_spans(token: &str, out: &mut Vec<(usize, usize)>) {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'.' | b'-'));
+        if boundary && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+            if let Some((mid, lat)) = parse_coordinate(bytes, i) {
+                if bytes.get(mid) == Some(&b',') {
+                    // Glued (`51.5074,-0.1278`) or spaced
+                    // (`51.5074, -0.1278`) pair.
+                    let lon_start = if bytes.get(mid + 1) == Some(&b' ') {
+                        mid + 2
+                    } else {
+                        mid + 1
+                    };
+                    if let Some((end, lon)) = parse_coordinate(bytes, lon_start) {
+                        let tail_ok = bytes
+                            .get(end)
+                            .is_none_or(|b| !(b.is_ascii_digit() || *b == b'.'));
+                        if tail_ok
+                            && (-90.0..=90.0).contains(&lat)
+                            && (-180.0..=180.0).contains(&lon)
+                        {
+                            out.push((i, end));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 fn is_long_hex(token: &str) -> bool {
     token.len() >= 32
         && token.bytes().all(|b| b.is_ascii_hexdigit())
@@ -511,6 +618,8 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
             let segment = &token[lo..hi];
             let category = if is_uuid(segment) {
                 Some(RedactionCategory::Uuid)
+            } else if is_mac_address(segment) {
+                Some(RedactionCategory::MacAddress)
             } else if is_ipv6(segment) {
                 Some(RedactionCategory::Ipv6)
             } else if is_long_hex(segment) {
@@ -523,6 +632,14 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
             }
         }
     }
+    // Embedded coordinate pairs.
+    {
+        let mut coords = Vec::new();
+        coordinate_spans(token, &mut coords);
+        for (lo, hi) in coords {
+            push(RedactionCategory::Coordinates, lo, hi, out);
+        }
+    }
     // Whole-token shape (covers e.g. `+`-tagged emails the
     // segment scan splits).
     let category = if is_email(token) {
@@ -531,6 +648,8 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
         Some(RedactionCategory::Uuid)
     } else if is_ipv4(token) {
         Some(RedactionCategory::Ipv4)
+    } else if is_mac_address(token) {
+        Some(RedactionCategory::MacAddress)
     } else if is_ipv6(token) {
         Some(RedactionCategory::Ipv6)
     } else if is_long_hex(token) {
@@ -657,6 +776,20 @@ pub fn redact_text(text: &str, policy: RedactionPolicy) -> Result<RedactionRepor
     }
     if policy.phone {
         phone_spans(text, &mut spans);
+    }
+    if policy.coordinates {
+        // Spaced pairs (`51.5074, -0.1278`) cross token
+        // boundaries, so scan the whole text too;
+        // duplicates of glued pairs resolve as overlaps.
+        let mut coords = Vec::new();
+        coordinate_spans(text, &mut coords);
+        for (start, end) in coords {
+            spans.push(RedactionSpan {
+                category: RedactionCategory::Coordinates,
+                start,
+                end,
+            });
+        }
     }
     spans.retain(|s| policy.enabled(s.category));
     // Resolve overlaps: earliest start wins, longest span
@@ -1218,7 +1351,7 @@ pub fn negotiate_format(entry: &Entry, caps: TargetCaps) -> Result<NegotiatedPay
 /// One candidate offered for import (e.g. parsed from an
 /// export file by the exchange layer, or supplied by a
 /// host). The plan built from these never echoes `text`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ImportCandidate {
     pub text: String,
     pub pinned: bool,
@@ -1226,6 +1359,19 @@ pub struct ImportCandidate {
     /// Original creation time if known; clamped to
     /// `0..=now` at apply time, like exchange import.
     pub created_unix: Option<i64>,
+}
+
+/// Hand-written `Debug`: candidate text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for ImportCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportCandidate")
+            .field("text_bytes", &self.text.len())
+            .field("pinned", &self.pinned)
+            .field("copy_count", &self.copy_count)
+            .field("created_unix", &self.created_unix)
+            .finish()
+    }
 }
 
 impl ImportCandidate {
