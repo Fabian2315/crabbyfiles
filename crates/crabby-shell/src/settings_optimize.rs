@@ -847,3 +847,16 @@ mod integrity_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_incomplete_drive_not_planned() {
+        let (s, skipped) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\n").unwrap();
+        assert!(s.drives.is_empty(), "incomplete drive guessed into plan: {:?}", s.drives);
+        assert!(skipped >= 1);
+        let (s, _) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\ndrive./dev/sda.label=SSD\ndrive./dev/sda.size_bytes=0\ndrive./dev/sda.excluded=false\n").unwrap();
+        assert!(s.drives.is_empty(), "zero-size drive accepted");
+    }
+}

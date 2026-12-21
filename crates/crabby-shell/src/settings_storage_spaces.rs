@@ -651,3 +651,21 @@ mod integrity_tests {
         assert_eq!(skipped, 1);
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_disk_bytes_bounded_no_overflow() {
+        let text = "disk.a=18446744073709551615:healthy\ndisk.b=18446744073709551615:healthy\n";
+        let (pool, skipped) = StoragePool::from_text(text).unwrap();
+        assert_eq!(pool.disks.len(), 0, "absurd disk bytes accepted");
+        assert_eq!(skipped, 2);
+        // Forged pub struct must not panic/wrap either.
+        let forged = StoragePool { disks: vec![
+            PoolDisk { id: "a".into(), bytes: u64::MAX, health: DiskHealth::Healthy },
+            PoolDisk { id: "b".into(), bytes: u64::MAX, health: DiskHealth::Healthy },
+        ], spaces: vec![] };
+        assert_eq!(forged.raw_bytes(), u64::MAX);
+    }
+}

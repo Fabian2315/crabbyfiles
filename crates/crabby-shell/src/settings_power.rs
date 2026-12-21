@@ -5888,3 +5888,44 @@ mod executor_tests {
         assert!(parse_inhibitors("0 inhibitors listed.\n").is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    fn bat(files: &[(&str,&str)]) -> BatteryInfo { parse_supply_files("BAT0", files).unwrap().1.unwrap() }
+    #[test]
+    fn proof11_supply_numbers_not_clamped_truncated_or_noncanonical() {
+        assert_eq!(bat(&[("type","Battery"),("capacity","101")]).capacity_pct, None);
+        assert_eq!(bat(&[("type","Battery"),("capacity","+73")]).capacity_pct, None);
+        assert_eq!(bat(&[("type","Battery"),("capacity","073")]).capacity_pct, None);
+        assert_eq!(bat(&[("type","Battery"),("cycle_count","4294967296")]).cycle_count, None);
+        assert_eq!(bat(&[("type","Battery"),("voltage_now","18446744073709551615")]).voltage_mv, None);
+        assert_eq!(bat(&[("type","Battery"),("temp","2147483648")]).temp_deci_c, None);
+        assert_eq!(bat(&[("type","Battery"),("energy_now","18446744073709551615")]).energy_now_mwh, None);
+    }
+    #[test]
+    fn proof11_present_and_online_exact() {
+        assert!(!bat(&[("type","Battery"),("present","junk")]).present);
+        assert!(!bat(&[("type","Battery"),("present","2")]).present);
+        assert!(bat(&[("type","Battery"),("present","1")]).present);
+        let (_,_,ac) = parse_supply_files("AC", &[("type","Mains"),("online","junk")]).unwrap();
+        assert_eq!(ac.unwrap().online, None, "junk online guessed offline");
+        let (_,_,ac) = parse_supply_files("AC", &[("type","Mains"),("online","2")]).unwrap();
+        assert_eq!(ac.unwrap().online, None);
+    }
+    #[test]
+    fn proof11_duplicate_supply_fields_ambiguous() {
+        assert!(parse_supply_files("BAT0", &[("type","Battery"),("type","Mains")]).is_none());
+        assert_eq!(bat(&[("type","Battery"),("capacity","73"),("capacity","10")]).capacity_pct, None);
+        let (_,b,_) = parse_uevent("BAT0", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=73\nPOWER_SUPPLY_CAPACITY=10\n").unwrap();
+        assert_eq!(b.unwrap().capacity_pct, None);
+        assert!(parse_uevent("BAT0", " POWER_SUPPLY_TYPE =Battery\nPOWER_SUPPLY_CAPACITY=73\n").is_none(), "padded uevent key accepted");
+    }
+    #[test]
+    fn proof11_charge_threshold_pair_coherent() {
+        let b = bat(&[("type","Battery"),("charge_control_start_threshold","90"),("charge_control_end_threshold","80")]);
+        assert_eq!((b.charge_start_threshold_pct, b.charge_end_threshold_pct), (None,None));
+        let b = bat(&[("type","Battery"),("charge_control_start_threshold","101")]);
+        assert_eq!(b.charge_start_threshold_pct, None);
+    }
+}

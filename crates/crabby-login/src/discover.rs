@@ -1038,3 +1038,21 @@ mod proof7_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_desktop_session_requires_type_and_showin() {
+        let ok = "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\n";
+        assert!(parse_desktop_session("plasma", ok, SessionKind::Wayland, "test").is_some());
+        let no_type = "[Desktop Entry]\nName=Plasma\nExec=startplasma\n";
+        assert!(parse_desktop_session("plasma", no_type, SessionKind::Wayland, "test").is_none(), "missing Type listed as session");
+        let dup_type = "[Desktop Entry]\nType=Application\nType=Link\nName=Plasma\nExec=startplasma\n";
+        assert!(parse_desktop_session("plasma", dup_type, SessionKind::Wayland, "test").is_none());
+        let only = "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\nOnlyShowIn=GNOME;\n";
+        assert!(parse_desktop_session("plasma", only, SessionKind::Wayland, "test").is_none(), "OnlyShowIn ignored");
+        let not = "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\nNotShowIn=KDE;\n";
+        assert!(parse_desktop_session("plasma", not, SessionKind::Wayland, "test").is_none(), "NotShowIn ignored");
+    }
+}

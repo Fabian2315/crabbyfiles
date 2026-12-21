@@ -3608,3 +3608,62 @@ mod exec_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_resolution_canonical_and_valid() {
+        assert_eq!(Resolution::parse("1920x1080"), Some(Resolution::new(1920,1080)));
+        for bad in ["0x0","319x200","16385x1080","+1920x1080","01920x1080","1920 x 1080","1920X1080","1920x1080 junk"] {
+            assert_eq!(Resolution::parse(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_refresh_from_hz_no_overflow() {
+        assert_eq!(RefreshRate::from_hz(60).millihz, 60000);
+        assert!(!RefreshRate::from_hz(u32::MAX).is_valid());
+        assert_eq!(RefreshRate::from_hz(u32::MAX).millihz, u32::MAX);
+    }
+    #[test]
+    fn proof11_xrandr_rate_exact_and_unambiguous() {
+        let ok = "HDMI-A-1 connected\n   1920x1080     60.00*+  59.94\n";
+        assert_eq!(parse_xrandr_current(ok, "HDMI-A-1"), Some((Resolution::new(1920,1080),60)));
+        for rate in ["NaN*","inf*","-60.00*","0.00*","1e3*","1001.00*","60.00**"] {
+            let text = format!("HDMI-A-1 connected\n   1920x1080     {rate}\n");
+            assert_eq!(parse_xrandr_current(&text, "HDMI-A-1"), None, "{rate}");
+        }
+        let dup = "HDMI-A-1 connected\n   1920x1080     60.00*\nHDMI-A-1 connected\n   1280x720     60.00*\n";
+        assert_eq!(parse_xrandr_current(dup, "HDMI-A-1"), None, "duplicate output section");
+        let two = "HDMI-A-1 connected\n   1920x1080     60.00*  59.94*\n";
+        assert_eq!(parse_xrandr_current(two, "HDMI-A-1"), None, "two current rates");
+    }
+    #[test]
+    fn proof11_windows_mode_exact() {
+        assert_eq!(parse_windows_mode_result("CRABBY_MODE 0 1920x1080@60 0"), Some((0,1920,1080,60,0)));
+        for bad in ["CRABBY_MODE 0 1920x1080@60 0 extra","CRABBY_MODE 0 1920x1080@60 4","CRABBY_MODE 0 1920x1080@0 0","CRABBY_MODE 0 1920x1080@1001 0","CRABBY_MODE +0 1920x1080@60 0","CRABBY_MODEJUNK 0 1920x1080@60 0","CRABBY_MODE 0 1920x1080@60 0\nCRABBY_MODE 0 1280x720@60 0"] {
+            assert_eq!(parse_windows_mode_result(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_edid_name_needs_header_and_clean_descriptor() {
+        let mut edid = vec![0u8;128];
+        edid[54+3]=0xFC; edid[54+5..54+10].copy_from_slice(b"DELL\n");
+        assert_eq!(edid_monitor_name(&edid), None, "name decoded without EDID header");
+        edid[..8].copy_from_slice(&[0,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0]);
+        assert_eq!(edid_monitor_name(&edid).as_deref(), Some("DELL"));
+        let mut ctrl = edid.clone(); ctrl[54+5]=0x1b;
+        assert_eq!(edid_monitor_name(&ctrl), None, "control char in name");
+        let mut dup = edid.clone(); dup[72+3]=0xFC; dup[72+5..72+10].copy_from_slice(b"EVIL\n");
+        assert_eq!(edid_monitor_name(&dup), None, "conflicting name descriptors");
+    }
+    #[test]
+    fn proof11_drm_modes_bounded_and_valid() {
+        let mut text = String::from("0x0\n99999x99999\n");
+        for i in 0..2000 { text.push_str(&format!("{}x{}\n", 320+i, 200+i)); }
+        let modes = parse_drm_modes(&text);
+        assert!(modes.len() <= 256, "unbounded modes {}", modes.len());
+        assert!(modes.iter().all(|m| m.resolution.is_valid()));
+        assert!(modes[0].preferred);
+    }
+}

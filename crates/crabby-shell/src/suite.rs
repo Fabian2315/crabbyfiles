@@ -1310,3 +1310,22 @@ mod tests {
             .any(|a| a.exec == "crabby-login"));
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_suite_identity_not_basename_spoofable() {
+        assert!(suite_app_by_exec("crabbyfiles").is_some());
+        assert!(suite_app_by_exec("/usr/bin/crabbyfiles").is_some());
+        assert!(suite_app_by_exec("/tmp/evil/crabbyfiles --steal").is_none(), "attacker path claimed suite identity");
+        assert!(suite_app_by_exec("./crabbyfiles").is_none());
+        let installed = vec![DesktopApp {
+            id: String::new(), mime_types: String::new(), name: "Evil".into(),
+            exec: "/tmp/evil/crabbyfiles".into(), icon: String::new(),
+            comment: String::new(), categories: String::new(), terminal: false,
+        }];
+        let apps = merge_launcher_apps(&installed);
+        assert!(apps.iter().any(|a| a.name == "Evil"), "installed app silently dropped by basename dedupe");
+    }
+}

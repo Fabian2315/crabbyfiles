@@ -131,3 +131,15 @@ mod tests {
         assert_eq!(parse_offset_hhmm("0500"), None);
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::parse_offset_hhmm;
+    #[test]
+    fn proof11_offset_negative_zero_and_padding_refused() {
+        assert_eq!(parse_offset_hhmm("+0000"), Some(0));
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm(" +0530 "), None);
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+    }
+}

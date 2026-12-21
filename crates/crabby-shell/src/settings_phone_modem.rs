@@ -664,3 +664,18 @@ mod rows_tests {
         assert!(rows.iter().any(|r| r.id == "phone.current_location"));
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_trailing_fields_and_duplicate_current_refused() {
+        let (s, skipped) = PhoneModemSettings::from_text("phone.location.Office=44::9:1:tone:*70:EXTRA:JUNK\n").unwrap();
+        assert!(s.locations.is_empty() && skipped >= 1, "trailing location fields ignored");
+        let (s, skipped) = PhoneModemSettings::from_text("phone.modem.M=/dev/ttyACM0:115200:1.0:extra\n").unwrap();
+        assert!(s.modems.is_empty() && skipped >= 1, "trailing modem fields ignored");
+        let (s, skipped) = PhoneModemSettings::from_text("phone.current_location=Home\nphone.current_location=Office\n").unwrap();
+        assert_eq!(s.current_location.as_deref(), Some("Home"));
+        assert!(skipped >= 1, "duplicate current_location last-won uncounted");
+    }
+}

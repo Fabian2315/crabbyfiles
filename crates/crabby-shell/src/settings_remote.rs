@@ -633,3 +633,18 @@ mod rows_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_duplicate_security_keys_refused() {
+        let text = "remote.desktop.enabled=false\nremote.desktop.enabled=true\nremote.desktop.require_network_level_auth=true\nremote.desktop.require_network_level_auth=false\nremote.desktop.allowed_user=mallory\n";
+        assert!(RemoteSettings::from_text(text).is_err(), "appended duplicates flipped remote security posture");
+        let text2 = "remote.assistance.enabled=false\nremote.assistance.enabled=true\n";
+        assert!(RemoteSettings::from_text(text2).is_err());
+        // Repeatable allowed_user still works.
+        let ok = "remote.desktop.allowed_user=alice\nremote.desktop.allowed_user=bob\n";
+        assert!(RemoteSettings::from_text(ok).is_ok());
+    }
+}

@@ -672,3 +672,25 @@ mod proof9_tests {
         assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\n").is_some());
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_proc_numbers_canonical_and_unambiguous() {
+        assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\n").is_some());
+        assert_eq!(parse_cpu_times("cpu +1 2 3 4 5 6 7 8\n"), None);
+        assert_eq!(parse_cpu_times("cpu 01 2 3 4 5 6 7 8\n"), None);
+        assert_eq!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\ncpu 9 9 9 9 9 9 9 9\n"), None, "duplicate aggregate cpu line");
+        assert_eq!(parse_cpu_count("cpu0 1\ncpu+1 1\ncpu01 1\ncpu2 1\n"), 2);
+        assert_eq!(parse_meminfo("MemTotal: +100 kB\nMemAvailable: 50 kB\n"), None);
+        assert_eq!(parse_loadavg("1e0 0.50 0.25 1/100 123"), None);
+        assert_eq!(parse_loadavg("+1.00 0.50 0.25 1/100 123"), None);
+        assert_eq!(parse_loadavg("1.00 0.50 0.25 200/100 123"), None, "running > total");
+        assert_eq!(parse_loadavg("1.00 0.50 0.25 1/100 0"), None, "pid 0");
+        assert_eq!(parse_uptime("1e5 2e5"), None);
+        assert_eq!(parse_battery("BAT0","Battery","+73","Charging"), None);
+        assert_eq!(parse_battery("BAT0","battery","73","Charging"), None, "case-variant type");
+        assert_eq!(parse_battery("BAT0","Battery","73","charging"), None, "case-variant status");
+    }
+}

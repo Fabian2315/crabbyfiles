@@ -599,3 +599,14 @@ mod rows_tests {
         assert!(rows.iter().any(|r| r.id == "charmap.block"));
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_block_page_huge_page_no_overflow() {
+        assert!(block_page(&BLOCKS[0], usize::MAX / PAGE_SIZE + 1).is_empty());
+        assert!(block_page(&BLOCKS[0], usize::MAX).is_empty());
+        assert!(!block_page(&BLOCKS[0], 0).is_empty());
+    }
+}

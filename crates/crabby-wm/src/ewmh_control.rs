@@ -924,3 +924,16 @@ mod proof7b_tests {
         .is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_cli_spec_canonical_bounded_ids() {
+        assert!(parse_cli_spec("activate:0x200").is_ok());
+        assert!(parse_cli_spec("switch:2").is_ok());
+        for bad in ["activate:0","activate:+512","activate:0512","activate:0x000200","activate:4294967296","switch:+2","switch:02","switch:999999999","moveresize:0x200:10,10,0,600","moveresize:0x200:10,10,-5,600","moveresize:0x200:+10,10,800,600"] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
+    }
+}

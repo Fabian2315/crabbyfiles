@@ -7030,3 +7030,52 @@ mod spatial_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_sample_rate_canonical_and_in_range() {
+        assert_eq!(SampleRate::parse("48000"), Some(SampleRate { hz: 48000 }));
+        assert_eq!(SampleRate::parse("44.1 kHz"), Some(SampleRate { hz: 44100 }));
+        assert_eq!(SampleRate::parse("48kHz"), Some(SampleRate { hz: 48000 }));
+        for bad in ["0","7999","384001","+48000","048000","48 garbage khz","999999khz","44.1005khz","-48khz","48.0.1khz","khz","48 khz junk"] {
+            assert_eq!(SampleRate::parse(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_wpctl_volume_exact_not_clamped_or_guessed() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.50 [MUTED]"), Some((150, true)));
+        for bad in ["Volume: NaN","Volume: inf","Volume: -0.50","Volume: 1.51","Volume: 6e-1","Volume: 0.60 extra","Volume: 0.60 [MUTED] extra","Volume:0.60","junk Volume: 0.60","Volume: +0.60","Volume: .60","Volume: 0.60000"] {
+            assert_eq!(parse_wpctl_volume(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_pactl_volume_no_shift_or_conflict() {
+        assert_eq!(parse_pactl_volume("Volume: front-left: 39321 /  60% / -13 dB, front-right: 39321 /  60% / -13 dB"), Some(60));
+        for bad in ["junk 60%","Volume: front-left: 1 / 999% / 0 dB, front-right: 1 / 60% / 0 dB","Volume: front-left: 1 / +60% / 0 dB","Volume: front-left: 1 / 060% / 0 dB","Volume: front-left: 1 / 151% / 0 dB","Volume: front-left: 1 / 60% / 0 dB, front-right: 1 / 61% / 0 dB","Volume: no percent"] {
+            assert_eq!(parse_pactl_volume(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_wpctl_get_and_amixer_unambiguous() {
+        assert_eq!(parse_wpctl_get_volume("Volume: 0.60 [MUTED]").map(|(v,m)|(v.percent,m)), Some((60,true)));
+        for bad in ["Volume: 0.60 UNMUTED","Volume: 9.99","Volume: NaN","Volume: 0.60 [MUTED] [MUTED]","Volume: 0.60 junk"] {
+            assert_eq!(parse_wpctl_get_volume(bad), None, "{bad}");
+        }
+        assert_eq!(parse_amixer_sget("  Front Left: Playback 1 [60%] [on]\n").map(|(v,m)|(v.percent,m)), Some((60,false)));
+        for bad in ["  Front Left: Playback 1 [60%] [on] [off]\n","  Front Left: Playback 1 [151%] [on]\n","junk 60% [off]\n","  Front Left: Playback 1 [060%] [on]\n"] {
+            assert_eq!(parse_amixer_sget(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_pactl_info_duplicate_default_ambiguous() {
+        let info = parse_pactl_info("Default Sink: a\nDefault Sink: b\nDefault Source: mic\n");
+        assert_eq!(info.default_sink, None, "duplicate default sink first/last-won");
+        assert_eq!(info.default_source.as_deref(), Some("mic"));
+        let info = parse_pactl_info("Default Sink: \nServer Name: x\nServer Name: y\n");
+        assert_eq!(info.default_sink, None);
+        assert_eq!(info.server_name, None);
+    }
+}
