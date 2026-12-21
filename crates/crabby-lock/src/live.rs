@@ -417,12 +417,17 @@ pub fn battery_minutes(
 }
 
 fn read_sys_i64(dir: &Path, name: &str) -> Option<i64> {
-    read_bounded(&dir.join(name), 4096)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|v| *v >= 0)
+    // Canonical kernel spelling (optional trailing newline):
+    // signed, leading-zero or padded values are not readings.
+    let text = read_bounded(&dir.join(name), 4096).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
 /// Battery from a power-supply root (injectable for tests).
@@ -2817,7 +2822,14 @@ mod proof11_tests {
     fn proof11_sysfs_numbers_canonical() {
         let dir = std::env::temp_dir().join(format!("crabby-lock-proof11-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (text, want) in [("73\n", Some(73)), ("+73\n", None), ("073\n", None), ("-0\n", None), (" 73\n", None), ("73 \n", None)] {
+        for (text, want) in [
+            ("73\n", Some(73)),
+            ("+73\n", None),
+            ("073\n", None),
+            ("-0\n", None),
+            (" 73\n", None),
+            ("73 \n", None),
+        ] {
             std::fs::write(dir.join("capacity"), text).unwrap();
             assert_eq!(read_sys_i64(&dir, "capacity"), want, "{text:?}");
         }

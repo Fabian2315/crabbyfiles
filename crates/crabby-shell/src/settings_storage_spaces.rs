@@ -18,6 +18,8 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Smallest disk a pool accepts (1 GiB); below this the metadata
 /// overhead makes pooling pointless and Windows refuses too.
 pub const MIN_DISK_BYTES: u64 = 1 << 30;
+/// Sanity ceiling (1 PiB): larger is corrupt, not capacity.
+pub const MAX_DISK_BYTES: u64 = 1 << 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resiliency {
@@ -168,7 +170,11 @@ pub struct StoragePool {
 
 impl StoragePool {
     pub fn raw_bytes(&self) -> u64 {
-        self.disks.iter().map(|d| d.bytes).sum()
+        // Saturating: forged pub fields must not overflow-panic
+        // or wrap into a smaller plausible capacity.
+        self.disks
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.bytes))
     }
 
     /// Usable capacity for a new space of `resiliency`, using the
@@ -205,7 +211,7 @@ impl StoragePool {
                     }
                 }
             })
-            .sum()
+            .fold(0u64, |acc, v| acc.saturating_add(v))
     }
 
     /// Thin spaces promise more than the pool can back today.
@@ -239,6 +245,12 @@ impl StoragePool {
         if !valid_name(&disk.id) {
             return Err(SpacesError::InvalidName(disk.id));
         }
+        if disk.bytes > MAX_DISK_BYTES {
+            return Err(SpacesError::DiskTooSmall {
+                id: disk.id,
+                bytes: disk.bytes,
+            });
+        }
         if disk.bytes < MIN_DISK_BYTES {
             return Err(SpacesError::DiskTooSmall {
                 id: disk.id,
@@ -263,6 +275,12 @@ impl StoragePool {
     }
 
     pub fn add_space(&mut self, space: Space) -> Result<(), SpacesError> {
+        if space.provisioned_bytes > MAX_DISK_BYTES {
+            return Err(SpacesError::ExceedsUsable {
+                want: space.provisioned_bytes,
+                usable: self.usable_bytes(space.resiliency),
+            });
+        }
         if !valid_name(&space.name) {
             return Err(SpacesError::InvalidName(space.name));
         }
@@ -662,10 +680,21 @@ mod proof11_tests {
         assert_eq!(pool.disks.len(), 0, "absurd disk bytes accepted");
         assert_eq!(skipped, 2);
         // Forged pub struct must not panic/wrap either.
-        let forged = StoragePool { disks: vec![
-            PoolDisk { id: "a".into(), bytes: u64::MAX, health: DiskHealth::Healthy },
-            PoolDisk { id: "b".into(), bytes: u64::MAX, health: DiskHealth::Healthy },
-        ], spaces: vec![] };
+        let forged = StoragePool {
+            disks: vec![
+                PoolDisk {
+                    id: "a".into(),
+                    bytes: u64::MAX,
+                    health: DiskHealth::Healthy,
+                },
+                PoolDisk {
+                    id: "b".into(),
+                    bytes: u64::MAX,
+                    health: DiskHealth::Healthy,
+                },
+            ],
+            spaces: vec![],
+        };
         assert_eq!(forged.raw_bytes(), u64::MAX);
     }
 }

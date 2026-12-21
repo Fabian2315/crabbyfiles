@@ -60,15 +60,35 @@ impl Chord {
             return Err("empty chord".into());
         }
         for part in &parts[..parts.len() - 1] {
-            match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => chord.ctrl = true,
-                "alt" => chord.alt = true,
-                "shift" => chord.shift = true,
-                "super" | "win" | "meta" | "cmd" | "command" => chord.sup = true,
+            // Duplicate modifiers (incl. alias spellings) are
+            // malformed, not silently the same chord.
+            let slot = match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => &mut chord.ctrl,
+                "alt" => &mut chord.alt,
+                "shift" => &mut chord.shift,
+                "super" | "win" | "meta" | "cmd" | "command" => &mut chord.sup,
                 other => return Err(format!("unknown modifier {other:?}")),
+            };
+            if *slot {
+                return Err(format!("duplicate modifier {part:?}"));
             }
+            *slot = true;
         }
-        chord.key = canonical_key(parts[parts.len() - 1]);
+        let raw_key = parts[parts.len() - 1];
+        // Bounded plain key name: no controls, spaces or
+        // absurd function-key numbers.
+        if raw_key.len() > 16
+            || raw_key.chars().any(|c| c.is_control() || c.is_whitespace())
+            || (raw_key.len() > 1
+                && raw_key[..1].eq_ignore_ascii_case("f")
+                && raw_key[1..].bytes().all(|b| b.is_ascii_digit())
+                && raw_key[1..]
+                    .parse::<u32>()
+                    .map_or(true, |n| !(1..=35).contains(&n)))
+        {
+            return Err(format!("bad key {raw_key:?}"));
+        }
+        chord.key = canonical_key(raw_key);
         if chord.key.is_empty() || is_modifier_name(&chord.key) {
             return Err("chord has no key".into());
         }
@@ -420,7 +440,15 @@ mod proof11_tests {
     #[test]
     fn proof11_chord_duplicate_modifiers_and_junk_keys_refused() {
         assert!(Chord::parse("Ctrl+Alt+T").is_ok());
-        for bad in ["Ctrl+Ctrl+T","Super+Win+T","Ctrl+Control+T","Ctrl+\u{1}","Ctrl+My Key","Ctrl+F999999","Ctrl+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+        for bad in [
+            "Ctrl+Ctrl+T",
+            "Super+Win+T",
+            "Ctrl+Control+T",
+            "Ctrl+\u{1}",
+            "Ctrl+My Key",
+            "Ctrl+F999999",
+            "Ctrl+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
             assert!(Chord::parse(bad).is_err(), "{bad:?}");
         }
     }

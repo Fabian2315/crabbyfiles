@@ -421,19 +421,18 @@ impl OptimizeSettings {
             };
             let drive = (|| {
                 let media = MediaKind::from_slug(&get("media")?)?;
-                let label = get("label").unwrap_or_else(|| {
-                    // Long mount paths still need a bounded
-                    // display label when none was recorded.
-                    let mut end = id.len().min(MAX_DRIVE_LABEL_LEN);
-                    while end > 0 && !id.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    id[..end].to_string()
-                });
-                let size_bytes = match get("size_bytes") {
-                    Some(v) => v.parse::<u64>().ok()?,
-                    None => 0,
-                };
+                // media+label+size_bytes+excluded are the
+                // record: a partial drive must not be guessed
+                // into a due TRIM/defrag target with invented
+                // label/size/exclusion.
+                let label = get("label")?;
+                if label.is_empty() || label.chars().count() > MAX_DRIVE_LABEL_LEN {
+                    return None;
+                }
+                let size_bytes: u64 = get("size_bytes")?.parse().ok()?;
+                if size_bytes == 0 {
+                    return None;
+                }
                 let last_optimized_day = match get("last_optimized_day") {
                     Some(v) => Some(v.parse::<i64>().ok()?),
                     None => None,
@@ -448,10 +447,7 @@ impl OptimizeSettings {
                     }
                     None => None,
                 };
-                let excluded = match get("excluded") {
-                    Some(v) => parse_bool(&v)?,
-                    None => false,
-                };
+                let excluded = parse_bool(&get("excluded")?)?;
                 Some(Drive {
                     label,
                     id: id.clone(),
@@ -853,8 +849,13 @@ mod proof11_tests {
     use super::*;
     #[test]
     fn proof11_incomplete_drive_not_planned() {
-        let (s, skipped) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\n").unwrap();
-        assert!(s.drives.is_empty(), "incomplete drive guessed into plan: {:?}", s.drives);
+        let (s, skipped) =
+            OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\n").unwrap();
+        assert!(
+            s.drives.is_empty(),
+            "incomplete drive guessed into plan: {:?}",
+            s.drives
+        );
         assert!(skipped >= 1);
         let (s, _) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\ndrive./dev/sda.label=SSD\ndrive./dev/sda.size_bytes=0\ndrive./dev/sda.excluded=false\n").unwrap();
         assert!(s.drives.is_empty(), "zero-size drive accepted");

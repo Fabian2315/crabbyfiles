@@ -413,13 +413,43 @@ pub fn plan(
 }
 
 fn parse_window_id(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
+    // Canonical XID: non-zero, fits u32 (a wider value would
+    // truncate onto a different window), no sign/leading
+    // zeros/padding in either spelling.
+    let bad = || format!("bad window id {s:?} (decimal or 0xHEX)");
+    let value = if let Some(hex) = s.strip_prefix("0x") {
+        if hex.is_empty()
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex.len() > 1 && hex.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        u64::from_str_radix(hex, 16).map_err(|_| bad())?
     } else {
-        s.parse::<u64>()
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        s.parse::<u64>().map_err(|_| bad())?
     };
-    parsed.map_err(|_| format!("bad window id {s:?} (decimal or 0xHEX)"))
+    if value == 0 || value > u64::from(u32::MAX) {
+        return Err(bad());
+    }
+    Ok(value)
+}
+
+fn parse_canonical_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Parse the CLI spec (desktops are 1-based here, as users see
@@ -429,12 +459,13 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
 pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let desktop_1based = |s: &str| -> Result<usize, String> {
-        let n: usize = s
-            .trim()
-            .parse()
-            .map_err(|_| format!("bad desktop {s:?} (1-based number)"))?;
-        n.checked_sub(1)
-            .ok_or_else(|| "desktops are 1-based; 0 is invalid".to_string())
+        // Canonical and bounded: no sign/leading zeros, and a
+        // desktop count no WM reports is refused at parse
+        // time, not wrapped in plan data.
+        let n = parse_canonical_i32(s)
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or_else(|| format!("bad desktop {s:?} (1-based number)"))?;
+        Ok((n - 1) as usize)
     };
     match parts.as_slice() {
         ["activate", id] => Ok(ControlRequest::Activate {
@@ -468,14 +499,16 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
         ["moveresize", id, rect] => {
             let nums: Vec<i32> = rect
                 .split(',')
-                .map(|n| n.trim().parse::<i32>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("bad rect {rect:?} (x,y,w,h)"))?;
+                .map(parse_canonical_i32)
+                .collect::<Option<_>>()
+                .ok_or_else(|| format!("bad rect {rect:?} (x,y,w,h)"))?;
             match nums.as_slice() {
-                [x, y, w, h] => Ok(ControlRequest::MoveResize {
-                    window: parse_window_id(id)?,
-                    rect: Geo::new(*x, *y, *w, *h),
-                }),
+                [x, y, w, h] if *w > 0 && *h > 0 && *w <= 32768 && *h <= 32768 => {
+                    Ok(ControlRequest::MoveResize {
+                        window: parse_window_id(id)?,
+                        rect: Geo::new(*x, *y, *w, *h),
+                    })
+                }
                 _ => Err(format!("bad rect {rect:?} (x,y,w,h)")),
             }
         }
@@ -932,7 +965,19 @@ mod proof11_tests {
     fn proof11_cli_spec_canonical_bounded_ids() {
         assert!(parse_cli_spec("activate:0x200").is_ok());
         assert!(parse_cli_spec("switch:2").is_ok());
-        for bad in ["activate:0","activate:+512","activate:0512","activate:0x000200","activate:4294967296","switch:+2","switch:02","switch:999999999","moveresize:0x200:10,10,0,600","moveresize:0x200:10,10,-5,600","moveresize:0x200:+10,10,800,600"] {
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x000200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "moveresize:0x200:10,10,0,600",
+            "moveresize:0x200:10,10,-5,600",
+            "moveresize:0x200:+10,10,800,600",
+        ] {
             assert!(parse_cli_spec(bad).is_err(), "{bad}");
         }
     }

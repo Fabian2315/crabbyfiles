@@ -46,11 +46,21 @@ impl Resolution {
     }
     /// "1920x1080" as found in `/sys/class/drm/*/modes`.
     pub fn parse(text: &str) -> Option<Resolution> {
-        let (w, h) = text.trim().split_once(['x', 'X'])?;
-        Some(Resolution::new(
-            w.trim().parse().ok()?,
-            h.trim().parse().ok()?,
-        ))
+        // Canonical "1920x1080" only, and in the valid range:
+        // signed/leading-zero/padded/uppercase-separator or
+        // absurd dimensions are not a mode.
+        let text = text.trim();
+        let (w, h) = text.split_once('x')?;
+        let canonical = |v: &str| {
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        };
+        if !canonical(w) || !canonical(h) {
+            return None;
+        }
+        let res = Resolution::new(w.parse().ok()?, h.parse().ok()?);
+        res.is_valid().then_some(res)
     }
     pub fn aspect_ratio(self) -> f64 {
         if self.height == 0 {
@@ -95,7 +105,11 @@ pub struct RefreshRate {
 
 impl RefreshRate {
     pub const fn from_hz(hz: u32) -> RefreshRate {
-        RefreshRate { millihz: hz * 1000 }
+        // Saturating: a forged huge Hz must not panic (debug)
+        // or wrap into a plausible rate (release).
+        RefreshRate {
+            millihz: hz.saturating_mul(1000),
+        }
     }
     pub fn hz(self) -> f64 {
         f64::from(self.millihz) / 1000.0
@@ -1510,8 +1524,13 @@ pub fn connector_name_from_sysfs(entry: &str) -> Option<String> {
 /// as a placeholder the compositor backend must replace with real
 /// rates; callers must not present 60 Hz as measured fact.
 pub fn parse_drm_modes(text: &str) -> Vec<DisplayMode> {
+    // Bounded: a hostile modes file cannot grow the list (or
+    // the dedupe scan) without limit.
     let mut modes: Vec<DisplayMode> = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(4096) {
+        if modes.len() >= 256 {
+            break;
+        }
         let Some(res) = Resolution::parse(line) else {
             continue;
         };
@@ -1554,23 +1573,43 @@ pub fn edid_monitor_name(edid: &[u8]) -> Option<String> {
     if edid.len() < 128 {
         return None;
     }
-    // Four 18-byte descriptors start at offset 54.
+    // Same fixed-header check as edid_manufacturer: random
+    // bytes with an 0xFC tag are not a monitor name.
+    const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+    if edid[..8] != HEADER {
+        return None;
+    }
+    // Four 18-byte descriptors start at offset 54. Conflicting
+    // name descriptors are ambiguous; control/non-ASCII bytes
+    // are not a display name.
+    let mut found: Option<String> = None;
     for i in 0..4 {
         let start = 54 + i * 18;
         let block = &edid[start..start + 18];
         if block[0] == 0 && block[1] == 0 && block[2] == 0 && block[3] == 0xFC {
-            let text: String = block[5..]
+            if block[4] != 0 {
+                return None;
+            }
+            let raw: Vec<u8> = block[5..]
                 .iter()
                 .take_while(|&&b| b != 0x0A && b != 0)
-                .map(|&b| b as char)
+                .copied()
                 .collect();
-            let name = text.trim().to_string();
-            if !name.is_empty() {
-                return Some(name);
+            if raw.iter().any(|&b| !(0x20..0x7F).contains(&b)) {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&raw).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            match &found {
+                Some(prev) if *prev != name => return None,
+                Some(_) => {}
+                None => found = Some(name),
             }
         }
     }
-    None
+    found
 }
 
 /// Read connected displays from a DRM sysfs root (normally
@@ -2048,21 +2087,55 @@ fn valid_output_name(name: &str) -> bool {
 /// Current mode for one output from `xrandr --query` text: the
 /// mode line carrying `*`. Returns (resolution, refresh Hz).
 pub fn parse_xrandr_current(text: &str, output: &str) -> Option<(Resolution, u32)> {
+    // Exactly one section for the output and exactly one
+    // current (`*`) rate in it, spelled as a plain decimal
+    // in range: NaN/inf/signed/scientific rates and duplicate
+    // sections are ambiguous, not a current mode.
     let mut in_output = false;
-    for line in text.lines() {
+    let mut seen_output = false;
+    let mut found: Option<(Resolution, u32)> = None;
+    for line in text.lines().take(8192) {
         if !line.starts_with(char::is_whitespace) {
-            in_output = line.split_whitespace().next() == Some(output);
+            let is_output = line.split_whitespace().next() == Some(output);
+            if is_output {
+                if seen_output {
+                    return None;
+                }
+                seen_output = true;
+            }
+            in_output = is_output;
             continue;
         }
         if in_output && line.contains('*') {
+            if found.is_some() {
+                return None;
+            }
             let mut parts = line.split_whitespace();
             let res = Resolution::parse(parts.next()?)?;
-            let rate = parts.find(|t| t.contains('*'))?;
-            let hz: f64 = rate.trim_end_matches(['*', '+']).parse().ok()?;
-            return Some((res, hz.round() as u32));
+            let mut rates = parts.filter(|t| t.contains('*'));
+            let rate = rates.next()?;
+            if rates.next().is_some() {
+                return None;
+            }
+            let rate = rate.strip_suffix('+').unwrap_or(rate);
+            let num = rate.strip_suffix('*')?;
+            let (whole, frac) = num.split_once('.')?;
+            if whole.is_empty()
+                || !whole.bytes().all(|b| b.is_ascii_digit())
+                || (whole.len() > 1 && whole.starts_with('0'))
+                || frac.len() != 2
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hz: f64 = num.parse().ok()?;
+            if !(10.0..=1000.0).contains(&hz) {
+                return None;
+            }
+            found = Some((res, hz.round() as u32));
         }
     }
-    None
+    found
 }
 
 /// First persistent screen id + its resolution from
@@ -2131,19 +2204,39 @@ Write-Output ("CRABBY_MODE " + $code + " " + $cur.dmPelsWidth + "x" + $cur.dmPel
 /// Parse the template's `CRABBY_MODE` line:
 /// (result code, width, height, Hz, orientation).
 pub fn parse_windows_mode_result(text: &str) -> Option<(i32, u32, u32, u32, u32)> {
-    let line = text.lines().find(|l| l.trim().starts_with("CRABBY_MODE"))?;
-    let mut parts = line.split_whitespace();
-    parts.next()?;
-    let code: i32 = parts.next()?.parse().ok()?;
-    let (res, hz) = parts.next()?.split_once('@')?;
+    // Exactly one marker line, exact field count, canonical
+    // integers, Hz/orientation in the ranges the script can
+    // legitimately report.
+    let mut lines = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("CRABBY_MODE"));
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let canonical = |v: &str| {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+            && v != "-0"
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 4 || parts[0] != "CRABBY_MODE" || !canonical(parts[1]) {
+        return None;
+    }
+    let code: i32 = parts[1].parse().ok()?;
+    let (res, hz) = parts[2].split_once('@')?;
     let res = Resolution::parse(res)?;
-    Some((
-        code,
-        res.width,
-        res.height,
-        hz.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ))
+    if !canonical(hz) || !canonical(parts[3]) {
+        return None;
+    }
+    let hz: u32 = hz.parse().ok()?;
+    let orientation: u32 = parts[3].parse().ok()?;
+    if !(10..=1000).contains(&hz) || orientation > 3 {
+        return None;
+    }
+    Some((code, res.width, res.height, hz, orientation))
 }
 
 fn powershell_argv(script: &str) -> Vec<String> {
@@ -3614,8 +3707,20 @@ mod proof11_tests {
     use super::*;
     #[test]
     fn proof11_resolution_canonical_and_valid() {
-        assert_eq!(Resolution::parse("1920x1080"), Some(Resolution::new(1920,1080)));
-        for bad in ["0x0","319x200","16385x1080","+1920x1080","01920x1080","1920 x 1080","1920X1080","1920x1080 junk"] {
+        assert_eq!(
+            Resolution::parse("1920x1080"),
+            Some(Resolution::new(1920, 1080))
+        );
+        for bad in [
+            "0x0",
+            "319x200",
+            "16385x1080",
+            "+1920x1080",
+            "01920x1080",
+            "1920 x 1080",
+            "1920X1080",
+            "1920x1080 junk",
+        ] {
             assert_eq!(Resolution::parse(bad), None, "{bad}");
         }
     }
@@ -3628,39 +3733,77 @@ mod proof11_tests {
     #[test]
     fn proof11_xrandr_rate_exact_and_unambiguous() {
         let ok = "HDMI-A-1 connected\n   1920x1080     60.00*+  59.94\n";
-        assert_eq!(parse_xrandr_current(ok, "HDMI-A-1"), Some((Resolution::new(1920,1080),60)));
-        for rate in ["NaN*","inf*","-60.00*","0.00*","1e3*","1001.00*","60.00**"] {
+        assert_eq!(
+            parse_xrandr_current(ok, "HDMI-A-1"),
+            Some((Resolution::new(1920, 1080), 60))
+        );
+        for rate in [
+            "NaN*", "inf*", "-60.00*", "0.00*", "1e3*", "1001.00*", "60.00**",
+        ] {
             let text = format!("HDMI-A-1 connected\n   1920x1080     {rate}\n");
             assert_eq!(parse_xrandr_current(&text, "HDMI-A-1"), None, "{rate}");
         }
         let dup = "HDMI-A-1 connected\n   1920x1080     60.00*\nHDMI-A-1 connected\n   1280x720     60.00*\n";
-        assert_eq!(parse_xrandr_current(dup, "HDMI-A-1"), None, "duplicate output section");
+        assert_eq!(
+            parse_xrandr_current(dup, "HDMI-A-1"),
+            None,
+            "duplicate output section"
+        );
         let two = "HDMI-A-1 connected\n   1920x1080     60.00*  59.94*\n";
-        assert_eq!(parse_xrandr_current(two, "HDMI-A-1"), None, "two current rates");
+        assert_eq!(
+            parse_xrandr_current(two, "HDMI-A-1"),
+            None,
+            "two current rates"
+        );
     }
     #[test]
     fn proof11_windows_mode_exact() {
-        assert_eq!(parse_windows_mode_result("CRABBY_MODE 0 1920x1080@60 0"), Some((0,1920,1080,60,0)));
-        for bad in ["CRABBY_MODE 0 1920x1080@60 0 extra","CRABBY_MODE 0 1920x1080@60 4","CRABBY_MODE 0 1920x1080@0 0","CRABBY_MODE 0 1920x1080@1001 0","CRABBY_MODE +0 1920x1080@60 0","CRABBY_MODEJUNK 0 1920x1080@60 0","CRABBY_MODE 0 1920x1080@60 0\nCRABBY_MODE 0 1280x720@60 0"] {
+        assert_eq!(
+            parse_windows_mode_result("CRABBY_MODE 0 1920x1080@60 0"),
+            Some((0, 1920, 1080, 60, 0))
+        );
+        for bad in [
+            "CRABBY_MODE 0 1920x1080@60 0 extra",
+            "CRABBY_MODE 0 1920x1080@60 4",
+            "CRABBY_MODE 0 1920x1080@0 0",
+            "CRABBY_MODE 0 1920x1080@1001 0",
+            "CRABBY_MODE +0 1920x1080@60 0",
+            "CRABBY_MODEJUNK 0 1920x1080@60 0",
+            "CRABBY_MODE 0 1920x1080@60 0\nCRABBY_MODE 0 1280x720@60 0",
+        ] {
             assert_eq!(parse_windows_mode_result(bad), None, "{bad}");
         }
     }
     #[test]
     fn proof11_edid_name_needs_header_and_clean_descriptor() {
-        let mut edid = vec![0u8;128];
-        edid[54+3]=0xFC; edid[54+5..54+10].copy_from_slice(b"DELL\n");
-        assert_eq!(edid_monitor_name(&edid), None, "name decoded without EDID header");
-        edid[..8].copy_from_slice(&[0,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0]);
+        let mut edid = vec![0u8; 128];
+        edid[54 + 3] = 0xFC;
+        edid[54 + 5..54 + 10].copy_from_slice(b"DELL\n");
+        assert_eq!(
+            edid_monitor_name(&edid),
+            None,
+            "name decoded without EDID header"
+        );
+        edid[..8].copy_from_slice(&[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
         assert_eq!(edid_monitor_name(&edid).as_deref(), Some("DELL"));
-        let mut ctrl = edid.clone(); ctrl[54+5]=0x1b;
+        let mut ctrl = edid.clone();
+        ctrl[54 + 5] = 0x1b;
         assert_eq!(edid_monitor_name(&ctrl), None, "control char in name");
-        let mut dup = edid.clone(); dup[72+3]=0xFC; dup[72+5..72+10].copy_from_slice(b"EVIL\n");
-        assert_eq!(edid_monitor_name(&dup), None, "conflicting name descriptors");
+        let mut dup = edid.clone();
+        dup[72 + 3] = 0xFC;
+        dup[72 + 5..72 + 10].copy_from_slice(b"EVIL\n");
+        assert_eq!(
+            edid_monitor_name(&dup),
+            None,
+            "conflicting name descriptors"
+        );
     }
     #[test]
     fn proof11_drm_modes_bounded_and_valid() {
         let mut text = String::from("0x0\n99999x99999\n");
-        for i in 0..2000 { text.push_str(&format!("{}x{}\n", 320+i, 200+i)); }
+        for i in 0..2000 {
+            text.push_str(&format!("{}x{}\n", 320 + i, 200 + i));
+        }
         let modes = parse_drm_modes(&text);
         assert!(modes.len() <= 256, "unbounded modes {}", modes.len());
         assert!(modes.iter().all(|m| m.resolution.is_valid()));

@@ -346,9 +346,17 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
     // <=256 chars by `search`, but this is a public helper —
     // a hostile title must not make highlighting quadratic
     // over megabytes. Ranges past the cap are simply absent.
-    let folded: Vec<char> = fold(&title.chars().take(1024).collect::<String>())
-        .chars()
-        .collect();
+    // Fold per original char with an index map: expansions
+    // (ß->ss) must report original-title indices, not
+    // folded-string indices past the end of the title.
+    let mut folded: Vec<char> = Vec::new();
+    let mut origin: Vec<usize> = Vec::new();
+    for (i, c) in title.chars().take(1024).enumerate() {
+        for fc in fold(&c.to_string()).chars() {
+            folded.push(fc);
+            origin.push(i);
+        }
+    }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for tok in &toks {
         let needle: Vec<char> = tok.chars().collect();
@@ -357,7 +365,7 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
         }
         for start in 0..=(folded.len() - needle.len()) {
             if folded[start..start + needle.len()] == needle[..] {
-                ranges.push((start, start + needle.len()));
+                ranges.push((origin[start], origin[start + needle.len() - 1] + 1));
             }
         }
     }

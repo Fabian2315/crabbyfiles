@@ -80,7 +80,12 @@ pub fn now_unix() -> i64 {
 /// the system `date +%z`, else UTC. (Same approach as
 /// crabby-clock; no timezone database, fixed offset only.)
 pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // Optional trailing newline only (date output); padding
+    // and negative zero are not offset spellings.
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s == "-0000" {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(|c| c.is_ascii_digit())
     {

@@ -50,26 +50,52 @@ impl CpuTimes {
     }
 }
 
+fn canonical_u64(v: &str) -> Option<u64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
+/// Plain decimal as /proc writes it: no sign, exponent,
+/// leading zeros or bare fraction.
+fn canonical_decimal(v: &str) -> Option<f64> {
+    let (whole, frac) = v.split_once('.')?;
+    if canonical_u64(whole).is_none()
+        || frac.is_empty()
+        || frac.len() > 6
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 /// Parse the aggregate `cpu` line (not `cpu0`, `cpu1`, ...).
 pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
+    let mut found: Option<CpuTimes> = None;
     for line in stat.lines() {
         let mut parts = line.split_whitespace();
         if parts.next() != Some("cpu") {
             continue;
+        }
+        if found.is_some() {
+            return None; // duplicate aggregate line: ambiguous
         }
         // Strict positional parse: a malformed field must
         // not be skipped, shifting later counters into the
         // wrong slots.
         let mut nums: Vec<u64> = Vec::new();
         for p in parts {
-            nums.push(p.parse().ok()?);
+            nums.push(canonical_u64(p)?);
         }
         // Kernel reports exactly 10 counters (older: 8/9);
         // extra fields are a different/corrupt format.
         if !(8..=10).contains(&nums.len()) {
             return None;
         }
-        return Some(CpuTimes {
+        found = Some(CpuTimes {
             user: nums[0],
             nice: nums[1],
             system: nums[2],
@@ -80,7 +106,7 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
             steal: nums[7],
         });
     }
-    None
+    found
 }
 
 /// Count `cpuN` lines in `/proc/stat`.
@@ -91,7 +117,7 @@ pub fn parse_cpu_count(stat: &str) -> usize {
     for line in stat.lines().take(8192) {
         let name = line.split_whitespace().next().unwrap_or("");
         if name.len() > 3 && name.starts_with("cpu") {
-            if let Ok(n) = name[3..].parse::<u32>() {
+            if let Some(n) = canonical_u64(&name[3..]).and_then(|n| u32::try_from(n).ok()) {
                 if n < 4096 && !seen.contains(&n) {
                     seen.push(n);
                 }
@@ -167,7 +193,7 @@ pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
         if slot.is_some() {
             return None;
         }
-        let value: u64 = parts.next()?.parse().ok()?;
+        let value: u64 = canonical_u64(parts.next()?)?;
         if parts.next() != Some("kB") || parts.next().is_some() {
             return None;
         }
@@ -190,18 +216,23 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     if parts.len() < 3 || parts.len() > 5 {
         return None;
     }
-    let a: f32 = parts[0].parse().ok()?;
-    let b: f32 = parts[1].parse().ok()?;
-    let c: f32 = parts[2].parse().ok()?;
+    let a = canonical_decimal(parts[0])? as f32;
+    let b = canonical_decimal(parts[1])? as f32;
+    let c = canonical_decimal(parts[2])? as f32;
     // Optional kernel tail is exactly "running/total pid";
     // any other trailing junk is a different/corrupt format.
     if parts.len() >= 4 {
         let (run, tot) = parts[3].split_once('/')?;
-        run.parse::<u64>().ok()?;
-        tot.parse::<u64>().ok()?;
+        let run = canonical_u64(run)?;
+        let tot = canonical_u64(tot)?;
+        if tot == 0 || run > tot {
+            return None;
+        }
     }
     if parts.len() == 5 {
-        parts[4].parse::<u64>().ok()?;
+        if canonical_u64(parts[4])? == 0 {
+            return None;
+        }
     }
     // NaN/inf/negative/absurd load is corrupt, not a reading.
     [a, b, c]
@@ -218,9 +249,9 @@ pub fn parse_uptime(text: &str) -> Option<f64> {
     if parts.is_empty() || parts.len() > 2 {
         return None;
     }
-    let v: f64 = parts[0].parse().ok()?;
+    let v: f64 = canonical_decimal(parts[0])?;
     if let Some(idle) = parts.get(1) {
-        let idle: f64 = idle.parse().ok()?;
+        let idle: f64 = canonical_decimal(idle)?;
         if !idle.is_finite() || idle < 0.0 {
             return None;
         }
@@ -253,9 +284,9 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         let mut nums: Vec<u64> = Vec::new();
         let mut malformed = false;
         for p in rest.split_whitespace() {
-            match p.parse() {
-                Ok(n) => nums.push(n),
-                Err(_) => {
+            match canonical_u64(p) {
+                Some(n) => nums.push(n),
+                None => {
                     malformed = true;
                     break;
                 }
@@ -325,7 +356,7 @@ pub fn parse_battery(
     capacity_text: &str,
     status_text: &str,
 ) -> Option<BatteryInfo> {
-    if !type_text.trim().eq_ignore_ascii_case("battery") {
+    if type_text.strip_suffix('\n').unwrap_or(type_text) != "Battery" {
         return None;
     }
     // Drivers may report slightly over 100 while calibrating
@@ -333,15 +364,14 @@ pub fn parse_battery(
     // corrupt, not a full battery. Status is an allowlist:
     // raw sysfs text must not carry spoof/control payloads
     // into the UI.
-    let percent: i64 = capacity_text.trim().parse().ok()?;
+    let percent: i64 = canonical_u64(capacity_text.strip_suffix('\n').unwrap_or(capacity_text))?
+        .try_into()
+        .ok()?;
     if !(0..=110).contains(&percent) {
         return None;
     }
-    let status = status_text.trim();
-    if !["Charging", "Discharging", "Full", "Not charging", "Unknown"]
-        .iter()
-        .any(|s| status.eq_ignore_ascii_case(s))
-    {
+    let status = status_text.strip_suffix('\n').unwrap_or(status_text);
+    if !["Charging", "Discharging", "Full", "Not charging", "Unknown"].contains(&status) {
         return None;
     }
     if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
@@ -681,16 +711,35 @@ mod proof11_tests {
         assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\n").is_some());
         assert_eq!(parse_cpu_times("cpu +1 2 3 4 5 6 7 8\n"), None);
         assert_eq!(parse_cpu_times("cpu 01 2 3 4 5 6 7 8\n"), None);
-        assert_eq!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\ncpu 9 9 9 9 9 9 9 9\n"), None, "duplicate aggregate cpu line");
+        assert_eq!(
+            parse_cpu_times("cpu 1 2 3 4 5 6 7 8\ncpu 9 9 9 9 9 9 9 9\n"),
+            None,
+            "duplicate aggregate cpu line"
+        );
         assert_eq!(parse_cpu_count("cpu0 1\ncpu+1 1\ncpu01 1\ncpu2 1\n"), 2);
-        assert_eq!(parse_meminfo("MemTotal: +100 kB\nMemAvailable: 50 kB\n"), None);
+        assert_eq!(
+            parse_meminfo("MemTotal: +100 kB\nMemAvailable: 50 kB\n"),
+            None
+        );
         assert_eq!(parse_loadavg("1e0 0.50 0.25 1/100 123"), None);
         assert_eq!(parse_loadavg("+1.00 0.50 0.25 1/100 123"), None);
-        assert_eq!(parse_loadavg("1.00 0.50 0.25 200/100 123"), None, "running > total");
+        assert_eq!(
+            parse_loadavg("1.00 0.50 0.25 200/100 123"),
+            None,
+            "running > total"
+        );
         assert_eq!(parse_loadavg("1.00 0.50 0.25 1/100 0"), None, "pid 0");
         assert_eq!(parse_uptime("1e5 2e5"), None);
-        assert_eq!(parse_battery("BAT0","Battery","+73","Charging"), None);
-        assert_eq!(parse_battery("BAT0","battery","73","Charging"), None, "case-variant type");
-        assert_eq!(parse_battery("BAT0","Battery","73","charging"), None, "case-variant status");
+        assert_eq!(parse_battery("BAT0", "Battery", "+73", "Charging"), None);
+        assert_eq!(
+            parse_battery("BAT0", "battery", "73", "Charging"),
+            None,
+            "case-variant type"
+        );
+        assert_eq!(
+            parse_battery("BAT0", "Battery", "73", "charging"),
+            None,
+            "case-variant status"
+        );
     }
 }
