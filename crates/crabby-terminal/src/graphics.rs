@@ -275,6 +275,11 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     }
 
     let mut colors: Vec<SixelColor> = Vec::new();
+    // Index -> slot, so redefining a register is O(1): a
+    // linear scan per definition made a payload of repeated
+    // redefinitions quadratic (proof round 11).
+    let mut color_slots: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut saw_raster = false;
     let mut claimed: Option<(u32, u32)> = None;
     let mut aspect = (1u32, 1u32);
     let mut max_color_index: Option<u16> = None;
@@ -288,13 +293,28 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     while i < data.len() {
         match data[i] {
             b'"' => {
-                // Raster attributes: "Pan;Pad;Ph;Pv
-                let (nums, next) = parse_semi_numbers(data, i + 1, 4)?;
-                if nums.len() < 2 {
-                    return Err(GraphicsError::Malformed("raster attributes need aspect"));
+                // Raster attributes: "Pan;Pad;Ph;Pv — exactly
+                // once, aspect or aspect+claim, never partial
+                // (a 3-field claim was silently ignored, a
+                // second block silently overwrote the first,
+                // and zero aspect was clamped to 1).
+                if saw_raster {
+                    return Err(GraphicsError::Malformed(
+                        "duplicate sixel raster attributes",
+                    ));
                 }
-                aspect = (nums[0].max(1), nums[1].max(1));
-                if nums.len() >= 4 {
+                saw_raster = true;
+                let (nums, next) = parse_semi_numbers(data, i + 1, 4)?;
+                if nums.len() != 2 && nums.len() != 4 {
+                    return Err(GraphicsError::Malformed(
+                        "raster attributes need aspect or aspect+size",
+                    ));
+                }
+                if nums[0] == 0 || nums[1] == 0 {
+                    return Err(GraphicsError::Malformed("zero sixel aspect"));
+                }
+                aspect = (nums[0], nums[1]);
+                if nums.len() == 4 {
                     // A claim past the caps is refused even if the
                     // data is small: renderers pre-allocate from it.
                     check_dim(nums[2], nums[3])?;
@@ -311,8 +331,7 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
                     .map_err(|_| GraphicsError::Malformed("colour index too large"))?;
                 max_color_index = Some(max_color_index.map_or(index, |m| m.max(index)));
                 if nums.len() >= 5 {
-                    if colors.len() >= MAX_SIXEL_COLORS && !colors.iter().any(|c| c.index == index)
-                    {
+                    if colors.len() >= MAX_SIXEL_COLORS && !color_slots.contains_key(&index) {
                         return Err(GraphicsError::TooLarge {
                             what: "sixel colour registers",
                             limit: MAX_SIXEL_COLORS as u64,
@@ -340,9 +359,10 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
                         _ => return Err(GraphicsError::Malformed("sixel colour space not 1/2")),
                     };
                     // Redefinition replaces, never grows unboundedly.
-                    if let Some(slot) = colors.iter_mut().find(|c| c.index == index) {
-                        *slot = SixelColor { index, r, g, b };
+                    if let Some(&slot) = color_slots.get(&index) {
+                        colors[slot] = SixelColor { index, r, g, b };
                     } else {
+                        color_slots.insert(index, colors.len());
                         colors.push(SixelColor { index, r, g, b });
                     }
                 } else if nums.len() != 1 {
@@ -419,6 +439,20 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     let width = max_x as u32;
     let height = ((max_band + 1) * 6) as u32;
     check_dim(width, height)?;
+    if let Some((claimed_w, claimed_h)) = claimed {
+        // The claim is the canvas a renderer allocates; a
+        // claim smaller than the data extent truncates (or
+        // overflows) that allocation. A larger canvas with
+        // blank margins stays legitimate.
+        // Height compares by band: a claim of 8px legitimately
+        // arrives as two 6px bands (actual height 12).
+        if claimed_w < width || claimed_h.div_ceil(6) < height / 6 {
+            return Err(GraphicsError::DimensionMismatch {
+                claimed: (claimed_w, claimed_h),
+                actual: (width, height),
+            });
+        }
+    }
     colors.sort_by_key(|c| c.index);
     Ok(SixelImage {
         width,
@@ -925,6 +959,75 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
     Some(format!("\x1b_Gi={id};{body}\x1b\\").into_bytes())
 }
 
+/// Revalidate one kitty chunk whose pub fields may have been
+/// forged after `parse_kitty`: payload length is recomputed
+/// from the base64 text and must match the recorded field,
+/// geometry/placement/quiet values must be in the domains
+/// the parser enforces, and a final raw transmission must
+/// match its declared geometry.
+fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
+    if cmd.payload_b64.len() > MAX_KITTY_CHUNK_BYTES {
+        return Err(GraphicsError::TooLarge {
+            what: "kitty chunk bytes",
+            limit: MAX_KITTY_CHUNK_BYTES as u64,
+            got: cmd.payload_b64.len() as u64,
+        });
+    }
+    let decoded = base64_decoded_len(&cmd.payload_b64)?;
+    if decoded != cmd.payload_decoded_len {
+        return Err(GraphicsError::Malformed(
+            "kitty payload_decoded_len does not match payload",
+        ));
+    }
+    if decoded > MAX_KITTY_TOTAL_BYTES {
+        return Err(GraphicsError::TooLarge {
+            what: "kitty payload",
+            limit: MAX_KITTY_TOTAL_BYTES as u64,
+            got: decoded as u64,
+        });
+    }
+    if cmd.quiet > 2
+        || cmd.x_offset > 100_000
+        || cmd.y_offset > 100_000
+        || cmd.z.unsigned_abs() > 1_000_000
+        || cmd.unknown_keys.len() > 16
+    {
+        return Err(GraphicsError::Malformed("kitty control value out of range"));
+    }
+    for dim in [cmd.width, cmd.height] {
+        if dim.is_some_and(|d| d == 0 || d > MAX_IMAGE_DIM) {
+            return Err(GraphicsError::Malformed("kitty dimension out of range"));
+        }
+    }
+    if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
+        check_dim(w, h)?;
+    }
+    for cells in [cmd.cols, cmd.rows] {
+        if cells.is_some_and(|c| c == 0 || c > MAX_PLACEMENT_CELLS) {
+            return Err(GraphicsError::Malformed(
+                "kitty placement cells out of range",
+            ));
+        }
+    }
+    if cmd.is_transmission() && !cmd.continuation && cmd.format != KittyFormat::Png {
+        if cmd.width.is_none() || cmd.height.is_none() {
+            return Err(GraphicsError::Malformed(
+                "raw kitty transmission without s=/v= dimensions",
+            ));
+        }
+    }
+    if cmd.is_transmission() && !cmd.continuation && !cmd.more_chunks && !cmd.compressed {
+        if let Some(expected) = cmd.expected_raw_bytes() {
+            if decoded as u64 != expected {
+                return Err(GraphicsError::Malformed(
+                    "kitty raw payload length does not match geometry",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Assembles chunked kitty transmissions. Feed each parsed
 /// chunk; returns the completed command (payload concatenated)
 /// on the final chunk. Bounded: total decoded bytes, chunk
@@ -951,6 +1054,14 @@ impl KittyAssembler {
         self.decoded_total = 0;
     }
     pub fn feed(&mut self, chunk: KittyCommand) -> Result<Option<KittyCommand>, GraphicsError> {
+        // Pub fields can be forged after parsing: revalidate
+        // the chunk whole (payload length recomputed, never
+        // trusted from payload_decoded_len) before any path
+        // — single-shot included — reports it ready.
+        if let Err(e) = validate_kitty_chunk(&chunk) {
+            self.abandon();
+            return Err(e);
+        }
         if self.pending.is_none() {
             if chunk.continuation {
                 // Orphan continuation: geometry lived on a
@@ -1025,8 +1136,14 @@ impl KittyAssembler {
                         }
                     }
                     // Concatenated base64 must still be well-formed
-                    // (padding only at the very end).
-                    base64_decoded_len(&done.payload_b64)?;
+                    // (padding only at the very end), and its
+                    // recomputed length must be the length we
+                    // accounted — not a forged field's claim.
+                    if base64_decoded_len(&done.payload_b64)? != done.payload_decoded_len {
+                        return Err(GraphicsError::Malformed(
+                            "assembled kitty payload length mismatch",
+                        ));
+                    }
                     Ok(Some(done))
                 }
             }

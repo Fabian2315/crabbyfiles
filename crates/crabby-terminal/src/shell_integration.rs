@@ -354,7 +354,12 @@ fn validate_cwd(path: &str) -> bool {
     let b = path.as_bytes();
     path.starts_with('/')
         || path.starts_with("\\\\")
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        // Drive-absolute only: `C:relative` and bare `C:` are
+        // drive-relative, not the absolute cwd this validates.
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'/' || b[2] == b'\\'))
 }
 
 /// Parsed OSC 7 report: the path plus the host that reported
@@ -442,17 +447,22 @@ pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
     validate_cwd(path).then(|| path.to_string())
 }
 
-/// Percent-decode strictly: the result must be valid UTF-8.
+/// Percent-decode strictly: every `%` must introduce two hex
+/// digits and the result must be valid UTF-8. A malformed
+/// escape (`%zz`, trailing `%`) refuses instead of passing
+/// through literally into an adopted cwd.
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && (bytes[i + 1] as char).is_ascii_hexdigit()
-            && (bytes[i + 2] as char).is_ascii_hexdigit()
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !(bytes[i + 1] as char).is_ascii_hexdigit()
+                || !(bytes[i + 2] as char).is_ascii_hexdigit()
+            {
+                return None;
+            }
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
@@ -476,8 +486,12 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     let Some(host) = host.map(|h| h.trim().trim_end_matches('.')) else {
         return true;
     };
-    if host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
+    if host.is_empty() {
+        // An empty host is no evidence of locality (parse
+        // never produces one; a forged cwd_host can).
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
         || host == "::1"
         || host == "[::1]"
         || host == "127.0.0.1"
@@ -521,6 +535,11 @@ pub struct ShellIntegration {
     /// Prompt kind announced by a `P` property, consumed by
     /// the next prompt start.
     pending_prompt_kind: Option<PromptKind>,
+    /// `cwd_host` came from a `RemoteHost` report and pairs
+    /// with the next `CurrentDir` only (proof round 11: a
+    /// stale host attribution must not adopt a later
+    /// unattributed cwd as local/remote).
+    remote_host_pending: bool,
 }
 
 impl Default for ShellIntegration {
@@ -537,6 +556,7 @@ impl ShellIntegration {
             cwd_host: None,
             max_blocks: 500,
             pending_prompt_kind: None,
+            remote_host_pending: false,
         }
     }
 
@@ -584,11 +604,13 @@ impl ShellIntegration {
         if let Some(report) = parse_osc7_full(payload) {
             self.cwd = Some(report.path);
             self.cwd_host = report.host;
+            self.remote_host_pending = false;
             return true;
         }
         if let Some(cwd) = parse_osc9_cwd(payload) {
             self.cwd = Some(cwd);
             self.cwd_host = None;
+            self.remote_host_pending = false;
             return true;
         }
         if let Some(rest) = crate::proof2::split_osc_command(payload)
@@ -600,6 +622,18 @@ impl ShellIntegration {
             if let Some(path) = rest.strip_prefix("CurrentDir=") {
                 if validate_cwd(path) {
                     self.cwd = Some(path.to_string());
+                    if self.remote_host_pending {
+                        // The RemoteHost immediately before
+                        // this CurrentDir attributes it.
+                        self.remote_host_pending = false;
+                    } else if self.cwd_host.is_some() {
+                        // Stale attribution from an earlier
+                        // report: this cwd is unattributed.
+                        // Empty host is "unknown", which
+                        // host_is_local refuses (unlike None,
+                        // the never-reported local default).
+                        self.cwd_host = Some(String::new());
+                    }
                     return true;
                 }
                 return false;
@@ -613,6 +647,7 @@ impl ShellIntegration {
                     })
                 {
                     self.cwd_host = Some(host.to_string());
+                    self.remote_host_pending = true;
                     return true;
                 }
                 return false;
@@ -731,6 +766,13 @@ impl ShellIntegration {
                 }
                 if let Some(cwd) = mark.cwd {
                     self.cwd = Some(cwd);
+                    // OSC 633 carries no host: a previous
+                    // report's attribution does not transfer
+                    // (the shell may have ssh'd since).
+                    if self.cwd_host.is_some() {
+                        self.cwd_host = Some(String::new());
+                    }
+                    self.remote_host_pending = false;
                 }
             }
         }

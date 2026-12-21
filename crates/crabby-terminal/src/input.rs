@@ -539,7 +539,11 @@ fn parse_three(params: &str) -> Option<(u32, u32, u32)> {
     let mut parts = params.split(';');
     let mut next = || {
         let raw = parts.next()?;
-        if raw.is_empty() || raw.len() > 6 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        if raw.is_empty()
+            || raw.len() > 5
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+            || (raw.len() > 1 && raw.starts_with('0'))
+        {
             return None;
         }
         raw.parse::<u32>().ok().filter(|v| *v <= 65_535)
@@ -989,8 +993,24 @@ impl ModeTracker {
         full.push(final_byte);
         match final_byte {
             b'h' | b'l' if body.first() == Some(&b'?') => {
+                // All-or-nothing: one empty/invalid/duplicate
+                // mode refuses the whole sequence instead of
+                // applying the well-formed prefix.
+                let mut modes: Vec<u32> = Vec::new();
+                let mut valid = body.len() > 1;
                 for part in body[1..].split(|b| *b == b';') {
-                    if let Some(mode) = parse_mode_param(part) {
+                    match parse_mode_param(part) {
+                        Some(mode) if !modes.contains(&mode) => modes.push(mode),
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    self.dropped_sequences = self.dropped_sequences.saturating_add(1);
+                } else {
+                    for mode in modes {
                         if events.len() >= MAX_EVENTS_PER_FEED {
                             // The sequence that crosses the
                             // per-feed cap: remaining modes
@@ -1028,14 +1048,19 @@ impl ModeTracker {
     }
 }
 
-/// One DEC mode parameter: digits only, bounded value. Empty
-/// parameters (a bare `CSI ? h`) name no mode and are skipped.
+/// One DEC mode parameter: canonical decimal, 1..=99999.
+/// Empty parameters, leading zeros and mode zero name no
+/// mode and refuse the sequence whole.
 fn parse_mode_param(raw: &[u8]) -> Option<u32> {
-    if raw.is_empty() || raw.len() > 6 || !raw.iter().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty()
+        || raw.len() > 5
+        || !raw.iter().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw[0] == b'0')
+    {
         return None;
     }
     let value: u32 = std::str::from_utf8(raw).ok()?.parse().ok()?;
-    if value > 99_999 {
+    if value == 0 || value > 99_999 {
         return None;
     }
     Some(value)

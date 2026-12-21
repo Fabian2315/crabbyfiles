@@ -222,7 +222,10 @@ pub fn parse_kitty_command(bytes: &[u8]) -> Option<KittyCommand> {
             if params.is_empty() {
                 Some(KittyCommand::Pop(1))
             } else {
-                Some(KittyCommand::Pop(parse_param(params)?))
+                match parse_param(params)? {
+                    0 => None,
+                    count => Some(KittyCommand::Pop(count)),
+                }
             }
         }
         b'=' => {
@@ -256,7 +259,13 @@ pub struct ModifyOtherKeys(pub u8);
 impl ModifyOtherKeys {
     pub const OFF: ModifyOtherKeys = ModifyOtherKeys(0);
     pub fn level(self) -> u8 {
-        self.0.min(2)
+        // Forged levels past 2 are not clamped into a working
+        // level 2; they are off, and query_response says so.
+        if self.0 <= 2 {
+            self.0
+        } else {
+            0
+        }
     }
     pub fn is_on(self) -> bool {
         self.level() > 0
@@ -864,7 +873,9 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
         return None;
     }
     let groups: Vec<&[u8]> = body.split(|b| *b == b';').collect();
-    if groups.len() > MAX_REPORT_GROUPS {
+    if groups.len() > 3 || groups.iter().skip(1).any(|g| g.is_empty()) {
+        // Empty modifier/text groups (`97;u`, `97;;97u`) are
+        // malformed, not defaults.
         return None;
     }
     let key_parts: Vec<&[u8]> = groups[0].split(|b| *b == b':').collect();
@@ -873,6 +884,11 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
     }
     let codepoint = parse_param(key_parts[0])?;
     if !valid_codepoint(codepoint) {
+        return None;
+    }
+    // Trailing empty alternate (`97::`, `97:65:`) refuses;
+    // only the middle empty form (`97::base`) is grammar.
+    if key_parts.last().is_some_and(|raw| raw.is_empty()) {
         return None;
     }
     let alternate = |idx: usize| -> Option<Option<u32>> {
@@ -895,12 +911,10 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
     let mut event = KeyEventType::Press;
     if let Some(raw) = groups.get(1) {
         let parts: Vec<&[u8]> = raw.split(|b| *b == b':').collect();
-        if parts.len() > 2 {
+        if parts.len() > 2 || parts[0].is_empty() {
             return None;
         }
-        if !parts[0].is_empty() {
-            mods = KeyMods::from_modifier_param(parse_param(parts[0])?)?;
-        }
+        mods = KeyMods::from_modifier_param(parse_param(parts[0])?)?;
         if let Some(raw_event) = parts.get(1) {
             event = KeyEventType::from_code(parse_param(raw_event)?)?;
         }
@@ -926,9 +940,6 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
         }
         text = Some(chars);
     }
-    if groups.len() > 3 {
-        return None;
-    }
     Some(KeyReport {
         codepoint,
         shifted,
@@ -940,7 +951,13 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
 }
 
 fn valid_codepoint(value: u32) -> bool {
-    value != 0 && value <= 0x10_FFFF && char::from_u32(value).is_some()
+    // Raw C0/C1/DEL codepoints are not key codes (ESC is the
+    // functional codepoint, Ctrl+[ is '[' with ctrl): a
+    // report naming 27/9/127 is ambiguous legacy bytes.
+    (value > 0x1f
+        && !(0x7f..=0x9f).contains(&value)
+        && value <= 0x10_FFFF
+        && char::from_u32(value).is_some())
         || FunctionalKey::from_codepoint(value).is_some()
 }
 
@@ -970,7 +987,7 @@ fn csi_body<'a>(bytes: &'a [u8], final_byte: u8) -> Option<&'a [u8]> {
 /// most [`MAX_CONTROL_PARAM`] (checked during accumulation so
 /// a 200-digit parameter cannot overflow first).
 fn parse_param(raw: &[u8]) -> Option<u32> {
-    if raw.is_empty() || raw.len() > 10 {
+    if raw.is_empty() || raw.len() > 10 || (raw.len() > 1 && raw[0] == b'0') {
         return None;
     }
     let mut value: u32 = 0;

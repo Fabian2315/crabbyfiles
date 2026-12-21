@@ -465,11 +465,15 @@ fn parse_csi_params(input: &[u8], suffix: &[u8]) -> Option<(bool, Vec<u32>)> {
     }
     let mut values = Vec::new();
     for part in body.split(';') {
-        if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty()
+            || part.len() > 5
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return None;
         }
         let value: u32 = part.parse().ok()?;
-        if value > MAX_MODE_NUMBER {
+        if value == 0 || value > MAX_MODE_NUMBER || values.contains(&value) {
             return None;
         }
         values.push(value);
@@ -538,11 +542,17 @@ pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOut
             .collect(),
         ModeChange::Save(ids) => {
             state.save(ids);
-            ids.iter().map(|&id| outcome_for(state, id)).collect()
+            ids.iter()
+                .take(MAX_MODES_PER_SEQUENCE)
+                .map(|&id| outcome_for(state, id))
+                .collect()
         }
         ModeChange::Restore(ids) => {
             state.restore(ids);
-            ids.iter().map(|&id| outcome_for(state, id)).collect()
+            ids.iter()
+                .take(MAX_MODES_PER_SEQUENCE)
+                .map(|&id| outcome_for(state, id))
+                .collect()
         }
     }
 }

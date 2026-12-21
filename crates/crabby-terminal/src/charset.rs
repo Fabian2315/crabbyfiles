@@ -85,7 +85,13 @@ impl Charset {
     }
 
     /// Map one GL byte (`0x20..=0x7e`) through this set.
+    /// Out-of-domain bytes (controls, DEL, high bytes) map to
+    /// U+FFFD, never through as control characters a caller
+    /// might write back to the terminal.
     pub fn map_gl(self, byte: u8) -> char {
+        if !(0x20..=0x7e).contains(&byte) {
+            return '\u{fffd}';
+        }
         match self {
             Self::DecSpecial => dec_special_char(byte).unwrap_or(byte as char),
             Self::Uk => {
@@ -104,6 +110,9 @@ impl Charset {
     /// the printable range; other sets map the low 7 bits
     /// through their GL table (the common fallback).
     pub fn map_gr(self, byte: u8) -> char {
+        if byte < 0xa0 {
+            return '\u{fffd}';
+        }
         match self {
             Self::DecSupplemental => {
                 // 0xa0 is a blank in DEC Supplemental; the
@@ -355,9 +364,13 @@ impl CharsetState {
         match byte {
             0x20..=0x7e => {
                 let slot = self.single_shift.take().unwrap_or(self.gl);
-                Some(self.g[slot.min(3)].map_gl(byte))
+                let slot = if slot <= 3 { slot } else { 0 };
+                Some(self.g[slot].map_gl(byte))
             }
-            0xa0..=0xff => Some(self.g[self.gr.min(3)].map_gr(byte)),
+            0xa0..=0xff => {
+                let slot = if self.gr <= 3 { self.gr } else { 1 };
+                Some(self.g[slot].map_gr(byte))
+            }
             _ => None,
         }
     }
