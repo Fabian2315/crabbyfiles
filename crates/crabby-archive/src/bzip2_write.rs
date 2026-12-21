@@ -515,4 +515,21 @@ mod tests {
         let data: Vec<u8> = (0..250_000u32).map(|i| (i % 251) as u8).collect();
         round_trip(&data, 1);
     }
+
+    #[test]
+    fn proof14_huffman_lengths_complete_code() {
+        // Fibonacci frequencies force depth past the
+        // 20-bit cap; clamp+repair stopped at Kraft sum
+        // 2^20 - 1, an incomplete Huffman code stricter
+        // decoders reject.
+        let mut freq = vec![1u64, 1];
+        while freq.len() < 23 {
+            let n = freq.len();
+            freq.push(freq[n - 1] + freq[n - 2]);
+        }
+        let lengths = huffman_lengths(&freq);
+        assert!(lengths.iter().all(|&l| (1..=20).contains(&l)));
+        let kraft: u64 = lengths.iter().map(|&l| 1u64 << (20 - l)).sum();
+        assert_eq!(kraft, 1u64 << 20, "incomplete Huffman code: {lengths:?}");
+    }
 }
