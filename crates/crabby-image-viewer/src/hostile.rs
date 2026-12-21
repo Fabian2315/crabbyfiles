@@ -1347,6 +1347,9 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
             format!("header declares {declared} bytes, file is {}", data.len()),
         );
     }
+    if data[6..10].iter().any(|&b| b != 0) {
+        report.error("bmp-reserved-nonzero", "reserved header bytes are not zero");
+    }
     let pixel_offset = le_u32(data, 10).unwrap_or(0) as u64;
     let dib_size = le_u32(data, 14).unwrap_or(0);
     if dib_size < 40 {
@@ -1381,10 +1384,13 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
     if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
         report.error("bmp-bad-bpp", format!("bits per pixel {bpp}"));
     }
-    if compression != 0 && compression != 3 {
-        report.warning(
+    if compression != 0 {
+        // The decoder refuses every compressed BMP
+        // (RLE/bitfields included); warning-only audited
+        // an unopenable file as error-free.
+        report.error(
             "bmp-compressed",
-            format!("compression {compression} (not audited further)"),
+            format!("compression {compression} is not supported"),
         );
         return report;
     }
@@ -2135,7 +2141,10 @@ pub fn audit_qoi(data: &[u8]) -> AuditReport {
         }
     }
     if i != body.len() {
-        report.warning(
+        // The decoder refuses trailing op bytes; a
+        // warning-only audit presented an unopenable
+        // file as error-free.
+        report.error(
             "qoi-trailing-ops",
             format!("{} unused op byte(s) after the last pixel", body.len() - i),
         );

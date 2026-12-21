@@ -129,6 +129,8 @@ impl PhotoQuery {
     }
 
     pub fn matches(&self, photo: &PhotoEntry) -> bool {
+        // Identity/search fold Unicode lowercase, not ASCII
+        // only: "CAFÉ"/"café" are one tag/album/query.
         if self.favorites_only && !photo.favorite {
             return false;
         }
@@ -136,19 +138,23 @@ impl PhotoQuery {
             return false;
         }
         if let Some(tag) = &self.tag {
-            if !photo.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            if !photo
+                .tags
+                .iter()
+                .any(|t| t.to_lowercase() == tag.to_lowercase())
+            {
                 return false;
             }
         }
-        let haystack = format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" "))
-            .to_ascii_lowercase();
+        let haystack =
+            format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" ")).to_lowercase();
         // Every token filters: silently ignoring tokens past
         // a cap returned a superset as if the full query
         // matched. Work is bounded by the query text the
         // caller supplied; agent search caps it upstream.
         self.text
             .split_whitespace()
-            .all(|token| haystack.contains(&token.to_ascii_lowercase()))
+            .all(|token| haystack.contains(&token.to_lowercase()))
     }
 }
 
@@ -267,7 +273,7 @@ impl PhotoLibrary {
                     .take(128)
                     .collect::<String>()
             })
-            .filter(|t| !t.is_empty() && seen_tags.insert(t.to_ascii_lowercase()))
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
             .take(MAX_PHOTO_TAGS)
             .collect();
         let id = photo.id;
@@ -325,7 +331,9 @@ impl PhotoLibrary {
         match self.get_mut(id) {
             Some(p) => {
                 if p.tags.len() >= MAX_PHOTO_TAGS
-                    || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                    || p.tags
+                        .iter()
+                        .any(|t| t.to_lowercase() == tag.to_lowercase())
                 {
                     return false;
                 }
@@ -341,7 +349,8 @@ impl PhotoLibrary {
         match self.get_mut(id) {
             Some(p) => {
                 let before = p.tags.len();
-                p.tags.retain(|t| !t.eq_ignore_ascii_case(tag.trim()));
+                p.tags
+                    .retain(|t| t.to_lowercase() != tag.trim().to_lowercase());
                 p.tags.len() != before
             }
             None => false,
@@ -462,7 +471,7 @@ impl PhotoLibrary {
                 if tag.is_empty()
                     || tag.chars().count() > 128
                     || written_tags >= MAX_PHOTO_TAGS
-                    || !seen_tags.insert(tag.to_ascii_lowercase())
+                    || !seen_tags.insert(tag.to_lowercase())
                 {
                     // A tag that only differs by surrounding
                     // whitespace round-trips trimmed; any
@@ -494,7 +503,7 @@ impl PhotoLibrary {
             let name = album.name.trim();
             if name.is_empty()
                 || name.chars().count() > 128
-                || !seen_albums.insert(name.to_ascii_lowercase())
+                || !seen_albums.insert(name.to_lowercase())
             {
                 truncated = true;
                 continue;
@@ -569,7 +578,7 @@ impl PhotoLibrary {
             let mut album_names: std::collections::HashSet<String> = self
                 .user_albums
                 .iter()
-                .map(|a| a.name.to_ascii_lowercase())
+                .map(|a| a.name.to_lowercase())
                 .collect();
             let mut new_albums = 0usize;
             for record in &records {
@@ -581,17 +590,17 @@ impl PhotoLibrary {
                     let already_user = self
                         .user_albums
                         .iter()
-                        .any(|a| a.name.eq_ignore_ascii_case(name));
+                        .any(|a| a.name.to_lowercase() == name.to_lowercase());
                     if !already_user && self.album_name_reserved(name) {
                         return Err("library sidecar: album name is reserved; not applied".into());
                     }
-                    if album_names.insert(name.to_ascii_lowercase()) {
+                    if album_names.insert(name.to_lowercase()) {
                         new_albums += 1;
                     }
                     let existing = self
                         .user_albums
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
                         .map(|a| a.photo_ids.len())
                         .unwrap_or(0);
                     // Members that resolve to known photos and
@@ -603,7 +612,7 @@ impl PhotoLibrary {
                     let album_ids: std::collections::HashSet<u64> = self
                         .user_albums
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
                         .map(|a| a.photo_ids.iter().copied().collect())
                         .unwrap_or_default();
                     let additions = members
@@ -660,7 +669,7 @@ impl PhotoLibrary {
                     if let Some(album) = self
                         .user_albums
                         .iter_mut()
-                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
                     {
                         let mut seen: std::collections::HashSet<u64> =
                             album.photo_ids.iter().copied().collect();
@@ -688,11 +697,9 @@ impl PhotoLibrary {
             PhotoSort::OldestFirst => {
                 out.sort_by(|a, b| a.taken_secs.cmp(&b.taken_secs).then(a.name.cmp(&b.name)))
             }
-            PhotoSort::Name => out.sort_by(|a, b| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            }),
+            PhotoSort::Name => {
+                out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
             PhotoSort::LargestFirst => out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
             PhotoSort::Rating => out.sort_by(|a, b| {
                 b.rating
@@ -825,7 +832,7 @@ impl PhotoLibrary {
     fn album_name_reserved(&self, name: &str) -> bool {
         if ["All Photos", "Favorites", "Top Rated", "Undated"]
             .iter()
-            .any(|r| r.eq_ignore_ascii_case(name))
+            .any(|r| r.to_lowercase() == name.to_lowercase())
         {
             return true;
         }
@@ -835,12 +842,12 @@ impl PhotoLibrary {
                 .parent()
                 .and_then(|d| d.file_name())
                 .map(|n| n.to_string_lossy().into_owned());
-            if folder.is_some_and(|f| f.eq_ignore_ascii_case(name)) {
+            if folder.is_some_and(|f| f.to_lowercase() == name.to_lowercase()) {
                 return true;
             }
             if p.taken_secs != 0 {
                 let (year, month) = year_month(p.taken_secs);
-                if format!("{} {}", month_name(month), year).eq_ignore_ascii_case(name) {
+                if format!("{} {}", month_name(month), year).to_lowercase() == name.to_lowercase() {
                     return true;
                 }
             }
@@ -860,7 +867,7 @@ impl PhotoLibrary {
             || self
                 .user_albums
                 .iter()
-                .any(|a| a.name.eq_ignore_ascii_case(name))
+                .any(|a| a.name.to_lowercase() == name.to_lowercase())
         {
             return false;
         }
@@ -879,7 +886,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name.trim()))
+            .find(|a| a.name.to_lowercase() == album_name.trim().to_lowercase())
         {
             Some(album) => {
                 // Member cap matches the sidecar loader, so
@@ -900,7 +907,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name.trim()))
+            .find(|a| a.name.to_lowercase() == album_name.trim().to_lowercase())
         {
             Some(album) => {
                 let before = album.photo_ids.len();
@@ -914,7 +921,7 @@ impl PhotoLibrary {
     pub fn delete_album(&mut self, album_name: &str) -> bool {
         let before = self.user_albums.len();
         self.user_albums
-            .retain(|a| !a.name.eq_ignore_ascii_case(album_name.trim()));
+            .retain(|a| a.name.to_lowercase() != album_name.trim().to_lowercase());
         self.user_albums.len() != before
     }
 
@@ -924,7 +931,7 @@ impl PhotoLibrary {
         let mut seen: HashSet<(u64, String)> = HashSet::new();
         for p in &self.photos {
             for tag in &p.tags {
-                let key = tag.to_ascii_lowercase();
+                let key = tag.to_lowercase();
                 if seen.insert((p.id, key.clone())) {
                     *counts.entry(key).or_default() += 1;
                 }
@@ -1095,7 +1102,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                     if tag.trim() != tag.as_str()
                         || tag.is_empty()
                         || tag.chars().count() > 128
-                        || !seen_tags.insert(tag.to_ascii_lowercase())
+                        || !seen_tags.insert(tag.to_lowercase())
                     {
                         return Err("library sidecar: bad tag".into());
                     }
@@ -1115,7 +1122,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 if name.trim() != name.as_str()
                     || name.is_empty()
                     || name.chars().count() > 128
-                    || !seen_albums.insert(name.to_ascii_lowercase())
+                    || !seen_albums.insert(name.to_lowercase())
                 {
                     return Err("library sidecar: bad/duplicate album name".into());
                 }

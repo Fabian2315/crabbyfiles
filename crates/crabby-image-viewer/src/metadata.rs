@@ -425,6 +425,26 @@ fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
             }
             found = Some(&seg[NS.len()..]);
         }
+        // A namespace-prefix APP1 without the terminating
+        // NUL, or old XMP in an APP13 IRB 0x0424 resource,
+        // is a second packet carrier embed removes: the
+        // APP1 packet alone is not the whole story.
+        if marker == 0xE1
+            && !seg.starts_with(NS)
+            && (seg.starts_with(&NS[..NS.len() - 1])
+                || seg.starts_with(&EXT_NS[..EXT_NS.len() - 1]))
+        {
+            ambiguous = true;
+        }
+        if marker == 0xED {
+            for header in [&b"Photoshop 3.0\0"[..], b"Adobe_Photoshop2.5:"] {
+                if let Some(irb) = seg.strip_prefix(header) {
+                    if photoshop_irb_resource(irb, 0x0424).is_some() {
+                        ambiguous = true;
+                    }
+                }
+            }
+        }
         if marker == 0xE1 && seg.starts_with(EXT_NS) {
             // Extended XMP carries the overflow of a >64 KiB
             // packet; reading only the main packet reports
@@ -457,6 +477,30 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         first = false;
+        // XMP also lives in tEXt/zTXt under the same
+        // keyword (embed removes all three forms): a lone
+        // text packet reads, but a second carrier beside
+        // the iTXt packet is ambiguous, not invisible.
+        if matches!(kind, b"tEXt" | b"zTXt") && chunk.starts_with(b"XML:com.adobe.xmp\0") {
+            if found.is_some() {
+                return None;
+            }
+            let stored =
+                u32::from_be_bytes(data.get(pos + 8 + len..pos + 12 + len)?.try_into().ok()?);
+            if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
+                return None;
+            }
+            let rest = &chunk[b"XML:com.adobe.xmp\0".len()..];
+            found = Some(if kind == b"tEXt" {
+                rest[..rest.len().min(MAX_XMP_BYTES)].to_vec()
+            } else {
+                // zTXt: compression byte (0 = zlib), then stream.
+                if rest.first() != Some(&0) {
+                    return None;
+                }
+                render::image::inflate_zlib_limited(&rest[1..], MAX_XMP_BYTES).ok()?
+            });
+        }
         if kind == b"iTXt" && chunk.starts_with(b"XML:com.adobe.xmp\0") {
             if found.is_some() {
                 return None;
@@ -623,10 +667,20 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
 /// than the well-known one (undeclared is the tolerant
 /// default real packets rely on).
 fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
-    let decl = format!("xmlns:{prefix}=");
+    // Whitespace around `=` is valid XML
+    // (`xmlns:dc = "urn:evil"`); searching for the literal
+    // `xmlns:dc=` missed the rebinding and reported the
+    // rebound prefix's fields as the real namespace's.
+    let decl = format!("xmlns:{prefix}");
     let mut rest = xml;
     while let Some(at) = rest.find(&decl) {
-        let after = &rest[at + decl.len()..];
+        let after = rest[at + decl.len()..].trim_start();
+        let Some(after) = after.strip_prefix('=') else {
+            // `xmlns:dcfoo=...` declares a different prefix.
+            rest = &rest[at + decl.len()..];
+            continue;
+        };
+        let after = after.trim_start();
         let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
             return false;
         };
@@ -983,6 +1037,24 @@ fn find_outside_quotes(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
+/// Byte index of the `>` ending a tag whose attribute
+/// values may contain `>` (`note="a>b"`): a quote-unaware
+/// scan started the element body mid-attribute and
+/// fabricated field text.
+fn tag_end(after: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in after.as_bytes().iter().enumerate() {
+        match (quote, b) {
+            (Some(q), b) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'>') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -1002,7 +1074,7 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)>
                 continue;
             }
         }
-        let Some(gt) = after.find('>') else {
+        let Some(gt) = tag_end(after) else {
             return None;
         };
         if after[..gt].ends_with('/') {
@@ -1056,7 +1128,7 @@ fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
                 continue;
             }
         }
-        let Some(gt) = after.find('>') else { break };
+        let Some(gt) = tag_end(after) else { break };
         let attrs = &after[..gt];
         if attrs.ends_with('/') {
             rest = &after[gt + 1..];
@@ -1232,6 +1304,33 @@ impl IptcMetadata {
 /// tag 33723 IIM / 34377 Photoshop IRB, or a raw IIM stream
 /// starting with the 0x1C record tag).
 pub fn iptc_metadata(data: &[u8]) -> IptcMetadata {
+    // IPTC inside a PNG eXIf / WebP EXIF TIFF blob is the
+    // same tag-33723/34377 payload as in a TIFF file;
+    // dispatching only on TIFF/JPEG/raw read it as empty
+    // (city included) while EXIF fields were reported.
+    if (data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP"))
+        && crate::exif::tiff_blob(data).is_some()
+    {
+        let blob = crate::exif::tiff_blob(data).unwrap();
+        return iptc_from_tiff(blob);
+    }
+    if is_tiff_container(data) {
+        return iptc_from_tiff(data);
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        if let Some(iim) = jpeg_iptc(data) {
+            return parse_iim(iim);
+        }
+        return IptcMetadata::default();
+    }
+    if data.first() == Some(&0x1C) {
+        return parse_iim(data);
+    }
+    IptcMetadata::default()
+}
+
+fn iptc_from_tiff(data: &[u8]) -> IptcMetadata {
     if is_tiff_container(data) {
         // Both IPTC sources present (or either duplicated)
         // is ambiguous: silently preferring 33723 hid the
@@ -1250,15 +1349,6 @@ pub fn iptc_metadata(data: &[u8]) -> IptcMetadata {
             }
         }
         return IptcMetadata::default();
-    }
-    if data.starts_with(&[0xFF, 0xD8]) {
-        if let Some(iim) = jpeg_iptc(data) {
-            return parse_iim(iim);
-        }
-        return IptcMetadata::default();
-    }
-    if data.first() == Some(&0x1C) {
-        return parse_iim(data);
     }
     IptcMetadata::default()
 }
@@ -1287,7 +1377,11 @@ fn jpeg_iptc(data: &[u8]) -> Option<&[u8]> {
 /// Walk Photoshop Image Resource Blocks to resource 0x0404
 /// (IPTC-NAA record). Blocks: "8BIM", u16 id, Pascal name
 /// padded to even, u32 size, data padded to even.
-fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
+fn photoshop_irb_iptc(data: &[u8]) -> Option<&[u8]> {
+    photoshop_irb_resource(data, 0x0404)
+}
+
+fn photoshop_irb_resource(mut data: &[u8], want: u16) -> Option<&[u8]> {
     // Iterative, never recursive: the duplicate scan used
     // to recurse once per IPTC block, so a TIFF Photoshop
     // tag packed with tiny 0x0404 resources overflowed the
@@ -1316,7 +1410,7 @@ fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
         let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().ok()?) as usize;
         let start = size_at + 4;
         let block = data.get(start..start.checked_add(size)?)?;
-        if id == 0x0404 {
+        if id == want {
             if found.is_some() {
                 return None;
             }
@@ -1886,6 +1980,31 @@ impl PngStreamCheck {
 }
 
 fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
+    // Kept ICC must assemble to exactly one real profile:
+    // seq 1..=total each exactly once, one total, payload
+    // an exact profile. Validating only single-chunk sets
+    // kept arbitrary multi-chunk payload verbatim while
+    // the reader rejected the assembly.
+    let mut icc_chunks: Vec<(u8, u8, Vec<u8>)> = Vec::new();
+    walk_jpeg_segments_pub(data, &mut |marker, seg| {
+        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") && seg.len() >= 14 {
+            icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
+        }
+    });
+    let icc_set_valid = {
+        let total = icc_chunks.first().map(|c| c.1).unwrap_or(0);
+        total >= 1
+            && icc_chunks.len() == total as usize
+            && icc_chunks.iter().all(|c| c.1 == total && !c.2.is_empty())
+            && (1..=total).all(|seq| icc_chunks.iter().filter(|c| c.0 == seq).count() == 1)
+            && {
+                let mut assembled = Vec::new();
+                for seq in 1..=total {
+                    assembled.extend_from_slice(&icc_chunks.iter().find(|c| c.0 == seq).unwrap().2);
+                }
+                profile_exact(&assembled)
+            }
+    };
     let mut out = vec![0xFF, 0xD8];
     let mut removed = Vec::new();
     let mut pos = 2usize;
@@ -2010,19 +2129,9 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             0xE1 if seg.starts_with(b"http://ns.adobe.com/xap/1.0/") => Some("XMP"),
             0xE1 => Some("APP1"),
             0xE2 if seg.starts_with(b"ICC_PROFILE\0") => {
-                // Kept ICC must be a real profile chunk:
-                // seq/total sane and the payload an exact
-                // profile (single-chunk) — "ICC_PROFILE\0"
-                // plus a secret was carried through verbatim
-                // while the reader rejected it.
-                let body = &seg[12..];
-                let exact = body.len() >= 2
-                    && body[0] >= 1
-                    && body[0] <= body[1]
-                    && (body[1] > 1 || profile_exact(&body[2..]));
                 if strip_icc {
                     Some("ICC profile")
-                } else if exact {
+                } else if icc_set_valid {
                     None
                 } else {
                     Some("malformed ICC profile")
@@ -2073,17 +2182,40 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     ))
 }
 
+/// PNG iCCP profile-name shape: 1..=79 printable Latin-1
+/// characters. A longer/control-bearing "name" is payload
+/// smuggled inside a chunk strip keeps verbatim.
+pub(crate) fn iccp_name_ok(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 79
+        && name
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b) || b >= 0xA1)
+}
+
+/// Inflate a zlib stream that must account for every byte:
+/// exact stream end (deflate bit-walk) plus Adler-32.
+/// `inflate_zlib_limited` alone ignores a tail past the
+/// final block.
+pub(crate) fn inflate_zlib_exact(stream: &[u8], cap: usize) -> Option<Vec<u8>> {
+    if zlib_exact_len(stream) != Some(stream.len()) {
+        return None;
+    }
+    let out = render::image::inflate_zlib_limited(stream, cap).ok()?;
+    let tail = u32::from_be_bytes(stream[stream.len() - 4..].try_into().ok()?);
+    (tail == adler32(&out)).then_some(out)
+}
+
 /// A PNG iCCP body (name, compression byte, zlib profile)
 /// whose profile is exactly its declared ICC size.
 fn png_iccp_profile_exact(body: &[u8]) -> bool {
     let Some(nul) = body.iter().position(|&b| b == 0) else {
         return false;
     };
-    if nul == 0 || body.get(nul + 1) != Some(&0) {
+    if !iccp_name_ok(&body[..nul]) || body.get(nul + 1) != Some(&0) {
         return false;
     }
-    let Ok(profile) = render::image::inflate_zlib_limited(&body[nul + 2..], 4 * 1024 * 1024 + 1)
-    else {
+    let Some(profile) = inflate_zlib_exact(&body[nul + 2..], 4 * 1024 * 1024 + 1) else {
         return false;
     };
     profile_exact(&profile)
@@ -2293,7 +2425,27 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         // A kept iCCP whose profile carries bytes past its
         // declared size is smuggling, not colour: drop it.
         let iccp_malformed = kind == b"iCCP" && !strip_icc && !png_iccp_profile_exact(body);
-        let label: Option<std::borrow::Cow<'static, str>> = if iccp_malformed {
+        // Colour/rendering chunks after IDAT are out of
+        // spec order and the colour reader voids them:
+        // keeping them certified a strip output whose
+        // colour claim disagreed with the reader.
+        let late_colour = seen_idat
+            && matches!(
+                kind,
+                b"iCCP"
+                    | b"gAMA"
+                    | b"cHRM"
+                    | b"sRGB"
+                    | b"sBIT"
+                    | b"bKGD"
+                    | b"hIST"
+                    | b"tRNS"
+                    | b"PLTE"
+                    | b"pHYs"
+            );
+        let label: Option<std::borrow::Cow<'static, str>> = if late_colour {
+            Some(format!("late {} chunk", String::from_utf8_lossy(kind)).into())
+        } else if iccp_malformed {
             Some("malformed ICC profile".into())
         } else if malformed_kept {
             Some(format!("malformed {} chunk", String::from_utf8_lossy(kind)).into())
@@ -2372,7 +2524,20 @@ fn webp_vp8x_flags(chunks: &[u8]) -> u8 {
             b"EXIF" => flags |= 0b0000_1000,
             b"XMP " => flags |= 0b0000_0100,
             b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
-            b"VP8L" => has_vp8l = true,
+            b"VP8L" => {
+                has_vp8l = true;
+                // Alpha is a bitstream bit, not a chunk:
+                // deriving it only from a pre-set VP8X flag
+                // declared no alpha for alpha images whose
+                // header flag was clear.
+                let body = &chunks[scan + 8..(scan + 8 + len).min(chunks.len())];
+                if body.len() >= 5
+                    && body[0] == 0x2F
+                    && u32::from_le_bytes(body[1..5].try_into().unwrap()) >> 28 & 1 != 0
+                {
+                    flags |= 0b0001_0000;
+                }
+            }
             _ => {}
         }
         if kind == b"ANMF" && len >= 16 {
@@ -2385,6 +2550,15 @@ fn webp_vp8x_flags(chunks: &[u8]) -> u8 {
                     u32::from_le_bytes(chunks[sub + 4..sub + 8].try_into().unwrap()) as usize;
                 if sub_kind == b"ALPH" {
                     flags |= 0b0001_0000;
+                }
+                if sub_kind == b"VP8L" {
+                    let body = &chunks[sub + 8..(sub + 8 + sub_len).min(stop)];
+                    if body.len() >= 5
+                        && body[0] == 0x2F
+                        && u32::from_le_bytes(body[1..5].try_into().unwrap()) >> 28 & 1 != 0
+                    {
+                        flags |= 0b0001_0000;
+                    }
                 }
                 match sub.checked_add(8 + sub_len + (sub_len & 1)) {
                     Some(next) if next > sub => sub = next,
@@ -2435,6 +2609,16 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
+        // Two image chunks of different kinds (VP8+VP8L)
+        // are as ambiguous as two of the same kind.
+        if matches!(kind, b"VP8 " | b"VP8L")
+            && seen_singletons
+                .iter()
+                .any(|k| matches!(k, b"VP8 " | b"VP8L") && k != kind)
+        {
+            return Err("strip metadata: WebP has mixed VP8/VP8L image chunks".into());
+        }
+        let image_before = seen_image;
         // Fixed-size kept chunks at any other length smuggle
         // their tails; a VP8X that is not first (or duplicated)
         // makes the output a container our own readers reject.
@@ -2477,6 +2661,10 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             b"ICCP" if !profile_exact(&data[pos + 8..pos + 8 + len]) => {
                 Some("malformed ICC profile")
             }
+            // ICCP after the image chunk is out of order
+            // and the colour reader voids it; keeping it
+            // certified a disagreeing output.
+            b"ICCP" if image_before => Some("late ICC profile"),
             // Image/animation/alpha/colour chunks are kept;
             // unknown chunks are descriptive payload a
             // privacy strip must not pass through.
@@ -2609,10 +2797,15 @@ fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, Stri
     let Some(v) = value else {
         return Ok(None);
     };
-    let v = v.trim();
-    if v.is_empty() {
-        return Ok(None);
+    // A present-but-blank field, and internal whitespace
+    // the reader collapses, must not vanish/change
+    // silently: embed reported success for a packet whose
+    // re-read differed from what was asked to write.
+    let normalized = v.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Err(format!("XMP embed: {name} is blank"));
     }
+    let v = normalized.as_str();
     // Never silently truncate/drop: a packet that claims
     // the caller's metadata while carrying a shortened
     // title or fewer keywords is a false-ready write.
@@ -2627,7 +2820,7 @@ fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, Stri
             "XMP embed: {name} contains control/bidi characters"
         ));
     }
-    Ok(Some(v.to_string()))
+    Ok(Some(normalized))
 }
 
 /// Serialize metadata as a standard XMP packet (the same shape
@@ -2836,7 +3029,10 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                     let Some(seg) = data.get(len_at + 2..len_at + seg_len) else {
                         return Err("embed XMP: trailing data after JPEG EOI".into());
                     };
-                    if m != 0xE1 || !(seg.starts_with(NS) || seg.starts_with(EXT_NS)) {
+                    if m != 0xE1
+                        || !(seg.starts_with(&NS[..NS.len() - 1])
+                            || seg.starts_with(&EXT_NS[..EXT_NS.len() - 1]))
+                    {
                         return Err("embed XMP: trailing data after JPEG EOI".into());
                     }
                     replaced = true;
@@ -2880,11 +3076,21 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             return Err("embed XMP: JPEG scan before any frame".into());
         }
         validate_jpeg_coding_segment(marker, seg, "embed XMP")?;
-        let is_old_xmp = marker == 0xE1 && (seg.starts_with(NS) || seg.starts_with(EXT_NS));
+        // Namespace-prefix APP1 without the terminating
+        // NUL is the same old packet in noncanonical dress
+        // (strip already removes it as XMP).
+        let is_old_xmp = marker == 0xE1
+            && (seg.starts_with(&NS[..NS.len() - 1])
+                || seg.starts_with(&EXT_NS[..EXT_NS.len() - 1]));
         // Old XMP also hides in APP13 Photoshop IRB resource
-        // 0x0424; filter that resource, keep the rest.
-        let app13_filtered = if marker == 0xED && seg.starts_with(b"Photoshop 3.0\0") {
-            filter_irb_xmp(&seg[b"Photoshop 3.0\0".len()..])
+        // 0x0424, under both the 3.0 and the legacy
+        // Adobe_Photoshop2.5: headers; filter that
+        // resource, keep the rest.
+        let app13_filtered = if marker == 0xED {
+            let irb = seg
+                .strip_prefix(&b"Photoshop 3.0\0"[..])
+                .or_else(|| seg.strip_prefix(&b"Adobe_Photoshop2.5:"[..]));
+            irb.and_then(filter_irb_xmp)
         } else {
             None
         };
@@ -2987,6 +3193,9 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     let mut pos = 8usize;
     let mut first = true;
     let mut seen_ihdr = false;
+    let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut seen_idat = false;
+    let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
     loop {
         if pos + 8 > data.len() {
@@ -3008,6 +3217,39 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             return Err("embed XMP: PNG chunk CRC mismatch".into());
         }
         let body = &data[pos + 8..end - 4];
+        // Embed must not certify containers strip refuses:
+        // duplicate singleton chunks and split IDAT runs
+        // produced output that re-strip rejected.
+        if matches!(
+            kind,
+            b"gAMA"
+                | b"cHRM"
+                | b"sRGB"
+                | b"pHYs"
+                | b"bKGD"
+                | b"hIST"
+                | b"tRNS"
+                | b"sBIT"
+                | b"PLTE"
+                | b"acTL"
+                | b"iCCP"
+        ) {
+            let key: [u8; 4] = kind.try_into().unwrap();
+            if seen_singletons.contains(&key) {
+                return Err(format!(
+                    "embed XMP: PNG has duplicate {} chunk",
+                    String::from_utf8_lossy(kind)
+                ));
+            }
+            seen_singletons.push(key);
+        }
+        if kind == b"IDAT" && seen_idat && !prev_was_idat {
+            return Err("embed XMP: PNG IDAT chunks are not consecutive".into());
+        }
+        prev_was_idat = kind == b"IDAT";
+        if kind == b"IDAT" && len > 0 {
+            seen_idat = true;
+        }
         match kind {
             b"IHDR" => {
                 if seen_ihdr || len != 13 {
@@ -3097,6 +3339,7 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         8usize.saturating_add(riff_len).min(data.len())
     };
     let mut pos = 12usize;
+    let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -3106,6 +3349,27 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("embed XMP: truncated WebP chunk")?;
+        // Duplicate singleton/image chunks (and mixed
+        // VP8+VP8L) are containers strip refuses; embed
+        // certifying them produced disagreeing output.
+        if matches!(
+            kind,
+            b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ICCP" | b"EXIF"
+        ) {
+            let key: [u8; 4] = kind.try_into().unwrap();
+            if seen_singletons.contains(&key)
+                || (matches!(kind, b"VP8 " | b"VP8L")
+                    && seen_singletons
+                        .iter()
+                        .any(|k| matches!(k, b"VP8 " | b"VP8L") && k != kind))
+            {
+                return Err(format!(
+                    "embed XMP: WebP has duplicate/mixed {} chunk",
+                    String::from_utf8_lossy(kind)
+                ));
+            }
+            seen_singletons.push(key);
+        }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
         }

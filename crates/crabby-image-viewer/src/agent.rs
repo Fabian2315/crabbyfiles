@@ -372,10 +372,7 @@ impl AgentApi {
         }
         // Token cap: each token is a substring scan over every
         // gallery path, so token count is the complexity knob.
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if tokens.len() > 16 {
             return Err("search query has too many tokens (16 max)".into());
         }
@@ -388,7 +385,7 @@ impl AgentApi {
             // Match on the path text only; summary() stats the
             // file, which only matched entries (<= MAX_RESULTS)
             // should pay for.
-            let haystack = path.display().to_string().to_ascii_lowercase();
+            let haystack = path.display().to_string().to_lowercase();
             if tokens.iter().all(|t| haystack.contains(t.as_str())) {
                 out.push(self.summary(i, path));
                 if out.len() >= limit {

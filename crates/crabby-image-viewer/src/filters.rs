@@ -117,7 +117,9 @@ fn consistent(img: &Image) -> bool {
 /// 3x3 convolution with edge-clamped sampling. `divisor` 0 = sum of
 /// kernel (or 1 when the sum is 0, e.g. edge kernels).
 pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) -> Image {
-    if !consistent(img) {
+    // A non-finite kernel/bias produced a black image
+    // reported as a successful filter.
+    if !consistent(img) || !bias.is_finite() || kernel.iter().flatten().any(|v| !v.is_finite()) {
         return Image::new(0, 0, Vec::new());
     }
     let sum: f32 = kernel.iter().flatten().sum();

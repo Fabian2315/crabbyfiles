@@ -80,6 +80,7 @@ pub mod proof5;
 pub mod proof6;
 pub mod proof7;
 pub mod proof8;
+pub mod proof9;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;

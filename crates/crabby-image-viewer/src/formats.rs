@@ -1646,7 +1646,13 @@ fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
 /// bytes-per-line covering the width) before we claim it.
 pub fn is_pcx(data: &[u8]) -> bool {
     // Versions are 0, 2, 3, 4, 5; 1 was never assigned.
-    if data.len() < 128 || data[0] != 0x0A || !matches!(data[1], 0 | 2 | 3 | 4 | 5) || data[2] != 1
+    // Byte 64 is reserved (zero); payload there is not
+    // a PCX the writer produced.
+    if data.len() < 128
+        || data[0] != 0x0A
+        || !matches!(data[1], 0 | 2 | 3 | 4 | 5)
+        || data[2] != 1
+        || data[64] != 0
     {
         return false;
     }

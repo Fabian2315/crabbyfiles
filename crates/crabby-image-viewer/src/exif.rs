@@ -42,7 +42,7 @@ fn push(fields: &mut Fields, label: &str, value: String) {
 
 /// Format name from magic bytes, for the info panel header.
 pub fn format_name(data: &[u8]) -> &'static str {
-    if data.starts_with(&[0xFF, 0xD8]) {
+    if data.len() >= 3 && data.starts_with(&[0xFF, 0xD8]) {
         "JPEG"
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         "PNG"
@@ -50,10 +50,15 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "GIF"
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         "WebP"
-    } else if data.starts_with(b"BM") {
+    } else if data.len() >= 14 && data.starts_with(b"BM") {
+        // Two magic bytes alone are not a BMP header.
         "BMP"
-    } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
-        "PPM/PGM"
+    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'1' | b'4') {
+        "PBM"
+    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'5') {
+        "PGM"
+    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'3' | b'6') {
+        "PPM"
     } else if crate::formats::is_ico(data) {
         "ICO"
     } else if crate::formats::is_pam(data) {
@@ -93,7 +98,7 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 /// Locate the TIFF blob inside a container, if one is present.
-fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
+pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
     // Exactly one EXIF block, in the header area: a second
     // APP1/eXIf/EXIF (or one interleaved between progressive
     // scans / appended after EOI, which strip removes and the
@@ -129,7 +134,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 let mut i = len_at + len;
                 loop {
                     if i + 1 >= data.len() {
-                        return found;
+                        // Entropy to EOF with no EOI: a
+                        // truncated file strip/embed refuse;
+                        // reporting its GPS/camera as fact
+                        // disagreed with every other reader.
+                        return None;
                     }
                     if data[i] == 0xFF && !matches!(data[i + 1], 0x00 | 0xD0..=0xD7) {
                         if data[i + 1] == 0xFF {
@@ -533,7 +542,9 @@ impl<'a> Tiff<'a> {
         // and a count past the cap silently dropped the
         // tail instead of reading as corrupt.
         let mut out = Vec::new();
-        if ifd >= self.data.len() {
+        // A sub-IFD pointer into the header is parser
+        // geometry, not a directory.
+        if ifd < if self.big { 16 } else { 8 } || ifd >= self.data.len() {
             return out;
         }
         let (count, entry_size, header_size, next_size) = if self.big {
@@ -575,6 +586,37 @@ impl<'a> Tiff<'a> {
                 )
             };
             if let (Some(tag), Some(ty), Some(count)) = (tag, ty, count) {
+                // An external value pointing into the
+                // header or this IFD dereferences parser
+                // geometry as field data (Make at offset 0
+                // reported "II*"); omit such entries, as
+                // the metadata TIFF reader already does.
+                let unit = match ty {
+                    1 | 2 | 6 | 7 => 1usize,
+                    3 | 8 => 2,
+                    4 | 9 | 11 | 13 => 4,
+                    5 | 10 | 12 | 16 | 17 | 18 => 8,
+                    _ => 0,
+                };
+                let total = unit.saturating_mul(count.min(1_000_001) as usize);
+                if total > if self.big { 8 } else { 4 } {
+                    let field = self.field_at(e);
+                    let off = if self.big {
+                        self.u64(field).and_then(|v| usize::try_from(v).ok())
+                    } else {
+                        self.u32(field).map(|v| v as usize)
+                    };
+                    let header_len = if self.big { 16 } else { 8 };
+                    match off {
+                        Some(off)
+                            if off < header_len
+                                || (off < ifd_end && off.saturating_add(total) > ifd) =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 out.push((tag, ty, count, e));
             }
         }

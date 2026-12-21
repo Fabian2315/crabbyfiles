@@ -245,7 +245,11 @@ pub fn sharpness_label(sharpness: f32) -> &'static str {
 }
 
 pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) -> &'static str {
-    if clipped_white > 0.25 {
+    if !mean_luma.is_finite() || !clipped_black.is_finite() || !clipped_white.is_finite() {
+        // NaN comparisons are all false: NaN exposure
+        // fell through to "balanced".
+        "unknown"
+    } else if clipped_white > 0.25 {
         "highlights clipped"
     } else if clipped_black > 0.25 {
         "shadows clipped"
@@ -262,9 +266,11 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
 pub fn analyze(img: &Image) -> ImageAnalysis {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 || img.pixels.is_empty() || !pixels_match_dims(img) {
+        // Forged dims with no matching pixels report 0x0,
+        // not the claimed geometry with 0 megapixels.
         return ImageAnalysis {
-            width: w,
-            height: h,
+            width: 0,
+            height: 0,
             megapixels: 0.0,
             aspect_ratio: 0.0,
             orientation: "empty",

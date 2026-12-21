@@ -13,14 +13,16 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        match s
-            .trim()
+        // POSIX names carry an `@modifier` suffix
+        // (fr_FR@euro) and C/POSIX mean English.
+        let base = s.trim().split('@').next().unwrap_or("");
+        match base
             .to_ascii_lowercase()
             .split(['-', '_', '.'])
             .next()
             .unwrap_or("")
         {
-            "en" => Some(Self::En),
+            "en" | "c" | "posix" => Some(Self::En),
             "fr" => Some(Self::Fr),
             "de" => Some(Self::De),
             "es" => Some(Self::Es),
