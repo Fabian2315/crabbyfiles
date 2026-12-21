@@ -48,7 +48,7 @@ fn field_row(value: &str) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect::<String>()
@@ -825,7 +825,12 @@ fn field_value(xml: &str, tag: &str) -> Option<String> {
     }
     let mut values = Vec::new();
     for inner in inners {
-        let entries = li_entries(inner);
+        // Language alternatives are not keywords: the
+        // 64-entry keyword cap hid an x-default (or a
+        // disagreeing duplicate) past it and file order
+        // won. Scan alternatives wider; the packet cap
+        // bounds the work.
+        let entries = li_entries_limited(inner, 1024);
         // Duplicate x-default alternatives that disagree
         // are ambiguous, not first-wins.
         let defaults: Vec<String> = entries
@@ -951,7 +956,7 @@ fn clean(raw: &str) -> Option<String> {
     let decoded: String = decoded
         .chars()
         .filter(|c| {
-            !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 && (!c.is_control() || c.is_whitespace())
         })
         .collect();
@@ -1145,9 +1150,13 @@ fn strip_tags(s: &str) -> String {
 /// `(xml:lang, text)` for every `rdf:li` in one element
 /// body, in file order.
 fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
+    li_entries_limited(inner, MAX_KEYWORDS)
+}
+
+fn li_entries_limited(inner: &str, limit: usize) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let mut rest = inner;
-    while out.len() < MAX_KEYWORDS {
+    while out.len() < limit {
         let Some(at) = rest.find("<rdf:li") else {
             break;
         };
@@ -1166,12 +1175,9 @@ fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
             rest = &after[gt + 1..];
             continue;
         }
-        let lang = ["xml:lang=\"", "xml:lang='"].iter().find_map(|prefix| {
-            let start = attrs.find(prefix)? + prefix.len();
-            let quote = prefix.chars().last().unwrap();
-            let end = attrs[start..].find(quote)? + start;
-            Some(attrs[start..end].to_string())
-        });
+        // Quote-aware: `xml:lang='x-default'` inside a
+        // note value is not the li's language.
+        let lang = attr_values_in_tag(attrs, "xml:lang").into_iter().next();
         let body = &after[gt + 1..];
         let Some(end) = body.find("</rdf:li>") else {
             break;
@@ -1236,42 +1242,65 @@ fn attr_values(xml: &str, name: &str) -> Vec<String> {
             return out;
         };
         let tag = &tail[..tag_end];
-        // Search this tag for the attribute at a whitespace
-        // boundary, past lookalikes (xmp:RatingExtra=).
-        let mut search = tag;
-        loop {
-            let Some(found) = search.find(name) else {
-                break;
-            };
-            let boundary = found > 0
-                && search[..found]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_whitespace());
-            let after = &search[found + name.len()..];
-            if boundary {
-                if let Some(v) = after.trim_start().strip_prefix('=') {
-                    let v = v.trim_start();
-                    if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                        let body = &v[q.len_utf8()..];
-                        if let Some(end) = body.find(q) {
-                            if let Some(value) = clean(&body[..end]) {
-                                if out.len() > 128 {
-                                    out.push(String::new());
-                                    return out;
-                                }
-                                out.push(value);
-                            }
-                            search = &body[end + q.len_utf8()..];
-                            continue;
-                        }
-                    }
-                }
+        for value in attr_values_in_tag(tag, name) {
+            if out.len() > 128 {
+                out.push(String::new());
+                return out;
             }
-            search = after;
+            out.push(value);
         }
         rest = &tail[tag_end + 1..];
     }
+}
+
+/// Attribute values for `name` inside one tag's text.
+/// The search is quote-aware: `xmp:Rating="5"` inside
+/// another attribute's value (`note=' xmp:Rating="5"'`)
+/// is text, not an attribute, and must not fabricate a
+/// rating/label/date.
+fn attr_values_in_tag(tag: &str, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < tag.len() {
+        let Some(found) = tag[pos..].find(name).map(|i| pos + i) else {
+            break;
+        };
+        let boundary = found > 0
+            && tag[..found]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        // Inside a quoted value? Track quote state over
+        // the tag prefix (XML values cannot contain their
+        // own quote unescaped).
+        let mut quote: Option<char> = None;
+        for c in tag[..found].chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None => {}
+            }
+        }
+        let after = &tag[found + name.len()..];
+        if boundary && quote.is_none() {
+            if let Some(v) = after.trim_start().strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let body = &v[q.len_utf8()..];
+                    if let Some(end) = body.find(q) {
+                        if let Some(value) = clean(&body[..end]) {
+                            out.push(value);
+                        }
+                        pos = tag.len() - body.len() + end + q.len_utf8();
+                        continue;
+                    }
+                }
+            }
+        }
+        pos = found + name.len();
+    }
+    out
 }
 
 // ------------------------------------------------------------ IPTC-IIM
@@ -1537,7 +1566,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             .chars()
             .filter(|c| {
                 !c.is_control()
-                    && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                    && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             })
             .take(MAX_FIELD_CHARS)
             .collect::<String>();
@@ -2839,6 +2868,19 @@ fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, Stri
     let Some(v) = value else {
         return Ok(None);
     };
+    // Reject past-cap fields before normalising copies
+    // them: the token vec + joined string amplified a
+    // huge caller field ~2x before the cap check ran.
+    // Non-whitespace characters survive normalisation, so
+    // counting them (no allocation) bounds the result.
+    if v.chars()
+        .filter(|c| !c.is_whitespace())
+        .take(MAX_FIELD_CHARS + 1)
+        .count()
+        > MAX_FIELD_CHARS
+    {
+        return Err(format!("XMP embed: {name} exceeds {MAX_FIELD_CHARS} chars"));
+    }
     // A present-but-blank field, and internal whitespace
     // the reader collapses, must not vanish/change
     // silently: embed reported success for a packet whose
@@ -2855,7 +2897,7 @@ fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, Stri
         return Err(format!("XMP embed: {name} exceeds {MAX_FIELD_CHARS} chars"));
     }
     if v.chars().any(|c| {
-        matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
+        matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
             || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     }) {
         return Err(format!(

@@ -78,9 +78,12 @@ impl ViewTransform {
 
     pub fn displayed_size(&self, img_w: u32, img_h: u32) -> (f32, f32) {
         let (rw, rh) = self.rotation.dims(img_w, img_h);
-        // Forged scale reported NaN geometry to layout.
+        // Forged scale reported NaN/inf geometry to
+        // layout: past MAX_SCALE is forged state (fit and
+        // zoom never produce it), so clamp like the agent
+        // facade's sane_scale.
         let scale = if self.scale.is_finite() && self.scale > 0.0 {
-            self.scale
+            self.scale.min(MAX_SCALE)
         } else {
             1.0
         };
@@ -124,6 +127,7 @@ impl ViewTransform {
         if !self.scale.is_finite() || self.scale <= 0.0 {
             self.scale = 1.0;
         }
+        self.scale = self.scale.min(MAX_SCALE);
         let (dw, dh) = self.displayed_size(img_w, img_h);
         let max_x = ((dw - vp.width()) / 2.0).max(0.0);
         let max_y = ((dh - vp.height()) / 2.0).max(0.0);
@@ -167,6 +171,7 @@ impl ViewTransform {
         if !self.scale.is_finite() || self.scale <= 0.0 {
             self.scale = 1.0;
         }
+        self.scale = self.scale.min(MAX_SCALE);
         if !self.pan.x.is_finite() {
             self.pan.x = 0.0;
         }
@@ -213,6 +218,7 @@ impl ViewTransform {
             if !self.scale.is_finite() || self.scale <= 0.0 {
                 self.scale = 1.0;
             }
+            self.scale = self.scale.min(MAX_SCALE);
             let factor = scale / self.scale;
             if factor.is_finite() && factor > 0.0 {
                 self.zoom_at(vp, img_w, img_h, anchor, factor);
@@ -242,10 +248,18 @@ impl ViewTransform {
         }
         let (rw, rh) = self.rotation.dims(img_w, img_h);
         let c = vp.center();
-        Point::new(
-            (p.x - (c.x + self.pan.x)) / self.scale + rw as f32 / 2.0,
-            (p.y - (c.y + self.pan.y)) / self.scale + rh as f32 / 2.0,
-        )
+        let scale = self.scale.min(MAX_SCALE);
+        let out = Point::new(
+            (p.x - (c.x + self.pan.x)) / scale + rw as f32 / 2.0,
+            (p.y - (c.y + self.pan.y)) / scale + rh as f32 / 2.0,
+        );
+        // A far-away point divided by a tiny scale
+        // overflowed to inf image coordinates.
+        if out.x.is_finite() && out.y.is_finite() {
+            out
+        } else {
+            Point::ZERO
+        }
     }
 }
 

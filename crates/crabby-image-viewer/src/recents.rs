@@ -21,21 +21,28 @@ impl Recents {
         if path.as_os_str().is_empty() {
             return; // an empty path is not a recent
         }
-        // Forged state could hold an unbounded vec; cap
-        // before the retain scan, not after it. Existing
-        // duplicate/empty entries normalise away too, so
-        // the in-memory list matches the persisted one.
-        self.paths.truncate(MAX_RECENTS);
+        // Normalise forged state (empty/duplicate/alias
+        // entries) before capping: truncating first dropped
+        // a unique entry behind twelve copies of one path.
+        // Identity is the library's lexical normalisation,
+        // so `sub/../a.jpg` is the same recent as `a.jpg`.
         let mut seen: Vec<PathBuf> = Vec::new();
-        self.paths.retain(|p| {
-            if p.as_os_str().is_empty() || seen.contains(p) {
-                false
-            } else {
-                seen.push(p.clone());
-                true
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for p in self.paths.drain(..) {
+            if kept.len() >= MAX_RECENTS {
+                break;
             }
-        });
-        self.paths.retain(|p| p != &path);
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            let identity = crate::library::normalized_path(&p);
+            if identity == crate::library::normalized_path(&path) || seen.contains(&identity) {
+                continue;
+            }
+            seen.push(identity);
+            kept.push(p);
+        }
+        self.paths = kept;
         self.paths.insert(0, path);
         self.paths.truncate(MAX_RECENTS);
     }
@@ -111,7 +118,7 @@ impl Recents {
                         // the exact path.
                         c if matches!(
                             c,
-                            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         ) =>
                         {
                             let mut buf = [0u8; 4];
@@ -176,7 +183,17 @@ impl Recents {
                                 _ => bytes.extend_from_slice(b"\\x"),
                             }
                         }
+                        // Only the escapes the writer produces
+                        // (\\, \n, \r, \xNN, \#) decode; an
+                        // unknown escape keeps both characters
+                        // instead of silently deleting the
+                        // backslash and naming another file.
+                        Some(other @ ('#' | '\\')) => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                        }
                         Some(other) => {
+                            bytes.push(b'\\');
                             let mut buf = [0u8; 4];
                             bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
                         }
@@ -194,7 +211,11 @@ impl Recents {
             };
             #[cfg(not(unix))]
             let p = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
-            if !r.paths.contains(&p) {
+            if !r
+                .paths
+                .iter()
+                .any(|q| crate::library::normalized_path(q) == crate::library::normalized_path(&p))
+            {
                 r.paths.push(p);
             }
             if r.paths.len() >= MAX_RECENTS {

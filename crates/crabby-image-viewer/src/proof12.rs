@@ -839,6 +839,7 @@ mod tests {
         profile[12..16].copy_from_slice(b"mntr");
         profile[16..20].copy_from_slice(b"RGB ");
         profile[20..24].copy_from_slice(b"XYZ ");
+        profile[36..40].copy_from_slice(b"acsp");
         profile[128..132].copy_from_slice(&2u32.to_be_bytes());
         let desc_off = header + table;
         profile[132..136].copy_from_slice(b"desc");

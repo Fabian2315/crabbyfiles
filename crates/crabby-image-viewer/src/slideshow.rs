@@ -140,7 +140,11 @@ impl SlideshowSettings {
             if self.shuffle { "on" } else { "off" },
         );
         let mut seen_preserved: std::collections::HashSet<String> = Default::default();
-        for line in self.preserved.iter().take(256) {
+        let mut emitted = 0usize;
+        for line in self.preserved.iter().take(8192) {
+            if emitted >= 256 {
+                break;
+            }
             let line = line.trim();
             let Some((k, _)) = line.split_once('=') else {
                 continue;
@@ -150,9 +154,9 @@ impl SlideshowSettings {
                 || line.len() > 1024
                 || line.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 })
-                || !seen_preserved.insert(k.trim().to_ascii_lowercase())
+                || seen_preserved.contains(&k.trim().to_ascii_lowercase())
                 || matches!(
                     k.trim().to_ascii_lowercase().as_str(),
                     "interval_secs" | "loop" | "shuffle"
@@ -162,8 +166,10 @@ impl SlideshowSettings {
             }
             // Stay inside the bounded-load cap (see prefs).
             if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
-                break;
+                continue;
             }
+            seen_preserved.insert(k.trim().to_ascii_lowercase());
+            emitted += 1;
             out.push_str(line);
             out.push('\n');
         }
@@ -196,18 +202,16 @@ impl SlideshowSettings {
             let canon = match key {
                 // Canonicalise after clamping: 31/99 are
                 // one clamped interval, not a conflict.
-                "interval_secs" => v
-                    .trim()
-                    .parse::<u64>()
+                "interval_secs" => crate::prefs::parse_u64_saturating(v.trim())
                     .map(|n| n.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS).to_string())
-                    .unwrap_or_else(|_| vl0.clone()),
+                    .unwrap_or_else(|| vl0.clone()),
                 "loop" | "shuffle" => parse_on_off(v.trim())
                     .map(|b| if b { "on" } else { "off" }.to_string())
                     .unwrap_or_else(|| vl0.clone()),
                 _ => vl0.clone(),
             };
             let valid = match key {
-                "interval_secs" => v.trim().parse::<u64>().is_ok(),
+                "interval_secs" => crate::prefs::parse_u64_saturating(v.trim()).is_some(),
                 "loop" | "shuffle" => parse_on_off(v.trim()).is_some(),
                 _ => false,
             };
@@ -223,12 +227,12 @@ impl SlideshowSettings {
                 }
                 continue;
             }
-            if valid || !matches!(key, "interval_secs" | "loop" | "shuffle") {
-                seen.push((key.to_string(), canon));
+            if valid {
+                seen.push((key.to_string(), canon.clone()));
             }
             match (key, v.trim()) {
                 ("interval_secs", v) => {
-                    if let Ok(n) = v.parse::<u64>() {
+                    if let Some(n) = crate::prefs::parse_u64_saturating(v) {
                         s.interval_secs = n;
                     }
                 }
@@ -241,10 +245,11 @@ impl SlideshowSettings {
                             c.is_control()
                                 || matches!(
                                     c,
-                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                                 )
                         })
                     {
+                        seen.push((key.to_string(), canon.clone()));
                         s.preserved.push(line.to_string());
                     }
                 }

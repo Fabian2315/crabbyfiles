@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// (tags, album names) carrying them is display spoofing,
 /// refused/sanitised everywhere control characters are.
 fn is_forbidden_text_char(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    c.is_control()
+        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 fn has_forbidden_text(s: &str) -> bool {
@@ -159,8 +160,13 @@ impl PhotoQuery {
         }
         // A query past the 5-star scale matches nothing;
         // clamping it matched every 5-star photo. A forged
-        // rating past the scale is not a 5-star photo.
-        if self.min_rating > 5 || photo.rating > 5 || photo.rating < self.min_rating {
+        // rating past the scale is not a 5-star photo, so
+        // it fails a positive minimum — but with no rating
+        // facet the photo still exists and must list
+        // (totals/albums count it).
+        if self.min_rating > 5
+            || (self.min_rating > 0 && (photo.rating > 5 || photo.rating < self.min_rating))
+        {
             return false;
         }
         if let Some(tag) = &self.tag {
@@ -279,8 +285,22 @@ impl PhotoLibrary {
     /// Insert, assigning a stable id. Duplicate paths are rejected
     /// (returns the existing id) so rescans are idempotent.
     pub fn insert(&mut self, mut photo: PhotoEntry) -> u64 {
+        // An empty path is not a photo: it produced a
+        // checked sidecar its own loader rejects.
+        if photo.path.as_os_str().is_empty() {
+            return 0;
+        }
         if let Some(&idx) = self.path_index.get(&normalized_path(&photo.path)) {
             return self.photos[idx].id;
+        }
+        // A forged id (via get_mut) must not be reissued:
+        // two photos sharing an id made get/remove hit
+        // both or the wrong one.
+        while self.photos.iter().any(|p| p.id == self.next_id) {
+            if self.next_id == u64::MAX {
+                return 0;
+            }
+            self.next_id += 1;
         }
         photo.id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -489,8 +509,17 @@ impl PhotoLibrary {
             lines += 1;
             true
         };
+        // Duplicate/empty photo paths (forged via get_mut)
+        // emit records the loader rejects whole; the
+        // checked writer must refuse instead of reporting
+        // a save that will not load.
+        let mut seen_photo_paths: std::collections::HashSet<PathBuf> = Default::default();
         for p in &self.photos {
             if !p.favorite && p.rating == 0 && p.tags.is_empty() {
+                continue;
+            }
+            if p.path.as_os_str().is_empty() || !seen_photo_paths.insert(normalized_path(&p.path)) {
+                truncated = true;
                 continue;
             }
             let Some(path_field) = esc_path(&p.path) else {
@@ -542,6 +571,10 @@ impl PhotoLibrary {
         // Member lookup by id once, not a linear get() per
         // member (albums x catalog was quadratic).
         let by_id: HashMap<u64, &PhotoEntry> = self.photos.iter().map(|p| (p.id, p)).collect();
+        if by_id.len() != self.photos.len() {
+            // Duplicate ids make member lookup ambiguous.
+            truncated = true;
+        }
         let mut seen_albums: std::collections::HashSet<String> = Default::default();
         if self.user_albums.len() > MAX_LIBRARY_ALBUMS {
             truncated = true;
@@ -558,6 +591,7 @@ impl PhotoLibrary {
             }
             let mut line = format!("album\t{}", esc(name));
             let mut seen_members: std::collections::HashSet<u64> = Default::default();
+            let mut seen_member_paths: std::collections::HashSet<PathBuf> = Default::default();
             let mut written_members = 0;
             for id in album.photo_ids.iter() {
                 if written_members >= MAX_ALBUM_MEMBERS {
@@ -565,7 +599,18 @@ impl PhotoLibrary {
                     break;
                 }
                 if seen_members.insert(*id) {
-                    match by_id.get(id).and_then(|p| esc_path(&p.path)) {
+                    match by_id.get(id).and_then(|p| {
+                        // Two member ids naming one path (or
+                        // an empty path) is a duplicate
+                        // member record to the loader.
+                        if p.path.as_os_str().is_empty()
+                            || !seen_member_paths.insert(normalized_path(&p.path))
+                        {
+                            None
+                        } else {
+                            esc_path(&p.path)
+                        }
+                    }) {
                         Some(field) => {
                             line.push('\t');
                             line.push_str(&field);
@@ -751,7 +796,8 @@ impl PhotoLibrary {
             PhotoSort::LargestFirst => out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
             PhotoSort::Rating => out.sort_by(|a, b| {
                 b.rating
-                    .cmp(&a.rating)
+                    .min(5)
+                    .cmp(&a.rating.min(5))
                     .then(b.taken_secs.cmp(&a.taken_secs))
             }),
         }
@@ -818,22 +864,64 @@ impl PhotoLibrary {
                 .unwrap_or_else(|| PathBuf::from("Library"));
             folders.entry(parent).or_default().push(p.id);
         }
+        // Folder names are filesystem-controlled display
+        // text: sanitise like PhotoEntry::folder does (the
+        // raw basename carried bidi overrides into the
+        // Albums surface). Collisions are case-insensitive
+        // (album identity is) and include smart, month and
+        // user album names, whenever they were created:
+        // two albums sharing a name make lookup ambiguous.
+        let clean_name = |raw: &str| -> String {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !is_forbidden_text_char(*c))
+                .collect();
+            if cleaned.trim().is_empty() {
+                "Library".to_string()
+            } else {
+                cleaned
+            }
+        };
+        let mut reserved: std::collections::HashSet<String> =
+            ["all photos", "favorites", "top rated", "undated"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        for album in &self.user_albums {
+            reserved.insert(album.name.trim().to_lowercase());
+        }
+        for p in &self.photos {
+            if p.taken_secs > 0 {
+                let (year, month) = year_month(p.taken_secs);
+                reserved.insert(format!("{} {}", month_name(month), year).to_lowercase());
+            }
+        }
         let mut basename_counts: HashMap<String, usize> = HashMap::new();
         for parent in folders.keys() {
-            let base = parent
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Library".to_string());
-            *basename_counts.entry(base).or_default() += 1;
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            *basename_counts.entry(base.to_lowercase()).or_default() += 1;
         }
         for (parent, mut ids) in folders {
             by_newest(&mut ids, &self.photos);
-            let base = parent
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Library".to_string());
-            let name = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
-                format!("{base} ({})", parent.display())
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            let collides = basename_counts
+                .get(&base.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+                || reserved.contains(&base.to_lowercase());
+            let name = if collides {
+                format!("{base} ({})", clean_name(&parent.display().to_string()))
             } else {
                 base
             };
@@ -858,8 +946,20 @@ impl PhotoLibrary {
         }
         for ((year, month), mut ids) in months.into_iter().rev() {
             by_newest(&mut ids, &self.photos);
+            // A user album created before any dated photo
+            // arrived may already hold this month's name.
+            let label = format!("{} {}", month_name(month), year);
+            let name = if self
+                .user_albums
+                .iter()
+                .any(|a| a.name.trim().to_lowercase() == label.to_lowercase())
+            {
+                format!("{label} (month)")
+            } else {
+                label
+            };
             albums.push(Album {
-                name: format!("{} {}", month_name(month), year),
+                name,
                 kind: AlbumKind::Month,
                 photo_ids: ids,
             });

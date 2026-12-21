@@ -31,7 +31,7 @@ fn push(fields: &mut Fields, label: &str, value: String) {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(MAX_FIELD_CHARS)
         .collect();
@@ -198,6 +198,7 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
     if data.starts_with(&[0xFF, 0xD8]) {
         // JPEG segments until SOS/EOI.
         let mut pos = 2usize;
+        let mut seen_scan = false;
         loop {
             if data.get(pos) != Some(&0xFF) {
                 return None;
@@ -211,6 +212,7 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             }
             let marker = *data.get(marker_at)?;
             if marker == 0xDA {
+                seen_scan = true;
                 // Scan entropy data for interleaved segments:
                 // an EXIF APP1 between scans is a second (or
                 // smuggled) block, not header metadata.
@@ -265,7 +267,10 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             }
             let segment = data.get(len_at + 2..len_at + len)?;
             if marker == 0xE1 && segment.starts_with(b"Exif\0\0") {
-                if found.is_some() {
+                // Interleaved between scans it is smuggled
+                // metadata, not header metadata — even when
+                // it is the only EXIF block.
+                if found.is_some() || seen_scan {
                     return None;
                 }
                 found = Some(&segment[6..]);

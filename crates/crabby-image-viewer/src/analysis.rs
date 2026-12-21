@@ -47,7 +47,9 @@ pub struct ImageAnalysis {
     /// Fraction of sampled pixels at luma <= 2 / >= 253.
     pub clipped_black: f32,
     pub clipped_white: f32,
-    /// Fraction of sampled pixels with alpha < 250.
+    /// Fraction of sampled pixels with alpha == 0
+    /// (fully transparent; semi-transparent pixels are
+    /// visible and count in the colour statistics).
     pub transparent_fraction: f32,
     /// Variance of the discrete Laplacian over a sampled grid,
     /// normalised to 0..=1-ish (flat = 0, busy/edge-rich -> 1).
@@ -264,6 +266,9 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
     if !(0.0..=255.0).contains(&mean_luma)
         || !(0.0..=1.0).contains(&clipped_black)
         || !(0.0..=1.0).contains(&clipped_white)
+        // The fractions share one denominator: past 100%
+        // together is forged, not clipped both ways.
+        || clipped_black + clipped_white > 1.000_001
     {
         // NaN comparisons are all false: NaN exposure
         // fell through to "balanced".
@@ -328,7 +333,7 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
             px & 0xff,
         );
         samples += 1;
-        if a < 250 {
+        if a == 0 {
             transparent += 1;
         }
         // Fully transparent pixels contribute nothing visible:
@@ -468,16 +473,35 @@ impl ImageAnalysis {
                 orientation, self.width, self.height, megapixels
             );
         }
-        let palette = self
+        // Forged palette totals must agree: shares are
+        // fractions of one denominator (sum <= 1), the
+        // palette is capped and share-sorted, colours are
+        // distinct. Anything else is not a palette.
+        // Invalid entries (NaN/0/past-1 shares) drop out
+        // first, as before; the survivors must still agree
+        // as fractions of one denominator.
+        let entries: Vec<&PaletteColor> = self
             .palette
             .iter()
-            // Forged shares (NaN, 0, past 1) are not
-            // palette entries.
             .filter(|c| c.share.is_finite() && c.share > 0.0 && c.share <= 1.0)
-            .take(3)
-            .map(|c| c.hex())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        let palette_valid = entries.len() <= PALETTE_SIZE
+            && entries.iter().map(|c| c.share).sum::<f32>() <= 1.000_001
+            && entries.windows(2).all(|w| w[0].share >= w[1].share)
+            && {
+                let mut seen = std::collections::HashSet::new();
+                entries.iter().all(|c| seen.insert((c.r, c.g, c.b)))
+            };
+        let palette = if palette_valid {
+            entries
+                .iter()
+                .take(3)
+                .map(|c| c.hex())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        };
         let palette = if palette.is_empty() {
             String::new()
         } else {

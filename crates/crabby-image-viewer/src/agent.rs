@@ -310,6 +310,24 @@ impl AgentApi {
         });
     }
 
+    /// Gallery length the facade will act on: the public
+    /// vec can grow past the cap after `new`, and verbs
+    /// must not follow it there.
+    fn capped_total(&self) -> usize {
+        self.gallery.len().min(MAX_GALLERY)
+    }
+
+    fn capped_paths(&self) -> &[std::path::PathBuf] {
+        &self.gallery.paths[..self.capped_total()]
+    }
+
+    fn gallery_path(&self, index: usize) -> Option<std::path::PathBuf> {
+        if index >= MAX_GALLERY {
+            return None;
+        }
+        self.gallery.paths.get(index).cloned()
+    }
+
     fn read_gate(&self) -> Result<(), String> {
         if self.permissions.can_read {
             Ok(())
@@ -360,7 +378,7 @@ impl AgentApi {
     /// Counts/flags-only health; needs `can_read`.
     pub fn health(&self) -> Result<HealthReport, String> {
         self.read_gate()?;
-        let total = self.gallery.len();
+        let total = self.capped_total();
         Ok(HealthReport {
             total,
             index: self.gallery.index.min(total.saturating_sub(1)),
@@ -380,7 +398,8 @@ impl AgentApi {
             can_read_location: self.permissions.can_read_location,
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
-            consistent: total == 0 || self.gallery.index < total,
+            consistent: self.gallery.len() <= MAX_GALLERY
+                && (total == 0 || self.gallery.index < total),
         })
     }
 
@@ -438,7 +457,7 @@ impl AgentApi {
             );
             return Err("permission denied: content metadata needs the EXIF grant".into());
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 action,
@@ -596,8 +615,11 @@ impl AgentApi {
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
         Ok(ViewState {
-            index: self.gallery.index.min(self.gallery.len().saturating_sub(1)),
-            total: self.gallery.len(),
+            index: self
+                .gallery
+                .index
+                .min(self.capped_total().saturating_sub(1)),
+            total: self.capped_total(),
             current_name: self
                 .gallery
                 .current()
@@ -632,7 +654,7 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read EXIF".into());
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "read_exif",
@@ -712,7 +734,7 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "read_color_profile",
@@ -769,7 +791,7 @@ impl AgentApi {
             return Err("permission denied: content metadata needs the EXIF grant".into());
         }
         let scan = scan_paths(
-            &self.gallery.paths,
+            self.capped_paths(),
             max_distance.unwrap_or(DEFAULT_MAX_DISTANCE).min(20),
         );
         self.log(
@@ -860,7 +882,7 @@ impl AgentApi {
             Err(e) => return Err(format!("library sidecar unreadable: {e}")),
         };
         let mut library = PhotoLibrary::new();
-        for path in &self.gallery.paths {
+        for path in self.capped_paths() {
             library.insert(PhotoEntry::new(path.clone(), 0));
         }
         library
@@ -924,7 +946,7 @@ impl AgentApi {
                 }
             },
             BatchScope::Keepers => {
-                let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
+                let scan = scan_paths(self.capped_paths(), DEFAULT_MAX_DISTANCE);
                 // Incomplete scan (cap/budget/unreadable) must
                 // not silently claim keepers-only: unscanned
                 // photos are included, and the notes say so.
@@ -935,8 +957,7 @@ impl AgentApi {
                     .collect();
                 let non = scan.non_keepers();
                 let paths = self
-                    .gallery
-                    .paths
+                    .capped_paths()
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !non.contains(i))
@@ -944,7 +965,7 @@ impl AgentApi {
                     .collect();
                 Ok((paths, failures))
             }
-            BatchScope::All => Ok((self.gallery.paths.clone(), Vec::new())),
+            BatchScope::All => Ok((self.capped_paths().to_vec(), Vec::new())),
         }
     }
 
@@ -1100,7 +1121,7 @@ impl AgentApi {
         }
         self.always_confirm_gate("strip_metadata_copy", confirmed, now)?;
         let index = index.unwrap_or(self.gallery.index);
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "strip_metadata_copy",
@@ -1228,7 +1249,7 @@ impl AgentApi {
         }
         self.always_confirm_gate("write_metadata_copy", confirmed, now)?;
         let index = index.unwrap_or(self.gallery.index);
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "write_metadata_copy",
@@ -1658,8 +1679,11 @@ impl AgentApi {
             self.reset_view();
         }
         let state = self.view_state().unwrap_or(ViewState {
-            index: self.gallery.index,
-            total: self.gallery.len(),
+            index: self
+                .gallery
+                .index
+                .min(self.capped_total().saturating_sub(1)),
+            total: self.capped_total(),
             current_name: String::new(),
             scale: self.transform.scale,
             rotation_degrees: 0,
@@ -1681,12 +1705,14 @@ impl AgentApi {
 
     pub fn next_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
         self.gate("next_image", confirmed, now)?;
+        self.gallery.paths.truncate(MAX_GALLERY);
         let changed = self.gallery.next();
         self.navigated("next_image", changed, now)
     }
 
     pub fn previous_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
         self.gate("previous_image", confirmed, now)?;
+        self.gallery.paths.truncate(MAX_GALLERY);
         let changed = self.gallery.prev();
         self.navigated("previous_image", changed, now)
     }
@@ -1698,7 +1724,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         self.gate("select_image", confirmed, now)?;
-        if index >= self.gallery.len() {
+        if index >= self.capped_total() {
             self.log(
                 now,
                 "select_image",
@@ -1954,7 +1980,7 @@ impl AgentApi {
                     .into(),
             ));
         }
-        let Some(old) = self.gallery.paths.get(index).cloned() else {
+        let Some(old) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
@@ -1972,7 +1998,9 @@ impl AgentApi {
         let new_ext = std::path::Path::new(new_name)
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase());
-        if !is_image_path(&old) || old_ext.is_none() || old_ext != new_ext {
+        // A directory/FIFO named like a photo is not a
+        // photo: rename must not move it as one.
+        if !old.is_file() || !is_image_path(&old) || old_ext.is_none() || old_ext != new_ext {
             return Err(refuse(
                 self,
                 format!("refused rename of image {index}: not an image rename"),
@@ -2106,10 +2134,10 @@ impl AgentApi {
     /// corruption `edit_image` refuses to clobber.
     pub fn current_edit(&self, index: usize) -> Result<EditStack, String> {
         self.read_gate()?;
-        let Some(path) = self.gallery.paths.get(index) else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(format!("no image with index {index}"));
         };
-        let sidecar = Self::sidecar_path(path);
+        let sidecar = Self::sidecar_path(&path);
         match safeio::read_text_bounded_nofollow(
             &sidecar,
             safeio::MAX_EDIT_SIDECAR_BYTES,
@@ -2182,7 +2210,7 @@ impl AgentApi {
                 "edit values must be finite numbers".into(),
             ));
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
@@ -2352,7 +2380,7 @@ impl AgentApi {
                 return Err("sidecar text is not a valid edit sidecar".into());
             }
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "restore_edit",
@@ -2469,7 +2497,7 @@ impl AgentApi {
                 "confirmation required for this action".into(),
             ));
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
@@ -2630,7 +2658,26 @@ fn valid_basename(name: &str) -> bool {
         && name != ".."
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | '*'
+                        | '?'
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '|'
+                        // Bidi controls/marks spoof the
+                        // extension in every listing.
+                        | '\u{61C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
         })
 }
 

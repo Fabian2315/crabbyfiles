@@ -478,7 +478,22 @@ impl DismissedGroups {
         // Public-field signatures could serialize into a
         // sidecar the strict loader rejects (newline
         // injection, over-cap count): refuse instead of
-        // reporting a save that will not load.
+        // reporting a save that will not load. Validate
+        // the state itself, not the sanitized text:
+        // to_text filters/truncates first, so forged and
+        // over-cap signatures dropped silently under Ok.
+        let valid = |sig: &String| {
+            sig.len() == 16
+                && sig
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        };
+        if self.signatures.len() > MAX_DISMISSED_GROUPS || !self.signatures.iter().all(valid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicates sidecar: forged or over-cap signatures; refusing to save a truncated sidecar",
+            ));
+        }
         let text = self.to_text();
         Self::from_text_checked(&text)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -721,18 +736,44 @@ pub struct DuplicateScan {
 }
 
 impl DuplicateScan {
+    /// Groups that agree with the scan's facts: at least
+    /// two distinct members, keeper among them, every
+    /// member backed by a fact, and no member claimed by
+    /// an earlier group. Forged/duplicate/overlapping
+    /// groups double-counted reclaimable bytes and named
+    /// non-keepers no scan produced.
+    fn valid_groups(&self) -> Vec<&DuplicateGroup> {
+        let backed: std::collections::HashSet<usize> = self.facts.iter().map(|f| f.index).collect();
+        let mut claimed: std::collections::HashSet<usize> = Default::default();
+        let mut out = Vec::new();
+        for group in &self.groups {
+            let distinct: std::collections::HashSet<usize> =
+                group.members.iter().copied().collect();
+            if distinct.len() < 2
+                || distinct.len() != group.members.len()
+                || !distinct.contains(&group.keeper)
+                || !distinct.iter().all(|m| backed.contains(m))
+                || distinct.iter().any(|m| claimed.contains(m))
+            {
+                continue;
+            }
+            claimed.extend(distinct);
+            out.push(group);
+        }
+        out
+    }
+
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.groups
+        self.valid_groups()
             .iter()
             .map(|g| g.reclaimable_bytes)
             .fold(0u64, u64::saturating_add)
     }
     /// Gallery indices that are non-keeper duplicate members.
     pub fn non_keepers(&self) -> BTreeSet<usize> {
-        self.groups
+        self.valid_groups()
             .iter()
-            .flat_map(|g| g.members.iter().copied())
-            .filter(|i| !self.groups.iter().any(|g| g.keeper == *i))
+            .flat_map(|g| g.members.iter().copied().filter(|m| *m != g.keeper))
             .collect()
     }
 }
