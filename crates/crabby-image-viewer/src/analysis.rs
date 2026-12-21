@@ -269,6 +269,11 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
         // The fractions share one denominator: past 100%
         // together is forged, not clipped both ways.
         || clipped_black + clipped_white > 1.000_001
+        // Mean/clipping consistency: clipped-black pixels
+        // are luma <= 2, clipped-white >= 253, the rest in
+        // between. Mean 255 with 100% shadows is forged.
+        || mean_luma > 2.0 * clipped_black + 255.0 * (1.0 - clipped_black) + 0.01
+        || mean_luma < 253.0 * clipped_white - 0.01
     {
         // NaN comparisons are all false: NaN exposure
         // fell through to "balanced".

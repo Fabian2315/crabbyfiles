@@ -29,13 +29,13 @@ pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 /// Path text for error messages: filesystem-controlled
 /// names must not inject control/bidi bytes into logs or
 /// panels through an error string.
-fn display_sanitized(path: &Path) -> String {
+pub(crate) fn display_sanitized(path: &Path) -> String {
     path.display()
         .to_string()
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect()
@@ -175,7 +175,7 @@ fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option
         || file == ".."
         || file.chars().any(|c| {
             c.is_control()
-                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
     {
         return None;
@@ -312,7 +312,26 @@ pub fn write_edit_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
 pub fn write_prefs_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(path)?;
+            // Dangling dotfiles link (target not created
+            // yet): canonicalize fails and prefs could
+            // never save. Resolve the link text against
+            // its parent and write the target into being;
+            // write_atomic_private still refuses a target
+            // that is itself a symlink/non-regular.
+            let target = match std::fs::canonicalize(path) {
+                Ok(target) => target,
+                Err(_) => {
+                    let link = std::fs::read_link(path)?;
+                    if link.is_absolute() {
+                        link
+                    } else {
+                        path.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| p.join(&link))
+                            .unwrap_or(link)
+                    }
+                }
+            };
             return write_atomic_private(&target, text.as_bytes(), MAX_PREFS_BYTES, "prefs");
         }
     }

@@ -689,7 +689,7 @@ fn sanitize_history_label(label: String) -> String {
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             {
                 ' '
             } else {
@@ -718,7 +718,7 @@ impl EditHistory {
         EditHistory {
             past: Vec::new(),
             current: initial.clamped(),
-            current_filter: filter,
+            current_filter: filter.normalized(),
             future: Vec::new(),
         }
     }
@@ -747,6 +747,7 @@ impl EditHistory {
         filter: Filter,
     ) -> bool {
         let next = next.clamped();
+        let filter = filter.normalized();
         if next == self.current && filter == self.current_filter {
             return false;
         }

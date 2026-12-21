@@ -232,16 +232,26 @@ impl Gallery {
         // the same file (or no file) as distinct stops.
         // The selected photo's identity survives filtering.
         let selected = paths.get(index).cloned();
+        // Lexical-alias identity, as in recents/library:
+        // /p/a.jpg, /p/./a.jpg and /p/x/../a.jpg are one
+        // stop, not three.
         let mut seen: std::collections::HashSet<PathBuf> = Default::default();
         let mut paths: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()))
+            .filter(|p| {
+                !p.as_os_str().is_empty() && seen.insert(crate::library::normalized_path(p))
+            })
             .collect();
         if paths.is_empty() {
             return Self { paths, index: 0 };
         }
         let index = selected
-            .and_then(|sel| paths.iter().position(|p| *p == sel))
+            .and_then(|sel| {
+                let sel = crate::library::normalized_path(&sel);
+                paths
+                    .iter()
+                    .position(|p| crate::library::normalized_path(p) == sel)
+            })
             .unwrap_or_else(|| index.min(paths.len() - 1));
         // The gallery cap holds however the gallery was
         // constructed, not only on the scan/agent paths; an
