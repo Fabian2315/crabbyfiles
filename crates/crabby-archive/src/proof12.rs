@@ -839,11 +839,11 @@ fn proof12_health_largest_sum_and_empty_total_consistency() {
     assert!(health.is_clean(), "honest health not clean");
     health.empty_files = 2;
     assert!(!health.is_clean(), "all-empty files with total clean");
-    health.empty_files = 1;
+    health.empty_files = 0;
     health.largest = vec![("a".into(), 100), ("b".into(), 0)];
     assert!(
         !health.is_clean(),
-        "empty file plus largest=total inconsistency clean"
+        "zero-size largest with no empty files clean"
     );
 }
 

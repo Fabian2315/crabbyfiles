@@ -25,7 +25,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::analysis::{destination_fold, destination_key, unsafe_entry_name, windows_hostile_name};
+use crate::analysis::{
+    destination_fold, destination_key, is_payload_root, unsafe_entry_name, windows_hostile_name,
+};
 use crate::{classify_link_target, ratio_budget_refuses, ArchiveDoc, CreateItem, EntryView};
 
 /// Cap on entries/headers examined by any audit walk. Matches
@@ -393,6 +395,15 @@ impl DestinationAudit {
                 .is_some_and(|n| n == self.totals.entries)
             && self.totals.total_unpacked.is_some()
             && self.totals.total_packed_known.is_some()
+            && self.totals.entries <= MAX_AUDIT_ENTRIES
+            && self.totals.packed_unknown <= self.totals.files
+            && self.totals.dirs_with_data <= self.totals.directories
+            && self.totals.extreme_ratio <= self.totals.files
+            && self
+                .totals
+                .largest
+                .is_none_or(|largest| self.totals.total_unpacked.is_some_and(|t| largest <= t))
+            && (self.totals.files > 0 || self.totals.largest.is_none())
             && self.totals.dirs_with_data == 0
             && self.totals.extreme_ratio == 0
             && !self.findings_truncated
@@ -503,7 +514,7 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
         // classify_entry_name alone called file `./` Safe and
         // directory `.` Unsafe.
         if e.name.chars().all(|c| matches!(c, '.' | '/' | '\\')) {
-            if !e.is_dir {
+            if !(e.is_dir && is_payload_root(&e.name)) {
                 f.refusal(
                     "dest.unsafe-name",
                     format!(
@@ -738,8 +749,7 @@ pub fn audit_create_items(items: &[CreateItem]) -> CreateAudit {
         // Payload-root directory spellings (`.`/`./`) are
         // benign here exactly as in the destination audit;
         // the writer canonicalizes them to `./`.
-        let root_dir =
-            item.is_dir && crate::analysis::destination_key(&item.archive_name).is_empty();
+        let root_dir = item.is_dir && is_payload_root(&item.archive_name);
         match if root_dir {
             NameClass::Safe
         } else {
@@ -1028,6 +1038,19 @@ fn judge_extra_singletons(
                     f.refusal(
                         "zip.unicode-comment-malformed",
                         format!("entry {name:?} {where_} Unicode-comment extra is not valid UTF-8"),
+                    );
+                } else if std::str::from_utf8(&body[5..]).is_ok_and(|twin| {
+                    twin.chars()
+                        .any(|c| c.is_control() || crate::is_invisible_format(c))
+                }) {
+                    // The twin is the text surfaces show:
+                    // bidi/escape bytes there repaint it
+                    // exactly as in a header comment.
+                    f.refusal(
+                        "zip.unicode-comment-control",
+                        format!(
+                            "entry {name:?} {where_} Unicode-comment extra contains control/format characters"
+                        ),
                     );
                 }
             }
@@ -1567,6 +1590,24 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                             "deflate entry {name:?} has {payload} packed byte(s); a deflate stream is at least 2"
                         ),
                     );
+                } else if let Some(minimum) = match actual {
+                    // Header floors: bzip2 "BZh[1-9]", ZIP
+                    // LZMA 4-byte header + stream, zstd
+                    // frame, xz stream header+footer+index.
+                    12 => Some(4),
+                    14 => Some(5),
+                    93 => Some(6),
+                    95 => Some(32),
+                    _ => None,
+                } {
+                    if payload < minimum {
+                        f.refusal(
+                            "zip.method-too-small",
+                            format!(
+                                "entry {name:?} method {actual} has {payload} packed byte(s); its stream header alone is at least {minimum}"
+                            ),
+                        );
+                    }
                 }
             }
             if let Some((version, _, _)) = aes_info {
@@ -1652,6 +1693,30 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     "zip.kind-mismatch",
                     format!(
                         "entry {name:?} sets the DOS directory attribute but is not named like a folder"
+                    ),
+                );
+            }
+        }
+        // Version-made-by (spec byte + host byte) and
+        // internal attributes (only bit 0, text, defined):
+        // unassigned values are fingerprint/non-canonical
+        // shapes readers split on.
+        if let Some(made_by) = u16le(data, pos + 4) {
+            let (spec, host) = (made_by & 0xff, made_by >> 8);
+            if spec > 63 || host > 30 {
+                f.warning(
+                    "zip.version-made-by",
+                    format!("entry {name:?} version-made-by spec {spec} host {host} is unassigned"),
+                );
+            }
+        }
+        if let Some(internal) = u16le(data, pos + 36) {
+            if internal & !1 != 0 {
+                f.warning(
+                    "zip.internal-attrs",
+                    format!(
+                        "entry {name:?} sets reserved internal-attribute bit(s) {:#06x}",
+                        internal & !1
                     ),
                 );
             }
@@ -2067,8 +2132,14 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     let has_sig = data.get(desc_at..desc_at.saturating_add(4))
                         == Some(b"PK\x07\x08".as_slice());
                     let values_at = if has_sig { desc_at + 4 } else { desc_at };
+                    // CRC-32 is always 4 bytes; only the
+                    // sizes widen to 8 in ZIP64. Reading
+                    // three 8-byte fields accepted a forged
+                    // descriptor spec readers parse as a
+                    // different comp size, and refused the
+                    // honest one.
                     let wide = comp == 0xffff_ffff || uncomp == 0xffff_ffff;
-                    let field = |o: usize| -> Option<u64> {
+                    let size_field = |o: usize| -> Option<u64> {
                         let at = values_at.checked_add(o)?;
                         if wide {
                             u64le(data, at)
@@ -2077,7 +2148,11 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                         }
                     };
                     let step = if wide { 8 } else { 4 };
-                    match (field(0), field(step), field(2 * step)) {
+                    match (
+                        u32le(data, values_at).map(|v| v as u64),
+                        size_field(4),
+                        size_field(4 + step),
+                    ) {
                         (Some(d_crc), Some(d_comp), Some(d_uncomp)) => {
                             if d_crc != cd_crc as u64 || d_comp != comp64 || d_uncomp != uncomp64 {
                                 f.refusal(
@@ -2087,7 +2162,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                                     ),
                                 );
                             }
-                            data_end = (values_at as u64).saturating_add(3 * step as u64);
+                            data_end = (values_at as u64).saturating_add(4 + 2 * step as u64);
                         }
                         _ => f.refusal(
                             "zip.descriptor-truncated",
@@ -2331,14 +2406,31 @@ pub(crate) fn pax_u64(text: &str) -> Option<u64> {
 /// Strict pax timestamp: optional `-`, digits, optional
 /// fractional part. Anything else is a forged override.
 fn pax_time_ok(text: &str) -> bool {
-    let text = text.strip_prefix('-').unwrap_or(text);
+    // Bounded: whole seconds within the representable
+    // date range writers emit (year 0..=9999) and at
+    // most nanosecond fraction digits. A 30-digit
+    // override overflowed/clamped in readers that parse
+    // it into time_t/i64 while auditing clean here.
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
     let (whole, frac) = match text.split_once('.') {
         Some((w, f)) => (w, Some(f)),
         None => (text, None),
     };
-    !whole.is_empty()
-        && whole.bytes().all(|b| b.is_ascii_digit())
-        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match whole.parse::<u64>() {
+        Ok(v) if negative => v <= 62_135_596_800,
+        Ok(v) => v <= 253_402_300_799,
+        Err(_) => false,
+    }
 }
 
 pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
@@ -2792,6 +2884,34 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 }
             }
         }
+        if is_override || typeflag == b'V' {
+            // Override/volume headers carry the same
+            // mode/uid/gid/mtime fields as entries; garbage
+            // or setuid there was never judged because the
+            // parsing lived in the regular-entry arm.
+            match tar_octal(&block[100..108]) {
+                Some(mode) if mode & 0o6000 != 0 => f.warning(
+                    "tar.setuid-mode",
+                    format!(
+                        "override header at {pos} stores setuid/setgid mode bits (never applied)"
+                    ),
+                ),
+                Some(_) => {}
+                None => f.refusal(
+                    "tar.bad-mode",
+                    format!("override header at {pos} mode field does not parse"),
+                ),
+            }
+            if tar_octal(&block[108..116]).is_none()
+                || tar_octal(&block[116..124]).is_none()
+                || tar_octal(&block[136..148]).is_none()
+            {
+                f.warning(
+                    "tar.bad-header-field",
+                    format!("override header at {pos} uid/gid/mtime field does not parse"),
+                );
+            }
+        }
         match typeflag {
             b'x' | b'g' => match parse_pax_records(body) {
                 Ok(records) => {
@@ -2855,14 +2975,36 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     }
                     // Sparse map/major shapes core refuses
                     // must not audit as a mere sparse warning.
-                    if let Some(major) = records.get("GNU.sparse.major") {
-                        if !matches!(major.as_str(), "0" | "1") {
-                            f.refusal(
-                                "tar.sparse-major",
-                                format!(
-                                    "GNU.sparse.major {major:?} is not a sparse format version readers implement"
-                                ),
+                    // Sparse identity is a set: major/minor
+                    // name a version (0.0, 0.1, or 1.0) and
+                    // the 0.1/1.0 forms carry the real name
+                    // and size beside a dummy header. A lone
+                    // major/minor/name, an unknown pair, or a
+                    // version with no realsize is a shape
+                    // readers split on, not a sparse entry.
+                    {
+                        let major = records.get("GNU.sparse.major").map(String::as_str);
+                        let minor = records.get("GNU.sparse.minor").map(String::as_str);
+                        let has_name = records.contains_key("GNU.sparse.name");
+                        if major.is_some() || minor.is_some() || has_name {
+                            let version_ok = matches!(
+                                (major, minor),
+                                (Some("0"), Some("0"))
+                                    | (Some("0"), Some("1"))
+                                    | (Some("1"), Some("0"))
                             );
+                            let name_ok =
+                                matches!((major, minor), (Some("0"), Some("0"))) || has_name;
+                            if !version_ok || !name_ok || sparse.is_none() {
+                                f.refusal(
+                                    "tar.sparse-identity",
+                                    format!(
+                                        "GNU sparse identity (major {major:?}, minor {minor:?}, name {}, realsize {}) is incomplete or not a version readers implement",
+                                        if has_name { "present" } else { "absent" },
+                                        if sparse.is_some() { "present" } else { "absent" },
+                                    ),
+                                );
+                            }
                         }
                     }
                     // Identity overrides: non-numeric uid/gid
@@ -2871,7 +3013,10 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     // forged overrides, not metadata.
                     for key in ["uid", "gid", "SCHILY.devmajor", "SCHILY.devminor"] {
                         if let Some(value) = records.get(key) {
-                            if pax_u64(value).is_none() {
+                            // ids/dev numbers are u32 fields
+                            // in every reader; a wider value
+                            // overflowed/clamped there.
+                            if pax_u64(value).is_none_or(|v| v > u32::MAX as u64) {
                                 f.refusal(
                                     "tar.pax-bad-id",
                                     format!("pax {key} override {value:?} is not a number"),
@@ -3167,8 +3312,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     );
                 }
                 // Payload-root directory spellings are benign.
-                let root_dir = matches!(typeflag, b'5' | b'D')
-                    && crate::analysis::destination_key(&name).is_empty();
+                let root_dir = matches!(typeflag, b'5' | b'D') && is_payload_root(&name);
                 if !root_dir {
                     match classify_entry_name(&name) {
                         NameClass::Unsafe(why) => f.refusal(
@@ -3208,6 +3352,27 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         "tar.bad-header-field",
                         format!("entry {name:?} uid/gid/mtime field does not parse"),
                     );
+                }
+                if !matches!(typeflag, b'1' | b'2') {
+                    if let Some(target) = &link {
+                        // A link identity field on a
+                        // non-link entry: readers split on
+                        // honouring vs ignoring it.
+                        let class = classify_link_target(&name, Some("symlink"), target);
+                        if class.escapes() {
+                            f.refusal(
+                                "tar.link-target-nonlink",
+                                format!(
+                                    "non-link entry {name:?} carries escaping link target {target:?}"
+                                ),
+                            );
+                        } else {
+                            f.warning(
+                                "tar.link-target-nonlink",
+                                format!("non-link entry {name:?} carries link target {target:?}"),
+                            );
+                        }
+                    }
                 }
                 match typeflag {
                     b'1' | b'2' => {
@@ -3403,12 +3568,12 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
     // on and a fingerprint channel in a clean header.
     if !matches!(data[8], 0 | 2 | 4) {
         f.warning(
-            "gzip.header-field",
+            "gzip.header-xfl",
             format!("undefined XFL value {}", data[8]),
         );
     }
     if (19..=254).contains(&data[9]) {
-        f.warning("gzip.header-field", format!("unassigned OS id {}", data[9]));
+        f.warning("gzip.header-os", format!("unassigned OS id {}", data[9]));
     }
     let mut pos = 10usize;
     // BGZF `BC` subfield BSIZE claims, judged once the
@@ -3535,6 +3700,15 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
     if flags & 0x08 != 0 {
         audit.original_name = read_cstr(data, &mut pos, "original name", &mut f);
         if let Some(name) = &audit.original_name {
+            // RFC 1952 FNAME is a bare file name (directory
+            // components removed); a stored path splits
+            // readers on basename vs path.
+            if name.contains(['/', '\\']) {
+                f.warning(
+                    "gzip.original-name-path",
+                    format!("stored original name {name:?} carries directory components"),
+                );
+            }
             match classify_entry_name(name) {
                 NameClass::Unsafe(why) => f.warning(
                     "gzip.unsafe-original-name",
@@ -3650,6 +3824,18 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                 );
             }
             let mflags = data[next + 3];
+            if !matches!(data[next + 8], 0 | 2 | 4) {
+                f.warning(
+                    "gzip.header-xfl",
+                    format!("later member undefined XFL value {}", data[next + 8]),
+                );
+            }
+            if (19..=254).contains(&data[next + 9]) {
+                f.warning(
+                    "gzip.header-os",
+                    format!("later member unassigned OS id {}", data[next + 9]),
+                );
+            }
             if mflags & 0xe0 != 0 {
                 f.refusal(
                     "gzip.reserved-flags",
@@ -3724,6 +3910,14 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             if mflags & 0x08 != 0 {
                 match read_cstr(data, &mut at, "original name", &mut f) {
                     Some(name) => {
+                        if name.contains(['/', '\\']) {
+                            f.warning(
+                                "gzip.original-name-path",
+                                format!(
+                                    "later member stored original name {name:?} carries directory components"
+                                ),
+                            );
+                        }
                         if name.is_empty() {
                             f.warning(
                                 "gzip.empty-original-name",
@@ -3991,6 +4185,19 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             // one archive: linkers split on which index
             // counts.
             let symbol_table = raw_name != "//";
+            if raw_name == "//"
+                && audit.members_walked > 1
+                && !(audit.members_walked == 2 && tables_seen.iter().any(|t| *t != "//"))
+            {
+                // GNU ar places // first (or second, after
+                // the symbol table); a late table is missed
+                // by index-first readers and honoured by
+                // walkers, the symbol-table split.
+                f.warning(
+                    "ar.longname-table-late",
+                    "long-name table is not the first member (or second after the symbol table); readers split on whether name offsets resolve".into(),
+                );
+            }
             if symbol_table && audit.members_walked > 1 {
                 f.warning(
                     "ar.symbol-table-late",
@@ -4088,7 +4295,11 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                                                         .into(),
                                                 );
                                             }
-                                            if std::str::from_utf8(&rest[..end]).is_err() {
+                                            if std::str::from_utf8(&rest[..end]).is_err()
+                                                || rest[..end]
+                                                    .iter()
+                                                    .any(|&b| b < 0x20 || b == 0x7f)
+                                            {
                                                 bad = true;
                                             }
                                         }
@@ -4141,10 +4352,35 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                             }
                         }
                         let strings = &body[offsets_end as usize..];
-                        let found = strings
-                            .split(|&b| b == 0)
-                            .filter(|part| !part.is_empty())
-                            .count();
+                        // Exact string set: empty symbols
+                        // (leading/doubled NUL) are symbols
+                        // too, and control/non-UTF-8 bytes
+                        // repaint linker/log surfaces. Only
+                        // the final terminator's empty tail
+                        // is not a symbol.
+                        let parts: Vec<&[u8]> = if strings.is_empty() {
+                            Vec::new()
+                        } else {
+                            let mut parts: Vec<&[u8]> = strings.split(|&b| b == 0).collect();
+                            if strings.last() == Some(&0) {
+                                parts.pop();
+                            }
+                            parts
+                        };
+                        let found = parts.len();
+                        if parts.iter().any(|part| {
+                            part.is_empty()
+                                || part.iter().any(|&b| b < 0x20 || b == 0x7f)
+                                || std::str::from_utf8(part).is_err()
+                                || std::str::from_utf8(part)
+                                    .is_ok_and(|t| t.chars().any(|c| crate::is_invisible_format(c)))
+                        }) {
+                            f.refusal(
+                                "ar.symbol-table-malformed",
+                                "symbol table carries an empty or control/format symbol name"
+                                    .into(),
+                            );
+                        }
                         {
                             let mut seen_syms: HashSet<&[u8]> = HashSet::new();
                             if strings
@@ -4493,11 +4729,11 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             Some(dev),
             Some(ino),
             Some(mode),
-            Some(_uid),
-            Some(_gid),
+            Some(uid),
+            Some(gid),
             Some(nlink),
-            Some(_rdev),
-            Some(_mtime),
+            Some(rdev),
+            Some(mtime),
             Some(namesize),
             Some(filesize),
         ) = fields
@@ -4560,6 +4796,12 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                     ),
                 );
             }
+            if uid != 0 || gid != 0 || nlink > 1 || dev != 0 || rdev != 0 {
+                f.warning(
+                    "cpio.trailer-identity",
+                    "trailer entry carries identity fields (uid/gid/nlink/dev/rdev); not a plain terminator".into(),
+                );
+            }
             let mut next = data_at + filesize as usize;
             while next < data.len() && data[next] == 0 {
                 next += 1;
@@ -4591,6 +4833,12 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             f.warning(
                 "cpio.bad-nlink",
                 format!("entry {name:?} claims nlink 0; no real file has zero links"),
+            );
+        }
+        if !matches!(mode & 0o170000, 0o020000 | 0o060000) && rdev != 0 {
+            f.warning(
+                "cpio.rdev-fields",
+                format!("entry {name:?} carries rdev fields on a non-device entry"),
             );
         }
         if nlink > 1 && mode & 0o170000 == 0o100000 && ino == 0 {
@@ -4655,8 +4903,7 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                 format!("duplicate entry name {name:?}"),
             );
         }
-        let root_dir =
-            mode & 0o170000 == 0o040000 && crate::analysis::destination_key(&name).is_empty();
+        let root_dir = mode & 0o170000 == 0o040000 && is_payload_root(&name);
         if !root_dir {
             match classify_entry_name(&name) {
                 NameClass::Unsafe(why) => f.refusal(
@@ -4812,6 +5059,9 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
     let mut hardlink_groups: HashMap<(u64, u64, u64), (u64, u64, u64, u64, Option<u64>, bool)> =
         HashMap::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
+    // One variant per segment: newc and CRC entries mixed
+    // in a segment split readers on the check field.
+    let mut segment_magic: Option<&[u8]> = None;
     while pos < data.len() {
         if audit.entries_walked >= MAX_AUDIT_ENTRIES {
             audit.scan_capped = true;
@@ -4838,6 +5088,22 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                 format!("entry at {pos} lacks newc magic; offsets cannot be trusted"),
             );
             break;
+        }
+        match segment_magic {
+            None => {
+                segment_magic = Some(if header.starts_with(b"070702") {
+                    b"070702".as_slice()
+                } else {
+                    b"070701".as_slice()
+                })
+            }
+            Some(magic) if !header.starts_with(magic) => {
+                f.refusal(
+                    "cpio.mixed-variants",
+                    "cpio segment mixes newc (070701) and CRC (070702) entries; readers split on the check field".into(),
+                );
+            }
+            _ => {}
         }
         // 13 fields of 8 hex digits after the magic; every
         // field must parse, not only the ones the walk uses
@@ -4967,6 +5233,18 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                     ),
                 );
             }
+            if field(2).unwrap_or(0) != 0
+                || field(3).unwrap_or(0) != 0
+                || nlink > 1
+                || field(7).unwrap_or(0) != 0
+                || field(8).unwrap_or(0) != 0
+            {
+                f.warning(
+                    "cpio.trailer-identity",
+                    "trailer entry carries identity fields (uid/gid/nlink/dev); not a plain terminator".into(),
+                );
+            }
+            segment_magic = None;
             // Concatenated archives (initramfs) list merged
             // in core: walk the next segment too, or its
             // structural shapes audit as mere trailing data.
@@ -5025,8 +5303,7 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
         }
         // Payload-root directory (`.` in initramfs images)
         // is benign; a file with no destination is not.
-        let root_dir =
-            mode & 0o170000 == 0o040000 && crate::analysis::destination_key(&name).is_empty();
+        let root_dir = mode & 0o170000 == 0o040000 && is_payload_root(&name);
         if !root_dir {
             match classify_entry_name(&name) {
                 NameClass::Unsafe(why) => f.refusal(

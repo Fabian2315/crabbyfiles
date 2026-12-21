@@ -42,7 +42,8 @@ use std::path::Path;
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
 use crate::analysis::{
-    destination_fold, destination_key, subtree_suffix, unsafe_entry_name, windows_hostile_name,
+    destination_fold, destination_key, is_payload_root, subtree_suffix, unsafe_entry_name,
+    windows_hostile_name,
 };
 use crate::{
     bounded_problem_summary, cap_problems, create_archive, format_size, preflight_create,
@@ -152,7 +153,7 @@ impl EditPlan {
                 return false;
             }
             let key = destination_key(name);
-            let root_dir = *is_dir && key.is_empty();
+            let root_dir = *is_dir && is_payload_root(name);
             if !root_dir
                 && (key.is_empty()
                     || name.contains('\\')
@@ -223,11 +224,26 @@ pub struct EditReport {
 
 impl EditReport {
     pub fn summary(&self, format: CreateFormat) -> String {
+        // A forged report whose verified count does not
+        // describe its entry counts must not claim the
+        // reopening verification it lacks.
+        let expected = self
+            .kept
+            .checked_add(self.added)
+            .filter(|_| self.renamed <= self.kept && self.replaced <= self.kept);
+        let verified = if expected == Some(self.verified_entries) {
+            format!("{} entries verified by reopening", self.verified_entries)
+        } else {
+            format!(
+                "{} entries claimed verified (inconsistent with entry counts; not verified)",
+                self.verified_entries
+            )
+        };
         format!(
-            "Edited archive written as {} ({}, {} entries verified by reopening): {} kept, {} renamed, {} deleted, {} added, {} replaced{}",
+            "Edited archive written as {} ({}, {}): {} kept, {} renamed, {} deleted, {} added, {} replaced{}",
             format.label(),
             format_size(self.bytes_out),
-            self.verified_entries,
+            verified,
             self.kept,
             self.renamed,
             self.deleted,

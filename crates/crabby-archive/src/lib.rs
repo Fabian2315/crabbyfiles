@@ -3475,7 +3475,7 @@ impl ArchiveDoc {
             // dest is created; safe_join alone only judged
             // traversal, so extraction wrote what every other
             // surface refused. Root directory entries exempt.
-            let root_dir = entry.is_dir && crate::analysis::destination_key(&entry.name).is_empty();
+            let root_dir = entry.is_dir && crate::analysis::is_payload_root(&entry.name);
             if !root_dir && unsafe_entry_name(&entry.name) {
                 return Err(ArchiveError::UnsafePath(format!(
                     "{} (unsafe entry name; refusing to extract)",
@@ -5008,13 +5008,24 @@ pub struct ConvertReport {
 
 impl ConvertReport {
     pub fn summary(&self, format: CreateFormat) -> String {
+        let expected = self.files.checked_add(self.directories);
+        let verified =
+            if expected == Some(self.verified_entries) && self.encrypted_decrypted <= self.files {
+                "verified by reopening".to_string()
+            } else {
+                format!(
+                    "{} entries claimed verified (inconsistent with entry counts; not verified)",
+                    self.verified_entries
+                )
+            };
         format!(
-            "Converted {} file(s) and {} folder(s) ({}) to {} ({}, verified by reopening){}",
+            "Converted {} file(s) and {} folder(s) ({}) to {} ({}, {}){}",
             self.files,
             self.directories,
             format_size(self.bytes_in),
             format.label(),
             format_size(self.bytes_out),
+            verified,
             if self.encrypted_decrypted > 0 {
                 format!(
                     " — {} entr{} decrypted; the new archive is NOT password-protected",
@@ -5605,9 +5616,18 @@ pub const MAX_PRESERVED_PREF_LINES: usize = 64;
 /// recent (`/tmp/./a.zip` is `/tmp/a.zip`).
 fn normalized_path_key(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    // Lexical identity: `a/../a` names the same recent
+    // as `a` (recents are absolute, so folding parent
+    // components cannot escape the root).
     for component in path.components() {
-        if component != std::path::Component::CurDir {
-            out.push(component.as_os_str());
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if out.file_name().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     out
@@ -5760,6 +5780,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
             }
             ("recent", path) => {
                 if path.is_empty()
+                    || path.len() > 4096
                     || !Path::new(path).is_absolute()
                     || prefs.recent.len() >= MAX_RECENT_ARCHIVES
                     || prefs
