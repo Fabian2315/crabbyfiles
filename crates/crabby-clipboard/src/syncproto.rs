@@ -48,6 +48,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Entries in one manifest.
 pub const MAX_MANIFEST_ENTRIES: usize = 5_000;
+/// Largest byte count one manifest entry may declare.
+/// Manifest counts are not held to the model entry cap:
+/// delta planning deliberately batches an oversize entry
+/// travelling alone, and a hash-equal pair whose declared
+/// sizes diverge is a conflict to surface, not a manifest
+/// to refuse unseen. But an unbounded count (`u64::MAX`)
+/// is forged — no clipboard payload this crate moves
+/// exceeds the 16 MiB interchange cap — so counts past
+/// it refuse in `Manifest::new` and re-validation alike,
+/// tombstones and sensitive entries included.
+pub const MAX_MANIFEST_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes in a manifest key.
 pub const MAX_SYNC_KEY_BYTES: usize = 128;
 /// Devices tracked in one vector clock.
@@ -287,6 +298,16 @@ fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_entry_bytes(entry: &ManifestEntry) -> Result<(), String> {
+    if entry.bytes > MAX_MANIFEST_ENTRY_BYTES {
+        return Err(format!(
+            "manifest entry {} declares {} bytes, over the {MAX_MANIFEST_ENTRY_BYTES}-byte cap",
+            entry.key, entry.bytes
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn new(
         device: &str,
@@ -303,6 +324,7 @@ impl Manifest {
         let mut seen = HashSet::new();
         for entry in &entries {
             validate_key(&entry.key)?;
+            validate_entry_bytes(entry)?;
             if !seen.insert(entry.key.clone()) {
                 return Err(format!("duplicate sync key {}", entry.key));
             }
@@ -331,6 +353,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     let mut seen = HashSet::new();
     for entry in &manifest.entries {
         validate_key(&entry.key)?;
+        validate_entry_bytes(entry)?;
         if !seen.insert(entry.key.as_str()) {
             return Err(format!("duplicate sync key {}", entry.key));
         }

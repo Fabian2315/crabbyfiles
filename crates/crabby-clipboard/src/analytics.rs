@@ -40,9 +40,11 @@ pub const MAX_ANALYTICS_ENTRIES: usize = 10_000;
 /// Entry-count caps alone let 10,000 maximal entries
 /// reach the detector and classifier.
 pub const MAX_ANALYTICS_SCAN_BYTES: usize = 4 << 20;
-/// Bytes of one entry scanned by classification / privacy
-/// shape detection. Entries cap at 256 KiB; classification
-/// signals live at the head, so scanning more only costs time.
+/// Bytes of one entry scanned by classification. Entries
+/// cap at 256 KiB; classification signals live at the
+/// head, so scanning more only costs time. (The privacy
+/// audit scans the whole entry within its byte budget:
+/// a shape past the head still leaks on share.)
 pub const MAX_CLASSIFY_SCAN_BYTES: usize = 64 * 1024;
 /// Policies compared in one simulation run.
 pub const MAX_SIMULATED_POLICIES: usize = 32;
@@ -1600,7 +1602,13 @@ pub fn privacy_audit(history: &History, now_unix: i64) -> PrivacyAudit {
     }
 
     for e in &entries {
-        let scan = head(&e.text);
+        // Whole entry, not the classification head: a
+        // personal-data shape past 64 KiB is still in the
+        // entry a share/export would carry. The walk
+        // above already charged the full text against
+        // MAX_ANALYTICS_SCAN_BYTES and capped entries at
+        // MAX_ENTRY_BYTES, so the scan stays budgeted.
+        let scan = e.text.as_str();
         if contains_email_shape(scan) {
             record(PrivacyFindingKind::EmailShaped, e.id);
         }

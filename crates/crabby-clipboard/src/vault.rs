@@ -957,16 +957,23 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
         let mut end = i;
         while end < bytes.len()
             && (bytes[end].is_ascii_digit()
-                || ((bytes[end] == b' ' || bytes[end] == b'-' || bytes[end] == b':')
+                || (matches!(bytes[end], b' ' | b'-' | b':' | b'\t')
                     && end + 1 < bytes.len()
-                    && bytes[end + 1].is_ascii_digit()))
+                    && (bytes[end + 1].is_ascii_digit()
+                        || (bytes[end] == b' '
+                            && bytes[end + 1] == b' '
+                            && end + 2 < bytes.len()
+                            && bytes[end + 2].is_ascii_digit()))))
         {
             end += 1;
         }
         let run = &text[start..end];
         let digits: String = run.chars().filter(|c| c.is_ascii_digit()).collect();
         // Dashed SSN shape ddd-dd-dddd exactly.
-        let parts: Vec<&str> = run.split('-').collect();
+        let parts: Vec<&str> = run
+            .split(['-', ' ', '\t'])
+            .filter(|part| !part.is_empty())
+            .collect();
         if parts.len() == 3
             && parts[0].len() == 3
             && parts[1].len() == 2
@@ -991,8 +998,9 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
             // together: a card run's groups are 4-6 digits
             // or one compact group.
             && run
-                .split([' ', '-', ':'])
-                .all(|g| g.len() >= 4 || run.split([' ', '-', ':']).count() == 1)
+                .split([' ', '-', ':', '\t'])
+                .filter(|g| !g.is_empty())
+                .all(|g| g.len() >= 2)
         {
             spans.push(VaultSpan {
                 kind: VaultKind::PaymentCard,
@@ -1207,10 +1215,17 @@ fn scan_spaced_nino(text: &str, spans: &mut Vec<VaultSpan>) {
             continue;
         };
         let wb = window.as_bytes();
-        if wb[2] != b' ' || wb[5] != b' ' || wb[8] != b' ' || wb[11] != b' ' {
+        if !matches!(wb[2], b' ' | b'-' | b'\t')
+            || wb[5] != wb[2]
+            || wb[8] != wb[2]
+            || wb[11] != wb[2]
+        {
             continue;
         }
-        let compact: String = window.chars().filter(|c| *c != ' ').collect();
+        let compact: String = window
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+            .collect();
         if nino_valid(&compact.to_ascii_uppercase()) {
             spans.push(VaultSpan {
                 kind: VaultKind::UkNino,
@@ -1246,7 +1261,7 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
         let mut end = i;
         while end < limit
             && (bytes[end].is_ascii_alphanumeric()
-                || (bytes[end] == b' '
+                || (matches!(bytes[end], b' ' | b'-' | b'\t')
                     && end + 1 < bytes.len()
                     && bytes[end + 1].is_ascii_alphanumeric()))
         {
@@ -1259,15 +1274,15 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
         while try_end > i + 14 {
             let compact: String = text[i..try_end]
                 .chars()
-                .filter(|c| *c != ' ')
+                .filter(|c| !matches!(c, ' ' | '-' | '\t'))
                 .collect::<String>()
                 .to_ascii_uppercase();
-            if text[i..try_end].contains(' ') && iban_valid(&compact) {
+            if text[i..try_end].contains([' ', '-', '\t']) && iban_valid(&compact) {
                 found = Some(try_end);
                 break;
             }
             // Step back to the previous group boundary.
-            match text[i..try_end].rfind(' ') {
+            match text[i..try_end].rfind([' ', '-', '\t']) {
                 Some(space) => try_end = i + space,
                 None => break,
             }

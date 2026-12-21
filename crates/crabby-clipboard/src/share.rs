@@ -340,8 +340,56 @@ fn is_ipv4(token: &str) -> bool {
 fn is_ipv6(token: &str) -> bool {
     // Conservative: must contain "::" or exactly 7 colons,
     // every group 1-4 hex digits (empty only around "::").
-    if !token.contains(':') || token.chars().any(|c| !(c.is_ascii_hexdigit() || c == ':')) {
+    // An embedded IPv4 tail (`::ffff:192.0.2.1`,
+    // `2001:db8::192.0.2.1`) counts as the last two
+    // groups and must itself be a valid IPv4.
+    if !token.contains(':')
+        || token
+            .chars()
+            .any(|c| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
+    {
         return false;
+    }
+    if token.contains('.') {
+        let Some((head, tail)) = token.rsplit_once(':') else {
+            return false;
+        };
+        if !is_ipv4(tail) {
+            return false;
+        }
+        // `ffff::192.0.2.1` splits to head `ffff:` and
+        // `::192.0.2.1` to head `:`: a trailing colon on
+        // the head is the second half of the `::`, and
+        // then no second `::` may remain in the head.
+        let (head, compressed, trailing) = match head.strip_suffix(':') {
+            Some(stripped) => (stripped, true, true),
+            None => (head, head.contains("::"), false),
+        };
+        // One compression total: a trailing-colon `::`
+        // plus another `::` in the head is two.
+        if head.matches("::").count() > usize::from(!trailing) {
+            return false;
+        }
+        let groups: Vec<&str> = head.split(':').filter(|g| !g.is_empty()).collect();
+        let groups_ok = groups
+            .iter()
+            .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        // No empty group except the one `::` compression.
+        let empties = head.split(':').filter(|g| g.is_empty()).count();
+        let empties_ok = if head.is_empty() {
+            compressed
+        } else if compressed {
+            empties <= 2
+        } else {
+            empties == 0
+        };
+        return groups_ok
+            && empties_ok
+            && if compressed {
+                groups.len() <= 5
+            } else {
+                groups.len() == 6
+            };
     }
     if let Some((left, right)) = token.split_once("::") {
         if right.contains("::") {
@@ -498,14 +546,124 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
                 });
             }
         };
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Some(q) = token.find(['?', '#']) {
-            if q + 1 < token.len() {
-                push(RedactionCategory::UrlQuery, q, token.len(), out);
+    // URL query/fragment, wherever the URL sits in the
+    // token: bare, markdown-wrapped (`[docs](https://…)`)
+    // or attribute-wrapped (`href="https://…"`) alike.
+    // The query span ends at a wrapper delimiter so the
+    // closing quote/bracket survives the mask.
+    for scheme in ["https://", "http://"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(scheme) {
+            let url_start = from + at;
+            let rest = &token[url_start..];
+            let url_end = rest
+                .find(|c: char| matches!(c, '"' | '<' | '>'))
+                .unwrap_or(rest.len());
+            if let Some(q) = rest[..url_end].find(['?', '#']) {
+                if q + 1 < url_end {
+                    push(
+                        RedactionCategory::UrlQuery,
+                        url_start + q,
+                        url_start + url_end,
+                        out,
+                    );
+                }
+            }
+            from = url_start + scheme.len();
+        }
+    }
+    // Scheme-less `www.` host with a query: the same
+    // tracking/signed material rides there.
+    {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find("www.") {
+            let host_start = from + at;
+            let boundary = host_start == 0
+                || !matches!(token.as_bytes()[host_start - 1], b if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'/'));
+            if boundary {
+                let rest = &token[host_start..];
+                let host_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+                    .unwrap_or(rest.len());
+                let host = rest[..host_end].split(':').next().unwrap_or("");
+                // `www.example.com`: a real dotted host
+                // with an alphabetic TLD, not `www.` prose.
+                let dotted = host.rsplit_once('.').is_some_and(|(before, tld)| {
+                    before.contains('.')
+                        && tld.len() >= 2
+                        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                });
+                if dotted {
+                    let url_end = rest
+                        .find(|c: char| matches!(c, '"' | '<' | '>' | ')'))
+                        .unwrap_or(rest.len());
+                    if let Some(q) = rest[..url_end].find(['?', '#']) {
+                        if q + 1 < url_end {
+                            push(
+                                RedactionCategory::UrlQuery,
+                                host_start + q,
+                                host_start + url_end,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            from = host_start + 4;
+        }
+    }
+    // Tilde home path (`~alice/notes.txt`): the user
+    // segment is the same datum as `/home/alice/…`.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'~'
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b'=' | b':' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'`'
+                    ))
+            {
+                let user_start = i + 1;
+                let mut j = user_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
+                {
+                    j += 1;
+                }
+                // Require the path slash: a bare `~alice`
+                // mention or `~5` approximation is not a
+                // home path.
+                if j > user_start && bytes.get(j) == Some(&b'/') {
+                    push(RedactionCategory::HomePathUser, i, j, out);
+                }
+                i = j.max(i + 1);
+            } else {
+                i += 1;
             }
         }
-        // No early return: an email/IP/home-user shape in
-        // the URL path is still personal data.
+    }
+    // Embedded UUID (`urn:uuid:550e8400-…`): the segment
+    // scan below sees one colon-joined segment, so scan
+    // for the 8-4-4-4-12 shape directly, bounded by
+    // non-hex/non-hyphen so a longer hex run is not
+    // carved up.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i + 36 <= bytes.len() {
+            let boundary = i == 0 || !(bytes[i - 1].is_ascii_hexdigit() || bytes[i - 1] == b'-');
+            let tail_ok = bytes
+                .get(i + 36)
+                .is_none_or(|b| !(b.is_ascii_hexdigit() || *b == b'-'));
+            if boundary && tail_ok && token.get(i..i + 36).is_some_and(is_uuid) {
+                push(RedactionCategory::Uuid, i, i + 36, out);
+                i += 36;
+            } else {
+                i += 1;
+            }
+        }
     }
     // Home-path user, anywhere in the token.
     for prefix in ["/home/", "/users/"] {
@@ -620,10 +778,20 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
             }
             let mut lo = seg_start;
             let mut hi = i;
-            while lo < hi && matches!(bytes[lo], b':' | b'.' | b'-') {
+            // Trim edge punctuation, but keep a leading or
+            // trailing `::`: it is the IPv6 compression
+            // (`::ffff:192.0.2.1`, `2001:db8::`), not
+            // punctuation around the address.
+            while lo < hi
+                && (matches!(bytes[lo], b'.' | b'-')
+                    || (bytes[lo] == b':' && bytes.get(lo + 1) != Some(&b':')))
+            {
                 lo += 1;
             }
-            while hi > lo && matches!(bytes[hi - 1], b':' | b'.' | b'-') {
+            while hi > lo
+                && (matches!(bytes[hi - 1], b'.' | b'-')
+                    || (bytes[hi - 1] == b':' && (hi < 2 || bytes[hi - 2] != b':')))
+            {
                 hi -= 1;
             }
             let segment = &token[lo..hi];
@@ -683,8 +851,9 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
 /// repeated to the entry cap took minutes).
 fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     let bytes = text.as_bytes();
-    let is_phone_char =
-        |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'-' | b'.' | b'(' | b')');
+    let is_phone_char = |b: u8| {
+        b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'\t' | b'-' | b'.' | b'/' | b'(' | b')')
+    };
     let mut i = 0;
     while i < bytes.len() {
         if !is_phone_char(bytes[i]) {
@@ -697,7 +866,7 @@ fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
             j += 1;
         }
         let mut e = j;
-        while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
+        while e > i && matches!(bytes[e - 1], b' ' | b'\t' | b'-' | b'.' | b'/') {
             e -= 1;
         }
         phone_spans_in_run(text, i, e, out);
@@ -755,7 +924,11 @@ fn phone_spans_in_run(text: &str, start: usize, end: usize, out: &mut Vec<Redact
         // Skip this atom.
         best[k] = best[k + 1];
         let atom = atoms[k];
-        let boundary = atom.start == 0 || !bytes[atom.start - 1].is_ascii_alphanumeric();
+        // A glued letter prefix (`x415-555-0132`, an
+        // extension marker) does not make the number any
+        // less a phone; only a preceding digit (mid-number)
+        // bars a start.
+        let boundary = atom.start == 0 || !bytes[atom.start - 1].is_ascii_digit();
         let starts = atom.digits > 0 || matches!(bytes[atom.start], b'+' | b'(');
         if !boundary || !starts {
             continue;
@@ -774,7 +947,12 @@ fn phone_spans_in_run(text: &str, start: usize, end: usize, out: &mut Vec<Redact
             if digits > 15 {
                 break;
             }
-            if a.digits == 0 && matches!(bytes[a.start], b' ' | b'-' | b'.' | b'(' | b')') {
+            if a.digits == 0
+                && matches!(
+                    bytes[a.start],
+                    b' ' | b'\t' | b'-' | b'.' | b'/' | b'(' | b')'
+                )
+            {
                 has_separator = true;
             }
             // A candidate ends after a digit group or `)`.
@@ -786,11 +964,15 @@ fn phone_spans_in_run(text: &str, start: usize, end: usize, out: &mut Vec<Redact
             }
             let (s, e) = (atom.start, a.end);
             let token = &bytes[s..e];
-            // An ISO date is not a phone.
+            // A date is not a phone: ISO `2026-12-18`,
+            // slash `2026/12/18` or `18/12/2026`.
             if token.len() == 10
-                && token[4] == b'-'
-                && token[7] == b'-'
-                && token[..4].iter().all(|c| c.is_ascii_digit())
+                && ((token[4] == b'-' && token[7] == b'-')
+                    || (token[4] == b'/' && token[7] == b'/')
+                    || (token[2] == b'/' && token[5] == b'/'))
+                && token
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'/'))
             {
                 continue;
             }

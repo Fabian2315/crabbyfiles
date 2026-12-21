@@ -301,44 +301,275 @@ impl LinkReport {
     }
 }
 
-/// Extract `[label](dest)` / `![label](dest)` pairs from a
-/// line, returning (label, dest, is_image, byte_range).
-fn scan_links(line: &str) -> Vec<(String, String, bool, usize, usize)> {
+/// First unescaped occurrence of `target` at/after `from`.
+/// A backslash escapes the following byte (CommonMark
+/// backslash escapes apply to ASCII punctuation; treating
+/// any escaped byte as literal here only affects where a
+/// label/destination ends, never safety classification).
+fn find_unescaped(bytes: &[u8], from: usize, target: u8) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reference labels match case-insensitively with internal
+/// whitespace collapsed (CommonMark link reference
+/// definitions).
+fn normalize_ref(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Destination from the inside of `(...)` or a reference
+/// definition: an optional angle-bracket wrapping and an
+/// optional `"title"` after it are not part of the URL.
+fn destination_token(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(stripped) = raw.strip_prefix('<') {
+        if let Some(end) = stripped.find('>') {
+            return stripped[..end].to_string();
+        }
+    }
+    raw.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string()
+}
+
+/// Parse a link reference definition line
+/// (`[label]: dest "optional title"`, optionally inside a
+/// blockquote). Footnote definitions (`[^label]: ...`)
+/// are not link destinations and return `None`.
+fn parse_link_definition(line: &str) -> Option<(String, String)> {
+    if line.len() - line.trim_start_matches(' ').len() > 3 {
+        return None; // indented code block, not a definition
+    }
+    let mut rest = line.trim_start();
+    while let Some(r) = rest.strip_prefix('>') {
+        rest = r.trim_start_matches(' ');
+    }
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let close = find_unescaped(rest.as_bytes(), 1, b']')?;
+    if rest.as_bytes().get(close + 1) != Some(&b':') {
+        return None;
+    }
+    let label = &rest[1..close];
+    if label.trim().is_empty() || label.starts_with('^') {
+        return None;
+    }
+    let after = rest[close + 2..].trim();
+    if after.is_empty() {
+        return None;
+    }
+    let (dest, remainder) = if let Some(stripped) = after.strip_prefix('<') {
+        let end = stripped.find('>')?;
+        (stripped[..end].to_string(), stripped[end + 1..].trim())
+    } else {
+        match after.split_once(|c: char| c.is_whitespace()) {
+            Some((d, r)) => (d.to_string(), r.trim()),
+            None => (after.to_string(), ""),
+        }
+    };
+    if dest.is_empty() {
+        return None;
+    }
+    // Anything after the destination must be a quoted /
+    // parenthesised title, or this line is ordinary text
+    // that happens to start with a bracket.
+    if !remainder.is_empty() {
+        let titled = remainder.len() >= 2
+            && ((remainder.starts_with('"') && remainder.ends_with('"'))
+                || (remainder.starts_with('\'') && remainder.ends_with('\''))
+                || (remainder.starts_with('(') && remainder.ends_with(')')));
+        if !titled {
+            return None;
+        }
+    }
+    Some((normalize_ref(label), dest))
+}
+
+/// Extract links/images from a line, returning
+/// (label, dest, is_image, byte_range). Inline
+/// `[label](dest)`, full/collapsed/shortcut reference
+/// links resolved through `defs`, and `<scheme:...>` /
+/// `<email>` autolinks all count; link-shaped text inside
+/// code spans or after a backslash escape does not.
+fn scan_links(
+    line: &str,
+    defs: &HashMap<String, String>,
+) -> Vec<(String, String, bool, usize, usize)> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() && out.len() < MAX_MARKDOWN_LINKS {
+        // Backslash-escaped punctuation is literal text:
+        // `\[a](url)` is not a link.
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_punctuation()) {
+            i += 2;
+            continue;
+        }
+        // Code span: contents are literal, never links.
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let mut j = i + run;
+            let mut closed = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let r = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                    if r == run {
+                        closed = Some(j + r);
+                        break;
+                    }
+                    j += r;
+                } else {
+                    j += 1;
+                }
+            }
+            i = closed.unwrap_or(i + run);
+            continue;
+        }
+        // Autolink <scheme:rest> or <email>. The '>' search
+        // is windowed so a '<' flood stays linear-ish.
+        if bytes[i] == b'<' {
+            let window_end = (i + 4098).min(bytes.len());
+            let end = bytes[i + 1..window_end]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|p| i + 1 + p);
+            if let Some(end) = end {
+                let inner = &line[i + 1..end];
+                if !inner.is_empty()
+                    && !inner
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '\\'))
+                {
+                    let autolink = match inner.split_once(':') {
+                        Some((scheme, rest)) => ((2..=32).contains(&scheme.len())
+                            && scheme
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic())
+                            && scheme.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+                            })
+                            && !rest.is_empty())
+                        .then(|| inner.to_string()),
+                        None => {
+                            // Email autolink.
+                            let emailish = inner.split_once('@').is_some_and(|(local, domain)| {
+                                !local.is_empty()
+                                    && local.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || matches!(
+                                                b,
+                                                b'.' | b'!'
+                                                    | b'#'
+                                                    | b'$'
+                                                    | b'%'
+                                                    | b'&'
+                                                    | b'\''
+                                                    | b'*'
+                                                    | b'+'
+                                                    | b'/'
+                                                    | b'='
+                                                    | b'?'
+                                                    | b'^'
+                                                    | b'_'
+                                                    | b'`'
+                                                    | b'{'
+                                                    | b'|'
+                                                    | b'}'
+                                                    | b'~'
+                                                    | b'-'
+                                            )
+                                    })
+                                    && domain.contains('.')
+                                    && domain.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+                                    })
+                                    && !domain.starts_with(['.', '-'])
+                                    && !domain.ends_with(['.', '-'])
+                            });
+                            emailish.then(|| format!("mailto:{inner}"))
+                        }
+                    };
+                    if let Some(dest) = autolink {
+                        out.push((inner.to_string(), dest, false, i, end + 1));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
         let is_image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
         let bracket = if is_image { i + 1 } else { i };
         if bytes[bracket] != b'[' {
             i += 1;
             continue;
         }
-        // Find matching ] (no nesting support; first wins).
-        let Some(close) = line[bracket + 1..].find(']').map(|p| bracket + 1 + p) else {
-            break;
-        };
-        if bytes.get(close + 1) != Some(&b'(') {
-            i = close + 1;
-            continue;
-        }
-        let Some(paren) = line[close + 2..].find(')').map(|p| close + 2 + p) else {
+        // Find matching ] (no nesting support; first
+        // unescaped wins).
+        let Some(close) = find_unescaped(bytes, bracket + 1, b']') else {
             break;
         };
         let label = line[bracket + 1..close].to_string();
-        // Destination may carry an optional "title"; keep
-        // only the first whitespace-separated token, and
-        // strip angle-bracket wrapping.
-        let raw = line[close + 2..paren].trim();
-        let dest = raw
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('<')
-            .trim_end_matches('>')
-            .to_string();
-        out.push((label, dest, is_image, i, paren + 1));
-        i = paren + 1;
+        match bytes.get(close + 1) {
+            Some(b'(') => {
+                let Some(paren) = find_unescaped(bytes, close + 2, b')') else {
+                    break;
+                };
+                let dest = destination_token(&line[close + 2..paren]);
+                out.push((label, dest, is_image, i, paren + 1));
+                i = paren + 1;
+            }
+            Some(b'[') => {
+                // Full `[label][ref]` or collapsed
+                // `[label][]` reference link.
+                match find_unescaped(bytes, close + 2, b']') {
+                    Some(ref_close) => {
+                        let ref_label = &line[close + 2..ref_close];
+                        let key = normalize_ref(if ref_label.trim().is_empty() {
+                            &label
+                        } else {
+                            ref_label
+                        });
+                        if let Some(dest) = defs.get(&key) {
+                            out.push((label, dest.clone(), is_image, i, ref_close + 1));
+                        }
+                        i = ref_close + 1;
+                    }
+                    None => i = close + 1,
+                }
+            }
+            _ => {
+                // Shortcut reference link `[label]`, only
+                // when a definition actually exists.
+                if !label.trim().is_empty() {
+                    if let Some(dest) = defs.get(&normalize_ref(&label)) {
+                        out.push((label, dest.clone(), is_image, i, close + 1));
+                    }
+                }
+                i = close + 1;
+            }
+        }
     }
     out
 }
@@ -357,24 +588,17 @@ enum LinkParse {
 fn parse_link_at(rest: &str) -> LinkParse {
     let is_image = rest.starts_with("![");
     let bracket = if is_image { 1 } else { 0 };
-    let Some(close) = rest[bracket + 1..].find(']').map(|p| bracket + 1 + p) else {
+    let Some(close) = find_unescaped(rest.as_bytes(), bracket + 1, b']') else {
         return LinkParse::NoMoreLinks;
     };
     if rest.as_bytes().get(close + 1) != Some(&b'(') {
         return LinkParse::NotLink;
     }
-    let Some(paren) = rest[close + 2..].find(')').map(|p| close + 2 + p) else {
+    let Some(paren) = find_unescaped(rest.as_bytes(), close + 2, b')') else {
         return LinkParse::NoMoreLinks;
     };
     let label = rest[bracket + 1..close].to_string();
-    let raw = rest[close + 2..paren].trim();
-    let dest = raw
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .to_string();
+    let dest = destination_token(&rest[close + 2..paren]);
     LinkParse::Link(label, dest, is_image, paren + 1)
 }
 
@@ -382,6 +606,32 @@ fn parse_link_at(rest: &str) -> LinkParse {
 pub fn audit_links(markdown: &str) -> Result<LinkReport, String> {
     guard_input(markdown)?;
     let mut report = LinkReport::default();
+    // First pass: link reference definitions (first
+    // definition of a label wins, as in CommonMark), so
+    // reference links can be resolved wherever they appear
+    // relative to their definition. Fenced code defines
+    // nothing.
+    let mut defs: HashMap<String, String> = HashMap::new();
+    let mut in_fence = false;
+    for (idx, line) in markdown.lines().enumerate() {
+        if idx >= MAX_MARKDOWN_LINES {
+            break;
+        }
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((label, dest)) = parse_link_definition(line) {
+            if defs.len() < 8_192 {
+                defs.entry(label).or_insert(dest);
+            } else if !defs.contains_key(&label) {
+                report.truncated = true;
+            }
+        }
+    }
     let mut in_fence = false;
     for (idx, line) in markdown.lines().enumerate() {
         if idx >= MAX_MARKDOWN_LINES {
@@ -395,7 +645,12 @@ pub fn audit_links(markdown: &str) -> Result<LinkReport, String> {
         if in_fence {
             continue;
         }
-        for (label, destination, is_image, _, _) in scan_links(line) {
+        // A definition line is not itself a link use; its
+        // destination is audited at each reference to it.
+        if parse_link_definition(line).is_some() {
+            continue;
+        }
+        for (label, destination, is_image, _, _) in scan_links(line, &defs) {
             if report.links.len() >= MAX_MARKDOWN_LINKS {
                 report.truncated = true;
                 break;
@@ -421,6 +676,18 @@ pub fn audit_links(markdown: &str) -> Result<LinkReport, String> {
     Ok(report)
 }
 
+/// The literal character of a backslash escape at the
+/// start of `rest` (`\[` -> `[`), when present. Only
+/// ASCII punctuation can be escaped; `\a` is a backslash
+/// followed by `a`.
+fn escaped_punct(rest: &str) -> Option<char> {
+    let mut chars = rest.chars();
+    if chars.next() != Some('\\') {
+        return None;
+    }
+    chars.next().filter(|c| c.is_ascii_punctuation())
+}
+
 /// Render inline Markdown (code spans, strong, emphasis,
 /// strikethrough, links, images, autolinks) to HTML.
 /// Everything else is escaped.
@@ -434,6 +701,13 @@ fn inline_html(text: &str) -> String {
         guard += 1;
         if guard > MAX_MARKDOWN_INPUT_BYTES {
             break;
+        }
+        // Backslash escape: the punctuation is literal
+        // text, so `\[a](url)` never becomes a link.
+        if let Some(c) = escaped_punct(rest) {
+            out.push_str(&escape_html(&c.to_string()));
+            rest = &rest[2..];
+            continue;
         }
         // Code span first: contents are literal.
         if let Some(after) = rest.strip_prefix('`') {
@@ -519,7 +793,7 @@ fn inline_html(text: &str) -> String {
         // Plain run up to the next special character.
         let mut end = rest.len();
         for (i, c) in rest.char_indices().skip(1) {
-            if matches!(c, '`' | '[' | '!' | '<' | '*' | '_' | '~') {
+            if matches!(c, '`' | '[' | '!' | '<' | '*' | '_' | '~' | '\\') {
                 end = i;
                 break;
             }
@@ -551,6 +825,13 @@ fn inline_plain(text: &str) -> String {
         guard += 1;
         if guard > MAX_MARKDOWN_INPUT_BYTES {
             break;
+        }
+        if let Some(c) = escaped_punct(rest) {
+            if let Some(c) = clean_char(c) {
+                out.push(c);
+            }
+            rest = &rest[2..];
+            continue;
         }
         if let Some(after) = rest.strip_prefix('`') {
             if let Some(end) = after.find('`') {
@@ -899,6 +1180,24 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// Index of the `>` ending the tag at the start of
+/// `rest`, respecting quoted attribute values: a `>`
+/// inside `title="a>b"` does not end the tag (and must
+/// not hide a following `href`).
+fn find_tag_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in rest.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
 /// Convert a safe HTML subset back to Markdown. Script/
 /// style content is dropped entirely; unsafe hrefs keep
 /// only their label. Unknown tags are unwrapped.
@@ -950,7 +1249,7 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
             rest = &rest[end..];
             continue;
         }
-        let Some(close) = rest.find('>') else {
+        let Some(close) = find_tag_end(rest) else {
             // Unterminated tag: emit as literal text.
             out.push_str(&escape_md_text(&clean(&decode_entities(rest))));
             break;
@@ -971,7 +1270,7 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
                 match find_close_tag(after, &name) {
                     Some(pos) => {
                         let tail = &after[pos..];
-                        rest = match tail.find('>') {
+                        rest = match find_tag_end(tail) {
                             Some(gt) => &tail[gt + 1..],
                             None => "",
                         };
@@ -1076,7 +1375,7 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
                         out.push_str(&escape_md_text(&label));
                     }
                     let tail = &after[pos..];
-                    rest = match tail.find('>') {
+                    rest = match find_tag_end(tail) {
                         Some(gt) => &tail[gt + 1..],
                         None => "",
                     };
@@ -1125,30 +1424,78 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
     Ok(result)
 }
 
+/// Value of attribute `attr` in a tag body, parsed as
+/// attributes (not substring search): `title="href=x"`
+/// or `data-href=` must not answer for `href`, and a
+/// quoted value may contain `>`/`=`/spaces.
 fn extract_attr(tag_inner: &str, attr: &str) -> Option<String> {
-    let lower = tag_inner.to_ascii_lowercase();
-    let pos = lower.find(&format!("{attr}="))?;
-    let rest = &tag_inner[pos + attr.len() + 1..];
-    let rest = rest.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().map(|s| decode_entities(s))
-    } else if let Some(stripped) = rest.strip_prefix('\'') {
-        stripped.split('\'').next().map(|s| decode_entities(s))
-    } else {
-        rest.split_whitespace()
-            .next()
-            .map(|s| decode_entities(s.trim_end_matches('/')))
+    let bytes = tag_inner.as_bytes();
+    let mut i = 0usize;
+    // Skip the tag name (and a closing slash).
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'/') {
+        i += 1;
     }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = &tag_inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = &tag_inner[start..i];
+                i = (i + 1).min(bytes.len());
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = tag_inner[start..i].trim_end_matches('/');
+            }
+        }
+        if name.eq_ignore_ascii_case(attr) {
+            return Some(decode_entities(value));
+        }
+    }
+    None
 }
 
 fn strip_tags(html: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
+    let mut quote: Option<char> = None;
     for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
+        match (in_tag, quote, c) {
+            (false, _, '<') => in_tag = true,
+            (true, Some(q), c) if c == q => quote = None,
+            (true, None, '"' | '\'') => quote = Some(c),
+            (true, None, '>') => in_tag = false,
+            (false, _, c) => out.push(c),
             _ => {}
         }
     }

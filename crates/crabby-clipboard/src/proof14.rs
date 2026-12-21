@@ -472,6 +472,10 @@ mod tests {
         webp.extend_from_slice(b"RIFF");
         webp.extend_from_slice(&100u32.to_le_bytes());
         webp.extend_from_slice(b"WEBP");
+        // Valid VP8L chunk first so the container sniffs.
+        webp.extend_from_slice(b"VP8L");
+        webp.extend_from_slice(&5u32.to_le_bytes());
+        webp.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]);
         webp.extend_from_slice(b"\x1b[31");
         webp.extend_from_slice(&50u32.to_le_bytes());
         webp.extend_from_slice(b"ab");

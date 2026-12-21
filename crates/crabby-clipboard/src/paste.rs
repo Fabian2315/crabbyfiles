@@ -363,20 +363,161 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// Plan a paste of caller-held text into `target`. Sensitive-
-/// looking text is blocked (empty suggestion), never planned
-/// around: the safe answer for a secret is "do not paste it
-/// here", not a reshaped secret.
+/// Is this command word (possibly path-qualified,
+/// `/usr/bin/python3.11`) a shell/interpreter that would
+/// execute whatever arrives on stdin? Versioned
+/// interpreter names (`python3.11`, `ruby3.2`, `php8.2`)
+/// count; a bare stem glued to prose does not.
+fn is_shell_word(word: &str) -> bool {
+    let base = word
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&'))
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    const SHELLS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "mksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "yash",
+        "elvish",
+        "nu",
+        "nushell",
+        "xonsh",
+        "pwsh",
+        "powershell",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "deno",
+        "bun",
+        "php",
+        "lua",
+        "tclsh",
+        "wish",
+        "Rscript",
+        "groovy",
+        "hush",
+    ];
+    if SHELLS.contains(&base) {
+        return true;
+    }
+    // Versioned interpreter: stem + digit-led version.
+    ["python", "ruby", "perl", "php", "node", "lua", "tclsh"]
+        .iter()
+        .any(|stem| {
+            base.strip_prefix(stem).is_some_and(|version| {
+                version.starts_with(|c: char| c.is_ascii_digit())
+                    && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            })
+        })
+}
+
+/// Command-position words of `rest`, with wrapper
+/// prefixes peeled: `sudo`/`env`/`command`/`busybox`
+/// (plus their flags and `VAR=value` assignments) do not
+/// change what ultimately executes the piped input, so
+/// `| sudo -E bash`, `| env FOO=1 bash`,
+/// `| command bash` and `| busybox sh` all resolve to
+/// the shell. Returns the first real command word.
+fn piped_command(rest: &str) -> Option<&str> {
+    let mut words = rest.split_whitespace().peekable();
+    // Bounded peeling: wrappers nest only so deep.
+    for _ in 0..8 {
+        let word = words.next()?;
+        let base = word
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&'))
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        match base {
+            "sudo" | "env" | "command" | "exec" | "nohup" => {
+                // Skip flags (and the argument of flags
+                // that take one) and assignments.
+                while let Some(next) = words.peek() {
+                    let next = *next;
+                    if next == "--" {
+                        words.next();
+                        break;
+                    } else if next.starts_with('-') && next.len() > 1 {
+                        // `command -v`/`-V` only looks the
+                        // command up; nothing executes.
+                        if base == "command"
+                            && (next.contains('v') || next.contains('V'))
+                            && !next.starts_with("--")
+                        {
+                            return None;
+                        }
+                        words.next();
+                        // Flags taking a separate argument:
+                        // sudo -u user, env -u NAME, …
+                        if matches!(
+                            next,
+                            "-u" | "-g"
+                                | "-p"
+                                | "-h"
+                                | "-C"
+                                | "-T"
+                                | "-D"
+                                | "--user"
+                                | "--group"
+                                | "--prompt"
+                                | "--host"
+                                | "--chdir"
+                                | "--unset"
+                        ) {
+                            words.next();
+                        }
+                    } else if next.contains('=')
+                        && next.split('=').next().is_some_and(|name| {
+                            !name.is_empty()
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    {
+                        words.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            // `busybox sh`: the applet name is the command.
+            "busybox" => return words.next(),
+            _ => {
+                // A leading `VAR=value` assignment prefix
+                // (`| FOO=1 bash`) is not the command.
+                if word.contains('=')
+                    && word.split('=').next().is_some_and(|name| {
+                        !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                {
+                    continue;
+                }
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
 /// True when text pipes into a shell/interpreter:
 /// `| sh`, `|  sh`, `|\tsh`, `| /bin/sh`, `| zsh`,
-/// `| python3`, `| sudo bash`. Substring checks missed
+/// `| python3`, `| sudo bash`, `| env bash`,
+/// `| pwsh`, `| busybox sh`. Substring checks missed
 /// every spacing/path/interpreter variant. `||` (logical
-/// or) is not a pipe.
+/// or) is not a pipe. Remote-exec forms without a pipe
+/// (`bash <(curl …)`, `eval "$(curl …)"`) count too:
+/// the warning is about executing fetched code, and the
+/// pipe is only one spelling of it.
 fn pipes_to_shell(text: &str) -> bool {
-    const SHELLS: &[&str] = &[
-        "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "python", "python3", "perl", "ruby",
-        "node", "php",
-    ];
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -388,23 +529,61 @@ fn pipes_to_shell(text: &str) -> bool {
             i += 2;
             continue;
         }
-        let rest = text[i + 1..].trim_start_matches([' ', '\t']);
-        // Optional sudo, then a command word possibly
-        // path-qualified (`/bin/sh`, `/usr/bin/python3`).
-        let rest = rest.strip_prefix("sudo ").unwrap_or(rest).trim_start();
-        let word: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
-            .collect();
-        let base = word.rsplit('/').next().unwrap_or("");
-        if SHELLS.contains(&base) {
-            return true;
+        if let Some(command) = piped_command(&text[i + 1..]) {
+            if is_shell_word(command) {
+                return true;
+            }
         }
         i += 1;
+    }
+    remote_exec(text)
+}
+
+/// `bash <(curl …)`, `source <(wget …)`,
+/// `eval "$(curl …)"`, `sh -c "$(curl …)"`: fetched
+/// output handed straight to a shell. A plain
+/// `echo "$(curl …)"` or `diff <(curl …) <(curl …)`
+/// fetches without executing and does not count.
+fn remote_exec(text: &str) -> bool {
+    for (marker, process) in [("<(", true), ("$(", false), ("`", false)] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(marker) {
+            let at = from + at;
+            let inside = &text[at + marker.len()..];
+            // The substitution must fetch: curl/wget as a
+            // command word inside it.
+            let fetches = inside
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_')))
+                .take(8)
+                .any(|w| matches!(w.rsplit('/').next(), Some("curl" | "wget")));
+            if fetches {
+                // What precedes it on the same line decides
+                // whether the fetched text executes.
+                let line_start = text[..at].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let before: Vec<&str> = text[line_start..at].split_whitespace().collect();
+                let executes = if process {
+                    before
+                        .iter()
+                        .any(|w| is_shell_word(w) || matches!(*w, "source" | "."))
+                } else {
+                    before.iter().any(|w| *w == "eval")
+                        || (before.iter().any(|w| is_shell_word(w))
+                            && before.iter().any(|w| *w == "-c"))
+                };
+                if executes {
+                    return true;
+                }
+            }
+            from = at + marker.len();
+        }
     }
     false
 }
 
+/// Plan a paste of caller-held text into `target`. Sensitive-
+/// looking text is blocked (empty suggestion), never planned
+/// around: the safe answer for a secret is "do not paste it
+/// here", not a reshaped secret.
 pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, String> {
     if text.len() > MAX_PASTE_BYTES {
         return Err(format!(

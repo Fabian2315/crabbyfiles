@@ -177,8 +177,14 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
         .iter()
         .find(|(k, _)| k == "Version")
         .map(|(_, v)| v.clone());
-    if version.is_none() {
-        diagnostics.push("missing Version header".into());
+    match version.as_deref() {
+        None => diagnostics.push("missing Version header".into()),
+        // The defined CF_HTML versions. `Version:banana`
+        // (or an unknown future version whose offset
+        // semantics we cannot vouch for) is not
+        // well-formed, however consistent its offsets are.
+        Some("0.9" | "1.0") => {}
+        Some(_) => diagnostics.push("unsupported CF_HTML Version".into()),
     }
     let start_html = offset_value(&fields, "StartHTML");
     let end_html = offset_value(&fields, "EndHTML");
@@ -239,6 +245,37 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     {
         if sf < sh || ef > eh {
             diagnostics.push("fragment range escapes the HTML range".into());
+        }
+        // Consistent offsets around plain text are not
+        // CF_HTML: the HTML range must contain an <html>
+        // element and the fragment markers, with the
+        // declared fragment between them.
+        if let Some(html) = payload.get(sh..eh) {
+            let find_ci = |needle: &str| {
+                html.as_bytes()
+                    .windows(needle.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            };
+            let has_html_element = find_ci("<html").is_some_and(|pos| {
+                html.as_bytes()
+                    .get(pos + 5)
+                    .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+            });
+            if !has_html_element {
+                diagnostics.push("HTML range contains no <html> element".into());
+            }
+            const START_MARKER: &str = "<!--StartFragment-->";
+            const END_MARKER: &str = "<!--EndFragment-->";
+            match (html.find(START_MARKER), html.find(END_MARKER)) {
+                (Some(start_marker), Some(end_marker)) => {
+                    if end_marker < start_marker {
+                        diagnostics.push("fragment markers are out of order".into());
+                    } else if sf < sh + start_marker || ef > sh + end_marker + END_MARKER.len() {
+                        diagnostics.push("fragment range escapes the fragment markers".into());
+                    }
+                }
+                _ => diagnostics.push("missing StartFragment/EndFragment markers".into()),
+            }
         }
     }
 
@@ -576,9 +613,11 @@ pub fn parse_uri_list(payload: &str) -> Result<UriList, String> {
     Ok(list)
 }
 
-/// Build a `text/uri-list` payload from local paths and/or
-/// URLs. Paths become percent-encoded `file://` URIs;
-/// anything sensitive-looking is refused whole.
+/// Build a `text/uri-list` payload from absolute local
+/// paths and/or URLs. Paths become percent-encoded
+/// `file://` URIs; empty, relative, control-bearing, or
+/// sensitive-looking items are refused whole, so the
+/// payload always round-trips through `parse_uri_list`.
 pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
     if items.len() > MAX_URIS {
         return Err(format!("{} items; the limit is {MAX_URIS}", items.len()));
@@ -613,10 +652,30 @@ pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
         if looks_sensitive(item) {
             return Err("refused: sensitive-looking item is never packaged as a uri-list".into());
         }
-        if item.contains(['\r', '\n']) {
-            return Err("refused: item contains a line break".into());
+        // Everything built here must round-trip through
+        // `parse_uri_list` as what it claims to be. Empty
+        // items, control characters (line breaks would
+        // inject extra uri-list lines; tab/ESC ride into
+        // terminals), and relative paths (which would
+        // build a `file://a%20b.txt` whose authority is
+        // the filename, not a local path) are refused
+        // rather than packaged into a list that parses
+        // back as something else.
+        if item.is_empty() {
+            return Err("refused: empty uri-list item".into());
         }
-        if item.contains("://") || item.starts_with("mailto:") {
+        if item.chars().any(|c| c.is_control()) {
+            return Err("refused: item contains a control character".into());
+        }
+        let is_url = item.contains("://") || item.starts_with("mailto:");
+        if is_url {
+            if item.contains(' ') {
+                return Err("refused: URL item contains an unescaped space".into());
+            }
+        } else if !item.starts_with('/') {
+            return Err("refused: local path item is not absolute".into());
+        }
+        if is_url {
             let (clean, _) = strip_userinfo(item);
             out.push_str(&clean);
         } else {
@@ -748,7 +807,17 @@ impl ItemSink {
             truncated: 0,
         }
     }
-    fn push(&mut self, item: ContainerItem) {
+    fn push(&mut self, mut item: ContainerItem) {
+        // Item names come from raw container bytes: control
+        // characters (terminal escapes) never ride into a
+        // report, whatever the format walker produced.
+        if item.name.chars().any(|c| c.is_control()) {
+            item.name = item
+                .name
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+        }
         if self.items.len() < MAX_CONTAINER_ITEMS {
             self.items.push(item);
         } else {
@@ -777,6 +846,17 @@ impl ProblemSink {
     fn push(&mut self, problem: String) {
         self.total += 1;
         if self.list.len() < Self::MAX_LISTED {
+            // Problem strings embed raw chunk names; strip
+            // control characters at the sink so no walker
+            // can leak terminal escapes into logs.
+            let problem = if problem.chars().any(|c| c.is_control()) {
+                problem
+                    .chars()
+                    .map(|c| if c.is_control() { '?' } else { c })
+                    .collect()
+            } else {
+                problem
+            };
             self.list.push(problem);
         }
     }
@@ -1154,7 +1234,21 @@ fn inspect_webp(
     // payload padded to even.
     let mut offset = 12usize;
     while offset + 8 <= bytes.len() {
-        let name = String::from_utf8_lossy(&bytes[offset..offset + 4]).into_owned();
+        // FourCCs are raw bytes: keep only the ASCII
+        // alphanumerics/space the format allows (as the
+        // PNG walker does for chunk names), so an
+        // ESC[31-shaped chunk name cannot ride into items
+        // or problem strings.
+        let name: String = bytes[offset..offset + 4]
+            .iter()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || *b == b' ' {
+                    *b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
         let Some(size) = le_u32_at(bytes, offset + 4) else {
             break;
         };

@@ -301,6 +301,12 @@ pub fn plan_handoff(
             plan.truncated = true;
             break;
         }
+        // An empty hand-built entry is not a model entry
+        // and `validate_plan` refuses it; never plan one
+        // (silently absent, like sensitive/unknown ids).
+        if entry.text.is_empty() {
+            continue;
+        }
         let bytes = entry.text.len();
         if bytes as u64 > budget {
             plan.skipped
@@ -361,6 +367,20 @@ fn validate_plan(plan: &HandoffPlan) -> Result<(), String> {
     for entry in &plan.entries {
         if !seen.insert(entry.id) {
             return Err(format!("plan lists entry {} twice", entry.id));
+        }
+        // A planned entry is one model entry: empty, or
+        // past the model cap, is forged however consistent
+        // its totals, frame count and checksum are (the
+        // channel budget alone allows a 256 KiB+ entry on
+        // FileDrop/LAN, and `plan_handoff` never plans
+        // either shape).
+        if entry.bytes == 0 || entry.bytes > crate::model::MAX_ENTRY_BYTES {
+            return Err(format!(
+                "entry {} declares {} bytes, outside 1..={}",
+                entry.id,
+                entry.bytes,
+                crate::model::MAX_ENTRY_BYTES
+            ));
         }
         if entry.frames != frames_for(entry.bytes, plan.channel) {
             return Err(format!(

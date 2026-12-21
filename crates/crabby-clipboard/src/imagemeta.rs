@@ -68,6 +68,13 @@ pub struct PngMeta {
     /// A non-empty IDAT chunk was seen. Without image
     /// data the stream is a header, not an intact image.
     pub seen_idat: bool,
+    /// A critical chunk (uppercase first letter) other
+    /// than IHDR/PLTE/IDAT/IEND was seen. Per the PNG
+    /// spec a decoder that does not understand a critical
+    /// chunk cannot render the image, so it is not intact
+    /// however clean its CRCs are. Unknown *ancillary*
+    /// chunks are fine and do not set this.
+    pub unknown_critical_chunk: bool,
     pub truncated: bool,
 }
 
@@ -183,6 +190,7 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         animated: false,
         seen_iend: false,
         seen_idat: false,
+        unknown_critical_chunk: false,
         truncated: false,
     };
     let mut pos = 8usize;
@@ -220,6 +228,11 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
             bytes[data_end + 3],
         ]);
         let crc_ok = !crc32_update(crc32_update(0xFFFF_FFFF, kind_bytes), data) == stored_crc;
+        if kind_bytes[0].is_ascii_uppercase()
+            && !matches!(kind.as_str(), "IHDR" | "PLTE" | "IDAT" | "IEND")
+        {
+            meta.unknown_critical_chunk = true;
+        }
         match kind.as_str() {
             "IHDR" => {
                 // IHDR is first, unique, exactly 13 bytes,
@@ -340,6 +353,12 @@ pub struct JpegMeta {
     /// Entropy bytes between the SOS header and EOI. Zero
     /// means the scan carries no image data.
     pub scan_bytes: usize,
+    /// The frame header is sane (1..=4 components, segment
+    /// length matching the component count, plausible
+    /// precision/sampling) and the scan header references
+    /// only frame components. A zero-component SOF with a
+    /// well-formed scan around it is corrupt, not intact.
+    pub frame_valid: bool,
     pub truncated: bool,
 }
 
@@ -567,8 +586,11 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         seen_sos: false,
         seen_eoi: false,
         scan_bytes: 0,
+        frame_valid: false,
         truncated: false,
     };
+    let mut seen_sof = false;
+    let mut sof_component_ids: Vec<u8> = Vec::new();
     let mut pos = 2usize;
     while pos + 2 <= bytes.len() {
         if meta.segments >= MAX_JPEG_SEGMENTS {
@@ -598,6 +620,34 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
             let sos_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
             if sos_len < 2 {
                 return Err("corrupt JPEG segment length".into());
+            }
+            // Scan-header consistency: Ns components, each
+            // a frame component (no duplicates), then
+            // Ss/Se/AhAl in range. A scan naming components
+            // the frame does not have is corrupt however
+            // cleanly the entropy data terminates.
+            if let Some(sos) = bytes.get(pos + 4..pos + 2 + sos_len) {
+                let ns = sos.first().copied().unwrap_or(0) as usize;
+                let mut ids: Vec<u8> = Vec::new();
+                let mut sos_valid = (1..=4).contains(&ns)
+                    && ns <= meta.components as usize
+                    && sos.len() == 4 + 2 * ns;
+                if sos_valid {
+                    for k in 0..ns {
+                        let id = sos[1 + 2 * k];
+                        if !sof_component_ids.contains(&id) || ids.contains(&id) {
+                            sos_valid = false;
+                            break;
+                        }
+                        ids.push(id);
+                    }
+                    let (ss, se, ahal) = (sos[1 + 2 * ns], sos[2 + 2 * ns], sos[3 + 2 * ns]);
+                    sos_valid =
+                        sos_valid && ss <= se && se <= 63 && ahal >> 4 <= 13 && ahal & 0x0f <= 13;
+                }
+                if !sos_valid {
+                    meta.frame_valid = false;
+                }
             }
             let mut scan = match pos.checked_add(2 + sos_len) {
                 Some(e) if e <= bytes.len() => e,
@@ -675,6 +725,35 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
                 meta.width = u16::from_be_bytes([data[3], data[4]]) as u32;
                 meta.components = data[5];
                 meta.progressive = marker == 0xC2;
+                // Frame sanity: 1..=4 components, segment
+                // length exactly 6 + 3 per component,
+                // 8/12-bit precision, sampling factors
+                // 1..=4, quantiser ids 0..=3, no duplicate
+                // component ids, and only one frame header.
+                let n = meta.components as usize;
+                let mut ids: Vec<u8> = Vec::new();
+                let mut valid = !seen_sof
+                    && (1..=4).contains(&n)
+                    && data.len() == 6 + 3 * n
+                    && matches!(data[0], 8 | 12);
+                if valid {
+                    for k in 0..n {
+                        let (id, sampling, quant) =
+                            (data[6 + 3 * k], data[7 + 3 * k], data[8 + 3 * k]);
+                        if ids.contains(&id)
+                            || !(1..=4).contains(&(sampling >> 4))
+                            || !(1..=4).contains(&(sampling & 0x0f))
+                            || quant > 3
+                        {
+                            valid = false;
+                            break;
+                        }
+                        ids.push(id);
+                    }
+                }
+                seen_sof = true;
+                sof_component_ids = ids;
+                meta.frame_valid = valid;
             }
             _ => {}
         }
@@ -848,7 +927,11 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: false,
             text_chunks: m.text_chunks.len(),
-            intact: m.all_crc_ok() && m.seen_iend && m.seen_idat && !m.truncated,
+            intact: m.all_crc_ok()
+                && m.seen_iend
+                && m.seen_idat
+                && !m.unknown_critical_chunk
+                && !m.truncated,
         })
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let m = jpeg_metadata(bytes)?;
@@ -859,7 +942,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: m.exif.as_ref().is_some_and(|e| e.has_gps),
             text_chunks: 0,
-            intact: m.seen_sos && m.seen_eoi && m.scan_bytes > 0 && !m.truncated,
+            intact: m.seen_sos && m.seen_eoi && m.scan_bytes > 0 && m.frame_valid && !m.truncated,
         })
     } else {
         Err("unsupported image format for metadata".into())

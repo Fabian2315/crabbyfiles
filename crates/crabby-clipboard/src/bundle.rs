@@ -28,7 +28,7 @@
 //! all bounded; parsing never slices at non-char boundaries
 //! and never trusts a declared length over the actual input.
 
-use crate::model::{classify, looks_sensitive, Entry, EntryKind};
+use crate::model::{classify, looks_sensitive, Entry, EntryKind, MAX_ENTRY_BYTES};
 use crate::transform::{parse_pipeline, Transform};
 use std::collections::{HashMap, HashSet};
 
@@ -273,21 +273,30 @@ pub fn pack_bundle(
     let mut bundle_entries = Vec::with_capacity(entries.len());
     let mut total = 0usize;
     for entry in entries {
-        // Length first, from the size alone: every
-        // representation renders at least the entry text
-        // (plain is the text; HTML escaping and Markdown
-        // fencing only grow it), so an entry over the
-        // payload cap can never bundle. Refusing here
-        // avoids sensitivity-scanning and rendering a
-        // multi-megabyte hand-built entry, and the
-        // refusal cannot double as a sensitivity oracle
-        // for entries too large to bundle at all.
-        if entry.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
+        // Length first, from the size alone: a bundled
+        // entry is one model entry, so its text is capped
+        // at MAX_ENTRY_BYTES even though a derived
+        // representation (escaped HTML, fenced Markdown)
+        // may grow past it up to MAX_BUNDLE_PAYLOAD_BYTES.
+        // Refusing here avoids sensitivity-scanning and
+        // rendering a multi-megabyte hand-built entry, and
+        // the refusal cannot double as a sensitivity
+        // oracle for entries too large to bundle at all.
+        if entry.text.len() > MAX_ENTRY_BYTES {
             return Err(format!(
-                "entry {} payload is {} bytes; the limit is {MAX_BUNDLE_PAYLOAD_BYTES}",
+                "entry {} payload is {} bytes; the limit is {MAX_ENTRY_BYTES}",
                 entry.id,
                 entry.text.len()
             ));
+        }
+        // Id 0 and empty/whitespace text are not model
+        // entries (import would refuse both), so a bundle
+        // carrying them could never round-trip.
+        if entry.id == 0 {
+            return Err("entry id 0 is not a model entry and cannot be bundled".into());
+        }
+        if entry.text.trim().is_empty() {
+            return Err(format!("entry {} is empty and cannot be bundled", entry.id));
         }
         if entry.is_sensitive() {
             return Err(format!(
@@ -408,6 +417,22 @@ fn representations_agree(entry: &BundleEntry) -> bool {
         })
 }
 
+/// A bundle entry must be one model entry: id 0, an
+/// empty/whitespace plain payload, or a plain payload
+/// past `MAX_ENTRY_BYTES` is forged, however correct its
+/// checksums are. Derived representations are not capped
+/// here: escaped/fenced forms legitimately grow past the
+/// entry cap, up to `MAX_BUNDLE_PAYLOAD_BYTES`. (An empty
+/// HTML payload can only render an empty entry.)
+fn entry_out_of_model(entry: &BundleEntry) -> bool {
+    entry.id == 0
+        || entry.payloads.iter().any(|p| match p.representation {
+            Representation::Plain => p.text.len() > MAX_ENTRY_BYTES || p.text.trim().is_empty(),
+            Representation::Html => p.text.trim().is_empty(),
+            Representation::Markdown => false,
+        })
+}
+
 fn html_render_shaped(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -490,6 +515,12 @@ pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
     for entry in &bundle.entries {
         if !seen_ids.insert(entry.id) {
             return Err(format!("duplicate entry id {} in bundle", entry.id));
+        }
+        if entry_out_of_model(entry) {
+            return Err(format!(
+                "entry {} is not a model entry (id 0, empty, or past the {MAX_ENTRY_BYTES}-byte entry limit)",
+                entry.id
+            ));
         }
         if entry.payloads.is_empty() {
             return Err(format!("entry {} has no payloads", entry.id));
@@ -642,6 +673,9 @@ pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
             .next()
             .and_then(|v| v.parse().ok())
             .ok_or("bad entry id")?;
+        if id == 0 {
+            return Err("entry id 0 is not a model entry".into());
+        }
         if seen_ids.contains(&id) {
             return Err(format!("duplicate entry id {id} in bundle"));
         }
@@ -714,6 +748,19 @@ pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
         if payloads.is_empty() {
             return Err(format!("entry {id} has no payloads"));
         }
+        // The plain payload is the entry text itself:
+        // past the model cap, or empty/whitespace, it is
+        // not an entry import could ever accept. Derived
+        // payloads keep the larger payload cap.
+        if payloads.iter().any(|p| match p.representation {
+            Representation::Plain => p.text.len() > MAX_ENTRY_BYTES || p.text.trim().is_empty(),
+            Representation::Html => p.text.trim().is_empty(),
+            Representation::Markdown => false,
+        }) {
+            return Err(format!(
+                "entry {id} plain payload is empty or past the {MAX_ENTRY_BYTES}-byte entry limit"
+            ));
+        }
         entries.push(BundleEntry {
             id,
             kind,
@@ -784,6 +831,7 @@ pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
         );
         let structural = index >= MAX_BUNDLE_ENTRIES
             || !seen_ids.insert(entry.id)
+            || entry_out_of_model(entry)
             || entry.payloads.is_empty()
             || entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS
             || dup_rep
