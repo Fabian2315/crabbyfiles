@@ -2015,3 +2015,40 @@ mod proof7_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_deadline_less_confirmation_cannot_confirm_at_any_time() {
+        let mut p = PowerMenu::default();
+        p.request(PowerAction::ShutDown);
+        assert_eq!(
+            p.confirm_at(i64::MAX),
+            None,
+            "no-deadline dialog confirmed at i64::MAX"
+        );
+        assert_eq!(p.phase, PowerPhase::Idle);
+    }
+    #[test]
+    fn proof14_forged_locale_index_and_junk_lang_fall_back() {
+        let p = LocalePicker {
+            locale: 999,
+            keyboard: 999,
+        };
+        assert_eq!(p.locale().code, LocalePicker::default().locale().code);
+        assert_eq!(p.keyboard().code, LocalePicker::default().keyboard().code);
+        for lang in [
+            "de_DE.UTF-8;evil",
+            "de@anything",
+            " de_DE ",
+            "de_DE@euro;junk",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                LocalePicker::default().locale().code,
+                "{lang:?} repaired into a locale"
+            );
+        }
+    }
+}

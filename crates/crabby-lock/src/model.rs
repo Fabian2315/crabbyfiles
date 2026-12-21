@@ -2912,3 +2912,24 @@ mod proof13_tests {
         assert!(missed.is_empty(), "not sensitive: {missed:?}");
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_sensitivity_separator_padding_keycap_accent_modifier() {
+        let cases = [
+            "123     456",
+            "123|456",
+            "123\u{a0}456",
+            "1\u{20e3}2\u{20e3}3\u{20e3}4\u{20e3}5\u{20e3}6\u{20e3}",
+            "p\u{e0}ssword: hunter2",
+            "\u{1d56}\u{1d43}\u{2e2}\u{2e2}\u{2b7}\u{1d52}\u{1d3f}\u{1d30}",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}

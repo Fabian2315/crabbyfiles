@@ -2130,3 +2130,37 @@ mod proof13_tests {
         assert_ne!(a, b, "allocator reissued id {a}");
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_snap_layout_error_leaves_model_unchanged() {
+        let mut wm = demo_wm();
+        let ws = wm.workspaces[0].id;
+        let ids: Vec<u64> = wm
+            .mru
+            .iter()
+            .copied()
+            .filter(|id| wm.window(*id).is_some_and(|w| w.workspace == ws))
+            .collect();
+        assert!(ids.len() >= 2, "demo ws1 windows: {ids:?}");
+        let (first, second) = (ids[0], ids[1]);
+        wm.set_state(second, WindowState::Fullscreen).unwrap();
+        let before: Vec<(u64, Geo, Placement, WindowState)> = wm
+            .windows
+            .iter()
+            .map(|w| (w.id, w.rect, w.placement, w.state))
+            .collect();
+        let result = wm.apply_snap_layout(ws, SnapLayout::MainAndStack);
+        let after: Vec<(u64, Geo, Placement, WindowState)> = wm
+            .windows
+            .iter()
+            .map(|w| (w.id, w.rect, w.placement, w.state))
+            .collect();
+        assert!(
+            result.is_err() && before == after,
+            "partial snap: result={result:?} first={first}"
+        );
+    }
+}

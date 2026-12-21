@@ -1097,3 +1097,34 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_seal_binds_actions_and_ruleset_identity() {
+        let rule = || {
+            WindowRule::new("once")
+                .app(Pattern::exact("Firefox"))
+                .once(true)
+        };
+        let mut set = RuleSet::new(vec![rule()]);
+        let mut resolved = set.resolve("Firefox", "");
+        resolved.opacity_milli = Some(500);
+        set.mark_fired(&resolved);
+        assert_eq!(
+            set.resolve("Firefox", "").matched_rule_indices,
+            vec![0],
+            "tampered actions consumed once-rule"
+        );
+        // Same name/index in a different set must not consume it.
+        let mut other = RuleSet::new(vec![rule()]);
+        let resolved = set.resolve("Firefox", "");
+        other.mark_fired(&resolved);
+        assert_eq!(
+            other.resolve("Firefox", "").matched_rule_indices,
+            vec![0],
+            "cross-set resolution consumed once-rule"
+        );
+    }
+}

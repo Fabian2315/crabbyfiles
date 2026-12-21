@@ -533,3 +533,22 @@ mod tests {
         assert_eq!(parse_settings_deeplink(&link.to_uri()).unwrap(), link);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_ext_row_must_belong_to_link_category() {
+        for link in [
+            "crabby-settings://display/ext.notifications.dnd",
+            "crabby-settings://display/ext.unknownmodule.dnd",
+            "crabby-settings://display/ext.unknownmodule",
+        ] {
+            assert!(
+                parse_settings_deeplink(link).is_err(),
+                "{link} accepted: {:?}",
+                parse_settings_deeplink(link)
+            );
+        }
+    }
+}

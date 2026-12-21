@@ -1278,3 +1278,36 @@ mod proof7b_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_digest_header_booleans_caps_and_mask_not_repaired() {
+        // Wrong version header: nothing applies.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t999\npolicy\t1\t0\t1\t10\t5\t60\n",
+        );
+        assert!(!p.enabled, "999 header applied: {p:?}");
+        // Non-canonical booleans / out-of-range caps: policy line refused whole.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t2\ttrue\tyes\t99999\t0\t999999\n",
+        );
+        assert!(
+            !p.enabled && p.max_items <= MAX_DIGEST_ITEMS && p.max_per_app >= 1,
+            "{p:?}"
+        );
+        assert_eq!(
+            p.max_items,
+            DigestPolicy::default().max_items,
+            "cap clamped instead of refused: {p:?}"
+        );
+        // Mask bits above 0x7f and non-canonical schedule enabled: row refused.
+        let p = DigestPolicy::from_text("crabby-notification-digest\t1\npolicy\t1\t1\t0\t10\t5\t60\nschedules\t0\nschedule\tbad\t480\t129\t1\nschedule\tok\t480\t31\t2\n");
+        assert!(
+            p.schedules.is_empty(),
+            "mask/enabled repaired: {:?}",
+            p.schedules
+        );
+    }
+}

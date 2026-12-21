@@ -3603,3 +3603,25 @@ mod proof2_tests {
         assert_eq!(wm.workspaces.len(), before);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_wayland_gate_canonical_tokens_only() {
+        for spec in [
+            " CLOSE ",
+            "close,,close",
+            "desktop",
+            "all, CLOSE",
+            "close,close",
+            "focus,,state",
+        ] {
+            assert!(
+                WaylandGate::parse(spec).is_err(),
+                "{spec:?} repaired into a grant: {:?}",
+                WaylandGate::parse(spec)
+            );
+        }
+    }
+}

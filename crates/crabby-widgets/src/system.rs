@@ -743,3 +743,12 @@ mod proof11_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_loadavg_pid_beyond_u32_refused() {
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4294967296"), None);
+    }
+}

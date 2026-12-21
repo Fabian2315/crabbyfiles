@@ -435,3 +435,26 @@ mod tests {
         assert_eq!(m.urgent_count(0), 0);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_add_window_refuses_clamp_and_identity_collision() {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(9, "Files", "files", Some(99));
+        assert!(
+            m.get(9).is_none(),
+            "out-of-range workspace clamped: {:?}",
+            m.get(9)
+        );
+        m.add_window(9, "Files", "files", Some(0));
+        m.add_window(9, "Bank", "browser", Some(1));
+        let w = m.get(9).unwrap();
+        assert_eq!(
+            (w.title.as_str(), w.app.as_str(), w.workspace),
+            ("Files", "files", Some(0)),
+            "identity collision retitled/reassigned"
+        );
+    }
+}

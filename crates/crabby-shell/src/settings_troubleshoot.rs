@@ -1016,3 +1016,31 @@ mod integrity_tests {
         assert!(s.history.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_impossible_history_outcome_counted_corrupt() {
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at(
+            "troubleshoot.history0=slow-pc:20000:fixed:1\n",
+            20_000,
+        )
+        .unwrap();
+        assert!(
+            s.history.is_empty() && skipped >= 1,
+            "{s:?} skipped={skipped}"
+        );
+        let mut s2 = TroubleshootSettings::default();
+        s2.record(SessionRecord {
+            flow_id: "slow-pc".into(),
+            day: 20_000,
+            outcome: Outcome::Fixed,
+            steps_taken: 1,
+        });
+        assert!(
+            s2.history.is_empty(),
+            "record() accepted impossible outcome"
+        );
+    }
+}

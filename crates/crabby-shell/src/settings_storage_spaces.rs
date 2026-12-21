@@ -698,3 +698,35 @@ mod proof11_tests {
         assert_eq!(forged.raw_bytes(), u64::MAX);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_fixed_spaces_cannot_cumulatively_overcommit() {
+        let mut pool = StoragePool::default();
+        for id in ["a", "b"] {
+            pool.add_disk(PoolDisk {
+                id: id.into(),
+                bytes: 100 << 30,
+                health: DiskHealth::Healthy,
+            })
+            .unwrap();
+        }
+        let space = |name: &str| Space {
+            name: name.into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 100 << 30,
+            thin: false,
+        };
+        pool.add_space(space("One")).unwrap();
+        assert!(
+            matches!(
+                pool.add_space(space("Two")),
+                Err(SpacesError::ExceedsUsable { .. })
+            ),
+            "second fixed mirror overcommitted: {:?}",
+            pool.spaces
+        );
+    }
+}

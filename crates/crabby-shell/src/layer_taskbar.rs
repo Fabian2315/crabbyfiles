@@ -297,3 +297,49 @@ mod tests {
         assert_eq!(crop_taskbar_strip(&frame[..5], 4, 3, 1), None);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use platform::Modifiers;
+    #[test]
+    fn proof14_closed_surface_ignores_events_and_scale_bounded() {
+        let mut layer = TaskbarLayer {
+            id: 7,
+            requested_h: 56,
+            logical: Some((1920, 56)),
+            scale: 1.0,
+            closed: false,
+        };
+        assert_eq!(
+            layer.on_event(Event::ScaleChanged { scale: 1e30 }, 800.0, 56.0),
+            TaskbarAction::Ignored
+        );
+        assert_eq!(layer.scale, 1.0);
+        assert_eq!(
+            layer.on_event(Event::Close, 800.0, 56.0),
+            TaskbarAction::Closed
+        );
+        for ev in [
+            Event::Resize {
+                width: 10,
+                height: 10,
+            },
+            Event::ScaleChanged { scale: 2.0 },
+            Event::MouseMove {
+                x: 1,
+                y: 1,
+                modifiers: Modifiers::NONE,
+            },
+            Event::MouseDown {
+                x: 1,
+                y: 1,
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+        ] {
+            assert_eq!(layer.on_event(ev, 800.0, 56.0), TaskbarAction::Ignored);
+        }
+        assert_eq!((layer.logical, layer.scale), (Some((1920, 56)), 1.0));
+    }
+}

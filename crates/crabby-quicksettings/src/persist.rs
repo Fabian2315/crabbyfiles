@@ -1164,3 +1164,20 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_tray_pin_crowdout_does_not_drop_valid_pin() {
+        let mut pins: Vec<(String, String)> = (0..4096)
+            .map(|i| (format!("bad\n{i}"), "/x".to_string()))
+            .collect();
+        pins.push(("org.example.App".into(), "/StatusNotifierItem".into()));
+        let text = serialize_with_tray_pins(&QuickState::default(), &pins);
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "valid pin crowded out: {text}"
+        );
+    }
+}

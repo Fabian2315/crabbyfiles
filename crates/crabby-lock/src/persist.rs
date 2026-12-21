@@ -1193,3 +1193,22 @@ mod proof10_tests {
         assert_eq!(p.policy.grace_secs, 10);
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
+        let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
+        let d = LockPrefs::default();
+        assert_eq!(
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
+        );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
+        assert_eq!(
+            prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
+            "weaker suspend won"
+        );
+    }
+}

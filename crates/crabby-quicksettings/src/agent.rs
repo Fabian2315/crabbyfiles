@@ -899,3 +899,30 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_plan_change_refuses_out_of_range_slider() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let a = AgentApi::new(
+            QuickState::default(),
+            crate::tray::TrayRegistry::default(),
+            perms,
+        );
+        assert!(
+            a.plan_change(Change::Slider(Slider::Brightness, 0))
+                .is_err(),
+            "brightness 0 clamp-planned"
+        );
+        assert!(
+            a.plan_change(Change::Slider(Slider::Volume, 255)).is_err(),
+            "volume 255 clamp-planned"
+        );
+    }
+}

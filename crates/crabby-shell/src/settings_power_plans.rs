@@ -791,3 +791,31 @@ mod rows_tests {
         assert!(rows.iter().any(|r| r.id == "power.active"));
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_builtin_spoof_trailing_fields_and_dup_active_refused() {
+        // Custom kind claiming builtin=true under a builtin id.
+        let (set, skipped) = PowerPlanSet::from_text("power.active=balanced\npower.plan.balanced=Balanced:custom:true:15:5:30:15:0:0:sleep:sleep:5-100\n").unwrap();
+        assert!(
+            skipped >= 1 && set.plan("balanced").is_none_or(|p| !p.builtin),
+            "{set:?} skipped={skipped}"
+        );
+        // Trailing colon fields are not ignored.
+        let (set, skipped) = PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100:junk\n").unwrap();
+        assert!(
+            skipped >= 1 && set.plan("mine").is_none(),
+            "{set:?} skipped={skipped}"
+        );
+        // Duplicate active: first wins, counted.
+        let text = PowerPlanSet::default().to_text().replace(
+            "power.active=balanced",
+            "power.active=performance\npower.active=balanced",
+        );
+        let (set, skipped) = PowerPlanSet::from_text(&text).unwrap();
+        assert_eq!(set.active_id, "performance");
+        assert!(skipped >= 1, "duplicate active not counted");
+    }
+}

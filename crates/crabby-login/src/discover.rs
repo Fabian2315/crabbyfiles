@@ -1192,3 +1192,25 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_locked_passwd_and_duplicate_desktop_singletons_refused() {
+        for field in ["!", "*", "", "!!"] {
+            let text = format!("alice:{field}:1000:1000:Alice:/home/alice:/bin/bash\n");
+            assert!(parse_passwd(&text).is_empty(), "field {field:?} listed");
+        }
+        for text in [
+            "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=real\n",
+            "[Desktop Entry]\nType=Application\nName=Real\nExec=real\nExec=evil\n",
+            "[Desktop Entry]\nType=Application\nName=Real\n[Desktop Entry]\nExec=evil\n",
+        ] {
+            assert!(
+                parse_desktop_session("real", text, SessionKind::Wayland, "/x").is_none(),
+                "duplicate merged: {text:?}"
+            );
+        }
+    }
+}

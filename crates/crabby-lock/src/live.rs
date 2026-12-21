@@ -2960,3 +2960,57 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_equal_timestamp_duplicate_keeps_sensitivity() {
+        let text = "crabby-shell-notifications 1\n7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n7\t1000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        let notes = parse_notifications_at(text, 2000);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].sensitive,
+            "equal-ts duplicate erased sensitivity: {notes:?}"
+        );
+    }
+    #[test]
+    fn proof14_mpris_duplicate_status_and_nonexact_spelling_refused() {
+        fn dict(pairs: Vec<(&str, Value)>) -> Value {
+            Value::dict(
+                "s",
+                "v",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                    .collect(),
+            )
+        }
+        let dup = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("PlaybackStatus", Value::String("Stopped".into())),
+            ("CanPause", Value::Bool(true)),
+        ])];
+        assert!(
+            extract_mpris(&dup, None).is_none(),
+            "duplicate status first-wins"
+        );
+        for status in ["Play\u{200b}ing", " Playing "] {
+            let props = vec![dict(vec![("PlaybackStatus", Value::String(status.into()))])];
+            assert!(
+                extract_mpris(&props, None).is_none(),
+                "{status:?} sanitize-repaired into Playing"
+            );
+        }
+    }
+    #[test]
+    fn proof14_locked_or_passwordless_passwd_not_listed() {
+        for field in ["!", "*", "", "!!", "!$6$hash"] {
+            let text = format!("alice:{field}:1000:1000:Alice:/home/alice:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, None).is_empty(),
+                "field {field:?} listed as login-ready"
+            );
+        }
+    }
+}

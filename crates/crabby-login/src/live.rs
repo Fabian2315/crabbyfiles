@@ -1365,3 +1365,22 @@ mod proof13_tests {
         assert!(accepted.is_empty(), "accepted wrappers: {accepted:?}");
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_exec_field_code_in_program_and_unicode_space_refused() {
+        for exec in [
+            "%i/usr/bin/gnome-session",
+            "gnome%f-session",
+            "gnome-session\u{a0}--evil",
+        ] {
+            assert!(
+                parse_exec_argv(exec).is_err(),
+                "{exec:?} repaired: {:?}",
+                parse_exec_argv(exec)
+            );
+        }
+    }
+}

@@ -1239,3 +1239,26 @@ mod proof12_tests {
         assert!(!report.is_clean());
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_corrupt_session_load_is_not_clean() {
+        let dir = std::env::temp_dir().join(format!("crabby-wm-proof14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.txt");
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "non-UTF8 session reported clean/fresh");
+        // Truncation past the line cap is counted, not clean.
+        let mut text = serialize_wm(&Wm::new());
+        for _ in 0..9000 {
+            text.push_str("junk\n");
+        }
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(!report.is_clean(), "9000 junk lines reported clean");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

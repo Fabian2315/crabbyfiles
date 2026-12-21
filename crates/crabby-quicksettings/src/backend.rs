@@ -1812,3 +1812,32 @@ mod proof13_tests {
         assert!(state.wifi && inverse.is_none());
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_brightness_without_actual_is_unverified_not_verified() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = dir.join("intel_backlight");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("max_brightness"), "255").unwrap();
+        std::fs::write(device.join("brightness"), "10").unwrap();
+        let mut state = QuickState::default();
+        let p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
+        struct OkRunner;
+        impl CommandRunner for OkRunner {
+            fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+                Ok(())
+            }
+        }
+        let mut runner = OkRunner;
+        let outcome = execute_plan(&p, &mut runner, &dir, false);
+        assert!(
+            matches!(outcome, BackendOutcome::Applied { verified: None, .. }),
+            "requested value verified itself: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

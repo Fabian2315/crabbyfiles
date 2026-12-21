@@ -1010,3 +1010,23 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_notes_aux_records_and_archived_escapes_validated() {
+        let base = "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t100\t100\t\tTitle\n";
+        for extra in [
+            "next-id\tjunk\n",
+            "next-id\t2\nnext-id\t3\n",
+            "body\n",
+            "note\t2\t-\t0\t1\t0\t100\t100\t\tBad\\qescape\n",
+        ] {
+            assert!(
+                parse_notes_store(&format!("{base}{extra}")).is_err(),
+                "{extra:?} accepted"
+            );
+        }
+    }
+}

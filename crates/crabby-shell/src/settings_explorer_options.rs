@@ -876,3 +876,18 @@ mod rows_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_duplicate_scalars_cannot_expose_protected_files() {
+        let (s, skipped) = ExplorerSettings::from_text("explorer.show_hidden_files=false\nexplorer.hide_protected_system_files=true\nexplorer.search_system_files=false\nexplorer.show_hidden_files=true\nexplorer.hide_protected_system_files=false\nexplorer.search_system_files=true\n").unwrap();
+        let o = &s.options;
+        assert!(
+            !o.show_hidden_files && o.hide_protected_system_files && !o.search_system_files,
+            "{o:?}"
+        );
+        assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+}

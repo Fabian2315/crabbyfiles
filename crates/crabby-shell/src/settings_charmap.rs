@@ -622,3 +622,33 @@ mod proof11_tests {
         assert!(!block_page(&BLOCKS[0], 0).is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_spoof_codepoints_and_noncanonical_spellings_refused() {
+        for bad in [
+            "U+202E",
+            "U+0000",
+            "U+FEFF",
+            "U+200B",
+            "+2192",
+            "U+00002192",
+            "u+2192",
+        ] {
+            assert_eq!(parse_codepoint(bad), None, "{bad} accepted");
+        }
+        let (s, skipped) = CharmapSettings::from_text_counted(
+            "charmap.copy=U+202E,U+2192\ncharmap.favorites=U+0000\n",
+        )
+        .unwrap();
+        assert_eq!(s.copy_buffer, "\u{2192}");
+        assert!(
+            s.favorites.is_empty() && skipped >= 2,
+            "{s:?} skipped={skipped}"
+        );
+        let mut s = CharmapSettings::default();
+        assert!(s.pick('\u{202e}').is_err() && s.toggle_favorite('\u{0}').is_err());
+    }
+}

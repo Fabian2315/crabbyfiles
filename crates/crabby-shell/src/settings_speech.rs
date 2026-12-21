@@ -814,3 +814,17 @@ mod rows_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_duplicate_scalars_cannot_weaken_mic_privacy() {
+        let (s, skipped) = SpeechSettings::from_text("speech.push_to_talk=true\nspeech.dictation_enabled=false\nspeech.push_to_talk=false\nspeech.dictation_enabled=true\nspeech.voice_commands_enabled=true\nspeech.voice_commands_enabled=false\n").unwrap();
+        assert!(
+            s.push_to_talk && !s.dictation_enabled && s.voice_commands_enabled,
+            "{s:?}"
+        );
+        assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+}

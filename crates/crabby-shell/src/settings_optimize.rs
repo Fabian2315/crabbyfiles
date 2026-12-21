@@ -861,3 +861,45 @@ mod proof11_tests {
         assert!(s.drives.is_empty(), "zero-size drive accepted");
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_wrong_or_stale_success_does_not_rewrite_readiness() {
+        let mut s = OptimizeSettings::default();
+        assert!(s.upsert_drive(Drive {
+            id: "/dev/sda".into(),
+            label: "SSD".into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1 << 30,
+            last_optimized_day: Some(100),
+            fragmentation_pct: Some(80),
+            excluded: false
+        }));
+        for (day, action) in [
+            (10, OptimizeAction::Defrag),
+            (200, OptimizeAction::None("nope")),
+            (50, OptimizeAction::Trim),
+        ] {
+            s.record(HistoryEntry {
+                drive_id: "/dev/sda".into(),
+                day,
+                action,
+                success: true,
+                bytes_affected: None,
+            });
+        }
+        let d = &s.drives[0];
+        assert_eq!(
+            d.last_optimized_day,
+            Some(100),
+            "wrong/stale success rewrote day"
+        );
+        assert_eq!(
+            d.fragmentation_pct,
+            Some(80),
+            "defrag-on-SSD zeroed fragmentation"
+        );
+    }
+}

@@ -2001,3 +2001,14 @@ mod proof13_tests {
         assert!(accepted.is_empty(), "accepted: {accepted:?}");
     }
 }
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_forecast_freshness_extreme_fetch_time_refused() {
+        let payload: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":4.2,"weather_code":2,"wind_speed_10m":12.5}}"#;
+        assert!(parse_forecast(payload, "X", i64::MIN).is_err());
+        assert!(parse_forecast(payload, "X", i64::MAX).is_err());
+    }
+}
