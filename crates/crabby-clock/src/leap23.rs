@@ -1566,13 +1566,33 @@ pub fn nth_order_conc23(
     if (order - 1.0).abs() < 1.0e-12 {
         return first_order_conc23(initial, rate_constant, elapsed_secs);
     }
-    let exponent = 1.0 - order;
-    let inner = initial.powf(exponent) + (order - 1.0) * rate_constant * elapsed_secs;
-    if inner <= 0.0 {
-        // Zero-order-like depletion: fully consumed.
+    if rate_constant == 0.0 || elapsed_secs == 0.0 {
+        return Some(initial);
+    }
+    // Log form: [A] = [A]0 * exp(-ln1p(x)/(n-1)) with
+    // x = (n-1) k t [A]0^(n-1). The direct inner^(1/(1-n))
+    // amplified rounding by 1/|1-n| near n = 1 and
+    // overflowed initial^(1-n) for tiny initial at large
+    // order, reporting 0 for an unchanged concentration
+    // (proof round 12).
+    let d = order - 1.0;
+    let log_abs_x = d.abs().ln() + rate_constant.ln() + elapsed_secs.ln() + d * initial.ln();
+    if d < 0.0 && log_abs_x >= 0.0 {
+        // x <= -1: zero-order-like depletion.
         return Some(0.0);
     }
-    ok23(inner.powf(1.0 / exponent))
+    let ln1p_x = if d > 0.0 {
+        if log_abs_x > 40.0 {
+            log_abs_x
+        } else if log_abs_x < -40.0 {
+            log_abs_x.exp()
+        } else {
+            log_abs_x.exp().ln_1p()
+        }
+    } else {
+        (-log_abs_x.exp()).ln_1p()
+    };
+    ok23((initial.ln() - ln1p_x / d).exp())
 }
 
 /// General nth-order half-life. For `n != 1`:
@@ -1587,10 +1607,12 @@ pub fn nth_order_half_life23(initial: f64, rate_constant: f64, order: f64) -> Op
     if (order - 1.0).abs() < 1.0e-12 {
         return first_order_half_life23(rate_constant);
     }
-    ok23(
-        (2.0_f64.powf(order - 1.0) - 1.0)
-            / ((order - 1.0) * rate_constant * initial.powf(order - 1.0)),
-    )
+    // expm1((n-1) ln2) instead of 2^(n-1) - 1, which
+    // cancelled near n = 1; log domain for the power of
+    // the initial concentration (proof round 12).
+    let d = order - 1.0;
+    let numerator = (d * std::f64::consts::LN_2).exp_m1();
+    ok23((numerator.abs().ln() - d.abs().ln() - rate_constant.ln() - d * initial.ln()).exp())
 }
 
 /// Time for a first-order decay to reach `fraction` of
@@ -1615,7 +1637,9 @@ pub fn second_order_time_to_fraction23(
     {
         return None;
     }
-    ok23((1.0 / fraction - 1.0) / (rate_constant * initial))
+    // (1 - f)/f, not 1/f - 1: the latter cancels at
+    // fraction near 1 (proof round 12).
+    ok23((1.0 - fraction) / rate_constant / initial / fraction)
 }
 
 /// First-order rate constant from two concentrations a
@@ -1628,7 +1652,14 @@ pub fn first_order_k_from_two_points23(conc1: f64, conc2: f64, interval_secs: f6
     {
         return None;
     }
-    ok23((conc1 / conc2).ln() / interval_secs)
+    // ln1p form when the drop is small; the formed ratio
+    // rounds before the log (proof round 12).
+    let log_ratio = if conc1 <= 2.0 * conc2 {
+        ((conc1 - conc2) / conc2).ln_1p()
+    } else {
+        conc1.ln() - conc2.ln()
+    };
+    ok23(log_ratio / interval_secs)
 }
 
 /// Second-order rate constant from two concentrations:
@@ -1641,7 +1672,9 @@ pub fn second_order_k_from_two_points23(conc1: f64, conc2: f64, interval_secs: f
     {
         return None;
     }
-    ok23((1.0 / conc2 - 1.0 / conc1) / interval_secs)
+    // (c1 - c2)/(c1 c2 dt) as sequential divisions:
+    // 1/c2 - 1/c1 cancels for close concentrations.
+    ok23((conc1 - conc2) / conc1 / conc2 / interval_secs)
 }
 
 /// Concentrations in a consecutive first-order chain
@@ -1912,7 +1945,9 @@ pub fn noncompetitive_apparent_vmax23(vmax: f64, inhibitor: f64, ki: f64) -> Opt
     {
         return None;
     }
-    ok23(vmax / (1.0 + inhibitor / ki))
+    // vmax*ki/(ki + I): forming 1 + I/ki overflowed to
+    // inf for tiny ki and collapsed the result to 0.
+    ok23(vmax * ki / (ki + inhibitor))
 }
 
 /// Apparent Vmax and Km under uncompetitive inhibition:
@@ -1925,8 +1960,12 @@ pub fn uncompetitive_apparent23(vmax: f64, km: f64, inhibitor: f64, ki: f64) -> 
     {
         return None;
     }
-    let factor = 1.0 + inhibitor / ki;
-    Some((vmax / factor, km / factor))
+    // Both scaled by ki/(ki + I); the formed factor
+    // 1 + I/ki overflowed to inf for tiny ki, collapsing
+    // both apparent values to 0 (proof round 12).
+    let vmax_app = vmax * ki / (ki + inhibitor);
+    let km_app = km * ki / (ki + inhibitor);
+    (vmax_app.is_finite() && km_app.is_finite()).then_some((vmax_app, km_app))
 }
 
 /// Cheng-Prusoff Ki from a competitive IC50:
@@ -1935,7 +1974,7 @@ pub fn cheng_prusoff_ki23(ic50: f64, substrate: f64, km: f64) -> Option<f64> {
     if !positive23(ic50, 1.0e15) || !nonnegative23(substrate, 1.0e15) || !positive23(km, 1.0e15) {
         return None;
     }
-    ok23(ic50 / (1.0 + substrate / km))
+    ok23(ic50 * km / (km + substrate))
 }
 
 /// Hill response `Vmax S^n / (K^n + S^n)`; `K` is the
@@ -2345,7 +2384,9 @@ pub fn lotka_volterra_equilibrium23(
     {
         return None;
     }
-    Some((gamma / delta, alpha / beta))
+    let prey = gamma / delta;
+    let predator = alpha / beta;
+    (prey.is_finite() && predator.is_finite()).then_some((prey, predator))
 }
 
 /// Linearised Lotka-Volterra oscillation period near
@@ -2431,7 +2472,9 @@ pub fn sir_final_size23(r0: f64) -> Option<f64> {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if 1.0 - (-r0 * mid).exp() > mid {
+        // expm1 form: 1 - exp(-R0 z) is rounding noise at
+        // the z ~ 2(R0-1) scale near R0 = 1 (proof 12).
+        if -(-r0 * mid).exp_m1() > mid {
             lo = mid;
         } else {
             hi = mid;
@@ -2776,11 +2819,17 @@ pub fn selection_allele_frequency23(
     {
         return None;
     }
-    let odds = (p0 / (1.0 - p0)) * (selection_coeff * generations).exp();
-    if !odds.is_finite() {
-        return Some(if selection_coeff > 0.0 { 1.0 } else { 0.0 });
-    }
-    ok23(odds / (1.0 + odds))
+    // Logistic of log-odds: forming odds overflowed to
+    // inf and saturated p to exactly 1 (or 0) for a
+    // representable frequency (proof round 12).
+    let log_odds = p0.ln() - (1.0 - p0).ln() + selection_coeff * generations;
+    let p = if log_odds >= 0.0 {
+        1.0 / (1.0 + (-log_odds).exp())
+    } else {
+        let e = log_odds.exp();
+        e / (1.0 + e)
+    };
+    ok23(p)
 }
 
 /// Generations for a selected allele to move from `p0` to
@@ -2795,7 +2844,9 @@ pub fn selection_sweep_time23(p0: f64, p1: f64, selection_coeff: f64) -> Option<
     {
         return None;
     }
-    ok23(((p1 / (1.0 - p1)) / (p0 / (1.0 - p0))).ln() / selection_coeff)
+    // Difference of log-odds, not log of formed odds.
+    let logit = |p: f64| p.ln() - (1.0 - p).ln();
+    ok23((logit(p1) - logit(p0)) / selection_coeff)
 }
 
 /// Mutation-selection balance frequency for a deleterious

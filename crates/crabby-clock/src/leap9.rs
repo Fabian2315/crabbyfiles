@@ -26,7 +26,7 @@
 //! times are exact UTC; habit strength is the common
 //! exponential-smoothing heuristic, not a clinical measure.
 
-use crate::leap6::{expand_rrule, parse_rrule, TimeInterval};
+use crate::leap6::{expand_rrule_window, parse_rrule, TimeInterval};
 use crate::leap7::parse_iso_duration;
 use crate::planner::CivilDate;
 use crate::time::{civil_from_unix, days_in_month, is_leap_year, is_valid_date};
@@ -358,18 +358,34 @@ impl TzifZone {
     /// a binary search over unsorted transitions inventing
     /// an offset (proof round 2).
     pub fn is_valid(&self) -> bool {
-        !self.types.is_empty()
+        // Mirror every parser bound, not just some: version,
+        // abbreviation shape, and the leap-second unit-step
+        // sequence were unchecked, so forged zones the
+        // parser would refuse read as valid (proof 12).
+        (1..=4).contains(&self.version)
+            && !self.types.is_empty()
             && self.types.len() <= MAX_TZIF_TYPES
             && self.transitions.len() <= MAX_TZIF_TRANSITIONS
-            && self
-                .types
-                .iter()
-                .all(|t| (-86_400..=86_400).contains(&t.offset_secs) && !t.abbrev.is_empty())
+            && self.leap_seconds.len() <= MAX_TZIF_LEAPS
+            && self.types.iter().all(|t| {
+                (-86_400..=86_400).contains(&t.offset_secs)
+                    && !t.abbrev.is_empty()
+                    && t.abbrev.chars().count() <= 16
+                    && !t.abbrev.chars().any(|c| c.is_control())
+            })
             && self
                 .transitions
                 .iter()
                 .all(|t| t.type_index < self.types.len())
             && self.transitions.windows(2).all(|w| w[0].unix < w[1].unix)
+            && self
+                .leap_seconds
+                .iter()
+                .all(|(_, corr)| corr.unsigned_abs() <= 1024)
+            && self
+                .leap_seconds
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && (w[1].1 - w[0].1).unsigned_abs() == 1)
             && self
                 .footer
                 .as_deref()
@@ -449,6 +465,9 @@ impl TzifZone {
 
     /// Distinct UTC offsets this zone ever uses, sorted.
     pub fn distinct_offsets(&self) -> Vec<i32> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
         let mut offsets: Vec<i32> = self.types.iter().map(|t| t.offset_secs).collect();
         offsets.sort_unstable();
         offsets.dedup();
@@ -1611,8 +1630,16 @@ pub fn ics_event_occurrences(
     let max = max.min(512);
     let mut starts: Vec<i64> = match &event.rrule {
         Some(text) => match parse_rrule(text) {
-            Ok(rule) => expand_rrule(&rule, event.dtstart_unix, offset_min, &event.exdates)
-                .unwrap_or_else(|| vec![event.dtstart_unix]),
+            Ok(rule) => expand_rrule_window(
+                &rule,
+                event.dtstart_unix,
+                offset_min,
+                &event.exdates,
+                from_unix,
+                to_unix,
+                max,
+            )
+            .unwrap_or_else(|| vec![event.dtstart_unix]),
             Err(_) => vec![event.dtstart_unix],
         },
         None => vec![event.dtstart_unix],
@@ -1683,6 +1710,12 @@ pub fn ics_free_slots(
     let Some(window) = TimeInterval::new(from_unix, to_unix) else {
         return Vec::new();
     };
+    // An invalid offset empties the busy list; presenting
+    // the whole window as free would invent free time
+    // (proof round 12). Empty is the refusal.
+    if !(-720..=840).contains(&offset_min) {
+        return Vec::new();
+    }
     // Gaps are walked off the already-merged busy list
     // directly: `leap6::interval_gaps` re-merges through the
     // 4096-input cap and would invent free time past it.
@@ -1891,7 +1924,10 @@ pub fn moore_hodgson(jobs: &[SchedJob]) -> Option<OnTimePlan> {
 /// involved. Zero-weight jobs go last (they cannot improve
 /// the objective); ties break by deadline then id.
 pub fn smith_rule_order(jobs: &[SchedJob]) -> Vec<u64> {
-    if !valid_jobs(jobs) {
+    // WSPT assumes every job is available at minute 0; a
+    // release time silently ignored produced an infeasible
+    // order presented as optimal (proof round 12).
+    if !valid_jobs(jobs) || jobs.iter().any(|j| j.release_min > 0) {
         return Vec::new();
     }
     let mut order: Vec<&SchedJob> = jobs.iter().collect();

@@ -152,7 +152,10 @@ pub fn pendulum_bph18(period_s: f64) -> Option<f64> {
     if !positive18(period_s, 3_600.0) {
         return None;
     }
-    Some(7_200.0 / period_s)
+    // Subnormal periods overflow the reciprocal: refuse
+    // instead of reporting Some(inf) (proof round 12).
+    let bph = 7_200.0 / period_s;
+    bph.is_finite().then_some(bph)
 }
 
 /// Circular-error factor: a pendulum swinging with
@@ -182,7 +185,11 @@ pub fn rate_secs_per_day18(period_ratio: f64) -> Option<f64> {
     if !positive18(period_ratio, 1e6) {
         return None;
     }
-    Some(86_400.0 * (1.0 / period_ratio - 1.0))
+    // (1 - ratio)/ratio: no reciprocal-minus-one
+    // cancellation near ratio 1, and a subnormal ratio
+    // refuses instead of reporting Some(inf).
+    let rate = 86_400.0 * (1.0 - period_ratio) / period_ratio;
+    rate.is_finite().then_some(rate)
 }
 
 /// Rate change (s/day) from a fractional length change:
@@ -304,7 +311,8 @@ pub fn beat_interval18(bph: f64) -> Option<f64> {
     if !positive18(bph, 1e7) {
         return None;
     }
-    Some(3_600.0 / bph)
+    let interval = 3_600.0 / bph;
+    interval.is_finite().then_some(interval)
 }
 
 /// Signed beat error in milliseconds from alternating
@@ -2848,7 +2856,16 @@ pub fn pert_completion_prob18(result: &PertResult18, deadline: f64) -> Option<f6
             0.0
         });
     }
-    normal_cdf18((deadline - result.expected_duration) / result.std_dev)
+    // Saturate far tails: a deadline many sigma out is
+    // the easiest case, not a refusal (proof round 12).
+    let z = (deadline - result.expected_duration) / result.std_dev;
+    if z >= 40.0 {
+        return Some(1.0);
+    }
+    if z <= -40.0 {
+        return Some(0.0);
+    }
+    normal_cdf18(z)
 }
 
 /// Deadline achieving a target completion probability

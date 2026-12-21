@@ -225,7 +225,10 @@ pub fn days_to_julian_date(days: i64) -> Option<CivilDate> {
     // Bound the input so the Richards arithmetic below can
     // never overflow; the supported year range needs only
     // about +-3.66 million days.
-    if !(-4_000_000..=4_000_000).contains(&days) {
+    // The full supported range needs about -4.38M days
+    // (Gregorian -9999-01-01 is Julian -9999-03-19); the
+    // old +-4M bound rejected it (proof round 12).
+    if !(-4_500_000..=4_500_000).contains(&days) {
         return None;
     }
     let jdn = days.checked_add(2_440_588)?;
@@ -1395,7 +1398,11 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
     // first) for pruning; remember original positions.
     let mut order: Vec<usize> = (0..events.len()).collect();
     order.sort_by_key(|&i| (candidates[i].len(), events[i].id));
-    let mut best: Option<(i64, u64, Vec<Option<(i64, i64)>>)> = None;
+    // (overlap, cost, dropped priority, placements):
+    // priority breaks cost ties, as documented -- the
+    // exact pass used to keep the first optimum found and
+    // drop the high-priority event (proof round 12).
+    let mut best: Option<(i64, u64, u64, Vec<Option<(i64, i64)>>)> = None;
     let mut current: Vec<Option<(i64, i64)>> = vec![None; events.len()];
     let mut nodes = 0usize;
     let mut exhausted = false;
@@ -1407,7 +1414,8 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
         current: &mut Vec<Option<(i64, i64)>>,
         overlap_so_far: i64,
         cost_so_far: u64,
-        best: &mut Option<(i64, u64, Vec<Option<(i64, i64)>>)>,
+        dropped_priority_so_far: u64,
+        best: &mut Option<(i64, u64, u64, Vec<Option<(i64, i64)>>)>,
         nodes: &mut usize,
         exhausted: &mut bool,
     ) {
@@ -1419,17 +1427,24 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
             *exhausted = true;
             return;
         }
-        if let Some((best_overlap, best_cost, _)) = best {
+        if let Some((best_overlap, best_cost, best_dropped, _)) = best {
             if overlap_so_far > *best_overlap
-                || (overlap_so_far == *best_overlap && cost_so_far >= *best_cost)
+                || (overlap_so_far == *best_overlap
+                    && (cost_so_far > *best_cost
+                        || (cost_so_far == *best_cost && dropped_priority_so_far >= *best_dropped)))
             {
                 return;
             }
         }
         if depth == order.len() {
-            let key = (overlap_so_far, cost_so_far);
-            if best.as_ref().is_none_or(|(o, c, _)| key < (*o, *c)) {
-                *best = Some((overlap_so_far, cost_so_far, current.clone()));
+            let key = (overlap_so_far, cost_so_far, dropped_priority_so_far);
+            if best.as_ref().is_none_or(|(o, c, d, _)| key < (*o, *c, *d)) {
+                *best = Some((
+                    overlap_so_far,
+                    cost_so_far,
+                    dropped_priority_so_far,
+                    current.clone(),
+                ));
             }
             return;
         }
@@ -1456,6 +1471,11 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
                 current,
                 overlap_so_far.saturating_add(added_overlap),
                 cost_so_far.saturating_add(cost),
+                dropped_priority_so_far.saturating_add(if placement.is_none() {
+                    u64::from(events[i].priority)
+                } else {
+                    0
+                }),
                 best,
                 nodes,
                 exhausted,
@@ -1474,12 +1494,13 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
         &mut current,
         0,
         0,
+        0,
         &mut best,
         &mut nodes,
         &mut exhausted,
     );
     match best {
-        Some((_, _, placements)) => build_plan(events, &placements, !exhausted),
+        Some((_, _, _, placements)) => build_plan(events, &placements, !exhausted),
         // Node budget exhausted before any complete plan:
         // fall back to keeping everything, honestly flagged.
         None => build_plan(
@@ -1831,6 +1852,13 @@ pub fn plan_focus_day(
             let start = cursor.max(break_ready);
             if start.saturating_add(want) > we {
                 break;
+            }
+            // A break block plus the focus block must both
+            // fit under the cap; checking only at the loop
+            // top let one iteration push past it (proof 12).
+            let needed = if start > cursor { 2 } else { 1 };
+            if blocks.len() + needed > MAX_FOCUS_BLOCKS {
+                break 'windows;
             }
             if start > cursor {
                 let kind = if break_len >= protocol.long_break_min {
@@ -2719,9 +2747,11 @@ pub fn planetary_ruler_at(
     }
     let temporal = temporal_hours(sunrise_min, sunset_min)?;
     let (is_day, hour, _) = temporal.hour_at(minute_of_day)?;
-    // Before sunrise, the night hours belong to the
-    // previous weekday's sequence.
-    let effective_weekday = if !is_day && minute_of_day < sunrise_min {
+    // Before sunrise, the hours belong to the previous
+    // weekday's sequence -- including daylight that began
+    // at the previous sunrise and crosses midnight
+    // (proof round 12).
+    let effective_weekday = if minute_of_day < sunrise_min {
         (weekday + 6) % 7
     } else {
         weekday

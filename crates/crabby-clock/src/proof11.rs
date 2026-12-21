@@ -163,12 +163,14 @@ mod tests {
         // Running with ~0 elapsed but a ten-year lap total.
         let text = "crabby-clock-store 5\n\
                     seen 1768478400\n\
+                    prefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\n\
                     stopwatch 0 1768478400000\n\
                     lap 316224000000 316224000000\n";
         assert!(deserialize_store_at(text, 1_768_478_400_000, 0).is_err());
         // A lap inside the current run still loads.
         let text = "crabby-clock-store 5\n\
                     seen 1768478400\n\
+                    prefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\n\
                     stopwatch 0 1768478340000\n\
                     lap 30000 30000\n";
         assert!(deserialize_store_at(text, 1_768_478_400_000, 0).is_ok());

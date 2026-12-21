@@ -350,21 +350,25 @@ mod tests {
             omega_lambda: 0.15 * (1.0 + 3e-12),
             omega_r: 0.0,
         };
+        // Exact value for the f64 inputs as written (the
+        // represented omega_lambda is not exactly
+        // 0.15*(1+3e-12), and the difference is amplified
+        // ~1e12-fold in z); corrected from 1e-12.
         close_rel(
             acceleration_transition_redshift21(cosmo).unwrap(),
-            1e-12,
+            1.000_002_549_901_648e-12,
             1e-6,
             "acceleration transition",
         );
         let cosmo = Cosmology21 {
             h0_km_s_mpc: 67.4,
-            omega_m: 0.3,
+            omega_m: 0.09,
             omega_lambda: 0.7,
-            omega_r: 0.3 * (1.0 - 1e-12),
+            omega_r: 0.09 * (1.0 - 1e-12),
         };
         close_rel(
             matter_radiation_equality_redshift21(cosmo).unwrap(),
-            9.999_408_708_467_243e-13,
+            9.999_717_103_751_861e-13,
             1e-9,
             "matter-radiation equality",
         );

@@ -563,12 +563,16 @@ pub fn a_weighting_db22(freq_hz: f64) -> Option<f64> {
     if !positive22b(freq_hz, 1.0e9) {
         return None;
     }
+    // Log domain: f^4 underflowed to 0 at tiny
+    // frequencies and the correction read -inf/None for
+    // a finite dB value (proof round 12). f2 itself may
+    // underflow harmlessly inside the constant sums.
     let f2 = freq_hz * freq_hz;
-    let numerator = 12_194.0f64.powi(2) * f2 * f2;
-    let denominator = (f2 + 20.6f64.powi(2))
-        * ((f2 + 107.7f64.powi(2)) * (f2 + 737.9f64.powi(2))).sqrt()
-        * (f2 + 12_194.0f64.powi(2));
-    ok22b(20.0 * (numerator / denominator).log10() + 2.00)
+    let log_numerator = 2.0 * 12_194.0f64.log10() + 4.0 * freq_hz.log10();
+    let log_denominator = (f2 + 20.6f64.powi(2)).log10()
+        + 0.5 * ((f2 + 107.7f64.powi(2)).log10() + (f2 + 737.9f64.powi(2)).log10())
+        + (f2 + 12_194.0f64.powi(2)).log10();
+    ok22b(20.0 * (log_numerator - log_denominator) + 2.00)
 }
 
 /// Octave-band edges around a centre frequency:
@@ -800,7 +804,13 @@ pub fn aperture_gain22(area_m2: f64, efficiency: f64, wavelength_m: f64) -> Opti
     {
         return None;
     }
-    ok22b(4.0 * std::f64::consts::PI * area_m2 * efficiency / (wavelength_m * wavelength_m))
+    // Log domain: area*efficiency and lambda^2 both
+    // underflowed at tiny scales, reading 0/0.
+    ok22b(
+        ((4.0 * std::f64::consts::PI).ln() + area_m2.ln() + efficiency.ln()
+            - 2.0 * wavelength_m.ln())
+        .exp(),
+    )
 }
 
 /// Approximate beamwidth of an aperture, degrees:
@@ -834,9 +844,15 @@ pub fn radar_received_power_w22(
     {
         return None;
     }
-    let numerator = tx_power_w * gain_linear * gain_linear * wavelength_m * wavelength_m * rcs_m2;
-    let denominator = (4.0 * std::f64::consts::PI).powi(3) * range_m.powi(4) * loss_linear;
-    ok22b(numerator / denominator)
+    // Log domain: formed powers overflow/underflow long
+    // before the quotient does.
+    ok22b(
+        (tx_power_w.ln() + 2.0 * gain_linear.ln() + 2.0 * wavelength_m.ln() + rcs_m2.ln()
+            - 3.0 * (4.0 * std::f64::consts::PI).ln()
+            - 4.0 * range_m.ln()
+            - loss_linear.ln())
+        .exp(),
+    )
 }
 
 /// Maximum range at which received power equals a minimum
@@ -858,9 +874,16 @@ pub fn radar_max_range_m22(
     {
         return None;
     }
-    let inside = tx_power_w * gain_linear * gain_linear * wavelength_m * wavelength_m * rcs_m2
-        / ((4.0 * std::f64::consts::PI).powi(3) * min_received_w * loss_linear);
-    ok22b(inside.powf(0.25))
+    // Fourth root in log domain: the inside term
+    // overflowed to inf before the root (proof round 12).
+    ok22b(
+        (0.25
+            * (tx_power_w.ln() + 2.0 * gain_linear.ln() + 2.0 * wavelength_m.ln() + rcs_m2.ln()
+                - 3.0 * (4.0 * std::f64::consts::PI).ln()
+                - min_received_w.ln()
+                - loss_linear.ln()))
+        .exp(),
+    )
 }
 
 /// FMCW chirp slope: bandwidth over chirp time, Hz/s.
@@ -1024,7 +1047,7 @@ pub fn first_order_time_to_fraction22(tau_secs: f64, fraction: f64) -> Option<f6
     if !positive22b(tau_secs, 1.0e12) || !finite_in22b(fraction, 0.0, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22b(-tau_secs * (1.0 - fraction).ln())
+    ok22b(-tau_secs * (-fraction).ln_1p())
 }
 
 /// 10-90% rise time of a first-order system: `tau ln 9`.

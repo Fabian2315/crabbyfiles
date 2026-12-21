@@ -1313,7 +1313,7 @@ impl Stopwatch {
     /// Lap-time spread: (fastest, slowest, mean, stdev) in ms.
     /// None with no laps; stdev is population.
     pub fn lap_stats(&self) -> Option<(i64, i64, i64, i64)> {
-        if self.laps.is_empty() || self.laps.iter().any(|l| l.lap_ms < 0) {
+        if self.laps.is_empty() || !self.laps_consistent() {
             return None;
         }
         let times: Vec<f64> = self.laps.iter().map(|l| l.lap_ms as f64).collect();
@@ -1343,7 +1343,7 @@ impl Stopwatch {
     /// Projections build on the banked total, so a forged
     /// progression must not project from invented time
     /// (the pace plan already requires this).
-    fn laps_consistent(&self) -> bool {
+    pub(crate) fn laps_consistent(&self) -> bool {
         let mut prev_total = 0i64;
         for (i, lap) in self.laps.iter().enumerate() {
             if lap.index != i + 1
@@ -1873,8 +1873,11 @@ impl FocusSession {
                     self.focused_ms_total = self.focused_ms_total.saturating_add(focus_ms);
                     self.focused_ms_today = self.focused_ms_today.saturating_add(focus_ms);
                     self.completed_today = self.completed_today.saturating_add(1);
+                    // Only a counted completion mints a
+                    // completed session; skipping advances
+                    // the set without credit (proof 12).
+                    self.completed_total = self.completed_total.saturating_add(1);
                 }
-                self.completed_total = self.completed_total.saturating_add(1);
                 self.completed_in_set = self.completed_in_set.saturating_add(1);
                 if self.completed_in_set >= self.cycles_before_long.max(1) {
                     self.completed_in_set = 0;
@@ -1953,10 +1956,20 @@ impl FocusSession {
                         .clamp(0, self.phase_duration_ms());
                     None
                 }
-                _ => {
+                Some(_) => {
                     let finished = self.phase;
                     self.advance(finished, true, finished_local_day);
                     Some(finished)
+                }
+                None => {
+                    // Running with no end instant is
+                    // inconsistent state, not a phase that
+                    // finished while closed: restore Idle
+                    // with no credit (proof round 12).
+                    self.state = TimerState::Idle;
+                    self.ends_at_ms = None;
+                    self.remaining_when_paused_ms = self.phase_duration_ms();
+                    None
                 }
             },
             TimerState::Paused => {
@@ -2987,7 +3000,9 @@ pub struct LapInsights {
 
 impl Stopwatch {
     pub fn lap_insights(&self) -> Option<LapInsights> {
-        if self.laps.is_empty() {
+        // Forged/inconsistent laps (including zero laps,
+        // which lap() can never record) get no insights.
+        if self.laps.is_empty() || !self.laps_consistent() {
             return None;
         }
         let mut sorted: Vec<i64> = self.laps.iter().map(|l| l.lap_ms).collect();
@@ -3032,6 +3047,9 @@ impl Stopwatch {
 
     /// Lap indices fastest-first (ties keep lap order).
     pub fn lap_rankings(&self) -> Vec<usize> {
+        if !self.laps_consistent() {
+            return Vec::new();
+        }
         let mut laps: Vec<&Lap> = self.laps.iter().collect();
         laps.sort_by_key(|l| (l.lap_ms, l.index));
         laps.iter().map(|l| l.index).collect()
@@ -3168,19 +3186,32 @@ pub fn alarm_collisions(
     let within = within_secs.clamp(0, 3600);
     let horizon = now_unix.saturating_add(window);
     // Filter before the cap: disabled/invalid-time alarms
-    // never trigger, so taking 512 raw alarms first let a
-    // prefix of them hide every real collision behind it.
-    let mut occurrences: Vec<(i64, u64)> = alarms
+    // never trigger, and snoozed alarms may contribute no
+    // in-window occurrence, so taking 512 raw alarms first
+    // let a prefix of them hide every real collision
+    // behind it (proof rounds 8 and 12). The cap counts
+    // alarms that actually contribute in-window
+    // occurrences; total scanning stays bounded.
+    let mut occurrences: Vec<(i64, u64)> = Vec::new();
+    let mut contributing = 0usize;
+    for alarm in alarms
         .iter()
         .filter(|a| a.enabled && a.is_valid_time())
-        .take(512)
-        .flat_map(|a| {
-            a.upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)
-                .into_iter()
-                .filter(move |t| *t <= horizon)
-                .map(move |t| (t, a.id))
-        })
-        .collect();
+        .take(4096)
+    {
+        if contributing >= 512 {
+            break;
+        }
+        let in_window: Vec<i64> = alarm
+            .upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)
+            .into_iter()
+            .filter(|t| *t <= horizon)
+            .collect();
+        if !in_window.is_empty() {
+            contributing += 1;
+            occurrences.extend(in_window.into_iter().map(|t| (t, alarm.id)));
+        }
+    }
     occurrences.sort_unstable();
     occurrences
         .windows(2)
@@ -3235,7 +3266,11 @@ impl IntervalProgram {
                         label.chars().take(80).collect()
                     }
                 },
-                duration_ms: s.duration_ms,
+                // Cap segment length (366 days, the store's
+                // timer cap) so totals/boundaries cannot
+                // saturate into a plausible timeline whose
+                // later segments are unreachable (proof 12).
+                duration_ms: s.duration_ms.min(366 * 24 * 3600 * 1000),
             })
             .collect();
         Self { segments }
@@ -3244,6 +3279,11 @@ impl IntervalProgram {
     /// Work/rest rounds with no rest after the final round
     /// (Tabata-style). Rounds clamp to 1..=32.
     pub fn rounds(rounds: u32, work_ms: i64, rest_ms: i64) -> Self {
+        if work_ms <= 0 {
+            // Rests exist only between kept work segments:
+            // a rest-only program is not a program.
+            return Self::default();
+        }
         let rounds = rounds.clamp(1, 32);
         let mut segments = Vec::new();
         for round in 1..=rounds {

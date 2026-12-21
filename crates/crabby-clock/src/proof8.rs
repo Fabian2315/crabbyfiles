@@ -795,7 +795,7 @@ mod tests {
         // loader's skew allowance): loaded remaining exceeded
         // duration, so the next save was refused.
         let text = format!(
-            "crabby-clock-store 5\nseen {}\ntimer 1 60000 running 60000 {} 1 0 Tea\n",
+            "crabby-clock-store 5\nseen {}\nprefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\ntimer 1 60000 running 60000 {} 1 0 Tea\n",
             now_ms / 1000,
             now_ms + 60_000 + 12 * 3_600_000
         );
@@ -805,7 +805,7 @@ mod tests {
         assert!(deserialize_store(&text2, now_ms).is_ok());
         // Focus phase likewise.
         let text = format!(
-            "crabby-clock-store 5\nseen {}\nfocus 25 5 15 4 focus 0 0 0 running 1500000 {} 0 0 20454\n",
+            "crabby-clock-store 5\nseen {}\nprefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\nfocus 25 5 15 4 focus 0 0 0 running 1500000 {} 0 0 20454\n",
             now_ms / 1000,
             now_ms + 1_500_000 + 12 * 3_600_000
         );
