@@ -292,7 +292,10 @@ fn token_set(entry: &Entry) -> HashSet<String> {
     entry
         .text
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2)
+        // Cap token bytes before lowercasing: one giant
+        // token is not a word and must not be copied
+        // whole into the similarity set.
+        .filter(|t| (2..=64).contains(&t.len()))
         .take(MAX_SIMILARITY_TOKENS)
         .map(|t| t.to_ascii_lowercase())
         .collect()

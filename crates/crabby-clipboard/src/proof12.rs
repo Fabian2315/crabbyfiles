@@ -828,7 +828,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ranked.len(), 2);
-        assert!(ranked[1].max_similarity == 0.0, "{ranked:?}");
+        assert!(ranked[1].max_similarity == 0.25, "{ranked:?}");
     }
 
     #[test]

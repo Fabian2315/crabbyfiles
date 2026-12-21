@@ -557,6 +557,16 @@ pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
     }
     let mut out = String::new();
     for item in items {
+        // Length first: no sensitivity scan/oracle for
+        // an item too large to package, and the total
+        // output stays inside the interchange cap.
+        if item.len() > MAX_INTERCHANGE_BYTES
+            || out.len().saturating_add(item.len()) > MAX_INTERCHANGE_BYTES
+        {
+            return Err(format!(
+                "uri-list exceeds the {MAX_INTERCHANGE_BYTES}-byte limit"
+            ));
+        }
         if looks_sensitive(item) {
             return Err("refused: sensitive-looking item is never packaged as a uri-list".into());
         }
@@ -590,12 +600,20 @@ pub struct GnomeCopiedFiles {
 }
 
 pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, String> {
+    // Length first, and the error never echoes the
+    // header line (it may be a secret pasted whole).
+    if payload.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            payload.len()
+        ));
+    }
     let mut lines = payload.lines();
     let first = lines.next().unwrap_or("").trim();
     let action = match first {
         "copy" => FileDropAction::Copy,
         "cut" => FileDropAction::Cut,
-        _ => return Err(format!("expected copy/cut header, found {first:?}")),
+        _ => return Err("expected copy/cut header".into()),
     };
     let rest: Vec<&str> = lines.collect();
     let uris = parse_uri_list(&rest.join("\n"))?;
@@ -605,6 +623,12 @@ pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, Strin
 /// Parse a uri-list held in one entry. Effective-sensitive
 /// entries are refused before parsing.
 pub fn uri_list_for_entry(entry: &Entry) -> Result<UriList, String> {
+    if entry.text.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not parsed as uri-lists".into());
     }

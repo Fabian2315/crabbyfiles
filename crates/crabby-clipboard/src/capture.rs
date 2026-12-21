@@ -97,8 +97,11 @@ impl CaptureConfig {
         if self.max_per_minute == 0 || self.max_per_minute > 10_000 {
             return Err("max_per_minute must be within 1..=10000".into());
         }
-        if self.max_bytes == 0 || self.max_bytes > 16 * 1024 * 1024 {
-            return Err("max_bytes must be within 1..=16MiB".into());
+        // Accepted payloads must be storable: a cap past
+        // the model entry cap reports Accepted for
+        // entries that can never land.
+        if self.max_bytes == 0 || self.max_bytes > MAX_ENTRY_BYTES {
+            return Err(format!("max_bytes must be within 1..={MAX_ENTRY_BYTES}"));
         }
         for rules in [&self.ignore_apps, &self.ignore_prefixes] {
             if rules.len() > MAX_CAPTURE_RULES {

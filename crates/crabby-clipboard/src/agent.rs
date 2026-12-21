@@ -3268,15 +3268,26 @@ impl AgentApi {
         })
     }
 
+    /// The audit trail is read-gated like every other
+    /// read: a no-read caller must not learn reveal /
+    /// delete / clear timing and entry ids from it.
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 
     /// How many oldest audit entries were dropped to keep
     /// the trail within `MAX_AUDIT_ENTRIES`. Non-zero means
     /// the exported trail is incomplete at its head.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 }
 
