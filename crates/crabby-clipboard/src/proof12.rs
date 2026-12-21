@@ -712,4 +712,134 @@ mod tests {
             "{actions:?}"
         );
     }
+
+    #[test]
+    fn proof12_gnome_header_error_redacted() {
+        // The error must not echo the first line (it may
+        // be a secret), and an oversize payload is
+        // refused from length alone.
+        let err =
+            crate::interchange::parse_gnome_copied_files("password: hunter2xyz\nfile:///tmp/a")
+                .unwrap_err();
+        assert!(!err.contains("hunter2xyz"), "{err}");
+        let big = format!("copy\n{}", "x".repeat(5_000_000));
+        let err = crate::interchange::parse_gnome_copied_files(&big).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn proof12_interchange_length_before_scan() {
+        let big = format!("password: {}", "x".repeat(5_000_000));
+        let err = crate::interchange::build_uri_list(&[&big]).unwrap_err();
+        assert!(!err.contains("sensitive"), "{err}");
+        let err = crate::interchange::uri_list_for_entry(&entry(1, &big)).unwrap_err();
+        assert!(!err.contains("sensitive"), "{err}");
+    }
+
+    #[test]
+    fn proof12_agent_audit_gated_by_read_permission() {
+        let mut api = crate::agent::AgentApi::new(
+            crate::model::History::new(10),
+            crate::agent::AgentPermissions {
+                can_read: false,
+                can_read_sensitive: false,
+                can_control: false,
+                require_confirmation: false,
+            },
+        );
+        let _ = api.get(1, 1_000);
+        assert!(api.audit().is_empty(), "{:?}", api.audit());
+        assert_eq!(api.audit_dropped(), 0);
+    }
+
+    #[test]
+    fn proof12_schedule_over_cap_refused_not_truncated() {
+        // compare/next-prune have no truncation channel:
+        // over-cap histories refuse whole instead of
+        // silently planning from a prefix.
+        let mut history = crate::model::History::new(100_000);
+        for id in 0..10_001u64 {
+            history.entries.push(entry(id, &format!("note {id}")));
+        }
+        let policy = crate::schedule::SchedulePolicy::default();
+        assert!(crate::schedule::compare_schedules(&history, &policy, &policy, 2_000, 30).is_err());
+        assert!(crate::schedule::next_prune_instants(&history, &policy, 2_000, 4).is_err());
+    }
+
+    #[test]
+    fn proof12_capture_max_bytes_capped_at_entry_cap() {
+        // A capture config accepting payloads the model
+        // would reject reports Accepted for entries that
+        // can never land.
+        let config = crate::capture::CaptureConfig {
+            max_bytes: crate::model::MAX_ENTRY_BYTES + 1,
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn proof12_announce_spoken_checks_spoken_prefix_only() {
+        // A secret far past the spoken truncation point
+        // is never spoken; the benign spoken prefix must
+        // not collapse to the generic label (and the
+        // detector must not scan the whole caller string).
+        let title = format!("Release notes {} password: hunter2xyz", " ".repeat(100_000));
+        let rendered = crate::announce::render_event(
+            &crate::announce::AnnounceEvent::WindowFocused { title },
+            crate::announce::Verbosity::Standard,
+            1,
+        );
+        assert!(rendered.contains("Release"), "{rendered}");
+        assert!(!rendered.contains("hunter2xyz"), "{rendered}");
+        // A secret inside the spoken prefix still
+        // collapses whole.
+        let rendered = crate::announce::render_event(
+            &crate::announce::AnnounceEvent::WindowFocused {
+                title: "password: hunter2xyz".into(),
+            },
+            crate::announce::Verbosity::Standard,
+            1,
+        );
+        assert!(!rendered.contains("hunter2xyz"), "{rendered}");
+        assert!(!rendered.contains("password"), "{rendered}");
+    }
+
+    #[test]
+    fn proof12_frecency_huge_token_not_similarity() {
+        // One giant shared token must not be lowercased
+        // whole into the similarity set, nor make two
+        // otherwise-unrelated entries near-duplicates.
+        let huge = "a".repeat(100_000);
+        let mut history = crate::model::History::new(10);
+        history
+            .entries
+            .push(entry(1, &format!("alpha beta {huge}")));
+        history
+            .entries
+            .push(entry(2, &format!("gamma delta {huge}")));
+        let ranked = crate::frecency::rank_diverse(
+            &history,
+            &crate::frecency::FrecencyWeights::balanced(),
+            2_000,
+            2,
+            2,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert!(ranked[1].max_similarity == 0.0, "{ranked:?}");
+    }
+
+    #[test]
+    fn proof12_sanitize_spoken_bounded_scan() {
+        // Whitespace/control floods must not be scanned
+        // whole to reach the spoken text.
+        let flood = format!("{}hello", " ".repeat(1_000_000));
+        assert_eq!(crate::announce::sanitize_spoken(&flood, 60), "");
+        assert_eq!(
+            crate::announce::sanitize_spoken("  hello   world  ", 60),
+            "hello world"
+        );
+    }
 }
