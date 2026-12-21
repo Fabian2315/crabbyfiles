@@ -94,10 +94,14 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
     // Parse wide and clamp: some drivers report >100 while
     // calibrating, and a negative or non-numeric value is no
     // readout at all rather than a wrapped percentage.
-    let raw: i64 = capacity.trim().parse().ok()?;
-    if raw < 0 {
+    let cap = capacity.trim();
+    if cap.is_empty()
+        || !cap.bytes().all(|b| b.is_ascii_digit())
+        || (cap.len() > 1 && cap.starts_with('0'))
+    {
         return None;
     }
+    let raw: i64 = cap.parse().ok()?;
     let percent = raw.min(100) as u8;
     let status = status.trim();
     Some(Battery {
@@ -130,9 +134,21 @@ pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
 
 /// /sys/class/backlight/*/actual_brightness over max_brightness.
 pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
-    let a: f64 = actual.trim().parse().ok()?;
-    let m: f64 = max.trim().parse().ok()?;
-    if !a.is_finite() || !m.is_finite() || m <= 0.0 || a < 0.0 {
+    // sysfs integers in canonical decimal only: float /
+    // scientific / signed spellings are not brightness values.
+    let canonical = |v: &str| -> Option<f64> {
+        let v = v.trim();
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
+    let a = canonical(actual)?;
+    let m = canonical(max)?;
+    if m <= 0.0 {
         return None;
     }
     Some(((a / m) * 100.0).round().clamp(0.0, 100.0) as u8)
@@ -140,28 +156,43 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
 
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
 pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
-    let mut it = s.split_whitespace();
-    let values: (f32, f32, f32) = (
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-    );
-    // "nan"/"inf"/negative load averages parse as floats but are
-    // not readouts; refuse them instead of displaying nonsense.
-    if [values.0, values.1, values.2]
-        .iter()
-        .all(|v| v.is_finite() && *v >= 0.0)
-    {
-        Some(values)
-    } else {
-        None
+    // Exact /proc shape: three plain decimals, running/total,
+    // last pid. Trailing junk, exponents and signed spellings
+    // are not a loadavg readout.
+    let fields: Vec<&str> = s.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
     }
+    let plain = |v: &str| -> Option<f32> {
+        let (whole, frac) = v.split_once('.')?;
+        if whole.is_empty()
+            || frac.is_empty()
+            || frac.len() > 6
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+        {
+            return None;
+        }
+        let value: f32 = v.parse().ok()?;
+        (value.is_finite() && value <= 100_000.0).then_some(value)
+    };
+    let canonical = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+    };
+    let (running, total) = fields[3].split_once('/')?;
+    if !canonical(running) || !canonical(total) || !canonical(fields[4]) {
+        return None;
+    }
+    Some((plain(fields[0])?, plain(fields[1])?, plain(fields[2])?))
 }
 
 /// rfkill state file: 0 = unblocked, 1 = soft-blocked,
 /// 2 = hard-blocked.
 pub fn parse_rfkill_state(s: &str) -> Option<bool> {
-    match s.trim() {
+    match s.strip_suffix('\n').unwrap_or(s) {
         "0" => Some(false),
         "1" | "2" => Some(true),
         _ => None,
@@ -573,5 +604,34 @@ mod proof7_tests {
         assert!(!state.airplane);
         assert!(state.wifi, "saved radio state destroyed by seeding");
         assert_eq!(state.saved_radios(), None);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_probe_canonical_sysfs_numbers() {
+        assert!(parse_battery("+50", "Charging", "BAT0").is_none());
+        assert!(parse_battery("050", "Charging", "BAT0").is_none());
+        assert_eq!(parse_brightness("750", "1000"), Some(75));
+        assert_eq!(parse_brightness("+750", "1000"), None);
+        assert_eq!(parse_brightness("7.5e2", "1000"), None);
+        assert_eq!(parse_brightness("750.0", "1000"), None);
+        assert_eq!(parse_rfkill_state("01"), None);
+        assert_eq!(parse_rfkill_state("+1"), None);
+        assert_eq!(parse_rfkill_state("1\n"), Some(true));
+    }
+    #[test]
+    fn proof10_loadavg_exact_shape() {
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 2/123 4567"),
+            Some((0.52, 0.58, 0.59))
+        );
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4567 junk"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59"), None);
+        assert_eq!(parse_loadavg("5.2e-1 0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("+0.52 0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 +4567"), None);
     }
 }

@@ -361,7 +361,7 @@ impl GreeterPrefs {
         // remembered choice just because the first line for
         // the key was oversize or garbled.
         let mut seen: Vec<&str> = Vec::new();
-        for line in lines.take(64) {
+        for line in lines {
             let parts: Vec<&str> = line.split('\t').collect();
             let Some(key) = parts.first().copied() else {
                 continue;
@@ -369,7 +369,12 @@ impl GreeterPrefs {
             if seen.contains(&key) {
                 continue;
             }
-            seen.push(key);
+            // Only known keys claim a slot: a junk prefix must
+            // not crowd out (or quadratically slow) real rows
+            // in the byte-bounded file.
+            if matches!(key, "user" | "session" | "locale" | "keyboard" | "a11y") {
+                seen.push(key);
+            }
             match key {
                 "user" if parts.len() == 2 => prefs.last_user = clean_value(parts[1]),
                 "session" if parts.len() == 2 => prefs.last_session = clean_value(parts[1]),
@@ -757,5 +762,22 @@ mod proof4_tests {
             GreeterPrefs::default()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_greeter_prefs_junk_prefix_cannot_crowd_out() {
+        let mut text = String::from("crabby-greeter\t1\n");
+        for i in 0..500 {
+            text.push_str(&format!("junk{i}\tx\n"));
+        }
+        text.push_str("user\talice\n");
+        assert_eq!(
+            GreeterPrefs::deserialize(&text).last_user.as_deref(),
+            Some("alice")
+        );
     }
 }

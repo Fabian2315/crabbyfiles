@@ -128,9 +128,19 @@ pub fn classify(
 }
 
 pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
+    // Canonical DRM mode spelling, plausible extents only.
     let first = s.lines().next()?.trim();
     let (w, h) = first.split_once('x')?;
-    Some((w.parse().ok()?, h.parse().ok()?))
+    let canonical = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok().filter(|n| (1..=16_384).contains(n))
+    };
+    Some((canonical(w)?, canonical(h)?))
 }
 
 const COMPOSITORS: &[&str] = &[
@@ -293,5 +303,20 @@ mod tests {
                 || probe.control_path().contains("not wired yet")
         );
         assert!(!probe.summary().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_mode_canonical() {
+        assert_eq!(parse_mode("1920x1080\n1280x720\n"), Some((1920, 1080)));
+        assert_eq!(parse_mode("+1920x1080"), None);
+        assert_eq!(parse_mode("01920x1080"), None);
+        assert_eq!(parse_mode("1920x01080"), None);
+        assert_eq!(parse_mode("0x1080"), None);
+        assert_eq!(parse_mode("1920x0"), None);
+        assert_eq!(parse_mode("99999x99999"), None);
     }
 }

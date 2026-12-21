@@ -716,20 +716,32 @@ pub fn xkb_args(code: &str) -> Option<Vec<String>> {
 
 /// Layout from `setxkbmap -query` output (`layout:     us`).
 pub fn parse_xkb_query(output: &str) -> Option<String> {
-    for line in output.lines().take(64) {
-        if let Some(rest) = line.trim().strip_prefix("layout:") {
-            let layout = rest.trim().split(',').next().unwrap_or("").trim();
-            if !layout.is_empty()
-                && layout.len() <= 32
-                && layout
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
-                return Some(layout.to_string());
-            }
-        }
+    // Exactly one layout line with a single value: duplicates
+    // and multi-layout lists are ambiguous, and a junk prefix
+    // must not crowd the line out of a small cap.
+    if output.len() > 16_384 {
+        return None;
     }
-    None
+    let mut found: Option<String> = None;
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("layout:") else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let layout = rest.trim();
+        if layout.is_empty()
+            || layout.len() > 32
+            || !layout
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        found = Some(layout.to_string());
+    }
+    found
 }
 
 /// Verify `setxkbmap -query` output actually shows the
@@ -1237,5 +1249,24 @@ mod proof9_tests {
             resolve_program(&["/lib64/ld-linux-x86-64.so.2".into(), "/tmp/evil".into()]).is_err()
         );
         assert!(resolve_program(&["ld.so".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_xkb_query_unambiguous() {
+        assert_eq!(parse_xkb_query("layout:     de\n").as_deref(), Some("de"));
+        // Duplicate layout lines: first-wins is a guess.
+        assert_eq!(parse_xkb_query("layout: us\nlayout: de\n"), None);
+        // Multi-layout list is not a single active layout.
+        assert_eq!(parse_xkb_query("layout: us,de\n"), None);
+        // Trailing junk after the value.
+        assert_eq!(parse_xkb_query("layout: us extra\n"), None);
+        // Junk prefix must not crowd out the layout line.
+        let mut text = "junk\n".repeat(500);
+        text.push_str("layout: fr\n");
+        assert_eq!(parse_xkb_query(&text).as_deref(), Some("fr"));
     }
 }

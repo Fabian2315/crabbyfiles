@@ -352,6 +352,28 @@ impl LockPrefs {
         // a junk-line prefix must not block a later stricter
         // valid value (shorter idle, hide-all privacy).
         let mut seen: Vec<&str> = Vec::new();
+        // Canonical decimal only (what serialize writes):
+        // signed/leading-zero spellings must not weaken policy.
+        let canonical_u32 = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse().ok()
+        };
+        let canonical_i64 = |v: &str| -> Option<i64> {
+            let digits = v.strip_prefix('-').unwrap_or(v);
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || (digits.len() > 1 && digits.starts_with('0'))
+                || v == "-0"
+            {
+                return None;
+            }
+            v.parse().ok()
+        };
         for line in lines {
             let parts: Vec<&str> = line.split('\t').collect();
             let Some(key) = parts.first().copied() else {
@@ -365,7 +387,7 @@ impl LockPrefs {
                     if parts[1] == "never" {
                         prefs.policy.idle_minutes = None;
                         seen.push(key);
-                    } else if let Ok(m) = parts[1].parse::<u32>() {
+                    } else if let Some(m) = canonical_u32(parts[1]) {
                         prefs.policy.idle_minutes = Some(m.clamp(1, 480));
                         seen.push(key);
                     }
@@ -384,7 +406,7 @@ impl LockPrefs {
                     }
                 }
                 "grace" if parts.len() == 2 => {
-                    if let Ok(g) = parts[1].parse::<i64>() {
+                    if let Some(g) = canonical_i64(parts[1]) {
                         prefs.policy.grace_secs = g.clamp(0, 300);
                         seen.push(key);
                     }
@@ -1150,5 +1172,24 @@ mod proof7_tests {
         let mut t = IdleTracker::new(1_000);
         assert!(t.inhibit("film", "film", 1_000_000, 3600));
         assert_eq!(t.decide(&policy(), 2_000), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_lock_prefs_canonical_numbers_only() {
+        // Signed / leading-zero spellings are not what serialize
+        // writes; they must not weaken idle/grace.
+        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t+480\ngrace\t+300\n");
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t0480\ngrace\t0300\n");
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t30\ngrace\t10\n");
+        assert_eq!(p.policy.idle_minutes, Some(30));
+        assert_eq!(p.policy.grace_secs, 10);
     }
 }

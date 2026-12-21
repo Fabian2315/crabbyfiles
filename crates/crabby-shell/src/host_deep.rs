@@ -1034,6 +1034,12 @@ pub fn ipp_parse_response(buf: &[u8]) -> Result<IppResponse, String> {
     if buf.len() < 9 || buf.len() > 1024 * 1024 {
         return Err("ipp parse refused: response size outside caps".into());
     }
+    // Exact framing: known IPP version, operation group first,
+    // known delimiter/value tags, end-of-attributes as the very
+    // last byte. Anything else is not a response we can count.
+    if !matches!((buf[0], buf[1]), (1, 0) | (1, 1) | (2, 0) | (2, 1) | (2, 2)) {
+        return Err("ipp parse refused: unknown version".into());
+    }
     let mut resp = IppResponse {
         status: u16::from_be_bytes([buf[2], buf[3]]),
         request_id: i32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -1041,14 +1047,27 @@ pub fn ipp_parse_response(buf: &[u8]) -> Result<IppResponse, String> {
     };
     let mut at = 8usize;
     let mut group = 0u8;
+    let mut seen_attr_in_group = false;
+    let mut saw_end = false;
     while at < buf.len() {
         let tag = buf[at];
         at += 1;
         if tag == 0x03 {
-            break; // end-of-attributes
+            if at != buf.len() {
+                return Err("ipp parse refused: trailing bytes after end tag".into());
+            }
+            saw_end = true;
+            break;
         }
         if tag < 0x10 {
+            if !matches!(tag, 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09) {
+                return Err("ipp parse refused: unknown delimiter tag".into());
+            }
+            if group == 0 && tag != 0x01 {
+                return Err("ipp parse refused: first group is not operation".into());
+            }
             group = tag;
+            seen_attr_in_group = false;
             match tag {
                 0x04 => resp.printer_groups += 1,
                 0x02 => resp.job_groups += 1,
@@ -1056,7 +1075,9 @@ pub fn ipp_parse_response(buf: &[u8]) -> Result<IppResponse, String> {
             }
             continue;
         }
-        // value-tag, name-length, name, value-length, value
+        if group == 0 {
+            return Err("ipp parse refused: attribute before any group".into());
+        }
         if at + 2 > buf.len() {
             return Err("ipp parse refused: truncated attribute".into());
         }
@@ -1065,7 +1086,14 @@ pub fn ipp_parse_response(buf: &[u8]) -> Result<IppResponse, String> {
         if at + name_len + 2 > buf.len() {
             return Err("ipp parse refused: truncated name".into());
         }
-        let name = std::str::from_utf8(&buf[at..at + name_len]).unwrap_or("");
+        let name = std::str::from_utf8(&buf[at..at + name_len])
+            .map_err(|_| "ipp parse refused: non-UTF8 attribute name".to_string())?;
+        if name_len > 0 && !name.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
+            return Err("ipp parse refused: malformed attribute name".into());
+        }
+        if name_len == 0 && !seen_attr_in_group {
+            return Err("ipp parse refused: continuation with no preceding attribute".into());
+        }
         at += name_len;
         let value_len = u16::from_be_bytes([buf[at], buf[at + 1]]) as usize;
         at += 2;
@@ -1074,16 +1102,27 @@ pub fn ipp_parse_response(buf: &[u8]) -> Result<IppResponse, String> {
         }
         if name_len > 0 {
             resp.attribute_count += 1;
-            if group == 0x04 && name == "printer-state" && tag == 0x23 && value_len == 4 {
-                resp.printer_state = Some(i32::from_be_bytes([
-                    buf[at],
-                    buf[at + 1],
-                    buf[at + 2],
-                    buf[at + 3],
-                ]));
+            if resp.attribute_count > 10_000 {
+                return Err("ipp parse refused: too many attributes".into());
+            }
+            seen_attr_in_group = true;
+            if group == 0x04 && name == "printer-state" {
+                // Wrong tag/length/range or a duplicate is
+                // ambiguous, never "absent" or last-wins.
+                if resp.printer_state.is_some() || tag != 0x23 || value_len != 4 {
+                    return Err("ipp parse refused: ambiguous printer-state".into());
+                }
+                let state = i32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+                if !(3..=5).contains(&state) {
+                    return Err("ipp parse refused: printer-state out of range".into());
+                }
+                resp.printer_state = Some(state);
             }
         }
         at += value_len;
+    }
+    if !saw_end {
+        return Err("ipp parse refused: missing end-of-attributes tag".into());
     }
     Ok(resp)
 }
@@ -1184,17 +1223,29 @@ pub struct WasmModuleInfo {
 fn read_leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
     let mut result: u64 = 0;
     let mut shift = 0;
+    let mut bytes = 0usize;
     loop {
         let byte = *buf.get(*at)?;
         *at += 1;
+        bytes += 1;
+        if bytes > 5 || (bytes == 5 && byte > 0x0f) {
+            return None;
+        }
         result |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             break;
         }
         shift += 7;
-        if shift > 35 {
-            return None;
-        }
+    }
+    // Canonical (minimal) encoding only: a padded LEB is a
+    // second spelling of the same size/count.
+    let minimal = if result == 0 {
+        1
+    } else {
+        (64 - result.leading_zeros() as usize).div_ceil(7)
+    };
+    if bytes != minimal {
+        return None;
     }
     u32::try_from(result).ok()
 }
@@ -1237,17 +1288,45 @@ pub fn wasm_validate(bytes: &[u8]) -> Result<WasmModuleInfo, String> {
         if id == 0 {
             info.custom_sections += 1;
         } else {
-            if id < last_ordered {
-                return Err("wasm refused: sections out of order".into());
+            // Strictly increasing: a duplicate non-custom
+            // section is two definitions, not one.
+            if id <= last_ordered {
+                return Err("wasm refused: duplicate or out-of-order section".into());
             }
             last_ordered = id;
             if id == 3 || id == 5 {
+                let end = at + size;
                 let mut inner = at;
-                let count = read_leb_u32(bytes, &mut inner);
+                let count = read_leb_u32(&bytes[..end], &mut inner)
+                    .ok_or("wasm refused: truncated section count")?;
+                // Entries must fit exactly inside the section:
+                // a count claiming more than the section holds
+                // (or trailing junk) is not a valid module.
+                for _ in 0..count {
+                    if id == 3 {
+                        read_leb_u32(&bytes[..end], &mut inner)
+                            .ok_or("wasm refused: function entry overruns section")?;
+                    } else {
+                        let flags = read_leb_u32(&bytes[..end], &mut inner)
+                            .ok_or("wasm refused: memory entry overruns section")?;
+                        if flags > 1 {
+                            return Err("wasm refused: bad memory limits flags".into());
+                        }
+                        read_leb_u32(&bytes[..end], &mut inner)
+                            .ok_or("wasm refused: memory entry overruns section")?;
+                        if flags == 1 {
+                            read_leb_u32(&bytes[..end], &mut inner)
+                                .ok_or("wasm refused: memory entry overruns section")?;
+                        }
+                    }
+                }
+                if inner != end {
+                    return Err("wasm refused: trailing bytes in section".into());
+                }
                 if id == 3 {
-                    info.function_section_entries = count;
+                    info.function_section_entries = Some(count);
                 } else {
-                    info.memory_section_entries = count;
+                    info.memory_section_entries = Some(count);
                 }
             }
         }
@@ -1299,8 +1378,10 @@ pub fn gate_call(
     fuel_cost: u64,
     memory_pages: u32,
 ) -> (&'static str, &'static str) {
-    state.calls += 1;
-    let decision = if capability == "credentials" {
+    // Credentials under any spelling (case/padding/singular)
+    // are never grantable, even if declared and granted.
+    let normalized = capability.trim().to_ascii_lowercase();
+    let decision = if normalized == "credentials" || normalized == "credential" {
         ("denied", "credentials never grantable")
     } else if revoked.iter().any(|c| c == capability) {
         ("denied", "revoked; revocation enforced in gate")
@@ -1308,20 +1389,27 @@ pub fn gate_call(
         ("denied", "not declared")
     } else if !granted.iter().any(|c| c == capability) {
         ("denied", "not granted")
-    } else if state.calls > limits.call_cap {
+    } else if state.calls >= limits.call_cap {
         ("denied", "call cap exceeded")
     } else if memory_pages > limits.memory_page_cap {
         ("denied", "memory page cap exceeded")
-    } else if state.fuel_used.saturating_add(fuel_cost) > limits.fuel_cap {
+    } else if state
+        .fuel_used
+        .checked_add(fuel_cost)
+        .is_none_or(|total| total > limits.fuel_cap)
+    {
         ("denied", "fuel cap exceeded")
     } else {
         state.fuel_used += fuel_cost;
         ("allowed", "declared+granted+within caps")
     };
+    // Forged/saturated counters must not panic or wrap into
+    // fresh allowance.
+    state.calls = state.calls.saturating_add(1);
     if decision.0 == "allowed" {
-        state.allowed += 1;
+        state.allowed = state.allowed.saturating_add(1);
     } else {
-        state.denied += 1;
+        state.denied = state.denied.saturating_add(1);
     }
     decision
 }
@@ -2207,5 +2295,153 @@ mod tests {
         ] {
             assert!(agent_assess3(op).is_none(), "{op} must not assess");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    fn ipp_attr(out: &mut Vec<u8>, tag: u8, name: &[u8], value: &[u8]) {
+        out.push(tag);
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value);
+    }
+    fn ipp_base() -> Vec<u8> {
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&42i32.to_be_bytes());
+        out.push(0x01);
+        ipp_attr(&mut out, 0x47, b"attributes-charset", b"utf-8");
+        out.push(0x04);
+        ipp_attr(&mut out, 0x23, b"printer-state", &3i32.to_be_bytes());
+        out.push(0x03);
+        out
+    }
+
+    #[test]
+    fn proof10_ipp_framing_exact() {
+        assert!(ipp_parse_response(&ipp_base()).is_ok());
+        let mut bad_version = ipp_base();
+        bad_version[0] = 9;
+        bad_version[1] = 9;
+        assert!(ipp_parse_response(&bad_version).is_err(), "bad version");
+        let mut no_end = ipp_base();
+        no_end.pop();
+        assert!(ipp_parse_response(&no_end).is_err(), "missing end tag");
+        let mut trailing = ipp_base();
+        trailing.extend_from_slice(b"junk");
+        assert!(ipp_parse_response(&trailing).is_err(), "trailing bytes");
+        // Attribute before any delimiter group.
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&1i32.to_be_bytes());
+        ipp_attr(&mut out, 0x47, b"attributes-charset", b"utf-8");
+        out.push(0x03);
+        assert!(ipp_parse_response(&out).is_err(), "attr before group");
+        // Unknown delimiter tag.
+        let mut out = ipp_base();
+        let pos = out.iter().position(|b| *b == 0x04).unwrap();
+        out[pos] = 0x0f;
+        assert!(ipp_parse_response(&out).is_err(), "unknown delimiter");
+    }
+
+    #[test]
+    fn proof10_ipp_printer_state_unambiguous() {
+        // Duplicate printer-state (idle then stopped) must not last-win.
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.push(0x01);
+        out.push(0x04);
+        ipp_attr(&mut out, 0x23, b"printer-state", &3i32.to_be_bytes());
+        ipp_attr(&mut out, 0x23, b"printer-state", &5i32.to_be_bytes());
+        out.push(0x03);
+        assert!(ipp_parse_response(&out).is_err(), "duplicate state");
+        // Out-of-range enum value.
+        let mut out = ipp_base();
+        let n = out.len();
+        out[n - 5..n - 1].copy_from_slice(&99i32.to_be_bytes());
+        assert!(ipp_parse_response(&out).is_err(), "state 99");
+        // Wrong value tag / length for printer-state is not "absent".
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.push(0x01);
+        out.push(0x04);
+        ipp_attr(&mut out, 0x42, b"printer-state", b"idle");
+        out.push(0x03);
+        assert!(ipp_parse_response(&out).is_err(), "state as name");
+        // Non-UTF8 attribute name must not silently become "".
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.push(0x01);
+        ipp_attr(&mut out, 0x47, b"\xff\xfe", b"utf-8");
+        out.push(0x03);
+        assert!(ipp_parse_response(&out).is_err(), "non-utf8 name");
+        // Continuation value (empty name) with no preceding attribute.
+        let mut out = vec![1, 1, 0, 0];
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.push(0x01);
+        ipp_attr(&mut out, 0x47, b"", b"utf-8");
+        out.push(0x03);
+        assert!(ipp_parse_response(&out).is_err(), "orphan continuation");
+    }
+
+    #[test]
+    fn proof10_wasm_sections_exact() {
+        let head = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Duplicate non-custom (type) section.
+        let mut m = head.to_vec();
+        m.extend_from_slice(&[0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        m.extend_from_slice(&[0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        assert!(wasm_validate(&m).is_err(), "duplicate type section");
+        // Empty function section: count missing, must not read past end.
+        let mut m = head.to_vec();
+        m.extend_from_slice(&[0x03, 0x00]);
+        assert!(wasm_validate(&m).is_err(), "empty function section");
+        // Function count claiming more entries than section holds.
+        let mut m = head.to_vec();
+        m.extend_from_slice(&[0x03, 0x02, 0x05, 0x00]);
+        assert!(wasm_validate(&m).is_err(), "count overruns section");
+        // Non-canonical LEB section size (0 encoded in two bytes).
+        let mut m = head.to_vec();
+        m.extend_from_slice(&[0x00, 0x80, 0x00]);
+        assert!(wasm_validate(&m).is_err(), "non-canonical LEB");
+    }
+
+    #[test]
+    fn proof10_gate_credentials_spelling_and_forged_counters() {
+        let limits = GateLimits {
+            fuel_cap: 100,
+            memory_page_cap: 4,
+            call_cap: 10,
+        };
+        for cap in ["Credentials", " credentials ", "CREDENTIALS", "credential"] {
+            let declared = vec![cap.to_string()];
+            let granted = vec![cap.to_string()];
+            let mut st = GateState::default();
+            assert_eq!(
+                gate_call(&mut st, &limits, cap, &declared, &granted, &[], 1, 1).0,
+                "denied",
+                "{cap:?} must never be grantable"
+            );
+        }
+        // Forged saturated counters: no panic/wrap, no allowance.
+        let declared = vec!["panel".to_string()];
+        let granted = vec!["panel".to_string()];
+        let mut st = GateState {
+            fuel_used: u64::MAX - 1,
+            calls: u32::MAX,
+            allowed: u32::MAX,
+            denied: u32::MAX,
+        };
+        let big = GateLimits {
+            fuel_cap: u64::MAX,
+            memory_page_cap: 4,
+            call_cap: u32::MAX,
+        };
+        assert_eq!(
+            gate_call(&mut st, &big, "panel", &declared, &granted, &[], 2, 1).0,
+            "denied"
+        );
     }
 }
