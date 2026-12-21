@@ -129,8 +129,10 @@ const LP_EPS: f64 = 1e-9;
 
 /// Result of a simultaneous complex root finder: every root
 /// (sorted by real then imaginary part), how many sweeps ran,
-/// the worst residual `|p(root)|`, and whether the correction
-/// tolerance was met inside the budget.
+/// the worst residual `|p(root)|` for the coefficient-
+/// normalised polynomial (coefficients scaled by a power of
+/// two so their largest magnitude is O(1)), and whether the
+/// correction tolerance was met inside the budget.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComplexRootSet {
     pub roots: Vec<Complex>,
@@ -285,6 +287,23 @@ fn simultaneous_roots(
     if max_iterations == 0 || max_iterations > MAX_ROOT_ITERATIONS {
         return None;
     }
+    // Normalise coefficients by a power of two (exact):
+    // roots are unchanged, but Horner evaluation at the
+    // starting points overflowed for 1e308-scale
+    // coefficients whose roots are O(1).
+    let coeffs = {
+        use crate::numeric::ScaledFloat;
+        let max_mag = coeffs.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
+        let e = ScaledFloat::from_f64(max_mag).exponent();
+        let mut scaled = Vec::with_capacity(coeffs.len());
+        for c in &coeffs {
+            scaled.push(Complex::new(
+                ScaledFloat::from_f64(c.re).shifted(-e).to_f64()?,
+                ScaledFloat::from_f64(c.im).shifted(-e).to_f64()?,
+            )?);
+        }
+        scaled
+    };
     let degree = coeffs.len() - 1;
     if degree == 0 {
         // Non-zero constant: no roots, trivially converged.
@@ -1100,6 +1119,19 @@ impl BSpline {
         Some(mid)
     }
 
+    /// `(u - a) / (b - a)` without overflowing the
+    /// differences at opposite-signed huge knots.
+    fn knot_alpha(u: f64, a: f64, b: f64) -> f64 {
+        let denom = b - a;
+        if denom == 0.0 {
+            0.0
+        } else if denom.is_finite() && (u - a).is_finite() {
+            (u - a) / denom
+        } else {
+            (u / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0)
+        }
+    }
+
     /// All basis values `N_{i,degree}(u)` by the Cox–de Boor
     /// triangular scheme. They are non-negative and sum to 1
     /// on the domain (partition of unity).
@@ -1113,6 +1145,11 @@ impl BSpline {
         for j in 1..=d {
             left[j] = u - self.knots[span + 1 - j];
             right[j] = self.knots[span + j] - u;
+            if !left[j].is_finite() || !right[j].is_finite() {
+                // Common scale cancels in the ratios below.
+                left[j] = u / 2.0 - self.knots[span + 1 - j] / 2.0;
+                right[j] = self.knots[span + j] / 2.0 - u / 2.0;
+            }
             let mut saved = 0.0;
             for r in 0..j {
                 let denom = right[r + 1] + left[j - r];
@@ -1149,12 +1186,7 @@ impl BSpline {
         for r in 1..=d {
             for j in (r..=d).rev() {
                 let i = span - d + j;
-                let denom = self.knots[i + d - r + 1] - self.knots[i];
-                let alpha = if denom == 0.0 {
-                    0.0
-                } else {
-                    (u - self.knots[i]) / denom
-                };
+                let alpha = Self::knot_alpha(u, self.knots[i], self.knots[i + d - r + 1]);
                 pts[j] = (
                     (1.0 - alpha) * pts[j - 1].0 + alpha * pts[j].0,
                     (1.0 - alpha) * pts[j - 1].1 + alpha * pts[j].1,
@@ -1184,7 +1216,12 @@ impl BSpline {
             if denom == 0.0 {
                 return None;
             }
-            let scale = d as f64 / denom;
+            // Halved form when the knot difference overflows.
+            let scale = if denom.is_finite() {
+                d as f64 / denom
+            } else {
+                (d as f64 / 2.0) / (self.knots[i + d + 1] / 2.0 - self.knots[i + 1] / 2.0)
+            };
             control.push((
                 scale * (self.control[i + 1].0 - self.control[i].0),
                 scale * (self.control[i + 1].1 - self.control[i].1),
@@ -1207,7 +1244,15 @@ impl BSpline {
         }
         let p0 = self.control[span - 1];
         let p1 = self.control[span];
-        let v = ((p1.0 - p0.0) / denom, (p1.1 - p0.1) / denom);
+        let v = if denom.is_finite() {
+            ((p1.0 - p0.0) / denom, (p1.1 - p0.1) / denom)
+        } else {
+            let hd = self.knots[span + 1] / 2.0 - self.knots[span] / 2.0;
+            (
+                (p1.0 / 2.0 - p0.0 / 2.0) / hd,
+                (p1.1 / 2.0 - p0.1 / 2.0) / hd,
+            )
+        };
         (finite(v.0) && finite(v.1)).then_some(v)
     }
 
@@ -1270,12 +1315,7 @@ impl BSpline {
             } else if i >= span + 1 {
                 control.push(self.control[i - 1]);
             } else {
-                let denom = self.knots[i + d] - self.knots[i];
-                let alpha = if denom == 0.0 {
-                    0.0
-                } else {
-                    (u - self.knots[i]) / denom
-                };
+                let alpha = Self::knot_alpha(u, self.knots[i], self.knots[i + d]);
                 control.push((
                     alpha * self.control[i].0 + (1.0 - alpha) * self.control[i - 1].0,
                     alpha * self.control[i].1 + (1.0 - alpha) * self.control[i - 1].1,
@@ -1331,8 +1371,11 @@ impl BSpline {
         let (lo, hi) = self.domain();
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let u = lo + (hi - lo) * i as f64 / (count - 1) as f64;
-            out.push(self.eval(u.min(hi))?);
+            // Convex combination: hi - lo overflows for
+            // opposite-signed huge domains.
+            let t = i as f64 / (count - 1) as f64;
+            let u = lo * (1.0 - t) + hi * t;
+            out.push(self.eval(u.clamp(lo, hi))?);
         }
         Some(out)
     }
@@ -1346,10 +1389,11 @@ impl BSpline {
             return None;
         }
         let (lo, hi) = self.domain();
-        let h = (hi - lo) / panels as f64;
+        let h = hi / panels as f64 - lo / panels as f64;
         let mut sum = 0.0;
         for i in 0..=panels {
-            let u = (lo + h * i as f64).min(hi);
+            let t = i as f64 / panels as f64;
+            let u = (lo * (1.0 - t) + hi * t).clamp(lo, hi);
             let v = self.eval_derivative(u)?;
             let speed = v.0.hypot(v.1);
             let weight = if i == 0 || i == panels {
@@ -1368,6 +1412,11 @@ impl BSpline {
     /// Axis-aligned bounding box of the control polygon,
     /// which contains the curve (convex-hull property).
     pub fn control_bounds(&self) -> (f64, f64, f64, f64) {
+        if !self.is_valid() {
+            // Forged literal (NaN/empty control polygon):
+            // NaN bounds, not a finite-looking box.
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
         let mut bounds = (
             f64::INFINITY,
             f64::INFINITY,

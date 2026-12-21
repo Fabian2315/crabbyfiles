@@ -4001,17 +4001,24 @@ pub fn idw_interpolate(
         d_min = d_min.min(dist);
         dists.push(dist);
     }
+    // Scale values by their magnitude too: w * 1e308 summed
+    // over two points overflows although the average is
+    // 1e308 (and cancelling extremes gave inf - inf).
+    let scale = values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
+    }
     let (mut num, mut den) = (0.0, 0.0);
     for i in 0..n {
         let w = (d_min / dists[i]).powf(power);
         if !fin(w) {
             return None;
         }
-        num += w * values[i];
+        num += w * (values[i] / scale);
         den += w;
     }
     if pos(den) {
-        ok(num / den)
+        ok(num / den * scale)
     } else {
         None
     }

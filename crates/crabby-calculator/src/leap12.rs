@@ -1501,10 +1501,13 @@ pub fn advection_upwind(
                 continue;
             }
             let (l, rr) = neighbours(&u, i, boundary);
+            // Convex combination form: u - cfl*(u-l)
+            // overflows the difference at opposite extremes
+            // although the update is a weighted average.
             next[i] = fin(if cfl >= 0.0 {
-                u[i] - cfl * (u[i] - l)
+                (1.0 - cfl) * u[i] + cfl * l
             } else {
-                u[i] - cfl * (rr - u[i])
+                (1.0 + cfl) * u[i] - cfl * rr
             })?;
         }
         std::mem::swap(&mut u, &mut next);

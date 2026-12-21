@@ -2717,6 +2717,12 @@ pub fn evaluate_with_x(input: &str, mode: AngleMode, x: f64) -> Result<f64, Calc
 /// the stack and abort the process instead of erroring.
 pub const MAX_EXPRESSION_DEPTH: usize = 128;
 
+/// Input length budget, matching the agent facade's cap:
+/// the engine is reachable directly, and tokenising an
+/// unbounded hostile string allocates proportionally
+/// before any other guard runs.
+pub const MAX_EXPRESSION_BYTES: usize = 4096;
+
 /// Estimate parser recursion depth from the token stream:
 /// parenthesis nesting plus, per level, the longest run of
 /// recursive constructs. Binary operators and commas unwind
@@ -2817,6 +2823,9 @@ fn token_recursion_depth(toks: &[Tok]) -> usize {
 }
 
 fn evaluate_inner(input: &str, mode: AngleMode, var_x: Option<f64>) -> Result<f64, CalcError> {
+    if input.len() > MAX_EXPRESSION_BYTES {
+        return Err(CalcError::Domain("expression is too long".into()));
+    }
     let toks = tokenize(input, var_x.is_some())?;
     if toks.is_empty() {
         return Err(CalcError::Empty);
@@ -3833,7 +3842,12 @@ mod tests {
         ] {
             match evaluate(&deep, AngleMode::Deg) {
                 Err(CalcError::Domain(msg)) => {
-                    assert!(msg.contains("too deeply nested"), "{msg}");
+                    // The length cap now refuses megabyte inputs
+                    // before tokenising; either guard is prompt.
+                    assert!(
+                        msg.contains("too deeply nested") || msg.contains("too long"),
+                        "{msg}"
+                    );
                 }
                 other => panic!("expected depth error, got {other:?}"),
             }

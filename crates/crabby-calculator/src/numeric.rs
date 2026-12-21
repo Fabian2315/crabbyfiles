@@ -433,25 +433,51 @@ impl Interval {
         Interval::new(next_down(center - radius), next_up(center + radius))
     }
 
+    /// Fields are pub, so a forged literal can bypass
+    /// `new`; every operation re-checks validity rather
+    /// than laundering a reversed/NaN interval into a
+    /// plausible result.
+    fn is_valid(self) -> bool {
+        self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi
+    }
+
+    fn nan() -> Interval {
+        Interval {
+            lo: f64::NAN,
+            hi: f64::NAN,
+        }
+    }
+
     pub fn width(self) -> f64 {
-        self.hi - self.lo
+        if self.is_valid() {
+            self.hi - self.lo
+        } else {
+            f64::NAN
+        }
     }
 
     /// Overflow-safe midpoint.
     pub fn mid(self) -> f64 {
-        self.lo / 2.0 + self.hi / 2.0
+        if self.is_valid() {
+            self.lo / 2.0 + self.hi / 2.0
+        } else {
+            f64::NAN
+        }
     }
 
     pub fn contains(self, v: f64) -> bool {
-        v.is_finite() && self.lo <= v && v <= self.hi
+        self.is_valid() && v.is_finite() && self.lo <= v && v <= self.hi
     }
 
     pub fn contains_zero(self) -> bool {
-        self.lo <= 0.0 && 0.0 <= self.hi
+        self.is_valid() && self.lo <= 0.0 && 0.0 <= self.hi
     }
 
     /// Smallest interval containing both operands.
     pub fn hull(self, other: Interval) -> Interval {
+        if !self.is_valid() || !other.is_valid() {
+            return Interval::nan();
+        }
         Interval {
             lo: self.lo.min(other.lo),
             hi: self.hi.max(other.hi),
@@ -460,6 +486,9 @@ impl Interval {
 
     /// Intersection, or `None` when disjoint.
     pub fn intersect(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::new(self.lo.max(other.lo), self.hi.min(other.hi))
     }
 
@@ -470,14 +499,23 @@ impl Interval {
     }
 
     pub fn add(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::bounded(self.lo + other.lo, self.hi + other.hi)
     }
 
     pub fn sub(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::bounded(self.lo - other.hi, self.hi - other.lo)
     }
 
     pub fn neg(self) -> Interval {
+        if !self.is_valid() {
+            return Interval::nan();
+        }
         Interval {
             lo: -self.hi,
             hi: -self.lo,
@@ -485,6 +523,9 @@ impl Interval {
     }
 
     pub fn mul(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         let products = [
             self.lo * other.lo,
             self.lo * other.hi,
@@ -509,13 +550,16 @@ impl Interval {
     }
 
     pub fn reciprocal(self) -> Option<Interval> {
-        if self.contains_zero() {
+        if !self.is_valid() || self.contains_zero() {
             return None;
         }
         Interval::bounded(1.0 / self.hi, 1.0 / self.lo)
     }
 
     pub fn abs(self) -> Interval {
+        if !self.is_valid() {
+            return Interval::nan();
+        }
         if self.contains_zero() {
             Interval {
                 lo: 0.0,
@@ -532,7 +576,7 @@ impl Interval {
     /// Integer power. Negative exponents go through the
     /// reciprocal, so a zero-containing base fails honestly.
     pub fn pow_int(self, n: i32) -> Option<Interval> {
-        if n.unsigned_abs() > MAX_POWER_EXPONENT as u32 {
+        if !self.is_valid() || n.unsigned_abs() > MAX_POWER_EXPONENT as u32 {
             return None;
         }
         if n == 0 {
@@ -555,19 +599,22 @@ impl Interval {
 
     /// `None` when any part of the interval is negative.
     pub fn sqrt(self) -> Option<Interval> {
-        if self.lo < 0.0 {
+        if !self.is_valid() || self.lo < 0.0 {
             return None;
         }
         Interval::new(widen_down(self.lo.sqrt(), 2), widen_up(self.hi.sqrt(), 2))
     }
 
     pub fn exp(self) -> Option<Interval> {
+        if !self.is_valid() {
+            return None;
+        }
         Interval::new(widen_down(self.lo.exp(), 2), widen_up(self.hi.exp(), 2))
     }
 
     /// `None` unless the whole interval is positive.
     pub fn ln(self) -> Option<Interval> {
-        if self.lo <= 0.0 {
+        if !self.is_valid() || self.lo <= 0.0 {
             return None;
         }
         Interval::new(widen_down(self.lo.ln(), 2), widen_up(self.hi.ln(), 2))
@@ -577,6 +624,9 @@ impl Interval {
     /// is NOT sound, so this is deliberately absent; see
     /// [`Interval::sin`] for the one periodic case we bound.
     pub fn sin(self) -> Option<Interval> {
+        if !self.is_valid() {
+            return None;
+        }
         // Width >= one full period covers the whole range.
         if self.width() >= std::f64::consts::TAU {
             return Interval::new(-1.0, 1.0);

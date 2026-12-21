@@ -132,8 +132,10 @@ pub enum TreeCriterion {
 /// Hyperparameters shared by the tree builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeParams {
-    /// Maximum depth (root is depth 0); `None` grows until the
-    /// other stopping rules or the node cap bite.
+    /// Maximum depth (root is depth 0); `None` grows to
+    /// [`MAX_TREE_DEPTH`], the same cap an explicit depth
+    /// is held to (unbounded depth memorises alternating
+    /// labels one sample per node).
     pub max_depth: Option<usize>,
     /// A node with fewer samples is not split.
     pub min_samples_split: usize,
@@ -268,7 +270,7 @@ impl ClsBuilder<'_> {
         let pure = counts.iter().filter(|c| **c > 0.0).count() <= 1;
         let stop = pure
             || idx.len() < self.params.min_samples_split
-            || self.params.max_depth.is_some_and(|d| depth >= d);
+            || depth >= self.params.max_depth.unwrap_or(MAX_TREE_DEPTH);
         // Reserve this node's slot before recursing.
         let slot = self.nodes.len();
         self.nodes.push(ClsNode::Leaf {
@@ -328,7 +330,7 @@ impl ClsBuilder<'_> {
                     / total;
                 let gain = parent_impurity - child;
                 if gain > 1e-12 && best.is_none_or(|(g, _, _)| gain > g) {
-                    best = Some((gain, feature, 0.5 * (v + next)));
+                    best = Some((gain, feature, v / 2.0 + next / 2.0));
                 }
             }
         }
@@ -559,7 +561,7 @@ impl RegBuilder<'_> {
         });
         if sse <= 1e-300
             || idx.len() < self.params.min_samples_split
-            || self.params.max_depth.is_some_and(|d| depth >= d)
+            || depth >= self.params.max_depth.unwrap_or(MAX_TREE_DEPTH)
         {
             return Some(slot);
         }
@@ -599,7 +601,7 @@ impl RegBuilder<'_> {
                 let right_sse = (total_sq - left_sq) - right_sum * right_sum / right_n as f64;
                 let reduction = sse - left_sse - right_sse;
                 if reduction > 1e-12 && best.is_none_or(|(g, _, _)| reduction > g) {
-                    best = Some((reduction, feature, 0.5 * (v + next)));
+                    best = Some((reduction, feature, v / 2.0 + next / 2.0));
                 }
             }
         }
@@ -1867,14 +1869,20 @@ pub fn geometric_asian_option(
     // Mean and variance of log geometric average.
     let mean_log = spot.ln() + (rate - div_yield - 0.5 * vol * vol) * years * (n + 1.0) / (2.0 * n);
     let var_log = vol * vol * years * (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
-    lognormal_payoff(kind, mean_log, var_log, strike, rate, years, spot)
+    let a = (n + 1.0) / (2.0 * n);
+    let b = (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
+    lognormal_payoff(
+        kind, mean_log, var_log, strike, rate, years, spot, a, b, vol,
+    )
 }
 
 /// Discounted payoff of a lognormal underlying with
-/// `log X ~ N(mean_log, var_log)`; delta/vega by the chain rule
-/// through `mean_log = ln(spot) + const`, `var_log ~ vol^2`
-/// (vega reported per unit vol via the variance derivative
-/// scaled by `2 * sqrt(var_log)` when variance is positive).
+/// `log X ~ N(mean_log, var_log)`, where
+/// `mean_log = ln(spot) + (drift - vol^2/2) * years * a` and
+/// `var_log = vol^2 * years * b` (a = b = 1 vanilla; the
+/// geometric-Asian coefficients otherwise). Delta/vega by
+/// the chain rule through both, so vega is per unit vol.
+#[allow(clippy::too_many_arguments)]
 fn lognormal_payoff(
     kind: ExoticKind,
     mean_log: f64,
@@ -1883,6 +1891,9 @@ fn lognormal_payoff(
     rate: f64,
     years: f64,
     spot: f64,
+    a: f64,
+    b: f64,
+    vol: f64,
 ) -> Option<ExoticQuote> {
     if !fin(mean_log) || !fin(var_log) || var_log < 0.0 {
         return None;
@@ -1925,11 +1936,18 @@ fn lognormal_payoff(
             -disc * forward_mean / spot * normal_cdf(-d1),
         ),
     };
-    // d price / d sd = disc * forward_mean * pdf(d1) (holding
-    // mean_log fixed); convert to per-unit-vol approximately
-    // with d sd / d vol = sd / vol handled by callers' scale --
-    // here report per unit of sd, documented as vega proxy.
-    let vega = disc * forward_mean * norm_pdf(d1);
+    // Chain rule through mean_log(vol) and var_log(vol):
+    // dP/dvol = disc * F * [pdf(d1) * sqrt(years*b)
+    //   +/- N(+/-d1) * vol * years * (b - a)] with the sign
+    // and CDF argument by kind. (Per-unit-sd vega, the old
+    // value, overstates a one-fixing Asian by 1/sqrt(years).)
+    let vega = disc
+        * forward_mean
+        * (norm_pdf(d1) * (years * b).sqrt()
+            + match kind {
+                ExoticKind::Call => normal_cdf(d1) * vol * years * (b - a),
+                ExoticKind::Put => normal_cdf(-d1) * vol * years * (a - b),
+            });
     if fin(price) && fin(delta) && fin(vega) {
         Some(ExoticQuote { price, delta, vega })
     } else {
@@ -2103,6 +2121,9 @@ pub fn barrier_option_price(
         rate,
         years,
         spot,
+        1.0,
+        1.0,
+        vol,
     )?
     .price;
     let down = matches!(
@@ -2254,6 +2275,19 @@ pub fn barrier_option_price(
     ok(price)
 }
 
+/// `B = (1 - e^{-kappa T}) / kappa`, stable at tiny kappa
+/// (where it tends to `T`, not 0) and huge kappa T.
+fn mean_reversion_b(kappa: f64, years: f64) -> f64 {
+    let x = kappa * years;
+    if x > 50.0 {
+        1.0 / kappa
+    } else if x == 0.0 {
+        years
+    } else {
+        years * (-(-x).exp_m1()) / x
+    }
+}
+
 /// Vasicek zero-coupon bond price: `dr = kappa(theta - r)dt +
 /// sigma dW`, price `exp(A - B r)` at horizon `years`.
 pub fn vasicek_bond_price(
@@ -2275,10 +2309,42 @@ pub fn vasicek_bond_price(
     if years == 0.0 {
         return Some(1.0);
     }
-    let b = (1.0 - (-kappa * years).exp()) / kappa;
-    let a = (theta - sigma * sigma / (2.0 * kappa * kappa)) * (b - years)
-        - sigma * sigma * b * b / (4.0 * kappa);
-    ok((a - b * short_rate).exp())
+    // A = theta (B - T) + sigma^2 T^3 C(kappa T) with
+    // B = (1 - e^-x)/kappa, x = kappa T, and C the series
+    // below. The textbook form is 0/0 at tiny kappa
+    // (sigma^2/kappa^2 with both squares underflowed) and
+    // B itself cancels to 0, pricing exp(-rT) as 1.
+    let x = kappa * years;
+    let b = mean_reversion_b(kappa, years);
+    let (b_minus_t, c) = if x < 0.5 {
+        // B - T = -T x (1/2 - x/6 + x^2/24 - ...),
+        // C = 1/6 - x/8 + 7x^2/120 - x^3/48 + ...
+        let bmt = -years
+            * x
+            * (0.5
+                + x * (-1.0 / 6.0
+                    + x * (1.0 / 24.0 + x * (-1.0 / 120.0 + x * (1.0 / 720.0 - x / 5040.0)))));
+        let c = 1.0 / 6.0
+            + x * (-1.0 / 8.0
+                + x * (7.0 / 120.0
+                    + x * (-1.0 / 48.0
+                        + x * (31.0 / 5040.0 + x * (-1.0 / 640.0 + x * 127.0 / 362_880.0)))));
+        (bmt, c)
+    } else {
+        let beta = b / years;
+        (
+            b - years,
+            -(beta - 1.0) / (2.0 * x * x) - beta * beta / (4.0 * x),
+        )
+    };
+    let sigma_part = crate::numeric::ScaledFloat::from_f64(sigma)
+        .mul(crate::numeric::ScaledFloat::from_f64(sigma))
+        .mul(crate::numeric::ScaledFloat::from_f64(years))
+        .mul(crate::numeric::ScaledFloat::from_f64(years))
+        .mul(crate::numeric::ScaledFloat::from_f64(years))
+        .mul_f64(c)
+        .to_f64()?;
+    ok((theta * b_minus_t + sigma_part - b * short_rate).exp())
 }
 
 /// CIR zero-coupon bond price: `dr = kappa(theta - r)dt +
@@ -2304,14 +2370,14 @@ pub fn cir_bond_price(
     if years == 0.0 {
         return Some(1.0);
     }
-    if sigma == 0.0 {
-        // Deterministic mean reversion: r(t) path integral.
-        let integral =
-            theta * years + (short_rate - theta) * (1.0 - (-kappa * years).exp()) / kappa;
+    if sigma == 0.0 || sigma * sigma == 0.0 {
+        // Deterministic mean reversion: r(t) path integral
+        // (also the limit when sigma^2 underflows).
+        let integral = theta * years + (short_rate - theta) * mean_reversion_b(kappa, years);
         return ok((-integral).exp());
     }
     let h = (kappa * kappa + 2.0 * sigma * sigma).sqrt();
-    let exp_ht = (h * years).exp();
+    let exp_ht = (h * years).exp_m1() + 1.0;
     let denom = (kappa + h) * (exp_ht - 1.0) + 2.0 * h;
     if !(denom > 0.0) || !fin(denom) {
         return None;
@@ -2400,7 +2466,9 @@ pub fn merton_credit(
     years: f64,
 ) -> Option<MertonCredit> {
     check_option_inputs(asset_value, debt_face, asset_vol, years)?;
-    if !fin(rate) {
+    if !fin(rate) || asset_vol == 0.0 {
+        // Zero asset vol makes distance-to-default infinite;
+        // refuse rather than report it inside a result.
         return None;
     }
     let quote = black76(
@@ -2417,21 +2485,9 @@ pub fn merton_credit(
         return None;
     }
     let yield_to_maturity = (debt_face / debt).ln() / years;
-    let (d2, default_probability) = if asset_vol == 0.0 {
-        let solvent = asset_value * (rate * years).exp() >= debt_face;
-        (
-            if solvent {
-                f64::INFINITY
-            } else {
-                f64::NEG_INFINITY
-            },
-            if solvent { 0.0 } else { 1.0 },
-        )
-    } else {
-        let d2 = ((asset_value / debt_face).ln() + (rate - 0.5 * asset_vol * asset_vol) * years)
-            / (asset_vol * years.sqrt());
-        (d2, normal_cdf(-d2))
-    };
+    let d2 = ((asset_value / debt_face).ln() + (rate - 0.5 * asset_vol * asset_vol) * years)
+        / (asset_vol * years.sqrt());
+    let default_probability = normal_cdf(-d2);
     let result = MertonCredit {
         equity,
         debt,
@@ -2439,7 +2495,12 @@ pub fn merton_credit(
         default_probability,
         distance_to_default: d2,
     };
-    if fin(result.credit_spread) && fin(result.default_probability) {
+    if fin(result.credit_spread)
+        && fin(result.default_probability)
+        && fin(result.distance_to_default)
+        && fin(result.equity)
+        && fin(result.debt)
+    {
         Some(result)
     } else {
         None
@@ -3806,7 +3867,18 @@ pub fn coherence(
     if x.len() != y.len() {
         return None;
     }
-    let (freqs, _, coh) = welch_cross(x, Some(y), sample_rate, segment_len, overlap, window)?;
+    // Coherence is scale-invariant: normalise each signal
+    // so periodogram squares cannot overflow into inf/inf.
+    let normalize = |signal: &[f64]| -> Vec<f64> {
+        let scale = signal.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        if scale > 0.0 {
+            signal.iter().map(|v| v / scale).collect()
+        } else {
+            signal.to_vec()
+        }
+    };
+    let (x, y) = (normalize(x), normalize(y));
+    let (freqs, _, coh) = welch_cross(&x, Some(&y), sample_rate, segment_len, overlap, window)?;
     Some((freqs, coh?))
 }
 
@@ -3894,9 +3966,9 @@ fn welch_cross(
     let coh = if y.is_some() {
         let mut out = Vec::with_capacity(bins);
         for bin in 0..bins {
-            let denom = pxx[bin] * pyy[bin];
-            let value = if denom > 0.0 {
-                (pxy_re[bin] * pxy_re[bin] + pxy_im[bin] * pxy_im[bin]) / denom
+            let value = if pxx[bin] > 0.0 && pyy[bin] > 0.0 {
+                let ratio = pxy_re[bin].hypot(pxy_im[bin]) / pxx[bin].sqrt() / pyy[bin].sqrt();
+                ratio * ratio
             } else {
                 0.0
             };

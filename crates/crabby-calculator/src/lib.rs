@@ -243,6 +243,8 @@ mod proof6;
 mod proof7;
 #[cfg(test)]
 mod proof8;
+#[cfg(test)]
+mod proof9;
 pub mod strings;
 pub use crabby_suite_ui::png;
 
