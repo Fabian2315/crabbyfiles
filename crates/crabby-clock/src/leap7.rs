@@ -568,6 +568,7 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
     };
     let mut seen_any = false;
     let mut seen_weeks = false;
+    let mut seen_days = false;
     // Date part: W then D, in order.
     let mut last_rank = 0u8;
     let mut chars = date_part.char_indices().peekable();
@@ -595,7 +596,10 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
                 dur.weeks = value;
                 seen_weeks = true;
             }
-            _ => dur.days = value,
+            _ => {
+                dur.days = value;
+                seen_days = true;
+            }
         }
         seen_any = true;
     }
@@ -635,9 +639,10 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
             return None;
         }
     }
-    // Weeks must stand alone (ISO 8601), even a zero week
-    // component: `P0W1D` / `P0WT1H` mix forms.
-    if seen_weeks && (dur.days > 0 || time_part.is_some()) {
+    // Weeks must stand alone (ISO 8601), even when either
+    // component is zero: `P0W1D`, `P1W0D` and `P0WT1H`
+    // all mix forms. Presence, not value, decides.
+    if seen_weeks && (seen_days || time_part.is_some()) {
         return None;
     }
     if dur.total_seconds() == Some(0) {

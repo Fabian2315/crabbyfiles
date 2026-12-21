@@ -640,8 +640,23 @@ pub fn classify_allan_slope(points: &[AllanPoint]) -> ClockNoise {
     {
         return ClockNoise::Indeterminate;
     }
+    // ln(a) - ln(b) cancels catastrophically when a and b
+    // are near-equal but huge/tiny: ln(1e308) and
+    // ln(1.0000000000000002e308) round to the same f64, so
+    // the denominator vanished and the slope was NaN/0-div.
+    // Within a factor of two, a - b is exact (Sterbenz)
+    // and ln_1p((a - b) / b) keeps the small log ratio;
+    // outside that range the plain difference of logs is
+    // at least ln 2 in magnitude and cannot cancel away.
+    let log_ratio = |a: f64, b: f64| {
+        if a >= b * 0.5 && a <= b * 2.0 {
+            ((a - b) / b).ln_1p()
+        } else {
+            a.ln() - b.ln()
+        }
+    };
     let slope =
-        (last.deviation.ln() - first.deviation.ln()) / (last.tau_secs.ln() - first.tau_secs.ln());
+        log_ratio(last.deviation, first.deviation) / log_ratio(last.tau_secs, first.tau_secs);
     if slope < -0.75 {
         ClockNoise::WhitePhase
     } else if slope < -0.25 {

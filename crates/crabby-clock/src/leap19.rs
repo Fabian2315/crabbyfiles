@@ -2514,10 +2514,33 @@ pub fn ring_index19(series: &[f64], window: usize) -> Option<Vec<f64>> {
     }
     let half = window / 2;
     let mut out = Vec::with_capacity(series.len());
+    // Sliding window sum: each element enters and leaves
+    // once, so this is O(n) rather than O(n * window).
+    // Neumaier compensation keeps the running sum accurate
+    // through the add/subtract churn.
+    fn add(sum: &mut f64, comp: &mut f64, delta: f64) {
+        let t = *sum + delta;
+        if sum.abs() >= delta.abs() {
+            *comp += (*sum - t) + delta;
+        } else {
+            *comp += (delta - t) + *sum;
+        }
+        *sum = t;
+    }
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    let (mut cur_lo, mut cur_hi) = (0usize, 0usize);
     for i in 0..series.len() {
         let lo = i.saturating_sub(half);
         let hi = (i + half + 1).min(series.len());
-        let average = mean19(&series[lo..hi]);
+        while cur_hi < hi {
+            add(&mut sum, &mut comp, series[cur_hi]);
+            cur_hi += 1;
+        }
+        while cur_lo < lo {
+            add(&mut sum, &mut comp, -series[cur_lo]);
+            cur_lo += 1;
+        }
+        let average = (sum + comp) / (hi - lo) as f64;
         if average <= 0.0 {
             return None;
         }
@@ -2666,38 +2689,96 @@ pub fn calibrate_radiocarbon19(
     if curve.windows(2).any(|w| w[1].cal_bp <= w[0].cal_bp) {
         return None;
     }
-    // Sample the interpolated curve finely enough to catch
-    // wiggles between points, bounded by the point cap.
+    // Solve each segment analytically. With u the segment
+    // fraction, the expected age and curve sigma are both
+    // linear in u, so
+    //   (d0 + d1 u)^2 <= k^2 (sigma^2 + (s0 + s1 u)^2)
+    // is a quadratic inequality A u^2 + B u + C <= 0.
+    // Fixed-step sampling missed intervals narrower than
+    // the step (e.g. an exact crossing between samples at
+    // zero sigma).
     let mut ranges: Vec<(f64, f64)> = Vec::new();
-    let mut open: Option<f64> = None;
-    let steps_per_segment = 20usize;
-    let total_steps = (curve.len() - 1) * steps_per_segment;
-    for step in 0..=total_steps {
-        let (segment, frac) = if step == total_steps {
-            (curve.len() - 2, 1.0)
-        } else {
-            (
-                step / steps_per_segment,
-                (step % steps_per_segment) as f64 / steps_per_segment as f64,
-            )
-        };
-        let (a, b) = (curve[segment], curve[segment + 1]);
-        let cal = a.cal_bp + frac * (b.cal_bp - a.cal_bp);
-        let expected = a.c14_bp + frac * (b.c14_bp - a.c14_bp);
-        let curve_sigma = a.sigma + frac * (b.sigma - a.sigma);
-        let combined = (sigma * sigma + curve_sigma * curve_sigma).sqrt();
-        let inside = (expected - age_bp).abs() <= k * combined;
-        match (inside, open) {
-            (true, None) => open = Some(cal),
-            (false, Some(start)) => {
-                ranges.push((start, cal));
-                open = None;
+    let push_range = |ranges: &mut Vec<(f64, f64)>, start: f64, end: f64| {
+        if let Some(last) = ranges.last_mut() {
+            // Merge intervals that touch at a shared curve
+            // point (endpoint cal values are exact below).
+            if start <= last.1 + 1e-12 * (1.0 + last.1.abs()) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                return;
             }
-            _ => {}
         }
-    }
-    if let Some(start) = open {
-        ranges.push((start, curve[curve.len() - 1].cal_bp));
+        ranges.push((start, end));
+    };
+    for segment in curve.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
+        let cal_at = |u: f64| {
+            if u <= 0.0 {
+                a.cal_bp
+            } else if u >= 1.0 {
+                b.cal_bp
+            } else {
+                a.cal_bp + u * (b.cal_bp - a.cal_bp)
+            }
+        };
+        let (d0, d1) = (a.c14_bp - age_bp, b.c14_bp - a.c14_bp);
+        let (s0, s1) = (a.sigma, b.sigma - a.sigma);
+        let qa = d1 * d1 - k * k * s1 * s1;
+        let qb = 2.0 * (d0 * d1 - k * k * s0 * s1);
+        let qc = d0 * d0 - k * k * (sigma * sigma + s0 * s0);
+        // Sub-intervals of [0, 1] satisfying the inequality.
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        if qa == 0.0 {
+            if qb == 0.0 {
+                if qc <= 0.0 {
+                    spans.push((0.0, 1.0));
+                }
+            } else {
+                let root = -qc / qb;
+                if qb > 0.0 {
+                    spans.push((0.0, root.min(1.0)));
+                } else {
+                    spans.push((root.max(0.0), 1.0));
+                }
+            }
+        } else {
+            let disc = qb * qb - 4.0 * qa * qc;
+            // A tangent crossing (disc == 0 mathematically)
+            // can round to a tiny negative; clamp that.
+            let disc_scale = qb * qb + (4.0 * qa * qc).abs();
+            if disc < 0.0 && disc < -1e-12 * disc_scale {
+                if qa < 0.0 {
+                    spans.push((0.0, 1.0));
+                }
+            } else {
+                let sqrt_disc = disc.max(0.0).sqrt();
+                // Stable root pair via the q form.
+                let q = -0.5 * (qb + qb.signum() * sqrt_disc);
+                let (r1, r2) = if q == 0.0 {
+                    let root = -qb / (2.0 * qa);
+                    (root, root)
+                } else {
+                    let (x, y) = (q / qa, qc / q);
+                    if x <= y {
+                        (x, y)
+                    } else {
+                        (y, x)
+                    }
+                };
+                if qa > 0.0 {
+                    spans.push((r1.max(0.0), r2.min(1.0)));
+                } else {
+                    spans.push((0.0, r1.min(1.0)));
+                    spans.push((r2.max(0.0), 1.0));
+                }
+            }
+        }
+        for (lo, hi) in spans {
+            if lo <= hi && hi >= 0.0 && lo <= 1.0 {
+                push_range(&mut ranges, cal_at(lo), cal_at(hi));
+            }
+        }
     }
     Some(ranges)
 }

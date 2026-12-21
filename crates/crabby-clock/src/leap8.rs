@@ -1293,6 +1293,12 @@ pub fn evaluate_quiet(
     policy: QuietPolicy,
     exempt: bool,
 ) -> Option<QuietDecision> {
+    // A forged window (public fields `new` would refuse)
+    // must not read as "outside quiet hours": `contains_local`
+    // is false for it, which would otherwise answer Allowed.
+    if !window.is_valid() {
+        return None;
+    }
     let (weekday, minute, _) = local_reading(unix_secs, offset_min)?;
     if !window.contains_local(weekday, minute) {
         return Some(QuietDecision::Allowed);

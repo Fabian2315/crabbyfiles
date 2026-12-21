@@ -106,11 +106,34 @@ fn pow2_scale14(max_abs: f64) -> f64 {
     }
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition. Plain summation loses a small term
+/// added to a large running total even when a later
+/// cancellation would have exposed it — `(1e17 + 1) -
+/// 1e17` summed to 0, not 1 — while the compensated pair
+/// keeps the unit term in the compensation.
+fn compensated_add14((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
 /// Mean that stays accurate at both ends of the range:
 /// dividing each value by the count first underflows
 /// subnormal inputs to 0, and summing first overflows
 /// huge inputs to inf. Scaling by a power of two is
-/// exact at either end.
+/// exact at either end. The scaled sum is compensated
+/// (see [`compensated_add14`]) so cancellation between
+/// large opposite terms does not erase small ones; the
+/// compensation is folded in only after dividing by the
+/// count, so it is not rounded away against a large sum
+/// that a later term would have cancelled.
 fn mean_scaled14(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -120,7 +143,12 @@ fn mean_scaled14(values: &[f64]) -> f64 {
         return 0.0;
     }
     let scale = pow2_scale14(max_abs);
-    (values.iter().map(|v| v / scale).sum::<f64>() / values.len() as f64) * scale
+    let (sum, compensation) = values
+        .iter()
+        .map(|v| v / scale)
+        .fold((0.0, 0.0), compensated_add14);
+    let count = values.len() as f64;
+    (sum / count + compensation / count) * scale
 }
 
 fn norm360(deg: f64) -> f64 {
@@ -2398,8 +2426,44 @@ impl BusinessCalendar14 {
         if !self.valid() || !other.valid() {
             return None;
         }
-        let mut holidays = self.holidays.clone();
-        holidays.extend(other.holidays.iter().copied());
+        // Merge the two sorted, deduplicated holiday lists
+        // into their union directly. Concatenating and
+        // letting `new` dedup refused two identical
+        // calendars at the holiday cap: the concatenated
+        // list is twice the cap before dedup, even though
+        // the union is exactly at it. The cap applies to
+        // the union, so refuse only when that exceeds it.
+        let mut holidays = Vec::with_capacity(self.holidays.len().max(other.holidays.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < self.holidays.len() && j < other.holidays.len() {
+            let next = match self.holidays[i].cmp(&other.holidays[j]) {
+                std::cmp::Ordering::Less => {
+                    let date = self.holidays[i];
+                    i += 1;
+                    date
+                }
+                std::cmp::Ordering::Greater => {
+                    let date = other.holidays[j];
+                    j += 1;
+                    date
+                }
+                std::cmp::Ordering::Equal => {
+                    let date = self.holidays[i];
+                    i += 1;
+                    j += 1;
+                    date
+                }
+            };
+            holidays.push(next);
+            if holidays.len() > MAX_BUSINESS_HOLIDAYS {
+                return None;
+            }
+        }
+        holidays.extend_from_slice(&self.holidays[i..]);
+        holidays.extend_from_slice(&other.holidays[j..]);
+        if holidays.len() > MAX_BUSINESS_HOLIDAYS {
+            return None;
+        }
         BusinessCalendar14::new(self.weekend_mask | other.weekend_mask, holidays)
     }
 }
@@ -2673,7 +2737,19 @@ fn cron_next_in_zone_budgeted(
     // First candidate: the next whole minute.
     let mut candidate = after_unix.div_euclid(60) * 60 + 60;
     let limit = candidate.checked_add(MAX_CRON_DST_SEARCH_MINUTES * 60)?;
-    let mut prev_wall_minute: Option<i64> = None;
+    // Seed the previous wall minute from the minute
+    // containing `after_unix` (at the offset in force at
+    // `after_unix`), not from the first candidate: a
+    // search starting seconds before a spring-forward
+    // transition has the gap in its very first step, and
+    // with no previous minute the skipped wall times were
+    // never detected, so a ShiftForwardFirst fire inside
+    // the gap was missed until the next day. Using the
+    // offset at `after_unix` (rather than at the floored
+    // minute) also keeps a gap that already ended before
+    // `after_unix` from being reported again.
+    let mut prev_wall_minute: Option<i64> =
+        wall(after_unix).map(|(_, offset, _)| candidate - 60 + i64::from(offset));
     while candidate <= limit {
         if *budget <= 0 {
             return None;
@@ -3194,32 +3270,45 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
                 // ([1e16, 1, 1] window 2 reported the second
                 // mean as 0). Each window here is one prefix
                 // or a suffix+prefix of its own elements.
-                let mut prefix = vec![0.0f64; n];
+                // The segment sums are compensated pairs
+                // (see `compensated_add14`): a plain prefix
+                // sum still loses a small term between two
+                // large cancelling ones inside the window
+                // ([1e17, 1, -1e17] meaned to 0, not 1/3).
+                let mut prefix = vec![(0.0f64, 0.0f64); n];
                 for i in 0..n {
                     prefix[i] = if i % window == 0 {
-                        scaled[i]
+                        (scaled[i], 0.0)
                     } else {
-                        prefix[i - 1] + scaled[i]
+                        compensated_add14(prefix[i - 1], scaled[i])
                     };
                 }
-                let mut suffix = vec![0.0f64; n];
+                let mut suffix = vec![(0.0f64, 0.0f64); n];
                 for i in (0..n).rev() {
                     suffix[i] = if i + 1 == n || (i + 1) % window == 0 {
-                        scaled[i]
+                        (scaled[i], 0.0)
                     } else {
-                        scaled[i] + suffix[i + 1]
+                        compensated_add14(suffix[i + 1], scaled[i])
                     };
                 }
                 for i in 0..=(n - window) {
                     let end = i + window - 1;
-                    let sum = if i % window == 0 {
+                    let (sum, compensation) = if i % window == 0 {
                         prefix[end]
                     } else {
-                        suffix[i] + prefix[end]
+                        // Combine the two segment pairs with
+                        // compensation throughout, folding the
+                        // segment compensations in last so a
+                        // cancellation between the segment
+                        // sums exposes them instead of
+                        // rounding them away first.
+                        [suffix[i].0, prefix[end].0, suffix[i].1, prefix[end].1]
+                            .into_iter()
+                            .fold((0.0, 0.0), compensated_add14)
                     };
                     let v = match stat {
-                        RollingStat::Mean => (sum / w) * scale,
-                        _ => sum * scale,
+                        RollingStat::Mean => (sum / w + compensation / w) * scale,
+                        _ => (sum + compensation) * scale,
                     };
                     out.push(finite_some(v)?);
                 }

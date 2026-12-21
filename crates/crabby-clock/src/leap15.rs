@@ -1825,6 +1825,38 @@ pub fn oncalendar_parse15(text: &str) -> Option<OnCalendar15> {
 }
 
 impl OnCalendar15 {
+    /// Fields are public, so readers revalidate a possibly
+    /// forged expression: times must be a strictly
+    /// increasing set of seconds-of-day (the binary search
+    /// in `matches`/`next_after` relies on it), the year
+    /// list must be within the parser's cap and sorted,
+    /// and some month/day must be selected.
+    fn valid15(&self) -> bool {
+        if self.times_of_day_secs.is_empty()
+            || self.times_of_day_secs.len() > 86_400
+            || self.times_of_day_secs.iter().any(|t| *t > 86_399)
+            || self.times_of_day_secs.windows(2).any(|w| w[1] <= w[0])
+        {
+            return false;
+        }
+        if let Some(years) = &self.years {
+            if years.is_empty()
+                || years.len() > MAX_ONCALENDAR_YEARS
+                || years.iter().any(|y| !(1970..=9999).contains(y))
+                || years.windows(2).any(|w| w[1] <= w[0])
+            {
+                return false;
+            }
+        }
+        if let Some(weekdays) = &self.weekdays {
+            if !weekdays.iter().any(|on| *on) {
+                return false;
+            }
+        }
+        self.months[1..].iter().any(|on| *on)
+            && (self.days[1..].iter().any(|on| *on) || self.last_days[1..].iter().any(|on| *on))
+    }
+
     fn date_matches(&self, date: CivilDate) -> bool {
         if let Some(years) = &self.years {
             if !years.contains(&date.year) {
@@ -1850,7 +1882,7 @@ impl OnCalendar15 {
     /// Whether the local time at `unix_secs` (fixed offset
     /// `offset_min` minutes east of UTC) matches.
     pub fn matches(&self, unix_secs: i64, offset_min: i32) -> bool {
-        if !bounded_unix15(unix_secs) || offset_min.unsigned_abs() > 14 * 60 {
+        if !self.valid15() || !bounded_unix15(unix_secs) || offset_min.unsigned_abs() > 14 * 60 {
             return false;
         }
         let local = unix_secs + offset_min as i64 * 60;
@@ -1867,7 +1899,7 @@ impl OnCalendar15 {
     /// `None` when nothing matches inside that horizon
     /// (e.g. a year set entirely in the past, or Feb 30).
     pub fn next_after(&self, after_unix: i64, offset_min: i32) -> Option<i64> {
-        if !bounded_unix15(after_unix) || offset_min.unsigned_abs() > 14 * 60 {
+        if !self.valid15() || !bounded_unix15(after_unix) || offset_min.unsigned_abs() > 14 * 60 {
             return None;
         }
         let offset_secs = offset_min as i64 * 60;

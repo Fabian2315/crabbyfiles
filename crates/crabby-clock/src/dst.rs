@@ -660,6 +660,17 @@ pub fn resolve_local_checked(
         LocalResolution::Ambiguous(a, _) => a,
         LocalResolution::Nonexistent(t) => t,
     };
+    // A wall time near the year-9999 edge at a western
+    // offset resolves past MAX_UNIX (into year 10000 UTC);
+    // the checked resolver must not hand back instants
+    // outside the supported range.
+    let instants = match resolved {
+        LocalResolution::Unique(t) | LocalResolution::Nonexistent(t) => [t, t],
+        LocalResolution::Ambiguous(a, b) => [a, b],
+    };
+    if instants.iter().any(|t| !in_range(*t)) {
+        return None;
+    }
     let coverage = coverage_start_for_city(city);
     if approx < coverage {
         return None;
@@ -718,6 +729,13 @@ pub fn business_overlap(
         || cities
             .iter()
             .any(|c| !valid_std_offset(rule_for_city(c), c.offset_min) || c.offset_min % 15 != 0)
+        // Before a city's modelled era the unchecked offset
+        // is standard time presented as fact (London in
+        // June 1950 was on BST); refuse the whole day.
+        || cities.iter().any(|c| {
+            analytics_coverage_start(c)
+                .is_some_and(|start| day_unix.div_euclid(86_400) * 86_400 < start)
+        })
     {
         return None;
     }
@@ -1547,6 +1565,11 @@ pub fn conversion_table(cities: &[&WorldCity], day_unix: i64) -> Vec<ConversionR
         || cities
             .iter()
             .any(|c| !valid_std_offset(rule_for_city(c), c.offset_min))
+        // Same pre-coverage honesty as `business_overlap`.
+        || cities.iter().any(|c| {
+            analytics_coverage_start(c)
+                .is_some_and(|start| day_unix.div_euclid(86_400) * 86_400 < start)
+        })
     {
         return Vec::new();
     }

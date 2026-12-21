@@ -317,7 +317,10 @@ mod tests {
         // component is zero.
         assert_eq!(parse_iso_duration("P1W0D"), None);
         assert_eq!(parse_iso_duration("P0W0D"), None);
-        assert_eq!(parse_iso_duration("P1W").unwrap().total_seconds(), Some(604_800));
+        assert_eq!(
+            parse_iso_duration("P1W").unwrap().total_seconds(),
+            Some(604_800)
+        );
         assert!(parse_iso_duration("P1D").is_some());
     }
 
@@ -326,9 +329,7 @@ mod tests {
         use crate::leap14::BusinessCalendar14;
         use crate::planner::CivilDate;
         let start = CivilDate::new(2026, 1, 1).unwrap();
-        let holidays: Vec<CivilDate> = (0..4096)
-            .map(|i| start.add_days(i).unwrap())
-            .collect();
+        let holidays: Vec<CivilDate> = (0..4096).map(|i| start.add_days(i).unwrap()).collect();
         let a = BusinessCalendar14::sat_sun(holidays.clone()).unwrap();
         let b = BusinessCalendar14::sat_sun(holidays).unwrap();
         // Identical calendars at the holiday cap intersect
@@ -379,13 +380,18 @@ mod tests {
 
     #[test]
     fn proof11_pulse_wrap_nonfinite_quotient_refused() {
-        use crate::leap21::{pulse_toa_residual_secs21, pulsar_phase21};
+        use crate::leap21::{pulsar_phase21, pulse_toa_residual_secs21};
         assert_eq!(
             pulse_toa_residual_secs21(1e12, -1e12, f64::MIN_POSITIVE),
             None
         );
         assert_eq!(
-            pulsar_phase21(1_000_000_000_000, -1_000_000_000_000, f64::MIN_POSITIVE, 0.0),
+            pulsar_phase21(
+                1_000_000_000_000,
+                -1_000_000_000_000,
+                f64::MIN_POSITIVE,
+                0.0
+            ),
             None
         );
         // Ordinary wraps still answer inside (-P/2, P/2].
@@ -400,12 +406,7 @@ mod tests {
         close_rel(m.utilisation, 0.5, 1e-12, "mm1 rho");
         close_rel(m.mean_in_system, 1.0, 1e-12, "mm1 L");
         close_rel(m.mean_in_queue, 0.5, 1e-12, "mm1 Lq");
-        close_rel(
-            m.mean_wait_time,
-            0.5 / f64::MIN_POSITIVE,
-            1e-12,
-            "mm1 Wq",
-        );
+        close_rel(m.mean_wait_time, 0.5 / f64::MIN_POSITIVE, 1e-12, "mm1 Wq");
         assert!(m.mean_system_time.is_finite());
     }
 
@@ -563,11 +564,18 @@ mod tests {
         // ln(1 - f) / ln(1 + x) at 1e-17 cancel to zero.
         close_rel(
             ingrowth_time20(1e18, 1e-17).unwrap(),
-            14.427,
+            // Exact: 1e-17 / (ln2 / 1e18) = 14.426950408889634...
+            // (seeded 14.427 was outside its own 1e-6 tolerance).
+            14.426_950_408_889_635,
             1e-6,
             "ingrowth tiny",
         );
-        close_rel(k_ar_age_years20(1e-17).unwrap(), 1.721_17e-7, 1e-6, "k-ar tiny");
+        close_rel(
+            k_ar_age_years20(1e-17).unwrap(),
+            1.721_17e-7,
+            1e-6,
+            "k-ar tiny",
+        );
     }
 
     #[test]

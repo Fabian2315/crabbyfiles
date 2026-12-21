@@ -546,7 +546,15 @@ pub fn ke_from_two_concs22(c1: f64, t1_h: f64, c2: f64, t2_h: f64) -> Option<f64
     {
         return None;
     }
-    ok22((c1 / c2).ln() / (t2_h - t1_h))
+    // ln(c1/c2) without forming the ratio first: near-equal
+    // concentrations round the ratio to 1 (or a whole ulp
+    // away), and distant ones overflow it.
+    let log_ratio = if c1 <= 2.0 * c2 {
+        ((c1 - c2) / c2).ln_1p()
+    } else {
+        c1.ln() - c2.ln()
+    };
+    ok22(log_ratio / (t2_h - t1_h))
 }
 
 /// Half-life estimated from two decay-phase concentrations.
