@@ -34,7 +34,7 @@
 //! linear in rules; simulation is bounded by
 //! [`MAX_DLP_ENTRIES`] and reports truncation.
 
-use crate::model::{Entry, EntryKind, History};
+use crate::model::{Entry, EntryKind, History, MAX_ENTRY_BYTES};
 
 /// Rules in one policy.
 pub const MAX_DLP_RULES: usize = 256;
@@ -42,6 +42,41 @@ pub const MAX_DLP_RULES: usize = 256;
 pub const MAX_DLP_NAME_BYTES: usize = 96;
 /// Entries considered by one history simulation.
 pub const MAX_DLP_ENTRIES: usize = 5_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one simulation (flag-set sensitive
+/// entries are O(1) and charged nothing; over-cap entries
+/// truncate from length alone).
+pub const MAX_DLP_SCAN_BYTES: usize = 4 << 20;
+
+/// Non-sensitive entries a simulation evaluates, under the
+/// entry cap and scan byte budget. The bool reports
+/// truncation (cap/budget/oversize), never silent.
+fn dlp_candidates(history: &History) -> (Vec<&Entry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut charged = 0usize;
+    for entry in &history.entries {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_DLP_SCAN_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        if entries.len() >= MAX_DLP_ENTRIES {
+            truncated = true;
+            break;
+        }
+        entries.push(entry);
+    }
+    (entries, truncated)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
@@ -717,11 +752,9 @@ pub fn simulate_policy(
         rule_hits: Vec::new(),
     };
     let mut hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
-        if sim.evaluated >= MAX_DLP_ENTRIES {
-            sim.truncated = true;
-            break;
-        }
+    let (candidates, truncated) = dlp_candidates(history);
+    sim.truncated = truncated;
+    for entry in candidates {
         sim.evaluated += 1;
         let decision = policy.evaluate(entry, destination, channel);
         match decision.action {
@@ -769,12 +802,7 @@ pub fn compare_policies(
     let mut tightened = 0usize;
     let mut loosened = 0usize;
     let mut evaluated = 0usize;
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_DLP_ENTRIES)
-    {
+    for entry in dlp_candidates(history).0 {
         evaluated += 1;
         let a = before.evaluate(entry, destination, channel).action;
         let b = after.evaluate(entry, destination, channel).action;

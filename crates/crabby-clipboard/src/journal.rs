@@ -373,12 +373,28 @@ impl JournalOp {
                         "cleared entry already present; history diverged from journal".into(),
                     );
                 }
+                // Same text live again under another id (or
+                // twice in the snapshot): restoring would
+                // break the model's text uniqueness.
+                let live_texts: std::collections::HashSet<&str> =
+                    history.entries.iter().map(|e| e.text.as_str()).collect();
+                let mut snapshot_texts = std::collections::HashSet::new();
+                if removed.iter().any(|(_, e)| {
+                    live_texts.contains(e.text.as_str()) || !snapshot_texts.insert(e.text.as_str())
+                }) {
+                    return Err(
+                        "cleared text already present; history diverged from journal".into(),
+                    );
+                }
+                let restored: std::collections::HashSet<u64> =
+                    removed.iter().map(|(_, e)| e.id).collect();
                 let mut sorted: Vec<&(usize, Entry)> = removed.iter().collect();
                 sorted.sort_by_key(|(index, _)| *index);
                 for (index, entry) in sorted {
                     let at = (*index).min(history.entries.len());
                     history.entries.insert(at, entry.clone());
                 }
+                enforce_cap_protecting(history, &restored);
                 Ok(())
             }
             JournalOp::CopyCountChanged { id, was, .. } => set_copy_count(history, *id, *was),
@@ -393,9 +409,49 @@ fn insert_at(history: &mut History, entry: Entry, index: usize) -> Result<(), St
             entry.id
         ));
     }
+    // The same text may be live again under a different
+    // id (re-copied after the removal): restoring the
+    // snapshot would create duplicate-text entries,
+    // breaking the uniqueness the model maintains.
+    if history.entries.iter().any(|e| e.text == entry.text) {
+        return Err(format!(
+            "entry {} text already present; history diverged from journal",
+            entry.id
+        ));
+    }
+    let restored: std::collections::HashSet<u64> = [entry.id].into_iter().collect();
     let at = index.min(history.entries.len());
     history.entries.insert(at, entry);
+    // Undo/redo into a full history respects the cap:
+    // oldest unpinned entries are evicted, never the
+    // entry just restored (reporting a restore that was
+    // immediately evicted would be false-ready).
+    enforce_cap_protecting(history, &restored);
     Ok(())
+}
+
+/// Evict oldest unpinned entries until the unpinned
+/// count fits the history cap, protecting `restored`
+/// ids. Pinned entries are exempt, as in the model.
+fn enforce_cap_protecting(history: &mut History, restored: &std::collections::HashSet<u64>) {
+    let cap = history.cap.max(1);
+    let budget = history.byte_budget.max(crate::model::MAX_ENTRY_BYTES);
+    loop {
+        let unpinned = history.entries.iter().filter(|e| !e.pinned).count();
+        if unpinned <= cap && history.unpinned_bytes() <= budget {
+            return;
+        }
+        // Entries are newest-first: the oldest evictable
+        // entry is the last unpinned, non-restored one.
+        let Some(pos) = history
+            .entries
+            .iter()
+            .rposition(|e| !e.pinned && !restored.contains(&e.id))
+        else {
+            return;
+        };
+        history.entries.remove(pos);
+    }
 }
 
 fn remove_id(history: &mut History, id: u64) -> Result<(), String> {
@@ -427,6 +483,12 @@ fn move_id(history: &mut History, id: u64, to: usize) -> Result<(), String> {
             "entry {id} not present; history diverged from journal"
         ));
     };
+    // Moving a sensitive entry (to the front or anywhere)
+    // keeps a secret prominent; bulk move withholds it
+    // and the journal must not be the way around that.
+    if history.entries[pos].is_sensitive() {
+        return Err(format!("entry {id} is sensitive; refusing to move it"));
+    }
     let entry = history.entries.remove(pos);
     let at = to.min(history.entries.len());
     history.entries.insert(at, entry);
@@ -439,6 +501,15 @@ fn set_copy_count(history: &mut History, id: u64, count: u32) -> Result<(), Stri
             "entry {id} not present; history diverged from journal"
         ));
     };
+    // Rewriting a sensitive entry's copy count keeps it
+    // alive/prominent in frecency-style ranking; bulk
+    // mark-copied withholds it and the journal must not
+    // be the way around that.
+    if entry.is_sensitive() {
+        return Err(format!(
+            "entry {id} is sensitive; refusing to rewrite its copy count"
+        ));
+    }
     entry.copy_count = count;
     Ok(())
 }

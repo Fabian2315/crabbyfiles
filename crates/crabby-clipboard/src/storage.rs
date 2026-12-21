@@ -64,6 +64,17 @@ pub const MAX_CHUNK_INPUT_BYTES: usize = 16 * 1024 * 1024;
 /// scan/chunk. A forged history past this is truncated
 /// (and says so) instead of planned whole.
 pub const MAX_STORAGE_PLAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one storage plan. Sensitive-
+/// looking entries are not planned, so without this an
+/// all-sensitive forged history was scanned whole and
+/// reported untruncated. Flag-set sensitive entries are
+/// O(1) and charged nothing, but the examined-entry cap
+/// still bounds the walk itself.
+pub const MAX_STORAGE_SCAN_BYTES: usize = 4 << 20;
+/// Entries examined (including sensitive-skipped) in one
+/// storage plan.
+pub const MAX_STORAGE_EXAMINED_ENTRIES: usize = 20_000;
 /// Assumed per-entry index overhead in stored-size
 /// estimates (id, timestamps, flags, chunk list header).
 pub const ENTRY_OVERHEAD_BYTES: u64 = 96;
@@ -490,15 +501,30 @@ pub fn plan_storage(
     let mut considered: Vec<&Entry> = Vec::new();
     let mut truncated = false;
     let mut considered_bytes: u64 = 0;
+    let mut charged = 0usize;
+    let mut examined = 0usize;
     for entry in &history.entries {
         if considered.len() >= MAX_STORAGE_ENTRIES || considered_bytes >= MAX_STORAGE_PLAN_BYTES {
             truncated = true;
             break;
         }
+        examined += 1;
+        if examined > MAX_STORAGE_EXAMINED_ENTRIES {
+            truncated = true;
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
         if entry.text.len() > MAX_ENTRY_BYTES {
             truncated = true;
             continue;
         }
+        if charged.saturating_add(entry.text.len()) > MAX_STORAGE_SCAN_BYTES {
+            truncated = true;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             continue;
         }

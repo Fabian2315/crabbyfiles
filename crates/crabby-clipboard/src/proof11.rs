@@ -227,6 +227,7 @@ mod tests {
             text: format!("password: {secret}"),
             exported: 1,
             withheld_sensitive: 0,
+            truncated: 0,
         };
         assert!(!format!("{outcome:?}").contains(secret), "{outcome:?}");
         let tokenized = crate::vault::TokenizedText {

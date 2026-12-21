@@ -28,7 +28,7 @@
 //! kind that by construction carries no original content.
 //! Summaries and plans carry ids and counts only.
 
-use crate::model::{Entry, History};
+use crate::model::{looks_sensitive, Entry, History};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Nodes in one lineage graph.
@@ -122,6 +122,18 @@ pub struct Lineage {
 }
 
 fn sanitize_label(label: &str) -> Option<String> {
+    // A label that itself looks sensitive is dropped
+    // whole, whatever the node's flag says: labels are
+    // free text that ends up in summaries and logs, so
+    // `add_node(id, Some("password: …"), false)` must not
+    // become a secret-storage path. Checked on the
+    // retained prefix (labels are capped at
+    // MAX_LABEL_CHARS, so scan only what could be kept,
+    // plus a margin for a credential straddling the cap).
+    let scan: String = label.chars().take(MAX_LABEL_CHARS * 4).collect();
+    if looks_sensitive(&scan) {
+        return None;
+    }
     let cleaned: String = label
         .chars()
         .map(|c| {

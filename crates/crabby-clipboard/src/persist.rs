@@ -75,6 +75,23 @@ const MAX_LINE_BYTES: usize = 4 * MAX_ENTRY_BYTES + 1024;
 /// always exact even when the list is truncated.
 const MAX_REPORTED_SKIPS: usize = 100;
 
+/// Bidi/format characters that must not appear raw in
+/// the store file: they spoof editors, logs and `cat`
+/// output (Trojan-Source style) even though the text
+/// itself is legitimate clipboard content.
+fn is_format_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -89,6 +106,9 @@ fn escape(text: &str) -> String {
             c if c.is_control() => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
+            c if is_format_spoof(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             _ => out.push(c),
         }
     }
@@ -100,6 +120,17 @@ fn unescape(text: &str) -> Result<String, String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
+            // Raw control characters are never written by
+            // `escape`, so a line carrying one (e.g. a raw
+            // ESC colour sequence) is corrupt/forged, not
+            // text to load into history where it would
+            // spoof terminals and logs. Raw bidi/format
+            // chars are still accepted: stores written
+            // before they were escaped contain them, and
+            // the next save escapes them.
+            if c.is_control() {
+                return Err("raw control character in store line".into());
+            }
             out.push(c);
             continue;
         }
@@ -108,6 +139,28 @@ fn unescape(text: &str) -> Result<String, String> {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
+            Some('u') => {
+                // Only the bidi/format set is written this
+                // way (`\u{202e}`); anything else is a
+                // corrupt/hand-made line.
+                if chars.next() != Some('{') {
+                    return Err("bad escape \\u".into());
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => hex.push(d),
+                        _ => return Err("bad escape \\u{...}".into()),
+                    }
+                }
+                let code =
+                    u32::from_str_radix(&hex, 16).map_err(|_| "bad escape \\u{...}".to_string())?;
+                let c = char::from_u32(code)
+                    .filter(|c| is_format_spoof(*c))
+                    .ok_or_else(|| format!("bad escape \\u{{{hex}}}"))?;
+                out.push(c);
+            }
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
                 let byte =

@@ -1336,6 +1336,51 @@ fn placeholder_reference(v: &str) -> bool {
 /// (at byte `after`) carry an assignment of a real value?
 /// Handles `=`, `:`, `:=`, `=>`, `->`, a closing quote,
 /// and bracket notation (`config["password"] = ...`).
+/// A cookie header carrying only well-known preference
+/// cookies (`theme=dark; lang=en`) holds no credential;
+/// any other name (session, auth, or unknown) is not
+/// preference-only. `first_name` covers the label scan
+/// absorbing the first cookie name (`Cookie theme=dark`),
+/// leaving its value as the first bare segment.
+fn preference_cookie_pairs(bare: &str, first_name: Option<&str>) -> bool {
+    let pairs: Vec<&str> = bare
+        .split(';')
+        .map(|pair| pair.trim().trim_matches(['"', '\'', '`', ',']))
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    !pairs.is_empty()
+        && pairs.iter().enumerate().all(|(index, pair)| {
+            let (name, val) = match pair.split_once('=') {
+                Some((name, val)) => (name, val),
+                None if index == 0 => match first_name {
+                    Some(name) => (name, *pair),
+                    None => return false,
+                },
+                None => return false,
+            };
+            matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "theme"
+                    | "lang"
+                    | "language"
+                    | "locale"
+                    | "timezone"
+                    | "tz"
+                    | "currency"
+                    | "consent"
+                    | "cookieconsent"
+                    | "cookie_consent"
+                    | "gdpr"
+                    | "darkmode"
+                    | "dark_mode"
+                    | "color_scheme"
+                    | "fontsize"
+                    | "font_size"
+            ) && val.len() <= 32
+                && !val.bytes().any(|b| b.is_ascii_digit())
+        })
+}
+
 fn assignment_value_counts(
     text: &str,
     start: usize,
@@ -1476,7 +1521,10 @@ fn assignment_value_counts(
     // carry no credential; a real token after the scheme,
     // or a credential-shaped token later on the line,
     // still counts.
-    if token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic") {
+    if matches!(
+        token.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "token" | "apikey" | "api-key" | "digest"
+    ) {
         let mut parts = bare.split_whitespace();
         let _scheme = parts.next();
         match parts.next() {
@@ -1584,11 +1632,22 @@ fn assignment_value_counts(
         }
         SecretKeyStrength::Cookie => {
             // `Cookie: session=abc...` / `cookie: <long>`.
-            (token.contains('=')
-                && token
-                    .split_once('=')
-                    .is_some_and(|(name, val)| !name.is_empty() && val.len() >= 4))
-                || token.len() >= 12
+            // A header carrying only well-known preference
+            // cookies (`theme=dark; lang=en`) holds no
+            // credential; any other name (session, auth, or
+            // unknown) keeps the cookie rule.
+            let label_last = text[start..after]
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let preference_only = preference_cookie_pairs(bare, Some(&label_last));
+            !preference_only
+                && ((token.contains('=')
+                    && token
+                        .split_once('=')
+                        .is_some_and(|(name, val)| !name.is_empty() && val.len() >= 4))
+                    || token.len() >= 12)
         }
     }
 }
@@ -2087,6 +2146,35 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "identify",
             "auth",
             "pass",
+            // Round-11 CLI/config credential shapes.
+            "unrar",
+            "mosquitto_passwd",
+            "isakmp",
+            "key-string",
+            "securestring",
+            "sort code",
+            "tailscale",
+            "unseal",
+            "consul",
+            "chap",
+            "net use",
+            "bw ",
+            "pulumi",
+            "netlify",
+            "ansible-vault",
+            "register_new_matrix_user",
+            "ejabberdctl",
+            "surreal",
+            "arangosh",
+            "meilisearch",
+            "nats",
+            "kinit",
+            "oper ",
+            "transcrypt",
+            "master-key",
+            "--pass",
+            // chap-secrets line (`bob * <secret> *`).
+            " * ",
         ],
     ) {
         return false;
@@ -2408,7 +2496,14 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
         {
             if let Some(value) = tokens.get(i + 1) {
                 let value = value.trim_end_matches(['.', ',', ';']);
-                let credential_shaped = value.len() >= 8
+                // `Cookie: theme=dark; lang=en` is a
+                // preference header, not a credential.
+                if word(i) == "cookie" && preference_cookie_pairs(&tokens[i + 1..].join(" "), None)
+                {
+                    // Not sensitive via this shape; other
+                    // shapes still get their say below.
+                } else {
+                    let credential_shaped = value.len() >= 8
                     // A URL value is a destination, not the
                     // credential (`proxy_pass
                     // https://backend;`); credential-
@@ -2420,20 +2515,21 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                         || (value.bytes().any(|b| b.is_ascii_lowercase())
                             && value.bytes().any(|b| b.is_ascii_uppercase()))
                         || value.len() >= 16);
-                // A home/relative path value is a file
-                // location, not key material
-                // (`private_key: /home/bob/.ssh/id_ed25519`).
-                let path_shaped = value.starts_with("/home/")
-                    || value.starts_with("/Users/")
-                    || value.starts_with("~/")
-                    || value.starts_with("./")
-                    || value.starts_with("../");
-                if credential_shaped
-                    && !path_shaped
-                    && !value.starts_with(['$', '-', '<'])
-                    && real_value(value)
-                {
-                    return true;
+                    // A home/relative path value is a file
+                    // location, not key material
+                    // (`private_key: /home/bob/.ssh/id_ed25519`).
+                    let path_shaped = value.starts_with("/home/")
+                        || value.starts_with("/Users/")
+                        || value.starts_with("~/")
+                        || value.starts_with("./")
+                        || value.starts_with("../");
+                    if credential_shaped
+                        && !path_shaped
+                        && !value.starts_with(['$', '-', '<'])
+                        && real_value(value)
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -2506,7 +2602,12 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                     }
                 }
             }
-            if bare == "pass" && (i == 0 || (i >= 2 && word(i - 2) == "user")) {
+            if bare == "pass"
+                && (i == 0
+                    || (i >= 2 && word(i - 2) == "user")
+                    // Protocol prompt: `ftp> PASS …`.
+                    || (i >= 1 && lower[i - 1].ends_with('>')))
+            {
                 if let Some(value) = tokens.get(i + 1) {
                     let value = value.trim_end_matches(['.', ',', ';']);
                     if value.len() >= 4 && credential_shaped(value) && real_value(value) {
@@ -2631,6 +2732,98 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 .is_some_and(|v| v.len() >= 4 && real_value(v))
             {
                 return true;
+            }
+        }
+        // Round-11 config/protocol shapes.
+        // Cisco IPsec: `crypto isakmp key <v> address …`,
+        // key-chain `key-string <v>`, `pre-shared-key <v>`.
+        if (word(i) == "crypto" && word(i + 1) == "isakmp" && word(i + 2) == "key")
+            || matches!(word(i), "key-string" | "pre-shared-key" | "preshared-key")
+        {
+            let at = if word(i) == "crypto" { i + 3 } else { i + 1 };
+            if tokens
+                .get(at)
+                .is_some_and(|v| v.len() >= 4 && real_value(v))
+            {
+                return true;
+            }
+        }
+        // Vault unseal/recovery key lines:
+        // `Unseal Key 1: <base64>`.
+        if matches!(word(i), "unseal" | "recovery") && word(i + 1) == "key" {
+            for candidate in &tokens[i + 2..(i + 5).min(tokens.len())] {
+                let value = candidate.trim_end_matches(['.', ',', ';']);
+                if value.len() >= 12
+                    && value.bytes().any(|b| b.is_ascii_digit())
+                    && real_value(value)
+                {
+                    return true;
+                }
+            }
+        }
+        // UK bank details together: `sort code 20-00-00
+        // account number 12345678`. Either alone is a
+        // branch identifier / bare number; the pair is the
+        // credential.
+        if word(i) == "sort" && word(i + 1) == "code" {
+            let sort_shaped = tokens.get(i + 2).is_some_and(|v| {
+                let parts: Vec<&str> = v.split('-').collect();
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+            });
+            let account_nearby = tokens[i + 3..(i + 9).min(tokens.len())].iter().any(|v| {
+                v.eq_ignore_ascii_case("account")
+                    || (v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if sort_shaped && account_nearby {
+                return true;
+            }
+        }
+        // chap-secrets line: `<user> * <secret> *`.
+        if tokens.get(i + 1).copied() == Some("*")
+            && tokens.get(i + 3).copied() == Some("*")
+            && !tokens[i].is_empty()
+            && tokens[i]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+        {
+            if let Some(value) = tokens.get(i + 2) {
+                let credential_shaped = value.len() >= 6
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase())));
+                if credential_shaped && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // `echo <pw> | kinit <principal>`: the password is
+        // piped in; bare `kinit bob@EXAMPLE.COM` prompts.
+        if tok == "kinit" {
+            if let Some(pipe) = tokens[..i].iter().rposition(|t| *t == "|") {
+                if pipe >= 2 && word(pipe - 2) == "echo" {
+                    let value = tokens[pipe - 1];
+                    if value.len() >= 4 && real_value(value) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // IRC operator login transcript: `OPER <user> <pw>`
+        // (uppercase command, as clients send it).
+        if tokens[i] == "OPER" {
+            if let Some(value) = tokens.get(i + 2) {
+                let credential_shaped = value.len() >= 6
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase())));
+                if credential_shaped && real_value(value) {
+                    return true;
+                }
             }
         }
         // Code-call credential pair: `db.auth("bob",
@@ -2776,7 +2969,7 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                     }
                 }
             }
-            "7z" | "rar" => {
+            "7z" | "rar" | "unrar" => {
                 for next in &tokens[i + 1..(i + 16).min(tokens.len())] {
                     if let Some(v) = next.strip_prefix("-p") {
                         if v.len() >= 4 && real_value(v) {
@@ -2954,6 +3147,19 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             // `etcdctl --user root:pass …`.
             "etcdctl" => {
                 for j in i + 1..(i + 12).min(tokens.len()) {
+                    // `etcdctl put /config/password <value>`.
+                    if word(j) == "put" {
+                        if let (Some(key), Some(value)) = (tokens.get(j + 1), tokens.get(j + 2)) {
+                            let leaf = key.rsplit('/').next().unwrap_or(key);
+                            if (secret_key_strength(leaf).is_some()
+                                || secret_key_strength(key).is_some())
+                                && value.len() >= 4
+                                && real_value(value)
+                            {
+                                return true;
+                            }
+                        }
+                    }
                     let candidate = if word(j) == "user" && word(j + 1) == "add" {
                         tokens.get(j + 2).copied()
                     } else if matches!(lower[j].as_str(), "--user" | "-u") {
@@ -3261,10 +3467,20 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "az" | "aws" | "gcloud" => {
                 let mut secret_named = false;
                 let mut carried: Option<&str> = None;
+                // `aws ssm put-parameter --type SecureString
+                // --value …`: the type declares the value
+                // secret whatever the parameter name is.
+                if tokens[i + 1..(i + 20).min(tokens.len())]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("securestring"))
+                {
+                    secret_named = true;
+                }
                 for j in i + 1..(i + 20).min(tokens.len()) {
                     if matches!(lower[j].as_str(), "--name" | "--secret-id") {
                         if let Some(name) = tokens.get(j + 1) {
-                            secret_named = secret_key_strength(name).is_some()
+                            secret_named = secret_named
+                                || secret_key_strength(name).is_some()
                                 || name.to_ascii_lowercase().contains("password")
                                 || name.to_ascii_lowercase().contains("secret")
                                 || name.to_ascii_lowercase().contains("token")
@@ -3280,6 +3496,228 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 }
                 if secret_named && carried.is_some_and(|v| real_value(v)) {
                     return true;
+                }
+            }
+            // Round-11 tool/config credential shapes.
+            "mosquitto_passwd" => {
+                // `mosquitto_passwd -b <file> <user> <pw>`:
+                // batch mode puts the password last; the
+                // prompting `-c <file> <user>` form stays
+                // visible.
+                let batch = tokens[i + 1..(i + 8).min(tokens.len())]
+                    .iter()
+                    .any(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains('b'));
+                let positional: Vec<&&str> = tokens[i + 1..(i + 8).min(tokens.len())]
+                    .iter()
+                    .filter(|t| !t.starts_with('-'))
+                    .collect();
+                if batch
+                    && positional.len() >= 3
+                    && positional
+                        .last()
+                        .is_some_and(|v| v.len() >= 4 && real_value(v))
+                {
+                    return true;
+                }
+            }
+            "bw" => {
+                // Bitwarden CLI: `bw unlock <pw>`,
+                // `bw login <email> <pw>`; the prompting
+                // bare forms stay visible.
+                if word(i + 1) == "unlock" {
+                    if tokens
+                        .get(i + 2)
+                        .is_some_and(|v| !v.starts_with('-') && v.len() >= 4 && real_value(v))
+                    {
+                        return true;
+                    }
+                }
+                if word(i + 1) == "login" {
+                    if let (Some(user), Some(value)) = (tokens.get(i + 2), tokens.get(i + 3)) {
+                        if user.contains('@')
+                            && !value.starts_with('-')
+                            && value.len() >= 4
+                            && real_value(value)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "pulumi" => {
+                // `pulumi config set --secret <name> <value>`
+                // (either flag order); a non-secret config
+                // set stays visible.
+                if word(i + 1) == "config" && word(i + 2) == "set" {
+                    let window = &tokens[i + 3..(i + 10).min(tokens.len())];
+                    if window.iter().any(|t| *t == "--secret") {
+                        let positional: Vec<&&str> =
+                            window.iter().filter(|t| !t.starts_with('-')).collect();
+                        if positional.len() >= 2
+                            && positional
+                                .last()
+                                .is_some_and(|v| v.len() >= 4 && real_value(v))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "netlify" => {
+                // `netlify env:set <NAME> <value>`: the value
+                // is positional; only secret-named variables
+                // count (`NODE_ENV production` stays visible).
+                if matches!(word(i + 1), "env:set" | "env") {
+                    let name_at = if word(i + 1) == "env" && word(i + 2) == "set" {
+                        i + 3
+                    } else {
+                        i + 2
+                    };
+                    if let (Some(name), Some(value)) =
+                        (tokens.get(name_at), tokens.get(name_at + 1))
+                    {
+                        if secret_key_strength(name).is_some()
+                            && value.len() >= 4
+                            && real_value(value)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "consul" => {
+                // `consul agent -encrypt=<gossip key>`,
+                // `consul kv put config/password <value>`
+                // (secret-named key path; a region value
+                // stays visible).
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if let Some(v) = lower[j].strip_prefix("-encrypt=") {
+                        if v.len() >= 8 && real_value(&tokens[j][tokens[j].len() - v.len()..]) {
+                            return true;
+                        }
+                    } else if lower[j] == "-encrypt" {
+                        if tokens
+                            .get(j + 1)
+                            .is_some_and(|v| v.len() >= 8 && real_value(v))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if word(i + 1) == "kv" && word(i + 2) == "put" {
+                    if let (Some(key), Some(value)) = (tokens.get(i + 3), tokens.get(i + 4)) {
+                        let leaf = key.rsplit('/').next().unwrap_or(key);
+                        if (secret_key_strength(leaf).is_some()
+                            || secret_key_strength(key).is_some())
+                            && value.len() >= 4
+                            && real_value(value)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "ansible-vault" => {
+                // `ansible-vault encrypt_string <value>
+                // --name <name>`: the plaintext is the first
+                // positional. A greeting value with a
+                // non-secret name stays visible only when it
+                // is short/plain; encrypt_string exists to
+                // encrypt secrets, so a credential-shaped
+                // positional counts.
+                if word(i + 1) == "encrypt_string" {
+                    for candidate in &tokens[i + 2..(i + 8).min(tokens.len())] {
+                        if candidate.starts_with('-') {
+                            break;
+                        }
+                        let credential_shaped = candidate.len() >= 8
+                            && (candidate.bytes().any(|b| b.is_ascii_digit())
+                                || candidate.bytes().any(|b| !b.is_ascii_alphanumeric())
+                                || (candidate.bytes().any(|b| b.is_ascii_lowercase())
+                                    && candidate.bytes().any(|b| b.is_ascii_uppercase())));
+                        if credential_shaped && real_value(candidate) {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+            "register_new_matrix_user" | "transcrypt" => {
+                // `register_new_matrix_user -u bob -p <pw>`,
+                // `transcrypt -p <pw> -c aes-256-cbc`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "ejabberdctl" => {
+                // `ejabberdctl register <user> <host> <pw>`.
+                if word(i + 1) == "register" {
+                    if let Some(value) = tokens.get(i + 4) {
+                        if value.len() >= 4 && real_value(value) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "surreal" | "nats-server" | "nats" => {
+                // `surreal start --user root --pass <pw>`,
+                // `nats-server --user bob --pass <pw>`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "--pass" | "--password") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("--pass=") {
+                        if real_value(&tokens[j][tokens[j].len() - v.len()..]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "arangosh" => {
+                // `arangosh --server.password <pw>` (and
+                // `--server.password=<pw>`).
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if lower[j] == "--server.password" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("--server.password=") {
+                        if real_value(&tokens[j][tokens[j].len() - v.len()..]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "net" if word(i + 1) == "use" => {
+                // `net use Z: \\server\share <pw>
+                // /user:bob` (password positional before or
+                // after /user:); the prompting form with no
+                // positional password stays visible.
+                let window = &tokens[i + 2..(i + 10).min(tokens.len())];
+                let has_user = window
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().starts_with("/user"));
+                if has_user {
+                    for candidate in window {
+                        if candidate.starts_with('/')
+                            || candidate.contains("\\")
+                            || candidate.ends_with(':')
+                        {
+                            continue;
+                        }
+                        if candidate.len() >= 4 && real_value(candidate) {
+                            return true;
+                        }
+                    }
                 }
             }
             "wpa_passphrase" => {
@@ -3349,6 +3787,9 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                     | "--secret"
                     | "--token"
                     | "--client-secret"
+                    | "--master-key"
+                    | "--authkey"
+                    | "--auth-key"
                     | "-api-key"
                     | "-access-token"
                     | "-secret"
@@ -4605,6 +5046,9 @@ fn looks_sensitive_core(text: &str) -> bool {
         "zprv",
         "yprv",
         "tprv",
+        // Tailscale auth/API keys (`tskey-auth-…`,
+        // `tskey-api-…`).
+        "tskey-",
     ] {
         // Every occurrence: a short first mention must not
         // shield a real token later in the same text.
@@ -4926,9 +5370,26 @@ fn looks_sensitive_core(text: &str) -> bool {
             });
         callee_ok && arg_ok
     };
+    // An /etc/passwd line (`bob:x:1000:1000:Bob:/home/bob:
+    // /bin/bash`) is a long mixed token to the rule below
+    // but its password field is the `x` placeholder; a
+    // shadow line carries a hash there and keeps the rule
+    // (and the crypt-hash detectors).
+    let passwd_shaped = {
+        let fields: Vec<&str> = t.split(':').collect();
+        fields.len() == 7
+            && matches!(fields[1], "x" | "*" | "!" | "")
+            && !fields[2].is_empty()
+            && fields[2].bytes().all(|b| b.is_ascii_digit())
+            && !fields[3].is_empty()
+            && fields[3].bytes().all(|b| b.is_ascii_digit())
+            && fields[5].starts_with('/')
+            && fields[6].starts_with('/')
+    };
     if !slug_shaped
         && !plain_url_slug(t)
         && !code_call_shaped
+        && !passwd_shaped
         && !t.contains(char::is_whitespace)
         && t.len() >= 20
     {
@@ -5047,7 +5508,10 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
             // credential. A real token after the scheme, or
             // a credential-shaped token later on the line,
             // still counts.
-            || (matches!(first_token, "bearer" | "basic") && {
+            || (matches!(
+                first_token,
+                "bearer" | "basic" | "token" | "apikey" | "api-key" | "digest"
+            ) && {
                 let mut parts = value.split_whitespace();
                 let _scheme = parts.next();
                 match parts.next() {

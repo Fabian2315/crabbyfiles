@@ -25,6 +25,7 @@
 
 use crate::model::{
     classify, looks_sensitive, secret_key_strength, Entry, EntryKind, History, Source,
+    MAX_ENTRY_BYTES,
 };
 
 /// Entries considered by one analytics/audit/simulation run.
@@ -32,6 +33,13 @@ use crate::model::{
 /// a hand-built history from turning a report into a scan of
 /// unbounded size.
 pub const MAX_ANALYTICS_ENTRIES: usize = 10_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one analytics/audit run (flag-set
+/// sensitive entries are O(1) and charged nothing;
+/// over-cap entries are truncated from length alone).
+/// Entry-count caps alone let 10,000 maximal entries
+/// reach the detector and classifier.
+pub const MAX_ANALYTICS_SCAN_BYTES: usize = 4 << 20;
 /// Bytes of one entry scanned by classification / privacy
 /// shape detection. Entries cap at 256 KiB; classification
 /// signals live at the head, so scanning more only costs time.
@@ -891,8 +899,20 @@ fn hour_utc(unix: i64) -> usize {
 pub fn usage_analytics(history: &History, now_unix: i64) -> UsageAnalytics {
     let mut withheld = 0usize;
     let mut truncated = 0usize;
+    let mut charged = 0usize;
     let mut entries: Vec<&Entry> = Vec::new();
-    for entry in &history.entries {
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            withheld += 1;
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_ANALYTICS_SCAN_BYTES
+        {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             withheld += 1;
             continue;
@@ -1205,6 +1225,9 @@ pub struct PolicySimulation {
     pub evicted_by_cap: usize,
     pub evicted_by_bytes: usize,
     pub evicted_by_dedupe: usize,
+    /// Entries not simulated because the scan byte budget
+    /// or entry cap ran out.
+    pub truncated: usize,
 }
 
 /// Simulate each policy against the non-sensitive entries of
@@ -1224,13 +1247,31 @@ pub fn simulate_policies(
             policies.len()
         ));
     }
-    // Newest first, as stored; cap the scan like analytics.
-    let entries: Vec<&Entry> = history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_ANALYTICS_ENTRIES)
-        .collect();
+    // Newest first, as stored; cap the scan like analytics
+    // (byte budget charged before the sensitivity scan).
+    let mut entries: Vec<&Entry> = Vec::new();
+    let mut truncated = 0usize;
+    let mut charged = 0usize;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_ANALYTICS_SCAN_BYTES
+        {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        if entries.len() >= MAX_ANALYTICS_ENTRIES {
+            truncated += 1;
+            continue;
+        }
+        entries.push(entry);
+    }
 
     let mut out = Vec::with_capacity(policies.len());
     for policy in policies {
@@ -1335,6 +1376,7 @@ pub fn simulate_policies(
             evicted_by_cap: 0,
             evicted_by_bytes: 0,
             evicted_by_dedupe: 0,
+            truncated,
         };
         // Oldest first for evicted_ids.
         for (e, f) in entries.iter().zip(&fate).rev() {
@@ -1439,6 +1481,10 @@ pub struct PrivacyFinding {
 pub struct PrivacyAudit {
     pub analysed: usize,
     pub withheld: usize,
+    /// Entries not examined because the scan byte budget
+    /// or entry cap ran out; the audit covers a prefix,
+    /// never silently partial.
+    pub truncated: usize,
     /// 0 (poor) .. 100 (nothing found). A posture heuristic,
     /// not a guarantee: detection is shape-based.
     pub score: u32,
@@ -1512,12 +1558,27 @@ fn contains_long_token_shape(text: &str) -> bool {
 /// never content.
 pub fn privacy_audit(history: &History, now_unix: i64) -> PrivacyAudit {
     let mut withheld = 0usize;
+    let mut truncated = 0usize;
+    let mut charged = 0usize;
     let mut entries: Vec<&Entry> = Vec::new();
-    for entry in &history.entries {
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            withheld += 1;
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_ANALYTICS_SCAN_BYTES
+        {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             withheld += 1;
         } else if entries.len() < MAX_ANALYTICS_ENTRIES {
             entries.push(entry);
+        } else {
+            truncated += 1;
         }
     }
 
@@ -1530,12 +1591,10 @@ pub fn privacy_audit(history: &History, now_unix: i64) -> PrivacyAudit {
 
     // Duplicates first (needs whole-set view).
     {
-        let mut seen: Vec<(&str, u64)> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for e in &entries {
-            if seen.iter().any(|(t, _)| *t == e.text.as_str()) {
+            if !seen.insert(e.text.as_str()) {
                 record(PrivacyFindingKind::DuplicateContent, e.id);
-            } else {
-                seen.push((e.text.as_str(), e.id));
             }
         }
     }
@@ -1639,6 +1698,7 @@ pub fn privacy_audit(history: &History, now_unix: i64) -> PrivacyAudit {
     PrivacyAudit {
         analysed: entries.len(),
         withheld,
+        truncated,
         score,
         grade,
         findings,
