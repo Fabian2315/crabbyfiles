@@ -357,6 +357,21 @@ pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
             bundle.entries.len()
         ));
     }
+    // Total payload cap first, from lengths alone: a
+    // hand-built bundle of in-cap payloads must refuse
+    // before sensitivity scans and before the output
+    // string materialises hundreds of megabytes.
+    let total_payload: usize = bundle
+        .entries
+        .iter()
+        .flat_map(|e| &e.payloads)
+        .map(|p| p.text.len())
+        .fold(0usize, usize::saturating_add);
+    if total_payload > MAX_BUNDLE_BYTES {
+        return Err(format!(
+            "bundle total payload {total_payload} bytes exceeds the {MAX_BUNDLE_BYTES}-byte total cap"
+        ));
+    }
     // Every invariant the parser enforces is re-checked
     // here, so serialising a hand-built bundle can never
     // emit a bundle its own parser rejects (empty
@@ -629,16 +644,44 @@ pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
     // duplicate ids, or over-cap entries/payloads must
     // not verify `ok` just because its checksums match.
     let mut seen_ids: HashSet<u64> = HashSet::new();
+    // Running total: entries that push the bundle over
+    // the total cap are corruption, and neither checksum
+    // nor sensitivity scans run on payloads past the
+    // caps (a forged bundle must not make verification
+    // scan gigabytes).
+    let mut total_payload = 0usize;
     for (index, entry) in bundle.entries.iter().enumerate() {
+        let mut seen_reps: Vec<Representation> = Vec::new();
+        let dup_rep = entry.payloads.iter().any(|p| {
+            if seen_reps.contains(&p.representation) {
+                true
+            } else {
+                seen_reps.push(p.representation);
+                false
+            }
+        });
+        total_payload = total_payload.saturating_add(
+            entry
+                .payloads
+                .iter()
+                .map(|p| p.text.len())
+                .fold(0usize, usize::saturating_add),
+        );
         let structural = index >= MAX_BUNDLE_ENTRIES
             || !seen_ids.insert(entry.id)
             || entry.payloads.is_empty()
             || entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS
+            || dup_rep
+            || total_payload > MAX_BUNDLE_BYTES
             || entry
                 .payloads
                 .iter()
                 .any(|p| p.text.len() > MAX_BUNDLE_PAYLOAD_BYTES);
-        if structural || entry.payloads.iter().any(|p| !p.checksum.matches(&p.text)) {
+        if structural {
+            corrupted.push(entry.id);
+            continue;
+        }
+        if entry.payloads.iter().any(|p| !p.checksum.matches(&p.text)) {
             corrupted.push(entry.id);
         }
         if entry.payloads.iter().any(|p| looks_sensitive(&p.text)) {

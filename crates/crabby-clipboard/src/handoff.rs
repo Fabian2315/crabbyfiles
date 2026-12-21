@@ -145,7 +145,10 @@ pub struct HandoffPlan {
     pub estimated_seconds: f64,
     /// Offer expiry (unix); frames after this are stale.
     pub expires_unix: i64,
-    /// Manifest checksum over entry ids/sizes/checksums.
+    /// Manifest checksum over the channel, expiry, and
+    /// entry ids/sizes/frame counts/checksums: extending
+    /// the expiry or swapping the channel after planning
+    /// breaks it.
     pub manifest_checksum: u64,
     pub truncated: bool,
 }
@@ -174,12 +177,16 @@ fn frames_for(bytes: usize, channel: HandoffChannel) -> usize {
     bytes.div_ceil(payload).max(1)
 }
 
-fn manifest_checksum(entries: &[PlannedEntry]) -> u64 {
+fn manifest_checksum(plan: &HandoffPlan) -> u64 {
     let mut material = Vec::new();
-    for entry in entries {
+    material.extend_from_slice(plan.channel.token().as_bytes());
+    material.extend_from_slice(&plan.expires_unix.to_le_bytes());
+    for entry in &plan.entries {
         material.extend_from_slice(&entry.id.to_le_bytes());
         material.extend_from_slice(&(entry.bytes as u64).to_le_bytes());
+        material.extend_from_slice(&(entry.frames as u64).to_le_bytes());
         material.extend_from_slice(&entry.checksum.to_le_bytes());
+        material.push(u8::from(entry.pinned));
     }
     fnv1a64(&material)
 }
@@ -283,7 +290,7 @@ pub fn plan_handoff(
         .total_payload_bytes
         .saturating_add((plan.total_frames as u64).saturating_mul(FRAME_OVERHEAD_BYTES as u64));
     plan.estimated_seconds = plan.total_frames as f64 / channel.frames_per_second();
-    plan.manifest_checksum = manifest_checksum(&plan.entries);
+    plan.manifest_checksum = manifest_checksum(&plan);
     Ok(plan)
 }
 
@@ -333,7 +340,7 @@ fn validate_plan(plan: &HandoffPlan) -> Result<(), String> {
     if bytes > plan.channel.total_budget_bytes() {
         return Err("plan payload exceeds the channel budget".into());
     }
-    if plan.manifest_checksum != manifest_checksum(&plan.entries) {
+    if plan.manifest_checksum != manifest_checksum(plan) {
         return Err("plan manifest checksum mismatch".into());
     }
     Ok(())
@@ -450,11 +457,13 @@ pub fn verify_frames(
         if !seen.insert(frame.index) {
             return Err(format!("duplicate frame {}", frame.index));
         }
-        if crc32(&frame.payload) != frame.crc {
-            return Err(format!("frame {} failed its CRC check", frame.index));
-        }
+        // Size before CRC: an oversized forged frame is
+        // refused without hashing megabytes first.
         if frame.payload.len() > plan.channel.frame_payload_bytes().min(MAX_FRAME_BYTES) {
             return Err(format!("frame {} exceeds the size limit", frame.index));
+        }
+        if crc32(&frame.payload) != frame.crc {
+            return Err(format!("frame {} failed its CRC check", frame.index));
         }
     }
     if seen.len() != plan.total_frames {

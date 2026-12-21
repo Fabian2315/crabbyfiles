@@ -404,6 +404,7 @@ fn validate_writable(history: &History) -> Result<(), String> {
     let mut written = 0usize;
     let mut unpinned = 0usize;
     let mut unpinned_bytes = 0usize;
+    let mut pinned_bytes = 0usize;
     for e in &history.entries {
         if e.sensitive || looks_sensitive(&e.text) {
             continue;
@@ -418,7 +419,18 @@ fn validate_writable(history: &History) -> Result<(), String> {
             return refuse("duplicate entry ids or texts would merge on reload");
         }
         written += 1;
-        if !e.pinned {
+        if e.pinned {
+            pinned_bytes = pinned_bytes.saturating_add(e.text.len());
+            // Pinned entries bypass the history caps, so
+            // their total alone can pass the store cap:
+            // refuse here, from lengths, instead of
+            // serialising the whole history first.
+            if pinned_bytes as u64 > MAX_STORE_BYTES {
+                return refuse(&format!(
+                    "pinned entries total {pinned_bytes} bytes, over the {MAX_STORE_BYTES}-byte store limit; nothing was written"
+                ));
+            }
+        } else {
             unpinned += 1;
             unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
         }

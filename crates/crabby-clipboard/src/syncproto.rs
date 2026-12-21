@@ -594,8 +594,17 @@ fn classify_pair(
                         "same version, one side deleted",
                     ),
                 }
-            } else if l.hash == r.hash {
+            } else if l.hash == r.hash && l.bytes == r.bytes {
                 (DeltaAction::UpToDate, 0, "identical content hash")
+            } else if l.hash == r.hash {
+                // Same hash, different size: the manifest
+                // pair is internally inconsistent (forged or
+                // corrupt); never call it up-to-date.
+                (
+                    DeltaAction::Conflict,
+                    0,
+                    "identical content hash, divergent size",
+                )
             } else {
                 match l.version.compare(&r.version) {
                     ClockOrder::After => (DeltaAction::Push, l.bytes, "local version dominates"),
@@ -834,6 +843,11 @@ pub fn plan_conflict_resolutions(
         }
         dups
     }
+    // Forged manifests past the manifest cap get no
+    // resolutions at all rather than unbounded maps.
+    if local.entries.len() > MAX_MANIFEST_ENTRIES || remote.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Vec::new();
+    }
     let dups = dup_keys(local)
         .union(&dup_keys(remote))
         .copied()
@@ -849,12 +863,20 @@ pub fn plan_conflict_resolutions(
         .map(|e| e.key.as_str())
         .collect();
     let mut renamed_keys: HashSet<String> = HashSet::new();
+    let mut resolved_keys: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
+    // A forged plan may repeat one conflict step without
+    // bound: examine at most two manifests' worth of
+    // steps and resolve each key once.
     for step in plan
         .steps
         .iter()
+        .take(MAX_MANIFEST_ENTRIES * 2)
         .filter(|s| matches!(s.action, DeltaAction::Conflict | DeltaAction::DeleteVsEdit))
     {
+        if !resolved_keys.insert(step.key.as_str()) {
+            continue;
+        }
         let (Some(l), Some(r)) = (
             local_by_key.get(step.key.as_str()).copied(),
             remote_by_key.get(step.key.as_str()).copied(),
@@ -892,7 +914,16 @@ pub fn plan_conflict_resolutions(
                     // boundary so the device suffix fits:
                     // slicing at the byte cap panicked when
                     // a multibyte character straddled it.
-                    let suffix = format!("-from-{loser_device}");
+                    // A forged device id can be arbitrarily
+                    // long; the renamed key must still fit
+                    // the sync-key cap, so the device part
+                    // is truncated to the device-id cap on a
+                    // char boundary.
+                    let mut device_end = loser_device.len().min(MAX_DEVICE_ID_BYTES);
+                    while device_end > 0 && !loser_device.is_char_boundary(device_end) {
+                        device_end -= 1;
+                    }
+                    let suffix = format!("-from-{}", &loser_device[..device_end]);
                     let mut budget = MAX_SYNC_KEY_BYTES.saturating_sub(suffix.len());
                     while budget > 0 && !step.key.is_char_boundary(budget) {
                         budget -= 1;
