@@ -2557,3 +2557,25 @@ mod tests {
         assert_eq!(entries[0].value, REDACTED);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_sensitive_key_and_url_separator_variants() {
+        assert!(
+            is_sensitive_key("ext.account/password"),
+            "slash-separated password missed"
+        );
+        assert!(is_sensitive_key("ext account password"));
+        assert!(
+            value_has_url_credentials("https://user:pass\t@host.example/"),
+            "tab in authority laundered credentials"
+        );
+        assert!(
+            value_has_url_credentials("https:\\\\user:pass@host.example/"),
+            "backslash authority missed"
+        );
+    }
+}

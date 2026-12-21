@@ -4567,3 +4567,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_wasm4_parse_truncated_locals_and_dup_sections_refused() {
+        // code section: count=1 body_size=1 body=[local_groups=1] (truncated decl)
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.extend([0x0a, 0x03, 0x01, 0x01, 0x01]);
+        assert!(
+            wasm4_parse(&m).is_err(),
+            "truncated locals panicked/accepted"
+        );
+        // Duplicate type section.
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.extend([1, 4, 1, 0x60, 0, 0, 1, 4, 1, 0x60, 0, 0]);
+        assert!(wasm4_parse(&m).is_err(), "duplicate section accepted");
+        // Export count over cap silently truncated by count.min(64).
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.extend([7, 2, 65, 0]);
+        assert!(wasm4_parse(&m).is_err(), "export count over cap truncated");
+    }
+    #[test]
+    fn proof12_ipp_reasons_unknown_and_over_cap_not_ready() {
+        assert!(
+            !ipp_classify_reasons(&["vendor-secret-state-error"]).ready,
+            "unknown reason ready"
+        );
+        let mut reasons = vec!["none"; 64];
+        reasons.push("media-jam-error");
+        let out = ipp_classify_reasons(&reasons);
+        assert!(
+            !out.ready && out.errors >= 1,
+            "error past cap dropped: {out:?}"
+        );
+    }
+}

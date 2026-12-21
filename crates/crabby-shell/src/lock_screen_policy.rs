@@ -912,3 +912,32 @@ mod proof7b_tests {
         assert_eq!(p2.idle_timeout_secs, 60);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_lock_policy_header_clamp_partial_refused() {
+        // Headerless text is not a lock policy: safe defaults stand.
+        let p = LockPolicy::from_text("idle\t0\npreview\tshow\nrequire\tnever\n");
+        assert_eq!(p, LockPolicy::default(), "headerless policy applied");
+        // Out-of-range / non-canonical values keep defaults, never clamp.
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t-5\nattempts\t0\t0\ndynamic\t1\tgarbage\t0\nmethods\tpassword,junk\n");
+        assert_eq!(p.idle_timeout_secs, LockPolicy::default().idle_timeout_secs);
+        assert_eq!(p.max_attempts, DEFAULT_MAX_ATTEMPTS);
+        assert_eq!(p.base_lockout_secs, DEFAULT_BASE_LOCKOUT_SECS);
+        assert!(!p.dynamic_lock, "partial dynamic line applied");
+        assert_eq!(
+            p.configured_methods,
+            LockPolicy::default().configured_methods,
+            "junk method filtered into policy"
+        );
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t+060\n");
+        assert_eq!(
+            p.idle_timeout_secs,
+            LockPolicy::default().idle_timeout_secs,
+            "non-canonical idle accepted"
+        );
+    }
+}

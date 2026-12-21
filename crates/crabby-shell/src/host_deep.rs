@@ -2445,3 +2445,32 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_ipp_uri_localhost_spoof_refused() {
+        for uri in [
+            "ipp://localhost.evil.example/ipp",
+            "ipp://localhost@evil.example/ipp",
+            "ipp://localhost:631@evil.example/ipp",
+        ] {
+            assert!(
+                ipp_encode_request(IPP_GET_PRINTER_ATTRIBUTES, 1, uri).is_err(),
+                "{uri} accepted"
+            );
+        }
+        assert!(
+            ipp_encode_request(IPP_GET_PRINTER_ATTRIBUTES, 0, "ipp://localhost/ipp").is_err(),
+            "request_id 0 accepted"
+        );
+        assert!(ipp_encode_request(
+            IPP_GET_PRINTER_ATTRIBUTES,
+            1,
+            "ipp://localhost:631/ipp/print"
+        )
+        .is_ok());
+    }
+}

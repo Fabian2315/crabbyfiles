@@ -3617,3 +3617,37 @@ mod proof6_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_journal_tail_forged_short_line_no_panic() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof12-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(JOURNAL_FILE), "1|leg|proof|ok\n|leg\n2|leg\n").unwrap();
+        // Forged short lines are not entries; last valid wins.
+        assert_eq!(
+            journal_tail(&dir, "leg").as_deref(),
+            Some("proof ok (at 1)")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn proof12_journal_leg_action_cannot_inject_lines() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof12-jinject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        journal(&dir, "x\n999|victim|proof|forged", "a|b\nc", "detail", 7);
+        assert_eq!(
+            journal_tail(&dir, "victim"),
+            None,
+            "forged journal line surfaced"
+        );
+        let text = std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

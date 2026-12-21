@@ -967,3 +967,21 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_positional_properties_never_shift() {
+        assert!(
+            cardinals(&[4_294_967_296, 2]).is_empty(),
+            "invalid cardinal shifted later values"
+        );
+        assert_eq!(cardinals(&[7, 9]), vec![7, 9]);
+        assert!(
+            parse_workareas(&[0, 0, 0, 1040, 1920, 0, 1920, 1040]).is_empty(),
+            "invalid quad shifted desktop 1 into slot 0"
+        );
+    }
+}

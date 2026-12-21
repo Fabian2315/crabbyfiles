@@ -1898,3 +1898,20 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_http_duplicate_location_space_colon_status_trailer_refused() {
+        for raw in [
+            &b"HTTP/1.1 302 Found\r\nLocation : /v1/search\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n"[..],
+            b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 999\r\n\r\n",
+        ] {
+            assert!(parse_http_response(raw).is_err(), "accepted: {:?}", String::from_utf8_lossy(raw));
+        }
+    }
+}

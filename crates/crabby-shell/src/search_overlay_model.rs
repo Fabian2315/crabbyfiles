@@ -1683,3 +1683,29 @@ mod proof11_tests {
         assert_eq!(highlight_ranges("Hello", "ell"), vec![(1, 4)]);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_history_header_and_selection_extreme_delta() {
+        assert!(
+            SearchHistory::parse("password hunter2\n")
+                .entries()
+                .is_empty(),
+            "headerless history accepted"
+        );
+        let c = SearchCorpus::builtin();
+        let mut overlay = SearchOverlay::new(SearchHistory::new());
+        overlay.open();
+        overlay.set_query("workspace");
+        let count: usize = overlay.groups(&c, 0).iter().map(|g| g.results.len()).sum();
+        assert!(count > 1);
+        assert!(
+            overlay.move_selection(&c, 0, isize::MIN).is_some(),
+            "extreme delta panicked/wrapped"
+        );
+        assert!(overlay.move_selection(&c, 0, isize::MAX).is_some());
+    }
+}

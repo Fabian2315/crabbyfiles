@@ -3753,3 +3753,19 @@ mod executor_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_redact_secrets_unicode_offset_no_panic_no_leak() {
+        let out = redact_secrets("\u{130}password\u{e9} hunter2");
+        assert!(
+            !out.contains("hunter2") || out.contains("[redacted]"),
+            "{out:?}"
+        );
+        let out = redact_secrets("\u{130}password=hunter2");
+        assert!(!out.contains("hunter2"), "secret leaked: {out:?}");
+    }
+}

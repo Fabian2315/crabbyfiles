@@ -2127,3 +2127,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_geometry_extremes_and_ipp_uri_spoof_refused() {
+        assert_eq!(pointer_lock_clamp(0, 0, (i32::MAX, 0, 1, 0)), (i32::MAX, 0));
+        assert!(
+            layer_anchor_geometry((100, 100), 0x0f, (0, i32::MAX, 0, i32::MAX), (0, 0)).is_err()
+        );
+        assert!(
+            layer_anchor_geometry((-100, 100), 0x05, (0, 0, 0, 0), (10, 10)).is_err(),
+            "negative output accepted"
+        );
+        assert!(
+            layer_anchor_geometry((100, 100), 0x05, (0, 0, 0, 0), (200, 10)).is_err(),
+            "oversize accepted"
+        );
+        assert!(
+            ipp_encode_readonly(IPP_OP_GET_PRINTER_ATTRS, "ipp://127.0.0.1.evil.example/ipp")
+                .is_err()
+        );
+        assert!(
+            ipp_encode_readonly(IPP_OP_GET_PRINTER_ATTRS, "ipp://127.0.0.1@evil.example/ipp")
+                .is_err()
+        );
+    }
+}

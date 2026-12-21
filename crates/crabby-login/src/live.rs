@@ -1270,3 +1270,39 @@ mod proof10_tests {
         assert_eq!(parse_xkb_query(&text).as_deref(), Some("fr"));
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn proof12_session_program_symlink_to_env_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof12-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join("real-env");
+        std::fs::write(&env, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Symlink named like a session, pointing at a file named env in a subdir.
+        let sub = dir.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("env");
+        std::fs::copy(&env, &target).unwrap();
+        let link = dir.join("session");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let argv = vec![
+            link.to_string_lossy().into_owned(),
+            "LD_PRELOAD=/tmp/evil.so".into(),
+            "/usr/bin/crabby-shell".into(),
+        ];
+        assert!(
+            resolve_program_in(&argv, &[]).is_err(),
+            "symlink to env trusted as session"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

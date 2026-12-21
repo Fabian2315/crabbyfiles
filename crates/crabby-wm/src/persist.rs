@@ -1179,3 +1179,23 @@ mod proof9_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_restore_noncanonical_escapes_and_ids_refused() {
+        let text = format!("{WM_SESSION_HEADER}\nworkspace\t1\t%FF%FE\tmaster-stack\nworkspace\t0\tZero\tmaster-stack\nworkspace\t+010\tPlus\tmaster-stack\nworkspace\t18446744073709551615\tMax\tmaster-stack\nworkspace\t2\tcaf%C3%A9\tmaster-stack\n");
+        let (wm, report) = deserialize_wm(&text);
+        assert!(
+            wm.workspaces.is_empty(),
+            "hostile workspaces restored: {:?}",
+            wm.workspaces
+                .iter()
+                .map(|w| (w.id, &w.name))
+                .collect::<Vec<_>>()
+        );
+        assert!(!report.is_clean());
+    }
+}

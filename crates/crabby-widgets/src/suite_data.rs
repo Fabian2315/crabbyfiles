@@ -859,3 +859,28 @@ mod proof7b_tests {
         assert!(s.upcoming[0].all_day);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_ics_duplicate_fields_and_structure_refused() {
+        // Duplicate SUMMARY/DTSTART: appended forged fields must not hide/move the event.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Real\nDTSTART:20261220T120000Z\nSUMMARY:Forged\nDTSTART:20200101T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ics, 1_797_372_330, -300).unwrap();
+        assert_eq!(
+            out.upcoming.len(),
+            1,
+            "duplicate DTSTART hid event: {out:?}"
+        );
+        assert_eq!(out.upcoming[0].title, "Real");
+        // Missing END:VCALENDAR / event outside calendar is not a calendar.
+        assert!(parse_calendar_ics(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:X\nDTSTART:20261220T120000Z\nEND:VEVENT\n",
+            1_797_372_330,
+            -300
+        )
+        .is_err());
+    }
+}

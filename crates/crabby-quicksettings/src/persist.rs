@@ -1119,3 +1119,27 @@ mod proof7_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_store_exact_records_no_alias_clamp_trailing() {
+        let (state, _) = deserialize("crabby-quicksettings 1 junk\ntoggle bluetooth true extra\nslider volume +250 junk\nmuted 1\n").unwrap();
+        assert!(
+            !state.get(crate::model::Toggle::Bluetooth),
+            "alias/trailing toggle applied"
+        );
+        assert_ne!(
+            state.slider(crate::model::Slider::Volume),
+            100,
+            "slider clamped+applied"
+        );
+        assert!(!state.muted, "muted alias applied");
+        assert!(
+            deserialize_bytes(b"crabby-quicksettings 1\ntoggle wifi on\xff\n").is_err(),
+            "invalid UTF-8 lossy-repaired"
+        );
+    }
+}

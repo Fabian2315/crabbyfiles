@@ -3573,3 +3573,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_wasm5_parse_version_dup_start_locals_refused() {
+        // Header-only module: no type/func/code is not a module.
+        assert!(
+            wasm5_parse(b"\0asm\x01\0\0\0").is_err(),
+            "empty module accepted"
+        );
+        // Unsupported version.
+        let mut m = wasm5_first_party_module("simd-add");
+        m[4] = 2;
+        assert!(wasm5_parse(&m).is_err(), "version 2 accepted");
+        // Start section (8) appended: a start function must not parse Ok.
+        let mut m = wasm5_first_party_module("simd-add");
+        m.extend([8, 1, 0]);
+        assert!(wasm5_parse(&m).is_err(), "start section accepted");
+        // Duplicate type section appended after code.
+        let mut m = wasm5_first_party_module("simd-add");
+        m.extend([1, 4, 1, 0x60, 0, 0]);
+        assert!(
+            wasm5_parse(&m).is_err(),
+            "duplicate/out-of-order section accepted"
+        );
+    }
+    #[test]
+    fn proof12_pointer_axis_extreme_delta_refused() {
+        let mut axis = PointerAxis::default();
+        assert!(axis.accumulate(i64::MIN, 1000).is_err());
+        assert!(axis.accumulate(1000, i64::MIN).is_err());
+        axis.remainder_milli = i64::MAX;
+        assert!(axis.accumulate(1000, 1000).is_err(), "remainder overflow");
+    }
+    #[test]
+    fn proof12_ipp_negotiate_invalid_supported_and_lease_overflow() {
+        let requested = JobTemplate {
+            copies: 500,
+            sides: "bogus".into(),
+            media: "bogus".into(),
+            quality: 9,
+            color: true,
+        };
+        let supported = PrinterSupported {
+            copies_max: 0,
+            sides: vec!["one-sided"],
+            media: vec!["iso_a4_210x297mm"],
+            qualities: vec![3],
+            color_supported: false,
+        };
+        let defaults = JobTemplate {
+            copies: 500,
+            sides: "also-bogus".into(),
+            media: "also-bogus".into(),
+            quality: 9,
+            color: true,
+        };
+        let (out, _) = ipp_negotiate_defaults(&requested, &supported, &defaults);
+        assert_eq!(out.copies, 1, "copies_max=0 must not panic/clamp-forge");
+        assert_eq!(out.sides, "one-sided", "unsupported default substituted");
+        assert_eq!(out.media, "iso_a4_210x297mm");
+        assert_eq!(out.quality, 3);
+        let lease = SubscriptionLease {
+            granted_secs: i64::MAX,
+            started_at: i64::MAX,
+        };
+        assert_eq!(lease.expires_at(), i64::MAX, "lease expiry overflowed");
+        assert_eq!(lease.state(0), "active");
+    }
+}

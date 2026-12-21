@@ -4341,3 +4341,45 @@ mod executor_tests {
         assert!(out.attempted.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_duplicate_grants_most_restrictive_and_allow_once_not_persisted() {
+        let text = "security.require_password_on_wake=true\nsecurity.require_password_on_wake=false\napp_permission=org.example.Cam:camera:deny\napp_permission=org.example.Cam:camera:allow\nagent_permission=network:deny\nagent_permission=network:allow\nagent_permission=spend_money:allow_once\n";
+        let (s, _) = PrivacySecuritySettings::parse_config(text, 1_700_000_000);
+        assert!(
+            s.require_password_on_wake,
+            "appended scalar weakened policy"
+        );
+        let cam = s
+            .app_grants()
+            .iter()
+            .find(|g| g.app_id == "org.example.Cam")
+            .unwrap();
+        assert_eq!(cam.decision, Decision::Deny, "appended grant overrode deny");
+        assert_eq!(
+            s.agent_decision(AgentCapability::NetworkAccess, 1_700_000_000),
+            AgentDecision::Deny
+        );
+        assert_ne!(
+            s.agent_decision(AgentCapability::SpendMoney, 1_700_000_000),
+            AgentDecision::AllowOnce,
+            "persisted allow_once resurrected"
+        );
+    }
+    #[test]
+    fn proof12_redact_summary_spaced_json_option_forms() {
+        for text in [
+            "password = hunter2",
+            "{\"password\":\"hunter2\"}",
+            "--password=hunter2",
+            "token: hunter2",
+        ] {
+            let out = redact_summary(text);
+            assert!(!out.contains("hunter2"), "{text:?} leaked as {out:?}");
+        }
+    }
+}

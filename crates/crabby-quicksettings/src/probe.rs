@@ -635,3 +635,32 @@ mod proof10_tests {
         assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 +4567"), None);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_probe_clamps_and_garbage_status_refused() {
+        assert!(
+            parse_battery("150", "Charging", "BAT0").is_none(),
+            "capacity clamped"
+        );
+        assert!(
+            parse_battery("50", "garbage", "BAT0").is_none(),
+            "garbage status yielded battery"
+        );
+        assert!(
+            parse_battery("50", "Charging", "../../etc").is_none(),
+            "hostile name interpolated"
+        );
+        assert!(
+            parse_brightness("150", "100").is_none(),
+            "brightness clamped"
+        );
+        assert!(
+            parse_loadavg("0.10 0.20 0.30 999/1 0").is_none(),
+            "running>total/pid0 accepted"
+        );
+    }
+}

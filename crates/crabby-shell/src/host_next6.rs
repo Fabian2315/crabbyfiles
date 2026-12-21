@@ -3292,3 +3292,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_wasm6_local_set_huge_and_missing_end_refused() {
+        // i32.const 1; local.set 1000000; end
+        let body = [0x41, 0x01, 0x21, 0xc0, 0x84, 0x3d, 0x0b];
+        assert!(
+            wasm6_execute_body(&body, 1000).is_err(),
+            "huge local index allocated"
+        );
+        assert!(
+            wasm6_execute_body(&[0x41, 0x01], 1000).is_err(),
+            "missing end accepted"
+        );
+        assert!(
+            wasm6_execute_body(&[0x41, 0x01, 0x0b, 0x41, 0x02], 1000).is_err(),
+            "trailing bytes accepted"
+        );
+    }
+}

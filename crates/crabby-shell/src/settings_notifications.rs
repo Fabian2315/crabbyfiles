@@ -5030,3 +5030,20 @@ mod bridge_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_app_id_case_variant_restrictive_fields_apply() {
+        let text = "version=1\napp.Foo.enabled=false\napp.Foo.show_on_lock_screen=false\napp.foo.lock_preview=always\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled, "case-variant enabled=false discarded");
+        assert!(
+            !s.apps[0].show_on_lock_screen,
+            "case-variant lock field discarded"
+        );
+    }
+}

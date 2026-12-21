@@ -2818,3 +2818,15 @@ mod proof7_tests {
         assert!(notification_is_sensitive("Chat", "Hi", "(123) 456", ""));
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_sensitive_plural_keyword_forms() {
+        assert!(notification_is_sensitive("Chat", "Your codes", "1234", ""));
+        assert!(notification_is_sensitive("Chat", "PINs: 1234", "", ""));
+        assert!(notification_is_sensitive("Chat", "secrets", "hunter2", ""));
+    }
+}

@@ -985,3 +985,23 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_trash_target_cannot_escape() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof12-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["../../etc/passwd", "/etc/passwd", "..", "a/b"] {
+            let target = trash_target(&dir, name);
+            assert_eq!(
+                target.parent(),
+                Some(dir.as_path()),
+                "{name:?} escaped to {target:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

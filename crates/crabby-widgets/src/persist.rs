@@ -1319,3 +1319,20 @@ mod proof5_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_board_json_noncanonical_numbers_and_size_refused() {
+        for text in [
+            r#"{"format":"crabby-widgets-board","version":1.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1e0,"kind":"clock"}]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1,"kind":"clock","size":123}]}"#,
+            "{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{\"id\":1,\"kind\":\"notes\",\"config\":{\"note\":\"\\u+041\"}}]}",
+        ] {
+            assert!(deserialize_board(text).is_err(), "accepted: {text}");
+        }
+    }
+}
