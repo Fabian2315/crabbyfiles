@@ -363,16 +363,18 @@ fn keyboard_neighbours(a: char, b: char) -> bool {
 /// plain substitutions (10) and indels (10). Case-insensitive;
 /// capped word length.
 pub fn keyboard_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a
-        .chars()
-        .take(MAX_WORD_CHARS)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let b: Vec<char> = b
-        .chars()
-        .take(MAX_WORD_CHARS)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    // Over-cap words were truncated before comparing, so
+    // distinct long words scored an exact-match 0 (proof13).
+    // Report a past-cap sentinel instead, never 0.
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    if a_len > MAX_WORD_CHARS || b_len > MAX_WORD_CHARS {
+        if a.eq_ignore_ascii_case(b) {
+            return 0;
+        }
+        return ((MAX_WORD_CHARS + 1) * 10).max(a_len.abs_diff(b_len) * 10);
+    }
+    let a: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
     let (n, m) = (a.len(), b.len());
     // Three rolling rows (transposition needs i-2): the full
     // (n+1)x(m+1) Vec<Vec<_>> allocated a row Vec per char,
@@ -434,8 +436,15 @@ fn edit_distance_capped(a: &[char], b: &[char], cap: usize) -> usize {
 /// Plain Levenshtein distance (capped words), for the ranker
 /// and for callers who want the unweighted number.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().take(MAX_WORD_CHARS).collect();
-    let b: Vec<char> = b.chars().take(MAX_WORD_CHARS).collect();
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    if a_len > MAX_WORD_CHARS || b_len > MAX_WORD_CHARS {
+        if a == b {
+            return 0;
+        }
+        return (MAX_WORD_CHARS + 1).max(a_len.abs_diff(b_len));
+    }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
     let (n, m) = (a.len(), b.len());
     let mut prev: Vec<usize> = (0..=m).collect();
     let mut cur = vec![0usize; m + 1];

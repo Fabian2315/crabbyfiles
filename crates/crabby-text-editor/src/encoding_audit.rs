@@ -198,9 +198,11 @@ pub struct Utf16Plan {
 pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
     let mut plan = Utf16Plan::default();
     let mut body = bytes;
+    let mut bom_len = 0usize;
     match (endian, detect_bom(bytes)) {
         (Endian::Little, Some(BomKind::Utf16Le)) | (Endian::Big, Some(BomKind::Utf16Be)) => {
-            body = &bytes[2..]
+            body = &bytes[2..];
+            bom_len = 2;
         }
         _ => {}
     }
@@ -231,14 +233,14 @@ pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
                 i += 2;
             } else {
                 plan.unpaired_high += 1;
-                record_unpaired(&mut plan, i * 2);
+                record_unpaired(&mut plan, bom_len + i * 2);
                 plan.codepoints += 1;
                 plan.estimated_utf8_bytes += 3; // U+FFFD
                 i += 1;
             }
         } else if (0xDC00..0xE000).contains(&u) {
             plan.unpaired_low += 1;
-            record_unpaired(&mut plan, i * 2);
+            record_unpaired(&mut plan, bom_len + i * 2);
             plan.codepoints += 1;
             plan.estimated_utf8_bytes += 3;
             i += 1;

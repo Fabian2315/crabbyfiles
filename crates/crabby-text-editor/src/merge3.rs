@@ -199,6 +199,7 @@ fn majority_ending(text: &str) -> Option<&'static str> {
 /// which requires the run length to match the opening marker.
 fn marker_run(inputs: [&str; 3]) -> usize {
     let mut longest = 0usize;
+    let mut present: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for text in inputs {
         for line in text.lines() {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -213,11 +214,24 @@ fn marker_run(inputs: [&str; 3]) -> usize {
                 };
                 if shaped {
                     longest = longest.max(run);
+                    present.insert(run);
                 }
             }
         }
     }
-    (longest + 1).max(7).min(128)
+    // One longer than the longest, but capping at 128 could
+    // collide with a content line of exactly 128 (proof13).
+    // Past the cap, pick the smallest run >= 7 absent from
+    // the content: bounded by the number of distinct runs.
+    if longest < 128 {
+        (longest + 1).max(7)
+    } else {
+        let mut run = 7usize;
+        while present.contains(&run) {
+            run += 1;
+        }
+        run
+    }
 }
 
 fn check_input(name: &str, text: &str) -> Result<(), String> {

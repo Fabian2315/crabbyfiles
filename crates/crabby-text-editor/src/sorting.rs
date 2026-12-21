@@ -148,7 +148,92 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 struct NumberKey {
     negative: bool,
     digits: String,
-    exp: i64,
+    /// Decimal exponent as (negative, magnitude digits):
+    /// saturating at 10^12 collapsed distinct huge exponents
+    /// and let the text tiebreak invert the order (proof13).
+    exp: (bool, String),
+}
+
+/// Compare signed big-decimal exponents.
+fn cmp_exp(a: &(bool, String), b: &(bool, String)) -> Ordering {
+    match (a.0, b.0) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)),
+        (true, true) => b.1.len().cmp(&a.1.len()).then_with(|| b.1.cmp(&a.1)),
+    }
+}
+
+fn mag_add_small(digits: &str, add: u64) -> String {
+    let mut out: Vec<u8> = digits.bytes().map(|b| b - b'0').collect();
+    let mut carry = add;
+    let mut i = out.len();
+    while carry > 0 {
+        if i == 0 {
+            out.insert(0, 0);
+            i = 1;
+        }
+        i -= 1;
+        let sum = out[i] as u64 + carry % 10;
+        out[i] = (sum % 10) as u8;
+        carry = carry / 10 + sum / 10;
+    }
+    out.iter().map(|d| (b'0' + d) as char).collect()
+}
+
+/// Magnitude minus small; caller ensures magnitude > sub.
+fn mag_sub_small(digits: &str, sub: u64) -> String {
+    let mut out: Vec<u8> = digits.bytes().map(|b| b - b'0').collect();
+    let mut borrow = sub;
+    let mut i = out.len();
+    while borrow > 0 {
+        i -= 1;
+        let take = (borrow % 10) as i64;
+        let mut v = out[i] as i64 - take;
+        borrow /= 10;
+        if v < 0 {
+            v += 10;
+            borrow += 1;
+        }
+        out[i] = v as u8;
+    }
+    let text: String = out.iter().map(|d| (b'0' + d) as char).collect();
+    let trimmed = text.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// (negative, magnitude) + small delta, normalised; zero is
+/// (false, "0").
+fn exp_add_small(neg: bool, mag: &str, delta: i64) -> (bool, String) {
+    if delta == 0 {
+        return (neg && mag != "0", mag.to_string());
+    }
+    if mag == "0" {
+        return (delta < 0, delta.unsigned_abs().to_string());
+    }
+    let delta_neg = delta < 0;
+    let delta_mag = delta.unsigned_abs();
+    if neg == delta_neg {
+        (neg, mag_add_small(mag, delta_mag))
+    } else {
+        let delta_text = delta_mag.to_string();
+        let mag_cmp = mag
+            .len()
+            .cmp(&delta_text.len())
+            .then_with(|| mag.cmp(&delta_text));
+        match mag_cmp {
+            Ordering::Greater => (neg, mag_sub_small(mag, delta_mag)),
+            Ordering::Equal => (false, "0".to_string()),
+            Ordering::Less => {
+                let diff = delta_mag - mag.parse::<u64>().unwrap_or(0);
+                (delta_neg, diff.to_string())
+            }
+        }
+    }
 }
 
 fn cmp_number_key(x: &NumberKey, y: &NumberKey) -> Ordering {
@@ -156,7 +241,7 @@ fn cmp_number_key(x: &NumberKey, y: &NumberKey) -> Ordering {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
-        (false, false) => x.exp.cmp(&y.exp).then_with(|| x.digits.cmp(&y.digits)),
+        (false, false) => cmp_exp(&x.exp, &y.exp).then_with(|| x.digits.cmp(&y.digits)),
     };
     match (x.negative, y.negative) {
         (true, false) => Ordering::Less,
@@ -206,9 +291,9 @@ fn first_number(line: &str) -> Option<NumberKey> {
             }
             // Optional exponent, only when digits follow the
             // optional sign (`5e` / `5e+` key on 5, the `e`
-            // is prose). Magnitude saturates: ordering only
-            // needs comparisons, never the true value.
-            let mut exp: i64 = 0;
+            // is prose). Kept as a digit string: saturating
+            // collapsed distinct huge exponents (proof13).
+            let mut exp: (bool, String) = (false, "0".to_string());
             if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
                 let mut k = j + 1;
                 let exp_negative = k < bytes.len() && bytes[k] == b'-';
@@ -216,15 +301,13 @@ fn first_number(line: &str) -> Option<NumberKey> {
                     k += 1;
                 }
                 if k < bytes.len() && (bytes[k] as char).is_ascii_digit() {
-                    let mut value: i64 = 0;
+                    let start = k;
                     while k < bytes.len() && (bytes[k] as char).is_ascii_digit() {
-                        value = value
-                            .saturating_mul(10)
-                            .saturating_add((bytes[k] - b'0') as i64)
-                            .min(1_000_000_000_000);
                         k += 1;
                     }
-                    exp = if exp_negative { -value } else { value };
+                    let mag = line[start..k].trim_start_matches('0');
+                    let mag = if mag.is_empty() { "0" } else { mag };
+                    exp = (exp_negative && mag != "0", mag.to_string());
                 }
             }
             let combined = format!("{int_raw}{frac_raw}");
@@ -236,9 +319,13 @@ fn first_number(line: &str) -> Option<NumberKey> {
             // -0 == 0: normalise the sign of zero away.
             let negative = negative && !digits.is_empty();
             let exp = if digits.is_empty() {
-                0
+                (false, "0".to_string())
             } else {
-                int_raw.len() as i64 - 1 - leading_zeros as i64 + exp
+                exp_add_small(
+                    exp.0,
+                    &exp.1,
+                    int_raw.len() as i64 - 1 - leading_zeros as i64,
+                )
             };
             return Some(NumberKey {
                 negative,
@@ -610,7 +697,11 @@ mod proof13_tests {
             Ordering::Less
         );
         assert_eq!(
-            compare_lines("x 1e-2000000000000", "x 1e-10000000000000", SortMode::Numeric),
+            compare_lines(
+                "x 1e-2000000000000",
+                "x 1e-10000000000000",
+                SortMode::Numeric
+            ),
             Ordering::Greater
         );
     }

@@ -520,12 +520,23 @@ impl Signature {
                         in_str = Some(c);
                     } else {
                         let rest = &text[i + 1..];
-                        let closes = rest
-                            .chars()
-                            .take_while(|&ch| {
-                                !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
-                            })
-                            .any(|ch| ch == '\'');
+                        // A char literal may itself be a bracket
+                        // (')' / '('): the closes-before-bracket
+                        // heuristic dropped the rest of the
+                        // parameter list (proof13).
+                        let mut it = rest.chars();
+                        let char_literal = match it.next() {
+                            Some('\\') => it.next().is_some() && it.next() == Some('\''),
+                            Some(first) if first != '\'' => it.next() == Some('\''),
+                            _ => false,
+                        };
+                        let closes = char_literal
+                            || rest
+                                .chars()
+                                .take_while(|&ch| {
+                                    !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
+                                })
+                                .any(|ch| ch == '\'');
                         if closes {
                             in_str = Some(c);
                         }

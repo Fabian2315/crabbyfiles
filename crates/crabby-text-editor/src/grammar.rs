@@ -154,7 +154,9 @@ impl GrammarReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        // A truncated scan never examined the tail, so it
+        // cannot claim the document is clean (proof13).
+        !self.truncated && self.findings.is_empty()
     }
 }
 

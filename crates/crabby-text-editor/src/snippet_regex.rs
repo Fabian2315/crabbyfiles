@@ -418,9 +418,10 @@ impl Parser {
         while let Some(c) = self.peek().filter(|c| c.is_ascii_digit()) {
             n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
             self.pos += 1;
-            if self.pos - start > 10 {
-                break;
-            }
+            // No digit cap: stopping at 11 digits left a 12th
+            // before '}', so a{999999999999} parsed as literal
+            // text instead of TooComplex (proof13). Saturating
+            // arithmetic keeps huge counts bounded.
         }
         if self.pos == start {
             None

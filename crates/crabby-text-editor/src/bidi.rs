@@ -657,8 +657,11 @@ pub fn visual_order(text: &str, base: Option<BaseDirection>) -> (Vec<VisualChar>
     let chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS).collect();
     let (resolved, mut report) = resolve_levels(text, base);
     let mut items: Vec<VisualChar> = Vec::new();
-    for (i, (&ch, &(class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
-        if class.is_formatting() && bidi_class(ch).is_formatting() {
+    for (i, (&ch, &(_class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
+        // An override rewrites BN to L in resolved classes, so
+        // requiring both let a word joiner survive while
+        // formatting_removed counted it removed (proof13).
+        if bidi_class(ch).is_formatting() {
             continue;
         }
         items.push(VisualChar {
