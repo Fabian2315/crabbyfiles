@@ -450,11 +450,18 @@ pub fn pulse_toa_residual_secs21(
         return None;
     }
     let raw = observed_unix - predicted_unix;
-    let quotient = raw / period_secs;
-    if !quotient.is_finite() {
+    // Preserve the proof-11 refusal when the pulse count
+    // itself is unrepresentable (quotient overflow).
+    if !raw.is_finite() || !(raw / period_secs).is_finite() {
         return None;
     }
-    let wrapped = raw - period_secs * quotient.round();
+    // Exact remainder, not raw - P*round(raw/P): when P is
+    // far below the f64 spacing at |raw| the product form
+    // lands many periods outside (-P/2, P/2] (proof 14).
+    let mut wrapped = raw.rem_euclid(period_secs);
+    if wrapped > period_secs / 2.0 {
+        wrapped -= period_secs;
+    }
     wrapped.is_finite().then_some(wrapped)
 }
 
@@ -611,7 +618,8 @@ pub fn density_ratio_from_pulsation21(
     if !positive21(pulsation_constant_days, 1.0e3) || !positive21(period_days, 1.0e5) {
         return None;
     }
-    Some((pulsation_constant_days / period_days).powi(2))
+    let ratio = (pulsation_constant_days / period_days).powi(2);
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Roche-lobe radius as a fraction of the orbital
@@ -3381,7 +3389,12 @@ pub fn coordination_offset_secs21(distance_m: f64, speed_m_s: f64, cycle_secs: f
     {
         return None;
     }
-    Some((distance_m / speed_m_s).rem_euclid(cycle_secs))
+    let travel = distance_m / speed_m_s;
+    if !travel.is_finite() {
+        return None;
+    }
+    let offset = travel.rem_euclid(cycle_secs);
+    offset.is_finite().then_some(offset)
 }
 
 /// Deterministic (fluid) queue at the end of red: arrivals

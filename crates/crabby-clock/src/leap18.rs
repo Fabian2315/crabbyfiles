@@ -1569,6 +1569,15 @@ pub fn fit_ephemeris18(timed: &[TimedTransit18]) -> Option<EphemerisFit18> {
         let r = (t.unix - model) / t.sigma_secs;
         chi2 += r * r;
     }
+    // Absurdly small sigmas overflow chi2 to inf even for
+    // an exact fit (rounding-level residuals); saturate
+    // chi2 at f64::MAX instead of reporting Some(inf) or
+    // refusing a good fit (proof 14; proof 11 pinned the
+    // exact-fit case). Non-finite variances still refuse.
+    let chi2 = chi2.min(f64::MAX);
+    if !var_t0.is_finite() || !var_p.is_finite() || !cov.is_finite() {
+        return None;
+    }
     Some(EphemerisFit18 {
         ephemeris: eph,
         t0_sigma_secs: var_t0.sqrt(),
@@ -1587,6 +1596,12 @@ pub fn predicted_transit_sigma18(fit: &EphemerisFit18, epoch: i64) -> Option<f64
         || !fit.t0_sigma_secs.is_finite()
         || !fit.period_sigma_secs.is_finite()
         || !fit.covariance.is_finite()
+        // Forged fits: sigmas are non-negative and the
+        // covariance cannot exceed the sigma product
+        // (Cauchy-Schwarz); squaring hid both (proof 14).
+        || fit.t0_sigma_secs < 0.0
+        || fit.period_sigma_secs < 0.0
+        || fit.covariance.abs() > fit.t0_sigma_secs * fit.period_sigma_secs
     {
         return None;
     }
@@ -1720,6 +1735,8 @@ pub fn fit_quadratic_ephemeris18(timed: &[TimedTransit18]) -> Option<QuadraticFi
         let r = (t.unix - model) / t.sigma_secs;
         chi2 += r * r;
     }
+    // Saturate like the linear fit (see above).
+    let chi2 = chi2.min(f64::MAX);
     Some(QuadraticFit18 {
         t0_unix: t0,
         period_secs: period,
