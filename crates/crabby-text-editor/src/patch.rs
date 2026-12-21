@@ -1248,3 +1248,16 @@ Subject: [PATCH] fix thing
         assert!(parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n").is_err());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_rename_only_file_not_dropped() {
+        let text = "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let patch = parse_patch(text).unwrap();
+        assert_eq!(patch.files.len(), 2, "{patch:?}");
+        assert_eq!(patch.files[0].old_path.as_deref(), Some("old"));
+        assert_eq!(patch.files[0].new_path.as_deref(), Some("new"));
+    }
+}

@@ -821,3 +821,17 @@ mod tests {
         assert_eq!(report.total_conflicts, 1);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_marker_run_never_collides_with_content() {
+        let ours = format!("{}\n{}\nours\n", "<".repeat(128), "<".repeat(200));
+        let m = merge3("a\n", &ours, "theirs\n", &MergeOptions::default()).unwrap();
+        assert_eq!(m.stats.conflicts, 1);
+        let report = crate::conflicts::conflict_report(&m.text);
+        assert_eq!(report.total_conflicts, 1, "{}", m.text);
+        assert!(report.malformed.is_empty(), "{:?}", report.malformed);
+    }
+}

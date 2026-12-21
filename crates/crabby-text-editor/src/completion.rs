@@ -850,3 +850,15 @@ mod tests {
         assert!(sig.params.len() <= MAX_PARAMS);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_signature_char_literal_brackets() {
+        let sig = Signature::parse("f(c: char = ')', x: i32)").expect("signature");
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
+        let sig = Signature::parse("f(c: char = '(', x: i32)").expect("signature");
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
+    }
+}

@@ -943,3 +943,15 @@ mod tests {
         let _ = text_object(&text, 0, TextObjectKind::Tag, Scope::Inner);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_big_word_names_not_lowercased_away() {
+        assert_eq!(TextObjectKind::from_name("iW"), Some(TextObjectKind::BigWord));
+        assert_eq!(TextObjectKind::from_name("aW"), Some(TextObjectKind::BigWord));
+        assert_eq!(TextObjectKind::from_name("iw"), Some(TextObjectKind::Word));
+        assert_eq!(TextObjectKind::from_name("aw"), Some(TextObjectKind::Word));
+    }
+}

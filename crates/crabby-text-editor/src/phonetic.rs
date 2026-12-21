@@ -982,3 +982,16 @@ mod proof11_tests {
         assert_eq!(rank_suggestions("appl", ["apple"], 20).len(), 1);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_distances_never_zero_for_unequal_long_words() {
+        let a = format!("{}b", "a".repeat(64));
+        let b = format!("{}c", "a".repeat(64));
+        assert!(edit_distance(&a, &b) > 0);
+        assert!(keyboard_distance(&a, &b) > 0);
+        assert_eq!(edit_distance(&a, &a), 0);
+    }
+}

@@ -1319,3 +1319,21 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_spell_number_i64_min_exact() {
+        // saturating_neg turned MIN into MAX: "...eight zero seven".
+        let s = spell_number(i64::MIN);
+        assert!(s.ends_with("eight"), "{s}");
+        assert!(!s.ends_with("seven"), "{s}");
+    }
+    #[test]
+    fn proof13_audit_block_cap_sets_truncated() {
+        let report = audit_accessibility(&"# x\n".repeat(3_000));
+        assert_eq!(report.headings, 3_000);
+        assert!(report.truncated, "blocks={} capped silently", report.blocks);
+    }
+}

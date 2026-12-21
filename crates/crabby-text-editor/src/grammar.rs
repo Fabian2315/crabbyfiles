@@ -1063,3 +1063,15 @@ mod tests {
         assert!(report.truncated);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_truncated_report_not_clean() {
+        let text = format!("{}a apple.", "Clean. ".repeat(200_000));
+        let report = check_grammar(&text, &GrammarOptions::default());
+        assert!(report.truncated);
+        assert!(!report.is_clean(), "unscanned tail claimed clean");
+    }
+}

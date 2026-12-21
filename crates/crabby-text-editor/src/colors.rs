@@ -984,3 +984,24 @@ mod proof11_tests {
         assert!(v.ratio < 6.0, "ratio {}", v.ratio);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_translucent_background_mid_backdrop_worst_case() {
+        // Transparent ground over a backdrop matching the text is 1:1;
+        // trying only black/white backdrops claimed AA pass.
+        let v = contrast_verdict(Rgba::rgb(118, 118, 118), Rgba::rgba(255, 255, 255, 0));
+        assert!(v.ratio < 1.1, "{v:?}");
+        assert!(!v.aa_normal, "{v:?}");
+    }
+    #[test]
+    fn proof13_alpha_notation_round_trips() {
+        let (out, changed, _) =
+            convert_literals("#ff000001", Notation::Rgb, &ColorScanOptions::default());
+        assert_eq!(changed, 1);
+        let (color, _) = parse_color(out.trim()).expect("converted literal reparses");
+        assert_eq!(color.a, 1, "{out} lost alpha 1/255");
+    }
+}

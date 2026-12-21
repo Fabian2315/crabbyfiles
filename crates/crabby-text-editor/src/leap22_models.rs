@@ -1493,3 +1493,16 @@ mod tests {
         assert_eq!(s.sample(), vec![&"a"]);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_markov_reserved_tokens_refused() {
+        let mut chain = MarkovChain::new(1, 0.1).unwrap();
+        assert!(chain.train_tokens(&["<s>"]).is_err());
+        chain.train_tokens(&["hello", "world"]).unwrap();
+        assert!(chain.log_probability_tokens(&["<s>"]).is_err());
+        assert!(chain.log_probability_tokens(&["hello"]).unwrap().is_finite());
+    }
+}

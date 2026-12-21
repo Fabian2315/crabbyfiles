@@ -716,3 +716,13 @@ mod tests {
         assert_eq!(census.total_endings(), usize::MAX / 2 + 1);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_utf16_unpaired_offset_counts_bom() {
+        let plan = plan_utf16(&[0xFF, 0xFE, 0x00, 0xD8], Endian::Little);
+        assert_eq!(plan.unpaired_offsets, vec![2]);
+    }
+}

@@ -2103,3 +2103,14 @@ mod tests {
         assert_eq!(JsonValue::Number("-1.5e3".into()).to_minified(), "-1.5e3");
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_xml_multibyte_malformed_no_panic() {
+        assert!(!check_xml("<a \u{1f600}=\"1\"/>").valid);
+        // Multibyte character data stepped bytewise into the char.
+        assert!(check_xml("<a>\u{1f600}</a>").valid);
+    }
+}

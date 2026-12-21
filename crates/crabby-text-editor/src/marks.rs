@@ -434,3 +434,22 @@ mod proof11_tests {
         assert_eq!(marks.get(0).unwrap().label, "helloworld");
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_jump_clamp_cursor_stays_at_or_before() {
+        let mut history = JumpHistory::new();
+        for line in [5, 100, 6] {
+            history.push(JumpLocation { line, col: 0 });
+        }
+        assert_eq!(history.back().unwrap().line, 100);
+        history.clamp_to(50);
+        assert_eq!(
+            history.current().map(|l| l.line),
+            Some(5),
+            "cursor teleported to a later entry"
+        );
+    }
+}

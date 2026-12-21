@@ -1379,3 +1379,13 @@ mod proof11_tests {
         assert_eq!(re.replace_all("banana", "o"), "bonono");
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_class_escape_flood_capped() {
+        let pattern = format!("[{}]", r"\D".repeat(4000));
+        assert!(Regex::new(&pattern).is_err());
+    }
+}

@@ -1668,3 +1668,18 @@ mod proof11_tests {
         assert!(lib.insert(ok).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_macro_trailing_spaces_round_trip() {
+        let mut library = MacroLibrary::new();
+        let mut m = Macro::new("pad");
+        m.events.push(MacroEvent::Insert("foo ".into()));
+        m.events.push(MacroEvent::KeySequence("ctrl+k ".into()));
+        library.insert(m).unwrap();
+        let again = MacroLibrary::from_text(&library.to_text()).unwrap();
+        assert_eq!(again, library);
+    }
+}

@@ -830,3 +830,20 @@ mod tests {
         assert_eq!(report.stats.total, 3);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_triage_escapes_markdown_injection() {
+        let report = scan_annotations(
+            "// TODO: [click](javascript:alert)\n",
+            &AnnotationOptions::default(),
+        );
+        let rendered = render_triage(&report, Date::new(2026, 1, 1).unwrap(), 10);
+        assert!(
+            !rendered.contains("](javascript:"),
+            "live link injected: {rendered}"
+        );
+    }
+}

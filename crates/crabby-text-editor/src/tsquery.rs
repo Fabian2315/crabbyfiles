@@ -1070,3 +1070,18 @@ mod tests {
         assert_eq!(caps[2].name, "last");
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_capture_cap_sets_truncated() {
+        let text = vec!["ident"; 300].join(" ");
+        let tree = crate::syntax_tree::parse(&text).unwrap();
+        let query = parse_query("(root (identifier)* @x)").unwrap();
+        let (matches, report) = run_query(&query, &tree, &text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].captures.len(), MAX_CAPTURES);
+        assert!(report.truncated, "captures past cap dropped silently");
+    }
+}

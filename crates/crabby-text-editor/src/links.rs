@@ -1334,3 +1334,37 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_entity_and_escape_javascript_not_clean() {
+        for text in [
+            "[x](javascript&#58;alert)\n",
+            "[x](javascript\\:alert)\n",
+            "[x](javascript&#x3a;alert)\n",
+        ] {
+            let report = audit_links(text);
+            assert_eq!(report.stats.unsafe_targets, 1, "{text}");
+            assert!(!report.is_clean(), "{text}");
+        }
+    }
+    #[test]
+    fn proof13_reference_does_not_resolve_to_footnote() {
+        let report = audit_links("[^a]: note text\n[x][a]\n[a]: /url\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), Some("/url"));
+        let report = audit_links("[^a]: note text\n[x][a]\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), None);
+    }
+}

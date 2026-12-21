@@ -897,3 +897,29 @@ mod tests {
         assert!(rename_preview("let count = 1; count;", "count", "total", Language::Rust).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_js_regex_literal_not_renamed() {
+        let preview = rename_preview(
+            "let r = /count/; count;",
+            "count",
+            "total",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.edits.len(), 1, "{preview:?}");
+        assert_eq!(preview.new_text, "let r = /count/; total;");
+        // Division is still code.
+        let preview = rename_preview(
+            "let q = total / count; count;",
+            "count",
+            "n",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.new_text, "let q = total / n; n;");
+    }
+}

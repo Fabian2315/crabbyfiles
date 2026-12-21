@@ -897,3 +897,17 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_override_does_not_resurrect_word_joiner() {
+        // LRO rewrites BN to L in resolved classes; the joiner was
+        // retained while formatting_removed counted it as removed.
+        let (items, report) = visual_order("\u{202d}\u{2060}a", None);
+        assert_eq!(report.formatting_removed, 2);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(visual_string("\u{202d}\u{2060}a", None), "a");
+    }
+}

@@ -920,3 +920,17 @@ mod tests {
         assert_eq!(settings.max_line_length, None);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_no_final_newline_keeps_blank_lines() {
+        let settings = ResolvedSettings {
+            insert_final_newline: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(apply_editorconfig("a\n\n\n", &settings), "a\n\n");
+        assert_eq!(apply_editorconfig("a\n", &settings), "a");
+    }
+}

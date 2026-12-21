@@ -2126,3 +2126,13 @@ mod proof11_tests {
         assert!(Format::parse("${1:/upcase}", &[None, None]).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_huge_repeat_count_not_literal() {
+        assert!(apply_transform("a{999999999999}", "$0", "", "a{999999999999}").is_err());
+        assert!(apply_transform("a{10001}", "$0", "", "a").is_err());
+    }
+}

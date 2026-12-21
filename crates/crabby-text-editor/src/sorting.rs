@@ -599,3 +599,19 @@ mod proof11_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_numeric_huge_exponents_not_saturated() {
+        assert_eq!(
+            compare_lines("x 1e2000000000000", "x 1e10000000000000", SortMode::Numeric),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("x 1e-2000000000000", "x 1e-10000000000000", SortMode::Numeric),
+            Ordering::Greater
+        );
+    }
+}

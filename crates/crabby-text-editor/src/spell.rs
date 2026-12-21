@@ -926,3 +926,17 @@ mod user_dictionary_tests {
         assert_eq!(repeated[499].col, 600_000 + 500 * 4);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_ignore_validates_and_failed_add_is_atomic() {
+        let mut user = UserDictionary::new();
+        assert!(!user.ignore("a\nb"));
+        assert_eq!(user.ignored_len(), 0);
+        assert!(user.ignore("teh9"));
+        assert!(!user.add_personal("teh9"));
+        assert!(user.is_ignored("teh9"), "failed add removed the ignore");
+    }
+}

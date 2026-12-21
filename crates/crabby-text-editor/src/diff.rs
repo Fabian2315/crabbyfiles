@@ -789,3 +789,16 @@ mod tests {
         assert!(!out.contains('\u{e0041}'), "{out:?}");
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_lone_trailing_cr_is_content() {
+        let d = diff_texts("a\r", "a");
+        assert!(!d.stats().is_identical(), "{:?}", d.stats());
+        assert!(d.similarity() < 1.0);
+        // CRLF line endings still normalise away.
+        assert!(diff_texts("a\r\nb\r\n", "a\nb\n").stats().is_identical());
+    }
+}
