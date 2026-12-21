@@ -286,7 +286,9 @@ pub fn is_invisible_format(c: char) -> bool {
         | '\u{fff0}'..='\u{fffb}'
         | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d182}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        // The whole tag block is default-ignorable, not
+        // only the assigned language-tag range.
+        | '\u{e0000}'..='\u{e00ff}')
 }
 
 /// One line of archive-controlled metadata, made safe to
@@ -1362,7 +1364,7 @@ fn zip_method_label(method: u16) -> String {
 
 /// An opened archive: bytes retained so entries can be read/tested/
 /// extracted without re-opening the file.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ArchiveDoc {
     pub path: Option<PathBuf>,
     pub display_name: String,
@@ -1383,6 +1385,23 @@ pub struct ArchiveDoc {
     /// is then empty; reads go through the set's session, so
     /// forward solid reads decode each predecessor once).
     rar_set: Option<crabby_core::rar::RarVolumeSet>,
+}
+
+/// Manual Debug: the retained archive bytes are payload,
+/// never log material (derived Debug printed all of them).
+impl std::fmt::Debug for ArchiveDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveDoc")
+            .field("path", &self.path)
+            .field("display_name", &self.display_name)
+            .field("format", &self.format)
+            .field("entries", &self.entries.len())
+            .field("archive_size", &self.archive_size)
+            .field("volume_count", &self.volume_count)
+            .field("data_len", &self.data.len())
+            .field("rar_set", &self.rar_set.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Open `path` only if it is a regular file, without ever
@@ -2026,10 +2045,17 @@ fn parse_size_token(rest: &str) -> Option<(&'static str, u64)> {
         return None;
     }
     if let Ok(value) = digits.parse::<u64>() {
-        return Some((op, value.saturating_mul(mult)));
+        // Over-range thresholds are malformed tokens, not
+        // a saturated u64::MAX equality.
+        return value.checked_mul(mult).map(|v| (op, v));
+    }
+    if !digits.contains('.') {
+        // Integer past u64::MAX: exact grammar refuses it
+        // instead of f64-repairing it into MAX.
+        return None;
     }
     let value: f64 = digits.parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || value < 0.0 || value * mult as f64 > u64::MAX as f64 {
         return None;
     }
     Some((op, (value * mult as f64) as u64))
@@ -4711,7 +4737,7 @@ impl Default for CreateSpec {
 
 /// One file/dir to place in a new archive (read into memory; P1 is
 /// desktop-utility scale, streaming is a follow-up).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreateItem {
     pub archive_name: String,
     pub data: Vec<u8>,
@@ -4723,6 +4749,18 @@ pub struct CreateItem {
     /// entry. Queue expansion fills this from the source file or
     /// directory on disk, including pre-1970 times.
     pub modified_unix: Option<i64>,
+}
+
+/// Manual Debug: item data is payload, never log material.
+impl std::fmt::Debug for CreateItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateItem")
+            .field("archive_name", &self.archive_name)
+            .field("data_len", &self.data.len())
+            .field("is_dir", &self.is_dir)
+            .field("modified_unix", &self.modified_unix)
+            .finish()
+    }
 }
 
 /// `SystemTime` -> Unix seconds, keeping pre-1970 times negative
@@ -5072,15 +5110,23 @@ pub struct ConvertReport {
 impl ConvertReport {
     pub fn summary(&self, format: CreateFormat) -> String {
         let expected = self.files.checked_add(self.directories);
-        let verified =
-            if expected == Some(self.verified_entries) && self.encrypted_decrypted <= self.files {
-                "verified by reopening".to_string()
-            } else {
-                format!(
-                    "{} entries claimed verified (inconsistent with entry counts; not verified)",
-                    self.verified_entries
-                )
-            };
+        // An empty conversion or zero-byte output cannot
+        // have been reopened and verified, however the
+        // counts line up.
+        let plausible = expected.is_some_and(|n| n > 0)
+            && self.bytes_out > 0
+            && (self.files > 0 || self.bytes_in == 0);
+        let verified = if plausible
+            && expected == Some(self.verified_entries)
+            && self.encrypted_decrypted <= self.files
+        {
+            "verified by reopening".to_string()
+        } else {
+            format!(
+                "{} entries claimed verified (inconsistent with entry counts; not verified)",
+                self.verified_entries
+            )
+        };
         format!(
             "Converted {} file(s) and {} folder(s) ({}) to {} ({}, {}){}",
             self.files,
@@ -5089,7 +5135,7 @@ impl ConvertReport {
             format.label(),
             format_size(self.bytes_out),
             verified,
-            if self.encrypted_decrypted > 0 {
+            if self.encrypted_decrypted > 0 && self.encrypted_decrypted <= self.files {
                 format!(
                     " — {} entr{} decrypted; the new archive is NOT password-protected",
                     self.encrypted_decrypted,
@@ -5959,6 +6005,7 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         // poison the next load (fields are public, so the
         // serializer re-validates everything it emits).
         if !text.is_empty()
+            && text.len() <= 4096
             && path.is_absolute()
             && text.trim() == text
             && !text

@@ -98,7 +98,57 @@ impl ListingHealth {
         // Checked: forged counts near usize::MAX must
         // not overflow (panic) or wrap past the caps.
         let entries = self.files.checked_add(self.directories);
-        entries.is_some_and(|n| n > 0)
+        let limits = crate::extraction_limits();
+        entries.is_some_and(|n| n > 0 && n <= crate::MAX_LISTED_ENTRIES)
+            // Aggregate facts the totals themselves imply:
+            // forged flags must not launder an over-budget
+            // or extreme-ratio listing into clean.
+            && self.total_unpacked <= limits.max_total_bytes
+            && (self.packed_unknown > 0
+                || !crate::ratio_budget_refuses(
+                    self.total_unpacked,
+                    Some(self.total_packed_known),
+                ))
+            && !(self.packed_unknown > 0
+                && self.total_unpacked > limits.ratio_allowance_bytes)
+            // Largest-entry names are judged too: empty
+            // problem lists must not contradict them.
+            && self.largest.iter().all(|(name, _)| {
+                let canonical = destination_key(name);
+                !canonical.is_empty()
+                    && !name.contains('\\')
+                    && !name.ends_with(['/', '\\'])
+                    && !unsafe_entry_name(name)
+                    && !windows_hostile_name(&canonical)
+                    && !looks_like_nested_archive(&canonical)
+            })
+            && {
+                let mut folds: HashSet<String> = HashSet::new();
+                self.largest
+                    .iter()
+                    .all(|(name, _)| folds.insert(destination_fold(name)))
+            }
+            && {
+                let folds: HashSet<String> = self
+                    .largest
+                    .iter()
+                    .map(|(name, _)| destination_fold(name))
+                    .collect();
+                folds.iter().all(|fold| {
+                    let mut ancestor = fold.as_str();
+                    loop {
+                        match ancestor.rsplit_once('/') {
+                            Some((parent, _)) => {
+                                if folds.contains(parent) {
+                                    break false;
+                                }
+                                ancestor = parent;
+                            }
+                            None => break true,
+                        }
+                    }
+                })
+            }
             && self.empty_files <= self.files
             && self.packed_unknown <= self.files
             && entries.is_some_and(|n| {
@@ -451,6 +501,49 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{04f2}' | '\u{04f3}' => Some("\u{0443}\u{030b}"),
         '\u{04f4}' | '\u{04f5}' => Some("\u{0447}\u{0308}"),
         '\u{04f8}' | '\u{04f9}' => Some("\u{044b}\u{0308}"),
+        // Indic two-part vowel signs / nukta letters and
+        // Tibetan vowel signs / subjoined letters: canonical
+        // decompositions outside the tables above.
+        '\u{0929}' => Some("\u{0928}\u{093c}"),
+        '\u{0931}' => Some("\u{0930}\u{093c}"),
+        '\u{0934}' => Some("\u{0933}\u{093c}"),
+        '\u{09cb}' => Some("\u{09c7}\u{09be}"),
+        '\u{09cc}' => Some("\u{09c7}\u{09d7}"),
+        '\u{0b48}' => Some("\u{0b47}\u{0b56}"),
+        '\u{0b4b}' => Some("\u{0b47}\u{0b3e}"),
+        '\u{0b4c}' => Some("\u{0b47}\u{0b57}"),
+        '\u{0b5c}' => Some("\u{0b21}\u{0b3c}"),
+        '\u{0b5d}' => Some("\u{0b22}\u{0b3c}"),
+        '\u{0b94}' => Some("\u{0b92}\u{0bd7}"),
+        '\u{0bca}' => Some("\u{0bc6}\u{0bbe}"),
+        '\u{0bcb}' => Some("\u{0bc7}\u{0bbe}"),
+        '\u{0bcc}' => Some("\u{0bc6}\u{0bd7}"),
+        '\u{0c48}' => Some("\u{0c46}\u{0c56}"),
+        '\u{0cc0}' => Some("\u{0cbf}\u{0cd5}"),
+        '\u{0cc7}' => Some("\u{0cc6}\u{0cd5}"),
+        '\u{0cc8}' => Some("\u{0cc6}\u{0cd6}"),
+        '\u{0cca}' => Some("\u{0cc6}\u{0cc2}"),
+        '\u{0ccb}' => Some("\u{0cc6}\u{0cc2}\u{0cd5}"),
+        '\u{0d4a}' => Some("\u{0d46}\u{0d3e}"),
+        '\u{0d4b}' => Some("\u{0d47}\u{0d3e}"),
+        '\u{0d4c}' => Some("\u{0d46}\u{0d57}"),
+        '\u{0f43}' => Some("\u{0f42}\u{0fb7}"),
+        '\u{0f4d}' => Some("\u{0f4c}\u{0fb7}"),
+        '\u{0f52}' => Some("\u{0f51}\u{0fb7}"),
+        '\u{0f57}' => Some("\u{0f56}\u{0fb7}"),
+        '\u{0f5c}' => Some("\u{0f5b}\u{0fb7}"),
+        '\u{0f69}' => Some("\u{0f40}\u{0fb5}"),
+        '\u{0f73}' => Some("\u{0f71}\u{0f72}"),
+        '\u{0f75}' => Some("\u{0f71}\u{0f74}"),
+        '\u{0f76}' => Some("\u{0fb2}\u{0f80}"),
+        '\u{0f78}' => Some("\u{0fb3}\u{0f80}"),
+        '\u{0f81}' => Some("\u{0f71}\u{0f80}"),
+        '\u{0f93}' => Some("\u{0f92}\u{0fb7}"),
+        '\u{0f9d}' => Some("\u{0f9c}\u{0fb7}"),
+        '\u{0fa2}' => Some("\u{0fa1}\u{0fb7}"),
+        '\u{0fa7}' => Some("\u{0fa6}\u{0fb7}"),
+        '\u{0fac}' => Some("\u{0fab}\u{0fb7}"),
+        '\u{0fb9}' => Some("\u{0f90}\u{0fb5}"),
         _ => None,
     };
     if let Some(decomposed) = extra11 {

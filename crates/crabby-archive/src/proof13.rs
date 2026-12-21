@@ -4,9 +4,7 @@
 //! the round-13 commit/report.
 
 use super::*;
-use crate::strict::{
-    audit_ar, audit_cpio, audit_gzip, audit_tar, audit_zip,
-};
+use crate::strict::{audit_ar, audit_cpio, audit_gzip, audit_tar, audit_zip};
 
 fn item(name: &str, data: &[u8]) -> CreateItem {
     CreateItem {
@@ -1154,8 +1152,7 @@ fn proof13_ar_symdef_mid_symbol_and_sorted() {
         let offset = (8 + table.len()) as u32;
         let mut table = table;
         for i in 0..pairs.len() {
-            table[60 + 4 + i * 8 + 4..60 + 4 + i * 8 + 8]
-                .copy_from_slice(&offset.to_le_bytes());
+            table[60 + 4 + i * 8 + 4..60 + 4 + i * 8 + 8].copy_from_slice(&offset.to_le_bytes());
         }
         let mut out = b"!<arch>\n".to_vec();
         out.extend_from_slice(&table);
@@ -1432,7 +1429,9 @@ fn proof13_report_summaries_never_claim_impossible() {
         ..Default::default()
     };
     assert!(
-        !report.summary(CreateFormat::Zip).contains("verified by reopening"),
+        !report
+            .summary(CreateFormat::Zip)
+            .contains("verified by reopening"),
         "zero-byte convert report claims verification"
     );
     let report = EditReport {
@@ -1539,13 +1538,16 @@ fn proof13_invisible_format_tag_ranges() {
     // Tag/default-ignorable codepoints outside the covered
     // ranges (U+E0000, U+E0002-E001F, U+E0080-E00FF) slipped
     // name judging, preflight, and metadata sanitizing.
-    for c in ['\u{e0000}', '\u{e0002}', '\u{e001f}', '\u{e0080}', '\u{e00ff}'] {
+    for c in [
+        '\u{e0000}',
+        '\u{e0002}',
+        '\u{e001f}',
+        '\u{e0080}',
+        '\u{e00ff}',
+    ] {
         assert!(is_invisible_format(c), "{c:?} not invisible-format");
         let name = format!("evil{c}.txt");
-        assert!(
-            unsafe_entry_name(&name),
-            "name with {c:?} not unsafe"
-        );
+        assert!(unsafe_entry_name(&name), "name with {c:?} not unsafe");
         assert!(
             !preflight_create(&[item(&name, b"1")]).is_ready(),
             "name with {c:?} preflighted ready"

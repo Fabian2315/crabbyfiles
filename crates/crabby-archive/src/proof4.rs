@@ -228,7 +228,17 @@ fn proof4_zip_audit_local_crc_and_aes_extra() {
     let mut bytes = manual_zip(&[("secret.txt", 1, 99, &[7u8; 40], &extra)]);
     // AE-2 carries CRC 0 (round 6 refuses a non-zero one).
     bytes[14..18].copy_from_slice(&0u32.to_le_bytes());
+    // Honest AES shape (proof13): version 51 and the AES
+    // extra in the local header too, not directory-only.
+    bytes[4..6].copy_from_slice(&51u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    let name_end = 30 + "secret.txt".len();
+    bytes.splice(name_end..name_end, extra.iter().copied());
+    let eocd = bytes.len() - 22;
+    let cd_off = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+    bytes[eocd + 16..eocd + 20].copy_from_slice(&(cd_off + extra.len() as u32).to_le_bytes());
     let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    bytes[cd + 6..cd + 8].copy_from_slice(&51u16.to_le_bytes());
     bytes[cd + 16..cd + 20].copy_from_slice(&0u32.to_le_bytes());
     let audit = audit_zip(&bytes);
     assert!(

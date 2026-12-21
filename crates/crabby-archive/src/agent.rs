@@ -208,9 +208,16 @@ fn sensitive_name(name: &str) -> bool {
     // (`.env:evil`) names a stream of the credential
     // file itself; judge the stem too.
     let stem = stripped.split(':').next().unwrap_or(&stripped);
+    // Destination-fold spellings are the same name on
+    // case/normalization-insensitive filesystems: long-s
+    // folds to s (`.ſsh` is `.ssh`), Kelvin to k.
+    let folded = crate::analysis::destination_fold(&stripped);
+    let folded_stem = crate::analysis::destination_fold(stem);
     crabby_agent_types::is_sensitive_file_name(&stripped)
         || crabby_agent_types::is_sensitive_file_name(stem)
         || crabby_agent_types::is_sensitive_file_name(name)
+        || crabby_agent_types::is_sensitive_file_name(&folded)
+        || crabby_agent_types::is_sensitive_file_name(&folded_stem)
 }
 
 /// First credential-named component of `rel`, if any.
@@ -571,9 +578,14 @@ impl AgentApi {
                 && (e.encryption.is_encrypted()
                     || matches!(e.encryption, crate::Encryption::Unknown(_)))
         });
-        let convert_blocked = encrypted_blocked || sensitive;
+        // Link/special entries refuse whole-archive
+        // extract/convert verbs; the catalog must not call
+        // them allowed either (edit may delete them, so it
+        // is not blocked on this alone).
+        let refused_kind = self.doc.entries.iter().any(|e| e.is_refused_kind());
+        let convert_blocked = encrypted_blocked || sensitive || refused_kind;
         let edit_blocked = encrypted_blocked || sensitive;
-        let extract_blocked = sensitive || self.doc.entries.is_empty();
+        let extract_blocked = sensitive || refused_kind || self.doc.entries.is_empty();
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -651,7 +663,7 @@ impl AgentApi {
                 if !self.permissions.can_read {
                     "permission denied: agent may not read".to_string()
                 } else if extract_blocked {
-                    "permission denied: sensitive entry names or empty archive refuse agent extract"
+                    "permission denied: sensitive, link/special, or empty archive refuse agent extract"
                         .to_string()
                 } else {
                     read_control_reason.clone()
@@ -667,7 +679,7 @@ impl AgentApi {
                 } else if !self.permissions.can_overwrite {
                     "permission denied: replacing needs can_overwrite".into()
                 } else if extract_blocked {
-                    "permission denied: sensitive entry names or empty archive refuse agent extract"
+                    "permission denied: sensitive, link/special, or empty archive refuse agent extract"
                         .to_string()
                 } else if !self.permissions.can_read {
                     "permission denied: agent may not read".to_string()
@@ -708,7 +720,7 @@ impl AgentApi {
                 if !self.permissions.can_read {
                     "permission denied: agent may not read".to_string()
                 } else if convert_blocked {
-                    "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent convert (never strips encryption)"
+                    "permission denied: encrypted/unknown-encryption, sensitive, or link/special entries refuse agent convert (never strips encryption)"
                         .to_string()
                 } else {
                     read_control_reason
