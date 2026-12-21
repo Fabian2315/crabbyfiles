@@ -908,3 +908,283 @@ fn proof12_report_summaries_do_not_claim_unverified() {
     };
     assert!(report.summary(CreateFormat::Zip).contains("verified"));
 }
+
+// ------------------------------------------------------------ tranche 2 (late audits)
+
+fn doc12(entries: Vec<EntryView>) -> ArchiveDoc {
+    let bytes = create_archive(CreateSpec::default(), &[item("a.txt", b"hi")]).unwrap();
+    let mut doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
+    doc.entries = entries;
+    doc
+}
+
+#[test]
+fn proof12_convert_plan_unreadable_methods_and_mtime() {
+    // Method gate was ZIP-only: RAR unknown method and 7z
+    // BCJ planned Ready, then convert failed mid-read.
+    let mut e = forged_entry(0, "odd.txt", 2);
+    e.method = "RAR method 6".into();
+    e.detail = "lists only: rar5 unknown compression method".into();
+    let mut doc = doc12(vec![e]);
+    doc.format = ArchiveKind::Core(ArchiveFormat::Rar);
+    assert!(
+        !doc.convert_plan(None).is_ready(),
+        "RAR unknown method ready"
+    );
+    let mut e = forged_entry(0, "odd.txt", 2);
+    e.method = "BCJ+LZMA".into();
+    let mut doc = doc12(vec![e]);
+    doc.format = ArchiveKind::Core(ArchiveFormat::SevenZip);
+    assert!(!doc.convert_plan(None).is_ready(), "7z BCJ ready");
+    // Out-of-range mtime the writer refuses planned Ready.
+    let mut e = forged_entry(0, "a.txt", 2);
+    e.modified_unix = Some(253_402_300_800);
+    let doc = doc12(vec![e]);
+    assert!(!doc.convert_plan(None).is_ready(), "year-10000 mtime ready");
+    // Controls stay ready.
+    let doc = doc12(vec![forged_entry(0, "a.txt", 2)]);
+    assert!(
+        doc.convert_plan(None).is_ready(),
+        "honest convert not ready"
+    );
+}
+
+#[test]
+fn proof12_preview_zero_head_and_special_label() {
+    let bytes = create_archive(
+        CreateSpec::default(),
+        &[item("bin.dat", b"\x00\xff\xfe\x01")],
+    )
+    .unwrap();
+    let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
+    match doc.preview_entry(0, 0).unwrap() {
+        EntryPreview::Binary { .. } => {}
+        other => panic!("binary entry at max_bytes=0 previewed as {other:?}"),
+    }
+    let mut e = forged_entry(0, "pipe", 0);
+    e.special = Some("fifo");
+    let doc = doc12(vec![e]);
+    let err = doc.preview_entry(0, 16).unwrap_err().to_string();
+    assert!(
+        err.contains("fifo") && !err.contains("link entry"),
+        "fifo preview mislabelled: {err:?}"
+    );
+}
+
+#[test]
+fn proof12_overlong_query_sentinel_unmatchable() {
+    let e = forged_entry(0, "\u{0}query-too-long", 1);
+    assert!(
+        !entry_matches_query(&e, &"x".repeat(4097)),
+        "over-long query matched its sentinel name"
+    );
+}
+
+#[test]
+fn proof12_listing_summary_links_specials_dir_payload() {
+    let mut link = forged_entry(0, "link", 0);
+    link.is_link = true;
+    link.link_kind = Some("symlink");
+    link.link_target = Some("a.txt".into());
+    let doc = doc12(vec![link]);
+    let summary = doc.listing_summary();
+    assert!(
+        summary.to_ascii_lowercase().contains("link") && !summary.contains("1 files"),
+        "link-only summary: {summary:?}"
+    );
+    let mut dir = forged_entry(0, "d/", 1 << 30);
+    dir.is_dir = true;
+    dir.packed_size = Some(1 << 30);
+    let doc = doc12(vec![dir]);
+    let summary = doc.listing_summary();
+    assert!(
+        summary.to_ascii_lowercase().contains("director")
+            || summary.to_ascii_lowercase().contains("folder"),
+        "payload-dir summary hides it: {summary:?}"
+    );
+}
+
+#[test]
+fn proof12_link_unknown_kind_and_absolute_entry() {
+    // Generic kind may be a hardlink: root-relative judging
+    // is the conservative class, not symlink-relative.
+    assert_ne!(
+        classify_link_target("a/b/link", Some("link"), "../outside"),
+        LinkEscape::Internal,
+        "unknown-kind link judged internal"
+    );
+    assert_ne!(
+        classify_link_target("a/b/link", None, "../outside"),
+        LinkEscape::Internal,
+        "kindless link judged internal"
+    );
+    // The link itself outside the root is not internal.
+    assert!(classify_link_target("/a/link", Some("symlink"), "../etc").escapes());
+    assert!(classify_link_target("C:/a/link", Some("symlink"), "../etc").escapes());
+    // Controls.
+    assert_eq!(
+        classify_link_target("a/b/link", Some("symlink"), "../outside"),
+        LinkEscape::Internal
+    );
+}
+
+#[test]
+fn proof12_prefs_nonutf8_recent_not_mangled() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff.zip".to_vec()));
+        let prefs = ArchivePrefs {
+            recent: vec![path],
+            ..Default::default()
+        };
+        let text = serialize_archive_prefs(&prefs);
+        assert!(
+            !text.contains('\u{fffd}'),
+            "non-UTF-8 recent serialized lossy: {text:?}"
+        );
+        assert!(
+            !text.contains("recent="),
+            "non-UTF-8 recent written at all: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn proof12_report_summaries_name_warnings() {
+    let report = ConvertReport {
+        files: 1,
+        bytes_in: 2,
+        bytes_out: 100,
+        verified_entries: 1,
+        warnings: vec!["maintainer scripts dropped".into()],
+        ..Default::default()
+    };
+    assert!(
+        report
+            .summary(CreateFormat::Zip)
+            .contains("maintainer scripts dropped"),
+        "convert summary drops warnings: {:?}",
+        report.summary(CreateFormat::Zip)
+    );
+    let report = EditReport {
+        kept: 1,
+        bytes_in: 2,
+        bytes_out: 100,
+        verified_entries: 1,
+        warnings: vec!["executable bits dropped".into()],
+        ..Default::default()
+    };
+    assert!(
+        report
+            .summary(CreateFormat::Zip)
+            .contains("executable bits dropped"),
+        "edit summary drops warnings: {:?}",
+        report.summary(CreateFormat::Zip)
+    );
+}
+
+#[test]
+fn proof12_probe_disk_number_overflow() {
+    let probe = crate::probe::ArchiveProbe {
+        zip: Some(crate::probe::ZipProbe {
+            zip64: true,
+            multi_disk: true,
+            disk_number: u32::MAX,
+            entries_total: 0,
+            central_dir_size: 0,
+            central_dir_offset: 0,
+            comment_len: 0,
+            encrypted_entries: Some(0),
+            aes_entries: Some(0),
+            strong_encryption: false,
+            strong_encryption_unknown: false,
+            directory_disagreement: false,
+        }),
+        ..Default::default()
+    };
+    let summary = probe.notable_summary();
+    assert!(
+        !summary.contains("disk 0"),
+        "disk overflow wrapped: {summary:?}"
+    );
+}
+
+#[test]
+fn proof12_forged_edit_plan_and_health_shape() {
+    let plan = EditPlan {
+        resulting: vec![("a".into(), false, 0), ("a/b".into(), false, 0)],
+        kept: 2,
+        total_unpacked: 0,
+        ..Default::default()
+    };
+    assert!(!plan.is_ready(), "file-is-parent edit plan ready");
+    let health = ListingHealth {
+        files: 1,
+        total_unpacked: 100,
+        total_packed_known: 50,
+        savings_ratio: Some(0.5),
+        largest: Vec::new(),
+        ..Default::default()
+    };
+    assert!(
+        !health.is_clean(),
+        "health with no largest for its file clean"
+    );
+}
+
+#[test]
+fn proof12_agent_no_read_no_disclosure() {
+    use crate::agent::{AgentApi, AgentPermissions};
+    let bytes = create_archive(CreateSpec::default(), &[item(".env", b"SECRET=x")]).unwrap();
+    let doc = ArchiveDoc::open_bytes("secret.zip".into(), bytes).unwrap();
+    let perms = AgentPermissions {
+        can_read: false,
+        can_read_content: false,
+        can_control: true,
+        can_overwrite: true,
+        require_confirmation: false,
+    };
+    let api = AgentApi::new(doc, Some(PathBuf::from("/tmp")), perms);
+    for action in api.actions() {
+        assert!(
+            !action.reason.contains("sensitive")
+                && !action.reason.contains("encrypted")
+                && !action.reason.contains("empty archive"),
+            "catalog leaks contents without can_read: {} {:?}",
+            action.name,
+            action.reason
+        );
+    }
+}
+
+#[test]
+fn proof12_locale_exact_grammar() {
+    use crate::i18n::Locale;
+    assert_eq!(Locale::parse("fr_!!!"), None);
+    assert_eq!(Locale::parse("fr_FR.UTF-8.extra"), None);
+    assert_eq!(Locale::parse("fr_FR.UTF-8"), Some(Locale::Fr));
+    assert_eq!(
+        Locale::from_env_with(|k| match k {
+            "CRABBY_ARCHIVE_LOCALE" => Some(String::new()),
+            "LANG" => Some("fr_FR".into()),
+            _ => None,
+        }),
+        Locale::Fr,
+        "empty explicit locale blocked fallback"
+    );
+}
+
+#[test]
+fn proof12_fold_hebrew_combining_class() {
+    // U+05C7 class 18 sorts before U+05C4 class 230.
+    assert!(
+        names_collide_windows(
+            "\u{05d0}\u{05c4}\u{05c7}.txt",
+            "\u{05d0}\u{05c7}\u{05c4}.txt"
+        ),
+        "hebrew mark order folds apart: {:?} vs {:?}",
+        windows_fold("\u{05d0}\u{05c4}\u{05c7}.txt"),
+        windows_fold("\u{05d0}\u{05c7}\u{05c4}.txt")
+    );
+}
