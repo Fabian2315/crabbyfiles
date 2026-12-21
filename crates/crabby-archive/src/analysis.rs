@@ -109,8 +109,7 @@ impl ListingHealth {
                     && self.split <= n
             })
             && self.escaping_links.len() <= self.links
-            && self.largest.len() <= 5
-            && self.largest.len() <= self.files
+            && self.largest.len() == self.files.min(5)
             // Largest are files: sizes sum within the
             // total, all-empty files total zero, and a
             // zero-size largest entry means every file
@@ -997,6 +996,7 @@ pub(crate) fn destination_fold(name: &str) -> String {
             // Hebrew points / Arabic marks carry their own
             // canonical classes; ordering only the 0300
             // block left those spellings folding apart.
+            '\u{05c5}' | '\u{05c7}' => 18,
             '\u{05bc}' => 21,
             '\u{05bd}' => 22,
             '\u{05bf}' => 23,

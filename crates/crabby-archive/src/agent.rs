@@ -648,7 +648,9 @@ impl AgentApi {
                 "Extract entries under allowed_root (Skip/Fail)",
                 read_control_allowed && !extract_blocked,
                 self.permissions.require_confirmation,
-                if extract_blocked {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if extract_blocked {
                     "permission denied: sensitive entry names or empty archive refuse agent extract"
                         .to_string()
                 } else {
@@ -660,7 +662,9 @@ impl AgentApi {
                 "Extract replacing existing files",
                 read_control_allowed && self.permissions.can_overwrite && !extract_blocked,
                 self.permissions.require_confirmation,
-                if !self.permissions.can_overwrite {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if !self.permissions.can_overwrite {
                     "permission denied: replacing needs can_overwrite".into()
                 } else if extract_blocked {
                     "permission denied: sensitive entry names or empty archive refuse agent extract"
@@ -683,7 +687,9 @@ impl AgentApi {
                 "Rename/delete/add/replace entries into a new archive under allowed_root (never overwrites; encrypted entries refuse)",
                 read_control_allowed && !edit_blocked,
                 self.permissions.require_confirmation,
-                if edit_blocked {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if edit_blocked {
                     "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent edit (never strips encryption)"
                         .to_string()
                 } else {
@@ -699,7 +705,9 @@ impl AgentApi {
                 // convert allowed on an encrypted archive.
                 read_control_allowed && !convert_blocked,
                 self.permissions.require_confirmation,
-                if convert_blocked {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if convert_blocked {
                     "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent convert (never strips encryption)"
                         .to_string()
                 } else {

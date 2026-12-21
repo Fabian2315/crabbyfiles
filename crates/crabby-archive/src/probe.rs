@@ -837,7 +837,7 @@ impl ArchiveProbe {
                 parts.push("ZIP64".to_string());
             }
             if z.multi_disk {
-                parts.push(format!("multi-disk (disk {})", z.disk_number + 1));
+                parts.push(format!("multi-disk (disk {})", z.disk_number as u64 + 1));
             }
             if z.strong_encryption {
                 parts.push("strong encryption".to_string());

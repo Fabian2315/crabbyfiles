@@ -47,8 +47,8 @@ use crate::analysis::{
 };
 use crate::{
     bounded_problem_summary, cap_problems, create_archive, format_size, preflight_create,
-    ArchiveDoc, ArchiveFormat, ArchiveKind, CreateFormat, CreateItem, CreateSpec, Encryption,
-    PayloadCache, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+    warnings_suffix, ArchiveDoc, ArchiveFormat, ArchiveKind, CreateFormat, CreateItem, CreateSpec,
+    Encryption, PayloadCache, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -175,6 +175,33 @@ impl EditPlan {
                 return false;
             }
         }
+        // File-is-parent and aggregate name bytes, as
+        // create preflight judges: individually safe
+        // names can still form an unwritable set.
+        let name_bytes: u64 = self
+            .resulting
+            .iter()
+            .map(|(name, _, _)| name.len() as u64)
+            .sum();
+        if name_bytes > crate::MAX_CREATE_NAME_BYTES {
+            return false;
+        }
+        let file_folds: HashSet<String> = self
+            .resulting
+            .iter()
+            .filter(|(_, is_dir, _)| !is_dir)
+            .map(|(name, _, _)| destination_fold(name))
+            .collect();
+        for (name, _, _) in &self.resulting {
+            let fold = destination_fold(name);
+            let mut ancestor = fold.as_str();
+            while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                if file_folds.contains(parent) {
+                    return false;
+                }
+                ancestor = parent;
+            }
+        }
         total == self.total_unpacked
     }
     pub fn summary(&self) -> String {
@@ -262,7 +289,7 @@ impl EditReport {
             } else {
                 String::new()
             }
-        )
+        ) + &warnings_suffix(&self.warnings)
     }
 }
 
@@ -681,10 +708,7 @@ impl ArchiveDoc {
             // so its encryption cannot block the edit; a kept
             // encrypted entry must be decryptable.
             if replacement.is_none() {
-                if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
-                    && !entry.is_dir
-                    && !matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
-                {
+                if !self.entry_method_readable(entry) {
                     plan.problems.push(format!(
                         "{} uses compression method {} which cannot be read here",
                         entry.name, entry.method
