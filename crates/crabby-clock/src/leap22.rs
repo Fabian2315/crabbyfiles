@@ -229,7 +229,14 @@ pub fn conc_after_doses22(
     // ~1e-16 the decay factor rounds to 1 and the series
     // was 0/0 (proof round 7).
     let x = ke_per_h * tau_h;
-    let series = (-(-x * doses as f64).exp_m1()) / (-(-x).exp_m1());
+    // x underflowing to exactly 0 still made the expm1
+    // series 0/0; decay per interval is then negligible
+    // and the series is exactly the dose count.
+    let series = if x == 0.0 {
+        doses as f64
+    } else {
+        (-(-x * doses as f64).exp_m1()) / (-(-x).exp_m1())
+    };
     ok22(dose_mg / vd_l * (-ke_per_h * t_h).exp() * series)
 }
 
@@ -262,11 +269,26 @@ pub fn steady_state_peak_trough22(
     {
         return None;
     }
-    let decay = (-ke_per_h * tau_h).exp();
-    // 1 - decay via expm1, as in conc_after_doses22.
-    let peak = bioavailability * dose_mg / vd_l / (-(-ke_per_h * tau_h).exp_m1());
+    let x = ke_per_h * tau_h;
+    let decay = (-x).exp();
+    // Peak = average * x / (1 - exp(-x)) with the average
+    // F*dose/(vd*ke*tau) formed by sequential division
+    // (larger divisor first): ke*tau underflowing to 0 made
+    // the direct form divide by -expm1(0) = 0 although the
+    // peak is finite, and vd*ke*tau underflowed likewise.
+    let scale = bioavailability * dose_mg / vd_l;
+    let (hi, lo) = if ke_per_h >= tau_h {
+        (ke_per_h, tau_h)
+    } else {
+        (tau_h, ke_per_h)
+    };
+    let average = scale / hi / lo;
+    let peak = if x == 0.0 {
+        average
+    } else {
+        average * (x / (-(-x).exp_m1()))
+    };
     let trough = peak * decay;
-    let average = bioavailability * dose_mg / (vd_l * ke_per_h * tau_h);
     if peak.is_finite() && trough.is_finite() && average.is_finite() {
         Some(PeakTrough22 {
             peak,
@@ -440,12 +462,29 @@ pub fn oral_conc22(
     ke_per_h: f64,
     t_h: f64,
 ) -> Option<f64> {
+    if !nonnegative22(t_h, 1.0e7) {
+        return None;
+    }
+    oral_conc_inner22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, t_h)
+}
+
+/// Bateman concentration without the caller-input time cap
+/// (the cap guards caller-supplied `t_h`, not a model
+/// instant like Tmax, which can legitimately exceed it).
+fn oral_conc_inner22(
+    dose_mg: f64,
+    bioavailability: f64,
+    vd_l: f64,
+    ka_per_h: f64,
+    ke_per_h: f64,
+    t_h: f64,
+) -> Option<f64> {
     if !positive22(dose_mg, 1.0e9)
         || !finite_in22(bioavailability, f64::MIN_POSITIVE, 1.0)
         || !positive22(vd_l, 1.0e7)
         || !positive22(ka_per_h, 1.0e7)
         || !positive22(ke_per_h, 1.0e7)
-        || !nonnegative22(t_h, 1.0e7)
+        || !nonnegative22(t_h, f64::MAX)
     {
         return None;
     }
@@ -482,7 +521,7 @@ pub fn oral_cmax22(
     ke_per_h: f64,
 ) -> Option<f64> {
     let tmax = oral_tmax22(ka_per_h, ke_per_h)?;
-    oral_conc22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, tmax)
+    oral_conc_inner22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, tmax)
 }
 
 /// Whether absorption is rate-limiting ("flip-flop"
@@ -532,7 +571,9 @@ pub fn bioavailability_from_auc22(
     {
         return None;
     }
-    let f = (auc_oral / dose_oral_mg) / (auc_iv / dose_iv_mg);
+    // Log domain: each dose-normalised AUC can overflow
+    // although their ratio is tame (inf/inf was NaN).
+    let f = (auc_oral.ln() - dose_oral_mg.ln() - auc_iv.ln() + dose_iv_mg.ln()).exp();
     if finite_in22(f, 0.0, 10.0) {
         Some(f)
     } else {
@@ -1017,7 +1058,9 @@ pub fn arrhenius_k22(pre_exponential: f64, ea_j_mol: f64, temp_k: f64) -> Option
     {
         return None;
     }
-    ok22(pre_exponential * (-ea_j_mol / (GAS_CONSTANT22 * temp_k)).exp())
+    // Log domain: exp(-Ea/RT) underflows against a huge
+    // pre-exponential although the rate is representable.
+    ok22((pre_exponential.ln() - ea_j_mol / (GAS_CONSTANT22 * temp_k)).exp())
 }
 
 /// Ratio of Arrhenius rates at two temperatures:
@@ -1102,18 +1145,33 @@ pub fn mean_kinetic_temp_c22(temps_c: &[f64], ea_j_mol: f64) -> Option<f64> {
     // verbatim (proof round 7).
     let exponent = |temp_c: f64| -ea_j_mol / (GAS_CONSTANT22 * (temp_c + 273.15));
     let mut max_e = f64::NEG_INFINITY;
+    let mut min_e = f64::INFINITY;
     for &temp_c in temps_c {
         if !finite_in22(temp_c, -272.0, 1_000.0) {
             return None;
         }
         max_e = max_e.max(exponent(temp_c));
+        min_e = min_e.min(exponent(temp_c));
     }
-    let scaled_mean = temps_c
-        .iter()
-        .map(|&temp_c| (exponent(temp_c) - max_e).exp())
-        .sum::<f64>()
-        / temps_c.len() as f64;
-    let ln_mean = max_e + scaled_mean.ln();
+    // Tiny Ea: every exponent is ~0, exp(e - max_e) rounds
+    // to exactly 1 and the LSE form collapses to the
+    // hottest reading instead of the harmonic-mean limit.
+    // The expm1/ln_1p form is accurate in that regime.
+    let ln_mean = if min_e > -0.5 {
+        (temps_c
+            .iter()
+            .map(|&temp_c| exponent(temp_c).exp_m1())
+            .sum::<f64>()
+            / temps_c.len() as f64)
+            .ln_1p()
+    } else {
+        let scaled_mean = temps_c
+            .iter()
+            .map(|&temp_c| (exponent(temp_c) - max_e).exp())
+            .sum::<f64>()
+            / temps_c.len() as f64;
+        max_e + scaled_mean.ln()
+    };
     ok22(-ea_j_mol / GAS_CONSTANT22 / ln_mean - 273.15)
 }
 
@@ -1472,7 +1530,7 @@ pub fn self_discharge_half_life_months22(rate_per_month: f64) -> Option<f64> {
     if !finite_in22(rate_per_month, f64::MIN_POSITIVE, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22(0.5f64.ln() / (1.0 - rate_per_month).ln())
+    ok22(0.5f64.ln() / (-rate_per_month).ln_1p())
 }
 
 /// Terminal voltage under load: `V = OCV - I R` (discharge
@@ -1529,7 +1587,13 @@ pub fn cycles_to_capacity_fraction22(fade_per_cycle: f64, target_fraction: f64) 
     {
         return None;
     }
-    ok22(target_fraction.ln() / (1.0 - fade_per_cycle).ln())
+    // ln_1p forms: (1 - 1e-17).ln() is exactly 0.
+    let ln_target = if target_fraction > 0.5 {
+        (target_fraction - 1.0).ln_1p()
+    } else {
+        target_fraction.ln()
+    };
+    ok22(ln_target / (-fade_per_cycle).ln_1p())
 }
 
 /// Depth of discharge for a drawn charge.

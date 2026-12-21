@@ -19,7 +19,8 @@
 //! `dst`.
 
 use crate::dst::{
-    analytics_coverage_start, effective_offset, resolve_local, transitions_between, LocalResolution,
+    analytics_coverage_start, effective_offset, resolve_local, rule_for_city, transitions_between,
+    valid_std_offset, LocalResolution,
 };
 use crate::model::{Alarm, CountdownTimer, Stopwatch, TimerState, WorldCity};
 use crate::solar::{sun_times, SunTimes};
@@ -987,16 +988,19 @@ pub fn parse_time_expression(
         } else {
             let target = weekday_from_name(head).unwrap_or(0);
             let mut ahead = (target as i64 - today.weekday() as i64).rem_euclid(7);
-            // Today only counts if the time is still ahead.
-            if ahead == 0 {
+            if skip_week {
+                // "next <weekday>" is the weekday of next
+                // week whether or not today's time has
+                // passed; applying the passed-time roll as
+                // well pushed it two weeks out.
+                ahead += 7;
+            } else if ahead == 0 {
+                // Today only counts if the time is still ahead.
                 if let Some(unix) = when_unix(today, time, offset_min) {
                     if unix <= now_unix {
                         ahead = 7;
                     }
                 }
-            }
-            if skip_week {
-                ahead += 7;
             }
             (
                 today
@@ -1359,7 +1363,9 @@ fn offset_at_local_noon(city: &WorldCity, date: CivilDate) -> i32 {
 /// Daylight analytics for `year` (1900..=2200); `None`
 /// outside that range.
 fn city_is_valid(city: &WorldCity) -> bool {
-    (-720..=840).contains(&city.offset_min)
+    // A DST-rule city's standard offset may not exceed
+    // +13:00, or its daylight offset passes UTC+14:00.
+    valid_std_offset(rule_for_city(city), city.offset_min)
         && city.lat_deg.is_finite()
         && (-90.0..=90.0).contains(&city.lat_deg)
         && city.lon_deg.is_finite()
