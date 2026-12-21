@@ -2663,7 +2663,8 @@ pub fn first_order_step(t: f64, tau: f64, gain: f64) -> Option<f64> {
     if !t.is_finite() || t < 0.0 || positive(tau).is_none() || !gain.is_finite() {
         return None;
     }
-    fin(gain * (1.0 - (-t / tau).exp()))
+    // -expm1: 1 - exp(-tiny) cancelled to 0.
+    fin(gain * -(-t / tau).exp_m1())
 }
 
 /// Second-order step-response metrics for
@@ -2729,6 +2730,22 @@ pub fn second_order_step(t: f64, omega_n: f64, zeta: f64) -> Option<f64> {
         return None;
     }
     let wn = omega_n;
+    let x = wn * t;
+    if x <= 0.01 && zeta <= 2.0 {
+        // Series y = x^2/2 - zeta x^3/3 + ...: every closed
+        // form below computes 1 - (near 1) and cancels to
+        // rounding noise for tiny t, although y ~ x^2/2 is
+        // perfectly representable.
+        let z = zeta;
+        let y = x
+            * x
+            * (0.5
+                + x * (-z / 3.0
+                    + x * ((4.0 * z * z - 1.0) / 24.0
+                        + x * (-z * (2.0 * z * z - 1.0) / 30.0
+                            + x * (16.0 * z.powi(4) - 12.0 * z * z + 1.0) / 720.0))));
+        return fin(y);
+    }
     if (zeta - 1.0).abs() < 1e-12 {
         return fin(1.0 - (-wn * t).exp() * (1.0 + wn * t));
     }
@@ -2749,9 +2766,10 @@ pub fn second_order_step(t: f64, omega_n: f64, zeta: f64) -> Option<f64> {
         (zeta * zeta - 1.0).sqrt()
     };
     let q = 1.0 / (zeta + sq);
-    let e1 = (-wn * q * t).exp();
-    let e2 = (-(wn * t) / q).exp();
-    fin(1.0 + (e1 - q * q * e2) / (q * q - 1.0))
+    // expm1 form of 1 + (e^{s1 t} - q^2 e^{s2 t})/(q^2 - 1):
+    // the direct form cancels for small t at large zeta
+    // (where the series above does not apply).
+    fin(((-wn * q * t).exp_m1() - q * q * (-(wn * t) / q).exp_m1()) / (q * q - 1.0))
 }
 
 /// Damping ratio and natural frequency from a pole pair
@@ -2881,7 +2899,9 @@ pub fn zoh_first_order(gain: f64, tau: f64, dt: f64) -> Option<(f64, f64)> {
         return None;
     }
     let a = (-dt / tau).exp();
-    Some((fin(a)?, fin(gain * (1.0 - a))?))
+    // -expm1 for the input gain: 1 - a cancelled to 0
+    // for dt << tau.
+    Some((fin(a)?, fin(gain * -(-dt / tau).exp_m1())?))
 }
 
 /// Final value of a step response via the final-value
@@ -3601,7 +3621,9 @@ pub fn chebyshev_fit_interval<F: Fn(f64) -> f64>(
     if !a.is_finite() || !b.is_finite() || b <= a {
         return None;
     }
-    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+    // Halved endpoints: b - a overflowed to inf on
+    // [-1e308, 1e308] although mid/half are finite.
+    let (mid, half) = (a / 2.0 + b / 2.0, b / 2.0 - a / 2.0);
     chebyshev_fit_fn(|x| f(mid + half * x), degree)
 }
 
@@ -3611,7 +3633,9 @@ pub fn chebyshev_eval_interval(coeffs: &[f64], a: f64, b: f64, x: f64) -> Option
     if !a.is_finite() || !b.is_finite() || b <= a || !x.is_finite() || x < a || x > b {
         return None;
     }
-    let t = (2.0 * x - a - b) / (b - a);
+    // (x - mid)/half with halved endpoints: 2x - a - b
+    // and b - a both overflow on a huge interval.
+    let t = (x - (a / 2.0 + b / 2.0)) / (b / 2.0 - a / 2.0);
     chebyshev_eval(coeffs, t.clamp(-1.0, 1.0))
 }
 
@@ -3900,7 +3924,20 @@ pub fn pade_eval(num: &[f64], den: &[f64], x: f64) -> Option<f64> {
         Some(acc)
     };
     let d = eval(den)?;
-    if d.abs() < 1e-300 {
+    // Pole test relative to the denominator's own scale:
+    // an absolute 1e-300 threshold refused a merely
+    // tiny-scaled denominator (1e-320 / 1e-320 = 1).
+    let scale = {
+        let mut acc = 0.0;
+        for &c in den.iter().rev() {
+            acc = acc * x.abs() + c.abs();
+            if !acc.is_finite() {
+                break;
+            }
+        }
+        acc
+    };
+    if d == 0.0 || (scale.is_finite() && d.abs() <= 1e-300 * scale) {
         return None;
     }
     fin(eval(num)? / d)

@@ -1562,7 +1562,11 @@ pub fn systematic_resample(weights: &[f64], u0: f64) -> Option<Vec<usize>> {
     let mut i = 0usize;
     for k in 0..n {
         let position = (u0 + k as f64) / n as f64;
-        while position > cumulative && i + 1 < n {
+        // Half-open intervals [cum, next): a position
+        // exactly on a boundary belongs to the next
+        // particle. The strict test selected a zero-weight
+        // particle at position 0.
+        while position >= cumulative && i + 1 < n {
             i += 1;
             cumulative += weights[i] / total;
         }
@@ -1599,7 +1603,7 @@ pub fn stratified_resample(weights: &[f64], seed: u64) -> Option<Vec<usize>> {
     let mut i = 0usize;
     for k in 0..n {
         let position = (k as f64 + rng.next_f64()) / n as f64;
-        while position > cumulative && i + 1 < n {
+        while position >= cumulative && i + 1 < n {
             i += 1;
             cumulative += weights[i] / total;
         }
@@ -2054,7 +2058,10 @@ pub fn gp_kernel_value(
             ((1.0 + ratio).powf(-alpha), log_factor)
         }
     };
-    let value = if sf2.is_finite() && factor != 0.0 {
+    // factor can be NaN (Matern-5/2 poly overflowed to inf
+    // times exp(-t) = 0); the log form still knows the
+    // answer is 0.
+    let value = if sf2.is_finite() && factor != 0.0 && factor.is_finite() {
         sf2 * factor
     } else if factor == 0.0 && log_factor == f64::NEG_INFINITY {
         0.0
@@ -2171,7 +2178,12 @@ impl GaussianProcess {
             return None;
         }
         let mut jitter = 0.0;
+        let mut attempts = 0usize;
         let chol = loop {
+            attempts += 1;
+            if attempts > 16 {
+                return None;
+            }
             let mut a = k.clone();
             for i in 0..n {
                 a[i][i] += noise_var + jitter;
@@ -2184,7 +2196,11 @@ impl GaussianProcess {
                     } else {
                         jitter * 10.0
                     };
-                    if jitter > signal_var * 1e-4 {
+                    // signal_var can be a nonzero subnormal
+                    // whose 1e-10 multiple underflows to 0:
+                    // jitter then never progressed and this
+                    // loop never terminated.
+                    if jitter == 0.0 || jitter > signal_var * 1e-4 {
                         return None;
                     }
                 }

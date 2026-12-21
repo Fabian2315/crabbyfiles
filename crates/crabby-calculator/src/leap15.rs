@@ -2230,7 +2230,16 @@ pub fn gibbs_bivariate_normal(
     let logp_of = |x: [f64; 2]| -> f64 {
         let zx = (x[0] - mean[0]) / sd[0];
         let zy = (x[1] - mean[1]) / sd[1];
-        -0.5 * (zx * zx - 2.0 * rho * zx * zy + zy * zy) / (1.0 - rho * rho)
+        // Scale before squaring: at |z| ~ 1e154 the raw
+        // squares overflowed to inf - inf + inf = NaN,
+        // although the quadratic form itself is finite.
+        let m = zx.abs().max(zy.abs());
+        if m == 0.0 {
+            return 0.0;
+        }
+        let (a, b) = (zx / m, zy / m);
+        let q = a * a - 2.0 * rho * a * b + b * b;
+        -0.5 * q / (1.0 - rho * rho) * m * m
     };
     for iter in 0..(burn_in + n_samples) {
         // x | y, then y | x.
@@ -2242,8 +2251,12 @@ pub fn gibbs_bivariate_normal(
             return None;
         }
         if iter >= burn_in {
+            let logp = logp_of(current);
+            if !fin(logp) {
+                return None;
+            }
             samples.push(current.to_vec());
-            logps.push(logp_of(current));
+            logps.push(logp);
         }
     }
     Some(McmcResult {

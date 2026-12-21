@@ -1543,7 +1543,9 @@ pub fn mm1_queue(lambda: f64, mu: f64) -> Option<QueueMetrics> {
         prob_blocked: 0.0,
         prob_empty: 1.0 - rho,
         mean_in_system: mean_system,
-        mean_in_queue: mean_system - rho,
+        // rho^2/(1-rho) directly: mean_system - rho
+        // cancelled to 0 for tiny rho.
+        mean_in_queue: mean_system * rho,
         mean_sojourn: 1.0 / (mu - lambda),
         mean_wait: rho / (mu - lambda),
     };
@@ -1571,20 +1573,32 @@ pub fn mmc_queue(lambda: f64, mu: f64, servers: u32) -> Option<QueueMetrics> {
     // formed as (C/(c-a))/mu to avoid the same overflow.
     let mean_queue = a * prob_wait / (c - a);
     let mean_wait = (prob_wait / (c - a)) / mu;
-    // P(empty): from the normalising sum, computed by recurrence.
+    // P(empty): from the normalising sum, computed by
+    // recurrence with periodic rescaling. The terms peak
+    // near e^a, which overflows for a >~ 710 although
+    // P(empty) itself is still representable (subnormal)
+    // up to a ~ 744; the rescale exponent is carried in
+    // log space and folded back at the end.
     let mut term = 1.0f64;
     let mut sum = 1.0f64;
+    let mut log_scale = 0.0f64;
     for k in 1..servers {
         term *= a / k as f64;
         sum += term;
+        if term > 1e200 {
+            term *= 1e-200;
+            sum *= 1e-200;
+            log_scale += 200.0 * std::f64::consts::LN_10;
+        }
     }
     term *= a / c; // a^c / c!
     sum += term / (1.0 - a / c);
+    let prob_empty = (-sum.ln() - log_scale).exp();
     let m = QueueMetrics {
         utilization: a / c,
         prob_wait,
         prob_blocked: 0.0,
-        prob_empty: 1.0 / sum,
+        prob_empty,
         mean_in_system: mean_queue + a,
         mean_in_queue: mean_queue,
         mean_sojourn: mean_wait + 1.0 / mu,
@@ -1707,7 +1721,10 @@ pub fn mg1_queue(
         || !fin(mean_service)
         || mean_service <= 0.0
         || !fin(second_moment_service)
-        || second_moment_service < mean_service * mean_service * (1.0 - 1e-12)
+        // E[S^2] >= E[S]^2 compared as a ratio: mean^2
+        // underflowed to 0 for tiny mean_service, accepting
+        // an impossible E[S^2] = 0.
+        || second_moment_service / mean_service < mean_service * (1.0 - 1e-12)
     {
         return None;
     }
@@ -1715,7 +1732,9 @@ pub fn mg1_queue(
     if rho >= 1.0 {
         return None;
     }
-    let mean_queue = lambda * lambda * second_moment_service / (2.0 * (1.0 - rho));
+    // (lambda * E[S^2]) * lambda: lambda^2 overflowed
+    // before a tiny second moment could shrink it.
+    let mean_queue = (lambda * second_moment_service) * lambda / (2.0 * (1.0 - rho));
     let mean_wait = mean_queue / lambda;
     let m = QueueMetrics {
         utilization: rho,
@@ -1767,7 +1786,7 @@ pub fn priority_queue_waits(classes: &[PriorityClass]) -> Option<Vec<f64>> {
             || !fin(c.mean_service)
             || c.mean_service <= 0.0
             || !fin(c.second_moment_service)
-            || c.second_moment_service < c.mean_service * c.mean_service * (1.0 - 1e-12)
+            || c.second_moment_service / c.mean_service < c.mean_service * (1.0 - 1e-12)
         {
             return None;
         }
@@ -1801,22 +1820,28 @@ pub fn birth_death_stationary(birth: &[f64], death: &[f64]) -> Option<Vec<f64>> 
     if birth.iter().chain(death).any(|v| !fin(*v) || *v <= 0.0) {
         return None;
     }
-    let mut weights = Vec::with_capacity(k + 1);
-    let mut w = 1.0f64;
-    weights.push(w);
+    // Log weights, shifted by their max before
+    // exponentiating: the plain recurrence underflowed to
+    // 0 in a deep valley and never recovered when later
+    // ratios climbed back (weights 1, 1e-200, 1e-400,
+    // 1e-200, 1 reported the last state as impossible).
+    // Kahan summation keeps the log-weight accurate when
+    // large positive and negative log-ratios cancel.
+    let mut log_weights = Vec::with_capacity(k + 1);
+    let (mut log_w, mut compensation) = (0.0f64, 0.0f64);
+    log_weights.push(log_w);
     for n in 0..k {
-        w *= birth[n] / death[n];
-        if !fin(w) || w > 1e250 {
-            for x in weights.iter_mut() {
-                *x *= 1e-250;
-            }
-            w *= 1e-250;
-            if !fin(w) {
-                return None;
-            }
+        let step = birth[n].ln() - death[n].ln() - compensation;
+        let next = log_w + step;
+        compensation = (next - log_w) - step;
+        log_w = next;
+        if !fin(log_w) {
+            return None;
         }
-        weights.push(w);
+        log_weights.push(log_w);
     }
+    let max_log = log_weights.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+    let weights: Vec<f64> = log_weights.iter().map(|v| (v - max_log).exp()).collect();
     let total: f64 = weights.iter().sum();
     if !fin(total) || total <= 0.0 {
         return None;
@@ -1829,7 +1854,8 @@ pub fn mm1_sojourn_cdf(lambda: f64, mu: f64, t: f64) -> Option<f64> {
     if !queue_rates_ok(lambda, mu) || lambda >= mu || !fin(t) || t < 0.0 {
         return None;
     }
-    some_fin(1.0 - (-(mu - lambda) * t).exp())
+    // -expm1: 1 - exp(-tiny) cancelled to 0.
+    some_fin(-(-(mu - lambda) * t).exp_m1())
 }
 
 /// M/M/1 waiting-time (in queue) CDF:
@@ -1838,7 +1864,10 @@ pub fn mm1_wait_cdf(lambda: f64, mu: f64, t: f64) -> Option<f64> {
     if !queue_rates_ok(lambda, mu) || lambda >= mu || !fin(t) || t < 0.0 {
         return None;
     }
-    some_fin(1.0 - (lambda / mu) * (-(mu - lambda) * t).exp())
+    // (1 - rho) - rho*expm1(-x): the direct form lost the
+    // increment over the atom at 0 for tiny t.
+    let rho = lambda / mu;
+    some_fin((1.0 - rho) - rho * (-(mu - lambda) * t).exp_m1())
 }
 
 /// Smallest server count `c` (searched up to [`MAX_SERVERS`])

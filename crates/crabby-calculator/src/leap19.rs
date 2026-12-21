@@ -278,14 +278,48 @@ pub fn min_cost_flow(
         }
         net.add_edge(u, v, cap, cost);
     }
+    // Nodes that can lie on a source->sink residual path.
+    // A negative cycle outside this set cannot affect the
+    // flow; Bellman-Ford from a virtual source refused a
+    // trivial flow because of a disconnected cycle.
+    let relevant = {
+        let mut forward = vec![false; n];
+        let mut stack = vec![source];
+        forward[source] = true;
+        while let Some(u) = stack.pop() {
+            for e in &net.graph[u] {
+                if e.cap > 0 && !forward[e.to] {
+                    forward[e.to] = true;
+                    stack.push(e.to);
+                }
+            }
+        }
+        let mut backward = vec![false; n];
+        let mut stack = vec![sink];
+        backward[sink] = true;
+        while let Some(v) = stack.pop() {
+            for u in 0..n {
+                if !backward[u] && net.graph[u].iter().any(|e| e.to == v && e.cap > 0) {
+                    backward[u] = true;
+                    stack.push(u);
+                }
+            }
+        }
+        (0..n)
+            .map(|i| forward[i] && backward[i])
+            .collect::<Vec<_>>()
+    };
     // Initial potentials by Bellman–Ford (handles negative edges);
     // a still-relaxable edge afterwards means a negative cycle.
     let mut potential = vec![0i128; n];
     for i in 0..n {
         let mut updated = false;
         for u in 0..n {
+            if !relevant[u] {
+                continue;
+            }
             for e in &net.graph[u] {
-                if e.cap > 0 && potential[e.to] > potential[u] + e.cost as i128 {
+                if e.cap > 0 && relevant[e.to] && potential[e.to] > potential[u] + e.cost as i128 {
                     if i == n - 1 {
                         return None; // negative cycle
                     }
@@ -319,7 +353,7 @@ pub fn min_cost_flow(
                 continue;
             }
             for (idx, e) in net.graph[u].iter().enumerate() {
-                if e.cap <= 0 {
+                if e.cap <= 0 || !relevant[e.to] {
                     continue;
                 }
                 let reduced = e.cost as i128 + potential[u] - potential[e.to];
@@ -2335,15 +2369,17 @@ fn bin_packing(items: &[f64], capacity: f64, first_fit: bool) -> Option<Vec<Vec<
     }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| items[b].total_cmp(&items[a]));
+    // Slack for subtraction rounding in `remaining`, a few
+    // ulps per item: a flat 1e-12 relative slack packed
+    // items totalling 1 + 5e-13 into a unit bin.
+    let slack = (items.len() + 2) as f64 * f64::EPSILON * capacity;
     let mut bins: Vec<Vec<usize>> = Vec::new();
     let mut remaining: Vec<f64> = Vec::new();
     for item in order {
         let size = items[item];
         let mut target: Option<usize> = None;
         for (i, &rem) in remaining.iter().enumerate() {
-            // Slack relative to capacity: an absolute
-            // 1e-12 overfilled a 1e-13 bin.
-            if rem + 1e-12 * capacity >= size {
+            if rem + slack >= size {
                 if first_fit {
                     target = Some(i);
                     break;
@@ -2393,7 +2429,7 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
     // raising the bound past a feasible packing (an
     // underestimated bound only costs a search round).
     let total_scaled: f64 = sizes.iter().map(|size| size / capacity).sum();
-    let lower = ((total_scaled - 1e-9).ceil() as usize).max(1);
+    let lower = ((total_scaled - (sizes.len() + 2) as f64 * f64::EPSILON).ceil() as usize).max(1);
     let upper = bin_packing_ffd(items, capacity)?.len();
     // Decision problem: can `k` bins hold everything?
     fn search(
@@ -2401,6 +2437,7 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         idx: usize,
         remaining: &mut [f64],
         capacity: f64,
+        slack: f64,
         nodes: &mut usize,
     ) -> Option<bool> {
         if idx == sizes.len() {
@@ -2413,19 +2450,16 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         let size = sizes[idx];
         let mut tried: Vec<f64> = Vec::new();
         for i in 0..remaining.len() {
-            if remaining[i] + 1e-12 * capacity < size {
+            if remaining[i] + slack < size {
                 continue;
             }
-            if tried
-                .iter()
-                .any(|&r| (r - remaining[i]).abs() < 1e-12 * capacity)
-            {
+            if tried.iter().any(|&r| (r - remaining[i]).abs() <= slack) {
                 continue;
             }
             tried.push(remaining[i]);
-            let was_empty = (remaining[i] - capacity).abs() < 1e-12 * capacity;
+            let was_empty = remaining[i] == capacity;
             remaining[i] -= size;
-            if search(sizes, idx + 1, remaining, capacity, nodes)? {
+            if search(sizes, idx + 1, remaining, capacity, slack, nodes)? {
                 return Some(true);
             }
             remaining[i] += size;
@@ -2435,10 +2469,11 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         }
         Some(false)
     }
+    let slack = (sizes.len() + 2) as f64 * f64::EPSILON * capacity;
     for k in lower..=upper {
         let mut remaining = vec![capacity; k];
         let mut nodes = 0usize;
-        if search(&sizes, 0, &mut remaining, capacity, &mut nodes)? {
+        if search(&sizes, 0, &mut remaining, capacity, slack, &mut nodes)? {
             return Some(k);
         }
     }
@@ -3021,6 +3056,36 @@ pub fn dawson_integral(x: f64) -> Option<f64> {
             term *= 2.0 * a * a / (2 * k + 3) as f64;
         }
         sum
+    } else if a < 6.0 {
+        // The asymptotic series' smallest term at a = 3 is
+        // ~2.4e-5, so switching there jumped by that much;
+        // it only reaches f64 accuracy near a = 6. In
+        // between, integrate F(a) = ∫₀ᵃ e^(u²-2au) du
+        // (substituting u = a - t) by adaptive Simpson:
+        // the integrand is smooth and decays from 1.
+        fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+            (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
+        }
+        fn adapt(
+            f: &dyn Fn(f64) -> f64,
+            lo: f64,
+            hi: f64,
+            whole: f64,
+            tol: f64,
+            depth: u32,
+        ) -> f64 {
+            let mid = 0.5 * (lo + hi);
+            let left = simpson(f, lo, mid);
+            let right = simpson(f, mid, hi);
+            if depth == 0 || (left + right - whole).abs() <= 15.0 * tol {
+                left + right + (left + right - whole) / 15.0
+            } else {
+                adapt(f, lo, mid, left, tol / 2.0, depth - 1)
+                    + adapt(f, mid, hi, right, tol / 2.0, depth - 1)
+            }
+        }
+        let f = |u: f64| (u * u - 2.0 * a * u).exp();
+        adapt(&f, 0.0, a, simpson(&f, 0.0, a), 1e-15, 24)
     } else {
         // F(x) ~ 1/(2x) + 1/(4x³) + 3/(8x⁵) + 15/(16x⁷) + ...
         let mut sum = 0.0;

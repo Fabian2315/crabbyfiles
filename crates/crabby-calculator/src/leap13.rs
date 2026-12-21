@@ -3263,7 +3263,11 @@ impl Svd {
     /// s = [inf, 1] gave a pseudoinverse).
     fn validate(&self) -> Option<()> {
         let k = self.s.len();
-        if k == 0 || k > self.rows.max(self.cols) {
+        // The constructor always produces k = min(rows,
+        // cols) components; a truncated s/u/v was certified
+        // as the whole factorisation (condition 1 for
+        // diag(2, 1) cut to its first component).
+        if k == 0 || k != self.rows.min(self.cols) {
             return None;
         }
         if self.s.iter().any(|v| !v.is_finite() || *v < 0.0)
@@ -3287,14 +3291,14 @@ impl Svd {
         // convention) or unit; every other column must be
         // unit, and distinct columns orthogonal.
         let tol = 1e-9;
-        let columns_ok = |mat: &[Vec<f64>]| -> bool {
+        let columns_ok = |mat: &[Vec<f64>], allow_zero: bool| -> bool {
             let norms: Vec<f64> = (0..k)
                 .map(|j| mat.iter().fold(0.0f64, |acc, row| acc.hypot(row[j])))
                 .collect();
             for j in 0..k {
                 let unit = (norms[j] - 1.0).abs() <= tol;
                 let zero = norms[j] <= tol;
-                if !unit && !(zero && self.s[j] == 0.0) {
+                if !unit && !(allow_zero && zero && self.s[j] == 0.0) {
                     return false;
                 }
             }
@@ -3308,7 +3312,11 @@ impl Svd {
             }
             true
         };
-        if !columns_ok(&self.u) || !columns_ok(&self.v) {
+        // Right singular vectors are always unit in a
+        // genuine factorisation; a zero v column at a zero
+        // singular value was returned as a null-space
+        // basis vector. Only u columns may be zero there.
+        if !columns_ok(&self.u, true) || !columns_ok(&self.v, false) {
             return None;
         }
         Some(())

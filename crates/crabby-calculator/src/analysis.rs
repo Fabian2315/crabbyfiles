@@ -1255,7 +1255,7 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
         .map(|i| ((n - small + i) as f64).ln() - (i as f64).ln())
         .sum();
     Some(
-        (ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln())
+        (ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
@@ -1388,13 +1388,19 @@ pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
     if v_max == 0.0 {
         return Some(0.0);
     }
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (v, w) in values.iter().zip(weights.iter()) {
-        let w = w / w_max;
-        num += (v / v_max) * w;
-        den += w;
-    }
+    // Exact (compensated) summation of the scaled terms:
+    // in input order [1, 1e308, -1e308] scaled to
+    // [1e-308, 1, -1], and the 1e-308 was absorbed by the
+    // 1 before the -1 cancelled it, reporting mean 0
+    // instead of 1/3.
+    let terms: Vec<f64> = values
+        .iter()
+        .zip(weights.iter())
+        .map(|(v, w)| (v / v_max) * (w / w_max))
+        .collect();
+    let scaled_weights: Vec<f64> = weights.iter().map(|w| w / w_max).collect();
+    let num = compensated_sum(&terms);
+    let den = compensated_sum(&scaled_weights);
     let result = v_max * (num / den);
     result.is_finite().then_some(result)
 }
@@ -1666,7 +1672,7 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        let q = (-2.0 * (-p).ln_1p()).sqrt();
         -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
@@ -2040,7 +2046,7 @@ pub fn geometric_pmf(k: u32, p: f64) -> Option<f64> {
         return Some(if k == 1 { 1.0 } else { 0.0 });
     }
     Some(
-        (p.ln() + (k - 1) as f64 * (1.0 - p).ln())
+        (p.ln() + (k - 1) as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
@@ -2077,7 +2083,7 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
     }
     let ln_coeff = ln_gamma((k + r) as f64)? - ln_gamma(r as f64)? - ln_gamma((k + 1) as f64)?;
     Some(
-        (ln_coeff + r as f64 * p.ln() + k as f64 * (1.0 - p).ln())
+        (ln_coeff + r as f64 * p.ln() + k as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
