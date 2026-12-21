@@ -272,7 +272,10 @@ pub fn implied_volatility(
     }
     let floor = black_scholes(kind, spot, strike, rate, 0.0, years)?.price;
     let ceiling = black_scholes(kind, spot, strike, rate, 5.0, years)?.price;
-    if price < floor - 1e-12 || price > ceiling + 1e-12 {
+    // Relative price tolerance: an absolute 1e-12 swamped a
+    // 1e-300 spot and clamped an arbitrage quote to vol 5.
+    let tol = 1e-12 * spot.max(strike);
+    if price < floor - tol || price > ceiling + tol {
         return None;
     }
     let (mut lo, mut hi) = (0.0_f64, 5.0_f64);
@@ -967,15 +970,29 @@ pub fn point_segment_distance(point: Point, a: Point, b: Point) -> Option<f64> {
     if ![point, a, b].iter().all(|p| fin(p.x) && fin(p.y)) {
         return None;
     }
-    let ab = b.sub(a);
+    // Scale by the largest coordinate: squared lengths
+    // underflowed at 1e-200 (segment read as degenerate)
+    // and overflowed at 1e200 (NaN projection).
+    let scale = [point, a, b]
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let scaled = |p: Point| Point {
+        x: p.x / scale,
+        y: p.y / scale,
+    };
+    let (point_s, a_s, b_s) = (scaled(point), scaled(a), scaled(b));
+    let ab = b_s.sub(a_s);
     let len2 = ab.dot(ab);
     if len2 == 0.0 {
         return Some(point.distance(a));
     }
-    let t = (point.sub(a).dot(ab) / len2).clamp(0.0, 1.0);
+    let t = (point_s.sub(a_s).dot(ab) / len2).clamp(0.0, 1.0);
     let proj = Point {
-        x: a.x + t * ab.x,
-        y: a.y + t * ab.y,
+        x: (1.0 - t) * a.x + t * b.x,
+        y: (1.0 - t) * a.y + t * b.y,
     };
     let d = point.distance(proj);
     if fin(d) {
@@ -1086,9 +1103,12 @@ impl CubicBezier {
         if !fin(t) || !(0.0..=1.0).contains(&t) {
             return None;
         }
+        // Convex-combination form: a + t*(b-a) overflowed
+        // for opposite-extreme control points, returning
+        // inf/NaN points from split.
         let lerp = |a: Point, b: Point| Point {
-            x: a.x + t * (b.x - a.x),
-            y: a.y + t * (b.y - a.y),
+            x: (1.0 - t) * a.x + t * b.x,
+            y: (1.0 - t) * a.y + t * b.y,
         };
         let a = lerp(self.p0, self.p1);
         let b = lerp(self.p1, self.p2);
@@ -1119,9 +1139,12 @@ impl CubicBezier {
         if !fin(t) || !(0.0..=1.0).contains(&t) {
             return None;
         }
+        // Convex-combination form: a + t*(b-a) overflowed
+        // for opposite-extreme control points, returning
+        // inf/NaN points from split.
         let lerp = |a: Point, b: Point| Point {
-            x: a.x + t * (b.x - a.x),
-            y: a.y + t * (b.y - a.y),
+            x: (1.0 - t) * a.x + t * b.x,
+            y: (1.0 - t) * a.y + t * b.y,
         };
         let a = lerp(self.p0, self.p1);
         let b = lerp(self.p1, self.p2);

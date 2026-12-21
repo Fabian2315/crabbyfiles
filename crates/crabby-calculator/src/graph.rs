@@ -495,17 +495,17 @@ fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
     let whole = simpson_segment(lo, hi, fa, fm, fb);
     // Absolute 1e-10 would subdivide a large integral to the
     // depth cap everywhere; scale with the integrand size so
-    // the accuracy asked for is relative.
+    // the accuracy asked for is relative. No absolute floor:
+    // a 1.0 term in the scale accepted a 1e-150 integrand at
+    // the first subdivision however wrong it was relatively.
+    // (A zero scale means every sample is zero; eps is then
+    // zero and any nonzero delta subdivides.)
     let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
     let max_f = fa.abs().max(fm.abs()).max(fb.abs());
-    let scale = [
-        whole.abs(),
-        width.mul_f64(max_f),
-        ScaledFloat::from_f64(1.0),
-    ]
-    .into_iter()
-    .max_by(|a, b| a.cmp_abs(*b))
-    .unwrap_or_else(|| ScaledFloat::from_f64(1.0));
+    let scale = [whole.abs(), width.mul_f64(max_f)]
+        .into_iter()
+        .max_by(|a, b| a.cmp_abs(*b))
+        .unwrap_or_else(ScaledFloat::zero);
     let eps = scale.mul_f64(1e-10);
     let mut budget = 100_000usize;
     adapt(expr, lo, hi, fa, fm, fb, whole, eps, 20, &mut budget)
@@ -526,6 +526,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
     for level in 0..11 {
         let h = 0.5 / (1u32 << level) as f64;
         let mut sum = ScaledFloat::zero();
+        let mut abs_sum = ScaledFloat::zero();
         let mut k = 0i32;
         loop {
             // Symmetric nodes t = +/- k*h, |t| <= 3.5.
@@ -558,13 +559,20 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
                     .mul(ScaledFloat::from_f64(half))
                     .mul_f64(factor);
                 sum = sum.add(term);
+                abs_sum = abs_sum.add(term.abs());
             }
             k += 1;
         }
         let est = sum.mul_f64(h);
         if let Some(p) = prev {
             let diff = est.sub(p);
-            let tol = |rel: f64| ScaledFloat::from_f64(1.0).add(est.abs()).mul_f64(rel);
+            // Relative to the integrand's own scale (the
+            // absolute-term sum, so cancellation to a near-zero
+            // integral still converges), never an absolute 1.0
+            // floor: that accepted the first level outright
+            // for a 1e-150 integrand.
+            let scale = abs_sum.mul_f64(h);
+            let tol = |rel: f64| scale.mul_f64(rel);
             if diff.cmp_abs(tol(1e-12)) != std::cmp::Ordering::Greater {
                 return Some(est);
             }
@@ -1112,10 +1120,12 @@ pub fn analysis_summary(expr: &str, lo: f64, hi: f64) -> String {
     }
     if let Some(area) = integrate(expr, lo, hi) {
         parts.push(format!("integral {}..{} = {}", fmt(lo), fmt(hi), fmt(area)));
-        let width = hi - lo;
-        if width.is_finite() && width != 0.0 {
-            let avg = area / width;
-            if avg.is_finite() {
+        // Scaled division: `hi - lo` overflows for
+        // opposite-signed huge bounds, which silently dropped
+        // a representable average from the summary.
+        let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+        if !width.is_zero() {
+            if let Some(avg) = ScaledFloat::from_f64(area).div(width).to_f64() {
                 parts.push(format!("average {}", fmt(avg)));
             }
         }

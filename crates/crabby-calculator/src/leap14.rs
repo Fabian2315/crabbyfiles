@@ -2492,8 +2492,12 @@ impl YieldCurve {
             } else {
                 (0.0, 1.0)
             };
-            let fwd = -(self.discounts[n - 1].ln() - df0.ln()) / (self.tenors[n - 1] - t0);
-            return fin((self.discounts[n - 1].ln() - fwd * (t - self.tenors[n - 1])).exp());
+            // Log-space ratio form: forming the forward rate
+            // overflowed to inf at a subnormal tenor span and
+            // returned a zero discount factor.
+            let ln_last = self.discounts[n - 1].ln();
+            let w = (t - self.tenors[n - 1]) / (self.tenors[n - 1] - t0);
+            return fin((ln_last + (ln_last - df0.ln()) * w).exp());
         }
         let idx = self
             .tenors

@@ -840,8 +840,23 @@ impl Rational {
             return None;
         }
         if let Some((p, q)) = text.split_once('/') {
-            let num: i128 = p.trim().parse().ok()?;
-            let den: i128 = q.trim().parse().ok()?;
+            // Strip zero padding before parsing: `000...01/2`
+            // is 1/2, not an i128 overflow.
+            let strip_zeros = |s: &str| -> String {
+                let s = s.trim();
+                let (sign, digits) = match s.strip_prefix('-') {
+                    Some(rest) => ("-", rest),
+                    None => ("", s.strip_prefix('+').unwrap_or(s)),
+                };
+                let digits = digits.trim_start_matches('0');
+                if digits.is_empty() {
+                    "0".to_string()
+                } else {
+                    format!("{sign}{digits}")
+                }
+            };
+            let num: i128 = strip_zeros(p).parse().ok()?;
+            let den: i128 = strip_zeros(q).parse().ok()?;
             return Rational::new(num, den);
         }
         let (mantissa, exp) = match text.split_once(['e', 'E']) {
@@ -868,19 +883,47 @@ impl Rational {
         {
             return None;
         }
+        // Zero padding is spelling, not magnitude: strip
+        // leading zeros and trailing zeros (adjusting the
+        // scale) before the digit cap, so `000...01`,
+        // `1.000...0` and `1000...0e-36` parse to the small
+        // values they denote instead of refusing.
         let digits = format!("{int_part}{frac_part}");
+        let digits = digits.trim_start_matches('0');
+        let trailing_zeros = digits.len() - digits.trim_end_matches('0').len();
+        let digits = digits.trim_end_matches('0');
+        if digits.is_empty() {
+            return Rational::new(0, 1);
+        }
         if digits.len() > 38 {
             return None;
         }
         let mut num: i128 = digits.parse().ok()?;
         num = num.checked_mul(sign)?;
-        // value = num * 10^(exp - frac_len)
-        let scale = exp - frac_part.len() as i32;
+        // value = num * 10^(exp - frac_len + trailing_zeros)
+        let scale = exp - frac_part.len() as i32 + trailing_zeros as i32;
         if scale >= 0 {
             let mul = 10i128.checked_pow(scale as u32)?;
             Rational::new(num.checked_mul(mul)?, 1)
         } else {
-            let den = 10i128.checked_pow((-scale) as u32)?;
+            // Cancel factors of 2 and 5 against 10^k first:
+            // `625e-41` is 1/1.6e38, representable, although
+            // 10^41 itself is not.
+            let k = (-scale) as u32;
+            let mut num = num;
+            let mut twos = k;
+            while twos > 0 && num % 2 == 0 {
+                num /= 2;
+                twos -= 1;
+            }
+            let mut fives = k;
+            while fives > 0 && num % 5 == 0 {
+                num /= 5;
+                fives -= 1;
+            }
+            let den = 2i128
+                .checked_pow(twos)?
+                .checked_mul(5i128.checked_pow(fives)?)?;
             Rational::new(num, den)
         }
     }
