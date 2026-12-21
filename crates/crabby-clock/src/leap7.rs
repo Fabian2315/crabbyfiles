@@ -1039,8 +1039,10 @@ pub fn chronotype_from_mid_sleep(mid_sleep_min: i32) -> Option<Chronotype> {
     if !(0..2880).contains(&mid_sleep_min) {
         return None;
     }
-    // Normalise to a signed distance from midnight.
-    let signed = if mid_sleep_min > 720 {
+    // Only the after-midnight representation (>= 1440)
+    // wraps: a daytime mid-sleep (721 = 12:01) is Late,
+    // not Early via a signed-distance wrap (proof 13).
+    let signed = if mid_sleep_min >= 1440 {
         mid_sleep_min - 1440
     } else {
         mid_sleep_min
@@ -1069,12 +1071,15 @@ pub fn mid_sleep_min(onset_min: i32, wake_min: i32) -> Option<i32> {
 }
 
 /// Social jetlag: absolute difference between mid-sleep on
-/// work days and free days, minutes.
+/// work days and free days, minutes. Circular: the same
+/// clock time in different day representations (180 vs
+/// 1620, both 03:00) is zero, not a full day (proof 13).
 pub fn social_jetlag_min(work_mid_sleep: i32, free_mid_sleep: i32) -> Option<i32> {
     if !(0..2880).contains(&work_mid_sleep) || !(0..2880).contains(&free_mid_sleep) {
         return None;
     }
-    Some((work_mid_sleep - free_mid_sleep).unsigned_abs() as i32)
+    let diff = (work_mid_sleep % 1440 - free_mid_sleep % 1440).unsigned_abs() as i32;
+    Some(diff.min(1440 - diff))
 }
 
 /// Sleep debt over a week: `need` per night minus actual
@@ -1437,8 +1442,11 @@ pub fn fuzzy_time(hour: u32, minute: u32) -> Option<String> {
         "twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
         "eleven",
     ];
-    let rounded = ((minute + 2) / 5 * 5) % 60;
-    let hour12 = (hour % 12) as usize;
+    let rounded_total = (minute + 2) / 5 * 5;
+    let rounded = rounded_total % 60;
+    // Rounding 58..=59 up to :00 belongs to the next hour
+    // (11:58 is "twelve o'clock", not eleven; proof 13).
+    let hour12 = ((hour + rounded_total / 60) % 12) as usize;
     let next_hour = (hour12 + 1) % 12;
     Some(match rounded {
         0 => format!("{} o'clock", HOUR_WORDS[hour12]),

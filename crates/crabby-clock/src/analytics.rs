@@ -1041,7 +1041,10 @@ pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i
                 cursor = schedule.day_start_unix(local_day + 1);
             } else {
                 let from = cursor.min(win_end);
-                if from > win_start {
+                // `>=`: at exactly the window open, adding 0
+                // returns the open itself (proof round 13:
+                // it jumped back to the previous close).
+                if from >= win_start {
                     let available = from - win_start;
                     if remaining <= available {
                         let result = from - remaining;

@@ -479,7 +479,10 @@ pub fn era_years(date: CivilDate) -> Option<EraYears> {
     let y = date.year;
     // AUC: 1 AUC = 753 BC, so AD y is y + 753 and there is
     // no year zero in either count.
-    let auc = if y > 0 { y + 753 } else { y + 754 };
+    // Astronomical numbering has a year 0, so one offset
+    // serves both sides: 1 BC (y=0) is 753 AUC, AD 1 is
+    // 754 (proof round 13: they collided).
+    let auc = y.checked_add(753)?;
     let byzantine_am = if date.month >= 9 { y + 5509 } else { y + 5508 };
     let seleucid = if date.month >= 10 { y + 312 } else { y + 311 };
     // Olympiads: the first began in summer 776 BC
@@ -1200,12 +1203,17 @@ pub struct ConflictPlan {
 }
 
 fn placement_cost(event: &ConflictEvent, new_start: i64, new_end: i64) -> u64 {
-    let shift_min = (new_start.saturating_sub(event.start)).unsigned_abs() / 60;
+    // Per started minute: flooring made a 59-second move
+    // or shorten cost 0, so resolving a sub-minute overlap
+    // reported an exact zero-cost plan.
+    let shift_min = (new_start.saturating_sub(event.start))
+        .unsigned_abs()
+        .div_ceil(60);
     let removed_min = (event
         .duration()
         .saturating_sub(new_end.saturating_sub(new_start))
         .max(0) as u64)
-        / 60;
+        .div_ceil(60);
     shift_min
         .saturating_mul(event.move_cost_per_min)
         .saturating_add(removed_min.saturating_mul(event.shorten_cost_per_min))
