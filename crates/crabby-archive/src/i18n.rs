@@ -17,11 +17,29 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        let head = s
-            .split(['_', '-', '.'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Exact locale grammar: `lang[_TERRITORY][.codeset]
+        // [@modifier]` (or `lang-TERRITORY`). Padding and
+        // empty segments are not repaired.
+        if s.is_empty() || s.trim() != s {
+            return None;
+        }
+        let (main, modifier) = match s.split_once('@') {
+            Some((main, modifier)) => (main, Some(modifier)),
+            None => (s, None),
+        };
+        if modifier.is_some_and(|m| {
+            m.is_empty()
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        }) {
+            return None;
+        }
+        let mut parts = main.split(['_', '-', '.']);
+        let head = parts.next().unwrap_or("").to_ascii_lowercase();
+        if parts.any(|part| part.is_empty()) {
+            return None;
+        }
         match head.as_str() {
             "en" => Some(Self::En),
             "fr" => Some(Self::Fr),
@@ -44,11 +62,16 @@ impl Locale {
         if let Some(v) = get("CRABBY_ARCHIVE_LOCALE") {
             return Self::parse(&v).unwrap_or(Self::En);
         }
-        for key in ["LC_ALL", "LANG"] {
+        // POSIX precedence: LC_ALL, then LC_MESSAGES, then
+        // LANG. A set-but-unknown LC_ALL (including `C`)
+        // outranks the rest and means English; it does not
+        // fall through. Empty values are unset.
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Some(v) = get(key) {
-                if let Some(l) = Self::parse(&v) {
-                    return l;
+                if v.is_empty() {
+                    continue;
                 }
+                return Self::parse(&v).unwrap_or(Self::En);
             }
         }
         Self::En

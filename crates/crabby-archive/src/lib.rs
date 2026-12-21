@@ -133,6 +133,8 @@ mod password_sweep;
 #[cfg(test)]
 mod proof;
 #[cfg(test)]
+mod proof10;
+#[cfg(test)]
 mod proof2;
 #[cfg(test)]
 mod proof3;
@@ -256,6 +258,29 @@ pub(crate) fn wrapper_decode_cap(archive_len: u64) -> u64 {
         .min(limits.max_total_bytes)
 }
 
+/// Invisible format characters: bidi/zero-width controls,
+/// tag characters, deprecated format controls, soft hyphen,
+/// combining grapheme joiner, Hangul fillers, and
+/// interlinear annotation anchors. One shared set for name
+/// judging, metadata sanitizing, preview text
+/// classification, and output naming — a name differing
+/// from another only by one of these is a visual spoof,
+/// and a metadata line carrying one smuggles text.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}'
+        | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
 /// One line of archive-controlled metadata, made safe to
 /// show as one line: control characters (newlines, terminal
 /// escapes) and bidi/zero-width format controls become `?`,
@@ -269,13 +294,7 @@ pub(crate) fn sanitize_metadata_line(text: &str) -> String {
     let mut out: String = text
         .chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(c,
-                    '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                    | '\u{feff}')
-            {
+            if c.is_control() || is_invisible_format(c) {
                 '?'
             } else {
                 c
@@ -295,6 +314,11 @@ pub(crate) fn sanitize_metadata_line(text: &str) -> String {
 /// never silently dropped.
 pub(crate) fn cap_problems(problems: &mut Vec<String>) {
     const MAX_PROBLEMS: usize = 64;
+    // Problems embed archive-controlled names: each is one
+    // bounded line however long/hostile the name was.
+    for problem in problems.iter_mut() {
+        *problem = sanitize_metadata_line(problem);
+    }
     if problems.len() > MAX_PROBLEMS {
         let more = problems.len() - MAX_PROBLEMS;
         problems.truncate(MAX_PROBLEMS);
@@ -1770,13 +1794,25 @@ enum QueryToken {
 
 impl PreparedQuery {
     pub(crate) fn new(query: &str) -> Self {
+        // Bounded query: a flood filter string must not
+        // materialize a token per word and run each over
+        // the whole listing. Over-cap matches nothing
+        // (the agent facade already caps at 4096 bytes).
+        if query.len() > 4096 {
+            return Self {
+                tokens: vec![QueryToken::Substring("\u{0}query-too-long".into())],
+            };
+        }
         let tokens = query
             .split_whitespace()
             .map(|raw| {
                 let token = raw.to_lowercase();
                 if let Some(ext) = token.strip_prefix("ext:") {
-                    let ext = ext.trim_start_matches('.');
-                    if ext.is_empty() {
+                    // One documented optional leading dot;
+                    // further dots are part of the (never
+                    // matching) extension, not trimmed away.
+                    let ext = ext.strip_prefix('.').unwrap_or(ext);
+                    if ext.is_empty() || ext.starts_with('.') || ext.ends_with('.') {
                         // `ext:` names no extension; treat it
                         // as literal text like other malformed
                         // key tokens, not a match-all filter.
@@ -1872,6 +1908,19 @@ fn parse_size_token(rest: &str) -> Option<(&'static str, u64)> {
     } else {
         (num, 1)
     };
+    // Exact grammar: digits, optionally one fractional
+    // part when a unit is present (`1.5mb`). No sign, no
+    // exponent, no fractional bytes — f64 parsing repaired
+    // all three into a different threshold.
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || digits.matches('.').count() > 1
+        || digits.starts_with('.')
+        || digits.ends_with('.')
+        || (digits.contains('.') && mult == 1)
+    {
+        return None;
+    }
     if let Ok(value) = digits.parse::<u64>() {
         return Some((op, value.saturating_mul(mult)));
     }
@@ -3051,12 +3100,7 @@ impl ArchiveDoc {
         };
         let is_text = text_head.is_some_and(|t| {
             !t.chars().any(|c| {
-                (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                    || matches!(c,
-                        '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                        | '\u{feff}')
+                (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_invisible_format(c)
             })
         });
         if is_text {
@@ -3380,6 +3424,34 @@ impl ArchiveDoc {
         let mut budget = ExtractionBudget::default();
         for (index, entry) in entries {
             let path = safe_join(&dest, &entry.name)?;
+            // Replace must never destroy the source archive
+            // itself through an entry sharing its file name
+            // (convert/edit already refuse overwriting the
+            // source; extraction into its own directory was
+            // the remaining hole). Hardlink aliases count.
+            if overwrite == Overwrite::Replace && !entry.is_dir {
+                if let Some(source) = &self.path {
+                    let same_path = source
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|c| path.canonicalize().ok().as_ref() == Some(&c));
+                    #[cfg(unix)]
+                    let same_inode = {
+                        use std::os::unix::fs::MetadataExt as _;
+                        match (fs::metadata(source), fs::metadata(&path)) {
+                            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                            _ => false,
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let same_inode = false;
+                    if same_path || same_inode {
+                        return Err(ArchiveError::Invalid(
+                            "extraction would overwrite its own source archive",
+                        ));
+                    }
+                }
+            }
             // An existing ancestor that is not a directory (a
             // regular file, fifo, ...) can never become the
             // entry's parent: refuse in preflight instead of
@@ -3758,9 +3830,13 @@ impl IntegrityReport {
             .count()
     }
     pub fn is_clean(&self) -> bool {
-        self.failed().is_empty() && self.skipped_count() == 0
+        // An empty report tested nothing: not clean.
+        !self.results.is_empty() && self.failed().is_empty() && self.skipped_count() == 0
     }
     pub fn summary(&self) -> String {
+        if self.results.is_empty() {
+            return "Test: no entries tested (empty archive)".into();
+        }
         let failed = self.failed().len();
         let encrypted = self
             .results
@@ -4511,6 +4587,17 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
     }
     let mut total: u64 = 0;
     for item in items {
+        // An mtime outside the representable range every
+        // writer shares (year 0001..=9999) would clamp
+        // silently or overflow a writer; refuse by name.
+        if item
+            .modified_unix
+            .is_some_and(|t| !(-62_135_596_800..=253_402_300_799).contains(&t))
+        {
+            return Err(ArchiveError::Invalid(
+                "modification time outside the representable range",
+            ));
+        }
         if item.is_dir && !item.data.is_empty() {
             return Err(ArchiveError::Invalid(
                 "directory entry carries data that would be dropped",
@@ -4760,8 +4847,20 @@ pub struct ConvertPlan {
 
 impl ConvertPlan {
     pub fn is_ready(&self) -> bool {
-        // A default/forged plan selected nothing.
-        self.problems.is_empty() && !self.indices.is_empty()
+        // A default/forged plan selected nothing, and an
+        // internally inconsistent one (counts that do not
+        // describe the selection, duplicate indices) is
+        // not ready either.
+        let mut sorted = self.indices.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        self.problems.is_empty()
+            && !self.indices.is_empty()
+            && self.files + self.directories == self.indices.len()
+            && sorted.len() == self.indices.len()
+            && self.encrypted <= self.files
+            && self.indices.len() <= MAX_CREATE_ITEMS
+            && self.total_unpacked <= MAX_CREATE_BYTES
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -4780,7 +4879,14 @@ impl ConvertPlan {
                 }
             )
         } else {
-            format!("Cannot convert: {}", self.problems.join("; "))
+            format!(
+                "Cannot convert: {}",
+                self.problems
+                    .iter()
+                    .map(|p| sanitize_metadata_line(p))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
         }
     }
 }
@@ -4837,6 +4943,14 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     // Display names are archive-controlled at the API level:
     // never carry directory components (or control bytes)
     // into a name callers join onto a base directory.
+    // Bound the work: only the tail can survive the
+    // 255-byte component cap below, so a flood display
+    // name is not scanned/cloned whole.
+    let mut tail_start = display_name.len().saturating_sub(4096);
+    while !display_name.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let display_name = &display_name[tail_start..];
     let base = display_name
         .rsplit(['/', '\\'])
         .next()
@@ -4845,15 +4959,11 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(c,
-                    '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                    | '\u{feff}'
-                    // Windows-illegal filename characters
-                    // (the colon is also the ADS separator):
-                    // the result is joined onto a directory.
-                    | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                || is_invisible_format(c)
+                // Windows-illegal filename characters
+                // (the colon is also the ADS separator):
+                // the result is joined onto a directory.
+                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
             {
                 '-'
             } else {
@@ -4890,7 +5000,9 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     while stem.len() > budget {
         stem.pop();
     }
-    let stem = stem.trim_end_matches(['.', ' ']);
+    // No hidden/leading-space output names either: a
+    // stem of dots/spaces (`.zip`, ` .zip`) is not a name.
+    let stem = stem.trim_matches(['.', ' ']);
     let stem = if stem.is_empty() { "archive" } else { stem };
     format!("{stem}{suffix}")
 }
@@ -5391,11 +5503,40 @@ pub const MAX_RECENT_ARCHIVES: usize = 10;
 /// Cap on preserved unknown (future-build) prefs lines.
 pub const MAX_PRESERVED_PREF_LINES: usize = 64;
 
+/// Path identity for recent dedupe: `.` components and
+/// repeated separators are spelling noise, not a second
+/// recent (`/tmp/./a.zip` is `/tmp/a.zip`).
+fn normalized_path_key(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if component != std::path::Component::CurDir {
+            out.push(component.as_os_str());
+        }
+    }
+    out
+}
+
 impl ArchivePrefs {
     /// Record an opened archive at the front of the recent list
     /// (deduplicated, capped).
     pub fn note_opened(&mut self, path: &Path) {
-        self.recent.retain(|p| p != path);
+        // Only recordable paths: absolute, bounded, and
+        // free of control/invisible-format characters, so
+        // the next serialize/load round-trip cannot drop
+        // or repaint it. Relative paths depend on the
+        // launch directory and are not recents.
+        let Some(text) = path.to_str() else { return };
+        if !path.is_absolute()
+            || text.len() > 4096
+            || text.trim() != text
+            || text
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format(c))
+        {
+            return;
+        }
+        let key = normalized_path_key(path);
+        self.recent.retain(|p| normalized_path_key(p) != key);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT_ARCHIVES);
     }
@@ -5422,17 +5563,31 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
     let mut prefs = ArchivePrefs::default();
     let mut seen_scalars: Vec<&'static str> = Vec::new();
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw;
+        // Exact grammar, no trim/repair: surrounding
+        // whitespace or whitespace around `=` is a corrupt
+        // line, not noise to discard (the serializer never
+        // emits it, so accepting it silently rewrote the
+        // file on the next save). Control/invisible-format
+        // characters fail even inside comments.
+        if line
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+        {
+            return failed();
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.chars().any(|c| c.is_control()) {
+        if line.trim() != line {
             return failed();
         }
         let Some((key, value)) = line.split_once('=') else {
             return failed();
         };
-        let (key, value) = (key.trim(), value.trim());
+        if key.trim() != key || value.trim() != value {
+            return failed();
+        }
         if key.is_empty()
             || !key
                 .chars()
@@ -5508,8 +5663,12 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
             }
             ("recent", path) => {
                 if path.is_empty()
+                    || !Path::new(path).is_absolute()
                     || prefs.recent.len() >= MAX_RECENT_ARCHIVES
-                    || prefs.recent.iter().any(|p| p == Path::new(path))
+                    || prefs
+                        .recent
+                        .iter()
+                        .any(|p| normalized_path_key(p) == normalized_path_key(Path::new(path)))
                 {
                     // Over-cap/duplicate recents fail closed like
                     // every other strict violation, instead of
@@ -5527,7 +5686,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                     || prefs
                         .unknown_lines
                         .iter()
-                        .any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+                        .any(|l| l.split_once('=').is_some_and(|(k, _)| k == key))
                 {
                     return failed();
                 }
@@ -5579,9 +5738,14 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         // poison the next load (fields are public, so the
         // serializer re-validates everything it emits).
         if !text.is_empty()
+            && path.is_absolute()
             && text.trim() == text
-            && !text.chars().any(|c| c.is_control())
-            && !written_recents.iter().any(|w| w == text.as_ref())
+            && !text
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format(c))
+            && !written_recents
+                .iter()
+                .any(|w| normalized_path_key(Path::new(w)) == normalized_path_key(path))
             && (out.len() + text.len() + 8) as u64 <= MAX_PREFS_BYTES
         {
             written_recents.push(text.clone().into_owned());
@@ -5602,15 +5766,16 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
                 "format" | "level" | "sort" | "overwrite" | "recent"
             )
         });
-        let key_ok = line.split_once('=').is_some_and(|(k, _)| {
-            let k = k.trim();
+        let key_ok = line.split_once('=').is_some_and(|(k, v)| {
             !k.is_empty()
+                && k.trim() == k
+                && v.trim() == v
                 && k.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         });
         let unknown_key = line
             .split_once('=')
-            .map(|(k, _)| k.trim().to_string())
+            .map(|(k, _)| k.to_string())
             .unwrap_or_default();
         // Never emit past the prefs byte cap or a duplicate
         // unknown key: either poisons the next strict load,
@@ -5618,7 +5783,9 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         if !known
             && key_ok
             && line.trim() == line
-            && !line.chars().any(|c| c.is_control())
+            && !line
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format(c))
             && !written_unknown_keys.contains(&unknown_key)
             && (out.len() + line.len() + 1) as u64 <= MAX_PREFS_BYTES
         {
@@ -5634,18 +5801,25 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
 /// disables persistence), else `$XDG_CONFIG_HOME/crabby/
 /// archive.conf`, else `~/.config/crabby/archive.conf`.
 pub fn archive_prefs_path_from_env(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    // Exact values, no trim/repair: a whitespace-padded
+    // override disables persistence rather than naming a
+    // path with spaces, and relative XDG/HOME values are
+    // ignored (the XDG spec says relative paths are
+    // invalid) instead of depending on the launch cwd.
+    let usable = |v: &String| {
+        !v.is_empty()
+            && v.trim() == v.as_str()
+            && !v.chars().any(|c| c.is_control() || is_invisible_format(c))
+    };
     if let Some(v) = get("CRABBY_ARCHIVE_PREFS") {
-        return if v.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(v))
-        };
+        return usable(&v).then(|| PathBuf::from(v));
     }
-    if let Some(config) = get("XDG_CONFIG_HOME").filter(|v| !v.trim().is_empty()) {
+    if let Some(config) = get("XDG_CONFIG_HOME").filter(|v| usable(v) && Path::new(v).is_absolute())
+    {
         return Some(PathBuf::from(config).join("crabby/archive.conf"));
     }
     get("HOME")
-        .filter(|v| !v.trim().is_empty())
+        .filter(|v| usable(v) && Path::new(v).is_absolute())
         .map(|home| PathBuf::from(home).join(".config/crabby/archive.conf"))
 }
 
@@ -5793,6 +5967,24 @@ pub struct DropQueue {
     pub items: Vec<QueueItem>,
 }
 
+/// Whether canonical path `c` is an ancestor/descendant
+/// of a Ready canonical path (equal paths are the same
+/// item under another spelling, judged by name fold).
+fn canonical_overlaps(ready: &std::collections::BTreeSet<PathBuf>, c: &Path) -> bool {
+    if c.ancestors()
+        .skip(1)
+        .any(|ancestor| ready.contains(ancestor))
+    {
+        return true;
+    }
+    // First Ready path at or after `c` in sorted order is
+    // the only possible descendant candidate.
+    ready
+        .range(c.to_path_buf()..)
+        .next()
+        .is_some_and(|r| r != c && r.starts_with(c))
+}
+
 impl DropQueue {
     pub fn new() -> Self {
         Self::default()
@@ -5811,7 +6003,10 @@ impl DropQueue {
         // Canonical Ready paths: an ancestor/descendant of
         // a Ready item would duplicate its subtree under
         // two names (agent create already refuses this).
-        let mut ready_canonical: Vec<PathBuf> = self
+        // BTreeSet, not a Vec scan per path: ancestor
+        // membership plus one range probe for descendants
+        // keeps 100k-path queueing out of quadratic time.
+        let mut ready_canonical: std::collections::BTreeSet<PathBuf> = self
             .items
             .iter()
             .filter(|i| i.state == QueueState::Ready)
@@ -5847,11 +6042,9 @@ impl DropQueue {
             // `a.txt` both Ready was false-ready (create
             // preflight then refused the whole queue).
             let canonical = fs::canonicalize(path).ok();
-            let overlaps_ready = canonical.as_ref().is_some_and(|c| {
-                ready_canonical
-                    .iter()
-                    .any(|r| c != r && (c.starts_with(r) || r.starts_with(c)))
-            });
+            let overlaps_ready = canonical
+                .as_ref()
+                .is_some_and(|c| canonical_overlaps(&ready_canonical, c));
             let duplicate_name = overlaps_ready
                 || ready_names.contains(&crate::analysis::destination_fold(&archive_name));
             let unsupported = meta.as_ref().is_some_and(|m| !m.is_dir() && !m.is_file())
@@ -5872,7 +6065,7 @@ impl DropQueue {
             if state == QueueState::Ready {
                 ready_names.insert(crate::analysis::destination_fold(&archive_name));
                 if let Some(c) = canonical {
-                    ready_canonical.push(c);
+                    ready_canonical.insert(c);
                 }
             }
             self.items.push(QueueItem {
@@ -5887,29 +6080,54 @@ impl DropQueue {
         added
     }
 
+    /// Promote Duplicate items whose name fold is free
+    /// *and* whose canonical path no longer overlaps a
+    /// Ready item. Name-only promotion resurrected an
+    /// ancestor/descendant duplicate (proof9 marking)
+    /// whenever any unrelated item was removed.
+    fn promote_duplicates(&mut self) {
+        let mut seen: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|i| i.state == QueueState::Ready)
+            .map(|i| crate::analysis::destination_fold(&i.archive_name))
+            .collect();
+        let mut ready_canonical: std::collections::BTreeSet<PathBuf> = self
+            .items
+            .iter()
+            .filter(|i| i.state == QueueState::Ready)
+            .filter_map(|i| fs::canonicalize(&i.path).ok())
+            .collect();
+        for item in &mut self.items {
+            if item.state != QueueState::Duplicate {
+                continue;
+            }
+            let fold = crate::analysis::destination_fold(&item.archive_name);
+            if seen.contains(&fold) {
+                continue;
+            }
+            let canonical = fs::canonicalize(&item.path).ok();
+            if canonical
+                .as_ref()
+                .is_some_and(|c| canonical_overlaps(&ready_canonical, c))
+            {
+                continue;
+            }
+            item.state = QueueState::Ready;
+            seen.insert(fold);
+            if let Some(c) = canonical {
+                ready_canonical.insert(c);
+            }
+        }
+    }
+
     pub fn remove(&mut self, index: usize) -> bool {
         if index < self.items.len() {
             self.items.remove(index);
-            // Removing the first of two same-name items promotes
-            // the duplicate back to Ready; without this it stayed
-            // excluded forever with no way to fix it in the GUI.
-            // Precompute every Ready fold first: walking in
-            // queue order promoted a Duplicate moved ahead
-            // of the surviving Ready item, yielding two
-            // Ready same-name items.
-            let mut seen: HashSet<String> = self
-                .items
-                .iter()
-                .filter(|i| i.state == QueueState::Ready)
-                .map(|i| crate::analysis::destination_fold(&i.archive_name))
-                .collect();
-            for item in &mut self.items {
-                let fold = crate::analysis::destination_fold(&item.archive_name);
-                if item.state == QueueState::Duplicate && !seen.contains(&fold) {
-                    item.state = QueueState::Ready;
-                    seen.insert(fold);
-                }
-            }
+            // Removing the first of two same-name items
+            // promotes the duplicate back to Ready; without
+            // this it stayed excluded forever in the GUI.
+            self.promote_duplicates();
             true
         } else {
             false
@@ -5943,16 +6161,7 @@ impl DropQueue {
     /// Returns how many items remain queued.
     pub fn clear_ready(&mut self) -> usize {
         self.items.retain(|i| i.state != QueueState::Ready);
-        let mut seen: HashSet<String> = HashSet::new();
-        for item in &mut self.items {
-            let fold = crate::analysis::destination_fold(&item.archive_name);
-            if item.state == QueueState::Duplicate && !seen.contains(&fold) {
-                item.state = QueueState::Ready;
-            }
-            if item.state == QueueState::Ready {
-                seen.insert(fold);
-            }
-        }
+        self.promote_duplicates();
         self.items.len()
     }
 
@@ -6400,7 +6609,7 @@ pub fn sample_deb_archive() -> ArchiveDoc {
 }
 
 pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     // Promote on the rounded value too: 1 MiB - 1 byte is

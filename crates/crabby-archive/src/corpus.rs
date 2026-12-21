@@ -431,11 +431,12 @@ fn corpus_name_shapes_against_brute_force() {
         let mut want_dups: Vec<String> = Vec::new();
         for e in &entries {
             let key = e.name.trim_end_matches('/');
-            if entries
+            let same: Vec<_> = entries
                 .iter()
                 .filter(|o| o.name.trim_end_matches('/') == key)
-                .count()
-                > 1
+                .collect();
+            if same.len() > 1
+                && !same.iter().all(|o| o.is_dir && !o.dir_carries_payload())
                 && !want_dups.contains(&key.to_string())
             {
                 want_dups.push(key.to_string());

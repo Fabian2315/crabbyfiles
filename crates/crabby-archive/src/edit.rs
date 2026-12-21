@@ -120,7 +120,15 @@ impl EditPlan {
     pub fn is_ready(&self) -> bool {
         // A default/forged plan resolved nothing; a
         // delete-everything edit legitimately results empty.
-        self.problems.is_empty() && (!self.resulting.is_empty() || self.deleted > 0)
+        // Internally inconsistent counts are not ready.
+        self.problems.is_empty()
+            && (!self.resulting.is_empty() || self.deleted > 0)
+            && self.resulting.len() == self.kept + self.added
+            && self.renamed <= self.kept
+            && self.replaced <= self.kept
+            && self.encrypted <= self.kept
+            && self.resulting.len() <= crate::MAX_CREATE_ITEMS
+            && self.total_unpacked <= crate::MAX_CREATE_BYTES
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -144,7 +152,14 @@ impl EditPlan {
                 }
             )
         } else {
-            format!("Cannot edit: {}", self.problems.join("; "))
+            format!(
+                "Cannot edit: {}",
+                self.problems
+                    .iter()
+                    .map(|p| crate::sanitize_metadata_line(p))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
         }
     }
 }
@@ -422,10 +437,22 @@ impl ArchiveDoc {
                         ));
                         continue;
                     }
+                    // Absolute and backslash spellings are
+                    // refused, not repaired: destination_key
+                    // turned `/etc/passwd` into `etc/passwd`
+                    // and `a\\b.txt` into `a/b.txt`, a
+                    // different name than the user typed
+                    // (create refuses backslash outright).
+                    if new_name.starts_with(['/', '\\']) || new_name.contains('\\') {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} is absolute or uses backslash separators",
+                            entry.name
+                        ));
+                        continue;
+                    }
                     // Canonicalize spelling noise (`x//y`,
-                    // `x/./y`, backslash separators) in the
-                    // plan the user approves, instead of
-                    // storing it verbatim in the output.
+                    // `x/./y`) in the plan the user approves,
+                    // instead of storing it verbatim.
                     let new_name = destination_key(new_name);
                     if entry.is_dir {
                         let new_prefix = dir_prefix(&new_name);

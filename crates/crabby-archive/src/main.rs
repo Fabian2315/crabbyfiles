@@ -534,13 +534,7 @@ impl App {
             .unwrap_or("archive")
             .chars()
             .map(|c| {
-                if c.is_control()
-                    || matches!(c,
-                        '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                        | '\u{feff}')
-                {
+                if c.is_control() || crabby_archive::is_invisible_format(c) {
                     '-'
                 } else {
                     c
