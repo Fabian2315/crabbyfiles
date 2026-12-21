@@ -4184,3 +4184,23 @@ mod executor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_duplicate_agent_keys_cannot_weaken_policy() {
+        let cfg = GamingSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.require_confirmation_for_sensitive=true\n\
+             agent.require_confirmation_for_sensitive=false\n\
+             agent.permission.launch-game=deny\nagent.permission.launch-game=allow\n",
+        );
+        assert!(!cfg.agent.enabled, "appended duplicate enabled the agent");
+        assert!(cfg.agent.require_confirmation_for_sensitive);
+        assert_eq!(
+            cfg.agent.permission(AgentAction::LaunchGame),
+            Permission::Deny
+        );
+    }
+}

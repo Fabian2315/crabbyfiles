@@ -994,3 +994,46 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_unsupported_snapshot_never_syncs() {
+        let mut wm = Wm::new();
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: false,
+            wm_name: None,
+            active_window: Some(0x200),
+            current_desktop: Some(3),
+            desktop_count: 4,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 0x200,
+                title: "Forged".into(),
+                app: "Firefox".into(),
+                desktop: Some(99),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        sync_into(&mut wm, &snap);
+        assert!(
+            wm.windows.is_empty(),
+            "unsupported snapshot imported windows"
+        );
+        assert_eq!(
+            wm.workspaces.len(),
+            1,
+            "unsupported snapshot grew workspaces"
+        );
+    }
+}

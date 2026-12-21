@@ -4997,3 +4997,15 @@ mod tests {
         assert_eq!(steps, vec![("snap.hover_delay_ms".into(), Action::Step(3))]);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_stepper_write_forged_label_does_not_overflow() {
+        assert_eq!(
+            stepper_write_value("ext.test.level", "9223372036854775807%", 1).as_deref(),
+            Some("100%")
+        );
+    }
+}

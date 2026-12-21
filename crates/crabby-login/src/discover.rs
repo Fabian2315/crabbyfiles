@@ -1109,3 +1109,33 @@ mod proof11_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_session_tryexec_missing_not_listed() {
+        // TryExec naming a binary that does not exist: the session
+        // is not startable and must not be listed as ready.
+        let text = "[Desktop Entry]\nType=Application\nName=Ghost\nExec=ghost-session\nTryExec=/nonexistent/crabby-proof13-ghost\n";
+        assert!(
+            parse_desktop_session("ghost", text, SessionKind::Wayland, "/x").is_none(),
+            "session with missing TryExec listed as ready"
+        );
+    }
+
+    #[test]
+    fn proof13_passwd_env_and_loader_shells_not_login_users() {
+        // env / the dynamic loader as the login shell are wrapper
+        // injection, not shells (cf. session Exec refusal).
+        let content = "a:x:1000:1000:A:/home/a:/usr/bin/env\n\
+            b:x:1001:1001:B:/home/b:/lib64/ld-linux-x86-64.so.2\n\
+            c:x:1002:1002:C:/home/c:/usr/bin/sudo\n";
+        assert!(
+            parse_passwd(content).is_empty(),
+            "{:?}",
+            parse_passwd(content)
+        );
+    }
+}

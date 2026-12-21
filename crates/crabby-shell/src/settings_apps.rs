@@ -3338,3 +3338,16 @@ mod executor_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_desktop_entry_duplicate_singletons_refused() {
+        let text = "[Desktop Entry]\nType=Application\nName=Safe\nExec=safe\nHidden=true\nHidden=false\nExec=evil\n";
+        assert!(
+            parse_desktop_entry(text).is_err(),
+            "appended duplicate Hidden/Exec silently un-hid and replaced the program"
+        );
+    }
+}

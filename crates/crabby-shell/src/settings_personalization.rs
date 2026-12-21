@@ -6940,3 +6940,19 @@ mod exec_tests {
         assert!(out.message.contains("1/5 applied"), "{}", out.message);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_wallpaper_unc_network_path_is_not_a_local_file() {
+        for path in [
+            "//evil.example/share/wall.png",
+            r"\\evil.example\share\wall.png",
+        ] {
+            let mut errors = Vec::new();
+            validate_image_path(&mut errors, "wallpaper", path, false);
+            assert!(!errors.is_empty(), "UNC/network path accepted: {path}");
+        }
+    }
+}

@@ -1324,3 +1324,29 @@ mod proof12_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_exec_privilege_and_namespace_wrappers_refused() {
+        // Like env/loader: wrappers that re-exec another program
+        // with elevated or reconfigured privileges/environment.
+        let mut accepted = Vec::new();
+        for exec in [
+            "sudo -n /usr/bin/crabby-shell",
+            "/usr/bin/doas crabby-shell",
+            "pkexec crabby-shell",
+            "systemd-run --user -p Environment=LD_PRELOAD=/tmp/x.so crabby-shell",
+            "nsenter -t 1 -m crabby-shell",
+            "unshare -rm crabby-shell",
+            "chroot /tmp/root crabby-shell",
+        ] {
+            if parse_exec_argv(exec).is_ok() {
+                accepted.push(exec);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted wrappers: {accepted:?}");
+    }
+}

@@ -2842,3 +2842,26 @@ mod proof12_tests {
         assert!(notification_is_sensitive("Chat", "secrets", "hunter2", ""));
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_sensitivity_smallcaps_key_material_and_split_codes() {
+        let cases = [
+            // Small-capital letters spell PASSWORD visually.
+            "Your \u{1d18}\u{1d00}\u{a731}\u{a731}\u{1d21}\u{1d0f}\u{1d1a}\u{1d05}",
+            // Key material with no already-covered keyword.
+            "Your private key",
+            "Seed phrase backup",
+            // Bare code split by a middle-dot separator.
+            "123\u{b7}456",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}

@@ -4271,3 +4271,14 @@ mod executor_tests {
         assert_eq!(out.status, HostStatus::Refused);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_snap_rects_forged_work_area_does_not_overflow() {
+        let rects = snap_rects("halves", Rect::new(i32::MAX - 10, 0, i32::MAX, 100), 0);
+        assert_eq!(rects.len(), 2);
+        assert!(rects.iter().all(|r| r.w >= 0 && r.h >= 0));
+    }
+}

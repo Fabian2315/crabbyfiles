@@ -857,3 +857,37 @@ mod proof7_tests {
         assert!(a.schedule_status(0).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof13_agent_slider_out_of_range_refused_not_clamped() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        assert!(
+            a.set_slider(0, "volume", 250, true).is_err(),
+            "250 clamped and applied"
+        );
+        assert!(
+            a.set_slider(1, "brightness", -5, true).is_err(),
+            "-5 clamped and applied"
+        );
+        assert_eq!(
+            (a.state.volume, a.state.brightness, a.undo_depth()),
+            (45, 70, 0)
+        );
+    }
+}

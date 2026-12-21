@@ -1423,3 +1423,35 @@ mod tests {
         cleanup(&dir);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    fn v1_with_pool(pool: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 44];
+        b[0..4].copy_from_slice(b"TZif");
+        // typecnt = 1 at offset 36, charcnt at offset 40; all else zero.
+        b[39] = 1;
+        b[40..44].copy_from_slice(&(pool.len() as u32).to_be_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // offset 0, not DST, abbrev index 0
+        b.extend_from_slice(pool);
+        b
+    }
+
+    #[test]
+    fn proof13_tzif_abbreviation_cannot_be_empty_or_carry_spoof_chars() {
+        assert!(
+            TzDatabase::parse(&v1_with_pool(b"\0")).is_err(),
+            "empty abbreviation accepted"
+        );
+        let spoof = "E\u{202e}ST\0".as_bytes();
+        assert!(
+            TzDatabase::parse(&v1_with_pool(spoof)).is_err(),
+            "bidi abbreviation accepted"
+        );
+        assert!(
+            TzDatabase::parse(&v1_with_pool(b"E\x01ST\0")).is_err(),
+            "control abbreviation accepted"
+        );
+    }
+}

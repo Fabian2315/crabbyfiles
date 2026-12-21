@@ -1139,3 +1139,21 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_store_header_and_separators_exact() {
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\ntoggle bluetooth on\n").is_err(),
+            "header with trailing junk applied records"
+        );
+        let (state, _) =
+            deserialize("crabby-quicksettings 1\ntoggle\u{a0}bluetooth\u{a0}on\n").unwrap();
+        assert!(
+            !state.get(crate::model::Toggle::Bluetooth),
+            "NBSP-separated record applied"
+        );
+    }
+}

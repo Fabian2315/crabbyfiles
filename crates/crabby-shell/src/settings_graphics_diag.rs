@@ -829,3 +829,30 @@ mod rows_tests {
         }
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_garbage_driver_date_is_a_problem_not_a_clean_report() {
+        let report = GraphicsDiagReport {
+            adapters: vec![DisplayAdapter {
+                name: "GPU".into(),
+                vendor: "Vendor".into(),
+                driver_version: "1.0".into(),
+                driver_date: "banana".into(),
+                vram_mb: 8192,
+                feature_level: FeatureLevel::D3d12,
+                outputs: 1,
+            }],
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        assert!(
+            report.problems().iter().any(|p| p.contains("driver date")),
+            "unparseable driver date counted as reported: {:?}",
+            report.problems()
+        );
+    }
+}

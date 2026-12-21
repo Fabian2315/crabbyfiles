@@ -928,3 +928,36 @@ mod proof12_tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_card_title_strips_full_spoof_set() {
+        // sanitize_card_title misses spoof chars other sanitisers
+        // strip: ZWSP, deprecated format, ALM, variation selector,
+        // tag chars, soft hyphen, Hangul filler.
+        let raw = "Re\u{200b}al\u{206a}\u{061c}\u{fe0f}\u{e0041}\u{00ad}\u{115f}Title";
+        assert_eq!(sanitize_card_title(raw, "x"), "RealTitle");
+    }
+
+    #[test]
+    fn proof13_notes_and_clock_duplicate_ids_and_noncanonical_refused() {
+        // Duplicate note id counted twice; signed/leading-zero
+        // timestamps and a junk created field accepted.
+        let notes = "crabby-notes-store\tv1\n\
+            note\t1\t0\t1\t0\t0\tjunk\t+001700000000\t\tReal\n\
+            note\t1\t0\t1\t0\t0\t1700000000\t1700000000\t\tForged twin\n";
+        // Duplicate alarm id and non-canonical 7:5 / +01 id accepted.
+        let clock =
+            "crabby-clock-alarms 1\nalarm +01 7:5 1111111 1 Wake\nalarm 1 07:05 1111111 1 Twin\n";
+        assert!(
+            parse_notes_store(notes).is_err()
+                && parse_clock_alarms(clock, 1_797_372_330, -300).is_err(),
+            "notes={:?} clock={:?}",
+            parse_notes_store(notes),
+            parse_clock_alarms(clock, 1_797_372_330, -300)
+        );
+    }
+}

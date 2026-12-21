@@ -2836,3 +2836,78 @@ mod proof11_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    fn dict(pairs: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn proof13_mpris_duplicate_and_crowded_cancontrol_fails_closed() {
+        // Duplicate CanControl: first true must not hide later false.
+        let props = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanControl", Value::Bool(true)),
+            ("CanControl", Value::Bool(false)),
+            ("CanPlay", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ])];
+        let m = extract_mpris(&props, None).expect("session");
+        let dup_ok = !m.can_control && !m.can_play_pause && !m.can_next;
+        // Junk entries crowding CanControl=false past the raw cap:
+        // absent must not read as the MPRIS default true.
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("PlaybackStatus".into(), Value::String("Playing".into())),
+            ("CanPlay".into(), Value::Bool(true)),
+        ];
+        for i in 0..160 {
+            pairs.push((format!("junk{i}"), Value::String("x".into())));
+        }
+        pairs.push(("CanControl".into(), Value::Bool(false)));
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k), Value::variant(v).unwrap()))
+                .collect(),
+        )];
+        let m = extract_mpris(&props, None).expect("session");
+        assert!(dup_ok && !m.can_control, "dup_ok={dup_ok} crowded: {m:?}");
+    }
+
+    #[test]
+    fn proof13_network_conflicting_operstate_and_wireless_spelling() {
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Conflicting duplicate operstate rows: first up must not
+        // claim online over a later down.
+        let status = network_status(
+            route,
+            "",
+            &[("eth0".into(), "up".into()), ("eth0".into(), "down".into())],
+        );
+        // Non-canonical wireless link spellings are not readings.
+        let accepted: Vec<&str> = [
+            "wlan0: 0 0070. -50. -256 0 0 0 0 0 0\n",
+            "wlan0: 0 70... -50. -256 0 0 0 0 0 0\n",
+        ]
+        .into_iter()
+        .filter(|t| !parse_wireless(t).is_empty())
+        .collect();
+        assert!(
+            status.kind == NetworkKind::Offline && accepted.is_empty(),
+            "{status:?} accepted wireless: {accepted:?}"
+        );
+    }
+}

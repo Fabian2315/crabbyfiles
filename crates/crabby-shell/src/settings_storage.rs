@@ -3052,3 +3052,14 @@ mod executor_tests {
         assert_eq!(parse_fsutil_diskfree("nope", "C:"), None);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_smart_not_passed_is_not_passed() {
+        let text =
+            "SMART overall-health self-assessment test result: FAILED! Disk has not passed\n";
+        assert_eq!(parse_smart_health(text), SmartStatus::Failed);
+    }
+}

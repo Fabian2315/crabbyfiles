@@ -2143,3 +2143,39 @@ mod proof12_tests {
         assert!(!s.can_play);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_dict_entries_duplicate_cancontrol_first_wins() {
+        // session_from_properties (dict_entries path): duplicate
+        // CanControl=true must not hide a later false, as in the
+        // proof12 variant-path fix.
+        let dict = |entries: Vec<(&str, Value)>| {
+            Value::dict(
+                "s",
+                "v",
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                    .collect(),
+            )
+        };
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanControl", Value::Bool(true)),
+            ("CanControl", Value::Bool(false)),
+            ("CanPlay", Value::Bool(true)),
+            (
+                "Metadata",
+                dict(vec![("xesam:title", Value::String("Song".into()))]),
+            ),
+        ]);
+        let s = session_from_properties("org.mpris.MediaPlayer2.player", &props, None, None)
+            .expect("session");
+        assert!(!s.can_control, "duplicate CanControl=true hid later false");
+        assert!(!s.can_play);
+    }
+}

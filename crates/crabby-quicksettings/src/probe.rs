@@ -695,3 +695,25 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_probe_incoherent_readouts_refused() {
+        assert!(
+            parse_battery("0", "Full", "BAT0").is_none(),
+            "full at 0% accepted"
+        );
+        assert_ne!(
+            parse_brightness("1", "1000"),
+            Some(0),
+            "lit panel reported 0%"
+        );
+        assert_eq!(
+            parse_loadavg("0.10 0.20 0.30 1/100 999999999999"),
+            None,
+            "pid above u32 accepted"
+        );
+    }
+}

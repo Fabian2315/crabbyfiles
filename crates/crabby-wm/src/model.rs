@@ -2100,3 +2100,17 @@ mod proof9_tests {
         assert_eq!(w.rect, mon.rect);
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_allocator_never_reissues_max_id() {
+        let mut wm = Wm::new();
+        wm.ensure_next_id_above(u64::MAX);
+        let (ws, mon) = (wm.workspaces[0].id, wm.monitors[0].id);
+        let a = wm.add_window("A", "a", ws, mon).unwrap();
+        let b = wm.add_window("B", "b", ws, mon).unwrap();
+        assert_ne!(a, b, "allocator reissued id {a}");
+    }
+}

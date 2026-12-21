@@ -1036,3 +1036,25 @@ mod proof9_tests {
         assert!(glob_match("a*", "abc"));
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_forged_resolution_cannot_consume_once_rule() {
+        let rule = WindowRule::new("once")
+            .app(Pattern::exact("Firefox"))
+            .once(true);
+        let mut set = RuleSet::new(vec![rule]);
+        let forged = ResolvedPlacement {
+            matched_rule_indices: vec![0],
+            ..Default::default()
+        };
+        set.mark_fired(&forged);
+        assert_eq!(
+            set.resolve("Firefox", "").matched_rule_indices,
+            vec![0],
+            "forged resolution consumed the once-rule"
+        );
+    }
+}

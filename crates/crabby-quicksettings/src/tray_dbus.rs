@@ -2205,3 +2205,34 @@ mod proof9_tests {
         assert!(parse_menu_layout(&[Value::UInt32(1)]).is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_registered_reply_all_junk_is_malformed_not_empty() {
+        assert_eq!(
+            parse_registered_reply(&[Value::array("s", vec![])]),
+            Some(vec![])
+        );
+        let junk = Value::array(
+            "s",
+            vec![
+                Value::String("garbage".into()),
+                Value::String("/etc/passwd".into()),
+                Value::Int32(3),
+            ],
+        );
+        assert_eq!(
+            parse_registered_reply(&[junk]),
+            None,
+            "all-junk reply reported as watcher lists nothing"
+        );
+        let wrong_sig = Value::array("i", vec![Value::String("org.example.App".into())]);
+        assert_eq!(
+            parse_registered_reply(&[wrong_sig]),
+            None,
+            "wrong element type accepted"
+        );
+    }
+}

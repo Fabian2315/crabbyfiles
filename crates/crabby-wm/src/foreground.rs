@@ -623,3 +623,51 @@ mod tests {
         assert!(!real_dir.join("foreground-app.txt").exists());
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    #[test]
+    fn proof13_foreground_identity_spoof_and_duplicate_active_refused() {
+        for bad in [
+            "Fire\u{202e}fox",
+            "Fire\u{200b}fox",
+            "none\u{200b}",
+            "Fire\u{fe0f}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        let win = |app: &str, minimized: bool| EwmhWindow {
+            id: 7,
+            title: "t".into(),
+            app: app.into(),
+            desktop: Some(0),
+            pid: None,
+            rect: None,
+            minimized,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec![],
+        };
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: 1,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![win("Firefox", false), win("Reader", true)],
+        };
+        assert_eq!(
+            identity_from_snapshot(&snap),
+            None,
+            "duplicate active id first-won"
+        );
+    }
+}

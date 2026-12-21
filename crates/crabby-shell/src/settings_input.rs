@@ -2714,3 +2714,23 @@ mod executor_tests {
         assert!(out.attempted.iter().all(|a| a[0] != "setxkbmap"));
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_classify_swipe_non_finite_travel_is_no_gesture() {
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, f32::NAN, f32::NAN, 30.0),
+            None
+        );
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, f32::INFINITY, 0.0, 30.0),
+            None
+        );
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, 60.0, 0.0, f32::NAN),
+            None
+        );
+    }
+}

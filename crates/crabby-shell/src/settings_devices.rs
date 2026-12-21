@@ -4084,3 +4084,14 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_usb_speed_refuses_non_finite_negative_and_scientific() {
+        for raw in ["NaN", "inf", "-480", "4.8e2", "+480", "0480"] {
+            assert_eq!(usb_speed_label(raw), None, "accepted {raw:?}");
+        }
+    }
+}

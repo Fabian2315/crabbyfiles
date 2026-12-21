@@ -4868,3 +4868,20 @@ mod executor_tests {
         assert_eq!(out.status, HostStatus::Refused);
     }
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_future_last_sync_needs_attention() {
+        let status = SyncStatus {
+            last_sync_unix: Some(2_000_000_000),
+            drift_secs: 0,
+            consecutive_failures: 0,
+        };
+        assert!(
+            status.needs_attention(1_700_000_000, ClockSync::Automatic, 60),
+            "a last-sync stamp years in the future suppresses the stale-clock warning forever"
+        );
+    }
+}

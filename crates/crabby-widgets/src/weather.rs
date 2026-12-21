@@ -1952,3 +1952,27 @@ mod proof12_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_http_chunk_extensions_and_duplicate_te_refused() {
+        let mut accepted = Vec::new();
+        for raw in [
+            // Control char smuggled in an ignored chunk extension.
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5; x=\x01evil\r\nhello\r\n0\r\n\r\n"[..],
+            // Non-canonical leading-zero chunk size.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n005\r\nhello\r\n0\r\n\r\n",
+            // Duplicate/conflicting transfer codings.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            if parse_http_response(raw).is_ok() {
+                accepted.push(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+}

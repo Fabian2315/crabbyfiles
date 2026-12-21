@@ -1031,3 +1031,16 @@ mod integration_tests {
 pub fn integration_bus_for_tests() -> Option<(std::process::Child, String)> {
     integration_tests::spawn_bus()
 }
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_strip_markup_numeric_entities_cannot_inject_bidi_or_controls() {
+        let out = strip_markup("pay &#x202E;evil&#0;&#x200B;now");
+        assert!(
+            !out.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}')),
+            "entity-decoded spoof/control chars survived: {out:?}"
+        );
+    }
+}
