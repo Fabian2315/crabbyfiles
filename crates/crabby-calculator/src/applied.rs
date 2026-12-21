@@ -390,6 +390,14 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> Option<f64> {
     if x == 0.0 {
         return Some(1.0);
     }
+    if a >= 1e7 {
+        // Same Wilson-Hilferty path as P (mirrored, so no
+        // 1 - P cancellation): without it the continued
+        // fraction's front factor cancelled terms ~1e17
+        // and Q(1e16, 1e16) read ~0 instead of ~0.5.
+        let z = 3.0 * a.sqrt() * ((x / a).cbrt() - 1.0 + 1.0 / (9.0 * a));
+        return fin(normal_cdf(-z).clamp(0.0, 1.0));
+    }
     if x < a + 1.0 {
         Some(1.0 - regularized_gamma_p(a, x)?)
     } else {
@@ -900,8 +908,17 @@ pub fn cauchy_pdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x.is_finite() && x0.is_finite()) {
         return None;
     }
-    let z = location_scale_z(x, x0, gamma);
-    fin(1.0 / (std::f64::consts::PI * gamma * (1.0 + z * z)))
+    // ScaledFloat: z*z overflowed for tiny gamma, zeroing
+    // a representable subnormal density.
+    let z = crate::numeric::ScaledFloat::from_f64(x)
+        .sub(crate::numeric::ScaledFloat::from_f64(x0))
+        .div(crate::numeric::ScaledFloat::from_f64(gamma));
+    crate::numeric::ScaledFloat::from_f64(1.0)
+        .div(
+            crate::numeric::ScaledFloat::from_f64(std::f64::consts::PI * gamma)
+                .mul(crate::numeric::ScaledFloat::from_f64(1.0).add(z.mul(z))),
+        )
+        .to_f64()
 }
 
 pub fn cauchy_cdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
@@ -933,7 +950,11 @@ pub fn laplace_pdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     if !(positive(b) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    fin((-location_scale_z(x, mu, b).abs()).exp() / (2.0 * b))
+    // Log form: exp(-|z|) underflowed before the 1/(2b)
+    // factor could rescue a representable density at
+    // tiny b.
+    let z = location_scale_z(x, mu, b).abs();
+    fin((-z - (2.0 * b).ln()).exp())
 }
 
 pub fn laplace_cdf(x: f64, mu: f64, b: f64) -> Option<f64> {
@@ -966,9 +987,10 @@ pub fn logistic_pdf(x: f64, mu: f64, s: f64) -> Option<f64> {
         return None;
     }
     let z = location_scale_z(x, mu, s);
-    // exp(-|z|) form avoids overflow for large |z|.
+    // Log form: exp(-|z|) underflowed before the 1/s
+    // factor at tiny s.
     let e = (-z.abs()).exp();
-    fin(e / (s * (1.0 + e).powi(2)))
+    fin((-z.abs() - s.ln() - 2.0 * (1.0 + e).ln()).exp())
 }
 
 pub fn logistic_cdf(x: f64, mu: f64, s: f64) -> Option<f64> {
@@ -1032,13 +1054,19 @@ pub fn rayleigh_pdf(x: f64, sigma: f64) -> Option<f64> {
     if x < 0.0 {
         return Some(0.0);
     }
-    // Ratio form: sigma * sigma overflows at sigma = 1e200
-    // and underflows at 1e-200 although x / sigma = 1.
-    let r = x / sigma;
-    if r > 50.0 {
+    // Log form: exp(-r^2/2) underflowed (and an r > 50
+    // shortcut zeroed) densities that the x/sigma^2
+    // prefactor keeps representable at tiny sigma.
+    if x == 0.0 {
         return Some(0.0);
     }
-    fin(r / sigma * (-r * r / 2.0).exp())
+    let d = x.ln() - sigma.ln();
+    let half_r2 = if d > 350.0 {
+        f64::INFINITY
+    } else {
+        0.5 * (2.0 * d).exp()
+    };
+    fin((d - sigma.ln() - half_r2).exp())
 }
 
 pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
@@ -1972,8 +2000,14 @@ pub fn depreciation_sum_of_years(
         let c = if year == years {
             book - salvage
         } else {
-            base * (years - year + 1) as f64 / digits
+            // Divide before multiplying: base * years
+            // overflowed at cost = 1e308, emitting inf/NaN
+            // rows as a successful schedule.
+            base / digits * (years - year + 1) as f64
         };
+        if !c.is_finite() {
+            return None;
+        }
         book -= c;
         out.push(DepreciationRow {
             year,
@@ -3501,12 +3535,23 @@ pub fn fixed_point_encode(value: f64, total_bits: u32, frac_bits: u32) -> Option
         return None;
     }
     let scaled = (value * (1u64 << frac_bits.min(63)) as f64).round();
-    let min = -(2f64.powi(total_bits as i32 - 1));
-    let max = 2f64.powi(total_bits as i32 - 1) - 1.0;
-    if scaled < min || scaled > max {
+    // Exact integer bounds: 2^(n-1) - 1 rounds back to
+    // 2^(n-1) in f64 for n > 53, admitting one past the
+    // signed range (saturating cast dressed it as MAX).
+    if !scaled.is_finite() {
         return None;
     }
-    Some(scaled as i64)
+    let min = -(1i128 << (total_bits - 1));
+    let max = (1i128 << (total_bits - 1)) - 1;
+    // scaled is integral; compare via i128 when it fits.
+    if scaled < min as f64 || scaled >= (max + 1) as f64 {
+        return None;
+    }
+    let raw = scaled as i128;
+    if raw < min || raw > max {
+        return None;
+    }
+    i64::try_from(raw).ok()
 }
 
 pub fn fixed_point_decode(raw: i64, frac_bits: u32) -> Option<f64> {

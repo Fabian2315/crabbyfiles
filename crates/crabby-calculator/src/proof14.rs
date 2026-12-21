@@ -329,9 +329,11 @@ fn proof14_newsvendor_fractile_overflow() {
     use crate::leap22::newsvendor_normal;
     // underage + overage overflowed to inf, zeroing the
     // critical fractile and refusing the whole result.
-    let r = newsvendor_normal(100.0, 10.0, 1.7e308, 1e308, 0.0).unwrap();
+    // Tiny demand scale so the (genuinely huge) profit
+    // stays representable at 1e308-scale prices.
+    let r = newsvendor_normal(1e-300, 1e-301, 1.7e308, 1e308, 0.0).unwrap();
     rel_close(r.critical_fractile, 0.7 / 1.7, 1e-12, "fractile");
-    assert!(r.order_quantity > 0.0 && r.order_quantity < 100.0);
+    assert!(r.order_quantity > 0.0 && r.order_quantity < 1e-300);
 }
 
 // ---------------------------------------------------------------------
@@ -491,7 +493,12 @@ fn proof14_biquad_lowpass_dc_gain() {
     // 1 - cos(omega) rounded to 0 at omega = 2 pi 1e-9,
     // zeroing every numerator coefficient: DC gain 0
     // instead of 1.
-    let b = Biquad::lowpass(1e9, 1.0, std::f64::consts::FRAC_1_SQRT_2).unwrap();
+    // The f64 coefficients cannot represent this section
+    // (1 + a1 + a2 rounds to exactly 0), so the design is
+    // refused rather than returned with a false DC gain;
+    // a representable ratio still gives gain 1.
+    assert!(Biquad::lowpass(1e9, 1.0, std::f64::consts::FRAC_1_SQRT_2).is_none());
+    let b = Biquad::lowpass(1e9, 1e6, std::f64::consts::FRAC_1_SQRT_2).unwrap();
     rel_close(
         b.magnitude_response(1e9, 0.0).unwrap(),
         1.0,
@@ -499,11 +506,200 @@ fn proof14_biquad_lowpass_dc_gain() {
         "biquad dc gain",
     );
     // Highpass near Nyquist is the mirror image.
-    let b = Biquad::highpass(1e9, 5e8 - 1.0, std::f64::consts::FRAC_1_SQRT_2).unwrap();
+    assert!(Biquad::highpass(1e9, 5e8 - 1.0, std::f64::consts::FRAC_1_SQRT_2).is_none());
+    let b = Biquad::highpass(1e9, 4.99e8, std::f64::consts::FRAC_1_SQRT_2).unwrap();
     rel_close(
         b.magnitude_response(1e9, 5e8).unwrap(),
         1.0,
         1e-6,
         "biquad nyquist gain",
     );
+}
+
+// ---------------------------------------------------------------------
+// Supplement: late hunter tranches (analysis/applied/leap7/10/11/15)
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof14_best_rational_denominator_cap() {
+    use crate::analysis::best_rational;
+    // Semiconvergent k = (cap + q2)/q1 overshot the cap:
+    // 3/8 returned for a cap of 5.
+    assert_eq!(best_rational(0.375, 5), Some((2, 5)));
+}
+
+#[test]
+fn proof14_gamma_q_and_chi_square_large_shape() {
+    use crate::analysis::chi_square_cdf;
+    use crate::applied::{regularized_gamma_p, regularized_gamma_q};
+    // Q lacked P's Wilson-Hilferty large-shape path, so
+    // P + Q missed 1 by ~0.5 at a = 1e16.
+    let p = regularized_gamma_p(1e16, 1e16 + 2.0).unwrap();
+    let q = regularized_gamma_q(1e16, 1e16 + 2.0).unwrap();
+    close(p + q, 1.0, 1e-6, "gamma p+q");
+    close(q, 0.5, 1e-6, "gamma q");
+    // chi_square_cdf used a stale local gamma series
+    // truncated at 1000 terms.
+    close(
+        chi_square_cdf(999_998.0, 1_000_000.0).unwrap(),
+        0.4996,
+        1e-3,
+        "chi square large df",
+    );
+}
+
+#[test]
+fn proof14_fixed_point_encode_range_edge() {
+    use crate::applied::fixed_point_encode;
+    // 2^62 - 1 rounds to 2^62 in f64, so one-past-the-range
+    // values saturated instead of refusing.
+    assert_eq!(fixed_point_encode(1.0, 64, 63), None);
+    assert_eq!(fixed_point_encode(1.0, 63, 62), None);
+    assert_eq!(fixed_point_encode(-1.0, 64, 63), Some(i64::MIN));
+    assert_eq!(fixed_point_encode(0.5, 64, 63), Some(1i64 << 62));
+}
+
+#[test]
+fn proof14_location_scale_pdf_tiny_scale() {
+    use crate::applied::{cauchy_pdf, laplace_pdf, rayleigh_pdf};
+    // exp underflowed before the 1/scale factor could
+    // rescue a representable density.
+    rel_close(
+        rayleigh_pdf(4e-299, 1e-300).unwrap(),
+        1.47e-46,
+        1e-2,
+        "rayleigh pdf",
+    );
+    rel_close(
+        laplace_pdf(8e-298, 0.0, 1e-300).unwrap(),
+        1.84e-48,
+        1e-2,
+        "laplace pdf",
+    );
+    let c = cauchy_pdf(1.0, 0.0, 1e-308).unwrap();
+    assert!(c > 0.0, "cauchy pdf {c}");
+    rel_close(c, 3.18e-309, 1e-2, "cauchy pdf");
+}
+
+#[test]
+fn proof14_depreciation_sum_of_years_overflow() {
+    use crate::applied::depreciation_sum_of_years;
+    // base * years overflowed before dividing by digits,
+    // emitting inf/NaN rows as success.
+    let rows = depreciation_sum_of_years(1e308, 0.0, 10_000).unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| r.charge.is_finite() && r.book_value.is_finite()),
+        "rows finite"
+    );
+    rel_close(rows[0].charge, 1.9998e304, 1e-4, "first charge");
+}
+
+#[test]
+fn proof14_student_t_cdf_huge_t() {
+    use crate::analysis::student_t_cdf;
+    // t*t overflowed, zeroing a representable Cauchy tail.
+    rel_close(
+        student_t_cdf(-1e200, 1.0).unwrap(),
+        3.183e-201,
+        1e-3,
+        "student t tail",
+    );
+}
+
+#[test]
+fn proof14_hasse_bound_exact_integer() {
+    use crate::leap15::hasse_bound_holds;
+    // u64 as f64 casts erased the excess of 1 over 2 sqrt p.
+    let p = 1u64 << 62;
+    assert!(!hasse_bound_holds(p, p + 1 + 4_294_967_297));
+    assert!(hasse_bound_holds(p, p + 1 + 4_294_967_296));
+}
+
+#[test]
+fn proof14_markov_near_absorbing_state() {
+    use crate::leap10::markov_absorbing_analysis;
+    // Escape probability 1e-13 was swallowed by the 1e-12
+    // absorbing tolerance.
+    let p = vec![vec![1.0 - 1e-13, 1e-13], vec![0.0, 1.0]];
+    let r = markov_absorbing_analysis(&p).unwrap();
+    assert_eq!(r.transient, vec![0]);
+    assert_eq!(r.absorbing, vec![1]);
+    // 1 - (1 - 1e-13) in f64 is 1.00031e-13, so the exact
+    // expectation for the represented input is ~9.997e12.
+    rel_close(
+        r.expected_steps[0],
+        1.0 / (1.0 - (1.0 - 1e-13)),
+        1e-9,
+        "expected steps",
+    );
+}
+
+#[test]
+fn proof14_weibull_hazard_overflow_ratio() {
+    use crate::leap11::weibull_hazard;
+    // t/scale overflowed to inf and inf^-0.5 annihilated
+    // the prefactor: hazard is exactly 0.5.
+    rel_close(
+        weibull_hazard(0.5, 1e-308, 1e308).unwrap(),
+        0.5,
+        1e-12,
+        "weibull hazard",
+    );
+}
+
+#[test]
+fn proof14_dual_log10_derivative_overflow() {
+    use crate::leap7::Dual;
+    // v * ln 10 overflowed in the derivative denominator.
+    let y = Dual { v: 1e308, d: 1e308 }.log10().unwrap();
+    rel_close(y.d, 1.0 / std::f64::consts::LN_10, 1e-12, "dual log10 d");
+}
+
+#[test]
+fn proof14_pid_tiny_dt() {
+    use crate::leap11::{simulate_pid_first_order, PidController};
+    // 1 - exp(-dt/tau) cancelled at dt/tau = 1e-17, so the
+    // plant never moved (zoh_first_order already used
+    // expm1 for the same quantity).
+    let mut pid = PidController::new(1.0, 0.0, 0.0, 1e-17, -10.0, 10.0).unwrap();
+    let out = simulate_pid_first_order(1.0, 1.0, 1.0, &mut pid, 3).unwrap();
+    rel_close(out[0], 1e-17, 1e-9, "pid step 1");
+    rel_close(out[2], 3e-17, 1e-9, "pid step 3");
+}
+
+#[test]
+fn proof14_fuzzy_forged_fields() {
+    use crate::leap7::{TrapezoidalFuzzy, TriangularFuzzy};
+    // Public fields: forged NaN/inverted fuzzy numbers
+    // leaked NaN and lo > hi alpha-cuts.
+    let f = TriangularFuzzy {
+        a: f64::NAN,
+        b: 0.0,
+        c: 1.0,
+    };
+    assert_eq!(f.alpha_cut(0.5), None);
+    let f = TriangularFuzzy {
+        a: 3.0,
+        b: 2.0,
+        c: 1.0,
+    };
+    assert_eq!(f.alpha_cut(0.5), None);
+    let f = TrapezoidalFuzzy {
+        a: f64::NAN,
+        b: 0.0,
+        c: 1.0,
+        d: 2.0,
+    };
+    assert_eq!(f.alpha_cut(0.5), None);
+    assert_eq!(f.membership(0.5), 0.0);
+}
+
+#[test]
+fn proof14_in_core_allocation_sum_overflow() {
+    use crate::leap11::in_core;
+    // 1e308 + 1e308 overflowed before the -1e308 term,
+    // reading a valid core allocation as inefficient.
+    let values = [0.0, -1e308, -1e308, -1e308, -1e308, -1e308, -1e308, 1e308];
+    assert_eq!(in_core(&values, 3, &[1e308, 1e308, -1e308]), Some(true));
 }

@@ -1125,8 +1125,12 @@ impl EcCurve {
 
 /// Hasse bound check: `|p + 1 - count| <= 2 sqrt(p)`.
 pub fn hasse_bound_holds(p: u64, count: u64) -> bool {
-    let t = (p as f64 + 1.0 - count as f64).abs();
-    t <= 2.0 * (p as f64).sqrt() + 1e-9
+    // Exact integer comparison: u64 as f64 casts erased an
+    // excess of 1 over 2 sqrt(p) at p = 2^62, certifying
+    // an out-of-bound count. |p + 1 - count| <= 2 sqrt(p)
+    // iff (p + 1 - count)^2 <= 4p in u128.
+    let diff = (p as i128 + 1 - count as i128).unsigned_abs();
+    diff * diff <= 4 * p as u128
 }
 
 // =====================================================================

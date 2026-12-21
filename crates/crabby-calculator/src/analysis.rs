@@ -1760,57 +1760,6 @@ fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     crate::applied::regularized_incomplete_beta(x, a, b)
 }
 
-/// Regularised lower incomplete gamma P(a, x), a > 0, x >= 0:
-/// series below a + 1, continued fraction for Q above it.
-fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
-    if a <= 0.0 || x < 0.0 || !a.is_finite() || !x.is_finite() {
-        return None;
-    }
-    if x == 0.0 {
-        return Some(0.0);
-    }
-    let gln = ln_gamma(a)?;
-    if x < a + 1.0 {
-        let (mut ap, mut sum, mut del) = (a, 1.0 / a, 1.0 / a);
-        for _ in 0..1000 {
-            ap += 1.0;
-            del *= x / ap;
-            sum += del;
-            if del.abs() < sum.abs() * 1e-15 {
-                break;
-            }
-        }
-        let v = sum * (-x + a * x.ln() - gln).exp();
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
-    } else {
-        const TINY: f64 = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / TINY;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..1000 {
-            let an = -(i as f64) * (i as f64 - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < TINY {
-                d = TINY;
-            }
-            c = b + an / c;
-            if c.abs() < TINY {
-                c = TINY;
-            }
-            d = 1.0 / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta - 1.0).abs() < 1e-15 {
-                break;
-            }
-        }
-        let q = (-x + a * x.ln() - gln).exp() * h;
-        q.is_finite().then(|| (1.0 - q).clamp(0.0, 1.0))
-    }
-}
-
 /// Student-t CDF at `t` with `df` degrees of freedom
 /// (df need not be an integer, as Welch's test requires).
 /// `None` for non-finite `t` or df outside (0, 1e6].
@@ -1821,8 +1770,30 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
     if t == 0.0 {
         return Some(0.5);
     }
-    let x = df / (df + t * t);
-    let ib = regularized_beta(x, df / 2.0, 0.5)?;
+    // x = 1 / (1 + (t/sqrt(df))^2) in log form: t*t
+    // overflowed at |t| > 1e154, zeroing representable
+    // tails (student_t_cdf(-1e200, 1) ~ 3.18e-201).
+    let log_ratio = 2.0 * (t.abs().ln() - 0.5 * df.ln());
+    let x = if log_ratio > 0.0 {
+        (-log_ratio).exp() / (1.0 + (-log_ratio).exp())
+    } else {
+        1.0 / (1.0 + log_ratio.exp())
+    };
+    let ib = if x < 1e-8 {
+        // I_x(a, 1/2) ~ x^a / (a B(a, 1/2)) for tiny x, in
+        // log form: x itself underflows for |t| > 1e154
+        // although the tail probability is representable.
+        let a = df / 2.0;
+        let ln_x = if log_ratio > 0.0 {
+            -log_ratio - (-log_ratio).exp().ln_1p()
+        } else {
+            -log_ratio.exp().ln_1p()
+        };
+        let ln_beta = ln_gamma(a)? + ln_gamma(0.5)? - ln_gamma(a + 0.5)?;
+        (a * ln_x - a.ln() - ln_beta).exp()
+    } else {
+        regularized_beta(x, df / 2.0, 0.5)?
+    };
     Some(if t > 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib })
 }
 
@@ -1863,7 +1834,10 @@ pub fn chi_square_cdf(x: f64, df: f64) -> Option<f64> {
     if !x.is_finite() || x < 0.0 || !(df > 0.0 && df <= 1e6) {
         return None;
     }
-    regularized_gamma_p(df / 2.0, x / 2.0)
+    // Delegate to the hardened applied kernel: the local
+    // copy's 1000-term series truncated at large df
+    // (chi_square_cdf(999998, 1e6) read 0.4213 for 0.4996).
+    crate::applied::regularized_gamma_p(df / 2.0, x / 2.0)
 }
 
 /// Two-sided t confidence interval for the mean at the given
@@ -2482,11 +2456,12 @@ pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
         let q = a * q1 + q2;
         if q > cap {
             // Best semiconvergent within the cap:
-            // k = floor((cap + q2) / q1), candidate
+            // k = floor((cap - q2) / q1) (the + form
+            // overshot the cap: 3/8 for a cap of 5), candidate
             // (k*p1 + p2) / (k*q1 + q2); keep whichever of it
             // and the last convergent is closer to x.
             if q1 > 0 {
-                let k = (cap + q2) / q1;
+                let k = (cap - q2) / q1;
                 if k >= 1 {
                     let (sp, sq) = (k * p1 + p2, k * q1 + q2);
                     // Clamp the numerator to the i64 range

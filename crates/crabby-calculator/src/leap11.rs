@@ -721,7 +721,10 @@ pub fn weibull_hazard(shape: f64, scale: f64, t: f64) -> Option<f64> {
             None
         };
     }
-    fin((shape / scale) * (t / scale).powf(shape - 1.0))
+    // Log form: t/scale overflowed to inf and
+    // inf^(shape-1) annihilated the prefactor although
+    // the hazard is representable.
+    fin((shape.ln() - scale.ln() + (shape - 1.0) * (t.ln() - scale.ln())).exp())
 }
 
 /// Weibull mean λ·Γ(1 + 1/k) (Lanczos gamma from `engine`).
@@ -1204,10 +1207,23 @@ pub fn in_core(values: &[f64], players: usize, allocation: &[f64]) -> Option<boo
     if allocation.len() != players || allocation.iter().any(|v| !v.is_finite()) {
         return None;
     }
+    // Scale values and allocation together: the raw
+    // allocation sum overflowed (1e308 + 1e308 - 1e308)
+    // before cancellation, reading a valid core allocation
+    // as inefficient. Core membership is homogeneous.
+    let scale = values
+        .iter()
+        .chain(allocation.iter())
+        .fold(0.0f64, |m, v| m.max(v.abs()));
+    let (values_owned, allocation_owned);
+    let (values, allocation): (&[f64], &[f64]) = if scale > 0.0 {
+        values_owned = values.iter().map(|v| v / scale).collect::<Vec<_>>();
+        allocation_owned = allocation.iter().map(|v| v / scale).collect::<Vec<_>>();
+        (&values_owned, &allocation_owned)
+    } else {
+        (values, allocation)
+    };
     let total: f64 = allocation.iter().sum();
-    // An overflowed total is not efficient: with total = inf
-    // the tolerance below also overflowed and `inf > inf`
-    // certified any huge allocation as in-core.
     if !total.is_finite() {
         return Some(false);
     }
@@ -2882,11 +2898,15 @@ pub fn simulate_pid_first_order(
         return None;
     }
     let a = (-pid.dt / tau).exp();
+    // -expm1 for the input gain, as in zoh_first_order:
+    // 1 - a cancelled to 0 for dt << tau and the plant
+    // never moved.
+    let one_minus_a = -(-pid.dt / tau).exp_m1();
     let mut y = 0.0;
     let mut out = Vec::with_capacity(steps);
     for _ in 0..steps {
         let u = pid.step(setpoint, y)?;
-        y = fin(a * y + plant_gain * (1.0 - a) * u)?;
+        y = fin(a * y + plant_gain * one_minus_a * u)?;
         out.push(y);
     }
     Some(out)

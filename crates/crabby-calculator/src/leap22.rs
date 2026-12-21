@@ -2941,7 +2941,14 @@ pub fn newsvendor_normal(
     }
     let underage = price - cost;
     let overage = cost - salvage;
-    let fractile = underage / (underage + overage);
+    // Scale by the larger: underage + overage overflowed
+    // to inf at 1e308-scale prices, zeroing the fractile.
+    let scale = underage.max(overage);
+    let fractile = if scale > 0.0 {
+        (underage / scale) / (underage / scale + overage / scale)
+    } else {
+        0.0
+    };
     if sd == 0.0 {
         return Some(NewsvendorResult {
             critical_fractile: fractile,
@@ -2967,7 +2974,19 @@ pub fn newsvendor_normal(
         expected_shortage: shortage,
         expected_profit: profit,
     };
-    fin(result.expected_profit).then_some(result)
+    // Every field finite, not just profit: an infinite
+    // order quantity rode along when profit stayed finite.
+    [
+        result.critical_fractile,
+        result.order_quantity,
+        result.expected_sales,
+        result.expected_leftover,
+        result.expected_shortage,
+        result.expected_profit,
+    ]
+    .iter()
+    .all(|v| fin(*v))
+    .then_some(result)
 }
 
 /// Safety stock for a cycle service level with normally

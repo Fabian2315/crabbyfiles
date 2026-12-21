@@ -3029,10 +3029,17 @@ impl GevParams {
     /// the level exceeded in any given block with probability
     /// `1 / period`.
     pub fn return_level(&self, period: f64) -> Option<f64> {
-        if !period.is_finite() || period <= 1.0 {
+        if !period.is_finite() || period <= 1.0 || !self.is_valid() {
             return None;
         }
-        self.quantile(1.0 - 1.0 / period)
+        // y = -ln(1 - 1/period) formed directly: 1 - 1/period
+        // rounds to exactly 1 for period > 2^53 and the
+        // quantile refused a finite return level.
+        let y = -(-1.0 / period).ln_1p();
+        if self.xi == 0.0 {
+            return fin(self.mu - self.sigma * y.ln());
+        }
+        fin(self.mu + self.sigma * (-self.xi * y.ln()).exp_m1() / self.xi)
     }
 
     /// Log-likelihood of `data` under these parameters.
@@ -3145,13 +3152,23 @@ impl GpdParams {
             return None;
         }
         if self.xi == 0.0 {
-            return fin(1.0 - (-y / self.sigma).exp());
+            // expm1: 1 - exp(-tiny) cancelled to 0.
+            return fin(-(-y / self.sigma).exp_m1());
         }
-        let base = 1.0 + self.xi * y / self.sigma;
-        if base <= 0.0 {
+        let w = self.xi * y / self.sigma;
+        if w <= -1.0 {
             return Some(1.0);
         }
-        fin(1.0 - base.powf(-1.0 / self.xi))
+        // 1 - base^(-1/xi) via expm1 of the log: base rounds
+        // to 1 for tiny xi*y/sigma and the CDF read 0.
+        let log_base = if w.abs() < 0.5 {
+            w.ln_1p()
+        } else if w > 0.0 {
+            w.ln() + (1.0 / w).ln_1p()
+        } else {
+            (1.0 + w).ln()
+        };
+        fin(-(-log_base / self.xi).exp_m1())
     }
 
     /// GPD density at exceedance `y` (0 past the endpoint).
@@ -3179,10 +3196,13 @@ impl GpdParams {
         if !self.is_valid() || !p.is_finite() || p <= 0.0 || p >= 1.0 {
             return None;
         }
+        // ln(1-p) via ln_1p: (1-p).ln() is 0 for p < 1e-16,
+        // zeroing the quantile.
+        let log1mp = (-p).ln_1p();
         if self.xi == 0.0 {
-            return fin(-self.sigma * (1.0 - p).ln());
+            return fin(-self.sigma * log1mp);
         }
-        fin(self.sigma * (-self.xi * (1.0 - p).ln()).exp_m1() / self.xi)
+        fin(self.sigma * (-self.xi * log1mp).exp_m1() / self.xi)
     }
 
     /// Mean exceedance — `None` for `xi >= 1`.
@@ -3190,7 +3210,12 @@ impl GpdParams {
         if !self.is_valid() || self.xi >= 1.0 {
             return None;
         }
-        fin(self.sigma / (1.0 - self.xi))
+        // 1 - xi overflowed to inf at xi = -1e308, reporting
+        // a mean of 0; form the ratio in scaled arithmetic.
+        let one = crate::numeric::ScaledFloat::from_f64(1.0);
+        crate::numeric::ScaledFloat::from_f64(self.sigma)
+            .div(one.sub(crate::numeric::ScaledFloat::from_f64(self.xi)))
+            .to_f64()
     }
 
     /// Variance — `None` for `xi >= 1/2`.
@@ -3198,7 +3223,17 @@ impl GpdParams {
         if !self.is_valid() || self.xi >= 0.5 {
             return None;
         }
-        fin(self.sigma * self.sigma / ((1.0 - self.xi).powi(2) * (1.0 - 2.0 * self.xi)))
+        // sigma^2 overflowed before a huge denominator (very
+        // negative xi) could shrink it; scaled arithmetic
+        // keeps every factor in range.
+        let sf = crate::numeric::ScaledFloat::from_f64;
+        let one = sf(1.0);
+        let d1 = one.sub(sf(self.xi));
+        let d2 = one.sub(sf(self.xi).mul_f64(2.0));
+        sf(self.sigma)
+            .mul(sf(self.sigma))
+            .div(d1.mul(d1).mul(d2))
+            .to_f64()
     }
 
     /// Return level: the level exceeded once per `period`
@@ -3560,7 +3595,15 @@ pub fn gbm_mean_variance(mu: f64, sigma: f64, x0: f64, t: f64) -> Option<(f64, f
         }
     };
     let z = (sigma * t.sqrt()).powi(2);
-    let scaled = mean * z.exp_m1().sqrt();
+    // z itself underflowed to 0 for sigma sqrt(t) < 1e-162
+    // although mean^2 * z is representable: sqrt(expm1(z))
+    // ~ sigma sqrt(t) there, formed without squaring.
+    let root = if z < 1e-8 {
+        sigma * t.sqrt() * (1.0 + z / 4.0)
+    } else {
+        z.exp_m1().sqrt()
+    };
+    let scaled = mean * root;
     let var = scaled * scaled;
     Some((fin(mean)?, fin(var)?))
 }

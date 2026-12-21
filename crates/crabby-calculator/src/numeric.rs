@@ -133,6 +133,10 @@ impl ScaledFloat {
         v.is_finite().then_some(v)
     }
 
+    pub(crate) fn is_finite(self) -> bool {
+        self.mantissa.is_finite()
+    }
+
     pub(crate) fn is_zero(self) -> bool {
         self.mantissa == 0.0
     }

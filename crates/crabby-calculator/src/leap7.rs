@@ -592,7 +592,8 @@ impl Dual {
         }
         Self {
             v: self.v.log10(),
-            d: self.d / (self.v * std::f64::consts::LN_10),
+            // (d/v)/ln10: v * ln10 overflowed at v = 1e308.
+            d: self.d / self.v / std::f64::consts::LN_10,
         }
         .ok()
     }
@@ -1628,8 +1629,14 @@ impl TriangularFuzzy {
         Self::new(v, v, v)
     }
 
+    fn valid(self) -> bool {
+        [self.a, self.b, self.c].iter().all(|v| fin(*v)) && self.a <= self.b && self.b <= self.c
+    }
+
     pub fn membership(self, x: f64) -> f64 {
-        if !fin(x) || x < self.a || x > self.c {
+        // Public fields: a forged NaN/inverted triangle
+        // must not certify membership.
+        if !self.valid() || !fin(x) || x < self.a || x > self.c {
             return 0.0;
         }
         if x == self.b {
@@ -1656,7 +1663,7 @@ impl TriangularFuzzy {
 
     /// α-cut interval `[lo, hi]` for `α ∈ [0, 1]`.
     pub fn alpha_cut(self, alpha: f64) -> Option<(f64, f64)> {
-        if !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
+        if !self.valid() || !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
             return None;
         }
         // Lerp form: a + alpha*(b - a) overflows when b - a
@@ -1775,8 +1782,15 @@ impl TrapezoidalFuzzy {
         }
     }
 
+    fn valid(self) -> bool {
+        [self.a, self.b, self.c, self.d].iter().all(|v| fin(*v))
+            && self.a <= self.b
+            && self.b <= self.c
+            && self.c <= self.d
+    }
+
     pub fn membership(self, x: f64) -> f64 {
-        if !fin(x) || x < self.a || x > self.d {
+        if !self.valid() || !fin(x) || x < self.a || x > self.d {
             return 0.0;
         }
         if (self.b..=self.c).contains(&x) {
@@ -1800,7 +1814,7 @@ impl TrapezoidalFuzzy {
     }
 
     pub fn alpha_cut(self, alpha: f64) -> Option<(f64, f64)> {
-        if !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
+        if !self.valid() || !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
             return None;
         }
         Some((
