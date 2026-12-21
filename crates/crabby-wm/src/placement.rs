@@ -334,11 +334,16 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
         },
     };
     let clamped = raw.clamped_inside(area);
-    let rect = if req.struts.is_empty() {
+    let pushed = if req.struts.is_empty() {
         clamped
     } else {
         push_out_of_struts(clamped, req.monitor.unwrap_or(area), &req.struts)
     };
+    // The documented promise is "always inside the work
+    // area": a monitor disjoint from the work area (forged
+    // request) must not let strut-pushing place the window
+    // on the other monitor.
+    let rect = pushed.clamped_inside(area);
     PlacementOutcome {
         overlap: total_overlap(rect, &req.existing),
         adjusted: rect != raw,
@@ -511,17 +516,30 @@ pub fn layer_of(window: &Window) -> StackLayer {
 /// top of their layer; ids in `current` that no longer exist
 /// are dropped. `overrides` pin explicit layers by id.
 pub fn restack(windows: &[Window], current: &[u64], overrides: &[(u64, StackLayer)]) -> Vec<u64> {
-    let layer = |w: &Window| {
-        overrides
-            .iter()
-            .find(|(id, _)| *id == w.id)
-            .map(|(_, l)| *l)
-            .unwrap_or_else(|| layer_of(w))
-    };
-    // Rank by position in current order; unknown = after all.
-    let rank = |id: u64| current.iter().position(|c| *c == id).unwrap_or(usize::MAX);
-    let mut order: Vec<&Window> = windows.iter().collect();
-    order.sort_by_key(|w| (layer(w), rank(w.id)));
+    // Index once: per-comparison linear searches over
+    // overrides/current made forged 30k-window inputs
+    // quadratic-plus. First occurrence wins for duplicates.
+    let mut override_map: std::collections::HashMap<u64, StackLayer> =
+        std::collections::HashMap::new();
+    for (id, l) in overrides {
+        override_map.entry(*id).or_insert(*l);
+    }
+    let mut rank_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, id) in current.iter().enumerate() {
+        rank_map.entry(*id).or_insert(i);
+    }
+    // Duplicate window ids appear once in the stacking order.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut order: Vec<&Window> = windows.iter().filter(|w| seen.insert(w.id)).collect();
+    order.sort_by_key(|w| {
+        (
+            override_map
+                .get(&w.id)
+                .copied()
+                .unwrap_or_else(|| layer_of(w)),
+            rank_map.get(&w.id).copied().unwrap_or(usize::MAX),
+        )
+    });
     order.iter().map(|w| w.id).collect()
 }
 
@@ -981,5 +999,41 @@ mod proof3_tests {
             total_overlap(area, &[Geo::new(0, 0, i32::MAX, i32::MAX); 4]),
             4 * 1920 * 1080
         );
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_place_window_stays_inside_work_area_with_disjoint_monitor() {
+        let req = PlacementRequest {
+            work_area: Geo::new(0, 0, 100, 100),
+            w: 50,
+            h: 50,
+            strategy: PlacementStrategy::Center,
+            existing: Vec::new(),
+            cascade_index: 0,
+            pointer: None,
+            requested: None,
+            struts: vec![Strut::full(Edge::Left, 10)],
+            monitor: Some(Geo::new(1000, 0, 100, 100)),
+        };
+        let out = place_window(&req);
+        assert!(
+            out.rect.x >= 0
+                && out.rect.right() <= 100
+                && out.rect.y >= 0
+                && out.rect.bottom() <= 100,
+            "placed outside work area: {:?}",
+            out.rect
+        );
+    }
+    #[test]
+    fn proof9_restack_dedupes_window_ids() {
+        let wm = crate::model::demo_wm();
+        let w = wm.windows[0].clone();
+        let order = restack(&[w.clone(), w.clone()], &[w.id, w.id], &[]);
+        assert_eq!(order, vec![w.id]);
     }
 }

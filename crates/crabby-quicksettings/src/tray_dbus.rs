@@ -224,18 +224,58 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         Value::Array { items, .. } => items,
         _ => return Vec::new(),
     };
-    let mut out = Vec::new();
-    for item in items.iter().take(MAX_PROPS) {
-        if let Value::DictEntry(k, val) = item {
-            if let Some(key) = as_str(k) {
-                if key.len() > 128 || out.iter().any(|(k, _)| k == key) {
-                    continue;
+    // Scan past a junk prefix, but bounded, and known SNI /
+    // dbusmenu keys are collected first: 200 junk entries
+    // before Status must not crowd the real property out of
+    // the cap (a hidden NeedsAttention misreports the item).
+    const KNOWN: &[&str] = &[
+        "Status",
+        "Id",
+        "Title",
+        "Category",
+        "IconName",
+        "IconPixmap",
+        "OverlayIconName",
+        "OverlayIconPixmap",
+        "AttentionIconName",
+        "AttentionIconPixmap",
+        "AttentionMovieName",
+        "ToolTip",
+        "Menu",
+        "ItemIsMenu",
+        "label",
+        "type",
+        "enabled",
+        "visible",
+        "icon-name",
+        "icon-data",
+        "toggle-type",
+        "toggle-state",
+        "children-display",
+        "shortcut",
+        "disposition",
+        "accessible-desc",
+    ];
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for pass in 0..2 {
+        for item in items.iter().take(8192) {
+            if out.len() >= MAX_PROPS {
+                break;
+            }
+            if let Value::DictEntry(k, val) = item {
+                if let Some(key) = as_str(k) {
+                    if (pass == 0) != KNOWN.contains(&key) {
+                        continue;
+                    }
+                    if key.len() > 128 || out.iter().any(|(k, _)| k == key) {
+                        continue;
+                    }
+                    let inner = match &**val {
+                        Value::Variant { value, .. } => bounded_clone(value, 0),
+                        other => bounded_clone(other, 0),
+                    };
+                    out.push((key.to_string(), inner));
                 }
-                let inner = match &**val {
-                    Value::Variant { value, .. } => bounded_clone(value, 0),
-                    other => bounded_clone(other, 0),
-                };
-                out.push((key.to_string(), inner));
             }
         }
     }
@@ -335,8 +375,10 @@ pub fn parse_menu_layout(values: &[Value]) -> Vec<TrayMenuEntry> {
     // Visited-node budget: empty-label nodes push nothing, so
     // the item cap alone cannot bound a branching hostile tree.
     let mut budget = 512usize;
-    if let Some(root) = values.get(1) {
-        walk_menu(root, 0, true, &mut out, &mut budget);
+    // Exact (u revision, root) shape; trailing values or a
+    // wrong-typed revision are not a GetLayout reply.
+    if values.len() == 2 && matches!(values.first(), Some(Value::UInt32(_))) {
+        walk_menu(&values[1], 0, true, &mut out, &mut budget);
     }
     out
 }
@@ -379,14 +421,10 @@ fn walk_menu(
         .replace('_', "")
         .replace('\u{1}', "_")
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{feff}'
-                )
-        })
+        // Same spoof alphabet as tray titles: bidi marks,
+        // variation selectors, tags, fillers -- a menu label
+        // must not carry invisible payload either.
+        .filter(|c| !crate::tray::is_format_spoof(*c))
         .collect();
     let separator = prop(&props, "type").and_then(as_str) == Some("separator");
     // dbusmenu defaults are true when absent; a present but
@@ -562,6 +600,9 @@ pub fn resolve_signal_item(
 /// nothing" and drop every item); `Some` is the deduped,
 /// capped list of valid entries.
 pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>> {
+    if values.len() != 1 {
+        return None;
+    }
     let mut cur = values.first()?;
     for _ in 0..8 {
         match cur {
@@ -573,7 +614,9 @@ pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>>
         return None;
     };
     let mut seen: Vec<(String, String)> = Vec::new();
-    for item in items.iter().take(MAX_REGISTERED) {
+    // Junk strings must not crowd valid items out of the raw
+    // scan cap; the stored list stays capped below.
+    for item in items.iter().take(MAX_REGISTERED * 16) {
         if let Some(pair) = as_str(item).and_then(parse_registered) {
             if !seen.contains(&pair) {
                 seen.push(pair);
@@ -2067,5 +2110,98 @@ mod proof2_tests {
         assert!(SniTransport::check_scroll_delta(-10_000).is_ok());
         assert!(SniTransport::check_scroll_delta(10_001).is_err());
         assert!(SniTransport::check_scroll_delta(-10_001).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_junk_prefix_does_not_crowd_out_valid_props_or_items() {
+        // 200 junk dict entries before the real Status prop:
+        // the raw-entry cap must not hide it (a hidden
+        // NeedsAttention / hidden Passive both misreport).
+        let mut entries: Vec<(Value, Value)> = (0..200)
+            .map(|i| {
+                (
+                    Value::String(format!("Junk{i}")),
+                    Value::variant(Value::String("x".into())).unwrap(),
+                )
+            })
+            .collect();
+        entries.push((
+            Value::String("Status".into()),
+            Value::variant(Value::String("NeedsAttention".into())).unwrap(),
+        ));
+        let props = prop_pairs(&Value::dict("s", "v", entries));
+        assert!(
+            props.iter().any(|(k, _)| k == "Status"),
+            "valid prop crowded out by junk prefix"
+        );
+        // Same for the registered-items reply.
+        let mut items: Vec<Value> = (0..600)
+            .map(|_| Value::String("not a service!!".into()))
+            .collect();
+        items.push(Value::String("org.example.App".into()));
+        let reply = parse_registered_reply(&[Value::array("s", items)]).unwrap();
+        assert_eq!(reply.len(), 1, "valid item crowded out: {reply:?}");
+        // Extra trailing reply values are malformed.
+        assert!(parse_registered_reply(&[
+            Value::array("s", vec![]),
+            Value::String("trailing".into())
+        ])
+        .is_none());
+    }
+    #[test]
+    fn proof9_menu_label_spoof_chars_stripped() {
+        let label = "Open\u{061c}\u{fe0f}\u{e0041}\u{180e}Settings";
+        let node = Value::Struct(vec![
+            Value::Int32(1),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    Value::variant(Value::String(label.into())).unwrap(),
+                )],
+            ),
+            Value::array("v", vec![]),
+        ]);
+        let root = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict("s", "v", vec![]),
+            Value::array("v", vec![Value::variant(node).unwrap()]),
+        ]);
+        let entries = parse_menu_layout(&[Value::UInt32(1), root]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "OpenSettings");
+    }
+    #[test]
+    fn proof9_menu_layout_exact_shape() {
+        let child = Value::Struct(vec![
+            Value::Int32(1),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    Value::variant(Value::String("Open".into())).unwrap(),
+                )],
+            ),
+            Value::array("v", vec![]),
+        ]);
+        let root = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict("s", "v", vec![]),
+            Value::array("v", vec![Value::variant(child).unwrap()]),
+        ]);
+        assert_eq!(
+            parse_menu_layout(&[Value::UInt32(1), root.clone()]).len(),
+            1
+        );
+        // Wrong-typed revision / trailing values: not a reply.
+        assert!(parse_menu_layout(&[Value::String("1".into()), root.clone()]).is_empty());
+        assert!(parse_menu_layout(&[Value::UInt32(1), root.clone(), Value::UInt32(2)]).is_empty());
+        assert!(parse_menu_layout(&[Value::UInt32(1)]).is_empty());
     }
 }

@@ -450,6 +450,20 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         String,
     )> = None;
     for dir in dirs {
+        // A planted symlink must not redirect the battery read
+        // outside the power-supply root. Real sysfs entries ARE
+        // symlinks (/sys/class/power_supply/BAT0 ->
+        // /sys/devices/...), so a link is honoured only when it
+        // resolves inside the root or inside /sys itself.
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            let inside = std::fs::canonicalize(&dir).is_ok_and(|target| {
+                target.starts_with("/sys")
+                    || std::fs::canonicalize(root).is_ok_and(|r| target.starts_with(r))
+            });
+            if !inside {
+                continue;
+            }
+        }
         let kind = read_bounded(&dir.join("type"), 4096)
             .unwrap_or_default()
             .trim()
@@ -532,19 +546,29 @@ pub fn parse_default_route(content: &str) -> Option<String> {
     };
     let mut best: Option<(u32, String)> = None;
     let mut ambiguous = false;
-    for line in content.lines().skip(1).take(4096) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 8 {
+    // Scan well past a junk prefix (junk must not hide the
+    // route), but bounded; only the actual header line is
+    // skipped, so a headerless file keeps its first route.
+    for line in content.lines().take(65_536) {
+        let f: Vec<&str> = line.split_whitespace().take(12).collect();
+        if f.len() < 8 || f.len() > 11 || f[0] == "Iface" {
+            continue;
+        }
+        // Gateway is an 8-hex-digit kernel field; anything else
+        // is not a route row, however default-shaped the rest.
+        if f[2].len() != 8 || !f[2].bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         // Iface Destination Gateway Flags RefCnt Use Metric ...;
         // destination 00000000 is the default route, flag 0x1 =
         // up. The kernel picks the lowest metric, not the
         // first line.
-        if f[3].is_empty() || !f[3].bytes().all(|b| b.is_ascii_hexdigit()) {
+        if f[3].is_empty() || f[3].len() > 8 || !f[3].bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
+        let Ok(flags) = u32::from_str_radix(f[3], 16) else {
+            continue;
+        };
         // Destination 0 with a non-zero mask is not a default
         // route, and a present-but-non-canonical metric is not
         // metric 0 and must not win lowest-metric selection.
@@ -2735,5 +2759,53 @@ mod proof6_tests {
             notes.iter().any(|n| n.id == 99999),
             "newest row hidden: {notes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_default_route_junk_prefix_and_bad_gateway() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+        let route = "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Junk lines before the route must not hide it, and a
+        // headerless file must not lose its first route.
+        let mut junk = String::from(header);
+        for i in 0..5000 {
+            junk.push_str(&format!("junk{i} x x x x x x x\n"));
+        }
+        junk.push_str(route);
+        assert_eq!(parse_default_route(&junk).as_deref(), Some("eth0"));
+        assert_eq!(parse_default_route(route).as_deref(), Some("eth0"));
+        // Non-hex gateway is not a kernel route row.
+        let bad = format!("{header}eth0 00000000 ZZZZZZZZ 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&bad), None);
+        // Oversize flags field must not wrap into "up".
+        let big = format!("{header}eth0 00000000 0101A8C0 100000001 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&big), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9_battery_symlinked_device_dir_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-lock-bat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("type"), "Battery").unwrap();
+        std::fs::write(victim.join("status"), "Discharging").unwrap();
+        std::fs::write(victim.join("capacity"), "3").unwrap();
+        let root = dir.join("power_supply");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("BAT0")).unwrap();
+        let (status, _) = read_battery_from(&root);
+        assert_eq!(status.percent, None, "symlinked battery reported");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

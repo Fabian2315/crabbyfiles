@@ -181,7 +181,7 @@ pub const MAX_ID_CHARS: usize = 256;
 /// Registry cap: hostile SNI apps cannot grow the bar without bound.
 pub const MAX_TRAY_ITEMS: usize = 256;
 
-fn is_format_spoof(c: char) -> bool {
+pub(crate) fn is_format_spoof(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -394,7 +394,22 @@ pub fn initial_focus(nodes: &[AccessNode], a11y: &AccessibilitySettings) -> Opti
 /// ends. Unknown/non-focusable `current` starts from the first
 /// (or last, backwards) focusable node.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Duplicate ids (forged/restored node lists) collapse to
+    // their first occurrence: stepping from "a" must reach the
+    // next distinct node, not land on the second "a" and stick.
+    let mut seen: Vec<&str> = Vec::new();
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.focusable && !n.id.is_empty())
+        .filter(|n| {
+            if seen.contains(&n.id.as_str()) {
+                false
+            } else {
+                seen.push(n.id.as_str());
+                true
+            }
+        })
+        .collect();
     if focusable.is_empty() {
         return None;
     }
@@ -838,5 +853,28 @@ mod proof6_tests {
             "Roshan"
         );
         assert!(!is_clean_label("Ros\u{2061}han", 64));
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    fn node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        }
+    }
+    #[test]
+    fn proof9_next_focus_duplicate_ids_do_not_stick() {
+        let nodes = vec![node("a"), node("a"), node("b")];
+        assert_eq!(next_focus(&nodes, Some("a"), true).as_deref(), Some("b"));
+        assert_eq!(next_focus(&nodes, Some("b"), true).as_deref(), Some("a"));
+        assert_eq!(next_focus(&nodes, Some("a"), false).as_deref(), Some("b"));
     }
 }
