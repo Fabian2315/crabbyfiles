@@ -426,9 +426,12 @@ impl VtStream {
         self.stats
     }
 
-    /// True while a sequence (or split UTF-8 character) is open.
+    /// True while a sequence (or split UTF-8 character) is
+    /// open, or text is buffered for coalescing: buffered
+    /// text has not been reported yet, so the stream is not
+    /// idle (proof 13).
     pub fn is_pending(&self) -> bool {
-        self.state != State::Ground || !self.utf8_tail.is_empty()
+        self.state != State::Ground || !self.utf8_tail.is_empty() || !self.text.is_empty()
     }
 
     /// Bytes currently buffered for the open unit (bounded by the

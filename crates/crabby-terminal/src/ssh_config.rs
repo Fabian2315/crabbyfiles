@@ -753,35 +753,67 @@ pub fn expand_tokens(
     port: u16,
     ctx: &ResolveContext,
 ) -> (String, Vec<String>) {
-    let mut out = String::with_capacity(value.len());
+    // Expansion is capped: `%h` repeated against a long
+    // hostname amplified a 2 KiB value into megabytes, and
+    // unknown tokens minted a note each (proof 13). Past
+    // the cap the expansion stops and says so once.
+    const MAX_EXPANDED_CHARS: usize = 8192;
+    const MAX_NOTES: usize = 32;
+    let mut out = String::with_capacity(value.len().min(MAX_EXPANDED_CHARS));
     let mut notes = Vec::new();
+    let mut note = |notes: &mut Vec<String>, text: String| {
+        if notes.len() < MAX_NOTES {
+            notes.push(text);
+        }
+    };
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
+        if out.chars().count() >= MAX_EXPANDED_CHARS {
+            note(
+                &mut notes,
+                "token expansion cap reached; value truncated".into(),
+            );
+            break;
+        }
         if c != '%' {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('h') => out.push_str(hostname),
-            Some('n') => out.push_str(alias),
-            Some('p') => out.push_str(&port.to_string()),
-            Some('r') => out.push_str(user),
-            Some('u') => out.push_str(&ctx.local_user),
-            Some('d') => out.push_str(&ctx.home_dir),
-            Some('l') => out.push_str(&ctx.local_host),
+        let replacement: Option<String> = match chars.next() {
+            Some('%') => Some("%".into()),
+            Some('h') => Some(hostname.to_string()),
+            Some('n') => Some(alias.to_string()),
+            Some('p') => Some(port.to_string()),
+            Some('r') => Some(user.to_string()),
+            Some('u') => Some(ctx.local_user.clone()),
+            Some('d') => Some(ctx.home_dir.clone()),
+            Some('l') => Some(ctx.local_host.clone()),
             Some(other) => {
-                notes.push(format!(
-                    "token %{} needs host state the planner does not have; left literal",
-                    note_safe(&other.to_string())
-                ));
-                out.push('%');
-                out.push(other);
+                note(
+                    &mut notes,
+                    format!(
+                        "token %{} needs host state the planner does not have; left literal",
+                        note_safe(&other.to_string())
+                    ),
+                );
+                Some(format!("%{other}"))
             }
             None => {
-                notes.push("trailing lone % left literal".into());
-                out.push('%');
+                note(&mut notes, "trailing lone % left literal".into());
+                Some("%".into())
             }
+        };
+        if let Some(replacement) = replacement {
+            let room = MAX_EXPANDED_CHARS.saturating_sub(out.chars().count());
+            if replacement.chars().count() > room {
+                out.extend(replacement.chars().take(room));
+                note(
+                    &mut notes,
+                    "token expansion cap reached; value truncated".into(),
+                );
+                break;
+            }
+            out.push_str(&replacement);
         }
     }
     (out, notes)
@@ -799,7 +831,14 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
         ..Default::default()
     };
     let mut seen: Vec<String> = Vec::new();
-    for block in &config.blocks {
+    // Forged configs are bounded like parsed ones: past
+    // the block cap the rest is not examined (proof 13).
+    if config.blocks.len() > MAX_BLOCKS {
+        eff.warnings.push(format!(
+            "block cap ({MAX_BLOCKS}) reached; later blocks not examined"
+        ));
+    }
+    for block in config.blocks.iter().take(MAX_BLOCKS) {
         let applies = match &block.kind {
             BlockKind::Global => true,
             BlockKind::Host(patterns) => host_patterns_match(patterns, alias),
@@ -811,8 +850,31 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
             continue;
         }
         eff.matched_block_lines.push(block.line);
-        for option in &block.options {
+        if block.options.len() > MAX_OPTIONS_PER_BLOCK {
+            eff.warnings.push(format!(
+                "option cap ({MAX_OPTIONS_PER_BLOCK}) for block at line {}; later options not examined",
+                block.line
+            ));
+        }
+        for option in block.options.iter().take(MAX_OPTIONS_PER_BLOCK) {
             let key = option.keyword.as_str();
+            // The parser lower-cases keywords; a forged
+            // non-canonical keyword must not silently land
+            // in extras while modelled fields keep defaults.
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                if eff.warnings.len() < 512 {
+                    eff.warnings.push(format!(
+                        "line {}: non-canonical keyword '{}' ignored",
+                        option.line,
+                        note_safe(key)
+                    ));
+                }
+                continue;
+            }
             if !is_cumulative(key) {
                 if seen.iter().any(|s| s == key) {
                     continue; // first obtained value wins
@@ -834,11 +896,23 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                 "identityfile" => {
                     if eff.identity_files.len() < MAX_IDENTITY_FILES {
                         eff.identity_files.push(option.value.clone());
+                    } else if !eff.warnings.iter().any(|w| w.contains("identity file cap")) {
+                        eff.warnings.push(format!(
+                            "identity file cap ({MAX_IDENTITY_FILES}) reached; later identity files dropped"
+                        ));
                     }
                 }
                 "certificatefile" => {
                     if eff.certificate_files.len() < MAX_IDENTITY_FILES {
                         eff.certificate_files.push(option.value.clone());
+                    } else if !eff
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("certificate file cap"))
+                    {
+                        eff.warnings.push(format!(
+                            "certificate file cap ({MAX_IDENTITY_FILES}) reached; later certificate files dropped"
+                        ));
                     }
                 }
                 "localforward" | "remoteforward" | "dynamicforward" => {
@@ -904,6 +978,11 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                 }
             }
         }
+    }
+    if eff.warnings.len() > 512 {
+        eff.warnings.truncate(511);
+        eff.warnings
+            .push("further resolution warnings suppressed".into());
     }
     // Token expansion on the fields ssh expands it in.
     let (hostname, notes) = expand_tokens(

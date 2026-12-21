@@ -556,6 +556,9 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     // past the cap and silently drop it.
     let mut seen_lines = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
+        if lineno > MAX_SCHEME_LINES * 4 && warnings.len() >= 64 {
+            break;
+        }
         if raw.chars().take(MAX_SCHEME_LINE_CHARS + 1).count() > MAX_SCHEME_LINE_CHARS {
             warnings.push(format!(
                 "line {}: longer than {MAX_SCHEME_LINE_CHARS} characters; ignored",
@@ -648,6 +651,12 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
             Slot::SelectionForeground => scheme.selection_foreground = color,
             Slot::Ansi(i) => scheme.ansi[i] = color,
         }
+    }
+    // Warning flood cap: 50k over-long lines minted 50k
+    // warnings (proof 13).
+    if warnings.len() > 64 {
+        warnings.truncate(63);
+        warnings.push("further scheme warnings suppressed".into());
     }
     ParsedScheme {
         scheme,

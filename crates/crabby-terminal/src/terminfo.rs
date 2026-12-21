@@ -709,6 +709,14 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     .ok_or_else(|| format!("unterminated %{{ at offset {i}"))?;
                 let text = std::str::from_utf8(&rest[1..end])
                     .map_err(|_| format!("bad constant at offset {i}"))?;
+                // Canonical decimal only (`+5`/`05` refused).
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                if digits.is_empty()
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                    || (digits.len() > 1 && digits.starts_with('0'))
+                {
+                    return Err(format!("bad constant at offset {i}"));
+                }
                 let value: i64 = text
                     .parse()
                     .map_err(|_| format!("bad constant at offset {i}"))?;
@@ -776,7 +784,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     j += 1;
                 }
                 while j < rest.len() && rest[j].is_ascii_digit() {
-                    width = (width * 10 + usize::from(rest[j] - b'0')).min(64);
+                    width = width * 10 + usize::from(rest[j] - b'0');
+                    if width > 64 {
+                        return Err(format!("field width too large at offset {i}"));
+                    }
                     j += 1;
                 }
                 // Precision (.N) accepted and ignored for integers
@@ -785,7 +796,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     j += 1;
                     let mut precision: usize = 0;
                     while j < rest.len() && rest[j].is_ascii_digit() {
-                        precision = (precision * 10 + usize::from(rest[j] - b'0')).min(64);
+                        precision = precision * 10 + usize::from(rest[j] - b'0');
+                        if precision > 64 {
+                            return Err(format!("precision too large at offset {i}"));
+                        }
                         j += 1;
                     }
                     zero_pad = true;

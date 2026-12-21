@@ -2374,6 +2374,25 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "terraform",
     "kubectl",
     "helm",
+    // More exec wrappers / code runners (proof 13):
+    // build tools run build scripts, java runs jars,
+    // sandbox/tracer wrappers exec their argument, rsync
+    // has --rsync-path/-e, ghostscript is an interpreter,
+    // sshpass/telnet hand a session to a remote shell.
+    "cargo",
+    "java",
+    "bwrap",
+    "firejail",
+    "proot",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "rsync",
+    "gs",
+    "ghostscript",
+    "sshpass",
+    "telnet",
+    "ftp",
 ];
 
 /// Extensions that are scripts, not programs: running one is

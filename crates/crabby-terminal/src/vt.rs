@@ -305,6 +305,108 @@ impl Sequence {
         {
             return Risk::Malformed;
         }
+        // Final-byte consistency (proof 13): a forged record
+        // claiming a benign/stateful kind while naming a
+        // window/query/host final byte is malformed, never
+        // the downgraded risk. String/text/control records
+        // carry no final byte at all; CSI kinds carry only
+        // the finals the classifier can assign them (rect
+        // finals need intermediates the record does not
+        // store, so they are not trusted here either).
+        let final_ok = match self.kind {
+            SequenceKind::Text
+            | SequenceKind::InvalidBytes
+            | SequenceKind::Control
+            | SequenceKind::Title
+            | SequenceKind::WorkingDirectory
+            | SequenceKind::Hyperlink
+            | SequenceKind::Clipboard
+            | SequenceKind::ShellIntegration
+            | SequenceKind::Color
+            | SequenceKind::Notification
+            | SequenceKind::OscOther
+            | SequenceKind::Dcs
+            | SequenceKind::Apc
+            | SequenceKind::StringOther => self.final_byte.is_none(),
+            SequenceKind::Sgr => self.private_marker.is_none(),
+            SequenceKind::Cursor => matches!(
+                self.final_byte,
+                Some(
+                    b'A' | b'B'
+                        | b'C'
+                        | b'D'
+                        | b'E'
+                        | b'F'
+                        | b'G'
+                        | b'H'
+                        | b'f'
+                        | b'`'
+                        | b'a'
+                        | b'd'
+                        | b'e'
+                        | b'I'
+                        | b'Z'
+                        | b'q'
+                )
+            ),
+            SequenceKind::Edit => {
+                matches!(
+                    self.final_byte,
+                    Some(
+                        b'J' | b'K'
+                            | b'L'
+                            | b'M'
+                            | b'P'
+                            | b'X'
+                            | b'@'
+                            | b'S'
+                            | b'T'
+                            | b'b'
+                            | b'r'
+                            | b's'
+                            | b'u'
+                            | b'g'
+                            | b'x'
+                            | b'v'
+                            | b'z'
+                            | b'{'
+                            | b't'
+                    )
+                ) && !(self.private_marker.is_some()
+                    && matches!(self.final_byte, Some(b'r' | b's' | b'u')))
+            }
+            SequenceKind::Mode => {
+                // OSC 9;4 progress rides as Mode with no
+                // final byte.
+                (self.osc_command == Some(9) && self.final_byte.is_none())
+                    || matches!(
+                        self.final_byte,
+                        Some(
+                            b'h' | b'l'
+                                | b'm'
+                                | b'u'
+                                | b'p'
+                                | b'q'
+                                | b'x'
+                                | b's'
+                                | b'r'
+                                | b'{'
+                                | b'}'
+                        )
+                    )
+            }
+            SequenceKind::EscapeOther | SequenceKind::Charset => !matches!(
+                self.final_byte,
+                Some(b'c' | b'n' | b'R' | b't' | b'i' | b'x')
+            ),
+            SequenceKind::Query | SequenceKind::Window | SequenceKind::HostCommand => {
+                self.final_byte.is_none_or(|f| (0x40..=0x7E).contains(&f))
+            }
+            SequenceKind::Malformed => false,
+        };
+        if !final_ok {
+            return Risk::Malformed;
+        }
         kind_risk(self.kind)
     }
 
@@ -360,6 +462,12 @@ impl Sequence {
             return Vec::new();
         }
         let bytes = self.bytes(input);
+        // A forged span past the scanner's CSI caps gets no
+        // parameters: collecting them allocated one entry
+        // per field of an unbounded span (proof 13).
+        if bytes.len() > MAX_CSI_PARAM_BYTES + 64 {
+            return Vec::new();
+        }
         // Skip DEL padding after ESC (scanner agreement).
         let body: &[u8] = if bytes.first() == Some(&ESC) {
             let mut rest = &bytes[1..];
@@ -891,9 +999,15 @@ pub(crate) fn classify_csi(
         b'm' => SequenceKind::Mode,
         b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
         | b'e' | b'I' | b'Z' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'r' | b's'
-        | b'u' | b'g' => SequenceKind::Edit,
+        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'u' | b'g' => {
+            SequenceKind::Edit
+        }
         b'h' | b'l' => SequenceKind::Mode,
+        // DEC save/restore modes (CSI ? Pm s/r) are mode
+        // state, not the benign SCOSC/DECSTBM the ANSI
+        // finals are (proof 13).
+        b's' | b'r' if private == Some(b'?') => SequenceKind::Mode,
+        b's' | b'r' => SequenceKind::Edit,
         b't' => SequenceKind::Window,
         _ => SequenceKind::EscapeOther,
     }

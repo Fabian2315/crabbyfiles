@@ -321,6 +321,11 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
             .selections
             .iter()
             .any(|s| matches!(s, Selection::Numbered(n) if *n > 7))
+        || request
+            .selections
+            .iter()
+            .enumerate()
+            .any(|(i, s)| request.selections[..i].contains(s))
     {
         return Osc52Decision::Deny(Osc52Reason::InvalidSelection);
     }
@@ -347,6 +352,17 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
                 // Clearing is as destructive as setting: an
                 // unfocused pane must not silently wipe the
                 // clipboard either (proof round 10).
+                Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
+            } else {
+                Osc52Decision::Allow(None)
+            }
+        }
+        Osc52Kind::Set(bytes) if bytes.is_empty() => {
+            // An empty set is a clear, gated like one
+            // (proof 13).
+            if !policy.allow_write {
+                Osc52Decision::Deny(Osc52Reason::WritesDisabled)
+            } else if !focused && policy.confirm_unfocused_write {
                 Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
             } else {
                 Osc52Decision::Allow(None)

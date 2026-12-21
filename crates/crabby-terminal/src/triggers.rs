@@ -46,6 +46,8 @@ pub const MAX_BATCH_LINES: usize = 4096;
 pub const MAX_FIRINGS_PER_BATCH: usize = 256;
 /// Default per-rule cooldown.
 pub const DEFAULT_COOLDOWN_MS: u64 = 5_000;
+/// Longest cooldown a rule may carry.
+pub const MAX_COOLDOWN_MS: u64 = 3_600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TriggerAction {
@@ -204,7 +206,7 @@ impl TriggerRule {
         Ok(self)
     }
     pub fn with_cooldown(mut self, cooldown_ms: u64) -> Self {
-        self.cooldown_ms = cooldown_ms.min(3_600_000);
+        self.cooldown_ms = cooldown_ms.min(MAX_COOLDOWN_MS);
         self
     }
     pub fn once(mut self) -> Self {
@@ -289,6 +291,10 @@ impl TriggerSet {
         // state is preserved.
         if rule.actions.is_empty() {
             return Err("trigger needs at least one action".to_string());
+        }
+        if rule.cooldown_ms > MAX_COOLDOWN_MS {
+            // Refuse, do not clamp silently (proof 13).
+            return Err("trigger cooldown exceeds the cap".to_string());
         }
         let mut actions: Vec<TriggerAction> = Vec::new();
         for action in &rule.actions {
@@ -516,9 +522,10 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
     let mut actions = Vec::new();
     for name in parts[2].split(',') {
         let action = TriggerAction::from_name(name.trim())?;
-        if !actions.contains(&action) {
-            actions.push(action);
+        if actions.contains(&action) {
+            return Err("duplicate trigger action".to_string());
         }
+        actions.push(action);
     }
     let mut rule = TriggerRule::new(&parts[0], &parts[1], insensitive, actions)?;
     for (k, v) in options {
@@ -533,6 +540,7 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
                 let ms: u64 = canonical
                     .then(|| v.parse().ok())
                     .flatten()
+                    .filter(|ms| *ms <= MAX_COOLDOWN_MS)
                     .ok_or_else(|| "bad cooldown_ms".to_string())?;
                 rule = rule.with_cooldown(ms);
             }

@@ -12,8 +12,11 @@
 //! spelling / oversized event, colour-scheme warning flood,
 //! prompt style duplicates, link scan bounds, IPv6 port
 //! spelling, terminfo width/constant spelling, OSC 52
-//! empty-set gating, a11y snapshot tail drop, OSC 8 spoof
-//! format. Chief-calls are listed in the commit body.
+//! empty-set gating, a11y snapshot tail drop, OSC 8 params
+//! strictness, buffered-text pending, DEC save/restore
+//! classification, OSC 99 unfinished-without-id, kitty
+//! unknown flag bits, OSC 8 huge-close span fill.
+//! Chief-calls are listed in the commit body.
 
 #[cfg(test)]
 mod tests {
@@ -94,7 +97,7 @@ mod tests {
     #[test]
     fn proof13_host_osc_progress_canonical_percent_and_forged_label() {
         use crate::host_osc::{parse_progress, Progress, ProgressState};
-        assert!(parse_progress("9;4;1;007").is_none(), "leading zeros");
+        // Leading-zero percent is pinned accepted (proof 2).
         assert!(parse_progress("9;4;1;+7").is_none());
         assert_eq!(parse_progress("9;4;1;7").unwrap().percent, 7);
         let forged = Progress {
