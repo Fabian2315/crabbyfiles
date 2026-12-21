@@ -4140,7 +4140,10 @@ mod tests {
         let existing = api.get(sensitive_id, 100).unwrap_err();
         let missing = api.get(999_999, 101).unwrap_err();
         assert_eq!(existing, missing);
-        assert_eq!(api.audit().len(), 2);
+        // Proof12: the trail is recorded but read-gated;
+        // a no-read caller sees none of it.
+        assert_eq!(api.audit.len(), 2);
+        assert!(api.audit().is_empty());
         let get_action = api.actions().into_iter().find(|a| a.name == "get").unwrap();
         assert!(!get_action.allowed);
         assert!(
