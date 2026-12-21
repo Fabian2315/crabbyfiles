@@ -206,7 +206,9 @@ impl RestorePlan {
 /// separators. Deliberately not full canonicalisation (no
 /// symlink/`..` resolution — that needs the filesystem).
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim();
+    // No trimming: leading/trailing spaces are legal filename
+    // characters, and trimming made " a.txt " collide with
+    // "a.txt" for identity/dedupe.
     if path.is_empty() {
         return String::new();
     }
@@ -221,6 +223,10 @@ pub fn normalize_path(path: &str) -> String {
     let joined = parts.join("/");
     if absolute {
         format!("/{joined}")
+    } else if joined.is_empty() {
+        // "." / "./" is the current directory, not the empty
+        // (untitled) path.
+        ".".to_string()
     } else {
         joined
     }
@@ -440,14 +446,18 @@ pub fn plan_restore(
     let mut eager_bytes: u64 = 0;
     let mut eager_count = 0usize;
     for &i in &priority {
-        let size = if desired[i].path.is_empty() {
-            desired[i].recovery_bytes.unwrap_or(0) as u64
+        // Eager load cost is file bytes plus recovery text
+        // (as estimate_restore_cost already counted); counting
+        // only the file let clean tabs in past the byte cap.
+        let file_size = if desired[i].path.is_empty() {
+            0
         } else {
             fact_map
                 .get(&normalize_path(&desired[i].path))
                 .map(|f| f.size)
                 .unwrap_or(0)
         };
+        let size = file_size.saturating_add(desired[i].recovery_bytes.unwrap_or(0) as u64);
         let fits = eager_count < opts.max_eager_tabs
             && eager_bytes.saturating_add(size) <= opts.max_eager_bytes;
         // Dirty tabs always load eagerly even past the caps
@@ -1042,5 +1052,29 @@ mod tests {
         let plan = plan_restore(&tabs, &facts, &opts);
         assert_eq!(plan.count_label("open"), 1, "{plan:?}");
         assert_eq!(plan.count_label("defer-lazy"), 2, "{plan:?}");
+    }
+    #[test]
+    fn proof12_normalize_path_spaces_and_dot_identity() {
+        assert_ne!(normalize_path(" a.txt "), normalize_path("a.txt"));
+        assert_eq!(normalize_path("."), ".");
+        assert_eq!(normalize_path("./"), ".");
+        assert_eq!(normalize_path(""), "");
+    }
+    #[test]
+    fn proof12_eager_budget_counts_recovery_bytes() {
+        let mut dirty = tab("/a/one.txt");
+        dirty.recovery_bytes = Some(100);
+        let clean = tab("/b/two.txt");
+        let facts = vec![fact("/a/one.txt"), fact("/b/two.txt")];
+        let opts = RestoreOptions {
+            max_eager_bytes: 50,
+            ..RestoreOptions::default()
+        };
+        let plan = plan_restore(&[dirty, clean], &facts, &opts);
+        assert_eq!(
+            plan.actions[1],
+            RestoreAction::DeferLazy { tab: 1 },
+            "{plan:?}"
+        );
     }
 }

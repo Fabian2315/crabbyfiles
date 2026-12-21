@@ -227,6 +227,16 @@ fn join_lines(lines: &[String], crlf: &[bool], trailing: bool) -> String {
     out
 }
 
+fn push_malformed(report: &mut ConflictReport, marker: MalformedMarker) {
+    // Cap stored malformed markers like conflicts: a flood
+    // of stray closers allocated one entry per line.
+    if report.malformed.len() < MAX_CONFLICTS {
+        report.malformed.push(marker);
+    } else {
+        report.truncated = true;
+    }
+}
+
 /// Scan `text` for conflict blocks and malformed markers.
 pub fn conflict_report(text: &str) -> ConflictReport {
     let (lines, _, _) = split_lines(text);
@@ -266,16 +276,22 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 theirs = Vec::new();
             }
             (State::Outside, Some((Marker::Close, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker with no open conflict",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker with no open conflict",
+                    },
+                );
             }
             (State::Outside, Some((Marker::Base, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "base marker with no open conflict",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "base marker with no open conflict",
+                    },
+                );
             }
             (State::Outside, _) => {}
             (State::Ours, Some((Marker::Base, label, _))) => {
@@ -313,10 +329,13 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 state = State::Outside;
             }
             (_, Some((Marker::Open, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "nested opening marker inside a conflict",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "nested opening marker inside a conflict",
+                    },
+                );
                 // Keep scanning the outer block; the nested
                 // line is content for resolution purposes, but
                 // resolution will refuse on the malformed flag.
@@ -328,38 +347,53 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 }
             }
             (State::Ours, Some((Marker::Close, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker before the ======= separator",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker before the ======= separator",
+                    },
+                );
                 ours.push(line.clone());
             }
             (State::Base, Some((Marker::Close, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker before the ======= separator",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker before the ======= separator",
+                    },
+                );
                 base.as_mut().expect("base state").push(line.clone());
             }
             (State::Theirs, Some((Marker::Separator, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "second ======= separator inside a conflict",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "second ======= separator inside a conflict",
+                    },
+                );
                 theirs.push(line.clone());
             }
             (State::Theirs, Some((Marker::Base, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "base marker after the ======= separator",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "base marker after the ======= separator",
+                    },
+                );
                 theirs.push(line.clone());
             }
             (State::Base, Some((Marker::Base, _, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "second base marker inside a conflict",
-                });
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "second base marker inside a conflict",
+                    },
+                );
                 base.as_mut().expect("base state").push(line.clone());
             }
             (State::Ours, _) => ours.push(line.clone()),
@@ -368,10 +402,13 @@ pub fn conflict_report(text: &str) -> ConflictReport {
         }
     }
     if state != State::Outside {
-        report.malformed.push(MalformedMarker {
-            line: start_line,
-            reason: "conflict opened here is never closed",
-        });
+        push_malformed(
+            &mut report,
+            MalformedMarker {
+                line: start_line,
+                reason: "conflict opened here is never closed",
+            },
+        );
     }
     report
 }
@@ -714,5 +751,16 @@ theirs
             theirs: Vec::new(),
         };
         assert_eq!(forged.line_count(), 0);
+    }
+    #[test]
+    fn proof12_malformed_markers_capped() {
+        let report = conflict_report(&">>>>>>> x\n".repeat(20_000));
+        assert!(
+            report.malformed.len() <= MAX_CONFLICTS,
+            "{}",
+            report.malformed.len()
+        );
+        assert!(report.truncated);
+        assert!(!report.is_clean());
     }
 }
