@@ -413,7 +413,8 @@ mod tests {
         assert!((plan.effective_dpi.0 - plan.effective_dpi.1).abs() < 0.01);
         // Poster beyond the sheet cap is refused, not clamped.
         assert!(plan_poster(1000, 1000, PaperSize::A5, 10.0, 100_000.0, 10.0).is_none());
-        // Batch ops are capped.
+        // Batch ops past the cap are an error, not a
+        // silent truncation (proof round 10).
         let inputs = vec![BatchInput {
             name: "a.png".into(),
             width: 10,
@@ -424,7 +425,7 @@ mod tests {
                 format: "png".into(),
             })
             .collect();
-        assert_eq!(plan_batch(&inputs, &ops, "{name}").ok, 1);
+        assert_eq!(plan_batch(&inputs, &ops, "{name}").failed, 1);
     }
 
     #[test]

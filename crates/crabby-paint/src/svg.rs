@@ -334,7 +334,9 @@ fn parse_attributes(body: &str) -> Result<Vec<(String, String)>, String> {
             i += 1;
             continue;
         }
-        let name = body[name_start..i].to_ascii_lowercase();
+        // XML names are case-sensitive (proof round 10):
+        // `FILL` is not `fill`, `viewbox` is not `viewBox`.
+        let name = body[name_start..i].to_string();
         if name.len() > 64 {
             return Err("SVG attribute name exceeds the size cap".into());
         }
@@ -913,7 +915,7 @@ fn unescape_xml(text: &str) -> String {
 /// directly (definitions, clipping, masks, paint servers,
 /// metadata). Shapes inside them are not art.
 const NON_RENDERED: &[&str] = &[
-    "clippath",
+    "clipPath",
     "mask",
     "pattern",
     "symbol",
@@ -922,8 +924,8 @@ const NON_RENDERED: &[&str] = &[
     "metadata",
     "desc",
     "filter",
-    "lineargradient",
-    "radialgradient",
+    "linearGradient",
+    "radialGradient",
     "color-profile",
     "cursor",
     "view",
@@ -1012,20 +1014,22 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
         let tag = &rest[1..close];
         let after = &rest[close + 1..];
         if let Some(name) = tag.strip_prefix('/') {
-            // Closing tag: pop up to and including the
-            // matching open element; unmatched closers are
-            // ignored (lenient), but suppression must lift
-            // exactly when its element closes.
-            let name = name.trim().to_ascii_lowercase();
-            if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
-                for (_, suppressed) in stack.drain(pos..) {
+            // Well-formed XML only (proof round 10): a
+            // closer must match the innermost open element
+            // exactly. Pop-to-matching and ignoring
+            // unmatched closers reinterpreted malformed
+            // markup as different art.
+            let name = name.trim_ascii();
+            match stack.pop() {
+                Some((open, suppressed)) if open == name => {
                     if suppressed {
                         suppress_depth -= 1;
                     }
+                    if stack.is_empty() && seen_svg {
+                        root_closed = true;
+                    }
                 }
-                if stack.is_empty() && seen_svg {
-                    root_closed = true;
-                }
+                _ => return Err(format!("SVG closing tag </{name}> does not match")),
             }
             rest = after;
             continue;
@@ -1035,7 +1039,9 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
         let name_end = body
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(body.len());
-        let name = body[..name_end].to_ascii_lowercase();
+        // Exact element name: `<RECT>` is an unknown
+        // element in XML SVG, not a rect.
+        let name = body[..name_end].to_string();
         let attrs = parse_attributes(&body[name_end..])?;
         let rendered = in_root(&stack) && suppress_depth == 0;
         // Push a frame for a non-self-closing element.
@@ -1064,15 +1070,22 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 seen_svg = true;
                 width_attr = attr(&attrs, "width").and_then(parse_length);
                 height_attr = attr(&attrs, "height").and_then(parse_length);
-                if let Some(vb) = attr(&attrs, "viewbox") {
+                if let Some(vb) = attr(&attrs, "viewBox") {
+                    // Four numbers, not numbers fished out
+                    // of command letters (`M0 0 10 10`,
+                    // `0 0 10 10garbage`).
                     let tokens = tokenize_path(vb)?;
-                    let vals: Vec<f32> = tokens
-                        .iter()
-                        .filter_map(|t| match t {
-                            PathToken::Num(v) => Some(*v),
-                            PathToken::Cmd(_) => None,
-                        })
-                        .collect();
+                    let mut vals: Vec<f32> = Vec::new();
+                    for t in &tokens {
+                        match t {
+                            PathToken::Num(v) => vals.push(*v),
+                            PathToken::Cmd(_) => {
+                                return Err(
+                                    "SVG viewBox must be four numbers with positive size".into()
+                                )
+                            }
+                        }
+                    }
                     if vals.len() == 4 && vals[2] > 0.0 && vals[3] > 0.0 {
                         seen_view_box = true;
                         doc.view_box = (vals[0], vals[1], vals[2], vals[3]);
@@ -1083,7 +1096,13 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 if self_closing {
                     root_closed = true;
                 } else {
-                    stack.push((name.clone(), false));
+                    // A hidden/transformed root suppresses
+                    // its whole subtree, like any container.
+                    let suppress = presentation_suppresses(&attrs);
+                    if suppress {
+                        suppress_depth += 1;
+                    }
+                    stack.push((name.clone(), suppress));
                 }
                 rest = after;
             }
@@ -1101,14 +1120,16 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 } else {
                     let end = after.find('<').unwrap_or(after.len());
                     let title = unescape_xml(&after[..end]);
-                    if !title.is_empty() {
+                    // First title wins; a second must not
+                    // silently replace the document title.
+                    if !title.is_empty() && doc.title.is_none() {
                         doc.title = Some(title);
                     }
                     push_frame!(true);
                     rest = &after[end..];
                 }
             }
-            "script" | "style" | "foreignobject" => {
+            "script" | "style" | "foreignObject" => {
                 // Content is not shapes: markup-looking text
                 // inside script/style must not be drawn.
                 doc.skipped_elements += 1;
@@ -1116,7 +1137,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                     rest = after;
                 } else {
                     let close = format!("</{name}>");
-                    match after.to_ascii_lowercase().find(&close) {
+                    match after.find(&close) {
                         Some(end) => rest = &after[end + close.len()..],
                         None => return Err(format!("unterminated SVG {name}")),
                     }
@@ -1173,6 +1194,9 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 rest = after;
             }
         }
+    }
+    if !stack.is_empty() {
+        return Err("SVG markup is not well-formed (unclosed elements)".into());
     }
     if !seen_svg {
         return Err("no <svg> element found".into());

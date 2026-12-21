@@ -833,6 +833,17 @@ fn sanitize_stem(name: &str) -> String {
     }
 }
 
+/// Windows reserved device names: `CON.png` is not a
+/// plain file there, whatever the extension.
+pub(crate) fn is_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
 /// Validate + plan a batch. Template placeholders: `{name}`
 /// (sanitised stem), `{index}` (1-based), `{index:03}`
 /// (zero-padded, width 1..=9), `{w}`/`{h}` (output size),
@@ -840,15 +851,27 @@ fn sanitize_stem(name: &str) -> String {
 /// per-item error, not a panic. Ops apply in order; the
 /// last Convert wins for the extension.
 pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> BatchPlan {
+    // Caps refuse/report, never silently truncate (proof
+    // round 10): dropped inputs count as failed, over-cap
+    // ops/template are per-item errors. A plan that covers
+    // 4096 of 4097 inputs must not read as complete.
+    let dropped_inputs = inputs.len().saturating_sub(MAX_BATCH_ITEMS);
     let inputs = &inputs[..inputs.len().min(MAX_BATCH_ITEMS)];
+    let ops_over_cap = ops.len() > MAX_BATCH_OPS;
     let ops = &ops[..ops.len().min(MAX_BATCH_OPS)];
+    let template_over_cap = template.chars().count() > MAX_TEMPLATE_CHARS;
     let template: String = template.chars().take(MAX_TEMPLATE_CHARS).collect();
     let mut items = Vec::with_capacity(inputs.len());
     let mut seen: Vec<String> = Vec::new();
     let mut collisions = Vec::new();
-    let (mut ok, mut failed, mut total) = (0usize, 0usize, 0u64);
+    let (mut ok, mut failed, mut total) = (0usize, dropped_inputs, 0u64);
     for (index, input) in inputs.iter().enumerate() {
         let mut error: Option<String> = None;
+        if ops_over_cap {
+            error = Some(format!("more than {MAX_BATCH_OPS} batch ops"));
+        } else if template_over_cap {
+            error = Some(format!("template exceeds {MAX_TEMPLATE_CHARS} characters"));
+        }
         let (mut w, mut h) = (input.width, input.height);
         if w == 0 || h == 0 || w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
             error = Some(format!("input size {w}x{h} is outside the canvas cap"));
@@ -921,7 +944,24 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                 format!("{stem}.{ext}")
             }
         };
-        if seen.contains(&output_name) {
+        // Collisions are filesystem-real: case-insensitive
+        // filesystems cannot hold `A.png` and `a.png`, and
+        // Windows strips trailing dots/spaces. Reserved
+        // device names are not plain files either.
+        let collision_key = output_name
+            .trim_end_matches(['.', ' '])
+            .to_ascii_lowercase();
+        let stem = output_name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ']);
+        if is_reserved_device_name(stem) && error.is_none() {
+            error = Some(format!(
+                "output name {output_name} is a reserved device name"
+            ));
+        }
+        if seen.contains(&collision_key) {
             collisions.push(output_name.clone());
             if error.is_none() {
                 error = Some(format!(
@@ -929,7 +969,7 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                 ));
             }
         } else {
-            seen.push(output_name.clone());
+            seen.push(collision_key);
         }
         let estimated = w as u64 * h as u64 * 4;
         if error.is_none() {
