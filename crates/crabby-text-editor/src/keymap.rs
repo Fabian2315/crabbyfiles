@@ -1825,6 +1825,10 @@ pub struct BindingReport {
     /// (the later one wins in most editors; the earlier is
     /// dead and almost certainly a mistake).
     pub duplicates: Vec<(String, String, String)>,
+    /// Forged rows `parse_bindings` would have refused:
+    /// empty/overlong sequence, empty/overlong command or
+    /// mode. Counted so `is_clean` cannot bless them.
+    pub invalid: usize,
     /// One binding is a proper prefix of another in the
     /// same profile+mode: the shorter one can only fire
     /// after a timeout, so the longer is shadowed.
@@ -1838,7 +1842,10 @@ impl BindingReport {
     pub fn is_clean(&self) -> bool {
         // Truncated analysis examined only part of the table;
         // calling it clean was false-ready (proof9).
-        !self.truncated && self.duplicates.is_empty() && self.prefix_shadowed.is_empty()
+        !self.truncated
+            && self.invalid == 0
+            && self.duplicates.is_empty()
+            && self.prefix_shadowed.is_empty()
     }
 }
 
@@ -1944,6 +1951,25 @@ pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
     // case-insensitively, so `{shift:false, Char('A')}` vs
     // `{shift:true, Char('A')}` and `"Normal"` vs `"normal"`
     // cannot hide a duplicate.
+    report.invalid = bindings
+        .iter()
+        .filter(|b| {
+            b.sequence.strokes.is_empty()
+                || b.sequence.strokes.len() > MAX_SEQUENCE_STROKES
+                || b.command.is_empty()
+                || b.command.len() > 128
+                || !b
+                    .command
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+                || b.mode.is_empty()
+                || b.mode.len() > 32
+                || !b
+                    .mode
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        .count();
     let normalized: Vec<KeySequence> = bindings
         .iter()
         .map(|b| {
@@ -1962,14 +1988,15 @@ pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
                 continue;
             }
             let (a_seq, b_seq) = (&normalized[i], &normalized[j]);
-            if a_seq == b_seq {
-                if a.command != b.command {
-                    report.duplicates.push((
-                        format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
-                        a.command.clone(),
-                        b.command.clone(),
-                    ));
-                }
+            if a_seq == b_seq && !a_seq.strokes.is_empty() {
+                // Exact duplicates (same command) are dead
+                // rows too; reporting the table clean hid
+                // them (proof11).
+                report.duplicates.push((
+                    format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
+                    a.command.clone(),
+                    b.command.clone(),
+                ));
             } else if a_seq.is_prefix_of(b_seq) {
                 report.prefix_shadowed.push((
                     format!("{} {} {}", a.profile.name(), a.mode, a_seq.format()),
@@ -2454,5 +2481,39 @@ default global Ctrl+Shift+P = command-palette
         assert!(parse_stroke("\u{202e}").is_err());
         assert!(parse_stroke("\u{e0041}").is_err());
         assert!(parse_stroke("F5").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_exact_duplicate_and_empty_sequence_not_clean() {
+        let binding = |seq: Vec<KeyStroke>, cmd: &str| Binding {
+            profile: KeymapProfile::Vim,
+            mode: "normal".into(),
+            sequence: KeySequence::new(seq),
+            command: cmd.into(),
+        };
+        let d = || vec![KeyStroke::plain(Key::Char('d'))];
+        // Exact duplicate (same command) is still a dead row: not clean.
+        let report = analyze_bindings(&[binding(d(), "delete"), binding(d(), "delete")]);
+        assert!(!report.is_clean(), "exact duplicate reported clean");
+        assert_eq!(report.duplicates.len(), 1);
+        // Forged empty sequence / empty command / overlong sequence.
+        let report = analyze_bindings(&[binding(vec![], "delete")]);
+        assert!(!report.is_clean(), "empty sequence reported clean");
+        let report = analyze_bindings(&[binding(d(), "")]);
+        assert!(!report.is_clean(), "empty command reported clean");
+        let long: Vec<KeyStroke> = (0..MAX_SEQUENCE_STROKES + 1)
+            .map(|_| KeyStroke::plain(Key::Char('d')))
+            .collect();
+        let report = analyze_bindings(&[binding(long, "delete")]);
+        assert!(
+            !report.is_clean(),
+            "overlong forged sequence reported clean"
+        );
+        let report = analyze_bindings(&[binding(d(), "delete")]);
+        assert!(report.is_clean());
     }
 }

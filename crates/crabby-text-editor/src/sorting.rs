@@ -140,12 +140,30 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// A parsed first-number: sign, integer digits (leading zeros
-/// trimmed), fraction digits (trailing zeros trimmed).
+/// A parsed first-number in normalised scientific form:
+/// sign, significant digits (no leading/trailing zeros), and
+/// the decimal exponent of the first significant digit, so
+/// `12.3`, `1.23e1` and `123e-1` key identically (proof11:
+/// the exponent was ignored and `1e3` sorted as `1`).
 struct NumberKey {
     negative: bool,
-    int: String,
-    frac: String,
+    digits: String,
+    exp: i64,
+}
+
+fn cmp_number_key(x: &NumberKey, y: &NumberKey) -> Ordering {
+    let mag = match (x.digits.is_empty(), y.digits.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => x.exp.cmp(&y.exp).then_with(|| x.digits.cmp(&y.digits)),
+    };
+    match (x.negative, y.negative) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (true, true) => mag.reverse(),
+        (false, false) => mag,
+    }
 }
 
 fn first_number(line: &str) -> Option<NumberKey> {
@@ -184,15 +202,48 @@ fn first_number(line: &str) -> Option<NumberKey> {
                     fe += 1;
                 }
                 frac_raw = &line[fs..fe];
+                j = fe;
             }
-            let int = int_raw.trim_start_matches('0').to_string();
-            let frac = frac_raw.trim_end_matches('0').to_string();
+            // Optional exponent, only when digits follow the
+            // optional sign (`5e` / `5e+` key on 5, the `e`
+            // is prose). Magnitude saturates: ordering only
+            // needs comparisons, never the true value.
+            let mut exp: i64 = 0;
+            if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
+                let mut k = j + 1;
+                let exp_negative = k < bytes.len() && bytes[k] == b'-';
+                if k < bytes.len() && (bytes[k] == b'-' || bytes[k] == b'+') {
+                    k += 1;
+                }
+                if k < bytes.len() && (bytes[k] as char).is_ascii_digit() {
+                    let mut value: i64 = 0;
+                    while k < bytes.len() && (bytes[k] as char).is_ascii_digit() {
+                        value = value
+                            .saturating_mul(10)
+                            .saturating_add((bytes[k] - b'0') as i64)
+                            .min(1_000_000_000_000);
+                        k += 1;
+                    }
+                    exp = if exp_negative { -value } else { value };
+                }
+            }
+            let combined = format!("{int_raw}{frac_raw}");
+            let leading_zeros = combined.len() - combined.trim_start_matches('0').len();
+            let digits = combined
+                .trim_start_matches('0')
+                .trim_end_matches('0')
+                .to_string();
             // -0 == 0: normalise the sign of zero away.
-            let negative = negative && !(int.is_empty() && frac.is_empty());
+            let negative = negative && !digits.is_empty();
+            let exp = if digits.is_empty() {
+                0
+            } else {
+                int_raw.len() as i64 - 1 - leading_zeros as i64 + exp
+            };
             return Some(NumberKey {
                 negative,
-                int,
-                frac,
+                digits,
+                exp,
             });
         }
         // Advance one full char so multibyte text is safe.
@@ -210,34 +261,7 @@ fn numeric_cmp(a: &str, b: &str) -> Ordering {
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (Some(x), Some(y)) => {
-            let mag = x
-                .int
-                .len()
-                .cmp(&y.int.len())
-                .then_with(|| x.int.cmp(&y.int))
-                .then_with(|| {
-                    // Fraction compare: pad conceptually with
-                    // zeros; trimmed forms compare correctly
-                    // lexicographically only at equal length,
-                    // so walk digit by digit.
-                    let (xf, yf) = (x.frac.as_bytes(), y.frac.as_bytes());
-                    for i in 0..xf.len().max(yf.len()) {
-                        let xd = xf.get(i).copied().unwrap_or(b'0');
-                        let yd = yf.get(i).copied().unwrap_or(b'0');
-                        match xd.cmp(&yd) {
-                            Ordering::Equal => continue,
-                            ord => return ord,
-                        }
-                    }
-                    Ordering::Equal
-                });
-            match (x.negative, y.negative) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (true, true) => mag.reverse(),
-                (false, false) => mag,
-            }
-            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            cmp_number_key(&x, &y).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
         }
     }
 }
@@ -286,31 +310,7 @@ fn numeric_key_cmp(x: Option<&NumberKey>, y: Option<&NumberKey>) -> Ordering {
         (None, None) => Ordering::Equal,
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (Some(x), Some(y)) => {
-            let mag = x
-                .int
-                .len()
-                .cmp(&y.int.len())
-                .then_with(|| x.int.cmp(&y.int))
-                .then_with(|| {
-                    let (xf, yf) = (x.frac.as_bytes(), y.frac.as_bytes());
-                    for i in 0..xf.len().max(yf.len()) {
-                        let xd = xf.get(i).copied().unwrap_or(b'0');
-                        let yd = yf.get(i).copied().unwrap_or(b'0');
-                        match xd.cmp(&yd) {
-                            Ordering::Equal => continue,
-                            ord => return ord,
-                        }
-                    }
-                    Ordering::Equal
-                });
-            match (x.negative, y.negative) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (true, true) => mag.reverse(),
-                (false, false) => mag,
-            }
-        }
+        (Some(x), Some(y)) => cmp_number_key(x, y),
     }
 }
 
@@ -553,6 +553,49 @@ mod tests {
         assert_eq!(
             compare_lines("x .25", "x 0.5", SortMode::Numeric),
             Ordering::Less
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_numeric_exponent_not_ignored() {
+        // 1e3 == 1000 > 999; keying on the mantissa alone sorted it as 1.
+        assert_eq!(
+            compare_lines("x 1e3", "x 999", SortMode::Numeric),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_lines("x 1.5e-2", "x 0.02", SortMode::Numeric),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("x 12e2", "x 1.2e3", SortMode::Numeric),
+            Ordering::Greater
+        ); // equal value, text tiebreak ('2' > '.')
+        assert_eq!(
+            compare_lines("x -2e3", "x -1999", SortMode::Numeric),
+            Ordering::Less
+        );
+        // A trailing 'e' with no exponent digits is not part of the number.
+        assert_eq!(
+            compare_lines("x 5e", "x 6", SortMode::Numeric),
+            Ordering::Less
+        );
+        // Absurd exponents must not overflow or allocate proportionally.
+        assert_eq!(
+            compare_lines(
+                "x 1e99999999999999999999",
+                "x 2e99999999999999999999",
+                SortMode::Numeric
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("x 1e-99999999999999999999", "x 0", SortMode::Numeric),
+            Ordering::Greater
         );
     }
 }

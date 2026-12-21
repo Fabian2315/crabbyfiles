@@ -256,6 +256,11 @@ impl ColumnSelection {
     fn check_height(&self, text: &str) -> Result<BlockRect, String> {
         let rect = self.normalized();
         let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        if rect.top >= line_total {
+            // A block wholly past the document used to report
+            // Ok(unchanged) from every mutating op (proof11).
+            return Err("column block is beyond the document".into());
+        }
         if rect.top < line_total {
             let effective = rect.bottom.min(line_total - 1) - rect.top + 1;
             if effective > MAX_BLOCK_LINES {
@@ -387,7 +392,7 @@ impl ColumnSelection {
     /// Number the block's rows: insert `start, start+step, …`
     /// (zero-padded to the widest value, followed by `suffix`)
     /// at the left column of each spanned line. Returns the new
-    /// text; arithmetic saturates instead of overflowing.
+    /// text; arithmetic is checked and overflow is refused.
     pub fn insert_sequence(
         &self,
         text: &str,
@@ -410,9 +415,16 @@ impl ColumnSelection {
         if rect.left > MAX_BLOCK_BYTES || rect.left.saturating_mul(height) > MAX_BLOCK_BYTES {
             return Err("column sequence too large".into());
         }
-        let values: Vec<i64> = (0..height)
-            .map(|i| start.saturating_add(step.saturating_mul(i as i64)))
-            .collect();
+        // Checked in i128: saturating produced duplicate
+        // sequence numbers at the i64 edges (proof11).
+        let mut values: Vec<i64> = Vec::with_capacity(height);
+        for i in 0..height {
+            let value = start as i128 + step as i128 * i as i128;
+            match i64::try_from(value) {
+                Ok(v) => values.push(v),
+                Err(_) => return Err("column sequence overflows i64".into()),
+            }
+        }
         let width = values
             .iter()
             .map(|v| v.to_string().len())
@@ -628,5 +640,35 @@ mod tests {
             assert_eq!(char_width(c), 0, "U+{:04X}", c as u32);
         }
         assert_eq!(char_width('a'), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_beyond_document_and_sequence_overflow_refused() {
+        let sel = ColumnSelection::new(100, 0, 100, 1, 4);
+        assert!(
+            sel.replace("a\nb", "X").is_err(),
+            "replace past document reported success"
+        );
+        assert!(sel.insert_each_line("a\nb", "X").is_err());
+        assert!(sel.insert_sequence("a\nb", 1, 1, ". ").is_err());
+        assert!(sel.delete("a\nb").is_err());
+        assert!(sel.extract("a\nb").is_err());
+        assert!(sel.to_selections("a\nb").is_err());
+        // Sequence arithmetic must not saturate into duplicate numbers.
+        let rows = ColumnSelection::new(0, 0, 2, 0, 4);
+        assert!(rows
+            .insert_sequence("a\nb\nc", i64::MAX - 1, 1, " ")
+            .is_err());
+        assert!(rows
+            .insert_sequence("a\nb\nc", i64::MIN + 1, -1, " ")
+            .is_err());
+        assert!(rows.insert_sequence("a\nb\nc", 8, 1, " ").is_ok());
+        // Partially overlapping block still works (bottom past end clamps to doc).
+        let partial = ColumnSelection::new(1, 0, 100, 1, 4);
+        assert_eq!(partial.replace("a\nb", "X").unwrap(), "a\nX");
     }
 }

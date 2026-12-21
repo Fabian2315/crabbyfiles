@@ -549,13 +549,32 @@ pub struct ContrastVerdict {
 }
 
 pub fn contrast_verdict(foreground: Rgba, background: Rgba) -> ContrastVerdict {
-    // Translucent text is judged as composited on its ground.
-    let fg = if foreground.is_opaque() {
-        foreground
+    // A translucent background has no single colour: it is
+    // whatever shows through. Judging it as opaque reported
+    // transparent-white as a 21:1 ground for black text
+    // (proof11). Composite over both extreme backdrops and
+    // let the worst case govern the verdict.
+    let ratio = if background.is_opaque() {
+        let fg = if foreground.is_opaque() {
+            foreground
+        } else {
+            foreground.composite_over(background)
+        };
+        fg.contrast_ratio(background)
     } else {
-        foreground.composite_over(background)
+        [Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)]
+            .iter()
+            .map(|backdrop| {
+                let ground = background.composite_over(*backdrop);
+                let fg = if foreground.is_opaque() {
+                    foreground
+                } else {
+                    foreground.composite_over(ground)
+                };
+                fg.contrast_ratio(ground)
+            })
+            .fold(f64::INFINITY, f64::min)
     };
-    let ratio = fg.contrast_ratio(background);
     ContrastVerdict {
         ratio,
         aa_normal: ratio >= 4.5,
@@ -941,5 +960,27 @@ mod tests {
         let (_, _, truncated) =
             convert_literals("#fff", Notation::Hex, &ColorScanOptions::default());
         assert!(!truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_translucent_background_not_judged_opaque() {
+        // Transparent white over a black page is black: black text ratio ~1.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgba(255, 255, 255, 0));
+        assert!(
+            v.ratio < 1.1,
+            "ratio {} judged transparent bg as opaque white",
+            v.ratio
+        );
+        assert!(!v.aa_normal && !v.aaa_normal);
+        // Opaque verdicts unchanged.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255));
+        assert!(v.ratio > 20.0 && v.aaa_normal);
+        // Half-transparent white: worst-case backdrop governs.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgba(255, 255, 255, 128));
+        assert!(v.ratio < 6.0, "ratio {}", v.ratio);
     }
 }

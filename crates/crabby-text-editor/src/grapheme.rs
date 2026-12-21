@@ -199,6 +199,18 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
         while run < i && is_regional_indicator(chars[i - 1 - run].1) {
             run += 1;
         }
+        if run == i && chars[0].0 > 0 {
+            // The run fills the 512-char tail: parity from the
+            // truncated run is wrong when the real run is
+            // longer (proof11). Count the full trailing run;
+            // only its parity is needed, but counting is the
+            // honest way to get it.
+            run = before
+                .chars()
+                .rev()
+                .take_while(|c| is_regional_indicator(*c))
+                .count();
+        }
         if run % 2 == 0 {
             return chars[i - 2].0;
         }
@@ -349,5 +361,23 @@ mod tests {
     fn proof9_zwnj_and_egyptian_format_extend_cluster() {
         assert_eq!(next_grapheme("a\u{200c}b", 0), 4);
         assert_eq!(next_grapheme("a\u{13430}b", 0), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_regional_indicator_parity_past_tail_cap() {
+        let ri = "\u{1f1e6}";
+        // 513 RIs = 256 pairs + 1 single; last cluster is the single RI.
+        let text = ri.repeat(513);
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - ri.len());
+        // 512 RIs = 256 pairs; last cluster is a pair.
+        let text = ri.repeat(512);
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - 2 * ri.len());
+        // Odd run after a base char, past the 512-char tail window.
+        let text = format!("x{}", ri.repeat(513));
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - ri.len());
     }
 }

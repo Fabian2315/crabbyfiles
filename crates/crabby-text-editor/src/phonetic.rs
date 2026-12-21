@@ -715,6 +715,11 @@ pub fn rank_suggestions<'a>(
     words: impl IntoIterator<Item = &'a str>,
     limit: usize,
 ) -> Vec<Suggestion> {
+    if query.chars().take(MAX_WORD_CHARS + 1).count() > MAX_WORD_CHARS {
+        // Truncating an overlong query matched a different
+        // word than the one asked about (proof11).
+        return Vec::new();
+    }
     let query_lc: String = query
         .chars()
         .take(MAX_WORD_CHARS)
@@ -729,13 +734,20 @@ pub fn rank_suggestions<'a>(
     let q_stem = stem_lite(&query_lc);
     let query_chars: Vec<char> = query_lc.chars().collect();
     let mut out: Vec<Suggestion> = Vec::new();
+    // Duplicate candidates filled the ranking and repeated
+    // the expensive signals per copy (proof11).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for word in words.into_iter().take(MAX_RANK_WORDS) {
+        if word.chars().take(MAX_WORD_CHARS + 1).count() > MAX_WORD_CHARS {
+            // Never truncate a candidate into a different word.
+            continue;
+        }
         let w_lc: String = word
             .chars()
             .take(MAX_WORD_CHARS)
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if w_lc.is_empty() || w_lc == query_lc {
+        if w_lc.is_empty() || w_lc == query_lc || !seen.insert(w_lc.clone()) {
             continue;
         }
         // Cheap length pre-filter: hopeless candidates skip the
@@ -941,5 +953,32 @@ mod tests {
         assert!(phonetic_profile("héllo→").contains("soundex"));
         let ranked = rank_suggestions(&long, ["a", "aa"], 5);
         assert!(ranked.len() <= MAX_RANKED);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_ranker_dedupes_and_refuses_overlong() {
+        let words: Vec<&str> = vec!["apple"; 50];
+        let out = rank_suggestions("appl", words, 20);
+        assert_eq!(
+            out.len(),
+            1,
+            "duplicate candidates filled the ranking: {out:?}"
+        );
+        // Overlong candidate must not be truncated and reported as a
+        // different (shorter) word.
+        let long = format!("appl{}", "e".repeat(100));
+        let out = rank_suggestions("apple", [long.as_str()], 20);
+        assert!(
+            out.is_empty(),
+            "overlong candidate truncated into a suggestion: {out:?}"
+        );
+        // Overlong query must not silently match its truncation.
+        let q = format!("appl{}", "e".repeat(100));
+        assert!(rank_suggestions(&q, ["apple"], 20).is_empty());
+        assert_eq!(rank_suggestions("appl", ["apple"], 20).len(), 1);
     }
 }

@@ -915,7 +915,32 @@ impl Regex {
     }
 
     pub fn count(&self, text: &str) -> usize {
-        self.find_iter(text, MAX_MATCHES).len()
+        // Exact count, not find_iter's storage cap reported
+        // as the total (proof11). Counting stores nothing;
+        // work stays bounded by the input cap.
+        if text.len() > MAX_INPUT_BYTES {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut from = 0usize;
+        while from <= text.len() {
+            match self.find_from(text, from) {
+                Some(m) => {
+                    count += 1;
+                    from = if m.end > m.start {
+                        m.end
+                    } else {
+                        text[m.end..]
+                            .chars()
+                            .next()
+                            .map(|c| m.end + c.len_utf8())
+                            .unwrap_or(text.len() + 1)
+                    };
+                }
+                None => break,
+            }
+        }
+        count
     }
 
     /// Replace all matches; `$1`..`$9`, `$0`, `$$` and `${name}` in
@@ -930,6 +955,26 @@ impl Regex {
             return text.to_string();
         }
         let matches = self.find_iter(text, MAX_MATCHES);
+        if matches.len() >= MAX_MATCHES {
+            // One more match past the cap means replacing only
+            // the capped prefix would return a partially
+            // replaced document as success (proof11); refuse
+            // whole by returning the input unchanged.
+            if let Some(last) = matches.last() {
+                let from = if last.end > last.start {
+                    last.end
+                } else {
+                    text[last.end..]
+                        .chars()
+                        .next()
+                        .map(|c| last.end + c.len_utf8())
+                        .unwrap_or(text.len() + 1)
+                };
+                if from <= text.len() && self.find_from(text, from).is_some() {
+                    return text.to_string();
+                }
+            }
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         for m in &matches {
@@ -940,10 +985,10 @@ impl Regex {
             self.expand_replacement(replacement, text, m, &mut out);
             cursor = m.end;
             if out.len() > MAX_INPUT_BYTES {
-                // Output cap hit mid-expansion: stop here
-                // rather than appending the remaining tail
-                // past the cap.
-                return out;
+                // Output cap hit mid-expansion: a truncated
+                // result is not a successful replace; refuse
+                // whole with the input unchanged (proof11).
+                return text.to_string();
             }
         }
         out.push_str(&text[cursor.min(text.len())..]);
@@ -1307,5 +1352,30 @@ mod tests {
         let m = re.find("aaab").unwrap();
         assert_eq!((m.start, m.end), (0, 4));
         assert_eq!(m.group("aaab", 1), Some("aa"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_count_and_replace_not_silently_capped() {
+        let re = Regex::new("a").unwrap();
+        let text = "a".repeat(MAX_MATCHES + 5);
+        assert_eq!(
+            re.count(&text),
+            MAX_MATCHES + 5,
+            "count capped but reported exact"
+        );
+        // Replace past the match cap must refuse whole (unchanged),
+        // not return a partially-replaced document as success.
+        let out = re.replace_all(&text, "b");
+        assert!(
+            out == text || out == "b".repeat(MAX_MATCHES + 5),
+            "partial replace: {} b's",
+            out.matches('b').count()
+        );
+        // Ordinary replace still works.
+        assert_eq!(re.replace_all("banana", "o"), "bonono");
     }
 }
