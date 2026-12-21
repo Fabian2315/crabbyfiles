@@ -2879,14 +2879,17 @@ impl TokenBucket16 {
 
 /// GCRA (generic cell rate algorithm) leaky bucket, as
 /// used by ATM traffic shaping and many API limiters:
-/// emissions every `interval_ms` with a burst tolerance
-/// of `tolerance_ms`. State is one theoretical arrival
-/// time (TAT).
+/// emissions every interval with a burst tolerance.
+/// State is one theoretical arrival time (TAT), tracked
+/// in microseconds so the full accepted rate range
+/// (to 1e6/s) is representable: a millisecond interval
+/// rounded to 0 above 2000/s and silently halved the
+/// rate at exactly 2000/s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gcra16 {
-    interval_ms: i64,
-    tolerance_ms: i64,
-    tat_ms: Option<i64>,
+    interval_us: i64,
+    tolerance_us: i64,
+    tat_us: Option<i64>,
 }
 
 impl Gcra16 {
@@ -2896,14 +2899,14 @@ impl Gcra16 {
         if !finite_in16(rate_per_sec, 0.001, 1_000_000.0) || burst > 1_000_000 {
             return None;
         }
-        let interval_ms = (1_000.0 / rate_per_sec).round() as i64;
-        if interval_ms <= 0 {
+        let interval_us = (1_000_000.0 / rate_per_sec).round() as i64;
+        if interval_us <= 0 {
             return None;
         }
         Some(Self {
-            interval_ms,
-            tolerance_ms: interval_ms.checked_mul(i64::from(burst))?,
-            tat_ms: None,
+            interval_us,
+            tolerance_us: interval_us.checked_mul(i64::from(burst))?,
+            tat_us: None,
         })
     }
 
@@ -2911,21 +2914,23 @@ impl Gcra16 {
         if !valid_ms16(now_ms) {
             return None;
         }
-        let tat = self.tat_ms.unwrap_or(now_ms);
+        let now_us = now_ms.checked_mul(1_000)?;
+        let tat = self.tat_us.unwrap_or(now_us);
         // Admit when now >= TAT - tolerance.
-        let earliest = tat.saturating_sub(self.tolerance_ms);
-        if now_ms >= earliest {
-            self.tat_ms = Some(tat.max(now_ms).saturating_add(self.interval_ms));
-            let headroom = self.tolerance_ms - (tat.max(now_ms) - now_ms);
+        let earliest = tat.saturating_sub(self.tolerance_us);
+        if now_us >= earliest {
+            self.tat_us = Some(tat.max(now_us).saturating_add(self.interval_us));
+            let headroom = self.tolerance_us - (tat.max(now_us) - now_us);
             Some(LimitDecision16 {
                 allowed: true,
                 retry_after_ms: 0,
-                remaining: (headroom / self.interval_ms).max(0),
+                remaining: (headroom / self.interval_us).max(0),
             })
         } else {
             Some(LimitDecision16 {
                 allowed: false,
-                retry_after_ms: earliest - now_ms,
+                // Whole milliseconds to wait, rounded up.
+                retry_after_ms: (earliest - now_us + 999) / 1_000,
                 remaining: 0,
             })
         }

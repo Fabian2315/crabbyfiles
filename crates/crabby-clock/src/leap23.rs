@@ -259,7 +259,9 @@ pub fn hydraulic_diameter_rect23(width_m: f64, height_m: f64) -> Option<f64> {
     if !positive23(width_m, 1.0e6) || !positive23(height_m, 1.0e6) {
         return None;
     }
-    ok23(2.0 * width_m * height_m / (width_m + height_m))
+    // Scaled harmonic form: 2ab underflows for tiny ducts.
+    let (small, large) = (width_m.min(height_m), width_m.max(height_m));
+    ok23(2.0 * small / (1.0 + small / large))
 }
 
 /// Plug-flow transit time through a pipe of given length

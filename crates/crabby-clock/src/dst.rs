@@ -1584,6 +1584,14 @@ pub fn offset_difference_min(a: &WorldCity, b: &WorldCity, unix: i64) -> i32 {
 /// relative to `a`. Same-offset pairs read `X and Y show the
 /// same time`. Half/quarter hours are spelled out (`5h 30m`).
 pub fn offset_difference_label(a: &WorldCity, b: &WorldCity, unix: i64) -> String {
+    if !valid_std_offset(rule_for_city(a), a.offset_min)
+        || !valid_std_offset(rule_for_city(b), b.offset_min)
+    {
+        return format!(
+            "{} and {} have an unknown offset difference",
+            a.name, b.name
+        );
+    }
     let diff = offset_difference_min(a, b, unix);
     if diff == 0 {
         return format!("{} and {} show the same time", a.name, b.name);

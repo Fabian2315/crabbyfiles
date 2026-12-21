@@ -217,6 +217,12 @@ impl CountdownTimer {
         1.0 - (self.remaining_ms(now_ms) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
     }
     pub fn start(&mut self, now_ms: i64) {
+        // Starting a running timer is a no-op (like the
+        // stopwatch), not a silent restart that also clears
+        // cycles_done.
+        if self.state == TimerState::Running {
+            return;
+        }
         if self.state == TimerState::Finished || self.state == TimerState::Idle {
             self.cycles_done = 0;
         }
@@ -1276,6 +1282,9 @@ pub fn day_part(hour: u32) -> DayPart {
 /// Relative day label vs the viewer's local date: `Today`,
 /// `Tomorrow`, `Yesterday`, or the weekday name.
 pub fn relative_day_label(now_unix: i64, viewer_offset_min: i32, city_offset_min: i32) -> String {
+    if !(-720..=840).contains(&viewer_offset_min) || !(-720..=840).contains(&city_offset_min) {
+        return "Invalid offset".into();
+    }
     let viewer = civil_from_unix(now_unix, viewer_offset_min);
     let city = civil_from_unix(now_unix, city_offset_min);
     let viewer_days = days_from_civil(viewer.year, viewer.month, viewer.day);
@@ -1318,9 +1327,32 @@ impl Stopwatch {
             None => Vec::new(),
         }
     }
+    /// Whether the recorded laps form the exact progression
+    /// `lap` produces: sequential indices, positive lap
+    /// times, each total the previous total plus this lap.
+    /// Projections build on the banked total, so a forged
+    /// progression must not project from invented time
+    /// (the pace plan already requires this).
+    fn laps_consistent(&self) -> bool {
+        let mut prev_total = 0i64;
+        for (i, lap) in self.laps.iter().enumerate() {
+            if lap.index != i + 1
+                || lap.lap_ms <= 0
+                || prev_total.checked_add(lap.lap_ms) != Some(lap.total_ms)
+            {
+                return false;
+            }
+            prev_total = lap.total_ms;
+        }
+        true
+    }
+
     /// Projected total for `target_laps` at the current average
     /// pace. None before the first lap.
     pub fn projected_total_ms(&self, target_laps: usize) -> Option<i64> {
+        if !self.laps_consistent() {
+            return None;
+        }
         // An absurd lap count must not saturate into a
         // plausible projection; overflow is None.
         let avg = self.average_lap_ms()?;
@@ -1749,6 +1781,11 @@ impl FocusSession {
     }
 
     pub fn start(&mut self, now_ms: i64) {
+        // Starting a running phase is a no-op, not a silent
+        // restart of the phase.
+        if self.state == TimerState::Running {
+            return;
+        }
         let remaining = match self.state {
             TimerState::Paused => self.remaining_when_paused_ms,
             _ => self.phase_duration_ms(),
@@ -1787,7 +1824,9 @@ impl FocusSession {
     /// the stored stamp is a different day.
     pub fn today_totals(&self, local_day: i64) -> (u32, i64) {
         if self.today_stamp == local_day {
-            (self.completed_today, self.focused_ms_today)
+            // A forged negative daily total never reads as
+            // negative focused time.
+            (self.completed_today, self.focused_ms_today.max(0))
         } else {
             (0, 0)
         }
@@ -2974,6 +3013,9 @@ impl Stopwatch {
     /// time already banked. `None` before the first lap or when
     /// the target is already reached.
     pub fn projected_finish_range_ms(&self, target_laps: usize) -> Option<(i64, i64)> {
+        if !self.laps_consistent() {
+            return None;
+        }
         let (_, _, mean, stdev) = self.lap_stats()?;
         let remaining = target_laps.checked_sub(self.laps.len())?;
         if remaining == 0 {

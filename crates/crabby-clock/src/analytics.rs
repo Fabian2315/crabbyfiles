@@ -283,6 +283,15 @@ fn evaluate_slot(
         let mut cursor = start_unix;
         let end_min = loop {
             match next_transition(p.city, cursor) {
+                // A slot ending exactly at the transition is
+                // judged on the wall time it traversed, not
+                // the post-jump reading of its end instant:
+                // fall-back would otherwise hide the repeated
+                // hour it overran, spring-forward would
+                // reject a slot that fit before the gap.
+                Some((t, _)) if t == end_unix && t > cursor => {
+                    break wall_min(t - 60) + 1;
+                }
                 Some((t, _)) if t > cursor && t < end_unix => {
                     // Segment ends at the transition instant;
                     // its wall end is the minute the clock

@@ -531,6 +531,12 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
 /// rollover. Unknown or malformed records are errors naming
 /// the line, never guesses.
 pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<Store, String> {
+    // The offset derives the local day a finished focus
+    // phase is credited to; a forged offset would poison
+    // today_stamp into a state the next save refuses.
+    if !(-720..=840).contains(&offset_min) {
+        return Err("local UTC offset out of range".into());
+    }
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "clock store text is {} bytes; the limit is {MAX_STORE_BYTES}",
