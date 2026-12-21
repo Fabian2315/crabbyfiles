@@ -375,14 +375,18 @@ pub fn fuzzy_search(history: &History, query: &str, limit: usize) -> Result<Fuzz
             continue;
         }
         report.scanned += 1;
+        // Initials come from the full token sequence
+        // (explain_fuzzy does the same); deduping first
+        // made search and explain disagree whenever a
+        // token repeated.
+        let mut tokens = tokenize(&entry.text);
+        let entry_initials = initials(&tokens);
         // Dedupe tokens before classification: repeated
         // tokens must not multiply edit-distance work.
-        let mut tokens = tokenize(&entry.text);
         {
             let mut seen = std::collections::HashSet::new();
             tokens.retain(|t| seen.insert(t.lower.clone()));
         }
-        let entry_initials = initials(&tokens);
         let mut matches: Vec<(String, TermMatch)> = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut total = 0.0f64;

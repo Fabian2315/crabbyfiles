@@ -941,8 +941,11 @@ fn is_boundary(text: &str, at: usize) -> bool {
 }
 
 fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
-    // Runs of digits with single space/dash separators:
-    // payment cards (13-19 digits, Luhn) and dashed SSNs.
+    // Runs of digits with single space/dash/colon
+    // separators: payment cards (13-19 digits, Luhn) and
+    // dashed SSNs. Colon grouping (`4111:1111:…`) is the
+    // same card; the group-shape rule below keeps times
+    // and dates from counting.
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -954,7 +957,7 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
         let mut end = i;
         while end < bytes.len()
             && (bytes[end].is_ascii_digit()
-                || ((bytes[end] == b' ' || bytes[end] == b'-')
+                || ((bytes[end] == b' ' || bytes[end] == b'-' || bytes[end] == b':')
                     && end + 1 < bytes.len()
                     && bytes[end + 1].is_ascii_digit()))
         {
@@ -988,8 +991,8 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
             // together: a card run's groups are 4-6 digits
             // or one compact group.
             && run
-                .split([' ', '-'])
-                .all(|g| g.len() >= 4 || run.split([' ', '-']).count() == 1)
+                .split([' ', '-', ':'])
+                .all(|g| g.len() >= 4 || run.split([' ', '-', ':']).count() == 1)
         {
             spans.push(VaultSpan {
                 kind: VaultKind::PaymentCard,
@@ -1026,7 +1029,27 @@ fn scan_tokens(text: &str, spans: &mut Vec<VaultSpan>) {
         let delimiter = c.is_whitespace()
             || matches!(
                 c,
-                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '|' | '='
+                '"' | '\''
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | ';'
+                    | '|'
+                    | '='
+                    // Label/URL punctuation: `token:ghp_…`,
+                    // `?t=ghp_…`, `&t=ghp_…` carry the same
+                    // credential as the bare token. No
+                    // classified shape contains these.
+                    | ':'
+                    | '?'
+                    | '&'
+                    | '/'
             );
         if delimiter {
             if let Some(s) = start.take() {
@@ -1358,6 +1381,14 @@ pub fn scan_text(text: &str) -> Result<RedactionPlan, String> {
 /// entries are refused (see module docs): a plan over a
 /// secret entry would still confirm shapes inside it.
 pub fn redaction_plan_for_entry(entry: &Entry) -> Result<RedactionPlan, String> {
+    // Length first: an over-cap hand-built entry is
+    // refused from its size, never scanned whole.
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "text is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not scanned for redaction plans".into());
     }
@@ -1422,6 +1453,12 @@ pub fn tokenize_text(text: &str) -> Result<TokenizedText, String> {
 /// Tokenise one entry's text. Effective-sensitive entries
 /// are refused, like every entry-level path in the crate.
 pub fn tokenize_entry(entry: &Entry) -> Result<TokenizedText, String> {
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "text is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are never tokenised for sharing".into());
     }

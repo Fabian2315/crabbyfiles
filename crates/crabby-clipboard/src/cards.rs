@@ -704,7 +704,11 @@ fn valid_byday_item(item: &str) -> bool {
     if item.len() < 2 {
         return false;
     }
-    let (ordinal, weekday) = item.split_at(item.len() - 2);
+    // Hostile multibyte items (`€a`) must not panic on
+    // the split: a non-boundary is simply malformed.
+    let Some((ordinal, weekday)) = item.split_at_checked(item.len() - 2) else {
+        return false;
+    };
     if !matches!(weekday, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
         return false;
     }

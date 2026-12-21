@@ -685,17 +685,6 @@ fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     let bytes = text.as_bytes();
     let is_phone_char =
         |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'-' | b'.' | b'(' | b')');
-    // Prefix counts make each candidate start O(1):
-    // digit_prefix[i] = digits in text[..i], likewise
-    // separators (space/`-`/`.`/`(`/`)`; a `+` inside the
-    // run is not a separator).
-    let mut digit_prefix = vec![0usize; bytes.len() + 1];
-    let mut sep_prefix = vec![0usize; bytes.len() + 1];
-    for (i, &b) in bytes.iter().enumerate() {
-        digit_prefix[i + 1] = digit_prefix[i] + usize::from(b.is_ascii_digit());
-        sep_prefix[i + 1] =
-            sep_prefix[i] + usize::from(matches!(b, b' ' | b'-' | b'.' | b'(' | b')'));
-    }
     let mut i = 0;
     while i < bytes.len() {
         if !is_phone_char(bytes[i]) {
@@ -707,32 +696,97 @@ fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
         while j < bytes.len() && is_phone_char(bytes[j]) {
             j += 1;
         }
-        // Trim trailing separators from the run.
         let mut e = j;
         while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
             e -= 1;
         }
-        // Candidate starts inside the run, in order; the
-        // first phone found consumes the whole run, as
-        // before.
-        for start in i..e {
-            let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            if !boundary || !(bytes[start].is_ascii_digit() || matches!(bytes[start], b'+' | b'('))
-            {
+        phone_spans_in_run(text, i, e, out);
+        i = j;
+    }
+}
+
+/// Segment one phone-character run into phone numbers.
+/// Adjacent numbers (`+1 415-555-0132 +44 20 7946 0958`)
+/// form a single run; taking the first candidate that
+/// reaches the run end masked only the last number and
+/// left the first in a "redacted" report. A bounded DP
+/// over digit-group atoms maximises covered digits:
+/// each candidate is 7-15 digits, so transitions from an
+/// atom reach only a constant number of atoms ahead and
+/// the scan stays linear on phone-character soup.
+fn phone_spans_in_run(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan>) {
+    let bytes = text.as_bytes();
+    // Atoms: digit groups and single separator chars.
+    #[derive(Clone, Copy)]
+    struct Atom {
+        start: usize,
+        end: usize,
+        digits: usize,
+    }
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        if bytes[pos].is_ascii_digit() {
+            let mut q = pos;
+            while q < end && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            atoms.push(Atom {
+                start: pos,
+                end: q,
+                digits: q - pos,
+            });
+            pos = q;
+        } else {
+            atoms.push(Atom {
+                start: pos,
+                end: pos + 1,
+                digits: 0,
+            });
+            pos += 1;
+        }
+    }
+    let n = atoms.len();
+    // best[k] = most phone digits coverable from atom k;
+    // choice[k] = end atom of the phone starting at k.
+    let mut best = vec![0usize; n + 1];
+    let mut choice: Vec<Option<usize>> = vec![None; n + 1];
+    for k in (0..n).rev() {
+        // Skip this atom.
+        best[k] = best[k + 1];
+        let atom = atoms[k];
+        let boundary = atom.start == 0 || !bytes[atom.start - 1].is_ascii_alphanumeric();
+        let starts = atom.digits > 0 || matches!(bytes[atom.start], b'+' | b'(');
+        if !boundary || !starts {
+            continue;
+        }
+        let mut digits = 0usize;
+        let mut has_separator = bytes[atom.start] == b'+';
+        for m in k..n {
+            let a = atoms[m];
+            // A phone candidate is short: cap the atom
+            // window so separator soup (`+ ` repeated)
+            // cannot make every start scan the whole run.
+            if m - k > 48 || a.end - atom.start > 64 {
+                break;
+            }
+            digits += a.digits;
+            if digits > 15 {
+                break;
+            }
+            if a.digits == 0 && matches!(bytes[a.start], b' ' | b'-' | b'.' | b'(' | b')') {
+                has_separator = true;
+            }
+            // A candidate ends after a digit group or `)`.
+            if a.digits == 0 && bytes[a.start] != b')' {
                 continue;
             }
-            let digits = digit_prefix[e] - digit_prefix[start];
-            if !(7..=15).contains(&digits) {
+            if !(7..=15).contains(&digits) || !has_separator {
                 continue;
             }
-            // Phone shape: a separator (or leading `+`) is
-            // required — a bare digit run is a number, not
-            // a phone — and an ISO date is not a phone.
-            let has_separator = sep_prefix[e] - sep_prefix[start] > 0;
-            if bytes[start] != b'+' && !has_separator {
-                continue;
-            }
-            let token = &bytes[start..e];
+            let (s, e) = (atom.start, a.end);
+            let token = &bytes[s..e];
+            // An ISO date is not a phone.
             if token.len() == 10
                 && token[4] == b'-'
                 && token[7] == b'-'
@@ -740,14 +794,25 @@ fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
             {
                 continue;
             }
+            let covered = digits + best[m + 1];
+            if covered > best[k] {
+                best[k] = covered;
+                choice[k] = Some(m + 1);
+            }
+        }
+    }
+    let mut k = 0;
+    while k < n {
+        if let Some(next) = choice[k] {
             out.push(RedactionSpan {
                 category: RedactionCategory::Phone,
-                start,
-                end: e,
+                start: atoms[k].start,
+                end: atoms[next - 1].end,
             });
-            break;
+            k = next;
+        } else {
+            k += 1;
         }
-        i = j;
     }
 }
 

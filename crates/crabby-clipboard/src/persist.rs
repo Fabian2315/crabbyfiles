@@ -195,7 +195,14 @@ pub fn serialize_history(history: &History) -> (String, usize) {
     let mut ids = std::collections::HashSet::new();
     let mut texts = std::collections::HashSet::new();
     let mut written = 0usize;
-    for e in &history.entries {
+    for (index, e) in history.entries.iter().enumerate() {
+        // Examination cap, as in validate_writable: the
+        // unexamined tail counts as withheld without
+        // being scanned.
+        if index >= 20_000 {
+            withheld += history.entries.len() - index;
+            break;
+        }
         if written >= MAX_STORE_ENTRIES
             || e.id == 0
             || e.id == u64::MAX
@@ -483,6 +490,14 @@ fn validate_writable(history: &History) -> Result<(), String> {
     };
     let mut ids = std::collections::HashSet::new();
     let mut texts = std::collections::HashSet::new();
+    // A history far past any legitimate size (count cap
+    // plus pins) is refused from its length alone rather
+    // than sensitivity-scanned whole in validation and
+    // again in serialisation.
+    const MAX_SAVE_EXAMINED: usize = 20_000;
+    if history.entries.len() > MAX_SAVE_EXAMINED {
+        return refuse("more entries than a save will examine");
+    }
     let mut written = 0usize;
     let mut unpinned = 0usize;
     let mut unpinned_bytes = 0usize;

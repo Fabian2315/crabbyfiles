@@ -308,8 +308,12 @@ impl JournalOp {
                     ));
                 }
                 // Duplicate ids would half-apply undo/redo
-                // and wedge the op on the stack forever.
+                // and wedge the op on the stack forever;
+                // duplicate texts wedge it the same way
+                // (apply_inverse refuses to restore a text
+                // already present), so both refuse here.
                 let mut seen = std::collections::HashSet::new();
+                let mut seen_texts = std::collections::HashSet::new();
                 for (_, entry) in removed {
                     check(entry)?;
                     if entry.pinned {
@@ -324,6 +328,9 @@ impl JournalOp {
                             "duplicate entry id {} in cleared snapshot",
                             entry.id
                         ));
+                    }
+                    if !seen_texts.insert(entry.text.as_str()) {
+                        return Err("duplicate entry text in cleared snapshot".into());
                     }
                 }
                 Ok(())

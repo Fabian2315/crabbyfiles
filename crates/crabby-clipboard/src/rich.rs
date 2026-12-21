@@ -560,18 +560,34 @@ pub fn extract_html_links(input: &str) -> Result<Vec<String>, String> {
     check_input(input)?;
     let sanitised = sanitize_html(input)?;
     let mut links: Vec<String> = Vec::new();
-    let mut rest = sanitised.as_str();
-    while let Some(pos) = rest.find("href=\"") {
-        rest = &rest[pos + 6..];
-        let Some(end) = rest.find('"') else { break };
-        let link = decode_url_entities(&rest[..end]);
-        if !links.contains(&link) {
-            links.push(link);
+    // Tag-scoped scan: `href="…"` in text content is a
+    // mention, not a link, and the scheme check applies
+    // here too, not only in the sanitizer.
+    let bytes = sanitised.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() && links.len() < 256 {
+        if bytes[i] == b'<'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'a')
+            && (bytes[i + 2].is_ascii_whitespace() || bytes[i + 2] == b'>')
+        {
+            let tag_end = sanitised[i..]
+                .find('>')
+                .map(|at| i + at)
+                .unwrap_or(sanitised.len());
+            let tag = &sanitised[i..tag_end];
+            if let Some(at) = find_ascii_ci(tag, "href=\"") {
+                let value = &tag[at + 6..];
+                if let Some(end) = value.find('"') {
+                    let link = decode_url_entities(&value[..end]);
+                    if url_is_safe(&link) && !links.contains(&link) {
+                        links.push(link);
+                    }
+                }
+            }
+            i = tag_end + 1;
+        } else {
+            i += 1;
         }
-        if links.len() >= 256 {
-            break;
-        }
-        rest = &rest[end..];
     }
     Ok(links)
 }

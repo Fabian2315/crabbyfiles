@@ -348,9 +348,13 @@ pub fn clean_urls_in_text(input: &str) -> Result<(String, usize), String> {
         // Wrapped URLs (`[x](https://…)`, `"https://…"`,
         // `<https://…>`) are cleaned too: peel the
         // wrapper prefix, clean, and re-wrap.
-        let prefix_len = token
+        // Scheme matching is case-insensitive: a wrapped
+        // `HTTPS://…` URL is cleaned like the lowercase
+        // form. ASCII lowercasing preserves byte offsets.
+        let lowered = token.to_ascii_lowercase();
+        let prefix_len = lowered
             .find("http://")
-            .or_else(|| token.find("https://"))
+            .or_else(|| lowered.find("https://"))
             .filter(|at| {
                 let prefix = &token[..*at];
                 prefix

@@ -320,7 +320,9 @@ pub fn ascii85_decode(text: &str) -> Result<Vec<u8>, String> {
 /// at 75 columns; trailing spaces/tabs are encoded.
 pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
     check_input(data)?;
-    check_output(data.len() * 3 + data.len() / 25 * 3)?;
+    // No worst-case pre-check: plain data expands ~1x and
+    // was refused at a third of the output cap. The output
+    // length is checked as it grows instead.
     let mut out = String::new();
     let mut col = 0usize;
     let push_token = |out: &mut String, col: &mut usize, tok: &str| {
@@ -331,6 +333,8 @@ pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
         out.push_str(tok);
         *col += tok.len();
     };
+    // Checked per token below via check_output on the
+    // growing output (bounded overshoot of one token).
     for (i, &b) in data.iter().enumerate() {
         let next = data.get(i + 1);
         let trailing_ws =
@@ -352,6 +356,7 @@ pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
         } else {
             push_token(&mut out, &mut col, &format!("={b:02X}"));
         }
+        check_output(out.len())?;
     }
     Ok(out)
 }
@@ -914,7 +919,9 @@ const NAMED_ENTITIES: &[(&str, char)] = &[
 /// left alone.
 pub fn html_entities_encode(text: &str) -> Result<String, String> {
     check_input(text.as_bytes())?;
-    check_output(text.len() * 8)?;
+    // No worst-case pre-check: ASCII text expands 1x and
+    // was refused at an eighth of the output cap. The
+    // per-character check below bounds the real output.
     let mut out = String::new();
     for c in text.chars() {
         if c.is_ascii() && !matches!(c, '&' | '<' | '>' | '"' | '\'') {
