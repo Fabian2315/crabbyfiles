@@ -1786,7 +1786,10 @@ pub fn mutual_information_bits(joint: &[&[f64]]) -> Option<f64> {
     for (i, row) in joint.iter().enumerate() {
         for (j, &v) in row.iter().enumerate() {
             if v > 0.0 {
-                mi += v * (v / (px[i] * py[j])).log2();
+                // Log-difference form: px*py underflowed to
+                // 0 for a 1e-200 cell, making the ratio
+                // infinite and refusing a ~0-bit result.
+                mi += v * (v.ln() - px[i].ln() - py[j].ln()) / std::f64::consts::LN_2;
             }
         }
     }

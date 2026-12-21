@@ -167,6 +167,18 @@ pub fn black_scholes(
         } else {
             0.0
         };
+        // Theta is the vol -> 0 limit of the general
+        // formula, -r*K*disc in the money for a call (the
+        // discounted strike accretes), not zero. At expiry
+        // itself there is no time decay left.
+        let theta = if in_money && years > 0.0 {
+            match kind {
+                OptionKind::Call => -rate * strike * disc,
+                OptionKind::Put => rate * strike * disc,
+            }
+        } else {
+            0.0
+        };
         // Same finite invariant as the vol > 0 branch:
         // strike * disc can overflow (put price = inf,
         // rho = -inf) although every input is finite.
@@ -175,10 +187,10 @@ pub fn black_scholes(
             delta,
             gamma: 0.0,
             vega: 0.0,
-            theta: 0.0,
+            theta,
             rho,
         };
-        if [quote.price, quote.delta, quote.rho]
+        if [quote.price, quote.delta, quote.theta, quote.rho]
             .iter()
             .all(|v| fin(*v))
             && quote.price >= 0.0
@@ -633,7 +645,7 @@ pub fn prim_mst_weight(nodes: usize, edges: &[Edge]) -> Option<f64> {
     let mut in_tree = vec![false; nodes];
     let mut best: Vec<Option<f64>> = vec![None; nodes];
     best[0] = Some(0.0);
-    let mut total = 0.0;
+    let mut selected: Vec<f64> = Vec::with_capacity(nodes - 1);
     for _ in 0..nodes {
         let mut pick: Option<usize> = None;
         for i in 0..nodes {
@@ -647,17 +659,30 @@ pub fn prim_mst_weight(nodes: usize, edges: &[Edge]) -> Option<f64> {
         }
         let u = pick?;
         in_tree[u] = true;
-        total += best[u]?;
-        if !fin(total) {
-            return None;
-        }
+        selected.push(best[u]?);
         for &(v, w) in &adj[u] {
             if !in_tree[v] && best[v].map_or(true, |d| w < d) {
                 best[v] = Some(w);
             }
         }
     }
-    Some(total)
+    // Sum in ascending order with compensation:
+    // visitation-order accumulation overflowed on
+    // [1e308, 1e308, -1e308] although the MST total is
+    // 1e308 (Kruskal, sorting first, succeeded).
+    selected.sort_by(|a, b| a.total_cmp(b));
+    let (mut total, mut comp) = (0.0f64, 0.0f64);
+    for w in selected {
+        let sum = total + w;
+        if total.abs() >= w.abs() {
+            comp += (total - sum) + w;
+        } else {
+            comp += (w - sum) + total;
+        }
+        total = sum;
+    }
+    let total = total + comp;
+    fin(total).then_some(total)
 }
 
 /// Topological order of a directed graph given as
@@ -803,18 +828,23 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
         }
     }
     let mut overflowed = vec![vec![false; nodes]; nodes];
-    // Per-row path-magnitude scale for the relative
-    // negative-cycle tolerance below (as in bellman_ford).
-    let mut scale = vec![0.0f64; nodes];
+    // Per-entry path-magnitude scale for the relative
+    // negative-cycle tolerance below: the largest edge
+    // magnitude along the path that produced each entry.
+    // A per-row scale let an unrelated 1e308 edge mask a
+    // -1e-13 cycle in the same row.
+    let mut scale = vec![vec![0.0f64; nodes]; nodes];
+    for e in edges {
+        if dist[e.from][e.to] == Some(e.weight) {
+            scale[e.from][e.to] = scale[e.from][e.to].max(e.weight.abs());
+        }
+    }
     for k in 0..nodes {
         for i in 0..nodes {
             if let Some(dik) = dist[i][k] {
                 for j in 0..nodes {
                     if let Some(dkj) = dist[k][j] {
                         let cand = dik + dkj;
-                        if fin(cand) {
-                            scale[i] = scale[i].max(cand.abs());
-                        }
                         if !fin(cand) {
                             if cand < 0.0 {
                                 return None;
@@ -826,6 +856,7 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
                         }
                         if dist[i][j].map_or(true, |d| cand < d) {
                             dist[i][j] = Some(cand);
+                            scale[i][j] = scale[i][k].max(scale[k][j]);
                             overflowed[i][j] = false;
                         }
                     }
@@ -843,7 +874,7 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
     // Relative tolerance: an absolute 1e-12 accepted a
     // -1e-13 cycle, while a few ulps of the path scale is
     // the rounding a zero cycle through huge weights makes.
-    if (0..nodes).any(|i| dist[i][i].map_or(false, |d| d < -16.0 * f64::EPSILON * scale[i])) {
+    if (0..nodes).any(|i| dist[i][i].map_or(false, |d| d < -16.0 * f64::EPSILON * scale[i][i])) {
         return None;
     }
     Some(dist)
@@ -1040,13 +1071,26 @@ pub fn point_in_polygon(point: Point, polygon: &[Point]) -> Option<PointLocation
             return Some(PointLocation::OnBoundary);
         }
     }
+    // Ray casting on coordinates scaled into [-1, 1]: at
+    // 1e308 coordinates the crossing products overflowed
+    // to inf/inf = NaN and every crossing read false.
+    let coord_scale = polygon
+        .iter()
+        .fold(point.x.abs().max(point.y.abs()), |m, p| {
+            m.max(p.x.abs()).max(p.y.abs())
+        });
+    let scaled = |p: Point| Point {
+        x: p.x / coord_scale,
+        y: p.y / coord_scale,
+    };
+    let point_s = scaled(point);
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        let (a, b) = (polygon[i], polygon[j]);
-        if (a.y > point.y) != (b.y > point.y) {
-            let x_cross = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
-            if point.x < x_cross {
+        let (a, b) = (scaled(polygon[i]), scaled(polygon[j]));
+        if (a.y > point_s.y) != (b.y > point_s.y) {
+            let x_cross = a.x + (point_s.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if point_s.x < x_cross {
                 inside = !inside;
             }
         }

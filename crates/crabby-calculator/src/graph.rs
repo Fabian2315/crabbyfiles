@@ -223,7 +223,14 @@ pub fn find_roots(expr: &str, lo: f64, hi: f64) -> Vec<f64> {
         }
     }
     roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
+    // Dedup tolerance scales with the search range: an
+    // absolute 1e-9 floor merged distinct roots across a
+    // whole 3e-12-wide range into one.
+    let dedup_tol = 1e-9
+        * (hi / 2.0 - lo / 2.0)
+            .abs()
+            .max(roots.iter().fold(0.0f64, |m, r| m.max(r.abs())) * 1e-3);
+    roots.dedup_by(|a, b| (*a - *b).abs() <= dedup_tol);
     roots
 }
 

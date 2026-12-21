@@ -2870,7 +2870,9 @@ fn evaluate_inner(input: &str, mode: AngleMode, var_x: Option<f64>) -> Result<f6
 /// scientific notation outside [1e-9, 1e16).
 pub fn format_number(v: f64) -> String {
     if v == 0.0 {
-        return "0".into();
+        // Keep the sign, as plain_number does: -0 is a
+        // distinct result (atan2(-0, -1) = -180).
+        return if v.is_sign_negative() { "-0" } else { "0" }.into();
     }
     if !v.is_finite() {
         return "Error".into();
