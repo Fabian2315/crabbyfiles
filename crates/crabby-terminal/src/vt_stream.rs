@@ -182,7 +182,9 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(bytes) => {
-                if std::str::from_utf8(bytes).is_ok()
+                if !bytes.is_empty()
+                    && bytes.len() <= MAX_TEXT_PENDING + 4
+                    && std::str::from_utf8(bytes).is_ok()
                     && bytes
                         .iter()
                         .all(|&b| b >= 0x20 && b != 0x7F && !(0x80..=0x9F).contains(&b))
@@ -211,6 +213,8 @@ impl StreamEvent {
                     .copied()
                     .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
                 if marker != *private_marker
+                    || params.len() > MAX_CSI_PENDING
+                    || intermediates.len() > MAX_ESC_INTERMEDIATES
                     || !params.iter().all(|b| (0x30..=0x3F).contains(b))
                     || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
                     || !(0x40..=0x7E).contains(final_byte)
@@ -225,29 +229,35 @@ impl StreamEvent {
                 osc_command,
                 payload,
                 ..
-            } => match string_kind {
-                StringKind::Osc => {
-                    let (kind, parsed) = crate::vt::classify_osc_payload(payload);
-                    if parsed != *osc_command {
-                        SequenceKind::Malformed
-                    } else {
-                        kind
+            } => {
+                if payload.len() > MAX_STRING_PENDING {
+                    return SequenceKind::Malformed;
+                }
+                match string_kind {
+                    StringKind::Osc => {
+                        let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+                        if parsed != *osc_command {
+                            SequenceKind::Malformed
+                        } else {
+                            kind
+                        }
+                    }
+                    other => {
+                        if osc_command.is_some() {
+                            SequenceKind::Malformed
+                        } else {
+                            other.sequence_kind()
+                        }
                     }
                 }
-                other => {
-                    if osc_command.is_some() {
-                        SequenceKind::Malformed
-                    } else {
-                        other.sequence_kind()
-                    }
-                }
-            },
+            }
             StreamEvent::Escape {
                 intermediates,
                 final_byte,
                 ..
             } => {
-                if !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                if intermediates.len() > MAX_ESC_INTERMEDIATES
+                    || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
                     || !(0x30..=0x7E).contains(final_byte)
                 {
                     SequenceKind::Malformed

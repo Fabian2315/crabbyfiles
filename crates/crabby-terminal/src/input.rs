@@ -577,6 +577,11 @@ fn decode_code_checked(
     if released && matches!(code & !(4 | 8 | 16 | 32), 64 | 65 | 66 | 67) {
         return None;
     }
+    // SGR release (final m) with the motion bit is likewise
+    // a report encode_mouse never emits (proof 14).
+    if released && code & 32 != 0 {
+        return None;
+    }
     Some(decode_code(code, col, row, released, encoding))
 }
 

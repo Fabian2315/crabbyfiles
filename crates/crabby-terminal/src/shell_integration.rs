@@ -659,10 +659,13 @@ impl ShellIntegration {
         };
         match mark.kind {
             MarkKind::PromptStart => {
-                let kind = mark
-                    .prompt_kind
-                    .or_else(|| self.pending_prompt_kind.take())
-                    .unwrap_or(PromptKind::Primary);
+                // A pending kind pairs with the next prompt
+                // only: take it unconditionally so a prompt
+                // carrying its own kind does not leave a
+                // stale kind to swallow the following prompt
+                // (proof 14).
+                let pending = self.pending_prompt_kind.take();
+                let kind = mark.prompt_kind.or(pending).unwrap_or(PromptKind::Primary);
                 if kind != PromptKind::Primary {
                     // Continuation/right prompt: part of the
                     // current command's input, not a new block,

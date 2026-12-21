@@ -781,7 +781,16 @@ fn escape_cwd(cwd: &Path) -> String {
             return String::new();
         }
         if let Some(s) = cwd.to_str() {
-            return escape_cwd_str(s);
+            let escaped = escape_cwd_str(s);
+            // Budget the escaped form, not just the raw
+            // path: byte-escaping expands up to 4x, and a
+            // maximal file must stay under the whole-file
+            // cap its own parser enforces (proof 14).
+            return if escaped.len() > MAX_CWD_BYTES {
+                String::new()
+            } else {
+                escaped
+            };
         }
         let mut out = String::new();
         for &b in bytes {
@@ -794,7 +803,11 @@ fn escape_cwd(cwd: &Path) -> String {
                 _ => out.push_str(&format!("\\x{b:02x}")),
             }
         }
-        out
+        if out.len() > MAX_CWD_BYTES {
+            String::new()
+        } else {
+            out
+        }
     }
     #[cfg(not(unix))]
     {
@@ -805,7 +818,12 @@ fn escape_cwd(cwd: &Path) -> String {
         if s.len() > MAX_CWD_BYTES {
             String::new()
         } else {
-            escape_cwd_str(&s)
+            let escaped = escape_cwd_str(&s);
+            if escaped.len() > MAX_CWD_BYTES {
+                String::new()
+            } else {
+                escaped
+            }
         }
     }
 }

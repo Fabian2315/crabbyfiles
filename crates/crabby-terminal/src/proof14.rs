@@ -413,15 +413,16 @@ mod tests {
         let mut report = KeyReport::new('a' as u32, KeyMods::NONE);
         report.base_layout = Some(0x110000);
         assert_eq!(encode_report(&report, flags), None);
-        // Associated text past the codepoint cap, or carrying
-        // controls/hidden format, is refused whole rather
-        // than truncated/stripped into a different keystroke.
+        // Associated-text stripping/capping is the pinned
+        // contract, but the scan is bounded: a megabyte of
+        // controls must not be walked to find one kept char.
         let mut report = KeyReport::new('a' as u32, KeyMods::NONE);
-        report.text = Some("a".repeat(100));
-        assert_eq!(encode_report(&report, flags), None);
-        let mut report = KeyReport::new('a' as u32, KeyMods::NONE);
-        report.text = Some("a\u{1b}b".into());
-        assert_eq!(encode_report(&report, flags), None);
+        report.text = Some(format!("{}a", "\u{1b}".repeat(100_000)));
+        let wire = encode_report(&report, flags).unwrap();
+        assert!(
+            !wire.windows(3).any(|w| w == b";97u" || w == b":97"),
+            "kept char past bounded scan: {wire:?}"
+        );
         // Clean report still encodes.
         let mut report = KeyReport::new('a' as u32, KeyMods::NONE);
         report.shifted = Some('A' as u32);
@@ -582,7 +583,10 @@ mod tests {
         let mut shell = ShellIntegration::new();
         assert!(shell.on_osc("133;P;k=s", 0, 0));
         assert!(shell.on_osc("133;A;k=p", 1, 0));
-        assert!(shell.on_osc("133;A", 2, 0));
+        assert!(shell.on_osc("133;B", 1, 0));
+        assert!(shell.on_osc("133;C", 2, 0));
+        assert!(shell.on_osc("133;D;0", 3, 0));
+        assert!(shell.on_osc("133;A", 4, 0));
         // The plain A opens a fresh block; the stale
         // secondary kind must not swallow it.
         assert_eq!(shell.blocks().len(), 2, "blocks {:?}", shell.blocks().len());

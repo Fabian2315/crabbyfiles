@@ -2393,6 +2393,48 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "sshpass",
     "telnet",
     "ftp",
+    // Terminal emulators (exec via -e), the dynamic loader,
+    // compilers (wrapper/specs exec), emulators, schedulers
+    // and service managers, archive tools with overwrite /
+    // command hooks, and D-Bus callers (proof 14).
+    "xterm",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "gnome-terminal",
+    "konsole",
+    "foot",
+    "st",
+    "ld.so",
+    "ld-linux",
+    "gcc",
+    "g++",
+    "cc",
+    "clang",
+    "clang++",
+    "rustc",
+    "qemu-x86_64",
+    "qemu-aarch64",
+    "crontab",
+    "systemctl",
+    "service",
+    "launchctl",
+    "msiexec",
+    "certutil",
+    "bitsadmin",
+    "schtasks",
+    "reg",
+    "dbus-send",
+    "gdbus",
+    "qdbus",
+    "zip",
+    "unzip",
+    "7z",
+    "7za",
+    "gdbserver",
+    "javac",
+    "kotlin",
+    "swift",
 ];
 
 /// Extensions that are scripts, not programs: running one is
@@ -2400,10 +2442,19 @@ const REFUSED_PROGRAMS: &[&str] = &[
 const REFUSED_EXTENSIONS: &[&str] = &[
     "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash",
     "zsh", "fish", "py", "pyw", "pl", "rb", "php", "lua", "tcl", "awk", "command", "mjs", "cjs",
-    "jar", "desktop", "appimage", "workflow", "scpt",
+    "jar", "desktop", "appimage", "workflow", "scpt", "pyz", "lnk", "url", "reg", "msi", "deb",
+    "rpm", "pkg", "dmg", "iso", "wasm",
 ];
 
 fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
+    // Caps first: content scans below must be bounded work,
+    // not proportional to a hostile argv (proof 14).
+    if args.len() > MAX_ARGS {
+        return Err(format!("too many args (max {MAX_ARGS})"));
+    }
+    if program.len() > MAX_ARG_BYTES || args.iter().any(|a| a.len() > MAX_ARG_BYTES) {
+        return Err(format!("program/arg too long (max {MAX_ARG_BYTES} bytes)"));
+    }
     if program.trim().is_empty() {
         return Err("program is empty".into());
     }
@@ -2435,12 +2486,6 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     if program.contains('"') || args.iter().any(|a| a.contains('"')) {
         return Err("program and args must not contain double quotes on Windows".into());
-    }
-    if args.len() > MAX_ARGS {
-        return Err(format!("too many args (max {MAX_ARGS})"));
-    }
-    if program.len() > MAX_ARG_BYTES || args.iter().any(|a| a.len() > MAX_ARG_BYTES) {
-        return Err(format!("program/arg too long (max {MAX_ARG_BYTES} bytes)"));
     }
     if args.iter().map(|a| a.len()).sum::<usize>() > MAX_TOTAL_ARG_BYTES {
         return Err(format!(
@@ -2502,7 +2547,12 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         }
         stem = unversioned;
     }
-    if REFUSED_PROGRAMS.contains(&stem) || REFUSED_PROGRAMS.contains(&base.as_str()) {
+    if REFUSED_PROGRAMS.contains(&stem)
+        || REFUSED_PROGRAMS.contains(&base.as_str())
+        || base.starts_with("ld-linux")
+        || base.starts_with("ld.so")
+        || base.starts_with("qemu-")
+    {
         return Err(format!(
             "refusing to run {shown}: shells, interpreters and exec-wrappers are not agent-runnable"
         ));

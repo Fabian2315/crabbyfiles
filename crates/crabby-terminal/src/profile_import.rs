@@ -114,35 +114,85 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Largest output [`expand_env`] will produce. Expansion
+/// is an amplifier (a short template naming a long value
+/// many times); past the cap the output is truncated
+/// rather than allocated without bound (proof 14).
+pub const MAX_EXPANDED_BYTES: usize = 8192;
+
 /// Expand `%VAR%` (Windows) and `$VAR` / `${VAR}` (POSIX) using
-/// `lookup`. Unknown variables are left as-is.
+/// `lookup`. Unknown variables are left as-is. Names must
+/// match `[A-Za-z_][A-Za-z0-9_]*`; anything else is literal
+/// text, never a lookup. Output is capped at
+/// [`MAX_EXPANDED_BYTES`].
 pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    fn valid_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    fn push_capped(out: &mut String, text: &str) -> bool {
+        // Returns false when the cap is reached.
+        let room = MAX_EXPANDED_BYTES.saturating_sub(out.len());
+        if text.len() <= room {
+            out.push_str(text);
+            true
+        } else {
+            let mut end = room;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
+            false
+        }
+    }
     let mut out = String::new();
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2).collect();
     let mut i = 0;
     while i < chars.len() {
+        if out.len() >= MAX_EXPANDED_BYTES {
+            break;
+        }
         match chars[i] {
             '%' => {
-                if let Some(end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                // Name runs to the next '%'; a non-name or a
+                // missing closer is literal. The search is
+                // bounded by the name cap so a run of '%'
+                // cannot rescan quadratically.
+                let limit = (i + 1 + 128).min(chars.len());
+                let end = chars[i + 1..limit].iter().position(|&c| c == '%');
+                let mut expanded = false;
+                if let Some(end) = end {
                     let name: String = chars[i + 1..i + 1 + end].iter().collect();
-                    if !name.is_empty() {
+                    if valid_name(&name) {
                         if let Some(v) = lookup(&name) {
-                            out.push_str(&v);
+                            expanded = true;
                             i += end + 2;
-                            continue;
+                            if !push_capped(&mut out, &v) {
+                                break;
+                            }
                         }
                     }
                 }
-                out.push('%');
-                i += 1;
+                if !expanded {
+                    if !push_capped(&mut out, "%") {
+                        break;
+                    }
+                    i += 1;
+                }
             }
             '$' => {
                 let (name, next) = if chars.get(i + 1) == Some(&'{') {
-                    match chars[i + 2..].iter().position(|&c| c == '}') {
+                    let limit = (i + 2 + 128).min(chars.len());
+                    match chars[i + 2..limit].iter().position(|&c| c == '}') {
                         Some(end) => (
                             chars[i + 2..i + 2 + end].iter().collect::<String>(),
                             i + 2 + end + 1,
                         ),
+                        // Unclosed `${`: literal, and no
+                        // rescanning for a closer that the
+                        // bounded search already ruled out
+                        // nearby.
                         None => (String::new(), i + 1),
                     }
                 } else {
@@ -155,18 +205,25 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                     }
                     (chars[i + 1..j].iter().collect::<String>(), j)
                 };
-                if !name.is_empty() {
+                if valid_name(&name) {
                     if let Some(v) = lookup(&name) {
-                        out.push_str(&v);
                         i = next;
+                        if !push_capped(&mut out, &v) {
+                            break;
+                        }
                         continue;
                     }
                 }
-                out.push('$');
+                if !push_capped(&mut out, "$") {
+                    break;
+                }
                 i += 1;
             }
             c => {
-                out.push(c);
+                let mut buf = [0u8; 4];
+                if !push_capped(&mut out, c.encode_utf8(&mut buf)) {
+                    break;
+                }
                 i += 1;
             }
         }
