@@ -261,6 +261,33 @@ fn fold_for_sensitivity(text: &str) -> String {
                     char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
                 }
             }
+            // Latin small capitals (proof13): they spell the
+            // keyword visually while folding to nothing above.
+            '\u{1d00}' => 'a',
+            '\u{299}' => 'b',
+            '\u{1d04}' => 'c',
+            '\u{1d05}' => 'd',
+            '\u{1d07}' => 'e',
+            '\u{a730}' => 'f',
+            '\u{262}' => 'g',
+            '\u{29c}' => 'h',
+            '\u{26a}' => 'i',
+            '\u{1d0a}' => 'j',
+            '\u{1d0b}' => 'k',
+            '\u{29f}' => 'l',
+            '\u{1d0d}' => 'm',
+            '\u{274}' => 'n',
+            '\u{1d0f}' => 'o',
+            '\u{1d18}' => 'p',
+            '\u{a7af}' => 'q',
+            '\u{280}' | '\u{1d1a}' => 'r',
+            '\u{a731}' => 's',
+            '\u{1d1b}' => 't',
+            '\u{1d1c}' => 'u',
+            '\u{1d20}' => 'v',
+            '\u{1d21}' => 'w',
+            '\u{28f}' => 'y',
+            '\u{1d22}' => 'z',
             // Circled / parenthesised letters.
             '\u{24b6}'..='\u{24cf}' => {
                 char::from_u32('A' as u32 + (c as u32 - 0x24b6)).unwrap_or(c)
@@ -427,6 +454,11 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "verificationcode",
         "logincode",
         "authcode",
+        // Key material (proof13): no single covered keyword.
+        "privatekey",
+        "seedphrase",
+        "apikey",
+        "secretkey",
     ];
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
@@ -440,20 +472,35 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // bare years/prices/short versions ("1.2.3") do not hide
     // ordinary notifications.
     let digits: Vec<char> = folded.chars().collect();
+    let is_sep = |c: char| {
+        matches!(
+            c,
+            ' ' | '-'
+                | '.'
+                | '/'
+                | '('
+                | ')'
+                | ':'
+                | '_'
+                | ','
+                | '\u{b7}'
+                | '\u{2022}'
+                | '\u{2013}'
+                | '\u{2014}'
+        )
+    };
     let mut run = 0usize;
     let mut i = 0usize;
     while i < digits.len() {
         if digits[i].is_ascii_digit() {
             run += 1;
             i += 1;
-        } else if matches!(
-            digits[i],
-            ' ' | '-' | '.' | '/' | '(' | ')' | ':' | '_' | ','
-        ) && run > 0
+        } else if is_sep(digits[i])
+            && run > 0
             && digits[i + 1..]
                 .iter()
                 .take(4)
-                .find(|c| !matches!(c, ' ' | '-' | '.' | '/' | '(' | ')' | ':' | '_' | ','))
+                .find(|c| !is_sep(**c))
                 .is_some_and(|c| c.is_ascii_digit())
         {
             i += 1; // separator inside a digit run, e.g. "(123) 456"

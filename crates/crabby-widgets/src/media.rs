@@ -523,20 +523,39 @@ fn prop_string(entries: &[(&str, &Value)], key: &str) -> Option<String> {
     }
 }
 
-fn prop_bool(entries: &[(&str, &Value)], key: &str) -> bool {
-    matches!(prop(entries, key), Some(Value::Bool(true)))
+/// Capability booleans are read from the raw dict, not the
+/// first-wins entries: a duplicate `CanControl=true` must not
+/// hide a later `false` (proof13, mirroring the proof12
+/// variant-path fix). Every occurrence must be `Bool(true)`;
+/// a false or wrong-typed occurrence fails closed. Returns
+/// `None` when the key is absent.
+fn capability_value(value: &Value, key: &str) -> Option<bool> {
+    let Value::Array { items, .. } = unvariant(value) else {
+        return None;
+    };
+    let mut seen = false;
+    for item in items {
+        if let Value::DictEntry(k, val) = item {
+            if matches!(&**k, Value::String(name) if name == key) {
+                seen = true;
+                if !matches!(unvariant(val), Value::Bool(true)) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    seen.then_some(true)
 }
 
-/// CanControl: absent means true (MPRIS default), an explicit
-/// bool is honoured, and a present wrong-typed value
-/// (Int32(0), "false") fails closed instead of reading as
-/// the default.
-fn can_control_prop(entries: &[(&str, &Value)]) -> bool {
-    match prop(entries, "CanControl") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => false,
-    }
+fn prop_bool(value: &Value, key: &str) -> bool {
+    capability_value(value, key) == Some(true)
+}
+
+/// CanControl: absent means true (MPRIS default); any present
+/// occurrence that is not `Bool(true)` fails closed instead
+/// of reading as the default.
+fn can_control_prop(value: &Value) -> bool {
+    capability_value(value, "CanControl") != Some(false)
 }
 
 /// Microseconds from an Int64/UInt64 property, range-checked.
@@ -644,7 +663,7 @@ pub fn session_from_properties(
                 cleaned
             }
         });
-    let can_control = can_control_prop(&props);
+    let can_control = can_control_prop(player_props);
     let session = MediaSession {
         title,
         artist: metadata_artist(&metadata),
@@ -666,11 +685,11 @@ pub fn session_from_properties(
         },
         bus_name: bus_name.to_string(),
         track_id,
-        can_play: can_control && prop_bool(&props, "CanPlay"),
-        can_pause: can_control && prop_bool(&props, "CanPause"),
-        can_go_next: can_control && prop_bool(&props, "CanGoNext"),
-        can_go_previous: can_control && prop_bool(&props, "CanGoPrevious"),
-        can_seek: can_control && prop_bool(&props, "CanSeek"),
+        can_play: can_control && prop_bool(player_props, "CanPlay"),
+        can_pause: can_control && prop_bool(player_props, "CanPause"),
+        can_go_next: can_control && prop_bool(player_props, "CanGoNext"),
+        can_go_previous: can_control && prop_bool(player_props, "CanGoPrevious"),
+        can_seek: can_control && prop_bool(player_props, "CanSeek"),
         can_control,
     };
     session.validate().ok()?;

@@ -48,12 +48,27 @@ impl ControlGate {
     /// gate). `all` = focus+move+state+workspace, never close.
     pub fn parse(spec: &str) -> Result<ControlGate, String> {
         let mut gate = ControlGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        // Canonical tokens only (proof13): case variants,
+        // padding (incl. NBSP), aliases, empty tokens and
+        // duplicates are refused, never repaired into a
+        // capability grant -- `close` above all.
+        let mut seen: Vec<&str> = Vec::new();
+        for token in spec.split(',') {
+            if seen.contains(&token) {
+                return Err(format!(
+                    "duplicate EWMH control capability {token:?} \
+                     (focus|move|state|workspace|close|all)"
+                ));
+            }
+            seen.push(token);
+            match token {
                 "focus" => gate.focus = true,
-                "move" | "move_resize" | "moveresize" => gate.move_resize = true,
+                "move" => gate.move_resize = true,
                 "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
+                "workspace" => gate.workspace = true,
                 "close" => gate.close = true,
                 "all" => {
                     gate.focus = true;

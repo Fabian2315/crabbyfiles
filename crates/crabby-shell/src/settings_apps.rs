@@ -1653,7 +1653,14 @@ pub enum DesktopError {
     MissingExec,
     WrongType(String),
     MalformedLine(usize),
-    InvalidBool { key: String, value: String },
+    InvalidBool {
+        key: String,
+        value: String,
+    },
+    /// A singleton key (or the `[Desktop Entry]` group itself)
+    /// appeared twice; appended duplicates must not un-hide an
+    /// entry or replace its Exec.
+    DuplicateKey(String),
 }
 
 impl fmt::Display for DesktopError {
@@ -1666,6 +1673,9 @@ impl fmt::Display for DesktopError {
             DesktopError::MalformedLine(n) => write!(f, "malformed line {n}"),
             DesktopError::InvalidBool { key, value } => {
                 write!(f, "invalid boolean for {key}: {value:?}")
+            }
+            DesktopError::DuplicateKey(key) => {
+                write!(f, "duplicate desktop entry key: {key}")
             }
         }
     }
@@ -1741,6 +1751,7 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
     let mut entry = DesktopEntry::default();
     let mut in_entry = false;
     let mut saw_group = false;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1748,6 +1759,9 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
         }
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry && saw_group {
+                return Err(DesktopError::DuplicateKey("[Desktop Entry]".into()));
+            }
             saw_group |= in_entry;
             continue;
         }
@@ -1758,6 +1772,13 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
             return Err(DesktopError::MalformedLine(idx + 1));
         };
         let (key, value) = (key.trim(), value.trim());
+        // Refuse duplicate keys outright (never last-wins): an
+        // appended `Hidden=false`/`Exec=evil` must not override
+        // the entry above it. Localized/unknown keys in `extra`
+        // are singletons too.
+        if !seen_keys.insert(key) {
+            return Err(DesktopError::DuplicateKey(key.to_string()));
+        }
         let parse_bool = |entry: &DesktopEntry| -> Result<bool, DesktopError> {
             let _ = entry;
             match value.to_ascii_lowercase().as_str() {

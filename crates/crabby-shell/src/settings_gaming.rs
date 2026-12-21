@@ -1936,13 +1936,19 @@ impl GamingSettings {
     }
 
     /// Parse the text form. Unknown keys and unparseable values are
-    /// ignored (defaults kept); the result is [`Self::normalized`],
+    /// ignored (defaults kept), duplicate scalar keys keep the
+    /// first value; the result is [`Self::normalized`],
     /// so corrupt input can never produce a broken config. Presence
     /// of any `compat=`/`game=` line replaces the preset list.
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut compat: Vec<CompatProfile> = Vec::new();
         let mut games: Vec<GameProfile> = Vec::new();
+        // First value wins per scalar key (matching
+        // settings_accounts): an appended duplicate must not
+        // enable the agent, drop confirmation, or flip a deny
+        // to allow. `compat=`/`game=` are list lines and repeat.
+        let mut seen: Vec<&str> = Vec::new();
         let parse_bool = |v: &str| match v {
             "true" => Some(true),
             "false" => Some(false),
@@ -1957,6 +1963,12 @@ impl GamingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if k != "compat" && k != "game" {
+                if seen.contains(&k) {
+                    continue;
+                }
+                seen.push(k);
+            }
             macro_rules! set_bool {
                 ($field:expr) => {
                     if let Some(x) = parse_bool(v) {

@@ -503,17 +503,22 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     }
     let transfer = get_all("transfer-encoding");
     let lengths = get_all("content-length");
-    let chunked = transfer.iter().any(|v| {
-        v.split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-    });
-    if transfer.iter().any(|v| {
-        v.split(',').any(|t| {
-            !t.trim().eq_ignore_ascii_case("chunked") && !t.trim().eq_ignore_ascii_case("identity")
-        })
-    }) {
+    // Exactly one transfer coding: `chunked, chunked` and
+    // `identity, chunked` are ambiguous framing (proof13).
+    let codings: Vec<&str> = transfer
+        .iter()
+        .flat_map(|v| v.split(',').map(str::trim))
+        .collect();
+    if codings.len() > 1
+        || codings
+            .iter()
+            .any(|t| !t.eq_ignore_ascii_case("chunked") && !t.eq_ignore_ascii_case("identity"))
+    {
         return invalid("unsupported Transfer-Encoding");
     }
+    let chunked = codings
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"));
     if chunked && !lengths.is_empty() {
         // Ambiguous framing is a smuggling vector; refuse.
         return invalid("both Content-Length and chunked encoding");
@@ -604,7 +609,9 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0usize;
     loop {
-        // Chunk-size line, extensions after ';' ignored.
+        // Chunk-size line; extensions after ';' must be
+        // well-formed token[=token] pairs, never ignored
+        // wholesale (a control char hid there, proof13).
         let Some(nl) = bytes[pos..].iter().position(|b| *b == b'\n') else {
             if bytes.len() - pos > 1024 {
                 return Err("chunk-size line too long".into());
@@ -618,10 +625,28 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         let line = std::str::from_utf8(&bytes[pos..pos + nl])
             .map_err(|_| "chunk-size line is not UTF-8".to_string())?
             .trim_end_matches('\r');
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        if size_text.is_empty()
+        let mut segments = line.split(';');
+        let size_text = segments.next().unwrap_or("");
+        let token = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        };
+        let extensions_ok = segments.all(|ext| {
+            let ext = ext.trim_matches([' ', '\t']);
+            match ext.split_once('=') {
+                Some((name, value)) => {
+                    token(name.trim_matches([' ', '\t'])) && token(value.trim_matches([' ', '\t']))
+                }
+                None => token(ext),
+            }
+        });
+        // Canonical hex: no padding, no leading zeros.
+        if !extensions_ok
+            || size_text.is_empty()
             || size_text.len() > 8
             || !size_text.bytes().all(|b| b.is_ascii_hexdigit())
+            || (size_text.len() > 1 && size_text.starts_with('0'))
         {
             return Err("malformed chunk size".into());
         }

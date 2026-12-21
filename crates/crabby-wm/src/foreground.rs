@@ -80,6 +80,11 @@ pub fn normalize_identity(raw: &str) -> Option<String> {
         || trimmed.len() > MAX_IDENTITY_BYTES
         || trimmed == "none"
         || trimmed.chars().any(char::is_control)
+        // Bidi/zero-width/variation-selector spoof characters
+        // (proof13): an identity that only *looks* like an
+        // allowed app, or like the reserved `none` plus an
+        // invisible suffix, is not that identity.
+        || !crate::shell::is_clean_label(trimmed, MAX_IDENTITY_BYTES)
     {
         return None;
     }
@@ -97,7 +102,14 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
         return None;
     }
     let active = snap.active_window.filter(|id| *id != 0)?;
-    let window = snap.windows.iter().find(|w| w.id == active)?;
+    // Duplicate client-list entries for the active id are
+    // ambiguous evidence: first-wins would let a planted twin
+    // claim the foreground identity (proof13).
+    let mut matches = snap.windows.iter().filter(|w| w.id == active);
+    let window = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
     if window.minimized {
         return None;
     }

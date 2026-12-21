@@ -157,7 +157,26 @@ fn is_login_shell(shell: &str) -> bool {
                     | "git-shell"
                     | "scponly"
                     | "rssh"
+                    // env/loader/privilege wrappers (proof13,
+                    // mirroring crabby-login's denylist).
+                    | "env"
+                    | "sudo"
+                    | "sudoedit"
+                    | "doas"
+                    | "pkexec"
+                    | "su"
+                    | "runuser"
+                    | "systemd-run"
+                    | "nsenter"
+                    | "unshare"
+                    | "chroot"
+                    | "capsh"
+                    | "bwrap"
+                    | "ld.so"
             )
+            || component.starts_with("ld-linux")
+            || component.starts_with("ld.so.")
+            || (component.starts_with("ld-") && component.contains(".so"))
         {
             return false;
         }
@@ -627,12 +646,19 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
         if fields.len() < 2 {
             continue;
         }
-        // /proc spelling: plain decimal with optional trailing
-        // dot (`49.`), never signed/scientific (`+70`, `7e1`).
-        let raw = fields[1].trim_end_matches('.');
-        let plain = !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && raw.matches('.').count() <= 1;
+        // /proc spelling: canonical decimal with an optional
+        // single trailing dot (`49.`), never signed/scientific
+        // (`+70`, `7e1`), leading-zero (`0070.`) or multi-dot
+        // (`70...`) forms (proof13).
+        let raw = fields[1];
+        let (whole, frac) = match raw.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (raw, None),
+        };
+        let plain = !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && !(whole.len() > 1 && whole.starts_with('0'))
+            && frac.is_none_or(|f| f.bytes().all(|b| b.is_ascii_digit()));
         if !plain {
             continue;
         }
@@ -721,8 +747,15 @@ pub fn network_status(
     };
     // Missing operstate (truncated listing, read failure) is
     // unknown, not online; present-and-down is offline.
-    match operstates.iter().find(|(name, _)| name == &iface) {
-        Some((_, state)) if matches!(state.trim(), "up" | "unknown") => {}
+    // Conflicting duplicate rows are ambiguous evidence: a
+    // first `up` must not claim online over a later `down`
+    // (proof13).
+    let mut states = operstates
+        .iter()
+        .filter(|(name, _)| name == &iface)
+        .map(|(_, state)| state.trim());
+    match states.next() {
+        Some(state) if matches!(state, "up" | "unknown") && states.all(|s| s == state) => {}
         _ => return offline,
     }
     if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
@@ -1139,7 +1172,11 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
 // ---------- MPRIS media over the session bus ----------
 
 fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
-    for item in items.iter().take(128) {
+    // Scan the whole already-received dict: a raw entry cap
+    // let junk entries crowd known keys (CanControl=false,
+    // title) past it, where absent reads as a default
+    // (proof13, mirroring crabby-widgets media).
+    for item in items {
         if let Value::DictEntry(k, v) = item {
             if let Value::String(name) = k.as_ref() {
                 if name == key {
@@ -1154,15 +1191,31 @@ fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
     None
 }
 
+/// Capability boolean over every occurrence: a duplicate
+/// `CanControl=true` must not hide a later `false`, and a
+/// wrong-typed occurrence fails closed. `None` when absent.
+fn capability_value(items: &[Value], key: &str) -> Option<bool> {
+    let mut seen = false;
+    for item in items {
+        if let Value::DictEntry(k, v) = item {
+            if matches!(k.as_ref(), Value::String(name) if name == key) {
+                seen = true;
+                let value = match v.as_ref() {
+                    Value::Variant { value, .. } => value.as_ref(),
+                    other => other,
+                };
+                if !matches!(value, Value::Bool(true)) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    seen.then_some(true)
+}
+
 fn as_str(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) => Some(sanitize_display_text(s, 160)),
-        _ => None,
-    }
-}
-fn as_bool(v: Option<&Value>) -> Option<bool> {
-    match v {
-        Some(Value::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -1244,12 +1297,8 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
     // Capabilities are granted only when advertised, and
     // CanControl=false (or a wrong-typed CanControl) disables
     // transport entirely; absent defaults true per MPRIS.
-    let can_control = match dict_get(items, "CanControl") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => false,
-    };
-    let cap = |key: &str| can_control && as_bool(dict_get(items, key)).unwrap_or(false);
+    let can_control = capability_value(items, "CanControl") != Some(false);
+    let cap = |key: &str| can_control && capability_value(items, key) == Some(true);
     // PlayPause needs the transition away from the current
     // state: Playing needs CanPause, Paused/Stopped CanPlay.
     let can_play_pause = match state {

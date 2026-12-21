@@ -408,12 +408,20 @@ impl AgentApi {
                 return Err(msg);
             }
         };
-        self.apply_change(
-            now,
-            "set_slider",
-            Change::Slider(s, s.clamp(value)),
-            confirmed,
-        )
+        // Out-of-range values refuse, never clamp-and-apply
+        // (proof13): the caller asked for 250% / -5%, and
+        // silently running 100% / the floor is a different
+        // change than the one confirmed.
+        if value < i32::from(s.floor()) || value > 100 {
+            let msg = format!(
+                "slider {} value {value} out of range {}..=100",
+                s.id(),
+                s.floor()
+            );
+            self.log(now, "set_slider", msg.clone(), false, "");
+            return Err(msg);
+        }
+        self.apply_change(now, "set_slider", Change::Slider(s, value as u8), confirmed)
     }
     pub fn set_muted(&mut self, now: i64, muted: bool, confirmed: bool) -> Result<String, String> {
         self.apply_change(now, "set_muted", Change::Muted(muted), confirmed)

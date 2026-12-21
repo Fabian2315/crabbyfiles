@@ -771,7 +771,14 @@ impl SyncStatus {
         }
         match self.last_sync_unix {
             None => true,
-            Some(t) => now_unix - t > i64::from(interval_min.max(1)) * 60 * 4,
+            // A last-sync stamp in the future (beyond a small
+            // clock-skew allowance) is bogus and must not suppress
+            // the stale warning forever; saturating so a forged
+            // i64::MAX stamp cannot overflow the subtraction.
+            Some(t) => {
+                let age = now_unix.saturating_sub(t);
+                age < -300 || age > i64::from(interval_min.max(1)) * 60 * 4
+            }
         }
     }
 }

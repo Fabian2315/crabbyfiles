@@ -353,6 +353,11 @@ impl TouchpadSettings {
     /// a gesture. The dominant axis wins; diagonals are not a
     /// separate gesture.
     pub fn classify_swipe(fingers: u8, dx: f32, dy: f32, min_distance_px: f32) -> Option<Gesture> {
+        // Non-finite travel/threshold is no gesture: NaN comparisons
+        // are all false, which used to fall through to Swipe*Up.
+        if !dx.is_finite() || !dy.is_finite() || !min_distance_px.is_finite() {
+            return None;
+        }
         if (dx * dx + dy * dy).sqrt() < min_distance_px.max(1.0) {
             return None;
         }
@@ -373,6 +378,9 @@ impl TouchpadSettings {
     /// Pinch scale relative to gesture start (1.0 = unchanged).
     /// A dead zone around 1.0 avoids firing on jitter.
     pub fn classify_pinch(scale: f32) -> Option<Gesture> {
+        if !scale.is_finite() {
+            return None;
+        }
         if scale >= 1.15 {
             Some(Gesture::PinchOut)
         } else if scale <= 0.85 {

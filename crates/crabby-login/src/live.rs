@@ -50,16 +50,31 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 
 // ---------- Desktop Entry Exec -> argv ----------
 
-/// Programs that are never a session themselves but run
-/// another binary under attacker-chosen options/environment:
-/// `env` and the dynamic loader (`ld-linux*.so*`, `ld.so*`,
-/// `ld-*.so*`). Naming one as the session program is
-/// injection around greetd's environment validation.
-fn is_loader_or_env_program(program: &str) -> bool {
+/// Programs that are never a session (or login shell)
+/// themselves but run another binary under attacker-chosen
+/// options/environment/privileges: `env`, the dynamic loader
+/// (`ld-linux*.so*`, `ld.so*`, `ld-*.so*`), and privilege /
+/// namespace wrappers (proof13). Naming one as the session
+/// program is injection around greetd's validation.
+pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
-    base == "env"
-        || base == "ld.so"
-        || base.starts_with("ld-linux")
+    matches!(
+        base,
+        "env"
+            | "sudo"
+            | "sudoedit"
+            | "doas"
+            | "pkexec"
+            | "su"
+            | "runuser"
+            | "systemd-run"
+            | "nsenter"
+            | "unshare"
+            | "chroot"
+            | "capsh"
+            | "bwrap"
+            | "ld.so"
+    ) || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
         || (base.starts_with("ld-") && base.contains(".so"))
 }
@@ -171,7 +186,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     }
     let program = &out[0];
     let program_ok = !program.starts_with('-')
-        && !is_loader_or_env_program(program)
+        && !is_wrapper_program(program)
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
             // Leading empty component = absolute path.
@@ -221,8 +236,8 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     // `env` injects loader/identity variables around
     // greetd's env validation; refused here too, not only
     // in parse_exec_argv.
-    if is_loader_or_env_program(program) || program.starts_with('-') {
-        return Err("session program env/loader is refused".into());
+    if is_wrapper_program(program) || program.starts_with('-') {
+        return Err("session program wrapper/env/loader is refused".into());
     }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a
@@ -288,7 +303,7 @@ fn is_executable_file(path: &Path) -> bool {
         if canonical
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(is_loader_or_env_program)
+            .is_some_and(is_wrapper_program)
         {
             return false;
         }

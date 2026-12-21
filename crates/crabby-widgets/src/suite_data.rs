@@ -136,32 +136,28 @@ pub const MAX_CARD_TITLE_CHARS: usize = 120;
 
 pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
-        if (c.is_control() && !c.is_whitespace())
-            || matches!(
-                c,
-                '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{feff}'
-                    | '\u{2060}'
-            )
-        {
-            continue;
+        if out_chars >= MAX_CARD_TITLE_CHARS {
+            break;
         }
         if c.is_whitespace() {
             if !last_space {
                 out.push(' ');
+                out_chars += 1;
                 last_space = true;
             }
             continue;
         }
-        if out.chars().count() >= MAX_CARD_TITLE_CHARS {
-            break;
+        // Full spoof set (zero-width, bidi, variation
+        // selectors, tags, fillers), shared with media text:
+        // a narrower local list let those through (proof13).
+        if crate::media::is_format_spoof(c) {
+            continue;
         }
         out.push(c);
+        out_chars += 1;
         last_space = false;
     }
     let out = out.trim_end().to_string();
@@ -278,7 +274,19 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
         updated_at: i64,
         title: String,
     }
+    // Canonical decimal only: signed/leading-zero spellings
+    // are a second identity/timestamp, not the writer's form.
+    let canonical = |v: &str| -> Option<u64> {
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut rows: Vec<Row> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -294,12 +302,29 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     "1" => Ok(true),
                     _ => Err(format!("notes store line {}: bad flag", n + 2)),
                 };
+                // Id/notebook/created/updated must be canonical
+                // and the id unique across every note row
+                // (archived/trashed included): a duplicate id
+                // counted twice or hid behind its twin (proof13).
+                let bad = |what: &str| format!("notes store line {}: bad {what}", n + 2);
+                let id = canonical(f[0])
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| bad("id"))?;
+                if !seen_ids.insert(id) {
+                    return Err(bad("duplicate id"));
+                }
+                if f[1] != "-" && canonical(f[1]).is_none() {
+                    return Err(bad("notebook"));
+                }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
                 let trashed = flag(f[4])?;
-                let updated_at: i64 = f[6]
-                    .parse()
-                    .map_err(|_| format!("notes store line {}: bad timestamp", n + 2))?;
+                if canonical(f[5]).is_none() {
+                    return Err(bad("timestamp"));
+                }
+                let updated_at: i64 = canonical(f[6])
+                    .and_then(|v| i64::try_from(v).ok())
+                    .ok_or_else(|| bad("timestamp"))?;
                 if archived || trashed {
                     continue;
                 }
@@ -351,7 +376,7 @@ pub fn parse_clock_alarms(
 ) -> Result<ClockSummary, String> {
     let mut lines = text.lines();
     match lines.next() {
-        Some(h) if h.trim() == "crabby-clock-alarms 1" => {}
+        Some("crabby-clock-alarms 1") => {}
         _ => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
     struct Alarm {
@@ -362,6 +387,7 @@ pub fn parse_clock_alarms(
         enabled: bool,
     }
     let mut alarms: Vec<Alarm> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for (n, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -372,16 +398,39 @@ pub fn parse_clock_alarms(
         if parts.next() != Some("alarm") {
             return Err(bad("record"));
         }
-        let _id: u64 = parts
+        // Canonical id, unique per file; time is exactly the
+        // writer's HH:MM spelling (proof13).
+        let id: u64 = parts
             .next()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| {
+                if v.is_empty()
+                    || !v.bytes().all(|b| b.is_ascii_digit())
+                    || (v.len() > 1 && v.starts_with('0'))
+                {
+                    None
+                } else {
+                    v.parse().ok()
+                }
+            })
             .ok_or_else(|| bad("id"))?;
+        if !seen_ids.insert(id) {
+            return Err(bad("duplicate id"));
+        }
         let (hour, minute) = parts
             .next()
             .and_then(|v| {
-                let (h, m) = v.split_once(':')?;
-                let h: u32 = h.parse().ok()?;
-                let m: u32 = m.parse().ok()?;
+                let b = v.as_bytes();
+                if b.len() != 5
+                    || b[2] != b':'
+                    || !b
+                        .iter()
+                        .enumerate()
+                        .all(|(i, c)| i == 2 || c.is_ascii_digit())
+                {
+                    return None;
+                }
+                let h: u32 = v[..2].parse().ok()?;
+                let m: u32 = v[3..].parse().ok()?;
                 (h <= 23 && m <= 59).then_some((h, m))
             })
             .ok_or_else(|| bad("time"))?;

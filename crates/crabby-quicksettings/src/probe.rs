@@ -129,6 +129,12 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
     {
         return None;
     }
+    // Incoherent status/capacity (proof13): "Full" at 0% is
+    // a broken/forged readout, not a plugged-in full battery
+    // that suppresses low-battery logic.
+    if percent == 0 && status.eq_ignore_ascii_case("Full") {
+        return None;
+    }
     Some(Battery {
         percent,
         charging: status.eq_ignore_ascii_case("Charging"),
@@ -179,7 +185,13 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
     if m == 0 || a > m {
         return None;
     }
-    Some(((a as f64 / m as f64) * 100.0).round() as u8)
+    let pct = ((a as f64 / m as f64) * 100.0).round() as u8;
+    // A lit panel (actual > 0) rounding to 0% is a readout
+    // too coarse to state as a percent, not "off" (proof13).
+    if a > 0 && pct == 0 {
+        return None;
+    }
+    Some(pct)
 }
 
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
@@ -221,7 +233,7 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
         total.parse().ok()?,
         fields[4].parse().ok()?,
     );
-    if total == 0 || running > total || pid == 0 {
+    if total == 0 || running > total || pid == 0 || pid > u64::from(u32::MAX) {
         return None;
     }
     Some((plain(fields[0])?, plain(fields[1])?, plain(fields[2])?))

@@ -1012,10 +1012,11 @@ pub fn execute_and_apply(
     // canonical plan for the change and refuse on mismatch
     // before anything runs.
     if let Some(expected) = state.plan_forced(plan.change.clone()) {
-        if plan.title != expected.title
-            || plan.command != expected.command
-            || plan.steps.first() != expected.steps.first()
-        {
+        // Whole-plan compare (proof13): summary, every step
+        // and the reversible note are confirmation text too;
+        // checking only title/command/first-step let a forged
+        // tail reassure the user while the change ran.
+        if *plan != expected {
             return (
                 BackendOutcome::Failed {
                     argv: Vec::new(),

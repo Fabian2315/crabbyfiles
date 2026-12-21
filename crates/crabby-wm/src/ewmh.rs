@@ -243,6 +243,12 @@ pub fn cardinals(values: &[u64]) -> Vec<u32> {
 /// Floating: we did not tile these windows, the host WM did
 /// whatever it did, and the model must not claim otherwise.
 pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
+    // No EWMH WM answered: the snapshot establishes nothing,
+    // so it must not import windows or grow workspaces
+    // (proof13). The model stays exactly as it was.
+    if !snap.supported {
+        return;
+    }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;

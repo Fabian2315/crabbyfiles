@@ -6,7 +6,7 @@
 //! input size and every count field are capped, all arithmetic is
 //! checked or saturating, and malformed input (bad magic, truncated
 //! blocks, absurd counts, out-of-range type or abbreviation indices,
-//! non-increasing transitions, invalid UTF-8 abbreviations) is a
+//! non-increasing transitions, empty/control/spoof abbreviations) is a
 //! named `Err`, never a panic. [`TzDatabase::load`] reads only a
 //! regular file — symlink, FIFO, device, and directory are refused,
 //! mirroring the bounded reads in
@@ -479,6 +479,28 @@ impl Block {
             let abbrev = std::str::from_utf8(&tail[..nul])
                 .map_err(|_| "tzfile abbreviation is not valid UTF-8".to_string())?
                 .to_string();
+            // Abbreviations are rendered next to clock times: an
+            // empty one, or one carrying control/bidi/format
+            // spoof characters, is malformed, never displayed.
+            if abbrev.is_empty()
+                || abbrev.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\u{200b}'..='\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2060}'..='\u{206f}'
+                                | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{061c}'
+                                | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        )
+                })
+            {
+                return Err(
+                    "tzfile abbreviation is empty or carries control/spoof characters".to_string(),
+                );
+            }
             types.push(TtInfo {
                 offset,
                 is_dst,

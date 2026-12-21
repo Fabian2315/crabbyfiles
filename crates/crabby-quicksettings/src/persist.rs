@@ -249,7 +249,10 @@ pub fn deserialize_with_tray_pins(
             ));
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        // ASCII-space separators only (proof13): NBSP and
+        // other Unicode whitespace are field content, not
+        // separators this writer ever produced.
+        let parts: Vec<&str> = line.split(' ').filter(|p| !p.is_empty()).collect();
         // Exact field counts: a record with trailing fields
         // is malformed and does not apply (proof12; it used
         // to apply with a note).
@@ -273,8 +276,12 @@ pub fn deserialize_with_tray_pins(
                     }
                 }
                 if parts.len() != 2 {
-                    repairs.push(format!(
-                        "line {}: extra fields after store header ignored",
+                    // Exact header (proof13): trailing junk
+                    // means this is not a store the writer
+                    // produced; refuse whole rather than
+                    // applying the records after it.
+                    return Err(format!(
+                        "malformed quick-settings store header on line {}",
                         lineno + 1
                     ));
                 }
@@ -1122,7 +1129,7 @@ mod proof12_tests {
 
     #[test]
     fn proof12_store_exact_records_no_alias_clamp_trailing() {
-        let (state, _) = deserialize("crabby-quicksettings 1 junk\ntoggle bluetooth true extra\nslider volume +250 junk\nmuted 1\n").unwrap();
+        let (state, _) = deserialize("crabby-quicksettings 1\ntoggle bluetooth true extra\nslider volume +250 junk\nmuted 1\n").unwrap();
         assert!(
             !state.get(crate::model::Toggle::Bluetooth),
             "alias/trailing toggle applied"
