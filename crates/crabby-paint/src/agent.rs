@@ -261,8 +261,16 @@ impl AgentApi {
 
     /// Entries dropped from the head of the bounded audit
     /// trail, so hosts can tell the trail is incomplete.
+    /// Read-gated like [`AgentApi::audit`] (proof round
+    /// 12): the count alone reveals how much audited
+    /// activity happened, so a caller without `can_read`
+    /// sees 0.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     fn require_consistent(&self) -> Result<(), String> {
@@ -466,6 +474,15 @@ impl AgentApi {
         }
         if palette.len() < 2 {
             return Err("contrast audit needs at least two colours".into());
+        }
+        // Over the audit cap the report would describe
+        // only a prefix palette while reading as a
+        // complete audit (proof round 12): refuse.
+        if palette.len() > access::MAX_AUDIT_COLORS {
+            return Err(format!(
+                "contrast audit palette exceeds {} colours",
+                access::MAX_AUDIT_COLORS
+            ));
         }
         Ok(access::audit_palette_contrast(palette))
     }
@@ -1383,6 +1400,20 @@ impl AgentApi {
             ActionInfo {
                 name: "forensic_report",
                 description: "Image-forensics audit summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "audit",
+                description: "Audit trail entries (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "audit_dropped",
+                description: "Count of audit entries dropped past the trail cap (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),

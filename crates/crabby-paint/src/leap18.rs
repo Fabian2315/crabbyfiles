@@ -1243,17 +1243,31 @@ pub fn double_quantization_score(canvas: &Canvas) -> Option<f32> {
     // Comb strength: mean absolute second difference of the
     // log-histogram, normalised. A smooth (single-quantisation
     // or never-quantised) histogram scores low.
+    // The zero bin (index 32) is excluded (proof round
+    // 12): a flat canvas puts every AC coefficient there,
+    // and its log-histogram second difference scored
+    // maximum suspicion for the least suspicious image
+    // possible. Too few occupied non-zero bins is no
+    // evidence (score 0), not a comb.
+    let occupied = hist
+        .iter()
+        .enumerate()
+        .filter(|(i, &c)| *i != 32 && c > 0)
+        .count();
+    if occupied < 8 {
+        return Some(0.0);
+    }
     let logs: Vec<f64> = hist.iter().map(|&c| (c as f64 + 1.0).ln()).collect();
     let mut acc = 0f64;
     let mut n = 0usize;
     for i in 1..64 {
-        if hist[i] > 0 {
+        if i != 32 && hist[i] > 0 {
             acc += (logs[i - 1] - 2.0 * logs[i] + logs[i + 1]).abs();
             n += 1;
         }
     }
     if n == 0 {
-        return None;
+        return Some(0.0);
     }
     Some(((acc / n as f64) / 1.5).clamp(0.0, 1.0) as f32)
 }
@@ -1290,11 +1304,7 @@ pub fn forensic_report(canvas: &Canvas) -> Option<ForensicReport> {
     let (_, ela_mean) = error_level_canvas(canvas, 90, 1.0)?;
     let pairs = copy_move_detect(canvas, 16, 8, 25.0)?;
     let dq = double_quantization_score(canvas)?;
-    let suspicion = (0.30 * noise.outlier_fraction.clamp(0.0, 1.0)
-        + 0.20 * ((blockiness.ratio - 1.0) / 1.5).clamp(0.0, 1.0)
-        + 0.25 * (pairs.len() as f32 / 8.0).clamp(0.0, 1.0)
-        + 0.25 * dq)
-        .clamp(0.0, 1.0);
+    let suspicion = suspicion_from(noise.outlier_fraction, blockiness.ratio, pairs.len(), dq);
     Some(ForensicReport {
         noise_outlier_fraction: noise.outlier_fraction,
         noise_max_abs_z: noise.max_abs_z,
@@ -1306,8 +1316,24 @@ pub fn forensic_report(canvas: &Canvas) -> Option<ForensicReport> {
     })
 }
 
+fn suspicion_from(
+    noise_outlier_fraction: f32,
+    blockiness_ratio: f32,
+    copy_move_pairs: usize,
+    double_quant_score: f32,
+) -> f32 {
+    (0.30 * noise_outlier_fraction.clamp(0.0, 1.0)
+        + 0.20 * ((blockiness_ratio - 1.0) / 1.5).clamp(0.0, 1.0)
+        + 0.25 * (copy_move_pairs as f32 / 8.0).clamp(0.0, 1.0)
+        + 0.25 * double_quant_score.clamp(0.0, 1.0))
+    .clamp(0.0, 1.0)
+}
+
 /// Validate a (possibly forged) [`ForensicReport`] and return
-/// its suspicion if every field is in range.
+/// its suspicion if every field is in range and the stored
+/// suspicion is the value its own signals produce (proof
+/// round 12: the derived score was trusted, so zero
+/// signals with suspicion 1.0 validated).
 pub fn forensic_suspicion(report: &ForensicReport) -> Option<f32> {
     let ok = report.noise_outlier_fraction.is_finite()
         && (0.0..=1.0).contains(&report.noise_outlier_fraction)
@@ -1319,7 +1345,15 @@ pub fn forensic_suspicion(report: &ForensicReport) -> Option<f32> {
         && report.error_level_mean >= 0.0
         && report.copy_move_pairs <= MAX_COPY_MOVE_PAIRS
         && (0.0..=1.0).contains(&report.double_quant_score)
-        && (0.0..=1.0).contains(&report.suspicion);
+        && (0.0..=1.0).contains(&report.suspicion)
+        && (suspicion_from(
+            report.noise_outlier_fraction,
+            report.blockiness_ratio,
+            report.copy_move_pairs,
+            report.double_quant_score,
+        ) - report.suspicion)
+            .abs()
+            <= 1.0e-6;
     ok.then_some(report.suspicion)
 }
 

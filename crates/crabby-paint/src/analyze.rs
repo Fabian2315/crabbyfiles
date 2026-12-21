@@ -35,6 +35,7 @@
 //! parameters clamped/sanitised, allocations bounded by
 //! the canvas caps, no panics, deterministic (no RNG).
 
+use crate::canonical::is_format_control;
 use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
@@ -888,12 +889,27 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
         if w == 0 || h == 0 || w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
             error = Some(format!("input size {w}x{h} is outside the canvas cap"));
         }
-        let mut ext = input
-            .name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_alphanumeric()))
-            .unwrap_or_else(|| "png".to_string());
+        // An extension that is present but invalid (spaces,
+        // over-long, trailing dot, format chars) is a
+        // per-item error, not a silent relabel to .png
+        // (proof round 12); only a name with no extension
+        // at all takes the png default. A leading-dot
+        // hidden name (".png") has no extension.
+        let base = input.name.rsplit(['/', '\\']).next().unwrap_or(&input.name);
+        let mut ext = match base.rsplit_once('.') {
+            Some((stem, e)) if !stem.is_empty() => {
+                let lower = e.to_ascii_lowercase();
+                if e.is_empty() || e.len() > 8 || !e.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    if error.is_none() {
+                        error = Some(format!("bad input extension in {:?}", input.name));
+                    }
+                    "png".to_string()
+                } else {
+                    lower
+                }
+            }
+            _ => "png".to_string(),
+        };
         for op in ops {
             if error.is_some() {
                 break;
@@ -960,9 +976,10 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
         // filesystems cannot hold `A.png` and `a.png`, and
         // Windows strips trailing dots/spaces. Reserved
         // device names are not plain files either.
-        let collision_key = output_name
-            .trim_end_matches(['.', ' '])
-            .to_ascii_lowercase();
+        // Unicode case folding, not ASCII-only: Ä.png and
+        // ä.png collide on case-insensitive filesystems
+        // too (proof round 12).
+        let collision_key = output_name.trim_end_matches(['.', ' ']).to_lowercase();
         let stem = output_name
             .split('.')
             .next()
@@ -1056,7 +1073,22 @@ fn render_template(
         out.push_str(&suffix);
     }
     // No path separators in output names, ever.
-    Ok(out.replace(['/', '\\'], "_"))
+    let out = out.replace(['/', '\\'], "_");
+    // Template literal text is caller-controlled: control
+    // or format characters, a dot/space-only stem, or a
+    // name past the 255-byte filesystem limit must be a
+    // per-item error, not a planned ok (proof round 12).
+    if out.chars().any(|c| c.is_control() || is_format_control(c)) {
+        return Err("template output contains control/format characters".into());
+    }
+    if out.len() > 255 {
+        return Err("template output exceeds 255 bytes".into());
+    }
+    let stem = out.split('.').next().unwrap_or("");
+    if stem.trim_matches(['.', ' ']).is_empty() {
+        return Err("template output has no file stem".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

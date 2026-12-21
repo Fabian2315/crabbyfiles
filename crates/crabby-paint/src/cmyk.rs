@@ -268,24 +268,34 @@ pub fn separate(canvas: &Canvas, gcr: f32, max_total_ink: f32) -> Option<Separat
     })
 }
 
+/// A plate pixel is an opaque grey (value = ink/channel
+/// x 255), as [`separate`]/[`split_channels`] emit. A
+/// forged non-grey or non-opaque plate must refuse, not
+/// be read by its blue channel alone (proof round 12).
+fn plate_ok(canvas: &Canvas) -> bool {
+    usable(canvas)
+        && canvas.pixels.iter().all(|&px| {
+            px >> 24 == 0xff
+                && (px >> 16) & 0xff == (px >> 8) & 0xff
+                && (px >> 8) & 0xff == px & 0xff
+        })
+}
+
 /// Recombine plates into an RGB proof (inverse of
 /// [`separate`] up to quantisation/ink limiting). All four
-/// plates must share dimensions.
+/// plates must share dimensions and be opaque greys.
 pub fn proof(sep: &Separations) -> Option<Canvas> {
     let (w, h) = (sep.c.width, sep.c.height);
-    if !usable(&sep.c)
+    if !plate_ok(&sep.c)
         || [(&sep.m), (&sep.y), (&sep.k)]
             .iter()
-            .any(|p| p.width != w || p.height != h || !usable(p))
+            .any(|p| p.width != w || p.height != h || !plate_ok(p))
     {
         return None;
     }
     let mut out = plate(&sep.c);
     for i in 0..out.pixels.len() {
-        let ink = |c: &Canvas| {
-            let px = c.pixels[i];
-            (px & 0xff) as f32 / 255.0 * (px >> 24) as f32 / 255.0
-        };
+        let ink = |c: &Canvas| (c.pixels[i] & 0xff) as f32 / 255.0;
         out.pixels[i] = cmyk_to_argb(Cmyk {
             c: ink(&sep.c),
             m: ink(&sep.m),
@@ -338,7 +348,7 @@ pub fn merge_channels(plates: &[Canvas; 4]) -> Option<Canvas> {
     let (w, h) = (plates[0].width, plates[0].height);
     if plates
         .iter()
-        .any(|p| p.width != w || p.height != h || !usable(p))
+        .any(|p| p.width != w || p.height != h || !plate_ok(p))
     {
         return None;
     }
