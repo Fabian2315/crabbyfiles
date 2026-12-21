@@ -2049,6 +2049,23 @@ impl AgentApi {
                 program_basename(program)
             ));
         };
+        // Re-validate the resolved path: a symlink named
+        // `helper` pointing at a shell passes the name check
+        // above and canonicalises to the shell here. The
+        // denylist must judge what will actually spawn.
+        if let Err(e) = validate_argv(&spawn_program, args) {
+            self.log(
+                now,
+                "run_argv",
+                format!(
+                    "refused resolved program {}: {e}",
+                    program_basename(&spawn_program)
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         // The session kind is only the tab's profile label; the
         // spawned program is exactly the resolved `program`
         // plus `args`. On Unix a bare name is pinned to the

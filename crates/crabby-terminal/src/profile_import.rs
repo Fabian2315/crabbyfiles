@@ -616,6 +616,10 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut cwd: Option<String> = None;
+    let mut seen_program = false;
+    let mut seen_args = false;
+    let mut seen_cwd = false;
+    let mut duplicate = false;
     let mut lines = toml.lines().peekable();
     while let Some(raw) = lines.next() {
         // Join a multi-line array value (`args = [` ... `]`).
@@ -644,21 +648,64 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
-        match (section.as_str(), key) {
-            ("shell", "program") | ("terminal.shell", "program") => program = toml_string(value),
-            ("shell", "args") | ("terminal.shell", "args") => args = toml_string_array(value),
-            ("", "shell.program") | ("", "terminal.shell.program") => program = toml_string(value),
-            ("", "shell.args") | ("", "terminal.shell.args") => args = toml_string_array(value),
-            ("", "working_directory") | ("general", "working_directory") => {
-                cwd = toml_string(value)
+        // Duplicate keys are a TOML error, not last-wins: an
+        // invalid duplicate must not erase a valid program,
+        // nor a valid one launder an invalid first line.
+        let slot = match (section.as_str(), key) {
+            ("shell", "program") | ("terminal.shell", "program") => Some("program"),
+            ("shell", "args") | ("terminal.shell", "args") => Some("args"),
+            ("", "shell.program") | ("", "terminal.shell.program") => Some("program"),
+            ("", "shell.args") | ("", "terminal.shell.args") => Some("args"),
+            ("", "working_directory") | ("general", "working_directory") => Some("cwd"),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            let seen = match slot {
+                "program" => &mut seen_program,
+                "args" => &mut seen_args,
+                _ => &mut seen_cwd,
+            };
+            if *seen {
+                duplicate = true;
+                report.skipped.push(format!(
+                    "alacritty: duplicate {slot} key; refusing to import"
+                ));
+                program = None;
+                continue;
             }
+            *seen = true;
+            match slot {
+                "program" => program = toml_string(value),
+                "args" => match toml_string_array(value) {
+                    Some(parsed) => args = parsed,
+                    None => report
+                        .skipped
+                        .push("alacritty: shell args is not a string array".to_string()),
+                },
+                _ => cwd = toml_string(value),
+            }
+            continue;
+        }
+        match (section.as_str(), key) {
             ("", "shell") | ("", "terminal.shell") | ("terminal", "shell") => {
                 // Inline table: shell = { program = "pwsh", args = ["-l"] }
+                if seen_program || seen_args {
+                    duplicate = true;
+                    report
+                        .skipped
+                        .push("alacritty: duplicate shell key; refusing to import".to_string());
+                    program = None;
+                    continue;
+                }
+                seen_program = true;
+                seen_args = true;
                 if let Some(p) = inline_value(value, "program") {
                     program = toml_string(&p);
                 }
                 if let Some(a) = inline_value(value, "args") {
-                    args = toml_string_array(&a);
+                    if let Some(parsed) = toml_string_array(&a) {
+                        args = parsed;
+                    }
                 }
             }
             _ => {}
@@ -675,9 +722,10 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 source: "alacritty",
             });
         }
-        None => report
+        None if !duplicate => report
             .skipped
             .push("alacritty: no [shell] program configured (login shell)".to_string()),
+        None => {}
     }
     validate_report(report)
 }
@@ -723,29 +771,59 @@ fn toml_string(value: &str) -> Option<String> {
     None
 }
 
-fn toml_string_array(value: &str) -> Vec<String> {
+fn toml_string_array(value: &str) -> Option<Vec<String>> {
     let v = value.trim();
-    let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
+    // Find the closing bracket outside strings; only a comment
+    // may follow it (`args = ["-l"] # login` used to import
+    // with the args silently emptied).
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut close = None;
+    for (at, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ']' => {
+                    close = Some(at);
+                    break;
+                }
+                _ => {}
+            },
+        }
+    }
+    let close = close?;
+    let tail = v[close + 1..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return None;
+    }
+    let inner = v.strip_prefix('[').map(|s| &s[..close - 1])?;
     // Split on commas outside quotes (args rarely contain commas).
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for c in inner.chars() {
         match c {
-            '"' if !escaped => {
-                in_str = !in_str;
+            '"' | '\'' if !escaped && quote.is_none_or(|q| q == c) => {
+                quote = if quote.is_some() { None } else { Some(c) };
                 cur.push(c);
             }
-            '\\' if in_str => {
+            '\\' if quote == Some('"') => {
                 escaped = !escaped;
                 cur.push(c);
             }
-            ',' if !in_str => {
-                if let Some(s) = toml_string(&cur) {
-                    out.push(s);
+            ',' if quote.is_none() => {
+                if !cur.trim().is_empty() {
+                    out.push(toml_string(&cur)?);
                 }
                 cur.clear();
             }
@@ -755,10 +833,10 @@ fn toml_string_array(value: &str) -> Vec<String> {
             }
         }
     }
-    if let Some(s) = toml_string(&cur) {
-        out.push(s);
+    if !cur.trim().is_empty() {
+        out.push(toml_string(&cur)?);
     }
-    out
+    Some(out)
 }
 
 /// Value of `key` in an inline table `{ k = v, … }`, matched
@@ -937,9 +1015,13 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
             }
             let path = match entry.get("path") {
                 Some(Json::Str(p)) => Some(p.clone()),
-                Some(Json::Arr(candidates)) => candidates
-                    .iter()
-                    .find_map(|c| c.as_str().map(|s| s.to_string())),
+                // First *usable* candidate: an empty first entry
+                // must not block a later real path.
+                Some(Json::Arr(candidates)) => candidates.iter().find_map(|c| {
+                    c.as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                }),
                 _ => None,
             };
             let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
@@ -955,11 +1037,26 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
                 continue;
             };
             let mut command = vec![path];
-            if let Some(args) = entry.get("args").and_then(|v| v.as_arr()) {
-                command.extend(
-                    args.iter()
-                        .filter_map(|a| a.as_str().map(|s| s.to_string())),
-                );
+            match entry.get("args") {
+                None => {}
+                Some(Json::Arr(args)) => {
+                    // A non-string arg means the written command
+                    // is not the imported one: refuse, don't drop.
+                    if args.iter().any(|a| a.as_str().is_none()) {
+                        report.skipped.push(format!(
+                            "{}: args contains a non-string entry",
+                            note_safe(name)
+                        ));
+                        continue;
+                    }
+                    command.extend(args.iter().filter_map(|a| a.as_str().map(str::to_string)));
+                }
+                Some(_) => {
+                    report
+                        .skipped
+                        .push(format!("{}: args is not an array", note_safe(name)));
+                    continue;
+                }
             }
             report.profiles.push(ImportedProfile {
                 name: name.clone(),

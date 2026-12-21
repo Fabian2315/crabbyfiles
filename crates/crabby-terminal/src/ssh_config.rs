@@ -251,6 +251,22 @@ fn split_option(line: &str) -> Option<(String, String)> {
     Some((keyword, value))
 }
 
+/// Untrusted config text quoted in a warning/error: controls
+/// and spoof-format stripped, length capped. Warnings reach
+/// the UI/log; a hostile keyword must not carry ESC/bidi
+/// into them (proof round 10).
+fn note_safe(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(48)
+        .collect();
+    if text.chars().count() > 48 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// Parse config text into blocks. Never fails wholesale:
 /// problems land in `errors`/`warnings` with line numbers
 /// and parsing continues, because a preview tool that
@@ -296,7 +312,8 @@ pub fn parse(text: &str) -> ParseReport {
             report.errors.push(ParseIssue {
                 line: lineno,
                 message: format!(
-                    "value for '{keyword}' exceeds {MAX_VALUE_CHARS} chars; line skipped"
+                    "value for '{}' exceeds {MAX_VALUE_CHARS} chars; line skipped",
+                    note_safe(&keyword)
                 ),
             });
             continue;
@@ -382,14 +399,15 @@ pub fn parse(text: &str) -> ParseReport {
                     report.warnings.push(ParseIssue {
                         line: lineno,
                         message: format!(
-                            "unknown keyword '{keyword}' (ssh may ignore or reject it)"
+                            "unknown keyword '{}' (ssh may ignore or reject it)",
+                            note_safe(&keyword)
                         ),
                     });
                 }
                 if value.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
-                        message: format!("keyword '{keyword}' with no value"),
+                        message: format!("keyword '{}' with no value", note_safe(&keyword)),
                     });
                     continue;
                 }
@@ -471,12 +489,13 @@ pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
 /// order, de-duplicated — the completion/favourites list.
 pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for block in &config.blocks {
         if let BlockKind::Host(patterns) = &block.kind {
             for pattern in patterns {
                 if !pattern.starts_with('!')
                     && !pattern.contains(['*', '?'])
-                    && !out.contains(pattern)
+                    && seen.insert(pattern.as_str())
                 {
                     out.push(pattern.clone());
                 }
@@ -565,8 +584,23 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
             if parts.len() != 2 {
                 return None;
             }
-            // Unix-socket forms contain a path separator.
-            if parts[0].contains('/') || parts[1].contains('/') {
+            // Unix-socket forms: each side must independently
+            // be an absolute (or ~/) socket path or a valid
+            // port form. A stray '/' in a hostname is not a
+            // socket forward (proof round 10).
+            let is_socket = |side: &str| {
+                (side.starts_with('/') || side.starts_with("~/"))
+                    && side.len() <= 512
+                    && !side.chars().any(|c| c.is_control())
+            };
+            if is_socket(parts[0]) || is_socket(parts[1]) {
+                let listen_ok = is_socket(parts[0]) || split_bind_port(parts[0]).is_some();
+                let dest_ok = is_socket(parts[1])
+                    || split_bind_port(parts[1])
+                        .is_some_and(|(host, port)| !host.is_empty() && port != 0);
+                if !listen_ok || !dest_ok {
+                    return None;
+                }
                 return Some(Forward {
                     kind,
                     bind: String::new(),
@@ -575,6 +609,9 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
                     dest_port: 0,
                     socket_path: format!("{} -> {}", parts[0], parts[1]),
                 });
+            }
+            if parts[0].contains('/') || parts[1].contains('/') {
+                return None;
             }
             let (bind, listen_port) = split_bind_port(parts[0])?;
             let (dest_host, dest_port) = split_bind_port(parts[1])?;
@@ -689,7 +726,8 @@ fn match_criteria(
             }
             other => {
                 warnings.push(format!(
-                    "unknown Match criterion '{other}'; block treated as non-matching"
+                    "unknown Match criterion '{}'; block treated as non-matching",
+                    note_safe(other)
                 ));
                 return false;
             }
@@ -734,7 +772,8 @@ pub fn expand_tokens(
             Some('l') => out.push_str(&ctx.local_host),
             Some(other) => {
                 notes.push(format!(
-                    "token %{other} needs host state the planner does not have; left literal"
+                    "token %{} needs host state the planner does not have; left literal",
+                    note_safe(&other.to_string())
                 ));
                 out.push('%');
                 out.push(other);
@@ -787,7 +826,9 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                     Some(p) => eff.port = p,
                     None => eff.warnings.push(format!(
                         "line {}: invalid Port '{}'; keeping {}",
-                        option.line, option.value, eff.port
+                        option.line,
+                        note_safe(&option.value),
+                        eff.port
                     )),
                 },
                 "identityfile" => {
@@ -813,7 +854,8 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                             .push(format!("forward cap ({MAX_FORWARDS}) reached")),
                         None => eff.warnings.push(format!(
                             "line {}: malformed {key} '{}'",
-                            option.line, option.value
+                            option.line,
+                            note_safe(&option.value)
                         )),
                     }
                 }
@@ -838,9 +880,27 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                 }
                 "forwardagent" => eff.forward_agent = Some(option.value.to_ascii_lowercase()),
                 _ => {
-                    eff.extras
-                        .entry(key.to_string())
-                        .or_insert_with(|| option.value.clone());
+                    if is_cumulative(key) {
+                        // SendEnv/SetEnv accumulate across every
+                        // occurrence (ssh_config(5)); first-wins
+                        // here silently dropped later lines.
+                        let entry = eff.extras.entry(key.to_string()).or_default();
+                        if entry.len() + option.value.len() + 1 <= 8192 {
+                            if !entry.is_empty() {
+                                entry.push(' ');
+                            }
+                            entry.push_str(&option.value);
+                        } else {
+                            eff.warnings.push(format!(
+                                "line {}: cumulative {key} value cap reached; line dropped",
+                                option.line
+                            ));
+                        }
+                    } else {
+                        eff.extras
+                            .entry(key.to_string())
+                            .or_insert_with(|| option.value.clone());
+                    }
                 }
             }
         }
@@ -1129,10 +1189,13 @@ pub fn plan_connection(
             return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
         }
         let Some((user, host, port)) = parse_jump_element(&element) else {
-            return Err(format!("malformed ProxyJump element '{element}'"));
+            return Err(format!(
+                "malformed ProxyJump element '{}'",
+                note_safe(&element)
+            ));
         };
         if chain.iter().any(|seen| seen == &host) {
-            return Err(format!("ProxyJump cycle through '{host}'"));
+            return Err(format!("ProxyJump cycle through '{}'", note_safe(&host)));
         }
         chain.push(host.clone());
         let hop_eff = resolve(config, &host, ctx);
@@ -1146,12 +1209,42 @@ pub fn plan_connection(
             nested.extend(pending);
             pending = nested;
         }
-        hops.push(JumpHop {
+        let hop = JumpHop {
             alias: host,
             user: user.unwrap_or(hop_eff.user),
             hostname: hop_eff.hostname,
             port: port.unwrap_or(hop_eff.port),
+        };
+        // The -J list is comma-separated [user@]host[:port]:
+        // a resolved user/hostname carrying ',', '@', a lone
+        // ':' (port spoof) or whitespace would make ssh dial
+        // hops this plan never lists (proof round 10).
+        let bad_user = hop.user.chars().any(|c| {
+            matches!(c, ',' | '@' | ':')
+                || c.is_whitespace()
+                || c.is_control()
+                || crate::proof3::is_spoof_format(c)
         });
+        let host_body = hop
+            .hostname
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&hop.hostname);
+        let bad_host = hop.hostname.is_empty()
+            || hop.hostname.chars().any(|c| {
+                matches!(c, ',' | '@')
+                    || c.is_whitespace()
+                    || c.is_control()
+                    || crate::proof3::is_spoof_format(c)
+            })
+            || host_body.matches(':').count() == 1;
+        if bad_user || bad_host {
+            return Err(format!(
+                "jump host '{}' resolves to a user/hostname that cannot be written safely in a ProxyJump list",
+                note_safe(&hop.alias)
+            ));
+        }
+        hops.push(hop);
     }
     let risks = audit(&target);
     let mut argv: Vec<String> = vec!["ssh".into()];
@@ -1159,10 +1252,22 @@ pub fn plan_connection(
         let jump = hops
             .iter()
             .map(|h| {
-                if h.port == 22 {
-                    format!("{}@{}", h.user, h.hostname)
+                let user = if h.user.is_empty() {
+                    String::new()
                 } else {
-                    format!("{}@{}:{}", h.user, h.hostname, h.port)
+                    format!("{}@", h.user)
+                };
+                // Bracket a bare IPv6 hostname so the port
+                // suffix (or its absence) stays unambiguous.
+                let host = if h.hostname.contains(':') && !h.hostname.starts_with('[') {
+                    format!("[{}]", h.hostname)
+                } else {
+                    h.hostname.clone()
+                };
+                if h.port == 22 {
+                    format!("{user}{host}")
+                } else {
+                    format!("{user}{host}:{}", h.port)
                 }
             })
             .collect::<Vec<_>>()

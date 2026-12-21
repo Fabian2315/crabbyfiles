@@ -266,6 +266,10 @@ impl Default for Osc52Policy {
 /// Why a request needs the user's say-so, or was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Osc52Reason {
+    /// Forged request: no selection, or a numbered selection
+    /// outside 0..=7 (which `Selection::code` would clamp to a
+    /// different cut buffer than the one named).
+    InvalidSelection,
     WritesDisabled,
     QueriesDisabled,
     OtherSelection,
@@ -281,6 +285,7 @@ pub enum Osc52Reason {
 impl Osc52Reason {
     pub fn label(self) -> &'static str {
         match self {
+            Osc52Reason::InvalidSelection => "clipboard request names no valid selection",
             Osc52Reason::WritesDisabled => "clipboard writes from programs are disabled",
             Osc52Reason::QueriesDisabled => "clipboard reads by programs are disabled",
             Osc52Reason::OtherSelection => "program targeted a non-clipboard selection",
@@ -311,6 +316,14 @@ pub enum Osc52Decision {
 /// Evaluate a parsed request against policy. `focused` says
 /// whether the emitting pane currently has input focus.
 pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> Osc52Decision {
+    if request.selections.is_empty()
+        || request
+            .selections
+            .iter()
+            .any(|s| matches!(s, Selection::Numbered(n) if *n > 7))
+    {
+        return Osc52Decision::Deny(Osc52Reason::InvalidSelection);
+    }
     if !policy.allow_other_selections
         && request
             .selections
@@ -328,10 +341,15 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
             }
         }
         Osc52Kind::Clear => {
-            if policy.allow_write {
-                Osc52Decision::Allow(None)
-            } else {
+            if !policy.allow_write {
                 Osc52Decision::Deny(Osc52Reason::WritesDisabled)
+            } else if !focused && policy.confirm_unfocused_write {
+                // Clearing is as destructive as setting: an
+                // unfocused pane must not silently wipe the
+                // clipboard either (proof round 10).
+                Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
+            } else {
+                Osc52Decision::Allow(None)
             }
         }
         Osc52Kind::Set(bytes) => {
@@ -349,10 +367,11 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
             // Clipboard text may contain tab/newline/CR; anything
             // else control-shaped (ESC above all) would let a
             // paste inject terminal sequences into another app.
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-            {
+            if text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                    || crate::proof3::is_spoof_format(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+            }) {
                 return Osc52Decision::Deny(Osc52Reason::ControlCharacters);
             }
             let text = text.to_string();

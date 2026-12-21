@@ -1381,7 +1381,8 @@ mod tests {
         // DECSCUSR is CSI Ps SP q; plain q is not.
         assert_eq!(classify_csi(b"5", b" ", b'q'), SequenceKind::Cursor);
         assert_eq!(classify_csi(b"", b"", b's'), SequenceKind::Edit);
-        assert_eq!(classify_csi(b">1", b"", b'u'), SequenceKind::Edit);
+        // Kitty keyboard push is mode state, not a benign edit.
+        assert_eq!(classify_csi(b">1", b"", b'u'), SequenceKind::Mode);
         let (events, stats) = feed_all(&[b"\x1b[$p\x1b[?25m"]);
         assert_eq!(stats.sensitive, 1, "{events:?}");
         assert_eq!(events[0].risk(), Risk::Sensitive);

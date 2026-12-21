@@ -642,7 +642,24 @@ pub fn validate_binding(binding: Binding) -> Result<(), String> {
     // parser produces: F0/F25 and control/format character
     // keys have labels that do not parse back and no key
     // event can ever match them.
+    if let Action::JumpTab(n) = binding.action {
+        if !(1..=9).contains(&n) {
+            return Err(format!("jump-tab-{n} is outside jump-tab-1..=jump-tab-9"));
+        }
+    }
     match binding.chord.key {
+        // Character keys are stored lowercase; an uppercase
+        // char's label parses back to a different chord, so
+        // the binding could never fire.
+        Key::Char(c)
+            if c.is_alphabetic()
+                && c.to_lowercase().count() == 1
+                && c.to_lowercase().next() != Some(c) =>
+        {
+            return Err(format!(
+                "character key '{c}' is not in canonical lowercase form"
+            ));
+        }
         Key::F(n) if !(1..=24).contains(&n) => {
             return Err(format!("function key F{n} is outside F1..=F24"));
         }
@@ -770,7 +787,16 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
             continue;
         };
         let chord_text = chord_text.trim();
-        if chord_text.eq_ignore_ascii_case("none") || chord_text.is_empty() {
+        if chord_text.is_empty() {
+            // A truncated line is not an unbind: only the
+            // explicit `none` removes a default chord.
+            parsed.errors.push(format!(
+                "line {}: expected 'action = chord' (or 'action = none' to unbind)",
+                lineno + 1
+            ));
+            continue;
+        }
+        if chord_text.eq_ignore_ascii_case("none") {
             unbound.push(action);
             continue;
         }
