@@ -446,14 +446,26 @@ pub mod mux_passthrough {
         use crate::vt::SequenceKind as K;
         match seq.kind {
             K::Clipboard => Risk::Clipboard,
-            K::Text
-            | K::Control
-            | K::Sgr
-            | K::Cursor
-            | K::Edit
-            | K::Color
-            | K::Charset
-            | K::EscapeOther => Risk::Low,
+            K::Text | K::Control | K::Sgr | K::Cursor | K::Edit | K::Color | K::Charset => {
+                Risk::Low
+            }
+            // EscapeOther is not display-only by default:
+            // DECSTR soft reset (CSI ! p) and DECALN
+            // (ESC # 8) live here. Only known-benign
+            // two-byte escapes forward (proof 12).
+            K::EscapeOther => {
+                if inner.len() == 2
+                    && inner[0] == 0x1b
+                    && matches!(
+                        inner[1],
+                        b'7' | b'8' | b'=' | b'>' | b'D' | b'E' | b'M' | b'H'
+                    )
+                {
+                    Risk::Low
+                } else {
+                    Risk::Opaque
+                }
+            }
             K::Title
             | K::Hyperlink
             | K::WorkingDirectory

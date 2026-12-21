@@ -1460,7 +1460,14 @@ pub mod rect_ops {
         }
         pub fn set(&mut self, row: usize, col: usize, cell: Cell) {
             if let Some(i) = self.idx(row, col) {
-                self.cells[i] = cell;
+                // Forged cells/ops revalidate like write_row:
+                // raw ESC/control/bidi never enters grid text.
+                let ch = if cell.ch.is_control() || crate::proof2::is_hidden_format(cell.ch) {
+                    ' '
+                } else {
+                    cell.ch
+                };
+                self.cells[i] = Cell { ch, ..cell };
             }
         }
         pub fn write_row(&mut self, row: usize, text: &str) {

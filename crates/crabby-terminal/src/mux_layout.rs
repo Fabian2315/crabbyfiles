@@ -185,6 +185,17 @@ impl<'a> Parser<'a> {
     }
     fn number(&mut self) -> Result<u32, String> {
         let start = self.pos;
+        // Canonical decimal only: tmux never emits leading
+        // zeros, and alternate spellings smuggle geometry
+        // past stricter readers (proof 12).
+        if self.peek() == Some(b'0')
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|b| b.is_ascii_digit())
+        {
+            return Err(format!("non-canonical number at offset {start}"));
+        }
         let mut value: u32 = 0;
         while let Some(b) = self.peek() {
             if !b.is_ascii_digit() {
@@ -306,12 +317,19 @@ impl<'a> Parser<'a> {
 /// the string was truncated or hand-edited, and guessing at
 /// geometry is how panes overlap.
 pub fn parse_layout(text: &str) -> Result<Node, String> {
-    let text = text.trim();
+    // No trimming: surrounding whitespace is not a layout
+    // tmux emitted (proof 12).
+    let text = text;
     if text.len() > MAX_LAYOUT_BYTES {
         return Err(format!("layout string over {MAX_LAYOUT_BYTES} bytes"));
     }
     let body = match text.split_once(',') {
-        Some((head, rest)) if head.len() == 4 && head.chars().all(|c| c.is_ascii_hexdigit()) => {
+        Some((head, rest))
+            if head.len() == 4
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) =>
+        {
             let claimed =
                 u16::from_str_radix(head, 16).map_err(|_| "bad layout checksum".to_string())?;
             let actual = layout_checksum(rest);

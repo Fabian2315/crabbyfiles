@@ -388,7 +388,15 @@ fn color_from_parts(mode: u32, rest: &[Option<u32>]) -> Result<Color, SgrError> 
             // three and ignore the evidence".
             let comps: &[Option<u32>] = match rest.len() {
                 3 => rest,
-                4 => &rest[1..],
+                4 => {
+                    // Colour-space id must be empty or 0; a
+                    // nonzero id names a space we do not model,
+                    // not decoration to skip (proof 12).
+                    if !matches!(rest[0], None | Some(0)) {
+                        return Err(SgrError::TruncatedColor);
+                    }
+                    &rest[1..]
+                }
                 _ => return Err(SgrError::TruncatedColor),
             };
             if comps.len() != 3 {
