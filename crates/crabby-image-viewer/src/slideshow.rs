@@ -139,6 +139,7 @@ impl SlideshowSettings {
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
         );
+        let mut seen_preserved: std::collections::HashSet<String> = Default::default();
         for line in self.preserved.iter().take(256) {
             let line = line.trim();
             let Some((k, _)) = line.split_once('=') else {
@@ -147,6 +148,11 @@ impl SlideshowSettings {
             if line.contains(['\n', '\r'])
                 || line.starts_with('#')
                 || line.len() > 1024
+                || line.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                })
+                || !seen_preserved.insert(k.trim().to_ascii_lowercase())
                 || matches!(
                     k.trim().to_ascii_lowercase().as_str(),
                     "interval_secs" | "loop" | "shuffle"
@@ -188,10 +194,12 @@ impl SlideshowSettings {
             // Canonical spelling: `on`/`true`, `03`/`3` are
             // one value, not a conflicting duplicate.
             let canon = match key {
+                // Canonicalise after clamping: 31/99 are
+                // one clamped interval, not a conflict.
                 "interval_secs" => v
                     .trim()
                     .parse::<u64>()
-                    .map(|n| n.to_string())
+                    .map(|n| n.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS).to_string())
                     .unwrap_or_else(|_| vl0.clone()),
                 "loop" | "shuffle" => parse_on_off(v.trim())
                     .map(|b| if b { "on" } else { "off" }.to_string())
@@ -227,7 +235,16 @@ impl SlideshowSettings {
                 ("loop", v) => s.loop_on = parse_on_off(v).unwrap_or(s.loop_on),
                 ("shuffle", v) => s.shuffle = parse_on_off(v).unwrap_or(s.shuffle),
                 _ => {
-                    if s.preserved.len() < 256 && line.len() <= 1024 {
+                    if s.preserved.len() < 256
+                        && line.len() <= 1024
+                        && !line.chars().any(|c| {
+                            c.is_control()
+                                || matches!(
+                                    c,
+                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                )
+                        })
+                    {
                         s.preserved.push(line.to_string());
                     }
                 }

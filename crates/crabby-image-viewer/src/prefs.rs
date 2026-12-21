@@ -166,6 +166,7 @@ impl ViewerPrefs {
             p.batch_scope.name(),
             p.contact_cols,
         ));
+        let mut seen_preserved: std::collections::HashSet<String> = Default::default();
         for line in p.preserved.iter().take(256) {
             // Preserved lines are emitted verbatim, so a
             // line carrying a newline or a known key could
@@ -178,6 +179,15 @@ impl ViewerPrefs {
             if line.contains(['\n', '\r'])
                 || line.starts_with('#')
                 || line.len() > 1024
+                // Control/bidi bytes in a preserved line are
+                // terminal/log injection, not a future setting.
+                || line.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                })
+                // Duplicate unknown keys: the loader keeps
+                // only the first, so emit only the first.
+                || !seen_preserved.insert(k.trim().to_ascii_lowercase())
                 || matches!(
                     k.trim().to_ascii_lowercase().as_str(),
                     "theme"
@@ -247,8 +257,11 @@ impl ViewerPrefs {
                     "off" | "false" | "no" | "0" => Some("off".to_string()),
                     _ => None,
                 },
-                "export_jpeg_quality" => v.parse::<u8>().ok().map(|n| n.to_string()),
-                "export_max_dim" | "contact_cols" => v.parse::<u32>().ok().map(|n| n.to_string()),
+                // Canonicalise after clamping too: 101/200
+                // are one clamped quality, not a conflict.
+                "export_jpeg_quality" => v.parse::<u8>().ok().map(|n| n.clamp(1, 100).to_string()),
+                "export_max_dim" => v.parse::<u32>().ok().map(|n| n.min(65_536).to_string()),
+                "contact_cols" => v.parse::<u32>().ok().map(|n| n.clamp(2, 8).to_string()),
                 _ => Some(vl0.clone()),
             }
             .unwrap_or_else(|| vl0.clone());
@@ -356,7 +369,16 @@ impl ViewerPrefs {
                     // Cap preserved lines: unbounded unknown
                     // keys made to_text() emit a file the
                     // 64 KiB load rejects whole.
-                    if p.preserved.len() < 256 && line.len() <= 1024 {
+                    if p.preserved.len() < 256
+                        && line.len() <= 1024
+                        && !line.chars().any(|c| {
+                            c.is_control()
+                                || matches!(
+                                    c,
+                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                )
+                        })
+                    {
                         p.preserved.push(line.to_string());
                     }
                 }

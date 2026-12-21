@@ -95,6 +95,8 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "BigTIFF"
     } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         "TIFF"
+    } else if let Some(kind) = crate::unsupported_bmff_brand(data) {
+        kind
     } else if is_svg(data) {
         "SVG"
     } else {
@@ -110,17 +112,51 @@ fn is_svg(data: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
     let mut rest = text.trim_start_matches('\u{FEFF}').trim_start();
     loop {
-        if rest.starts_with("<svg")
-            && rest[4..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
-        {
-            return true;
+        // Root element, optionally namespace-prefixed
+        // (<svg:svg ...>): the local name must be svg.
+        if let Some(tag) = rest.strip_prefix('<') {
+            let name_len = tag
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')))
+                .unwrap_or(tag.len());
+            let (name, after) = tag.split_at(name_len);
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local == "svg"
+                && after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            {
+                return true;
+            }
         }
         let stripped = if rest.starts_with("<?") {
             rest.find("?>").map(|i| &rest[i + 2..])
         } else if rest.starts_with("<!--") {
             rest.find("-->").map(|i| &rest[i + 3..])
         } else if rest.to_ascii_lowercase().starts_with("<!doctype") {
-            rest.find('>').map(|i| &rest[i + 1..])
+            // An internal subset ([ <!ENTITY ...> ]) holds
+            // '>' bytes of its own: the doctype ends at the
+            // first '>' outside brackets and quotes.
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            let mut end = None;
+            for (i, c) in rest.char_indices() {
+                match quote {
+                    Some(q) => {
+                        if c == q {
+                            quote = None;
+                        }
+                    }
+                    None => match c {
+                        '"' | '\'' => quote = Some(c),
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        '>' if depth <= 0 => {
+                            end = Some(i + 1);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            end.map(|i| &rest[i..])
         } else {
             None
         };

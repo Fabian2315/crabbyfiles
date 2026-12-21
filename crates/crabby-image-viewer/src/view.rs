@@ -104,6 +104,20 @@ impl ViewTransform {
     /// viewport is centred (pan 0); a larger axis may pan only until
     /// its edge meets the viewport edge, never past it into void.
     pub fn clamp_pan(&mut self, vp: Rect, img_w: u32, img_h: u32) {
+        // An invalid viewport/image is a no-op (as in
+        // zoom_at): NaN geometry collapsed the pan limits
+        // to 0 and destroyed a valid pan.
+        if img_w == 0
+            || img_h == 0
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
+            || vp.width() <= 0.0
+            || vp.height() <= 0.0
+        {
+            return;
+        }
         // Non-finite scale/pan (hostile state) must not
         // propagate: NaN pan survived clamp and poisoned
         // every later transform.
@@ -140,6 +154,13 @@ impl ViewTransform {
             || factor <= 0.0
             || !anchor.x.is_finite()
             || !anchor.y.is_finite()
+            // The anchor is a screen point: outside the
+            // viewport it overflowed the pan arithmetic and
+            // the image jumped instead of zooming in place.
+            || anchor.x < vp.left()
+            || anchor.x > vp.right()
+            || anchor.y < vp.top()
+            || anchor.y > vp.bottom()
         {
             return;
         }
@@ -181,6 +202,10 @@ impl ViewTransform {
             && vp.height() > 0.0
             && anchor.x.is_finite()
             && anchor.y.is_finite()
+            && anchor.x >= vp.left()
+            && anchor.x <= vp.right()
+            && anchor.y >= vp.top()
+            && anchor.y <= vp.bottom()
         {
             // Repair forged scale like zoom_at/clamp_pan do:
             // NaN made this a permanent no-op, and a
@@ -362,8 +387,12 @@ pub fn blit_fit(fb: &mut Framebuffer, img: &Image, rect: Rect, device_scale: f32
     let sy = rect.height() / img.height as f32;
     let scale = if cover { sx.max(sy) } else { sx.min(sy) };
     let t = ViewTransform {
-        scale: if scale.is_finite() {
-            scale.clamp(MIN_SCALE, MAX_SCALE)
+        // No interactive-zoom floor here: fitting a huge
+        // image into a small cell needs a scale below
+        // MIN_SCALE, or the thumbnail centre-crops instead
+        // of fitting whole (see fit_scale).
+        scale: if scale.is_finite() && scale > 0.0 {
+            scale.min(MAX_SCALE)
         } else {
             1.0
         },

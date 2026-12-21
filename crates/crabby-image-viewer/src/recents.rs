@@ -22,8 +22,19 @@ impl Recents {
             return; // an empty path is not a recent
         }
         // Forged state could hold an unbounded vec; cap
-        // before the retain scan, not after it.
+        // before the retain scan, not after it. Existing
+        // duplicate/empty entries normalise away too, so
+        // the in-memory list matches the persisted one.
         self.paths.truncate(MAX_RECENTS);
+        let mut seen: Vec<PathBuf> = Vec::new();
+        self.paths.retain(|p| {
+            if p.as_os_str().is_empty() || seen.contains(p) {
+                false
+            } else {
+                seen.push(p.clone());
+                true
+            }
+        });
         self.paths.retain(|p| p != &path);
         self.paths.insert(0, path);
         self.paths.truncate(MAX_RECENTS);
@@ -95,6 +106,19 @@ impl Recents {
                         // in the file are log/terminal
                         // injection; \xNN round-trips them.
                         c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                        // Bidi overrides likewise: escape the
+                        // UTF-8 bytes, the loader rebuilds
+                        // the exact path.
+                        c if matches!(
+                            c,
+                            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                        ) =>
+                        {
+                            let mut buf = [0u8; 4];
+                            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                out.push_str(&format!("\\x{b:02x}"));
+                            }
+                        }
                         c => out.push(c),
                     }
                 }

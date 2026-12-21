@@ -67,7 +67,9 @@ impl CropRect {
     }
 
     pub fn is_full(&self) -> bool {
-        *self == CropRect::FULL
+        // Semantic: a forged crop that clamps to full-frame
+        // renders full-frame.
+        self.clamped() == CropRect::FULL
     }
 
     /// Largest centered crop with the given aspect ratio (w/h) for a
@@ -240,7 +242,9 @@ impl Adjustments {
     }
 
     pub fn is_neutral(&self) -> bool {
-        *self == Adjustments::default()
+        // Semantic: NaN/out-of-range fields that clamp to
+        // neutral render neutral.
+        self.clamped() == Adjustments::default()
     }
 
     /// Slider rows for the editor UI: (label, value, min, max).
@@ -342,11 +346,21 @@ pub(crate) fn is_known_filter_label(label: &str) -> bool {
 /// looked for the literal `"filter "` prefix, so a tab-form
 /// line parsed as a filter here and silently vanished there.
 pub fn sidecar_filter_label(text: &str) -> Option<&'static str> {
+    // Same structural gate as from_sidecar: past the load
+    // cap, or without the exact version header, the text is
+    // not a sidecar whose filter line may be honoured.
+    if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
+        return None;
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("crabby-edit 1") {
+        return None;
+    }
     // Exactly one known label, whitespace-normalized:
     // duplicate/unknown lines are what `from_sidecar`
     // rejects, and first-wins here disagreed with it.
     let mut found: Option<&'static str> = None;
-    for line in text.lines() {
+    for line in lines {
         let Some(rest) = line.trim().strip_prefix("filter") else {
             continue;
         };
@@ -390,7 +404,7 @@ impl EditStack {
     }
 
     pub fn is_identity(&self) -> bool {
-        *self == EditStack::default()
+        self.clamped() == EditStack::default()
     }
 
     /// Output dimensions for a source, after crop + quarter turns.
@@ -633,6 +647,32 @@ impl Default for EditHistory {
     }
 }
 
+/// History labels are shown in the panel: control/bidi
+/// characters in a caller-supplied label must not inject
+/// into it. Whitespace collapses; an all-forbidden label
+/// still names the step.
+fn sanitize_history_label(label: String) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(256).collect();
+    if cleaned.is_empty() {
+        "Edit".to_string()
+    } else {
+        cleaned
+    }
+}
+
 impl EditHistory {
     pub fn new(initial: EditStack) -> Self {
         EditHistory::new_with_filter(initial, Filter::None)
@@ -678,7 +718,7 @@ impl EditHistory {
             return false;
         }
         self.past.push((
-            label.into().chars().take(256).collect(),
+            sanitize_history_label(label.into()),
             self.current,
             self.current_filter,
         ));
@@ -730,7 +770,13 @@ impl EditHistory {
     /// [`EditHistory::commit_from`] once on release so one drag is
     /// one undo step. The filter is untouched by slider drags.
     pub fn replace_current(&mut self, next: EditStack) {
-        self.current = next.clamped();
+        let next = next.clamped();
+        // A live drag after undo is a new branch: redo must
+        // not resurrect the undone state over it.
+        if next != self.current {
+            self.future.clear();
+        }
+        self.current = next;
     }
 
     pub fn commit_from(&mut self, label: impl Into<String>, start: EditStack) -> bool {
@@ -738,7 +784,7 @@ impl EditHistory {
             return false;
         }
         self.past.push((
-            label.into().chars().take(256).collect(),
+            sanitize_history_label(label.into()),
             start.clamped(),
             self.current_filter,
         ));
@@ -949,6 +995,20 @@ pub struct Histogram {
 
 impl Histogram {
     pub fn compute(img: &Image) -> Histogram {
+        // Mismatched dims/pixels have no visible image to
+        // histogram (analyze/auto_enhance agree).
+        if img.width == 0
+            || img.height == 0
+            || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+        {
+            return Histogram {
+                r: [0; 256],
+                g: [0; 256],
+                b: [0; 256],
+                luma: [0; 256],
+                total: 0,
+            };
+        }
         let mut hist = Histogram {
             r: [0; 256],
             g: [0; 256],
@@ -1305,6 +1365,68 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
 /// the default export name (`<stem>-edited.<ext>`) is predictable:
 /// re-exporting after more edits used to silently clobber the
 /// previous export, which may be the only copy of that edit.
+/// The `n`-th export candidate name: the desired name
+/// itself for n=1, `-n` inserted before the extension
+/// after that. The stem is truncated (byte-exact, so a
+/// non-UTF8 stem survives) so the component always fits
+/// the 255-byte filename limit: a long desired name used
+/// to fail ENAMETOOLONG on the numbered sibling instead
+/// of exporting, and a non-UTF8 stem was lossy-mangled
+/// into U+FFFD, naming a different file.
+fn export_candidate(desired: &Path, n: u32) -> PathBuf {
+    use std::ffi::OsString;
+    let stem = desired
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| OsString::from("photo"));
+    let ext = desired.extension().map(|e| e.to_os_string());
+    let suffix = if n == 1 {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
+    #[cfg(unix)]
+    let (stem_bytes, ext_bytes) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            stem.as_os_str().as_bytes().to_vec(),
+            ext.as_ref().map(|e| e.as_os_str().as_bytes().to_vec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (stem_bytes, ext_bytes) = (
+        stem.to_string_lossy().into_owned().into_bytes(),
+        ext.as_ref()
+            .map(|e| e.to_string_lossy().into_owned().into_bytes()),
+    );
+    let ext_len = ext_bytes.as_ref().map_or(0, |e| e.len() + 1);
+    let stem_cap = 255usize.saturating_sub(suffix.len() + ext_len);
+    let mut name: Vec<u8> = stem_bytes[..stem_bytes.len().min(stem_cap)].to_vec();
+    // Never split a UTF-8 sequence at the truncation point
+    // when the stem was valid UTF-8.
+    if std::str::from_utf8(&stem_bytes).is_ok() {
+        while std::str::from_utf8(&name).is_err() && !name.is_empty() {
+            name.pop();
+        }
+    }
+    if name.is_empty() {
+        name = b"photo".to_vec();
+    }
+    name.extend_from_slice(suffix.as_bytes());
+    if let Some(ext) = &ext_bytes {
+        name.push(b'.');
+        name.extend_from_slice(ext);
+    }
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(name)
+    };
+    #[cfg(not(unix))]
+    let name = OsString::from(String::from_utf8_lossy(&name).into_owned());
+    desired.with_file_name(name)
+}
+
 pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     // An empty encode (mismatched image) written as a
     // 0-byte file reported export success for no image.
@@ -1314,20 +1436,14 @@ pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf
             "refusing to write an empty export",
         ));
     }
+    if desired.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export path has no file name",
+        ));
+    }
     for n in 1..=999u32 {
-        let candidate = if n == 1 {
-            desired.to_path_buf()
-        } else {
-            let stem = desired
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "photo".into());
-            let name = match desired.extension() {
-                Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
-                None => format!("{stem}-{n}"),
-            };
-            desired.with_file_name(name)
-        };
+        let candidate = export_candidate(desired, n);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]

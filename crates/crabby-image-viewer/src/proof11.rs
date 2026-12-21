@@ -53,21 +53,17 @@ mod tests {
         let p = crate::ViewerPrefs::from_text("contact_cols=0\ncontact_cols=1\n");
         assert_eq!(p.contact_cols, 2);
         // A genuinely conflicting duplicate still resets.
-        let p = crate::ViewerPrefs::from_text(
-            "export_jpeg_quality=50\nexport_jpeg_quality=200\n",
-        );
+        let p = crate::ViewerPrefs::from_text("export_jpeg_quality=50\nexport_jpeg_quality=200\n");
         assert_eq!(p.export_jpeg_quality, 90);
     }
 
     #[test]
     fn slideshow_clamp_alias_duplicates_are_not_ambiguous() {
-        let s = crate::slideshow::SlideshowSettings::from_text(
-            "interval_secs=31\ninterval_secs=99\n",
-        );
+        let s =
+            crate::slideshow::SlideshowSettings::from_text("interval_secs=31\ninterval_secs=99\n");
         assert_eq!(s.interval_secs, 30);
-        let s = crate::slideshow::SlideshowSettings::from_text(
-            "interval_secs=5\ninterval_secs=99\n",
-        );
+        let s =
+            crate::slideshow::SlideshowSettings::from_text("interval_secs=5\ninterval_secs=99\n");
         assert_eq!(s.interval_secs, 3, "conflict resets to default");
     }
 
@@ -90,7 +86,10 @@ mod tests {
         let text = p.to_text();
         assert!(text.contains("future=1\n"), "{text:?}");
         assert!(!text.contains("Future=2"), "{text:?}");
-        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'), "{text:?}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
         assert_eq!(
             crate::ViewerPrefs::from_text(&text).preserved,
             vec!["future=1".to_string(), "ok=3".to_string()]
@@ -101,12 +100,19 @@ mod tests {
         assert_eq!(p.preserved, vec!["ok=1".to_string()]);
 
         let s = crate::slideshow::SlideshowSettings {
-            preserved: vec!["future=1".into(), "FUTURE=2".into(), "evil=\u{202e}x".into()],
+            preserved: vec![
+                "future=1".into(),
+                "FUTURE=2".into(),
+                "evil=\u{202e}x".into(),
+            ],
             ..Default::default()
         };
         let text = s.to_text();
         assert!(text.contains("future=1\n"), "{text:?}");
-        assert!(!text.contains("FUTURE=2") && !text.contains('\u{202e}'), "{text:?}");
+        assert!(
+            !text.contains("FUTURE=2") && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
         let s = crate::slideshow::SlideshowSettings::from_text("evil=\u{1b}[31m\nok=1\n");
         assert_eq!(s.preserved, vec!["ok=1".to_string()]);
     }
@@ -150,8 +156,7 @@ mod tests {
         // as an empty folder: "could not look" must not read
         // as "nothing there".
         let dir = temp_dir("missing");
-        let (paths, _, truncated) =
-            crate::gallery::scan_gallery_capped(&dir.join("gone.jpg"));
+        let (paths, _, truncated) = crate::gallery::scan_gallery_capped(&dir.join("gone.jpg"));
         assert!(paths.is_empty());
         assert!(truncated, "missing target is an incomplete scan");
         let (paths, _, truncated) = crate::gallery::scan_gallery_capped(&dir);
@@ -228,7 +233,11 @@ mod tests {
         crate::view::blit_fit(&mut fb, &img, Rect::new(0.0, 0.0, 10.0, 10.0), 1.0, false);
         let left = fb.pixels()[5 * 10];
         let right = fb.pixels()[5 * 10 + 9];
-        assert_eq!(left >> 16 & 0xff, 0xff, "left edge is the red stripe: {left:08x}");
+        assert_eq!(
+            left >> 16 & 0xff,
+            0xff,
+            "left edge is the red stripe: {left:08x}"
+        );
         assert_eq!(right & 0xff, 0xff, "right edge is blue: {right:08x}");
     }
 
@@ -307,9 +316,16 @@ mod tests {
     fn histogram_compute_refuses_mismatched_dims() {
         // Pixel payload with no matching geometry was counted
         // as a real histogram.
-        let hist = crate::Histogram::compute(&Image::new(0, 0, vec![0xffff_ffff]));
+        // Forge the mismatch through the pub fields
+        // (Image::new itself normalises storage).
+        let mut img = Image::new(1, 1, vec![0xffff_ffff]);
+        img.width = 0;
+        img.height = 0;
+        let hist = crate::Histogram::compute(&img);
         assert_eq!(hist.total, 0);
-        let hist = crate::Histogram::compute(&Image::new(2, 2, vec![0xffff_ffff; 3]));
+        let mut img = Image::new(2, 2, vec![0xffff_ffff; 4]);
+        img.pixels.truncate(3);
+        let hist = crate::Histogram::compute(&img);
         assert_eq!(hist.total, 0);
         assert!(hist.luma.iter().all(|&n| n == 0));
         // Guard: a consistent image still counts.
@@ -392,9 +408,24 @@ mod tests {
             sharpness: 0.5,
             entropy_bits: 1.0,
             palette: vec![
-                crate::PaletteColor { r: 255, g: 0, b: 0, share: f32::NAN },
-                crate::PaletteColor { r: 0, g: 255, b: 0, share: 0.0 },
-                crate::PaletteColor { r: 0, g: 0, b: 255, share: 0.5 },
+                crate::PaletteColor {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    share: f32::NAN,
+                },
+                crate::PaletteColor {
+                    r: 0,
+                    g: 255,
+                    b: 0,
+                    share: 0.0,
+                },
+                crate::PaletteColor {
+                    r: 0,
+                    g: 0,
+                    b: 255,
+                    share: 0.5,
+                },
             ],
             dhash: 0,
             ahash: 0,
@@ -505,16 +536,17 @@ mod tests {
         lib.get_mut(id).unwrap().rating = 200;
         let albums = lib.albums();
         assert!(
-            !albums.iter().any(|a| a.kind == crate::library::AlbumKind::TopRated),
+            !albums
+                .iter()
+                .any(|a| a.kind == crate::library::AlbumKind::TopRated),
             "{albums:?}"
         );
         // Guard: a real 4-star photo is top rated.
         lib.get_mut(id).unwrap().rating = 4;
-        assert!(
-            lib.albums()
-                .iter()
-                .any(|a| a.kind == crate::library::AlbumKind::TopRated)
-        );
+        assert!(lib
+            .albums()
+            .iter()
+            .any(|a| a.kind == crate::library::AlbumKind::TopRated));
     }
 
     #[test]
@@ -549,7 +581,10 @@ mod tests {
         let id = lib.insert(crate::library::PhotoEntry::new(path.clone(), 0));
         lib.set_favorite(id, true);
         let text = lib.to_sidecar_checked().unwrap();
-        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'), "{text:?}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
         let mut back = crate::PhotoLibrary::new();
         let id2 = back.insert(crate::library::PhotoEntry::new(path, 0));
         assert_eq!(back.apply_sidecar_checked(&text).unwrap(), 1);
@@ -594,7 +629,10 @@ mod tests {
         std::fs::create_dir_all(&weird).unwrap();
         let err = crate::safeio::read_bounded(&weird, 1024, "image file").unwrap_err();
         let msg = err.to_string();
-        assert!(!msg.contains('\u{1b}') && !msg.contains('\u{202e}'), "{msg:?}");
+        assert!(
+            !msg.contains('\u{1b}') && !msg.contains('\u{202e}'),
+            "{msg:?}"
+        );
         // A config file name with control characters is not
         // a bare file name.
         assert_eq!(crate::safeio::home_config_path("evil\u{1b}.txt"), None);
@@ -619,7 +657,11 @@ mod tests {
             report.warning("x-warning", "w");
         }
         assert_eq!(report.warning_count(), 130);
-        assert!(report.summary().contains("130 warning"), "{}", report.summary());
+        assert!(
+            report.summary().contains("130 warning"),
+            "{}",
+            report.summary()
+        );
 
         // error_count overflowed on forged counters, and a
         // forged format string injected controls.
@@ -627,7 +669,11 @@ mod tests {
         report.error("x-error", "e");
         report.suppressed_errors = usize::MAX;
         assert_eq!(report.error_count(), usize::MAX);
-        assert!(!report.summary().contains('\u{1b}'), "{:?}", report.summary());
+        assert!(
+            !report.summary().contains('\u{1b}'),
+            "{:?}",
+            report.summary()
+        );
     }
 
     #[test]
