@@ -644,4 +644,551 @@ mod tests {
         assert!(parse_mosh_connect("MOSH CONNECT 060001 ======================").is_err());
         assert!(parse_mosh_connect("MOSH CONNECT 60001 ======================").is_err());
     }
+
+    // ---- Late audit supplement (proof14b seeded cases) ----
+
+    #[test]
+    fn proof14_window_apply_never_carries_forged_geometry() {
+        use crate::window_ops::{plan, Plan, WindowGeometry, WindowOp, WindowPolicy};
+        let geometry = WindowGeometry {
+            x: 1_000_000,
+            y: 1_000_000,
+            cols: 100_000,
+            rows: 100_000,
+            width_px: 1_000_000,
+            height_px: 1_000_000,
+            cell_width_px: 1_000_000,
+            cell_height_px: 1_000_000,
+            title: format!("\u{1b}[31m{}", "x".repeat(100_000)),
+            ..WindowGeometry::default()
+        };
+        let policy = WindowPolicy {
+            allow_manipulation: true,
+            ..WindowPolicy::default()
+        };
+        for op in [
+            WindowOp::ResizeCells { rows: 24, cols: 0 },
+            WindowOp::Iconify,
+            WindowOp::Move { x: 1, y: 1 },
+        ] {
+            match plan(op, &geometry, &policy) {
+                Plan::Apply {
+                    geometry: g,
+                    clamped,
+                } => {
+                    assert!(clamped, "{op:?} not marked clamped");
+                    assert!(g.cols <= policy.max_cols, "cols {}", g.cols);
+                    assert!(g.rows <= policy.max_rows, "rows {}", g.rows);
+                    assert!(g.width_px <= policy.max_width_px);
+                    assert!(g.height_px <= policy.max_height_px);
+                    assert!(g.x <= policy.max_width_px && g.y <= policy.max_height_px);
+                    assert!(g.cell_width_px <= 4096 && g.cell_height_px <= 4096);
+                    assert!(g.title.chars().count() <= 512 && !g.title.contains('\u{1b}'));
+                }
+                other => panic!("{op:?} -> {other:?}"),
+            }
+        }
+        let zero = WindowPolicy {
+            allow_manipulation: true,
+            max_cols: 0,
+            max_rows: 0,
+            max_width_px: 0,
+            max_height_px: 0,
+            ..WindowPolicy::default()
+        };
+        assert!(plan(
+            WindowOp::ResizeCells { rows: 24, cols: 80 },
+            &WindowGeometry::default(),
+            &zero
+        )
+        .is_denied());
+    }
+
+    #[test]
+    fn proof14_reflow_screen_rows_never_exceed_new_rows() {
+        use crate::reflow_plan::{plan_reflow, Anchor, GridRow, TrailingPolicy};
+        let rows: Vec<GridRow> = (0..100).map(|_| GridRow::new("x", false)).collect();
+        let mut plan = plan_reflow(
+            &rows,
+            80,
+            80,
+            24,
+            Anchor { row: 0, col: 0 },
+            &[],
+            TrailingPolicy::TrimLastRow,
+        );
+        assert_eq!(plan.new_rows, 24);
+        assert!(
+            plan.screen_rows().len() <= 24,
+            "{}",
+            plan.screen_rows().len()
+        );
+        assert!(plan.cursor.row >= plan.screen_start);
+        assert!(plan.cursor.row < plan.screen_start + plan.screen_rows().len());
+        plan.new_rows = usize::MAX;
+        plan.screen_start = 0;
+        assert!(plan.screen_rows().len() <= 1024);
+        plan.new_rows = 2;
+        assert_eq!(plan.screen_rows().len(), 2);
+    }
+
+    #[test]
+    fn proof14_hard_wrap_overwide_cluster_no_leading_blank() {
+        use crate::reflow_plan::hard_wrap;
+        use crate::width::Ambiguous;
+        assert_eq!(hard_wrap("界", 1, Ambiguous::Narrow), vec!["界"]);
+        assert_eq!(
+            hard_wrap("a界b", 1, Ambiguous::Narrow),
+            vec!["a", "界", "b"]
+        );
+        assert_eq!(hard_wrap("界界", 1, Ambiguous::Narrow), vec!["界", "界"]);
+    }
+
+    #[test]
+    fn proof14_vt_pending_wrap_cleared_by_cursor_motion() {
+        use crate::vt_geometry::VtGeometry;
+        for &fin in b"ABCDEF Gde`aIZ".iter().filter(|b| **b != b' ') {
+            let mut g = VtGeometry::new(10, 5);
+            g.col = 9;
+            g.row = 2;
+            g.pending_wrap = true;
+            g.autowrap = true;
+            g.apply_csi(None, &[1], &[], fin);
+            assert!(!g.pending_wrap, "CSI {} kept pending wrap", fin as char);
+        }
+        let mut g = VtGeometry::new(10, 5);
+        g.col = 9;
+        g.pending_wrap = true;
+        g.apply_csi(None, &[31], &[], b'm');
+        assert!(g.pending_wrap);
+    }
+
+    #[test]
+    fn proof14_scrollback_index_overlong_query_scans_all() {
+        use crate::scrollback_index::{QueryPlan, ScrollbackIndex, MAX_QUERY_CHARS};
+        let mut index = ScrollbackIndex::new();
+        index.append_line(&"a".repeat(600));
+        let query = "a".repeat(MAX_QUERY_CHARS + 1);
+        assert_eq!(
+            index.plan_query(&query),
+            QueryPlan::ScanAll {
+                reason: "query-too-long"
+            }
+        );
+        assert!(index.plan_query(&"a".repeat(1_000_000)).is_scan_all());
+    }
+
+    #[test]
+    fn proof14_dithered_quantize_exact_against_requested() {
+        use crate::color_quantize::{quantize_dithered, ColorDepth};
+        use crate::color_scheme::Rgb;
+        let requested = Rgb::new(95, 0, 0);
+        let q = quantize_dithered(requested, ColorDepth::Xterm256, 0, 1);
+        assert_eq!(q.shown, requested);
+        assert!(q.exact, "shown == requested but exact=false");
+        assert_eq!(q.distance, 0);
+    }
+
+    #[test]
+    fn proof14_charset_wide_char_at_margin_does_not_fit() {
+        use crate::charset::{PendingWrap, PrintOutcome};
+        let mut wrap = PendingWrap::new(4, true);
+        wrap.move_to(3);
+        assert_eq!(wrap.print(2), PrintOutcome::DoesNotFit);
+        assert!(!wrap.is_pending());
+        assert_eq!(wrap.col, 3);
+        wrap.move_to(0);
+        assert_eq!(wrap.print(2), PrintOutcome::Advanced);
+    }
+
+    #[test]
+    fn proof14_scrollback_archive_internal_gap_refused() {
+        use crate::scrollback_codec::{compress_block, Archive};
+        fn block(first_line: u8, text: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let payload = compress_block(text).unwrap();
+            (
+                vec![first_line, 1, text.len() as u8, payload.len() as u8],
+                payload,
+            )
+        }
+        let (h0, p0) = block(0, b"a\n");
+        let (h1, p1) = block(10, b"b\n");
+        let mut bytes = b"CSB1".to_vec();
+        bytes.push(2);
+        bytes.extend_from_slice(&h0);
+        bytes.extend_from_slice(&h1);
+        bytes.extend_from_slice(&p0);
+        bytes.extend_from_slice(&p1);
+        assert!(
+            Archive::from_bytes(&bytes).is_err(),
+            "internal gap accepted"
+        );
+        let (h0, p0) = block(10, b"b\n");
+        let mut bytes = b"CSB1".to_vec();
+        bytes.push(1);
+        bytes.extend_from_slice(&h0);
+        bytes.extend_from_slice(&p0);
+        let archive = Archive::from_bytes(&bytes).unwrap();
+        assert_eq!(archive.line(10).unwrap(), "b");
+    }
+
+    #[test]
+    fn proof14_font_segment_totals_match_returned_runs() {
+        use crate::font_fallback::{default_chain, segment_runs, MAX_RUNS};
+        use crate::width::Ambiguous;
+        let text = "a\u{3042}".repeat(5_000);
+        let report = segment_runs(&text, &default_chain(), Ambiguous::Narrow);
+        assert_eq!(report.runs.len(), MAX_RUNS);
+        assert!(report.truncated);
+        let run_cells: usize = report.runs.iter().map(|r| r.cells).sum();
+        assert_eq!(report.total_cells, run_cells);
+        let run_clusters: usize = report.runs.iter().map(|r| r.clusters).sum();
+        assert!(report.missing_clusters <= run_clusters);
+        assert!(report.emoji_clusters <= run_clusters);
+        assert!(report.shaping_clusters <= run_clusters);
+    }
+
+    #[test]
+    fn proof14_flow_clamped_event_bytes_mark_truncated() {
+        use crate::flow_control::{plan_frames, OutputEvent, PacingConfig, MAX_EVENT_BYTES};
+        let plan = plan_frames(
+            &[OutputEvent::output(0, usize::MAX)],
+            PacingConfig::default(),
+        );
+        assert_eq!(plan.total_bytes, MAX_EVENT_BYTES);
+        assert!(plan.truncated, "clamped byte total presented as exact");
+    }
+
+    #[test]
+    fn proof14_damage_union_empty_rect_is_identity() {
+        use crate::damage::DamageRect;
+        let empty = DamageRect::new(100, 100, 0, 0);
+        let cell = DamageRect::new(0, 0, 1, 1);
+        assert_eq!(empty.union(cell), cell);
+        assert_eq!(cell.union(empty), cell);
+        assert!(empty.union(DamageRect::new(5, 5, 0, 3)).is_empty());
+    }
+
+    #[test]
+    fn proof14_history_slowest_redacts_secret_commands() {
+        use crate::history_analytics::{analyze, CommandRecord};
+        let records = vec![
+            CommandRecord {
+                command: Some(
+                    "curl -H 'Authorization: Bearer hunter2' https://example.test".into(),
+                ),
+                exit_code: Some(0),
+                duration_ms: Some(60_000),
+            },
+            CommandRecord {
+                command: Some("make test".into()),
+                exit_code: Some(0),
+                duration_ms: Some(1_000),
+            },
+        ];
+        let stats = analyze(&records, 10);
+        assert!(
+            !format!("{:?}", stats.slowest).contains("hunter2"),
+            "slowest leaked: {:?}",
+            stats.slowest
+        );
+        assert!(stats.slowest.iter().any(|(c, _)| c == "<redacted>"));
+        assert!(stats.slowest.iter().any(|(c, _)| c == "make test"));
+    }
+
+    #[test]
+    fn proof14_program_extractors_refuse_assignment_secrets() {
+        use crate::command_analytics::program_name;
+        use crate::history_analytics::program_of;
+        for bad in [
+            "--token=hunter2",
+            "1FOO=hunter2",
+            "=hunter2",
+            "-hunter2",
+            "\u{1b}[31mevil",
+            "a;b",
+        ] {
+            assert_eq!(program_name(bad), None, "program_name({bad:?})");
+            assert_eq!(program_of(bad), None, "program_of({bad:?})");
+        }
+        for cmd in [
+            "sudo -u root make",
+            "nice -n 10 make",
+            "env -u FOO make",
+            "sudo -- make",
+        ] {
+            assert_eq!(program_name(cmd).as_deref(), Some("make"), "{cmd}");
+            assert_eq!(program_of(cmd).as_deref(), Some("make"), "{cmd}");
+        }
+        assert_eq!(program_name("sudo --frobnicate make"), None);
+        assert_eq!(program_of("sudo --frobnicate make"), None);
+        let long = "x".repeat(65);
+        assert_eq!(program_name(&long), None);
+        assert_eq!(program_of(&long), None);
+        assert_eq!(
+            program_of("sudo -E env FOO=1 cargo build").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(program_of("\"my prog\" --flag").as_deref(), Some("my"));
+        assert_eq!(
+            program_of("C:\\tools\\build.exe x").as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            program_name(".\\build.ps1 -Release").as_deref(),
+            Some("build.ps1")
+        );
+    }
+
+    #[test]
+    fn proof14_search_fold_expansion_cell_alignment() {
+        use crate::search::{find_matches, find_matches_with, CaseMode, SearchOptions};
+        let whole = SearchOptions {
+            case: CaseMode::Insensitive,
+            whole_word: true,
+            regex: false,
+        };
+        assert!(find_matches_with(&["İx".to_string()], "i\u{307}", whole).is_empty());
+        let plain = SearchOptions {
+            case: CaseMode::Insensitive,
+            whole_word: false,
+            regex: false,
+        };
+        let m = find_matches_with(&["i\u{307}x".to_string()], "İ", plain);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].col, m[0].len), (0, 2));
+        assert!(find_matches(&["İ".to_string()], "\u{307}").is_empty());
+        assert_eq!(
+            find_matches_with(&["İ".to_string()], "i\u{307}", whole).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn proof14_i18n_trf_single_pass_sanitised_bounded() {
+        use crate::i18n::{trf, Locale};
+        let out = trf(
+            Locale::En,
+            "tab_label",
+            &[("profile", "{title}"), ("title", "\u{1b}[31mEVIL")],
+        );
+        assert_eq!(out, "{title} tab: [31mEVIL");
+        assert!(!out.contains('\u{1b}'));
+        let out = trf(Locale::En, "tab_label", &[("profile", "P")]);
+        assert!(!out.contains("{title}"), "{out:?}");
+        let out = trf(
+            Locale::En,
+            "tab_label",
+            &[("profile", "A"), ("profile", "B"), ("title", "T")],
+        );
+        assert_eq!(out, "A tab: T");
+        let out = trf(Locale::En, "tab_label", &[("title", &"x".repeat(100_000))]);
+        assert!(out.chars().count() <= 300, "{}", out.chars().count());
+    }
+
+    #[test]
+    fn proof14_compose_emit_pending_and_control_cancel() {
+        use crate::compose::{ComposeOutcome, Composer, DeadKey};
+        let mut c = Composer::new();
+        c.feed_dead(DeadKey::Acute);
+        assert_eq!(
+            c.feed_dead(DeadKey::Grave),
+            ComposeOutcome::EmitPending {
+                emit: "´".into(),
+                hint: "`".into()
+            }
+        );
+        assert!(c.is_pending());
+        assert_eq!(c.feed_char('a'), ComposeOutcome::Emit("à".into()));
+        let mut c = Composer::new();
+        c.feed_dead(DeadKey::Acute);
+        assert!(matches!(
+            c.start_compose(),
+            ComposeOutcome::EmitPending { .. }
+        ));
+        assert!(c.is_pending());
+        let mut c = Composer::new();
+        c.start_compose();
+        assert_eq!(c.feed_char('\u{1b}'), ComposeOutcome::Cancelled);
+        assert!(!c.is_pending());
+        assert_eq!(c.pending_hint(), None);
+        let mut c = Composer::new();
+        c.feed_dead(DeadKey::Acute);
+        assert_eq!(c.feed_char('\u{1b}'), ComposeOutcome::Cancelled);
+        let mut c = Composer::new();
+        c.start_compose();
+        assert_eq!(c.feed_char('\u{202e}'), ComposeOutcome::Cancelled);
+    }
+
+    #[test]
+    fn proof14_announcer_clock_regression_recovers() {
+        use crate::announce::{AnnounceCategory, Announcer, Politeness};
+        let mut a = Announcer::new();
+        a.announce(
+            "first",
+            Politeness::Polite,
+            AnnounceCategory::General,
+            u64::MAX,
+        );
+        assert!(a.next(u64::MAX).is_some());
+        a.announce(
+            "second",
+            Politeness::Polite,
+            AnnounceCategory::General,
+            1_000,
+        );
+        assert!(a.next(1_000).is_some(), "polite queue locked out forever");
+        let mut a = Announcer::new();
+        a.announce(
+            "future",
+            Politeness::Polite,
+            AnnounceCategory::General,
+            u64::MAX,
+        );
+        assert!(a.next(1_000).is_none());
+        assert_eq!(a.pending(), 0);
+        a.announce("now", Politeness::Polite, AnnounceCategory::General, 1_000);
+        assert!(a.next(1_000).is_some());
+    }
+
+    #[test]
+    fn proof14_announcement_spoken_forged_sanitised() {
+        use crate::announce::{AnnounceCategory, Announcement, Politeness, MAX_ANNOUNCE_CHARS};
+        let a = Announcement {
+            text: format!("\u{1b}[31m\u{202e}{}", "x".repeat(100_000)),
+            politeness: Politeness::Assertive,
+            category: AnnounceCategory::General,
+            created_ms: 0,
+            repeat_count: 0,
+        };
+        assert_eq!(a.spoken(), "", "repeat_count 0 must fail closed");
+        let a = Announcement {
+            repeat_count: 3,
+            ..a
+        };
+        let spoken = a.spoken();
+        assert!(!spoken.contains('\u{1b}') && !spoken.contains('\u{202e}'));
+        assert!(spoken.chars().count() <= MAX_ANNOUNCE_CHARS + 32);
+    }
+
+    #[test]
+    fn proof14_bounded_sanitizers_and_search_inputs() {
+        use crate::bookmarks::sanitize_label;
+        use crate::history_analytics::sanitize_command;
+        use crate::search::{find_matches, find_matches_with, SearchOptions};
+        use crate::tabs::sanitize_tab_title;
+        let hidden = "\u{202e}".repeat(100_000);
+        assert_eq!(sanitize_label(&format!("{hidden}x")), "");
+        assert_eq!(
+            sanitize_tab_title(&format!("{hidden}bash"), "fallback"),
+            "fallback"
+        );
+        assert_eq!(sanitize_command(&format!("{hidden}x")), "");
+        assert!(
+            sanitize_command(&format!("{} y", "x".repeat(80)))
+                .chars()
+                .count()
+                <= 81
+        );
+        let q = "a".repeat(5_000);
+        assert!(find_matches(&[q.clone()], &q).is_empty());
+        let line = format!("{}needle", "a".repeat(200_000));
+        assert!(find_matches(&[line.clone()], "needle").is_empty());
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(find_matches_with(&[line], "needle", regex).is_empty());
+    }
+
+    #[test]
+    fn proof14_analytics_inputs_bounded_before_cloning() {
+        use crate::command_analytics::{contains_secret_marker, program_name};
+        use crate::history_analytics::{program_of, records_from_blocks, MAX_RECORDS};
+        use crate::shell_integration::ShellIntegration;
+        let mut shell = ShellIntegration::new();
+        assert!(shell.on_osc("133;A", 0, 0));
+        let block = shell.blocks()[0].clone();
+        let mut blocks = vec![block; MAX_RECORDS + 1];
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.command = Some(format!("cmd{i}"));
+        }
+        let records = records_from_blocks(&blocks);
+        assert_eq!(records.len(), MAX_RECORDS);
+        assert_eq!(records[0].command.as_deref(), Some("cmd1"));
+        assert!(contains_secret_marker(&"x".repeat(100_000)));
+        assert!(contains_secret_marker("curl --password=hunter2"));
+        assert!(!contains_secret_marker("git status"));
+        let padded = format!("{}git status", " ".repeat(100_000));
+        assert_eq!(program_name(&padded), None);
+        assert_eq!(program_of(&padded), None);
+    }
+
+    #[test]
+    fn proof14_panes_tiny_area_and_nan_drag() {
+        use crate::panes::{SplitLayout, SplitOrientation};
+        use foundation::{Point, Rect};
+        let l = SplitLayout::new(SplitOrientation::SideBySide);
+        let area = Rect::new(0.0, 0.0, 0.0, 100.0);
+        let (p, s, d) = l.rects(area);
+        assert!(d.right() <= area.right(), "divider escaped: {d:?}");
+        assert!(p.right() <= area.right() && s.right() <= area.right());
+        assert!(!l.divider_contains(area, Point::new(3.0, 50.0)));
+        let stacked = SplitLayout::new(SplitOrientation::Stacked);
+        let area = Rect::new(0.0, 0.0, 100.0, 0.0);
+        let (_, _, d) = stacked.rects(area);
+        assert!(d.bottom() <= area.bottom());
+        let (p, s, d) = l.rects(Rect::new(f32::NAN, 0.0, 100.0, 100.0));
+        for r in [p, s, d] {
+            assert!(r.x().is_finite() && r.width().is_finite() && r.width() >= 0.0);
+        }
+        let mut l = SplitLayout::new(SplitOrientation::SideBySide);
+        l.set_ratio(0.3);
+        l.drag_to(
+            Rect::new(0.0, 0.0, 1280.0, 700.0),
+            Point::new(f32::NAN, 100.0),
+        );
+        assert_eq!(l.ratio(), 0.3);
+        l.drag_to(
+            Rect::new(0.0, 0.0, f32::NAN, 700.0),
+            Point::new(100.0, 100.0),
+        );
+        assert_eq!(l.ratio(), 0.3);
+    }
+
+    #[test]
+    fn proof14_profile_display_forged_sanitised_quoted_capped() {
+        use crate::profiles::{ProfileKind, ResolvedProfile};
+        let p = ResolvedProfile {
+            kind: ProfileKind::Bash,
+            program: "\u{1b}[31mevil\u{202e}".into(),
+            args: vec!["a b".into(), "x".repeat(100_000)],
+        };
+        let shown = p.display();
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
+        assert!(shown.chars().count() <= 200, "{}", shown.chars().count());
+        let p = ResolvedProfile {
+            kind: ProfileKind::Bash,
+            program: "a b".into(),
+            args: vec!["c d".into()],
+        };
+        assert_eq!(p.display(), "\"a b\" \"c d\"");
+        let p = ResolvedProfile {
+            kind: ProfileKind::Bash,
+            program: "/bin/bash".into(),
+            args: vec!["-i".into()],
+        };
+        assert_eq!(p.display(), "/bin/bash -i");
+    }
+
+    #[test]
+    fn proof14_paste_submits_nbsp_family_not_blank() {
+        use crate::selection::paste_submits;
+        assert!(paste_submits("\u{00a0}\n"));
+        assert!(paste_submits("\u{2007}\n"));
+        assert!(paste_submits("\u{202f}\n"));
+        assert!(paste_submits("\u{202e}\n"));
+        assert!(!paste_submits("\u{1b}\n"));
+        assert!(!paste_submits(" \t\n"));
+    }
 }

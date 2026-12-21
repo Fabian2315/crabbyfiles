@@ -42,7 +42,8 @@ pub struct Bookmark {
 pub fn sanitize_label(label: &str) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
-    for c in label.chars() {
+                               // Bounded examined input (proof14 late audit).
+    for c in label.chars().take(4096) {
         if out.chars().count() >= MAX_LABEL_CHARS {
             break;
         }

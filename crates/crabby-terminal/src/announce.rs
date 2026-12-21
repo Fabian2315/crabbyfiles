@@ -81,13 +81,37 @@ pub struct Announcement {
 
 impl Announcement {
     /// Spoken form: repeats are named, not repeated.
+    /// Fields are public, so a forged announcement is
+    /// re-sanitised here exactly as `announce` would:
+    /// sequences stripped, controls/spoof removed, length
+    /// capped, examined input bounded. `repeat_count == 0`
+    /// violates the documented invariant and fails closed
+    /// to silence (proof14 late audit).
     pub fn spoken(&self) -> String {
+        if self.repeat_count == 0 {
+            return String::new();
+        }
+        let mut end = self.text.len().min(8192);
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stripped = crate::vt::strip_sequences(self.text[..end].as_bytes());
+        let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+        if text.is_empty() {
+            return String::new();
+        }
         if self.repeat_count > 1 {
-            format!("{} ({} times)", self.text, self.repeat_count)
+            format!("{} ({} times)", text, self.repeat_count)
         } else {
-            self.text.clone()
+            text
         }
     }
+}
+
+/// Signed age: a future timestamp has negative age, not
+/// age 0 forever (proof14 late audit).
+fn age_ms(now_ms: u64, then_ms: u64) -> i128 {
+    now_ms as i128 - then_ms as i128
 }
 
 /// Counts for status/agent reporting.
@@ -131,7 +155,11 @@ impl Announcer {
         // Strip escape sequences first: sanitising alone
         // would leave the printable tail of a CSI (`[31m`)
         // to be spoken aloud.
-        let stripped = crate::vt::strip_sequences(text.as_bytes());
+        let mut end = text.len().min(8192);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stripped = crate::vt::strip_sequences(text[..end].as_bytes());
         let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
         if text.is_empty() {
             return false;
@@ -141,7 +169,7 @@ impl Announcer {
         for pending in self.queue.iter_mut() {
             if pending.category == category
                 && pending.text == text
-                && now_ms.saturating_sub(pending.created_ms) < COALESCE_WINDOW_MS
+                && (0..COALESCE_WINDOW_MS as i128).contains(&age_ms(now_ms, pending.created_ms))
             {
                 pending.repeat_count = pending.repeat_count.saturating_add(1);
                 // An assertive repeat upgrades politeness: the
@@ -201,7 +229,13 @@ impl Announcer {
             return Some(announcement);
         }
         if let Some(last) = self.last_polite_spoken_ms {
-            if now_ms.saturating_sub(last) < POLITE_INTERVAL_MS {
+            if now_ms < last {
+                // Clock regression / poisoned future
+                // timestamp: spacing has elapsed, reset
+                // instead of locking polite speech out
+                // forever.
+                self.last_polite_spoken_ms = None;
+            } else if now_ms - last < POLITE_INTERVAL_MS {
                 return None;
             }
         }
@@ -248,7 +282,7 @@ impl Announcer {
     fn prune_expired(&mut self, now_ms: u64) {
         let before = self.queue.len();
         self.queue
-            .retain(|a| now_ms.saturating_sub(a.created_ms) < EXPIRY_MS);
+            .retain(|a| (0..EXPIRY_MS as i128).contains(&age_ms(now_ms, a.created_ms)));
         self.expired += (before - self.queue.len()) as u64;
     }
 }

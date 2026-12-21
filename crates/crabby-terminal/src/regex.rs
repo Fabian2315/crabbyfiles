@@ -778,7 +778,9 @@ impl Regex {
     /// already resolved by the caller); `(?i)` / `(?-i)` inside
     /// the pattern override it from where they appear.
     pub fn new(pattern: &str, insensitive: bool) -> Result<Regex, RegexError> {
-        let chars: Vec<char> = pattern.chars().collect();
+        // Cap before collecting: an unbounded pattern must
+        // not allocate whole to discover it is overlong.
+        let chars: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS + 1).collect();
         if chars.len() > MAX_PATTERN_CHARS {
             return Err(err(
                 format!("pattern longer than {MAX_PATTERN_CHARS} characters"),
@@ -915,7 +917,7 @@ fn assert_holds(assert: Assert, line: &[char], pos: usize) -> bool {
 /// escapes like `\D`, whose case means something else), for the
 /// find bar's smart-case decision in regex mode.
 pub fn has_uppercase_literal(pattern: &str) -> bool {
-    let mut chars = pattern.chars().peekable();
+    let mut chars = pattern.chars().take(MAX_PATTERN_CHARS + 1).peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
