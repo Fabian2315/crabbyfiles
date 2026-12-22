@@ -15,7 +15,9 @@
 //! action that needs explicit user confirmation at execution time.
 
 use crate::detection::{read_bounded_text, RuntimeInstall};
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{
+    esc, open_store_file, read_head_bytes, refuse_symlinked_store_parent, unesc_strict,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,10 +79,15 @@ pub enum PrefixHealth {
     NotADirectory,
     /// Directory exists and is empty: safe to initialize into.
     Empty,
-    /// All structural markers present.
+    /// All structural markers present with real content
+    /// evidence: a `drive_c/windows` system tree, registry
+    /// files carrying a `WINE REGISTRY` header, and (on Unix)
+    /// a `dosdevices/c:` link to `drive_c`. Empty or
+    /// marker-only trees are Partial, never Initialized.
     Initialized,
-    /// Some markers present, some missing (interrupted first run,
-    /// partial copy). Names the missing markers.
+    /// Some markers/evidence present, some missing or invalid
+    /// (interrupted first run, partial copy, hollow marker
+    /// tree). Names the missing evidence.
     Partial {
         missing: Vec<&'static str>,
     },
@@ -168,23 +175,99 @@ fn bounded_size(root: &Path) -> (u64, bool) {
 /// `[Software\\Wine]` section, `"Version"="win10"`. Registry files
 /// are text in Wine's format; this reads only that one value.
 pub fn parse_wine_windows_version(user_reg: &str) -> Option<String> {
+    // Values Wine actually writes for this key. Anything else
+    // (a future/unknown token, trailing junk after the quote,
+    // an unbounded planted string) is no evidence, not a
+    // version to report: the value is displayed and compared,
+    // so accepting arbitrary text would let a hostile
+    // user.reg forge version evidence of any size or shape.
+    const KNOWN: &[&str] = &[
+        "win11", "win10", "win81", "win8", "win7", "vista", "winxp", "win2k", "winme", "win98",
+        "win95", "win31", "win30", "nt40", "nt351",
+    ];
     let mut in_section = false;
-    for line in user_reg.lines() {
-        let line = line.trim();
+    let mut seen_section = false;
+    let mut found: Option<String> = None;
+    let mut ambiguous = false;
+    // Exact lines Wine writes: no trim repair, no case folding,
+    // no CR. A padded/case-variant section or key, or a second
+    // Wine section, is not version evidence.
+    for line in user_reg.split('\n') {
         if line.starts_with('[') {
-            in_section = line.eq_ignore_ascii_case("[Software\\\\Wine]");
+            in_section = line == "[Software\\\\Wine]";
+            if in_section {
+                if seen_section {
+                    ambiguous = true;
+                }
+                seen_section = true;
+            }
             continue;
         }
-        if in_section {
-            if let Some(rest) = line.strip_prefix("\"Version\"=") {
-                let value = rest.trim().trim_matches('"');
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
+        if in_section && line.starts_with("\"Version\"=") {
+            let rest = &line[10..];
+            let value = rest
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+                .filter(|v| KNOWN.contains(v))
+                .map(str::to_string);
+            match value {
+                Some(v) if found.is_none() && !ambiguous => found = Some(v),
+                // A second key (valid or not) makes the section
+                // ambiguous: Wine writes exactly one.
+                _ => ambiguous = true,
             }
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        found
+    }
+}
+
+/// A registry file counts as evidence only when its first line
+/// is the header Wine writes (`WINE REGISTRY Version 2`; the
+/// bare `WINE REGISTRY` spelling is also accepted). Empty,
+/// truncated, or garbage files — a hollow marker tree or an
+/// interrupted first run — are not initialized registries.
+/// Only the head is read, through the no-follow regular-file
+/// path, so a planted huge registry costs 128 bytes.
+fn registry_header_ok(path: &Path) -> bool {
+    let head = read_head_bytes(path, 128);
+    let first_line = head.split(|b| *b == b'\n').next().unwrap_or(&[]);
+    let first_line = match first_line.strip_suffix(b"\r") {
+        Some(line) => line,
+        None => first_line,
+    };
+    if first_line == b"WINE REGISTRY" {
+        return true;
+    }
+    match first_line.strip_prefix(b"WINE REGISTRY Version ") {
+        Some(version) => {
+            !version.is_empty() && version.len() <= 3 && version.iter().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Proton compatdata `version` contents Wine/Steam actually
+/// write: one short token such as `9.0-4`. Empty, multi-line,
+/// spaced, or digit-free contents are not version evidence.
+pub(crate) fn valid_proton_version(text: &str) -> Option<String> {
+    // Exact token, optionally one trailing LF: padding,
+    // blank lines and CR are not what Steam writes.
+    let value = text.strip_suffix('\n').unwrap_or(text);
+    let ok = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        && value.chars().any(|c| c.is_ascii_digit());
+    ok.then(|| value.to_string())
 }
 
 /// A structural marker counts only when it is really there:
@@ -232,28 +315,40 @@ fn inspect_wine_tree(
                  present, so this prefix is not initialized as spelled"
             ));
         }
+        // A world-writable marker lets other local users modify
+        // programs/registry inside the prefix; the root check in
+        // inspect_prefix does not cover the contents.
+        #[cfg(unix)]
+        if present {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = root.join(name).symlink_metadata() {
+                if meta.permissions().mode() & 0o002 != 0 {
+                    warnings.push(format!(
+                        "{name} is world-writable; other local users could \
+                         modify programs and registry inside this prefix"
+                    ));
+                }
+            }
+        }
         markers.push((name, present));
     }
-    let present = markers.iter().filter(|(_, p)| *p).count();
-    let health = if present == markers.len() {
-        PrefixHealth::Initialized
-    } else if present == 0 {
-        // Caller distinguishes Empty vs Foreign by directory content.
-        // Symlinked markers alone do not make this a prefix either.
-        PrefixHealth::Foreign
-    } else {
-        PrefixHealth::Partial {
-            missing: markers
-                .iter()
-                .filter(|(_, p)| !*p)
-                .map(|(name, _)| *name)
-                .collect(),
-        }
+    let marker_present = |name: &str| {
+        markers
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, p)| *p)
+            .unwrap_or(false)
     };
+    let structural_present = markers.iter().filter(|(_, p)| *p).count();
+
     // Arch evidence only from a real drive_c/windows tree, never
     // through a symlinked drive_c (or windows) component.
     let windows = root.join("drive_c/windows");
-    let arch = if marker_state(&root.join("drive_c"), true).0 && marker_state(&windows, true).0 {
+    let windows_tree = marker_present("drive_c")
+        && marker_state(&windows, true).0
+        && (marker_state(&windows.join("system32"), true).0
+            || marker_state(&windows.join("syswow64"), true).0);
+    let arch = if marker_present("drive_c") && marker_state(&windows, true).0 {
         if marker_state(&windows.join("syswow64"), true).0 {
             Some(PrefixArch::Win64)
         } else if marker_state(&windows.join("system32"), true).0 {
@@ -264,29 +359,92 @@ fn inspect_wine_tree(
     } else {
         None
     };
+    if marker_present("drive_c") && !windows_tree {
+        warnings.push(
+            "drive_c has no windows/system32 or windows/syswow64 directory; \
+             Wine never initialized this tree"
+                .into(),
+        );
+    }
+
+    // Registry files must carry Wine's header, not merely exist:
+    // zero-byte or garbage .reg files are a hollow marker tree.
+    let mut registry_evidence = |name: &'static str| -> bool {
+        if !marker_present(name) {
+            return false;
+        }
+        if registry_header_ok(&root.join(name)) {
+            true
+        } else {
+            warnings.push(format!(
+                "{name} is present but empty or lacks a WINE REGISTRY header; \
+                 it is not counted as initialized registry evidence"
+            ));
+            false
+        }
+    };
+    let system_reg_evidence = registry_evidence("system.reg");
+    let user_reg_evidence = registry_evidence("user.reg");
+
     // user.reg is parsed for one version value; cap the read so
     // a planted multi-GB registry is not loaded whole. Real
     // registries are far below this; oversize is honest
     // "no evidence", like an unreadable file. A symlinked
     // user.reg is not read through the link at all.
     const MAX_USER_REG_BYTES: u64 = 16 * 1024 * 1024;
-    let windows_version = if marker_state(&root.join("user.reg"), false).0 {
+    let windows_version = if marker_present("user.reg") {
         read_bounded_text(&root.join("user.reg"), MAX_USER_REG_BYTES)
             .ok()
             .and_then(|text| parse_wine_windows_version(&text))
     } else {
         None
     };
+
     let mut mappings = Vec::new();
+    // On Unix, dosdevices/c: must be a single symlink resolving
+    // to this prefix's drive_c: a missing, regular-file,
+    // duplicated (c:/C:), or misdirected (c: -> /) entry means
+    // Windows programs would not see this drive_c as C:.
+    // Non-Unix filesystems cannot hold `c:` names at all, so
+    // the evidence is waived there rather than always failing.
+    #[cfg(not(unix))]
+    let c_drive_evidence = true;
+    #[cfg(unix)]
+    let mut c_drive_evidence = false;
     // Drive mappings only from a real dosdevices directory, never
     // through a symlinked one.
-    if marker_state(&root.join("dosdevices"), true).0 {
+    if marker_present("dosdevices") {
         if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
             // Only drive letters matter (at most 26 mappings); cap
             // the listing so a planted dosdevices with millions of
-            // entries is not collected whole.
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
+            // entries is not collected whole. A truncated or
+            // partially unreadable listing is incomplete evidence:
+            // a duplicate C: or root drive past the cap would be
+            // invisible, so it must never read as a clean,
+            // initialized dosdevices.
+            const MAX_DOSDEVICES_ENTRIES: usize = 4096;
+            let mut entries: Vec<PathBuf> = Vec::new();
+            let mut listing_incomplete = false;
+            for entry in rd {
+                if entries.len() >= MAX_DOSDEVICES_ENTRIES {
+                    listing_incomplete = true;
+                    break;
+                }
+                match entry {
+                    Ok(e) => entries.push(e.path()),
+                    Err(_) => listing_incomplete = true,
+                }
+            }
+            if listing_incomplete {
+                warnings.push(format!(
+                    "dosdevices listing is truncated or unreadable past \
+                     {MAX_DOSDEVICES_ENTRIES} entries; drive mappings cannot \
+                     be fully verified"
+                ));
+            }
             entries.sort();
+            let mut seen_letters: Vec<char> = Vec::new();
+            let mut c_entries: Vec<PathBuf> = Vec::new();
             for entry in entries {
                 let name = entry
                     .file_name()
@@ -300,16 +458,77 @@ fn inspect_wine_tree(
                 if !letter.is_ascii_alphabetic() {
                     continue;
                 }
-                if let Ok(target) = std::fs::read_link(&entry) {
-                    mappings.push(DriveMapping {
-                        letter: letter.to_ascii_lowercase(),
+                let letter = letter.to_ascii_lowercase();
+                if seen_letters.contains(&letter) {
+                    warnings.push(format!(
+                        "dosdevices has duplicate drive {letter}: entries \
+                         (case variants); the mapping is ambiguous"
+                    ));
+                } else {
+                    seen_letters.push(letter);
+                }
+                if letter == 'c' {
+                    c_entries.push(entry.clone());
+                }
+                match std::fs::read_link(&entry) {
+                    Ok(target) => mappings.push(DriveMapping {
+                        letter,
                         target_exists: entry.exists(),
                         target,
-                    });
+                    }),
+                    Err(_) => warnings.push(format!(
+                        "dosdevices/{name} is not a symlink; Wine drive \
+                         mappings are symlinks, so it is ignored"
+                    )),
                 }
             }
+            #[cfg(unix)]
+            {
+                c_drive_evidence = !listing_incomplete
+                    && c_entries.len() == 1
+                    && marker_present("drive_c")
+                    && std::fs::canonicalize(&c_entries[0])
+                        .ok()
+                        .zip(std::fs::canonicalize(root.join("drive_c")).ok())
+                        .is_some_and(|(c, drive_c)| c == drive_c);
+            }
+        }
+        #[cfg(unix)]
+        if !c_drive_evidence {
+            warnings.push(
+                "dosdevices/c: is missing, duplicated, or does not resolve \
+                 to this prefix's drive_c; C: would not be this prefix"
+                    .into(),
+            );
         }
     }
+
+    // Initialized requires content evidence for every marker,
+    // not marker existence alone. Foreign is still decided by
+    // structural markers: a directory with none of them is the
+    // user's own files, however it is spelled.
+    let evidence: Vec<(&'static str, bool)> = vec![
+        ("drive_c", marker_present("drive_c")),
+        ("drive_c/windows/system32", windows_tree),
+        ("system.reg", system_reg_evidence),
+        ("user.reg", user_reg_evidence),
+        ("dosdevices", marker_present("dosdevices")),
+        ("dosdevices/c:", c_drive_evidence),
+    ];
+    let health = if structural_present == 0 {
+        // Symlinked markers alone do not make this a prefix either.
+        PrefixHealth::Foreign
+    } else if evidence.iter().all(|(_, ok)| *ok) {
+        PrefixHealth::Initialized
+    } else {
+        PrefixHealth::Partial {
+            missing: evidence
+                .iter()
+                .filter(|(_, ok)| !*ok)
+                .map(|(name, _)| *name)
+                .collect(),
+        }
+    };
     (health, arch, windows_version, mappings, warnings)
 }
 
@@ -392,16 +611,33 @@ pub fn inspect_prefix(path: &Path) -> PrefixInspection {
         };
     }
     let (kind, tree_root, proton_version) = if pfx_present {
-        // The version file is read only when it is a real file,
-        // never through a symlink.
-        let version = if marker_state(&path.join("version"), false).0 {
+        // The version file is evidence only when it is a real
+        // file (never read through a symlink) holding one
+        // plausible version token; compatdata without it was
+        // never finished by Proton, however complete pfx/ is.
+        let (version_present, version_is_symlink) = marker_state(&path.join("version"), false);
+        let version = if version_present {
             read_bounded_text(&path.join("version"), 4096)
                 .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+                .and_then(|v| valid_proton_version(&v))
         } else {
             None
         };
+        if version.is_none() {
+            warnings.push(
+                if version_is_symlink {
+                    "compatdata version file is a symlink; it is not counted \
+                     as present, so this compatdata is not initialized as spelled"
+                } else if version_present {
+                    "compatdata version file is empty or does not hold a \
+                     plausible Proton version; it is not counted as evidence"
+                } else {
+                    "compatdata version file is missing; Proton never \
+                     finished initializing this compatdata"
+                }
+                .into(),
+            );
+        }
         (
             Some(PrefixKind::ProtonCompatData),
             path.join("pfx"),
@@ -412,18 +648,39 @@ pub fn inspect_prefix(path: &Path) -> PrefixInspection {
     };
     let (health, arch, windows_version, mappings, tree_warnings) = inspect_wine_tree(&tree_root);
     warnings.extend(tree_warnings);
+    // A Proton tree is Initialized only with version evidence
+    // too; without it the inner tree's completeness is not
+    // rounded up to ready compatdata.
+    let health = if kind == Some(PrefixKind::ProtonCompatData) && proton_version.is_none() {
+        match health {
+            PrefixHealth::Initialized => PrefixHealth::Partial {
+                missing: vec!["version"],
+            },
+            PrefixHealth::Partial { mut missing } => {
+                if !missing.contains(&"version") {
+                    missing.push("version");
+                }
+                PrefixHealth::Partial { missing }
+            }
+            other => other,
+        }
+    } else {
+        health
+    };
     let kind = if health == PrefixHealth::Foreign {
         None
     } else {
         kind
     };
     for m in &mappings {
-        if m.letter == 'z' && m.target == Path::new("/") {
-            warnings.push(
-                "drive z: maps to / — Windows programs in this prefix can \
-                 read the whole host filesystem"
-                    .into(),
-            );
+        // Any letter mapped to / exposes the host filesystem,
+        // not just the conventional z:.
+        if m.target == Path::new("/") {
+            warnings.push(format!(
+                "drive {}: maps to / — Windows programs in this prefix can \
+                 read the whole host filesystem",
+                m.letter
+            ));
         }
         if !m.target_exists {
             warnings.push(format!(
@@ -603,9 +860,28 @@ impl PrefixRegistry {
             && path_text.as_bytes()[0].is_ascii_alphabetic()
             && path_text.as_bytes()[1] == b':'
             && matches!(path_text.as_bytes()[2], b'/' | b'\\');
+        // Shallow targets the delete plan would refuse are
+        // not registrable either (a `..` spelling of the root
+        // is caught by the normalized-depth check below).
+        // Lexical depth after `.`/`..` resolution, so a
+        // `C:/a/../..` spelling of the drive root is shallow
+        // too, not merely a short segment count.
+        let windows_depth = if windows_drive {
+            path_text[3..]
+                .split(['/', '\\'])
+                .fold(0usize, |depth, seg| match seg {
+                    "" | "." => depth,
+                    ".." => depth.saturating_sub(1),
+                    _ => depth + 1,
+                })
+        } else {
+            0
+        };
+        let windows_shallow = windows_drive && windows_depth < 2;
         if path_text.is_empty()
-            || !(prefix.path.is_absolute() || windows_drive)
+            || !(prefix.path.has_root() || windows_drive)
             || prefix.path.parent().is_none()
+            || windows_shallow
         {
             return Err(format!(
                 "prefix path {} must be an absolute directory path",
@@ -623,15 +899,63 @@ impl PrefixRegistry {
                 return Err(format!("runtime id {runtime:?} is not a valid identifier"));
             }
         }
+        // Timestamps are Unix seconds a real registry wrote:
+        // negative, last-used before created, or absurd
+        // far-future values are corrupt-store material.
+        const MAX_UNIX: i64 = 253_402_300_799; // 9999-12-31
+        if !(0..=MAX_UNIX).contains(&prefix.created_unix)
+            || prefix
+                .last_used_unix
+                .is_some_and(|t| !(prefix.created_unix..=MAX_UNIX).contains(&t))
+        {
+            return Err("prefix timestamps are not plausible Unix seconds".into());
+        }
         if self.get(&prefix.id).is_some() {
             return Err(format!("prefix id {:?} already exists", prefix.id));
         }
         let normalized = normalized_path_for_compare(&prefix.path);
+        // Depth in real directory names only: counting every
+        // component let a Windows rooted path (`/home/u/..`
+        // canonicalizing under `\\?\C:\home`) pass on its
+        // Prefix+RootDir components where the Unix spelling
+        // of the same shallow target is refused.
+        let normal_depth = normalized
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        // Lexical depth as spelled, too: a symlinked ancestor
+        // canonicalizes deeper than the spelling (`/home` is
+        // `/System/Volumes/Data/home` on macOS), which would
+        // let `/home/u/..` pass as deep when it names the
+        // shallow `/home`.
+        let lexical_depth = lexical_normalize(&prefix.path)
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        if !windows_drive && (normal_depth < 2 || lexical_depth < 2) {
+            return Err(format!(
+                "prefix path {} is too shallow to be a managed prefix",
+                prefix.path.display()
+            ));
+        }
         if self.prefixes.iter().any(|p| p.path == prefix.path)
             || self.normalized_paths.contains(&normalized)
         {
             return Err(format!(
                 "path {} is already registered to another prefix",
+                prefix.path.display()
+            ));
+        }
+        // Nested ownership is the duplicate-path hazard one
+        // level down: deleting/resetting the outer prefix tree
+        // would delete the inner prefix's saves with it.
+        if self
+            .normalized_paths
+            .iter()
+            .any(|other| normalized.starts_with(other) || other.starts_with(&normalized))
+        {
+            return Err(format!(
+                "path {} overlaps another registered prefix",
                 prefix.path.display()
             ));
         }
@@ -668,11 +992,16 @@ impl PrefixRegistry {
 
     pub fn mark_used(&mut self, id: &str, at_unix: i64) -> bool {
         match self.prefixes.iter_mut().find(|p| p.id == id) {
-            Some(p) => {
+            // Same timestamp rule as add: a mark before the
+            // prefix existed (or absurd) is refused, not stored.
+            Some(p)
+                if (p.created_unix..=253_402_300_799).contains(&at_unix)
+                    && p.last_used_unix.is_none_or(|last| at_unix >= last) =>
+            {
                 p.last_used_unix = Some(at_unix);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -729,26 +1058,37 @@ impl PrefixRegistry {
                         other => other.parse::<i64>().ok().map(Some),
                     };
                     match (
+                        unesc_strict(id),
+                        unesc_strict(name),
+                        unesc_strict(path),
+                        unesc_strict(runtime),
                         PrefixKind::from_str(kind),
                         PrefixArch::from_str(arch),
                         created.parse::<i64>(),
                         last_used_unix,
                     ) {
-                        (Some(kind), Some(arch), Ok(created_unix), Some(last_used_unix)) => {
-                            Some(ManagedPrefix {
-                                id: unesc(id),
-                                name: unesc(name),
-                                path: PathBuf::from(unesc(path)),
-                                kind,
-                                arch,
-                                runtime_id: match unesc(runtime).as_str() {
-                                    "-" => None,
-                                    other => Some(other.to_string()),
-                                },
-                                created_unix,
-                                last_used_unix,
-                            })
-                        }
+                        (
+                            Some(id),
+                            Some(name),
+                            Some(path),
+                            Some(runtime),
+                            Some(kind),
+                            Some(arch),
+                            Ok(created_unix),
+                            Some(last_used_unix),
+                        ) => Some(ManagedPrefix {
+                            id,
+                            name,
+                            path: PathBuf::from(path),
+                            kind,
+                            arch,
+                            runtime_id: match runtime.as_str() {
+                                "-" => None,
+                                other => Some(other.to_string()),
+                            },
+                            created_unix,
+                            last_used_unix,
+                        }),
                         _ => None,
                     }
                 }
@@ -969,9 +1309,14 @@ pub struct PrefixPlan {
 }
 
 fn shallow_or_root(path: &Path) -> bool {
-    // Refuse /, /home, /home/<user> style targets for create/delete:
-    // a prefix must be a dedicated directory below a base.
-    path.components().count() < 3
+    // Refuse /, /home, C:\, C:\base style targets for
+    // create/delete: a prefix must be a dedicated directory
+    // below a base. Count real directory names only, so a
+    // Windows Prefix+RootDir does not inflate the depth.
+    path.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count()
+        < 2
 }
 
 pub fn plan_create_prefix(
@@ -1030,7 +1375,8 @@ pub fn plan_create_prefix(
                 vec![
                     format!("Create directory {}", path.display()),
                     "Run wineboot --init with the env below (dry run; not executed)".into(),
-                    "Verify drive_c, system.reg, user.reg, dosdevices exist before first launch"
+                    "Verify drive_c/windows, registry headers, and dosdevices/c: \
+                     before first launch"
                         .into(),
                 ],
             )
@@ -2115,6 +2461,7 @@ mod tests {
         assert_eq!(report.bytes_removed, u64::MAX);
     }
 
+    #[cfg(unix)]
     #[test]
     fn drive_mapping_plan_validates_against_real_mappings() {
         let home = fixture_dir("prefix-drive");
@@ -2280,7 +2627,10 @@ mod tests {
                 "#!/bin/sh\n\
                  [ \"$1\" = wineboot ] && [ \"$2\" = --init ] && [ $# -eq 2 ] || exit 9\n\
                  [ \"$WINEARCH\" = win64 ] || exit 10\n\
-                 mkdir -p \"$WINEPREFIX/drive_c\" \"$WINEPREFIX/dosdevices\" || exit 11\n\
+                 mkdir -p \"$WINEPREFIX/drive_c/windows/system32\" \\\n\
+                   \"$WINEPREFIX/drive_c/windows/syswow64\" \\\n\
+                   \"$WINEPREFIX/dosdevices\" || exit 11\n\
+                 ln -s ../drive_c \"$WINEPREFIX/dosdevices/c:\" || exit 12\n\
                  printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/system.reg\"\n\
                  printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/user.reg\"\n",
             )
@@ -2603,5 +2953,473 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof7_nested_prefix_and_timestamp_rules() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: id.into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        // A prefix inside another prefix: deleting/resetting the
+        // outer tree deletes the inner app's saves. Both orders.
+        assert!(reg
+            .add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .is_err());
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .unwrap();
+        assert!(reg.add(entry("outer", "/home/u/compat/outer")).is_err());
+        // Siblings sharing a name prefix are not nested.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        reg.add(entry("outer2", "/home/u/compat/outer-2")).unwrap();
+        // Timestamps: negative, last-used before created, and
+        // absurd far-future values are corrupt-store material.
+        for (created, last) in [(-1, None), (100, Some(99)), (i64::MAX, None)] {
+            let mut reg = PrefixRegistry::new();
+            let mut p = entry("x", "/home/u/compat/x");
+            p.created_unix = created;
+            p.last_used_unix = last;
+            assert!(reg.add(p).is_err(), "created {created} last {last:?}");
+        }
+        assert!(!reg.mark_used("outer", -1));
+        assert!(!reg.mark_used("outer", 1_600_000_000));
+        assert!(reg.mark_used("outer", 1_700_000_100));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_registry_path_spelling_and_mark_used_monotonic() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: "P".into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        // `..` / `.` spellings rebind through symlinked
+        // ancestors and can name the root itself.
+        for path in [
+            "/tmp/x/../..",
+            "/home/u/..",
+            "/",
+            "/prefix",
+            "C:/",
+            "C:\\",
+            "C:/prefix",
+        ] {
+            let mut reg = PrefixRegistry::new();
+            assert!(reg.add(entry("p", path)).is_err(), "path {path}");
+        }
+        // last_used never moves backwards.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("p", "/home/u/compat/p")).unwrap();
+        assert!(reg.mark_used("p", 1_700_000_100));
+        assert!(!reg.mark_used("p", 1_700_000_050));
+        assert_eq!(reg.get("p").unwrap().last_used_unix, Some(1_700_000_100));
+    }
+
+    // ---- proof round 22: hostile / false-ready prefix evidence ----
+
+    fn partial_missing(got: &PrefixInspection) -> Vec<&'static str> {
+        match &got.health {
+            PrefixHealth::Partial { missing } => missing.clone(),
+            other => panic!("expected partial, got {other:?} ({got:?})"),
+        }
+    }
+
+    #[test]
+    fn proof22_empty_marker_prefix_is_not_initialized() {
+        // Seeded (proof20 owed): every structural marker exists
+        // but is empty — no windows tree, zero-byte registries,
+        // no c: drive. Marker-only evidence is not a prefix
+        // Wine ever initialized.
+        let home = fixture_dir("prefix-empty-markers");
+        let root = home.join("hollow");
+        std::fs::create_dir_all(root.join("drive_c")).unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        std::fs::write(root.join("system.reg"), "").unwrap();
+        std::fs::write(root.join("user.reg"), "").unwrap();
+        let got = inspect_prefix(&root);
+        assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
+        let missing = partial_missing(&got);
+        // `dosdevices/c:` evidence is waived off Unix (the
+        // name cannot exist there), so it is only expected
+        // in the missing list on Unix.
+        #[cfg(unix)]
+        let expected = [
+            "system.reg",
+            "user.reg",
+            "drive_c/windows/system32",
+            "dosdevices/c:",
+        ];
+        #[cfg(not(unix))]
+        let expected = ["system.reg", "user.reg", "drive_c/windows/system32"];
+        for name in expected {
+            assert!(missing.contains(&name), "missing {missing:?} lacks {name}");
+        }
+        assert_eq!(got.arch, None);
+        assert_eq!(got.windows_version, None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof22_garbage_or_truncated_registry_is_not_initialized() {
+        let home = fixture_dir("prefix-garbage-reg");
+        for (tag, system, user) in [
+            ("garbage", "hello\n", "not a registry\n"),
+            ("truncated", "WINE REG", "WINE REGISTRY Vers"),
+            ("binary", "\u{0}\u{1}\u{2}reg", "WINE REGISTRYjunk\n"),
+        ] {
+            let root = home.join(tag);
+            make_wine_prefix(&root, true);
+            std::fs::write(root.join("system.reg"), system).unwrap();
+            std::fs::write(root.join("user.reg"), user).unwrap();
+            let got = inspect_prefix(&root);
+            let missing = partial_missing(&got);
+            assert!(missing.contains(&"system.reg"), "{tag}: {missing:?}");
+            assert!(missing.contains(&"user.reg"), "{tag}: {missing:?}");
+            assert!(
+                got.warnings
+                    .iter()
+                    .any(|w| w.contains("system.reg") && w.contains("WINE REGISTRY")),
+                "{tag}: {:?}",
+                got.warnings
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof22_drive_c_without_windows_tree_is_not_initialized() {
+        let home = fixture_dir("prefix-no-windows");
+        // drive_c with game files but no windows/ at all.
+        let root = home.join("games-only");
+        make_wine_prefix(&root, true);
+        std::fs::remove_dir_all(root.join("drive_c/windows")).unwrap();
+        std::fs::create_dir_all(root.join("drive_c/Games")).unwrap();
+        let got = inspect_prefix(&root);
+        assert!(partial_missing(&got).contains(&"drive_c/windows/system32"));
+        assert_eq!(got.arch, None);
+        // windows/ present but neither system32 nor syswow64.
+        let root = home.join("windows-empty");
+        make_wine_prefix(&root, true);
+        std::fs::remove_dir_all(root.join("drive_c/windows/system32")).unwrap();
+        std::fs::remove_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
+        let got = inspect_prefix(&root);
+        assert!(partial_missing(&got).contains(&"drive_c/windows/system32"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof22_c_drive_missing_or_misdirected_is_not_initialized() {
+        let home = fixture_dir("prefix-c-drive");
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+            (
+                "missing",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("dosdevices/c:")).unwrap();
+                }),
+            ),
+            (
+                "regular-file",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("dosdevices/c:")).unwrap();
+                    std::fs::write(root.join("dosdevices/c:"), "not a link").unwrap();
+                }),
+            ),
+            (
+                "root",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("dosdevices/c:")).unwrap();
+                    std::os::unix::fs::symlink("/", root.join("dosdevices/c:")).unwrap();
+                }),
+            ),
+            (
+                "dosdevices",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("dosdevices/c:")).unwrap();
+                    std::os::unix::fs::symlink("../dosdevices", root.join("dosdevices/c:"))
+                        .unwrap();
+                }),
+            ),
+        ];
+        // Case-variant duplicate drive: only constructible on
+        // a case-sensitive filesystem. Default APFS is
+        // case-insensitive, so `C:` already exists as `c:`
+        // there and the duplicate cannot occur either.
+        #[cfg(not(target_os = "macos"))]
+        cases.push((
+            "duplicate-case",
+            Box::new(|root: &Path| {
+                std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+            }),
+        ));
+        for (tag, mutate) in cases {
+            let root = home.join(tag);
+            make_wine_prefix(&root, true);
+            mutate(&root);
+            let got = inspect_prefix(&root);
+            assert!(
+                partial_missing(&got).contains(&"dosdevices/c:"),
+                "{tag}: {:?}",
+                got.health
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof22_proton_version_evidence_required() {
+        let home = fixture_dir("prefix-proton-version");
+        for (tag, version) in [
+            ("missing", None),
+            ("empty", Some("")),
+            ("garbage", Some("garbage\n")),
+            ("multiline", Some("9.0\ninjected=1\n")),
+            ("spaces", Some("9.0 beta\n")),
+        ] {
+            let root = home.join(tag);
+            make_wine_prefix(&root.join("pfx"), true);
+            if let Some(v) = version {
+                std::fs::write(root.join("version"), v).unwrap();
+            }
+            let got = inspect_prefix(&root);
+            assert_eq!(got.kind, Some(PrefixKind::ProtonCompatData), "{tag}");
+            assert!(
+                partial_missing(&got).contains(&"version"),
+                "{tag}: {:?}",
+                got.health
+            );
+            assert_eq!(got.proton_version, None, "{tag}");
+        }
+        // A symlinked version file is not evidence either.
+        #[cfg(unix)]
+        {
+            let root = home.join("symlinked");
+            make_wine_prefix(&root.join("pfx"), true);
+            let elsewhere = home.join("elsewhere-version");
+            std::fs::write(&elsewhere, "9.0-4\n").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join("version")).unwrap();
+            let got = inspect_prefix(&root);
+            assert!(partial_missing(&got).contains(&"version"), "{got:?}");
+            assert_eq!(got.proton_version, None);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof22_windows_version_value_is_strict() {
+        let reg = |value_line: &str| {
+            format!("WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n{value_line}\n")
+        };
+        assert_eq!(
+            parse_wine_windows_version(&reg("\"Version\"=\"win10\"")).as_deref(),
+            Some("win10")
+        );
+        // Case-variant values are not what Wine writes (proof145).
+        assert_eq!(
+            parse_wine_windows_version(&reg("\"Version\"=\"WIN10\"")),
+            None
+        );
+        for bad in [
+            "\"Version\"=\"win10\"junk",
+            "\"Version\"=\"win9999\"",
+            "\"Version\"=\"win 10\"",
+            "\"Version\"='win10'",
+            "\"Version\"=win10",
+            "\"Version\"=\"\"",
+        ] {
+            assert_eq!(parse_wine_windows_version(&reg(bad)), None, "{bad}");
+        }
+        let huge = format!("\"Version\"=\"{}\"", "w".repeat(8192));
+        assert_eq!(parse_wine_windows_version(&reg(&huge)), None);
+        // Duplicate keys in the section are ambiguous evidence.
+        let dup = reg("\"Version\"=\"win10\"\n\"Version\"=\"win7\"");
+        assert_eq!(parse_wine_windows_version(&dup), None);
+        // Hostile multibyte lines must not panic the parser.
+        let evil = reg("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\n\"Version\"=\"win10\"");
+        assert_eq!(parse_wine_windows_version(&evil).as_deref(), Some("win10"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof22_hostile_drive_mappings_warn() {
+        let home = fixture_dir("prefix-hostile-drives");
+        let root = home.join("pfx");
+        make_wine_prefix(&root, true);
+        // Any drive mapped to / exposes the whole host fs, not
+        // just z:.
+        std::os::unix::fs::symlink("/", root.join("dosdevices/d:")).unwrap();
+        // Case-variant duplicate of an existing letter
+        // (not constructible on case-insensitive APFS).
+        #[cfg(not(target_os = "macos"))]
+        std::os::unix::fs::symlink("/etc", root.join("dosdevices/D:")).unwrap();
+        // A non-symlink drive entry is ignored by Wine; say so.
+        std::fs::write(root.join("dosdevices/e:"), "not a link").unwrap();
+        let got = inspect_prefix(&root);
+        assert!(
+            got.warnings
+                .iter()
+                .any(|w| w.contains("drive d:") && w.contains("whole host")),
+            "{:?}",
+            got.warnings
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            got.warnings.iter().any(|w| w.contains("duplicate")),
+            "{:?}",
+            got.warnings
+        );
+        assert!(
+            got.warnings
+                .iter()
+                .any(|w| w.contains("e:") && w.contains("not a symlink")),
+            "{:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof22_world_writable_markers_warn() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = fixture_dir("prefix-world-writable");
+        let root = home.join("pfx");
+        make_wine_prefix(&root, true);
+        std::fs::set_permissions(
+            root.join("system.reg"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        std::fs::set_permissions(root.join("drive_c"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        let got = inspect_prefix(&root);
+        for name in ["system.reg", "drive_c"] {
+            assert!(
+                got.warnings
+                    .iter()
+                    .any(|w| w.contains(name) && w.contains("world-writable")),
+                "{name}: {:?}",
+                got.warnings
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    #[test]
+    fn proof23_dosdevices_listing_truncation_is_not_initialized() {
+        // Seeded: the dosdevices scan capped at 4096 entries in
+        // raw readdir order and silently treated the truncated
+        // listing as complete evidence, so a duplicate C: (or
+        // root drive) past the cap was invisible and the prefix
+        // still reported Initialized.
+        let home = fixture_dir("prefix-proof23-dosdevices-cap");
+        let root = home.join("pfx");
+        std::fs::create_dir_all(root.join("drive_c/windows/system32")).unwrap();
+        std::fs::create_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
+        std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
+        // Duplicate-case drive past the cap is the seeded
+        // hazard, but it is only constructible on a
+        // case-sensitive filesystem: default APFS is
+        // case-insensitive, so creating `C:` beside `c:`
+        // fails AlreadyExists there (and the duplicate
+        // cannot occur either), same as proof22. The
+        // truncation proof below does not depend on it.
+        #[cfg(not(target_os = "macos"))]
+        std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+        // Junk entries push the listing past the scan cap
+        // (4096 junk + c: alone exceeds it, with or without
+        // the duplicate); the duplicate may or may not be
+        // seen, but the listing is provably incomplete
+        // either way, so the truncation warning and the
+        // not-Initialized verdict must hold on macOS too.
+        for n in 0..4096 {
+            std::fs::write(root.join(format!("dosdevices/junk-{n:04}")), "").unwrap();
+        }
+        let got = inspect_prefix(&root);
+        assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
+        assert!(
+            got.warnings.iter().any(|w| w.contains("truncat")),
+            "{:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn proof31_unknown_escape_skips_not_rewrites_path_or_id() {
+        let text = "P\tpfx\\q1\tName\t/home/u/pfx\twine\twin64\t-\t7\t-\n\
+                    P\tpfx-2\tName\t/home/u/bad\\qpfx\twine\twin64\t-\t7\t-\n\
+                    P\tpfx-3\tName\t/home/u/good\twine\twin64\t-\t7\t-\n";
+        let (reg, skipped) = PrefixRegistry::parse(text);
+        assert_eq!(skipped, 2, "{:?}", reg.prefixes());
+        assert_eq!(reg.prefixes().len(), 1);
+        assert_eq!(reg.prefixes()[0].id, "pfx-3");
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_proton_and_wine_version_exact() {
+        for bad in [
+            " 9.0-4\n",
+            "9.0-4 \n",
+            "9.0-4\r\n",
+            "9.0-4\n\n",
+            "\n9.0-4\n",
+            "\u{a0}9.0-4\n",
+            "9.0-4\u{a0}\n",
+        ] {
+            assert_eq!(valid_proton_version(bad), None, "{bad:?}");
+        }
+        assert_eq!(valid_proton_version("9.0-4\n").as_deref(), Some("9.0-4"));
+        assert_eq!(valid_proton_version("9.0-4").as_deref(), Some("9.0-4"));
+        let reg = |body: &str| format!("WINE REGISTRY Version 2\n\n{body}");
+        for bad in [
+            "[Software\\\\Wine]\n\"Version\"=\"WIN10\"\n",
+            "[software\\\\wine]\n\"Version\"=\"win10\"\n",
+            " [Software\\\\Wine]\n\"Version\"=\"win10\"\n",
+            "[Software\\\\Wine] \n\"Version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n \"Version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n\"version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\" =\"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\"= \"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\" \n",
+            "[Software\\\\Wine]\r\n\"Version\"=\"win10\"\r\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\"\n[Software\\\\Wine]\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\"\n[Software\\\\Wine]\n\"Version\"=\"win7\"\n",
+        ] {
+            assert_eq!(parse_wine_windows_version(&reg(bad)), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_wine_windows_version(&reg("[Software\\\\Wine]\n\"Version\"=\"win10\"\n"))
+                .as_deref(),
+            Some("win10")
+        );
     }
 }

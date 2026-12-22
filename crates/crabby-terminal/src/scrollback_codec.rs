@@ -29,7 +29,11 @@
 //! exactly. Lines longer than a block are truncated to
 //! [`MAX_LINE_BYTES`] on ingest and counted, matching the
 //! scrollback ring's own "a pathological line is not text"
-//! stance.
+//! stance. Embedded `\n`/`\r`/`\\` in a line are escaped on
+//! ingest (`\\n`, `\\r`, `\\\\`) and unescaped on read, so a
+//! line containing a newline cannot corrupt line addressing
+//! or make the archive's own bytes undecodable (proof
+//! round 4).
 
 use crate::grid_codec::crc32;
 use std::collections::HashMap;
@@ -375,6 +379,63 @@ pub struct Archive {
     dropped_lines: usize,
 }
 
+/// Escape one line for storage: `\\`, `\n` and `\r` become
+/// two-byte sequences, so the stored form contains no raw
+/// newline but the terminator. Truncates (counted by the
+/// caller via the returned flag) so the *stored* form fits
+/// [`MAX_LINE_BYTES`] — the decoder's per-line cap — even
+/// when escaping expands the line.
+fn escape_line(line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len().min(MAX_LINE_BYTES));
+    let mut truncated = false;
+    for ch in line.chars() {
+        let esc: &str = match ch {
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            _ => "",
+        };
+        let piece_len = if esc.is_empty() { ch.len_utf8() } else { 2 };
+        if out.len() + piece_len > MAX_LINE_BYTES {
+            truncated = true;
+            break;
+        }
+        if esc.is_empty() {
+            out.push(ch);
+        } else {
+            out.push_str(esc);
+        }
+    }
+    (out, truncated)
+}
+
+/// Inverse of [`escape_line`]. Unknown escapes (crafted
+/// archive) are kept literal rather than invented.
+fn unescape_line(stored: &str) -> String {
+    if !stored.contains('\\') {
+        return stored.to_string();
+    }
+    let mut out = String::with_capacity(stored.len());
+    let mut chars = stored.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 impl Archive {
     /// Pack lines into blocks. Caps: excess lines/bytes are
     /// dropped from the *end* and counted (the ring keeps the
@@ -416,21 +477,23 @@ impl Archive {
         };
 
         for (index, line) in lines.iter().enumerate() {
-            if index >= MAX_LINES || total_orig >= MAX_ARCHIVE_BYTES || blocks.len() >= MAX_BLOCKS {
+            if index >= MAX_LINES || blocks.len() >= MAX_BLOCKS {
                 dropped_lines += lines.len() - index;
                 break;
             }
-            let mut text = *line;
-            if text.len() > MAX_LINE_BYTES {
-                // Truncate on a char boundary.
-                let mut end = MAX_LINE_BYTES;
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text = &text[..end];
+            let (text, truncated) = escape_line(line);
+            if truncated {
                 truncated_lines += 1;
             }
             let need = text.len() + 1; // + '\n'
+                                       // Charge the cap *before* adding (proof round 4:
+                                       // checking `total >= MAX` first let a maximal
+                                       // archive overshoot MAX_ARCHIVE_BYTES, and its
+                                       // own decoder then refused it).
+            if total_orig + need > MAX_ARCHIVE_BYTES {
+                dropped_lines += lines.len() - index;
+                break;
+            }
             if current_lines > 0 && current.len() + need > TARGET_BLOCK_BYTES {
                 flush(
                     &mut current,
@@ -451,14 +514,20 @@ impl Archive {
             current_lines += 1;
             total_orig += need;
         }
-        flush(
-            &mut current,
-            current_first,
-            current_lines,
-            &mut blocks,
-            &mut data,
-            &mut offsets,
-        );
+        if blocks.len() >= MAX_BLOCKS && current_lines > 0 {
+            // The final flush must not mint block MAX+1,
+            // which the decoder would refuse.
+            dropped_lines += current_lines;
+        } else {
+            flush(
+                &mut current,
+                current_first,
+                current_lines,
+                &mut blocks,
+                &mut data,
+                &mut offsets,
+            );
+        }
         Archive {
             blocks,
             data,
@@ -501,8 +570,16 @@ impl Archive {
     pub fn block_text(&self, block: usize) -> Result<String, CodecError> {
         let raw = decompress_block(self.block_bytes(block)?)?;
         // Ingest was &str, so valid UTF-8; a crafted archive may
-        // not be — lossy conversion keeps this total.
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+        // not be — lossy conversion keeps this total. Stored
+        // lines are unescaped; each keeps its trailing '\n'.
+        let stored = String::from_utf8_lossy(&raw);
+        let count = self.blocks.get(block).map(|b| b.line_count).unwrap_or(0);
+        let mut out = String::with_capacity(stored.len());
+        for stored_line in stored.split('\n').take(count) {
+            out.push_str(&unescape_line(stored_line));
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     /// Which block holds `line` (binary search over the index).
@@ -532,11 +609,15 @@ impl Archive {
         if line - info.first_line >= info.line_count {
             return Err(CodecError::LineOutOfRange);
         }
-        let text = self.block_text(block)?;
-        text.lines()
+        let raw = decompress_block(self.block_bytes(block)?)?;
+        let stored = String::from_utf8_lossy(&raw);
+        // Split on '\n' only: str::lines() also eats a
+        // trailing '\r', silently altering the line.
+        stored
+            .split('\n')
             .take(info.line_count)
             .nth(line - info.first_line)
-            .map(|s| s.to_string())
+            .map(unescape_line)
             .ok_or(CodecError::LineOutOfRange)
     }
 
@@ -577,16 +658,17 @@ impl Archive {
             if block_end <= start || info.first_line >= end {
                 continue;
             }
-            let text = self.block_text(block)?;
+            let raw = decompress_block(self.block_bytes(block)?)?;
+            let stored = String::from_utf8_lossy(&raw);
             // Cap per block at the claimed line_count: extra
             // newlines in a crafted payload are not lines.
-            for (k, text_line) in text.lines().take(info.line_count).enumerate() {
+            for (k, text_line) in stored.split('\n').take(info.line_count).enumerate() {
                 if out.len() >= count {
                     break;
                 }
                 let absolute = info.first_line + k;
                 if absolute >= start && absolute < end {
-                    out.push(text_line.to_string());
+                    out.push(unescape_line(text_line));
                 }
             }
         }

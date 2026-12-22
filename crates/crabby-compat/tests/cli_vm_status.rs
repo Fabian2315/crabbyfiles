@@ -71,7 +71,10 @@ fn disk_only_present_exits_zero_with_summary() {
     let text = stdout(&out);
     assert!(text.contains("vm: win"), "{text}");
     assert!(text.contains("disk: present"), "{text}");
-    assert!(text.contains(fx.disk.to_str().unwrap()), "{text}");
+    assert!(
+        text.contains(&fx.disk.to_str().unwrap().replace('\\', "\\\\")),
+        "{text}"
+    );
     // Every seam is reported, unconfigured ones as such.
     for seam in [
         "firmware-code: not-configured",
@@ -120,7 +123,7 @@ fn configured_but_absent_qmp_socket_exits_one() {
     let text = stdout(&out);
     assert!(text.contains("disk: present"), "{text}");
     assert!(text.contains("qmp-socket: absent"), "{text}");
-    assert!(text.contains(&socket_arg), "{text}");
+    assert!(text.contains(&socket_arg.replace('\\', "\\\\")), "{text}");
     assert!(
         text.contains("summary: 2 configured, 1 present, 1 absent, 0 refused"),
         "{text}"

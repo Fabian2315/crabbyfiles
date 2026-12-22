@@ -402,7 +402,14 @@ fn plan_ops(base: Option<&Grid>, next: &Grid) -> Vec<Op> {
 }
 
 fn encode_with(base: Option<&Grid>, next: &Grid) -> (Vec<u8>, FrameStats) {
-    let ops = plan_ops(base, next);
+    let mut ops = plan_ops(base, next);
+    if ops.len() > MAX_OPS {
+        // Alternating short runs on a max-size grid plan
+        // more ops than the decoder accepts; emitting them
+        // would produce a frame our own decoder refuses.
+        // One literal op always fits (cells are capped).
+        ops = vec![Op::Literal(next.cells.clone())];
+    }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.push(if base.is_some() {
@@ -687,7 +694,11 @@ pub fn estimate_keyframe_bytes(grid: &Grid) -> usize {
     if !grid.is_valid() {
         return 0;
     }
-    let ops = plan_ops(None, grid);
+    let mut ops = plan_ops(None, grid);
+    if ops.len() > MAX_OPS {
+        // Mirror encode_with's op-cap fallback.
+        ops = vec![Op::Literal(grid.cells.clone())];
+    }
     let mut bytes = 4
         + 1
         + varint_len(grid.cols as u32)

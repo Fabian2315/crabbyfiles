@@ -83,6 +83,11 @@ enum Fingerprint {
     Oversized {
         len: u64,
     },
+    /// Present but unreadable (directory, FIFO/device,
+    /// permission, transient I/O). Distinct from `Missing`:
+    /// reporting it as Deleted would be a false "the file
+    /// was deleted" for a file that is right there.
+    Unreadable,
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -100,22 +105,47 @@ struct Snapshot {
 }
 
 fn snapshot(path: &Path) -> Snapshot {
-    let mut file = match std::fs::File::open(path) {
+    let unreadable = Snapshot {
+        fingerprint: Fingerprint::Unreadable,
+        bytes: None,
+    };
+    // O_NONBLOCK + fstat regular-file check: a FIFO or
+    // device planted at the settings path must refuse
+    // promptly, never block the shell loop on open/read
+    // (a symlink to /dev/zero would otherwise be read in
+    // full every poll). Symlinks to regular files (dotfile
+    // setups) still work.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        options.custom_flags(flags);
+    }
+    let mut file = match options.open(path) {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Snapshot {
                 fingerprint: Fingerprint::Missing,
                 bytes: None,
             }
         }
+        Err(_) => return unreadable,
     };
-    if let Ok(meta) = file.metadata() {
-        if meta.len() > MAX_CONFIG_BYTES {
-            return Snapshot {
-                fingerprint: Fingerprint::Oversized { len: meta.len() },
-                bytes: None,
-            };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_CONFIG_BYTES {
+                return Snapshot {
+                    fingerprint: Fingerprint::Oversized { len: meta.len() },
+                    bytes: None,
+                };
+            }
         }
+        _ => return unreadable,
     }
     let mut bytes = Vec::new();
     if file
@@ -124,10 +154,7 @@ fn snapshot(path: &Path) -> Snapshot {
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return Snapshot {
-            fingerprint: Fingerprint::Missing,
-            bytes: None,
-        };
+        return unreadable;
     }
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Snapshot {
@@ -190,6 +217,13 @@ impl ConfigWatcher {
         }
         match self.pending {
             Some((fp, since)) if fp == snap.fingerprint => {
+                if now_ms < since {
+                    // Clock stepped back past the arming time:
+                    // re-arm from now instead of wedging the
+                    // debounce until wall time catches up.
+                    self.pending = Some((fp, now_ms));
+                    return None;
+                }
                 if now_ms.saturating_sub(since) < CONFIG_DEBOUNCE_MS || defer {
                     return None;
                 }
@@ -204,6 +238,12 @@ impl ConfigWatcher {
         self.known = snap.fingerprint;
         Some(match snap.fingerprint {
             Fingerprint::Missing => ConfigReload::Deleted,
+            Fingerprint::Unreadable => ConfigReload::Corrupt {
+                detail: format!(
+                    "{} is present but unreadable (not a regular file, or no permission); keeping current settings",
+                    self.path.display()
+                ),
+            },
             Fingerprint::Oversized { len } => ConfigReload::Corrupt {
                 detail: format!(
                     "{} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
@@ -237,6 +277,23 @@ impl ConfigWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_clock_step_back_does_not_wedge_debounce() {
+        let path = temp_path("clockback");
+        std::fs::write(&path, "[personalization]\ntheme = \"dark\"\n").unwrap();
+        let mut w = ConfigWatcher::new(path.clone());
+        std::fs::write(&path, "[personalization]\ntheme = \"light\"\n").unwrap();
+        // Arm the debounce at a far-future clock reading, then
+        // the loop clock steps back (restart / correction).
+        assert!(w.poll(1_000_000, false).is_none());
+        assert!(w.poll(2_000, false).is_none());
+        match w.poll(2_000 + CONFIG_DEBOUNCE_MS, false) {
+            Some(ConfigReload::Changed(cfg)) => {
+                assert_eq!(cfg.get_string("personalization.theme"), Some("light"));
+            }
+            other => panic!("expected Changed after clock step back, got {other:?}"),
+        }
+    }
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
@@ -369,5 +426,63 @@ mod tests {
         std::fs::write(&path, "[personalization]\ntheme = \"glass\"\n").unwrap();
         w.note_current();
         assert!(poll_until(&mut w, 9_000).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-config-watch-p3-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.toml")
+    }
+    fn poll_until(w: &mut ConfigWatcher, start: u64) -> Option<ConfigReload> {
+        let _ = w.poll(start, false);
+        w.poll(start + CONFIG_DEBOUNCE_MS + 1, false)
+    }
+    #[test]
+    fn fifo_and_directory_are_corrupt_never_deleted_or_hang() {
+        // Directory in place of the settings file.
+        let path = temp_path("dir-as-file");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut w = ConfigWatcher::new(path.clone());
+        // Baseline is unreadable; replacing with a real file reloads.
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "[personalization]\ntheme = \"dark\"\n").unwrap();
+        assert!(matches!(
+            poll_until(&mut w, 1_000),
+            Some(ConfigReload::Changed(_))
+        ));
+        // Now replace the file with a directory: Corrupt, not Deleted.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        match poll_until(&mut w, 5_000) {
+            Some(ConfigReload::Corrupt { .. }) => {}
+            other => panic!("expected Corrupt for directory, got {other:?}"),
+        }
+        #[cfg(unix)]
+        {
+            // FIFO: snapshot must return promptly, not block on open.
+            let fifo = temp_path("fifo");
+            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc_mkfifo(c.as_ptr()) }, 0);
+            let mut w = ConfigWatcher::new(fifo.clone());
+            match poll_until(&mut w, 9_000) {
+                None | Some(ConfigReload::Corrupt { .. }) => {}
+                other => panic!("expected no Deleted for FIFO, got {other:?}"),
+            }
+        }
+    }
+    #[cfg(unix)]
+    unsafe fn libc_mkfifo(path: *const std::os::raw::c_char) -> i32 {
+        extern "C" {
+            fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+        }
+        unsafe { mkfifo(path, 0o644) }
     }
 }
