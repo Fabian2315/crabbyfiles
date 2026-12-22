@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: quoted-string local parts and domain literals (2026-12-22)
+- **New `crates/crabby-mail/src/mailbox.rs`** (AI-assisted,
+  Roshan-directed): one RFC 5321/5322 addr-spec parser and
+  canonicaliser. Quoted-string local parts (`"a b"@example.com`,
+  `"a@b"@example.com`) and domain literals (`maya@[127.0.0.1]`,
+  `maya@[IPv6:2001:db8::1]`, general `[tag:content]`) were
+  refused as invalid (named in `crates/crabby-mail/GAPS.md`);
+  they now parse, canonicalise (quoted dot-atom unquotes,
+  domains/tags case-fold, IPv6 compresses), and compare by
+  identity key. Hostile shapes stay refused by name: empty
+  quoted local, tab/control anywhere, leading-zero or
+  out-of-range IPv4 octets, untagged `[::1]`, IPv6 zone ids,
+  list/comment syntax inside a general literal, single-label
+  or numeric-TLD named domains, over-64-octet local parts.
+- **Wired through**: `is_valid_email` delegates to the parser;
+  `Address::parse` treats angle brackets inside quoted strings
+  as data; `Address::full()` renders the canonical mailbox
+  (a quoted local part is no longer whitespace-stripped into
+  a different mailbox) and quotes display names carrying
+  specials; `parse_address_list` is domain-literal aware
+  (`:`/`;`/`,` inside `[...]` are data, not group syntax);
+  SMTP envelope validation and the contacts typo-guard accept
+  the new shapes (previous accepts unchanged, SMTPUTF8 path
+  untouched); Sieve `:localpart`/`:domain` now match
+  literal-domain addresses. Autodiscovery still refuses
+  literal domains (no DNS lookup of a literal).
+- **Honest limits**: ASCII addr-specs only here (SMTPUTF8
+  stays in `protocol`); general-literal content is restricted
+  to list-safe characters; no real-server or real-Windows
+  proof (Mail retest still owed). Offline unit + hostile
+  corpus tests only.
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

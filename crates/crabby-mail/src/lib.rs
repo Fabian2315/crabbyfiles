@@ -388,6 +388,11 @@ pub use safety::{
     MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
     MAX_BODY_SCAN_BYTES, MAX_LINKS_ASSESSED,
 };
+pub mod mailbox;
+pub use mailbox::{
+    canonical_mailbox, is_valid_mailbox, parse_mailbox as parse_addr_spec, MailDomain, Mailbox,
+    MAX_DOMAIN_BYTES, MAX_LOCAL_BYTES, MAX_MAILBOX_BYTES,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{
@@ -508,9 +513,27 @@ impl Address {
         // mailbox. A comment after the closing '>' stays
         // refused (proof83): trailing material after an angle
         // address is not one address another reader agrees on.
-        if let Some(gt) = raw.rfind('>') {
-            if !raw[gt + 1..].trim_matches([' ', '\t']).is_empty() {
-                return None;
+        {
+            // Last '>' outside any quoted-string: a '>' inside
+            // a quoted local part (`"c>d"@example.com`) is data.
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut last_gt = None;
+            for (i, ch) in raw.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && ch == '>' {
+                    last_gt = Some(i);
+                }
+            }
+            if let Some(gt) = last_gt {
+                if !raw[gt + 1..].trim_matches([' ', '\t']).is_empty() {
+                    return None;
+                }
             }
         }
         let stripped = strip_address_comments(raw)?;
@@ -518,7 +541,28 @@ impl Address {
         if raw.is_empty() {
             return None;
         }
-        if let (Some(lt), Some(gt)) = (raw.find('<'), raw.rfind('>')) {
+        // Angle brackets inside a quoted-string (display name
+        // or quoted local part) are data, not syntax:
+        // `"a<b" <"c>d"@example.com>` is one mailbox.
+        let (mut lt, mut gt) = (None, None);
+        {
+            let mut in_quotes = false;
+            let mut escaped = false;
+            for (i, ch) in raw.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && ch == '<' && lt.is_none() {
+                    lt = Some(i);
+                } else if !in_quotes && ch == '>' {
+                    gt = Some(i);
+                }
+            }
+        }
+        if let (Some(lt), Some(gt)) = (lt, gt) {
             // The angle address must be the whole tail: trailing
             // junk or a second angle address is not one address
             // another reader would agree on.
@@ -576,15 +620,32 @@ impl Address {
     pub fn full(&self) -> String {
         // Render sanitized even if the fields were mutated after
         // construction: a stored name/email must never inject a
-        // header line or a bidi spoof into outgoing mail.
-        let email: String = self
-            .email
-            .chars()
-            .filter(|c| !c.is_whitespace() && !c.is_control() && !is_invisible_format(*c))
-            .collect();
+        // header line or a bidi spoof into outgoing mail. A
+        // mailbox that parses renders in canonical form, so a
+        // quoted local part (`"a b"@example.com`) keeps its
+        // space instead of being whitespace-stripped into a
+        // different mailbox; an unparseable stored value keeps
+        // the old strip-everything-dangerous rendering.
+        let email = match mailbox::canonical_mailbox(self.email.trim()) {
+            Some(canonical) => canonical,
+            None => self
+                .email
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control() && !is_invisible_format(*c))
+                .collect(),
+        };
         match &self.name {
             Some(n) if !sanitize_display_text(n, 200).is_empty() => {
-                format!("{} <{email}>", sanitize_display_text(n, 200))
+                let name = sanitize_display_text(n, 200);
+                // Quote a display name carrying specials so the
+                // rendering reparses as one address (`Doe, John`
+                // unquoted would split an address list).
+                let display = if name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c)) {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    name
+                };
+                format!("{display} <{email}>")
             }
             _ => email,
         }
@@ -610,70 +671,14 @@ impl Address {
     }
 }
 
-/// Deliberately small validation: one `@`, non-empty local part,
-/// a dotted domain, no whitespace or angle brackets. Full RFC 5322
-/// validation belongs with the future SMTP layer.
+/// Whether `email` is one mailbox this crate accepts:
+/// dot-atom or quoted-string local part, named public domain
+/// or domain literal (`[127.0.0.1]`, `[IPv6:...]`). The full
+/// rules and their deliberate narrowings live in
+/// [`mailbox`]; SMTPUTF8 envelope addresses are validated
+/// separately in `protocol`.
 pub fn is_valid_email(email: &str) -> bool {
-    // No trim-repair: padded input is not a mailbox.
-    if email.is_empty()
-        || email.len() > 254
-        || email
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
-    {
-        return false;
-    }
-    let mut it = email.split('@');
-    let (local, domain) = match (it.next(), it.next(), it.next()) {
-        (Some(l), Some(d), None) => (l, d),
-        _ => return false,
-    };
-    if local.is_empty()
-        || local.len() > 64
-        || local.starts_with('.')
-        || local.ends_with('.')
-        || local.contains("..")
-        || !local.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    '.' | '!'
-                        | '#'
-                        | '$'
-                        | '%'
-                        | '&'
-                        | '\''
-                        | '*'
-                        | '+'
-                        | '-'
-                        | '/'
-                        | '='
-                        | '?'
-                        | '^'
-                        | '_'
-                        | '`'
-                        | '{'
-                        | '|'
-                        | '}'
-                        | '~'
-                )
-        })
-    {
-        return false;
-    }
-    let tld = domain.rsplit('.').next().unwrap_or("");
-    domain.len() >= 4
-        && domain.len() <= 253
-        && domain.contains('.')
-        && tld.len() >= 2
-        && tld.bytes().all(|b| b.is_ascii_alphabetic())
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
+    mailbox::is_valid_mailbox(email)
 }
 
 /// Split an address list on commas that are not inside quotes or
@@ -686,6 +691,9 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut depth = 0i32;
+    // Inside a domain literal (`@[IPv6:...]`): ':' ';' ','
+    // are data, not group/list syntax.
+    let mut literal_depth = 0i32;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -727,7 +735,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 cur.push(ch);
                 escaped = false;
             }
-            '(' if !in_quotes => comment_depth = 1,
+            '[' if !in_quotes => {
+                literal_depth = (literal_depth + 1).min(8);
+                cur.push(ch);
+            }
+            ']' if !in_quotes => {
+                literal_depth = (literal_depth - 1).max(0);
+                cur.push(ch);
+            }
+            '(' if !in_quotes && literal_depth <= 0 => comment_depth = 1,
             '<' if !in_quotes => {
                 depth = (depth + 1).min(8);
                 cur.push(ch);
@@ -736,13 +752,13 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
             }
-            ':' if !in_quotes && depth <= 0 && !in_group => {
+            ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && !in_group => {
                 // Group label (possibly quoted, handled above):
                 // discard it; members follow until ';'.
                 cur.clear();
                 in_group = true;
             }
-            ';' if !in_quotes && depth <= 0 => {
+            ';' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
                 if !cur.trim().is_empty() {
                     parts.push(std::mem::take(&mut cur));
                 } else {
@@ -753,7 +769,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     break;
                 }
             }
-            ',' if !in_quotes && depth <= 0 => {
+            ',' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
                 parts.push(std::mem::take(&mut cur));
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
@@ -767,6 +783,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     if !in_quotes
         && comment_depth == 0
         && depth <= 0
+        && literal_depth <= 0
         && !cur.trim().is_empty()
         && parts.len() < MAX_ADDRESSES_PER_FIELD
     {

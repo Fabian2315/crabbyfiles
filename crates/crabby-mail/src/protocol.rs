@@ -4839,8 +4839,13 @@ pub fn xtext_encode(value: &str) -> String {
 /// stricter than the UI's `is_valid_email` on ASCII shape
 /// (dot rules, label rules, length caps) because this value
 /// goes on the wire inside `MAIL FROM:`/`RCPT TO:`.
-/// Quoted-string local-parts are not supported.
+/// Quoted-string local parts and domain literals are
+/// accepted via the shared `mailbox` parser (RFC 5321
+/// `Mailbox`); the UTF-8 dot-atom path below is unchanged.
 pub fn is_valid_smtp_address(address: &str) -> bool {
+    if crate::mailbox::is_valid_mailbox(address) {
+        return true;
+    }
     if address.is_empty()
         || address.len() > 254
         || address.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -12409,6 +12414,10 @@ mod tests {
             "maya@example.com",
             "dörte@sörensen.example.com",
             "first.last+tag@sub.example.co.uk",
+            "\"maya\"@example.com",
+            "\"a b\"@example.com",
+            "maya@[127.0.0.1]",
+            "maya@[IPv6:2001:db8::1]",
         ] {
             assert!(is_valid_smtp_address(ok), "{ok}");
         }
@@ -12422,8 +12431,6 @@ mod tests {
             "maya@example",
             "ma ya@example.com",
             "maya@exam ple.com",
-            "\"maya\"@example.com",
-            "maya@[127.0.0.1]",
         ] {
             assert!(!is_valid_smtp_address(bad), "{bad}");
         }
