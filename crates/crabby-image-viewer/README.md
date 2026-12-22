@@ -52,8 +52,10 @@ DIB 1/4/8/24/32bpp + AND mask), Netpbm PAM (P7, up to
 and farbfeld. PCX photos open too (own decoder: mono/CGA/EGA
 planar, 256-colour trailer palette, 24-bit planar RGB) and
 PCX joins the export cycle (24-bit, alpha flattened on
-white). PNG, JPEG and WebP stills, BMP, PPM/PGM/PBM and SVG
-open through the engine's sniffing decoder; PDF first pages
+white). PNG, JPEG and WebP stills, BMP, PPM/PGM and SVG
+open through the engine's sniffing decoder (PBM does not
+decode yet, though the gallery lists .pbm files — a known
+gap); PDF first pages
 render too. The extension only decides gallery listing, never
 decoding: magic bytes always win, so an extension that
 disagrees with the bytes is opened as what the bytes say,
