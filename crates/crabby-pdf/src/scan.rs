@@ -961,7 +961,15 @@ fn walk_outline(
         let title = dict_string(&obj.dict, "Title").unwrap_or_default();
         let page = dest_page(&obj.dict, objects, page_index, named);
         let children = match dict_ref(&obj.dict, "First") {
-            Some(child) => walk_outline(child, depth + 1, objects, page_index, named, visited, warnings),
+            Some(child) => walk_outline(
+                child,
+                depth + 1,
+                objects,
+                page_index,
+                named,
+                visited,
+                warnings,
+            ),
             None => Vec::new(),
         };
         items.push(OutlineItem {
@@ -2274,10 +2282,7 @@ fn decode_one_filter(
                 // Some producers emit raw DEFLATE without the
                 // zlib wrapper; the render crate accepts that
                 // too (behind a synthesized header).
-                match render::image::inflate_zlib_limited(
-                    &[&[0x78, 0x9c], data].concat(),
-                    cap,
-                ) {
+                match render::image::inflate_zlib_limited(&[&[0x78, 0x9c], data].concat(), cap) {
                     Ok(d) => d,
                     Err(e) if format!("{e:?}").contains("exceeds limit") => {
                         return Err(over_cap());
@@ -2291,7 +2296,9 @@ fn decode_one_filter(
                 .and_then(|p| dict_number(p, "EarlyChange"))
                 .unwrap_or(1);
             if early_change > 1 {
-                return Err(format!("LZWDecode EarlyChange {early_change} is not 0 or 1"));
+                return Err(format!(
+                    "LZWDecode EarlyChange {early_change} is not 0 or 1"
+                ));
             }
             lzw_decode(data, cap, early_change == 1)?
         }
@@ -2312,8 +2319,7 @@ fn decode_one_filter(
         // (§7.4.4.3); one declared on another filter would
         // otherwise be silently dropped, passing transformed
         // bytes off as the decoded stream.
-        if key_value_rest(parm, "Predictor").is_some()
-            && dict_number(parm, "Predictor") != Some(1)
+        if key_value_rest(parm, "Predictor").is_some() && dict_number(parm, "Predictor") != Some(1)
         {
             return Err(format!(
                 "/Predictor declared on /{filter}, which has no predictor stage"
@@ -2341,19 +2347,13 @@ fn ascii_hex_decode(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
                     None => hi = Some(v),
                     Some(h) => {
                         if out.len() >= cap {
-                            return Err(format!(
-                                "decoded stream exceeds the {cap}-byte cap"
-                            ));
+                            return Err(format!("decoded stream exceeds the {cap}-byte cap"));
                         }
                         out.push(h * 16 + v);
                     }
                 }
             }
-            _ => {
-                return Err(format!(
-                    "ASCIIHexDecode: byte 0x{b:02x} is not a hex digit"
-                ))
-            }
+            _ => return Err(format!("ASCIIHexDecode: byte 0x{b:02x} is not a hex digit")),
         }
     }
     if let Some(h) = hi {
@@ -2410,9 +2410,7 @@ fn ascii85_decode(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
                 group[group_len] = b - b'!';
                 group_len += 1;
                 if group_len == 5 {
-                    let value = group
-                        .iter()
-                        .fold(0u64, |acc, &d| acc * 85 + d as u64);
+                    let value = group.iter().fold(0u64, |acc, &d| acc * 85 + d as u64);
                     if value > u32::MAX as u64 {
                         return Err("ASCII85Decode: group value overflows 32 bits".into());
                     }
@@ -2657,9 +2655,7 @@ fn filter_names(dict: &str) -> Result<Vec<String>, String> {
                     names.push(unescape_name(&body[start..i]));
                 }
                 _ => {
-                    return Err(
-                        "/Filter array entry is not a filter name".into()
-                    );
+                    return Err("/Filter array entry is not a filter name".into());
                 }
             }
         }
@@ -2763,8 +2759,7 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
         if key_value_rest(parms, key).is_none() {
             return Ok(default);
         }
-        dict_number(parms, key)
-            .ok_or_else(|| format!("/{key} is not a non-negative integer"))
+        dict_number(parms, key).ok_or_else(|| format!("/{key} is not a non-negative integer"))
     };
     let predictor = parm_number("Predictor", 1)?;
     if predictor == 1 {
@@ -3554,9 +3549,7 @@ impl TextResources {
                     // would extract subset-remapped codes as
                     // gibberish. Type0/CID fonts are excluded:
                     // their codes are not single bytes.
-                    if let Some(cmap) =
-                        font_encoding_map(&font_dict_text, objects)
-                    {
+                    if let Some(cmap) = font_encoding_map(&font_dict_text, objects) {
                         self.fonts.insert(name, cmap);
                     }
                 }
@@ -3885,10 +3878,7 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
         return (!c.is_control()).then(|| name.to_string());
     }
     if let Some(hex) = name.strip_prefix("uni") {
-        if !hex.is_empty()
-            && hex.len() % 4 == 0
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !hex.is_empty() && hex.len() % 4 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut out = String::new();
             for chunk in hex.as_bytes().chunks(4) {
                 let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
@@ -3905,9 +3895,7 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
         return None;
     }
     if let Some(hex) = name.strip_prefix('u') {
-        if (4..=6).contains(&hex.len())
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if (4..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             let v = u32::from_str_radix(hex, 16).ok()?;
             return char::from_u32(v)
                 .filter(|c| !c.is_control())
@@ -3916,18 +3904,70 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
     }
     // Latin-1 supplement names in codepoint order 0xC0..=0xFF.
     const LATIN1_NAMES: &[&str] = &[
-        "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring",
-        "AE", "Ccedilla", "Egrave", "Eacute", "Ecircumflex", "Edieresis",
-        "Igrave", "Iacute", "Icircumflex", "Idieresis", "Eth", "Ntilde",
-        "Ograve", "Oacute", "Ocircumflex", "Otilde", "Odieresis",
-        "multiply", "Oslash", "Ugrave", "Uacute", "Ucircumflex",
-        "Udieresis", "Yacute", "Thorn", "germandbls", "agrave", "aacute",
-        "acircumflex", "atilde", "adieresis", "aring", "ae", "ccedilla",
-        "egrave", "eacute", "ecircumflex", "edieresis", "igrave",
-        "iacute", "icircumflex", "idieresis", "eth", "ntilde", "ograve",
-        "oacute", "ocircumflex", "otilde", "odieresis", "divide",
-        "oslash", "ugrave", "uacute", "ucircumflex", "udieresis",
-        "yacute", "thorn", "ydieresis",
+        "Agrave",
+        "Aacute",
+        "Acircumflex",
+        "Atilde",
+        "Adieresis",
+        "Aring",
+        "AE",
+        "Ccedilla",
+        "Egrave",
+        "Eacute",
+        "Ecircumflex",
+        "Edieresis",
+        "Igrave",
+        "Iacute",
+        "Icircumflex",
+        "Idieresis",
+        "Eth",
+        "Ntilde",
+        "Ograve",
+        "Oacute",
+        "Ocircumflex",
+        "Otilde",
+        "Odieresis",
+        "multiply",
+        "Oslash",
+        "Ugrave",
+        "Uacute",
+        "Ucircumflex",
+        "Udieresis",
+        "Yacute",
+        "Thorn",
+        "germandbls",
+        "agrave",
+        "aacute",
+        "acircumflex",
+        "atilde",
+        "adieresis",
+        "aring",
+        "ae",
+        "ccedilla",
+        "egrave",
+        "eacute",
+        "ecircumflex",
+        "edieresis",
+        "igrave",
+        "iacute",
+        "icircumflex",
+        "idieresis",
+        "eth",
+        "ntilde",
+        "ograve",
+        "oacute",
+        "ocircumflex",
+        "otilde",
+        "odieresis",
+        "divide",
+        "oslash",
+        "ugrave",
+        "uacute",
+        "ucircumflex",
+        "udieresis",
+        "yacute",
+        "thorn",
+        "ydieresis",
     ];
     if let Some(i) = LATIN1_NAMES.iter().position(|&n| n == name) {
         return char::from_u32(0xC0 + i as u32).map(|c| c.to_string());
@@ -4108,8 +4148,7 @@ fn font_encoding_map(
             let token: String = name
                 .chars()
                 .take_while(|c| {
-                    !c.is_whitespace()
-                        && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                    !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
                 })
                 .collect();
             (Some(unescape_name(&token)), None)
@@ -4153,9 +4192,7 @@ fn font_encoding_map(
             };
             (base, diffs)
         };
-    let has_differences = differences
-        .as_deref()
-        .is_some_and(|d| d.contains('/'));
+    let has_differences = differences.as_deref().is_some_and(|d| d.contains('/'));
     match base_name.as_deref() {
         Some("WinAnsiEncoding") | None if has_differences => {}
         Some("WinAnsiEncoding") => {}
@@ -4189,9 +4226,8 @@ fn font_encoding_map(
                     }
                     if let Some(c) = code {
                         if c <= 255 {
-                            if let Some(text) = glyph_name_unicode(
-                                &unescape_name(&diffs[start..i]),
-                            ) {
+                            if let Some(text) = glyph_name_unicode(&unescape_name(&diffs[start..i]))
+                            {
                                 entries[c as usize].1 = text;
                             }
                         }
@@ -4209,9 +4245,7 @@ fn font_encoding_map(
                     if i >= bytes.len() || is_name_delimiter(bytes[i]) {
                         // Out-of-range code: park past the
                         // byte range so names are skipped.
-                        code = Some(
-                            diffs[start..i].parse::<u32>().unwrap_or(u32::MAX),
-                        );
+                        code = Some(diffs[start..i].parse::<u32>().unwrap_or(u32::MAX));
                     }
                 }
                 _ => i += 1,
@@ -4917,7 +4951,9 @@ pub fn page_labels(ranges: &[PageLabelRange], page_count: usize) -> Vec<String> 
     // Scan output is sorted by start_page: binary-search it
     // (4096 ranges x 100k pages was a quadratic rev-scan).
     // Unsorted caller input keeps the last-match semantics.
-    let sorted = ranges.windows(2).all(|w| w[0].start_page <= w[1].start_page);
+    let sorted = ranges
+        .windows(2)
+        .all(|w| w[0].start_page <= w[1].start_page);
     (0..page_count)
         .map(|page| {
             let range = if sorted {
@@ -5089,7 +5125,12 @@ pub fn format_pdf_date(raw: &str) -> String {
     if digits.len() < 4 || digits.len() > 14 || digits.len() % 2 != 0 {
         return raw.trim().to_string();
     }
-    let field = |a: usize| -> u32 { digits.get(a..a + 2).and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let field = |a: usize| -> u32 {
+        digits
+            .get(a..a + 2)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
     let in_range = (digits.len() < 6 || (1..=12).contains(&field(4)))
         && (digits.len() < 8 || (1..=31).contains(&field(6)))
         && (digits.len() < 10 || field(8) <= 23)
@@ -5284,8 +5325,7 @@ fn first_value_at(rest: &str) -> Option<String> {
                 !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
             })
             .collect();
-        return (!token.is_empty() && token.len() <= MAX_VALUE_BYTES)
-            .then(|| format!("/{token}"));
+        return (!token.is_empty() && token.len() <= MAX_VALUE_BYTES).then(|| format!("/{token}"));
     }
     let token: String = rest
         .chars()
@@ -5421,8 +5461,7 @@ fn named_destinations(
                             // Reference token within a bounded
                             // window (digits/spaces/R are ASCII,
                             // so byte and char counts agree).
-                            let window: String =
-                                chars[i..chars.len().min(i + 32)].iter().collect();
+                            let window: String = chars[i..chars.len().min(i + 32)].iter().collect();
                             match parse_ref_len(&window) {
                                 Some((num, used)) => {
                                     i += used;
@@ -5515,10 +5554,7 @@ fn named_destinations(
 /// `/PageLabels` number tree: `/Nums [pageIndex <<...>> ...]`
 /// with `/Kids` subtrees; range dicts may be references.
 /// The bool is `truncated` (cap/depth/cycle/missing/malformed).
-fn page_label_ranges(
-    catalog: &str,
-    objects: &HashMap<u32, Object>,
-) -> (Vec<PageLabelRange>, bool) {
+fn page_label_ranges(catalog: &str, objects: &HashMap<u32, Object>) -> (Vec<PageLabelRange>, bool) {
     let Some(tree) = top_subdict(catalog, "PageLabels", objects) else {
         return (Vec::new(), false);
     };
@@ -5716,8 +5752,7 @@ fn link_annotations(
                 page,
                 rect,
                 quad_points,
-                contents: top_string(&dict, "Contents")
-                    .map(|c| c.chars().take(2048).collect()),
+                contents: top_string(&dict, "Contents").map(|c| c.chars().take(2048).collect()),
                 target,
             });
         }
@@ -6636,7 +6671,6 @@ mod tests {
         out
     }
 
-
     #[test]
     fn simple_font_differences_encoding_extracts_real_text() {
         // Subset simple font: codes 1..6 remapped by
@@ -6681,19 +6715,13 @@ mod tests {
                 stream: None,
             },
         );
-        let map = font_encoding_map(
-            "<< /Subtype /Type1 /Encoding 8 0 R >>",
-            &objs,
-        )
-        .unwrap();
+        let map = font_encoding_map("<< /Subtype /Type1 /Encoding 8 0 R >>", &objs).unwrap();
         assert_eq!(map.decode(&[65, 66, 67, 68]), "\u{3b1}\u{3b2}\u{3a9}D");
         // Named non-WinAnsi base without differences: no map
         // claimed (byte fallback stays).
-        assert!(font_encoding_map(
-            "<< /Subtype /Type1 /Encoding /MacRomanEncoding >>",
-            &objs
-        )
-        .is_none());
+        assert!(
+            font_encoding_map("<< /Subtype /Type1 /Encoding /MacRomanEncoding >>", &objs).is_none()
+        );
         assert_eq!(glyph_name_unicode("Eacute").as_deref(), Some("\u{c9}"));
         assert_eq!(glyph_name_unicode("uni00410042").as_deref(), Some("AB"));
         assert_eq!(glyph_name_unicode("nosuchglyph"), None);
@@ -7257,7 +7285,6 @@ mod tests {
         );
     }
 
-
     const EARLY1_HEX: &str = "80150d065101c4ea69319ac4062391bcee6e10198de78101a8ea6d381cc406f3b194e4203a40c406c309e8f220321bcce2e1040a09068442a190e8844a29168c46a391e9048a4926944aa592e82c1e130b86c3e23138ac5e331b8ec7e43049fc9e532b96c8a614799d2a6d4d9cd42795391c96ad42accbe8d32a4cd69938a7ceea53eb3506b144addb2694b9bd3a75519ed52eb57a1d6ad748bdd7ee17fb1dd28184b4d166388af5befd62b9e0b1f68bc61ebb6ebed86e581b2e6eef86c9e7ef960b8e02c955bb616d5a9b6eaf1798d26c3219dda6272da2d763acfa7d9d736b8acbe8f5f83ce6a38dbed0eb71b9ae1ecb25cfcaf471999d2f572379ca68359dbdcf3389d7bd767c7b8e5e9bade0d572381d3eeec7bf9ee3effa5dcdd7378af4bc4dbb94e13ecde3b100b92e0ba902b9d0036d04be8febcef83f2ed3d90237706bc307be6fe3ccf7bf0e83d701c170cbff0dbe4fdbcaf73eedebd501414fac4cf4450fd3c8f6bbd0341d14c6f0c3fd1a3e31b42f12c7f0a445184230fc5b03c39154710644f20c2d1246522c4317c210f4591d46b29c6309441174110ec571cc35294472fc952e4d1244b5334a30acd324cb733ce5374cafb00000804018080280c0381004814058180681c0782008824098280a82c0b8300c8340d8380e83c0f84010844118481284c1385014854158581685c1786018864198681a86c1b8701c8741d8781e87c1f88020884218882288c2389024894258982689c278a0288a4298a82a8ac2b8b02c8b42d8b82e8bc2f8c0308c4318c8328cc338d0348d4358d8368dc378e0388e4398e83a8ec3b8f03c8f43d8f83e8fc3f90040904419084290c4391044914459184691c4792048924499284a92c4b9304c9344d9384e93c4f94050944519485294c5395054954559585695c5796058964599685a96c5b9705c9745d9785e97c5f98060984619886298c6399064994659986699c679a0689a4699a86a9ac6b9b06c9b46d9b86e9bc6f9c0709c4719c8729cc739d0749d4759d8769dc779e0789e4799e87a9ec7b9f07c9f47d9f87e9fc7fcf73ecff40d0742d0f44d1746d1f48d274ad2f4cd374ed3f50d4752d4f54d5756d5f58d675ad6f5cd775ed7f60d8762d8f64d9766d9f68da76adaf6cdb76edbf70dc772dcf74dd776ddf78de77adef7cdf77edff80e0782e0f84e1786e1f88e278ae2f8ce378ee3f90e4792e4f94e5796e5f98e679ae6f9ce779ee7fa0e87a2e8fa4e97a6e9fa8ea7aaeafaceb7aeebfb0ec7b2ecfb4ed7b6edfb8ee7baeefbcef73f50141508a194428a518a3948292528a594c29a538a79502a2548a99542aa558ab9582b2568ad95c2ba578af9602c2588b19642ca598b39682d25a8b596c2da5b8b79702e25c8b99742ea5d8bb9782f25e8bd97c2fa5f8bf980302608c198430a618c3988312628c598c31a638c7990322648c999432a658cb998332668cd99c33a678cf9a0342688d19a434a698d39a83526a8d59ac35a6b8d79b03626c8d99b436a6d8db9b83726e8dd9bc0ff2020";
     const EARLY0_HEX: &str = "80150d065101c4ea69319ac4062391bcee6e10198de78101a8ea6d381cc406f3b194e4203a40c406c309e8f220321bcce2e1040a09068442a190e8844a29168c46a391e9048a4926944aa592e82c1e130b86c3e23138ac5e331b8ec7e43049fc9e532b96c8a614799d2a6d4d9cd42795391c96ad42accbe8d32a4cd69938a7ceea53eb3506b144addb2694b9bd3a75519ed52eb57a1d6ad748bdd7ee17fb1dd28184b4d166388af5befd62b9e0b1f68bc61ebb6ebed86e581b2e6eef86c9e7ef960b8e02c955bb616d5a9b6eaf1798d26c3219dda6272da2d763acfa7d9d736b8acbe8f5f83ce6a38dbed0eb71b9ae1ecb25cfcaf471999d2f572379ca68359dbdcf3389d7bd767c7b8e5e9bade0d572381d3eeec7bf9ee3effa5dcdd7378be9789b7729c27d9bc76201725c17520573a006da097d1fd79df07e5da7b2046ee0d7860f7cdfc799ef7e1d07ae0382e197fe1b7c9fb795ee7ddbd7aa02829f5899e88a1fa791ed77a0683a298de187fa347c63685e258fe1488a308461f8b6078722a8e20c89e4185a248ca458862f8421e8b23a8d6538c6128822e8221d8ae3986a5288e5f92a5c9a24896a66946159a64996e679ca6e995f600001008030100501807020090280b0300d0380f04011048130501505817060190681b0701d0781f080210882309025098270a0290a82b0b02d0b82f0c0310c8330d0350d8370e0390e83b0f03d0f83f10041108431104511847120491284b1304d1384f14051148531505515857160591685b1705d1785f180611886319065198671a0691a86b1b06d1b86f1c0711c8731d0751d8771e0791e87b1f07d1f87f20081208832108521887220892288b2308d2388f24091248932509525897260992689b2709d2789f280a1288a3290a5298a72a0a92a8ab2b0ad2b8af2c0b12c8b32d0b52d8b72e0b92e8bb2f0bd2f8bf300c1308c3310c5318c7320c9328cb330cd338cf340d1348d3350d5358d7360d9368db370dd378df380e1388e3390e5398e73a0e93a8eb3b0ed3b8ef3c0f13c8f33d0f53d8f73e0f93e8fb3f0fd3f8ff9ee7d9fe81a0e85a1e89a2e8da3e91a4e95a5e99a6e9da7ea1a8ea5a9ea9aaeadabeb1aceb5adeb9aeebdafec1b0ec5b1ec9b2ecdb3ed1b4ed5b5ed9b6eddb7ee1b8ee5b9ee9baeedbbef1bcef5bdef9beefdbff01c0f05c1f09c2f0dc3f11c4f15c5f19c6f1dc7f21c8f25c9f29caf2dcbf31ccf35cdf39cef3dcff41d0f45d1f49d2f4dd3f51d4f55d5f59d6f5dd7f61d8f65d9f69daf6ddbf71dcf75ddf79dee7ea0282a1286510a294628e520a494a296530a694e29e540a89522a6550aa9562ae560ac95a2b6570ae95e2be580b09622c6590b29662ce5a0b496a2d65b0b696e2de5c0b89722e65d0ba9762ee5e0bc97a2f65f0be97e2fe600c0982306610c298630e620c498a316630c698e31e640c8992326650ca99632e660cc99a336670ce99e33e680d09a2346690d29a634e6a0d49aa3566b0d69ae35e6c0d89b23666d0da9b636e6e0dc9ba3766f03fc8080";
 
@@ -7272,9 +7299,11 @@ mod tests {
             decode_stream_strict("<< /Filter /AHx >>", b"48656c6c6f2").unwrap(),
             b"Hello\x20"
         );
-        assert!(decode_stream_strict("<< /Filter /ASCIIHexDecode >>", b"48zz")
-            .unwrap_err()
-            .contains("not a hex digit"));
+        assert!(
+            decode_stream_strict("<< /Filter /ASCIIHexDecode >>", b"48zz")
+                .unwrap_err()
+                .contains("not a hex digit")
+        );
         // ASCII85 vectors from Python's base64.a85encode
         // (independent implementation), Adobe framing and bare.
         assert_eq!(
@@ -7282,11 +7311,7 @@ mod tests {
             b"Man sure"
         );
         assert_eq!(
-            decode_stream_strict(
-                "<< /Filter /A85 >>",
-                b"87cURD_*#-6q/;2Bl%m&EcWB"
-            )
-            .unwrap(),
+            decode_stream_strict("<< /Filter /A85 >>", b"87cURD_*#-6q/;2Bl%m&EcWB").unwrap(),
             b"Hello, PDF filters!"
         );
         // `z` shorthand and a partial final group.
@@ -7294,9 +7319,11 @@ mod tests {
             decode_stream_strict("<< /Filter /ASCII85Decode >>", b"z9jqo^").unwrap(),
             b"\0\0\0\0Man "
         );
-        assert!(decode_stream_strict("<< /Filter /ASCII85Decode >>", b"uuuuu")
-            .unwrap_err()
-            .contains("overflows"));
+        assert!(
+            decode_stream_strict("<< /Filter /ASCII85Decode >>", b"uuuuu")
+                .unwrap_err()
+                .contains("overflows")
+        );
         assert!(decode_stream_strict("<< /Filter /ASCII85Decode >>", b"9")
             .unwrap_err()
             .contains("one character"));
@@ -7337,11 +7364,15 @@ mod tests {
             "<< /Filter [{}] >>",
             "/ASCIIHexDecode ".repeat(MAX_STREAM_FILTERS + 1)
         );
-        assert!(decode_stream_strict(&many, b"").unwrap_err().contains("filters"));
-        // Image filters stay honestly unsupported.
-        assert!(decode_stream_strict("<< /Filter /DCTDecode >>", b"\xff\xd8")
+        assert!(decode_stream_strict(&many, b"")
             .unwrap_err()
-            .contains("unsupported stream filter /DCTDecode"));
+            .contains("filters"));
+        // Image filters stay honestly unsupported.
+        assert!(
+            decode_stream_strict("<< /Filter /DCTDecode >>", b"\xff\xd8")
+                .unwrap_err()
+                .contains("unsupported stream filter /DCTDecode")
+        );
     }
 
     #[test]
@@ -7387,13 +7418,11 @@ mod tests {
         // The wrong EarlyChange does not silently produce the
         // same bytes.
         assert_ne!(
-            decode_stream_strict("<< /Filter /LZWDecode >>", &early0)
-                .unwrap_or_default(),
+            decode_stream_strict("<< /Filter /LZWDecode >>", &early0).unwrap_or_default(),
             expected
         );
         // Corruption: code past the dictionary, bad EarlyChange.
-        assert!(decode_stream_strict("<< /Filter /LZWDecode >>", &[0x80, 0x40])
-            .is_err());
+        assert!(decode_stream_strict("<< /Filter /LZWDecode >>", &[0x80, 0x40]).is_err());
         assert!(decode_stream_strict(
             "<< /Filter /LZWDecode /DecodeParms << /EarlyChange 2 >> >>",
             &early1
@@ -7459,25 +7488,29 @@ mod tests {
         assert!(decode_stream_strict(
             "<< /Filter /ASCIIHexDecode /DecodeParms << /Predictor 12 /Columns 2 >> >>",
             b"00010203>"
-        ).is_err());
+        )
+        .is_err());
         // More DecodeParms entries than filters: misalignment
         // is corruption, not extra decoration.
         assert!(decode_stream_strict(
             "<< /Filter /ASCIIHexDecode /DecodeParms [null << /Predictor 12 >>] >>",
             b"4869>"
-        ).is_err());
+        )
+        .is_err());
         // DecodeParms with no Filter at all: strict path must
         // not invent a predictor transform on raw bytes.
         assert!(decode_stream_strict(
             "<< /DecodeParms << /Predictor 12 /Columns 2 >> >>",
             &[0, 10, 20]
-        ).is_err());
+        )
+        .is_err());
         // Filter array names need no whitespace separators.
         assert_eq!(
             decode_stream_strict(
                 "<< /Filter [/ASCIIHexDecode/RunLengthDecode] >>",
                 b"0448656c6c6f80"
-            ).unwrap(),
+            )
+            .unwrap(),
             b"Hello"
         );
         // Present-but-invalid predictor parameters refuse
@@ -7500,12 +7533,14 @@ mod tests {
         assert!(apply_predictor(
             vec![1, 2, 3],
             "<< /Predictor 2 /Columns 2 /Colors 1 /BitsPerComponent 8 >>"
-        ).is_err());
+        )
+        .is_err());
         assert_eq!(
             apply_predictor(
                 vec![1, 2, 3, 4],
                 "<< /Predictor 2 /Columns 2 /Colors 1 /BitsPerComponent 8 >>"
-            ).unwrap(),
+            )
+            .unwrap(),
             vec![1, 3, 3, 7]
         );
         // Empty decoded data has zero rows: valid, not refused
@@ -7514,7 +7549,8 @@ mod tests {
             apply_predictor(
                 Vec::new(),
                 "<< /Predictor 12 /Columns 7 /Colors 1 /BitsPerComponent 8 >>"
-            ).unwrap(),
+            )
+            .unwrap(),
             Vec::<u8>::new()
         );
     }
@@ -7533,7 +7569,8 @@ mod tests {
         let map = font_encoding_map(
             "<< /Subtype /Type1 /Encoding << /Differences [4294967295 /Alpha /Beta] >> >>",
             &objs,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(map.decode(&[65]), "A");
         // Control/NUL glyph names do not inject controls into
         // extracted text; the base mapping is kept.

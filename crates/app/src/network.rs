@@ -2215,6 +2215,22 @@ enum SessionOp {
 }
 
 impl SessionOp {
+    /// Progress-dialog hint. Mutating single actions
+    /// (delete/rename/new folder, and uploads already sent)
+    /// cannot be "discarded" by cancelling after the server
+    /// acted: the hint must say the completed action stands
+    /// and is reported done. Only listings/downloads discard
+    /// their result on cancel.
+    fn hint(&self) -> String {
+        match self {
+            SessionOp::Delete { .. }
+            | SessionOp::Rename { .. }
+            | SessionOp::NewFolder { .. }
+            | SessionOp::Upload { .. } => i18n::t("net.job_hint_action"),
+            _ => i18n::t("net.job_hint"),
+        }
+    }
+
     fn unit(&self) -> ProgressUnit {
         match self {
             SessionOp::OpenFile { .. } => ProgressUnit::Bytes,
@@ -2828,6 +2844,7 @@ impl App {
         };
         let snapshot = RemoteListingSnapshot::of(&session);
         let unit = op.unit();
+        let hint = op.hint();
         let spawned = spawn_job(
             "crabby-network",
             move |progress| op.run(session, progress),
@@ -2841,7 +2858,7 @@ impl App {
                 self.network.job = Some(NetworkJobDlg {
                     title,
                     detail,
-                    hint: i18n::t("net.job_hint"),
+                    hint,
                     worker,
                     unit,
                     snapshot: Some(snapshot),

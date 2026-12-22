@@ -32,8 +32,20 @@ impl Locale {
     }
 
     pub fn from_env() -> Self {
-        for key in ["CRABBY_ARCHIVE_LOCALE", "LANG"] {
-            if let Ok(v) = std::env::var(key) {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Locale resolution with an injectable environment:
+    /// explicit `CRABBY_ARCHIVE_LOCALE` wins, and an
+    /// explicitly-set unknown value means English (the
+    /// documented rule), not a fallthrough to `LANG`.
+    /// Otherwise `LC_ALL`, then `LANG`.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(v) = get("CRABBY_ARCHIVE_LOCALE") {
+            return Self::parse(&v).unwrap_or(Self::En);
+        }
+        for key in ["LC_ALL", "LANG"] {
+            if let Some(v) = get(key) {
                 if let Some(l) = Self::parse(&v) {
                     return l;
                 }

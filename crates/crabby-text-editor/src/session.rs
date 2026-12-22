@@ -510,11 +510,14 @@ impl SessionState {
         // it is not part of the header.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = text.lines();
-        let header = lines.next().unwrap_or("").trim();
+        // Canonical header only (proof9): `01`, padded or
+        // double-spaced versions are aliases the writer never
+        // emits, and aliasing a version is how a future format
+        // gets misread as this one.
+        let header = lines.next().unwrap_or("");
         let version_str = header
             .strip_prefix("crabby-text-editor-session ")
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|v| canonical_digits(v))
             .ok_or_else(|| "not a crabby-text-editor session file".to_string())?;
         // A huge digit string is a future version, not foreign.
         let version: u64 = version_str.parse().unwrap_or(u64::MAX);
@@ -568,11 +571,12 @@ impl SessionState {
                         // NaN/inf parse as f32 but are not a
                         // font size; keep the default rather
                         // than clamping NaN into the GUI.
-                        if let Ok(size) = size.parse::<f32>() {
-                            if size.is_finite() {
-                                state.font_size = size.clamp(10.0, 28.0);
-                                seen_font = true;
-                            }
+                        // Canonical decimal only: `2.8e1`,
+                        // `+14.0`, `014.00`, `-0` are aliases
+                        // (proof9), NaN/inf are not sizes.
+                        if let Some(size) = canonical_font(size) {
+                            state.font_size = size.clamp(10.0, 28.0);
+                            seen_font = true;
                         }
                     }
                 }
@@ -610,7 +614,7 @@ impl SessionState {
                 }
                 ["active", idx] => {
                     if !seen_active {
-                        if let Ok(idx) = idx.parse::<usize>() {
+                        if let Some(idx) = canonical_usize(idx) {
                             state.active = idx;
                             seen_active = true;
                         }
@@ -638,8 +642,8 @@ impl SessionState {
                             } else {
                                 Some(path)
                             },
-                            cursor: cursor.parse().unwrap_or(0),
-                            scroll_line: scroll.parse().unwrap_or(0),
+                            cursor: canonical_usize(cursor).unwrap_or(0),
+                            scroll_line: canonical_usize(scroll).unwrap_or(0),
                             recovery: None,
                             folds: Vec::new(),
                             selections: Vec::new(),
@@ -648,7 +652,7 @@ impl SessionState {
                     }
                 }
                 ["recovery", idx, text] => {
-                    if let Ok(idx) = idx.parse::<usize>() {
+                    if let Some(idx) = canonical_usize(idx) {
                         if idx < MAX_TABS && text.len() <= 4 * MAX_RECOVERY_BYTES {
                             let text = unescape(text);
                             if text.len() <= MAX_RECOVERY_BYTES {
@@ -671,7 +675,7 @@ impl SessionState {
                     }
                 }
                 ["folds", idx, entries] => {
-                    if let Ok(idx) = idx.parse::<usize>() {
+                    if let Some(idx) = canonical_usize(idx) {
                         if idx < MAX_TABS && fold_total < MAX_TOTAL_FOLDS {
                             let folds = decode_folds(entries, MAX_TOTAL_FOLDS - fold_total);
                             let old_len = tab_folds
@@ -686,7 +690,8 @@ impl SessionState {
                     }
                 }
                 ["cursors", idx, primary, entries] => {
-                    if let (Ok(idx), Ok(primary)) = (idx.parse::<usize>(), primary.parse::<usize>())
+                    if let (Some(idx), Some(primary)) =
+                        (canonical_usize(idx), canonical_usize(primary))
                     {
                         if idx < MAX_TABS {
                             // Strict: any malformed pair skips
@@ -767,7 +772,7 @@ impl SessionState {
                             case_sensitive: case,
                             whole_word: whole,
                             regex,
-                            current_match_start: start.parse().ok(),
+                            current_match_start: canonical_usize(start),
                         };
                         if find.within_caps() {
                             state.find = find;
@@ -842,16 +847,55 @@ pub fn default_session_path() -> Option<PathBuf> {
     }
 }
 
+/// Plain decimal as the writer emits it: digits only, no
+/// sign, no leading zeros (except `0` itself), bounded length.
+/// Every numeric field decodes through here (proof9) — Rust's
+/// `parse` also accepts `+5`/`0005`, aliasing records the
+/// strict cursor-set decoder already rejected.
+fn canonical_digits(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 20
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'))
+}
+
+fn canonical_usize(text: &str) -> Option<usize> {
+    canonical_digits(text).then(|| text.parse().ok())?
+}
+
+fn canonical_hex(text: &str) -> Option<u64> {
+    let ok = !text.is_empty()
+        && text.len() <= 16
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (text.len() == 1 || !text.starts_with('0'));
+    ok.then(|| u64::from_str_radix(text, 16).ok())?
+}
+
+/// Font size as written (`{:.1}`, hand-edited integers stay
+/// legal): canonical digits with an optional fractional part.
+fn canonical_font(text: &str) -> Option<f32> {
+    let (int, frac_ok) = match text.split_once('.') {
+        Some((int, frac)) => (
+            int,
+            !frac.is_empty() && frac.len() <= 3 && frac.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (text, true),
+    };
+    if !canonical_digits(int) || !frac_ok {
+        return None;
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// Strict `anchor:head,...` cursor set: every pair must be
 /// two plain decimal offsets (no sign, spaces, extra colons
 /// or absurd digit counts), and the count must fit the
 /// per-tab cap. `None` skips the record whole.
 fn parse_cursor_set(entries: &str) -> Option<Vec<(usize, usize)>> {
     fn offset(text: &str) -> Option<usize> {
-        if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        text.parse().ok()
+        canonical_usize(text)
     }
     let mut selections = Vec::new();
     for pair in entries.split(',') {
@@ -907,10 +951,12 @@ fn decode_folds(s: &str, budget: usize) -> Vec<(usize, u64)> {
             continue;
         }
         let parsed = match entry.split_once(':') {
-            Some((line, fp)) => u64::from_str_radix(fp, 16)
-                .ok()
-                .and_then(|fp| line.parse::<usize>().ok().map(|line| (line, fp))),
-            None => entry.parse::<usize>().ok().map(|line| (line, 0)),
+            // Fingerprints are lowercase hex, no sign, no
+            // leading zeros (the writer's `{fp:x}` form).
+            Some((line, fp)) => {
+                canonical_hex(fp).and_then(|fp| canonical_usize(line).map(|line| (line, fp)))
+            }
+            None => canonical_usize(entry).map(|line| (line, 0)),
         };
         if let Some(entry) = parsed {
             out.push(entry);
@@ -1751,5 +1797,32 @@ mod proof_tests {
             assert!(serialized.len() <= MAX_SESSION_BYTES);
             let _ = parse_ok(&serialized);
         }
+    }
+    #[test]
+    fn proof9_noncanonical_numeric_fields_do_not_alias() {
+        // The writer emits plain decimal (font: one decimal
+        // place, fingerprints: lowercase hex). Aliases the
+        // strict cursor-set decoder already rejects must not
+        // decode through the sibling fields either.
+        assert!(SessionState::parse("crabby-text-editor-session 01\n").is_err());
+        let text = "crabby-text-editor-session 1\n\
+                    font\t2.8e1\n\
+                    tab\t\t+0005\t0002\n\
+                    folds\t+0\t3:abc\n\
+                    recovery\t00\tevil\n\
+                    find\t1\t0\t0\t0\t+5\tq\tr\n";
+        let state = SessionState::parse(text).unwrap();
+        assert_eq!(state.font_size, 14.0);
+        assert_eq!(state.tabs[0].cursor, 0);
+        assert_eq!(state.tabs[0].scroll_line, 0);
+        assert!(state.tabs[0].folds.is_empty());
+        assert!(state.tabs[0].recovery.is_none());
+        assert_eq!(state.find.current_match_start, None);
+        // Canonical forms still decode.
+        let ok = "crabby-text-editor-session 1\nfont\t16.5\ntab\t\t5\t2\nfolds\t0\t3:abc\n";
+        let state = SessionState::parse(ok).unwrap();
+        assert_eq!(state.font_size, 16.5);
+        assert_eq!(state.tabs[0].cursor, 5);
+        assert_eq!(state.tabs[0].folds, vec![(3, 0xabc)]);
     }
 }

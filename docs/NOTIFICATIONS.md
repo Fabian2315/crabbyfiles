@@ -31,6 +31,17 @@ center instead of owning its own list.
   or suppressed. Blocked apps are suppressed but still
   recorded in history, so suppression is auditable, never
   silent data loss.
+- **Digest of silenced notifications** (`src/digest.rs`):
+  silent deliveries queue title-only (never bodies, never
+  transient) under a global policy (1h interval, 20-entry
+  early flush, 7d max age, 500/100-per-app caps) and drain
+  via `take_due_digest` into one grouped summary; handling
+  the live item removes its entry. Queue + policy persist
+  (`digestcfg`/`digest` store lines) and three-way merge
+  (deletion wins, policy conflicts restrictive). Model only:
+  the GUI does not yet flush/banner it on a timer, there is
+  no per-app opt-out or agent verb, and it is not unified
+  with the shell crate's scheduled-digest planner.
 - **History** of closed items with reason: dismissed,
   expired, cleared, action invoked, suppressed, replaced.
   Per-app "keep history" can opt an app out.

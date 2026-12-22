@@ -546,6 +546,26 @@ pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
             info.copy_count += 1;
         }
     }
+    // Mixed permissions on one page (forged image): parse()
+    // refuses them because the PTE would union and widen the
+    // stricter segment; re-check here, not only for W+X.
+    {
+        let mut page_flags: Option<u32> = None;
+        for seg in image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(|s| segment_is_valid(s))
+        {
+            if va >= seg.page_end() || page_end <= seg.page_start() {
+                continue;
+            }
+            match page_flags {
+                None => page_flags = Some(seg.flags),
+                Some(flags) if flags != seg.flags => return None,
+                _ => {}
+            }
+        }
+    }
     // Fail closed on a W+X union (forged image): never hand the
     // shell a page plan it would map writable+executable.
     if info.flags == 0 || (info.flags & pf::W != 0 && info.flags & pf::X != 0) {
@@ -629,7 +649,8 @@ pub fn build_initial_stack(
     // Auxv values come from pub image fields: a forged entry or
     // phdr pointing into kernel space must not reach userland,
     // and an interior NUL would silently truncate argv0.
-    if argv0.contains(&0)
+    if argv0.is_empty()
+        || argv0.iter().any(|&b| b < 0x20 || b == 0x7f)
         || !(USER_VA_MIN..USER_VA_MAX).contains(&image.entry)
         || (image.phdr_vaddr != 0 && !(USER_VA_MIN..USER_VA_MAX).contains(&image.phdr_vaddr))
         || image.phnum == 0
@@ -1236,5 +1257,91 @@ mod proof2_tests {
         elf[p + 32..p + 40].copy_from_slice(&0x100u64.to_le_bytes());
         elf[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
         assert!(parse(&elf, 0).is_err(), "EH_FRAME file range outside image");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn seg(vaddr: u64, flags: u32) -> LoadSegment {
+        LoadSegment {
+            vaddr,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags,
+        }
+    }
+    #[test]
+    fn proof15_page_info_mixed_permissions_refused() {
+        // Forged image: two segments share a page with differing
+        // permissions (R vs RW, no W+X union to trip the old
+        // check). parse() refuses this; page_info must not hand
+        // the shell the widened union.
+        let mut image = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments: [None; MAX_LOAD_SEGMENTS],
+            segment_count: 2,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 2,
+        };
+        image.segments[0] = Some(seg(0x400000, pf::R));
+        image.segments[1] = Some(seg(0x400800, pf::R | pf::W));
+        assert!(
+            page_info(&image, 0x400000).is_none(),
+            "mixed-permission page planned"
+        );
+        // Agreeing permissions on a shared page still plan.
+        image.segments[1] = Some(seg(0x400800, pf::R));
+        assert!(
+            page_info(&image, 0x400000).is_some(),
+            "agreeing page refused"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_argv0_control_chars_refused() {
+        // argv0 with ESC/control bytes (only NUL was checked)
+        // lands on the initial stack and in every log line
+        // that echoes the program name: terminal injection
+        // from a forged image name.
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let image = ElfImage {
+            entry: 0x4000B0,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        let mut buf = [0u8; 4096];
+        for argv0 in [&b"prog\x1b[2J"[..], b"prog\nfake", b"prog\x7f", b""] {
+            assert_eq!(
+                build_initial_stack(&mut buf, 0x0000_7FFF_FFFF_0000, &image, argv0),
+                Err(StackError::InvalidImage),
+                "argv0 {argv0:?} accepted"
+            );
+        }
+        assert!(build_initial_stack(&mut buf, 0x0000_7FFF_FFFF_0000, &image, b"prog").is_ok());
     }
 }

@@ -71,6 +71,10 @@ use crate::settings_applet_consumers::{FamilyDecision, FamilyLaunchDecision};
 /// (for example on a new date), so it can fire again.
 pub const WARNING_THRESHOLDS_MINS: [u32; 2] = [15, 5];
 
+/// Most screen time one tick may accrue (15 minutes): gaps
+/// longer than this are sleep/clock jumps, not usage.
+pub const MAX_ACCRUE_PER_TICK_SECS: u64 = 15 * 60;
+
 /// Something a shell would surface to the child or parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -266,7 +270,16 @@ impl FamilySessionWatcher {
     /// and rebases.
     fn accrue_to(&mut self, now_secs: i64) {
         if let Some(prev) = self.last_tick_secs {
-            let elapsed = now_secs.saturating_sub(prev).max(0);
+            // Cap one tick's accrual: the gap since the last
+            // tick includes sleep/suspend and wall-clock
+            // jumps, which are not screen time. Charging an
+            // overnight sleep (~480 min) against the new
+            // date would exhaust the child before breakfast;
+            // the cap bounds that to a quarter hour while
+            // staying far above the loop's tick cadence.
+            let elapsed = now_secs
+                .saturating_sub(prev)
+                .clamp(0, MAX_ACCRUE_PER_TICK_SECS as i64);
             self.accrued_unrecorded_secs =
                 self.accrued_unrecorded_secs.saturating_add(elapsed as u64);
         }
@@ -934,5 +947,20 @@ mod tests {
         assert_eq!(w.last_launch_decision(), None);
         let t = w.tick(&r, 1_240, DATE, 12).unwrap();
         assert_eq!(t.launch_decision, None);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn sleep_or_clock_jump_gap_accrual_is_capped() {
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.accrue_to(1_000);
+        // 8h sleep / forward clock jump: at most the per-tick cap
+        // is charged, never 480 minutes against the new date.
+        w.accrue_to(1_000 + 8 * 3600);
+        assert!(w.accrued_unrecorded_secs() <= MAX_ACCRUE_PER_TICK_SECS);
+        assert!(w.accrued_unrecorded_secs() > 0);
     }
 }

@@ -38,6 +38,7 @@
 //! directory, so a failed or interrupted save never truncates
 //! the previous project.
 
+use crate::canonical::{is_format_control, is_invisible_name_char};
 use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::document::{sanitize_layer_name, Adjustment, BlendMode, Document, Layer, TextObject};
 use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
@@ -233,9 +234,13 @@ pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
 /// checked encoder reject them. Newline is allowed in text
 /// content only.
 fn has_forbidden_chars(s: &str, allow_newline: bool) -> bool {
+    // Text content: canonical format set. Names/families
+    // (allow_newline == false): also variation selectors
+    // and fillers, like every other name sanitizer.
     s.chars().any(|c| {
         (c.is_control() && !(allow_newline && c == '\n'))
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            || is_format_control(c)
+            || (!allow_newline && is_invisible_name_char(c))
     })
 }
 
@@ -249,6 +254,13 @@ fn validate_document(doc: &Document) -> Result<(), String> {
     if doc.layers.is_empty() || doc.layers.len() > MAX_LAYERS as usize {
         return Err(format!(
             "document layer count {} cannot be saved as a project (limit {MAX_LAYERS})",
+            doc.layers.len()
+        ));
+    }
+    if doc.active >= doc.layers.len() {
+        return Err(format!(
+            "document active layer {} is out of range for {} layers",
+            doc.active,
             doc.layers.len()
         ));
     }
@@ -378,7 +390,11 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&doc.width.to_le_bytes());
     out.extend_from_slice(&doc.height.to_le_bytes());
-    out.extend_from_slice(&(doc.active as u32).to_le_bytes());
+    // Clamp, never wrap: `active as u32` turned 1<<32
+    // into layer 0, silently reselecting a different
+    // layer on decode (proof round 7).
+    let active = doc.active.min(doc.layers.len().saturating_sub(1));
+    out.extend_from_slice(&(active as u32).to_le_bytes());
     out.extend_from_slice(&(doc.layers.len() as u32).to_le_bytes());
     out.extend_from_slice(&doc.next_text_id.to_le_bytes());
     for layer in &doc.layers {

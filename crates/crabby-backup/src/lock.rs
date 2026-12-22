@@ -101,25 +101,46 @@ impl LockOwner {
     }
 
     fn from_text(text: &str) -> Option<Self> {
+        // Exact writer shape (proof79): header first, each key
+        // once, no unknown keys, no padding, canonical numbers,
+        // no format-spoofed identities. A spliced second record
+        // must not overwrite the recorded owner.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return None;
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-backup job lock v1") {
+            return None;
+        }
         let mut operation = None;
         let mut pid = None;
         let mut host = None;
         let mut started_unix = None;
         let mut token = None;
-        for line in text.lines() {
+        for line in lines {
             let (key, value) = line.split_once(' ')?;
-            let value = value.trim();
-            if value.is_empty() || value.len() > 128 || value.chars().any(|c| c.is_control()) {
+            if value.is_empty()
+                || value.len() > 128
+                || value.starts_with(' ')
+                || value.ends_with(' ')
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                || crate::has_invisible_format(value)
+            {
                 return None;
             }
             match key {
-                "operation" => operation = Some(value.to_string()),
-                "pid" => pid = value.parse().ok(),
-                "host" => host = Some(value.to_string()),
-                "started" => started_unix = value.parse().ok(),
-                "token" => token = Some(value.to_string()),
-                // Header line and any future keys are ignored.
-                _ => {}
+                "operation" if operation.is_none() => operation = Some(value.to_string()),
+                "pid" if pid.is_none() => {
+                    pid = crate::parse_canonical_u64(value)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                }
+                "host" if host.is_none() => host = Some(value.to_string()),
+                "started" if started_unix.is_none() => {
+                    started_unix = crate::parse_canonical_u64(value)
+                }
+                "token" if token.is_none() => token = Some(value.to_string()),
+                _ => return None,
             }
         }
         Some(Self {
@@ -137,7 +158,7 @@ fn sanitize_field(raw: &str) -> String {
         .trim()
         .chars()
         .map(|c| {
-            if c.is_control() || c.is_whitespace() {
+            if c.is_control() || c.is_whitespace() || crate::is_invisible_format_char(c) {
                 '-'
             } else {
                 c
@@ -187,7 +208,9 @@ fn new_owner(operation: &str) -> LockOwner {
 /// few short lines, anything huge is not ours to interpret).
 fn read_lock_raw(path: &Path) -> std::io::Result<String> {
     let mut buf = Vec::new();
-    fs::File::open(path)?.take(4096).read_to_end(&mut buf)?;
+    crate::open_regular_no_follow(path)?
+        .take(4096)
+        .read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -488,6 +511,26 @@ mod tests {
     }
 
     #[test]
+    fn proof79_lock_record_strict_shape() {
+        let good = "crabby-backup job lock v1\noperation backup\npid 42\nhost box\nstarted 10\ntoken abc-123\n";
+        assert!(LockOwner::from_text(good).is_some());
+        for bad in [
+            good.replace("pid 42", "pid 042"),
+            good.replace("pid 42", "pid +42"),
+            good.replace("pid 42", "pid 0"),
+            good.replace("started 10", "started 010"),
+            format!("{good}pid 7\n"),
+            format!("{good}future x\n"),
+            good.replace("crabby-backup job lock v1\n", ""),
+            good.replace("host box", "host  box"),
+            good.replace("host box", "host box "),
+            good.replace("operation backup", "operation back\u{061c}up"),
+            good.replace("token abc-123", "token abc 123"),
+        ] {
+            assert!(LockOwner::from_text(&bad).is_none(), "{bad:?}");
+        }
+    }
+    #[test]
     fn acquire_contention_and_release_on_drop() {
         let tmp = TempDir::new("contention");
         let job_dir = tmp.path().join("job");
@@ -669,5 +712,19 @@ mod tests {
         assert!(matches!(err, BackupError::Locked(_)), "{err}");
         assert!(err.to_string().contains("unreadable"), "{err}");
         assert!(job_dir.join(JOB_LOCK_NAME).exists());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_lock_sanitize_field_strips_format() {
+        // sanitize_field mapped only control/whitespace, so a
+        // format-spoofed host/operation was written into a
+        // lock file from_text then refused as unreadable.
+        assert_eq!(sanitize_field("ho\u{202e}st\u{e0100}"), "ho-st-");
+        assert_eq!(sanitize_field("plain-host"), "plain-host");
     }
 }

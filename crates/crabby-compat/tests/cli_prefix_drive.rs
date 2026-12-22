@@ -101,6 +101,7 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn managed_list_shows_c_mapping_and_raw_form_unchanged() {
     let fx = fixture();
@@ -128,6 +129,7 @@ fn managed_list_shows_c_mapping_and_raw_form_unchanged() {
     assert!(stderr(&out).contains("corrupt"), "{}", stderr(&out));
 }
 
+#[cfg(unix)]
 #[test]
 fn managed_add_dry_run_creates_nothing_then_execute_maps() {
     let fx = fixture();
@@ -162,6 +164,7 @@ fn managed_add_dry_run_creates_nothing_then_execute_maps() {
     assert!(text.contains(shared), "{text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn managed_remove_dry_run_keeps_then_execute_unlinks_only() {
     let fx = fixture();
@@ -212,6 +215,7 @@ fn managed_unknown_id_refused() {
     assert!(stderr(&out).contains("refused"), "{}", stderr(&out));
 }
 
+#[cfg(unix)]
 #[test]
 fn managed_symlinked_registered_path_refused_victim_intact() {
     let fx = fixture();

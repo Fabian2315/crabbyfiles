@@ -231,8 +231,13 @@ fn expand_braces(pattern: &str) -> Option<Vec<String>> {
                 } else {
                     (hi_n, lo_n)
                 };
-                if hi_n - lo_n > 256 {
-                    return None;
+                // Checked: an extreme span (i64::MIN..=i64::MAX)
+                // overflows hi-lo — panic in debug, and in
+                // release a wrapped negative that slipped past
+                // the cap into an unbounded collect.
+                match hi_n.checked_sub(lo_n) {
+                    Some(span) if span <= 256 => {}
+                    _ => return None,
                 }
                 // Zero-padding follows the wider endpoint.
                 let width = lo.len().max(hi.len());
@@ -823,5 +828,22 @@ mod tests {
         assert!(parse_editorconfig(&big).is_err());
         let many = "[*]\n".repeat(MAX_SECTIONS + 2);
         assert!(parse_editorconfig(&many).is_err());
+    }
+    #[test]
+    fn proof3_extreme_numeric_range_refused_not_overflow() {
+        // Span exceeds i64::MAX: hi-lo overflowed (panic in debug,
+        // wrap-to-negative then unbounded collect in release).
+        assert!(!glob_match(
+            "x{-9223372036854775808..9223372036854775807}",
+            "x0"
+        ));
+        assert!(!glob_match(
+            "x{9223372036854775807..-9223372036854775808}",
+            "x0"
+        ));
+        assert!(!glob_match("x{-9223372036854775808..0}", "x0"));
+        // Ordinary ranges still expand.
+        assert!(glob_match("x{-2..2}", "x-1"));
+        assert!(glob_match("x{01..03}", "x02"));
     }
 }

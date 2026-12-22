@@ -26,9 +26,12 @@
 //! chart part/object, and there are no transitions,
 //! animations or image shapes to write (the model has none). Merged cells and column widths are
 //! written to both `.xlsx` (`<mergeCells>` after `<sheetData>`,
-//! covered cells style-only) and `.ods`. XLSX formula text is written as typed in Sheets, so
-//! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
-//! until edited; ODS formulas are converted to OpenFormula
+//! covered cells style-only) and `.ods`. XLSX formula text is
+//! translated to Excel's file spellings: the Crabby-only
+//! alias `AVG` becomes `AVERAGE` and post-2007 functions
+//! carry the `_xlfn.` future-function prefix Excel expects
+//! (bare names would show `#NAME?`); ODS formulas are
+//! converted to OpenFormula
 //! (`of:=SUM([.A1:.A3])`, `AVG` -> `AVERAGE`). Cached values
 //! are written alongside formulas in both formats, and
 //! `fullCalcOnLoad` asks Excel to recalculate. Cells past the
@@ -572,15 +575,30 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
             .name
             .chars()
             .map(|c| {
-                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || (c as u32) < 0x20 {
+                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')
+                    || (c as u32) < 0x20
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'
+                            | '\u{feff}'
+                    )
+                {
                     '_'
                 } else {
                     c
                 }
             })
             .collect();
-        let mut base: String = cleaned.trim().chars().take(31).collect();
-        if base.is_empty() {
+        let mut base: String = cleaned
+            .trim()
+            .trim_matches('\'')
+            .trim()
+            .chars()
+            .take(31)
+            .collect();
+        if base.is_empty() || base.eq_ignore_ascii_case("History") {
             base = format!("Sheet{}", i + 1);
         }
         let mut name = base.clone();
@@ -1441,15 +1459,6 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     out
 }
 
-/// Formula text for an XLSX `<f>` element. XLOOKUP, XMATCH and
-/// MAXIFS/MINIFS are post-2007 functions, so Excel stores
-/// (and expects) them with the `_xlfn.` future-function
-/// prefix; writing the bare name would show `#NAME?` in
-/// Excel. (COUNTIFS/SUMIFS/AVERAGEIFS are native to the
-/// format and stay bare.) The importer strips the prefix
-/// back off. Occurrences inside string literals and longer
-/// identifiers (e.g. `MYXLOOKUP`) are left alone.
-
 /// XLSX date-validation operand: an ISO date in the model
 /// becomes its Excel serial (formula1 must be a formula;
 /// `2026-01-01` bare would parse as arithmetic in Excel).
@@ -1482,6 +1491,17 @@ fn dv_date_operand(text: &str) -> String {
     text.to_string()
 }
 
+/// Formula text for an XLSX `<f>` element (also conditional-
+/// formatting and data-validation formulas). Post-2007
+/// functions are stored by Excel with the `_xlfn.`
+/// future-function prefix (dynamic arrays `_xlfn._xlws.`);
+/// writing the bare name would show `#NAME?` in Excel.
+/// (COUNTIFS/SUMIFS/AVERAGEIFS are native to the format and
+/// stay bare.) The Crabby-only alias `AVG` becomes Excel's
+/// `AVERAGE`. The importer strips the prefixes back off.
+/// Occurrences inside string literals, longer identifiers
+/// (e.g. `MYXLOOKUP`) and bare defined-name references
+/// (no following `(`) are left alone.
 fn xlsx_formula_text(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::new();
@@ -1514,7 +1534,11 @@ fn xlsx_formula_text(body: &str) -> String {
                 }
                 let ident: String = chars[start..i].iter().collect();
                 let upper = ident.to_ascii_uppercase();
-                if matches!(
+                if upper == "AVG" && chars.get(i) == Some(&'(') {
+                    // Crabby-only alias; Excel's name is AVERAGE
+                    // (ODS conversion already did this).
+                    out.push_str("AVERAGE");
+                } else if matches!(
                     upper.as_str(),
                     "SORT" | "SORTBY" | "UNIQUE" | "FILTER" | "SEQUENCE"
                 ) && chars.get(i) == Some(&'(')
@@ -1537,6 +1561,9 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "NETWORKDAYS.INTL"
                         | "WORKDAY.INTL"
                         | "MODE.SNGL"
+                        | "MODE.MULT"
+                        | "UNICHAR"
+                        | "UNICODE"
                         | "PERCENTILE.INC"
                         | "PERCENTILE.EXC"
                         | "QUARTILE.INC"
@@ -2013,6 +2040,7 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         // spells them COM.MICROSOFT.* (unverified
                         // headless for this family, see GAPS.md).
                         "MODE.SNGL" => "COM.MICROSOFT.MODE.SNGL",
+                        "MODE.MULT" => "COM.MICROSOFT.MODE.MULT",
                         "PERCENTILE.INC" => "COM.MICROSOFT.PERCENTILE.INC",
                         "PERCENTILE.EXC" => "COM.MICROSOFT.PERCENTILE.EXC",
                         "QUARTILE.INC" => "COM.MICROSOFT.QUARTILE.INC",
@@ -6855,6 +6883,116 @@ mod tests {
                 back[0].input(CellAddr::parse(addr).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn avg_alias_and_mode_mult_unichar_excel_spellings_round_trip() {
+        use crate::import::import_ods_bytes;
+        // AVG is a Crabby-only alias: Excel has no such
+        // function, so the XLSX spelling must be AVERAGE
+        // (ODS conversion already did this; XLSX wrote AVG
+        // verbatim and Excel showed #NAME?).
+        assert_eq!(xlsx_formula_text("AVG(A1:A3)"), "AVERAGE(A1:A3)");
+        assert_eq!(
+            xlsx_formula_text("avg(A1,A2)+SUM(A1:A3)"),
+            "AVERAGE(A1,A2)+SUM(A1:A3)"
+        );
+        // String literals, longer identifiers and a bare
+        // defined-name reference named AVG are not calls.
+        assert_eq!(
+            xlsx_formula_text("CONCAT(\"AVG(\",A1)"),
+            "_xlfn.CONCAT(\"AVG(\",A1)"
+        );
+        assert_eq!(xlsx_formula_text("MYAVG(A1)"), "MYAVG(A1)");
+        assert_eq!(xlsx_formula_text("AVG+1"), "AVG+1");
+        // MODE.MULT (2010) and UNICHAR/UNICODE (2013) are
+        // implemented but were missing from the _xlfn. table
+        // in both directions: export wrote them bare and the
+        // importer refused Excel's prefixed spelling, keeping
+        // only the cached value. Legacy MODE stays bare.
+        assert_eq!(
+            xlsx_formula_text("MODE.MULT(A1:A4)+MODE(A1:A4)"),
+            "_xlfn.MODE.MULT(A1:A4)+MODE(A1:A4)"
+        );
+        assert_eq!(
+            xlsx_formula_text("UNICHAR(65)&UNICODE(\"A\")"),
+            "_xlfn.UNICHAR(65)&_xlfn.UNICODE(\"A\")"
+        );
+        assert_eq!(xlsx_formula_text("MYMODE.MULT(A1)"), "MYMODE.MULT(A1)");
+        // ODS: MODE.MULT joins MODE.SNGL under COM.MICROSOFT.
+        assert_eq!(
+            crabby_formula_to_odf("MODE.MULT(A1:A4)"),
+            "COM.MICROSOFT.MODE.MULT([.A1:.A4])"
+        );
+
+        let mut sheet = Sheet::from_csv("t", "10,5\n20,5\n30,9\n40,9\n");
+        for (addr, formula) in [
+            ("D1", "=AVG(A1:A3)"),
+            ("D2", "=UNICHAR(65)"),
+            ("D3", "=UNICODE(\"A\")"),
+            ("D4", "=MODE.MULT(B1:B4)"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("AVERAGE(A1:A3)"), "{xml}");
+        assert!(!xml.contains(">AVG(") && !xml.contains("(AVG("), "{xml}");
+        assert!(xml.contains("_xlfn.MODE.MULT("), "{xml}");
+        assert!(xml.contains("_xlfn.UNICHAR("), "{xml}");
+        assert!(xml.contains("_xlfn.UNICODE("), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport spellings xlsx");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        // AVG returns as its Excel name; the rest keep theirs,
+        // all as live formulas with recomputed values.
+        assert_eq!(
+            back[0].input(CellAddr::parse("D1").unwrap()),
+            "=AVERAGE(A1:A3)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(20.0)
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D2").unwrap()),
+            "=UNICHAR(65)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D2").unwrap()),
+            CellValue::Text("A".into())
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D3").unwrap()),
+            CellValue::Number(65.0)
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D4").unwrap()),
+            "=MODE.MULT(B1:B4)"
+        );
+        assert_eq!(back[0].display(CellAddr::parse("D4").unwrap()), "5");
+        assert_eq!(back[0].display(CellAddr::parse("D5").unwrap()), "9");
+
+        // ODS round-trip: COM.MICROSOFT.MODE.MULT reads back
+        // as a live MODE.MULT, AVG as AVERAGE.
+        let bytes = export_ods(&[sheet], 0);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("COM.MICROSOFT.MODE.MULT("), "{content}");
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport spellings ods");
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(20.0),
+            "ods D1 input {:?}",
+            back[0].input(CellAddr::parse("D1").unwrap())
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D4").unwrap()),
+            "=MODE.MULT(B1:B4)"
+        );
+        assert_eq!(back[0].display(CellAddr::parse("D4").unwrap()), "5");
     }
 
     #[test]

@@ -614,6 +614,15 @@ impl CspSet {
         )
     }
 
+    /// Does any enforced policy carry `frame-ancestors`?
+    /// When it does, `X-Frame-Options` is ignored (CSP
+    /// framing policy takes precedence, per spec).
+    pub fn has_frame_ancestors(&self) -> bool {
+        self.policies
+            .iter()
+            .any(|policy| policy.directive("frame-ancestors").is_some())
+    }
+
     /// `frame-ancestors` check (no default-src fallback).
     /// Evaluated for completeness; no iframe model enforces
     /// it yet (labeled in module docs).

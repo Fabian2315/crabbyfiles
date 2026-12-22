@@ -216,13 +216,15 @@ fn prefix_found_in_registry_is_ready() {
     std::fs::write(prefix.join("system.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::write(prefix.join("user.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
     let registry = fx.dir.join("prefixes.txt");
     std::fs::write(
         &registry,
         format!(
             "# crabby-compat prefix registry v1\n\
              P\tgame-pfx\tGame\t{}\twine\twin64\t-\t0\t-\n",
-            prefix.display()
+            prefix.display().to_string().replace('\\', "\\\\")
         ),
     )
     .unwrap();

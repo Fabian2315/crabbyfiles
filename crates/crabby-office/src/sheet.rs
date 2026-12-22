@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::spill::{self, ArrayGrid};
-use crate::{esc, split_fields};
+use crate::{
+    esc, own_color, own_count, own_decimal, own_flag, own_line_ok, own_seal, own_unseal,
+    split_fields,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellAddr {
@@ -22,8 +25,19 @@ impl CellAddr {
     }
     /// Parse `B12` / `$B$12` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().replace('$', "");
-        let split = s.find(|c: char| c.is_ascii_digit())?;
+        // `$` only as the column/row absolute markers
+        // (`$B$12`, `B$12`, `$B12`): `$$B12`/`B$1$2`/`B12$`
+        // are not addresses, and rows have no leading zero.
+        let s = s.trim();
+        let s = s.strip_prefix('$').unwrap_or(s);
+        let split = s.find(|c: char| c.is_ascii_digit() || c == '$')?;
+        let (letters, rest) = s.split_at(split);
+        let digits = rest.strip_prefix('$').unwrap_or(rest);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        let s = format!("{letters}{digits}");
+        let split = letters.len();
         let (letters, digits) = s.split_at(split);
         if letters.is_empty()
             || digits.is_empty()
@@ -86,7 +100,12 @@ impl CellValue {
             Self::Empty => Ok(0.0),
             Self::Number(n) => Ok(*n),
             Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().map_err(|_| "#VALUE!".to_string()),
+            Self::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "#VALUE!".to_string()),
             Self::Error(e) => Err(e.clone()),
         }
     }
@@ -6105,12 +6124,15 @@ fn is_elementwise_function(name: &str) -> bool {
             | "RIGHT"
             | "MID"
             | "SUBSTITUTE"
+            | "REPLACE"
             | "REPT"
             | "EXACT"
             | "FIND"
             | "SEARCH"
             | "CHAR"
             | "CODE"
+            | "UNICHAR"
+            | "UNICODE"
             | "CLEAN"
     )
 }
@@ -7666,8 +7688,14 @@ impl Sheet {
                 for (i, v) in tested.iter().enumerate() {
                     if criteria_matches(v, &criteria) {
                         count += 1;
-                        if let Some(CellValue::Number(n)) = summed.get(i) {
-                            total += n;
+                        match summed.get(i) {
+                            Some(CellValue::Number(n)) => total += n,
+                            // An error in a matched cell that is
+                            // summed is the result, as in Excel.
+                            Some(CellValue::Error(e)) if name != "COUNTIF" => {
+                                return Err(e.clone());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -7691,7 +7719,8 @@ impl Sheet {
                 // shape (rows x columns) as the first, else
                 // #VALUE! as in Excel; at most 127 criteria pairs.
                 // Only numeric value cells aggregate (text/logical
-                // values are ignored): AVERAGEIFS divides by the
+                // values are ignored; an error in a matched value
+                // cell is the result): AVERAGEIFS divides by the
                 // numeric matches and is #DIV/0! when there are
                 // none, MAXIFS/MINIFS return 0 then, SUMIFS 0.
                 let count_only = name == "COUNTIFS";
@@ -7751,6 +7780,12 @@ impl Sheet {
                         continue;
                     }
                     count += 1;
+                    // An error in a matched value cell is the
+                    // result, as in Excel; unmatched rows and the
+                    // criteria ranges never propagate errors.
+                    if let Some(CellValue::Error(e)) = values.get(i) {
+                        return Err(e.clone());
+                    }
                     if let Some(CellValue::Number(n)) = values.get(i) {
                         numeric += 1;
                         total += n;
@@ -8473,6 +8508,17 @@ impl Sheet {
                 other => Ok(other.display()),
             }
         };
+        // Date-serial coercion for EDATE/EOMONTH/DATEDIF:
+        // Excel accepts date text there, not just serials.
+        let serial_of = |v: &CellValue| -> Result<f64, String> {
+            match v {
+                CellValue::Text(t) => parse_datevalue(t)
+                    .map(|s| s as f64)
+                    .or_else(|| t.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+                    .ok_or_else(|| "#VALUE!".to_string()),
+                other => other.as_number(),
+            }
+        };
         match name {
             "SUM" => Ok(CellValue::Number(nums(&values)?.iter().sum())),
             "AVERAGE" | "AVG" => {
@@ -8567,11 +8613,19 @@ impl Sheet {
             "LOWER" => Ok(CellValue::Text(
                 text_of(values.first().ok_or("#VALUE!".to_string())?)?.to_lowercase(),
             )),
-            "TRIM" => Ok(CellValue::Text(
-                text_of(values.first().ok_or("#VALUE!".to_string())?)?
-                    .trim()
-                    .to_string(),
-            )),
+            "TRIM" => {
+                // Excel TRIM removes only the ASCII space
+                // character (32): leading/trailing runs go and
+                // internal runs collapse to one space. Tabs and
+                // non-breaking spaces survive.
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                Ok(CellValue::Text(
+                    s.split(' ')
+                        .filter(|w| !w.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ))
+            }
             "CONCAT" => {
                 let mut s = String::new();
                 for v in &values {
@@ -8580,13 +8634,19 @@ impl Sheet {
                 Ok(CellValue::Text(s))
             }
             "LEFT" | "RIGHT" => {
+                // Counts truncate; a negative count is #VALUE!
+                // in Excel, not a clamp to empty.
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
                 let n = values
                     .get(1)
                     .map(|v| v.as_number())
                     .transpose()?
                     .unwrap_or(1.0)
-                    .max(0.0) as usize;
+                    .trunc();
+                if n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                let n = n as usize;
                 let chars: Vec<char> = s.chars().collect();
                 let picked: String = if name == "LEFT" {
                     chars.iter().take(n).collect()
@@ -8596,18 +8656,28 @@ impl Sheet {
                 Ok(CellValue::Text(picked))
             }
             "MID" => {
+                // Start and count truncate; start below 1 or a
+                // negative count is #VALUE! in Excel.
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
                 let start = values
                     .get(1)
                     .ok_or("#VALUE!".to_string())?
                     .as_number()?
-                    .max(1.0) as usize;
+                    .trunc();
                 let n = values
                     .get(2)
                     .ok_or("#VALUE!".to_string())?
                     .as_number()?
-                    .max(0.0) as usize;
-                Ok(CellValue::Text(s.chars().skip(start - 1).take(n).collect()))
+                    .trunc();
+                if start < 1.0 || n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(
+                    s.chars()
+                        .skip(start as usize - 1)
+                        .take(n as usize)
+                        .collect(),
+                ))
             }
             "MEDIAN" => {
                 let mut ns = nums(&values)?;
@@ -9655,6 +9725,25 @@ impl Sheet {
                 if old.is_empty() {
                     return Ok(CellValue::Text(s));
                 }
+                // Cap before building: a hostile substitution
+                // (20k matches x a 32k replacement) must refuse
+                // by name, not allocate the expansion first.
+                let occurrences = s.matches(&old).count() as i64;
+                let delta = new.chars().count() as i64 - old.chars().count() as i64;
+                let replaced = match values.get(3) {
+                    None => occurrences,
+                    Some(v) => {
+                        let inst = v.as_number()? as i64;
+                        if inst >= 1 && inst <= occurrences {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if s.chars().count() as i64 + replaced * delta > 32_767 {
+                    return Err("#VALUE!".into());
+                }
                 let out = match values.get(3) {
                     None => s.replace(&old, &new),
                     Some(v) => {
@@ -9681,6 +9770,33 @@ impl Sheet {
                 if out.chars().count() > 32_767 {
                     return Err("#VALUE!".into());
                 }
+                Ok(CellValue::Text(out))
+            }
+            "REPLACE" => {
+                // REPLACE(old, start, num_chars, new): 1-based
+                // scalar indexing like MID; start/count
+                // truncate, start below 1 or a negative count
+                // is #VALUE!, a start past the end appends.
+                if values.len() < 4 {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(&values[0])?;
+                let start = values[1].as_number()?.trunc();
+                let n = values[2].as_number()?.trunc();
+                let new = text_of(&values[3])?;
+                if start < 1.0 || n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                let chars: Vec<char> = s.chars().collect();
+                let from = (start as usize - 1).min(chars.len());
+                let to = from.saturating_add(n as usize).min(chars.len());
+                let out_len = chars.len() - (to - from) + new.chars().count();
+                if out_len > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                let mut out: String = chars[..from].iter().collect();
+                out.push_str(&new);
+                out.extend(&chars[to..]);
                 Ok(CellValue::Text(out))
             }
             "REPT" => {
@@ -9711,9 +9827,13 @@ impl Sheet {
                     .get(2)
                     .map(|v| v.as_number())
                     .transpose()?
-                    .unwrap_or(1.0);
+                    .unwrap_or(1.0)
+                    .trunc();
                 let hay_chars: Vec<char> = hay.chars().collect();
-                if start < 1.0 || start as usize > hay_chars.len() + 1 {
+                // Excel: start below 1, or past the end of the
+                // text, is #VALUE! (an empty text still allows
+                // start 1, so SEARCH("*","") is 1).
+                if start < 1.0 || start as usize > hay_chars.len().max(1) {
                     return Err("#VALUE!".into());
                 }
                 let from = start as usize - 1;
@@ -9754,11 +9874,49 @@ impl Sheet {
                     None => Err("#VALUE!".into()),
                 }
             }
-            "VALUE" => {
-                // VALUE(text): number, percent, or accounting
-                // parentheses; anything else is #VALUE!.
+            "UNICHAR" => {
+                // UNICHAR(number): Unicode scalar value;
+                // surrogates and out-of-range are #VALUE!.
+                let n = one_num(&values)?.trunc();
+                if !(1.0..=1_114_111.0).contains(&n) {
+                    return Err("#VALUE!".into());
+                }
+                match char::from_u32(n as u32) {
+                    Some(c) => Ok(CellValue::Text(c.to_string())),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "UNICODE" => {
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
-                let t = s.trim().replace(',', "");
+                match s.chars().next() {
+                    Some(c) => Ok(CellValue::Number(c as u32 as f64)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "VALUE" => {
+                // VALUE(text): Excel recognises number,
+                // currency ($), percent, accounting
+                // parentheses, date and time text; anything
+                // else is #VALUE!. A boolean argument is
+                // #VALUE! too, not 1.
+                let first = values.first().ok_or("#VALUE!".to_string())?;
+                if matches!(first, CellValue::Bool(_)) {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(first)?;
+                let raw = s.trim();
+                if let Some(serial) = parse_datevalue(raw) {
+                    // A date with a time part keeps both.
+                    let frac = raw
+                        .match_indices(' ')
+                        .find_map(|(i, _)| parse_timevalue(&raw[i + 1..]))
+                        .unwrap_or(0.0);
+                    return Ok(CellValue::Number(serial as f64 + frac));
+                }
+                if let Some(frac) = parse_timevalue(raw) {
+                    return Ok(CellValue::Number(frac));
+                }
+                let t = raw.replace(',', "");
                 let (t, neg) = if t.starts_with('(') && t.ends_with(')') && t.len() > 2 {
                     (t[1..t.len() - 1].trim().to_string(), true)
                 } else {
@@ -9768,9 +9926,23 @@ impl Sheet {
                     Some(u) => (u.trim().to_string(), true),
                     None => (t, false),
                 };
+                // Currency: -$1,234 / $-1,234 / $1,234.
+                let (t, neg) = {
+                    let t = t.trim();
+                    let (t, sign_neg) = match t.strip_prefix('-') {
+                        Some(u) => (u.trim(), true),
+                        None => (t.strip_prefix('+').unwrap_or(t).trim(), false),
+                    };
+                    let t = t.strip_prefix('$').unwrap_or(t).trim();
+                    let (t, inner_neg) = match t.strip_prefix('-') {
+                        Some(u) => (u.trim(), true),
+                        None => (t, false),
+                    };
+                    (t.to_string(), neg || sign_neg || inner_neg)
+                };
                 match t.parse::<f64>() {
                     Ok(n) if n.is_finite() => Ok(CellValue::Number(
-                        (if neg { -n } else { n }) / if pct { 100.0 } else { 1.0 },
+                        (if neg { -n.abs() } else { n }) / if pct { 100.0 } else { 1.0 },
                     )),
                     _ => Err("#VALUE!".into()),
                 }
@@ -9866,7 +10038,7 @@ impl Sheet {
                 if values.len() < 2 {
                     return Err("#VALUE!".into());
                 }
-                let start = values[0].as_number()?;
+                let start = serial_of(&values[0])?;
                 let months = values[1].as_number()?.trunc() as i64;
                 match add_months_serial(start, months, name == "EOMONTH") {
                     Some(serial) => Ok(CellValue::Number(serial)),
@@ -9951,8 +10123,8 @@ impl Sheet {
                 if values.len() < 3 {
                     return Err("#VALUE!".into());
                 }
-                let start = values[0].as_number()?;
-                let end = values[1].as_number()?;
+                let start = serial_of(&values[0])?;
+                let end = serial_of(&values[1])?;
                 let unit = text_of(&values[2])?.to_ascii_uppercase();
                 match datedif(start, end, &unit) {
                     Some(n) => Ok(CellValue::Number(n as f64)),
@@ -10411,7 +10583,7 @@ impl Sheet {
         sheet
     }
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABSHEET 1\nname|{}\n", esc(&self.name));
+        let mut out = format!("CRABSHEET 2\nname|{}\n", esc(&self.name));
         for (addr, cell) in &self.cells {
             let f = cell.format;
             out.push_str(&format!(
@@ -10449,7 +10621,10 @@ impl Sheet {
                 for v in &column.allowed {
                     out.push_str(&format!("filterval|{}\n", esc(v)));
                 }
-                if column.is_custom() {
+                // Emit the join flag whenever it is not the
+                // reader default, even with no custom criteria
+                // yet, so the column round-trips exactly.
+                if column.is_custom() || !column.custom_and {
                     out.push_str(&format!("filtercustom|{}\n", column.custom_and as u8));
                     for c in &column.custom {
                         out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
@@ -10672,409 +10847,590 @@ impl Sheet {
             out.push_str(&line);
             out.push('\n');
         }
-        out
+        own_seal(out)
     }
+    /// Strict `CRABSHEET 2` reader (legacy unsealed
+    /// `CRABSHEET 1` still read): the grammar is exactly what
+    /// [`Sheet::to_own_format`] emits. An unknown or blank
+    /// record, wrong field count, non-canonical or
+    /// out-of-range number, bad boolean/colour/token,
+    /// duplicate name/cell/column-width/merge/defined-name/
+    /// freeze/filter/filter-column, orphan input or filter
+    /// record, a cell not immediately followed by its input,
+    /// or a rule the model refuses (range/cap/shape) is
+    /// refused whole — never defaulted to A1, dropped, or
+    /// spliced into a different sheet than the file spells.
+    /// (The previous reader silently defaulted bad addresses
+    /// to 0, ignored unknown records, overwrote duplicate
+    /// cells, accepted `NaN` column widths, and let a
+    /// filter top/colour/dynamic record replace the whole
+    /// column, losing its allowed values and custom criteria.)
     pub fn from_own_format(s: &str) -> Result<Self, String> {
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABSHEET 1") {
-            return Err("not a CRABSHEET 1 sheet".into());
+        fn bad(what: &str) -> String {
+            format!("malformed CRABSHEET sheet: {what}")
         }
+        if s.len() > 64 * 1024 * 1024 {
+            return Err(bad("sheet file is too large"));
+        }
+        if s.contains('\r') {
+            return Err(bad("raw carriage return"));
+        }
+        let (s, _sealed) =
+            own_unseal(s, "CRABSHEET 1", "CRABSHEET 2").map_err(|e| e.replace("file", "sheet"))?;
+        // Canonical unsigned field bounded by `max`.
+        let count = |v: &str, max: usize| own_count(v, max);
+        // Excel grid bounds: columns A..XFD, rows 1..1048576
+        // (stored zero-based), as freeze/import already use.
+        let addr = |c: &str, r: &str| -> Option<CellAddr> {
+            Some(CellAddr::new(
+                count(c, 16_383)? as u32,
+                count(r, 1_048_575)? as u32,
+            ))
+        };
+        let flag = |v: &str| own_flag(v);
+        let opt_flag = |v: &str| -> Option<Option<bool>> {
+            match v {
+                "" => Some(None),
+                _ => own_flag(v).map(Some),
+            }
+        };
+        // Canonical signed decimal (writer emits i64 Display).
+        let canon_i64 = |v: &str| -> Option<i64> {
+            let digits = v.strip_prefix('-').unwrap_or(v);
+            own_count(digits, usize::MAX)?;
+            if v == "-0" {
+                return None;
+            }
+            v.parse().ok()
+        };
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let mut sheet = Self::new("Sheet1");
+        let mut seen_name = false;
         let mut pending: Option<CellAddr> = None;
         let mut pending_filter_col: Option<u32> = None;
+        let mut seen_freeze = false;
+        let mut seen_filter = false;
         for line in lines {
+            if !own_line_ok(line) {
+                return Err(bad("bad escape or raw control character"));
+            }
             let f = split_fields(line);
-            match f.first().map(|s| s.as_str()) {
-                Some("name") => sheet.name = f.get(1).cloned().unwrap_or_default(),
-                Some("cell") => {
-                    let col: u32 = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let row: u32 = f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let addr = CellAddr::new(col, row);
+            let record = f.first().map(|v| v.as_str()).unwrap_or("");
+            if record != "input" && pending.is_some() {
+                return Err(bad("cell record not followed by its input"));
+            }
+            match record {
+                "name" => {
+                    if seen_name || f.len() != 2 {
+                        return Err(bad("name must be the single first record"));
+                    }
+                    seen_name = true;
+                    sheet.name = f[1].clone();
+                }
+                "cell" => {
+                    if !seen_name || f.len() != 9 {
+                        return Err(bad("cell record"));
+                    }
+                    if sheet.cells.len() >= 1_000_000 {
+                        return Err(bad("too many cells"));
+                    }
+                    let at = addr(&f[1], &f[2]).ok_or_else(|| bad("cell address"))?;
+                    if sheet.cells.contains_key(&at) {
+                        return Err(bad("duplicate cell record"));
+                    }
                     let format = CellFormat {
-                        bold: f.get(3).map(|v| v == "1").unwrap_or(false),
-                        italic: f.get(4).map(|v| v == "1").unwrap_or(false),
-                        fill: f.get(5).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        ink: f.get(6).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        align_right: f.get(7).map(|v| v == "1").unwrap_or(false),
-                        num_fmt: match f.get(8).map(|v| v.as_str()) {
-                            Some("0.00") => NumFmt::Fixed2,
-                            Some("Percent") => NumFmt::Percent,
-                            Some("Currency") => NumFmt::Currency,
-                            Some("#,##0") => NumFmt::Thousands,
-                            _ => NumFmt::General,
+                        bold: flag(&f[3]).ok_or_else(|| bad("cell bold flag"))?,
+                        italic: flag(&f[4]).ok_or_else(|| bad("cell italic flag"))?,
+                        fill: own_color(&f[5]).ok_or_else(|| bad("cell fill not RRGGBB"))?,
+                        ink: own_color(&f[6]).ok_or_else(|| bad("cell ink not RRGGBB"))?,
+                        align_right: flag(&f[7]).ok_or_else(|| bad("cell align flag"))?,
+                        num_fmt: match f[8].as_str() {
+                            "General" => NumFmt::General,
+                            "0.00" => NumFmt::Fixed2,
+                            "Percent" => NumFmt::Percent,
+                            "Currency" => NumFmt::Currency,
+                            "#,##0" => NumFmt::Thousands,
+                            _ => return Err(bad("unknown number format")),
                         },
                     };
                     sheet.cells.insert(
-                        addr,
+                        at,
                         Cell {
                             input: String::new(),
                             format,
                         },
                     );
-                    pending = Some(addr);
+                    pending = Some(at);
                 }
-                Some("input") => {
-                    if let Some(addr) = pending.take() {
-                        if let Some(cell) = sheet.cells.get_mut(&addr) {
-                            cell.input = f.get(1).cloned().unwrap_or_default();
-                        }
+                "input" => {
+                    if f.len() != 2 {
+                        return Err(bad("input record"));
+                    }
+                    let Some(at) = pending.take() else {
+                        return Err(bad("input without a cell"));
+                    };
+                    if let Some(cell) = sheet.cells.get_mut(&at) {
+                        cell.input = f[1].clone();
                     }
                 }
-                Some("merge") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        sheet.add_merge(CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                "colw" => {
+                    if !seen_name || f.len() != 3 {
+                        return Err(bad("colw record"));
+                    }
+                    let col = count(&f[1], 16_383).ok_or_else(|| bad("colw column"))? as u32;
+                    // Writer emits `{w:.0}`; refuse NaN/inf,
+                    // negatives and absurd widths outright.
+                    let width = own_decimal(&f[2], 0.0, 100_000.0)
+                        .ok_or_else(|| bad("colw width not a plain decimal in range"))?
+                        as f32;
+                    if sheet.col_widths.insert(col, width).is_some() {
+                        return Err(bad("duplicate colw record"));
                     }
                 }
-                Some("defined") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(name), Some(c1), Some(r1), Some(c2), Some(r2)) =
-                        (f.get(1), n(2), n(3), n(4), n(5))
+                "merge" => {
+                    if !seen_name || f.len() != 5 {
+                        return Err(bad("merge record"));
+                    }
+                    let a = addr(&f[1], &f[2]).ok_or_else(|| bad("merge address"))?;
+                    let b = addr(&f[3], &f[4]).ok_or_else(|| bad("merge address"))?;
+                    // Writer emits normalized lo..=hi only.
+                    if a.col > b.col || a.row > b.row || !sheet.add_merge(a, b) {
+                        return Err(bad("merge is single-cell, unnormalized or overlapping"));
+                    }
+                }
+                "freeze" => {
+                    if !seen_name || f.len() != 3 || seen_freeze {
+                        return Err(bad("freeze record"));
+                    }
+                    seen_freeze = true;
+                    let cols = count(&f[1], 16_384).ok_or_else(|| bad("freeze columns"))? as u32;
+                    let rows = count(&f[2], 1_048_576).ok_or_else(|| bad("freeze rows"))? as u32;
+                    if (cols, rows) == (0, 0) || !sheet.set_freeze(cols, rows) {
+                        return Err(bad("freeze record the writer never emits"));
+                    }
+                }
+                "filter" => {
+                    if !seen_name || f.len() != 5 || seen_filter {
+                        return Err(bad("filter record"));
+                    }
+                    seen_filter = true;
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("filter address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("filter address"))?;
+                    if !sheet.set_filter(AutoFilter {
+                        lo,
+                        hi,
+                        criteria: BTreeMap::new(),
+                    }) {
+                        return Err(bad("filter range is empty or unnormalized"));
+                    }
+                }
+                "filtercol" => {
+                    if f.len() != 3 {
+                        return Err(bad("filtercol record"));
+                    }
+                    let col = count(&f[1], 16_383).ok_or_else(|| bad("filtercol column"))? as u32;
+                    let blanks = flag(&f[2]).ok_or_else(|| bad("filtercol blanks flag"))?;
+                    let Some(filter) = &sheet.filter else {
+                        return Err(bad("filtercol without a filter"));
+                    };
+                    if filter.criteria.contains_key(&col)
+                        || !sheet.set_filter_criterion(col, Vec::new(), blanks)
                     {
-                        sheet.add_name(name, CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                        return Err(bad("filtercol duplicate or outside the filter range"));
                     }
+                    pending_filter_col = Some(col);
                 }
-                Some("freeze") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c), Some(r)) = (n(1), n(2)) {
-                        sheet.set_freeze(c, r);
-                    }
-                }
-                Some("filter") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        sheet.set_filter(AutoFilter {
-                            lo: CellAddr::new(c1, r1),
-                            hi: CellAddr::new(c2, r2),
-                            criteria: BTreeMap::new(),
-                        });
-                    }
-                }
-                Some("filtercol") => {
-                    let col = f.get(1).and_then(|v| v.parse::<u32>().ok());
-                    let blanks = f.get(2).map(|v| v == "1").unwrap_or(false);
-                    pending_filter_col = col;
-                    if let Some(c) = col {
-                        sheet.set_filter_criterion(c, Vec::new(), blanks);
-                    }
-                }
-                Some("filterval") => {
-                    if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                if column.allowed.len() < 10_000 {
-                                    column.allowed.push(v.clone());
-                                }
+                "filterval" | "filtercustom" | "filtercrit" | "filtertop" | "filtercolour"
+                | "filterdynamic" => {
+                    let Some(col) = pending_filter_col else {
+                        return Err(bad("filter criterion without a filtercol"));
+                    };
+                    // Apply onto the existing column so allowed
+                    // values, custom criteria, top, colour and
+                    // dynamic facets compose instead of the
+                    // later record replacing the earlier ones.
+                    let column = sheet
+                        .filter
+                        .as_mut()
+                        .and_then(|flt| flt.criteria.get_mut(&col))
+                        .ok_or_else(|| bad("filter criterion column vanished"))?;
+                    match record {
+                        "filterval" => {
+                            if f.len() != 2 {
+                                return Err(bad("filterval record"));
                             }
-                        }
-                    }
-                }
-                Some("filtercustom") => {
-                    if let Some(c) = pending_filter_col {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                column.custom_and = f.get(1).map(|v| v == "1").unwrap_or(true);
+                            if column.allowed.len() >= 10_000 {
+                                return Err(bad("too many filter values"));
                             }
+                            column.allowed.push(f[1].clone());
                         }
-                    }
-                }
-                Some("filtercrit") => {
-                    if let (Some(c), Some(op), Some(v)) = (
-                        pending_filter_col,
-                        f.get(1).and_then(|t| FilterOp::from_token(t)),
-                        f.get(2),
-                    ) {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                if column.custom.len() < 8 {
-                                    column.custom.push(CustomCriterion::new(op, v.clone()));
-                                }
+                        "filtercustom" => {
+                            if f.len() != 2 || !column.custom.is_empty() {
+                                return Err(bad("filtercustom record"));
                             }
+                            column.custom_and =
+                                flag(&f[1]).ok_or_else(|| bad("filtercustom flag"))?;
                         }
-                    }
-                }
-                Some("filtertop") => {
-                    if let Some(c) = pending_filter_col {
-                        let parsed = (|| {
-                            let count: u32 = f.get(1)?.parse().ok()?;
-                            TopFilter::new(
-                                count,
-                                f.get(2).map(|v| v == "1").unwrap_or(false),
-                                f.get(3).map(|v| v == "1").unwrap_or(false),
-                            )
-                        })();
-                        if let Some(top) = parsed {
-                            sheet.set_filter_top(c, top);
-                        }
-                    }
-                }
-                Some("filtercolour") => {
-                    if let Some(c) = pending_filter_col {
-                        let colour = match f.get(1).map(|v| v.as_str()) {
-                            Some("none") => Some(None),
-                            Some(hex) if hex.len() == 6 => {
-                                u32::from_str_radix(hex, 16).ok().map(Some)
+                        "filtercrit" => {
+                            if f.len() != 3 {
+                                return Err(bad("filtercrit record"));
                             }
-                            _ => None,
-                        };
-                        if let Some(colour) = colour {
-                            sheet.set_filter_colour(
-                                c,
-                                ColourFilter {
-                                    colour,
-                                    font: f.get(2).map(|v| v == "1").unwrap_or(false),
-                                },
+                            let op = FilterOp::from_token(&f[1])
+                                .filter(|op| op.token() == f[1])
+                                .ok_or_else(|| bad("unknown filter operator"))?;
+                            if column.custom.len() >= 8 {
+                                return Err(bad("too many custom filter criteria"));
+                            }
+                            column.custom.push(CustomCriterion::new(op, f[2].clone()));
+                        }
+                        "filtertop" => {
+                            if f.len() != 4 || column.top.is_some() {
+                                return Err(bad("filtertop record"));
+                            }
+                            let n = count(&f[1], 500).ok_or_else(|| bad("filtertop count"))? as u32;
+                            column.top = Some(
+                                TopFilter::new(
+                                    n,
+                                    flag(&f[2]).ok_or_else(|| bad("filtertop percent flag"))?,
+                                    flag(&f[3]).ok_or_else(|| bad("filtertop bottom flag"))?,
+                                )
+                                .ok_or_else(|| bad("filtertop count out of range"))?,
                             );
                         }
-                    }
-                }
-                Some("filterdynamic") => {
-                    if let Some(c) = pending_filter_col {
-                        if let Some(kind) = f.get(1).and_then(|t| DynamicFilterKind::from_token(t))
-                        {
-                            let reference = f
-                                .get(2)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<i64>().ok());
-                            let val = f
-                                .get(3)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .filter(|v| v.is_finite());
-                            let max_val = f
-                                .get(4)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .filter(|v| v.is_finite());
-                            // Imported-bounds dynamics have no
-                            // reference; construct directly so
-                            // they survive the round-trip.
+                        "filtercolour" => {
+                            if f.len() != 3 || column.colour.is_some() {
+                                return Err(bad("filtercolour record"));
+                            }
+                            let colour = if f[1] == "none" {
+                                None
+                            } else {
+                                Some(
+                                    own_color(&f[1])
+                                        .ok_or_else(|| bad("filtercolour not RRGGBB"))?
+                                        .ok_or_else(|| bad("filtercolour not RRGGBB"))?,
+                                )
+                            };
+                            column.colour = Some(ColourFilter {
+                                colour,
+                                font: flag(&f[2]).ok_or_else(|| bad("filtercolour font flag"))?,
+                            });
+                        }
+                        _ => {
+                            // filterdynamic
+                            if f.len() != 5 || column.dynamic.is_some() {
+                                return Err(bad("filterdynamic record"));
+                            }
+                            let kind = DynamicFilterKind::from_token(&f[1])
+                                .filter(|k| k.token() == f[1])
+                                .ok_or_else(|| bad("unknown dynamic filter kind"))?;
+                            let reference_serial = if f[2].is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    canon_i64(&f[2])
+                                        .ok_or_else(|| bad("filterdynamic reference"))?,
+                                )
+                            };
+                            let bound = |v: &str| -> Result<Option<f64>, String> {
+                                if v.is_empty() {
+                                    Ok(None)
+                                } else {
+                                    own_decimal(v, f64::MIN, f64::MAX)
+                                        .map(Some)
+                                        .ok_or_else(|| bad("filterdynamic bound"))
+                                }
+                            };
                             let dynamic = DynamicFilter {
                                 kind,
-                                reference_serial: reference,
-                                val,
-                                max_val,
+                                reference_serial,
+                                val: bound(&f[3])?,
+                                max_val: bound(&f[4])?,
                             };
-                            if !kind.needs_reference() || reference.is_some() || val.is_some() {
-                                sheet.set_filter_dynamic(c, dynamic);
+                            // Imported-bounds dynamics have no
+                            // reference; a kind needing one with
+                            // neither reference nor bounds is a
+                            // record the writer never emits.
+                            if kind.needs_reference()
+                                && reference_serial.is_none()
+                                && dynamic.val.is_none()
+                            {
+                                return Err(bad("filterdynamic without reference or bounds"));
                             }
+                            column.dynamic = Some(dynamic);
                         }
                     }
                 }
-                Some("cf") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    let colour = |i: usize| {
-                        f.get(i)
-                            .filter(|v| v.len() == 6)
-                            .and_then(|v| u32::from_str_radix(v, 16).ok())
+                "defined" => {
+                    if !seen_name || f.len() != 6 {
+                        return Err(bad("defined record"));
+                    }
+                    let a = addr(&f[2], &f[3]).ok_or_else(|| bad("defined address"))?;
+                    let b = addr(&f[4], &f[5]).ok_or_else(|| bad("defined address"))?;
+                    if a.col > b.col
+                        || a.row > b.row
+                        || sheet.names.contains_key(&f[1].to_ascii_uppercase())
+                        || !sheet.add_name(&f[1], a, b)
+                    {
+                        return Err(bad("defined name invalid, duplicate or unnormalized"));
+                    }
+                }
+                "cf" => {
+                    if !seen_name || f.len() < 11 {
+                        return Err(bad("cf record"));
+                    }
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("cf address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("cf address"))?;
+                    if lo.col > hi.col || lo.row > hi.row {
+                        return Err(bad("cf range unnormalized"));
+                    }
+                    let style = CfStyle {
+                        fill: own_color(&f[6]).ok_or_else(|| bad("cf fill not RRGGBB"))?,
+                        ink: own_color(&f[7]).ok_or_else(|| bad("cf ink not RRGGBB"))?,
+                        bold: opt_flag(&f[8]).ok_or_else(|| bad("cf bold flag"))?,
+                        italic: opt_flag(&f[9]).ok_or_else(|| bad("cf italic flag"))?,
                     };
-                    let opt_bool = |i: usize| match f.get(i).map(|v| v.as_str()) {
-                        Some("1") => Some(true),
-                        Some("0") => Some(false),
-                        _ => None,
-                    };
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        let kind = match f.get(10).map(|v| v.as_str()) {
-                            Some("cellis") => {
-                                f.get(11).and_then(|t| CfOp::from_token(t)).map(|op| {
-                                    CfKind::CellIs {
-                                        op,
-                                        value: f.get(12).cloned().unwrap_or_default(),
-                                        value2: f.get(13).filter(|v| !v.is_empty()).cloned(),
-                                    }
-                                })
+                    let stop_if_true = flag(&f[5]).ok_or_else(|| bad("cf stop flag"))?;
+                    let kind = match f[10].as_str() {
+                        "cellis" => {
+                            if f.len() != 14 {
+                                return Err(bad("cf cellis record"));
                             }
-                            Some("text") => {
-                                f.get(11).and_then(|t| CfTextOp::from_token(t)).map(|op| {
-                                    CfKind::Text {
-                                        op,
-                                        text: f.get(12).cloned().unwrap_or_default(),
-                                    }
-                                })
+                            CfKind::CellIs {
+                                op: CfOp::from_token(&f[11])
+                                    .ok_or_else(|| bad("unknown cf operator"))?,
+                                value: f[12].clone(),
+                                value2: (!f[13].is_empty()).then(|| f[13].clone()),
                             }
-                            Some("duplicate") => Some(CfKind::Duplicate {
-                                unique: f.get(11).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("top") => n(11).map(|count| CfKind::Top {
-                                count,
-                                percent: f.get(12).map(|v| v == "1").unwrap_or(false),
-                                bottom: f.get(13).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("average") => Some(CfKind::AboveAverage {
-                                below: f.get(11).map(|v| v == "1").unwrap_or(false),
-                                equal: f.get(12).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("formula") => f
-                                .get(11)
-                                .filter(|v| !v.is_empty())
-                                .map(|expr| CfKind::Formula(expr.clone())),
-                            Some("scale") => (|| {
-                                let mut stops = Vec::new();
-                                let mut i = 11;
-                                while let (Some(t), Some(c)) = (f.get(i), f.get(i + 1)) {
-                                    let threshold = CfThreshold::decode(t)?;
-                                    let colour = (c.len() == 6)
-                                        .then(|| u32::from_str_radix(c, 16).ok())
-                                        .flatten()?;
-                                    stops.push((threshold, colour));
-                                    i += 2;
-                                }
-                                ((2..=3).contains(&stops.len()) && i == f.len())
-                                    .then_some(CfKind::ColorScale { stops })
-                            })(),
-                            Some("bar") => (|| {
-                                let min = f.get(11).and_then(|t| CfThreshold::decode(t))?;
-                                let max = f.get(12).and_then(|t| CfThreshold::decode(t))?;
+                        }
+                        "text" => {
+                            if f.len() != 13 {
+                                return Err(bad("cf text record"));
+                            }
+                            CfKind::Text {
+                                op: CfTextOp::from_token(&f[11])
+                                    .ok_or_else(|| bad("unknown cf text operator"))?,
+                                text: f[12].clone(),
+                            }
+                        }
+                        "duplicate" => {
+                            if f.len() != 12 {
+                                return Err(bad("cf duplicate record"));
+                            }
+                            CfKind::Duplicate {
+                                unique: flag(&f[11]).ok_or_else(|| bad("cf duplicate flag"))?,
+                            }
+                        }
+                        "top" => {
+                            if f.len() != 14 {
+                                return Err(bad("cf top record"));
+                            }
+                            CfKind::Top {
+                                count: count(&f[11], u32::MAX as usize)
+                                    .ok_or_else(|| bad("cf top count"))?
+                                    as u32,
+                                percent: flag(&f[12]).ok_or_else(|| bad("cf top percent flag"))?,
+                                bottom: flag(&f[13]).ok_or_else(|| bad("cf top bottom flag"))?,
+                            }
+                        }
+                        "average" => {
+                            if f.len() != 13 {
+                                return Err(bad("cf average record"));
+                            }
+                            CfKind::AboveAverage {
+                                below: flag(&f[11]).ok_or_else(|| bad("cf average flag"))?,
+                                equal: flag(&f[12]).ok_or_else(|| bad("cf average flag"))?,
+                            }
+                        }
+                        "formula" => {
+                            if f.len() != 12 || f[11].is_empty() {
+                                return Err(bad("cf formula record"));
+                            }
+                            CfKind::Formula(f[11].clone())
+                        }
+                        "scale" => {
+                            let mut stops = Vec::new();
+                            let mut i = 11;
+                            while i < f.len() {
+                                let threshold = CfThreshold::decode(&f[i])
+                                    .filter(|t| t.encode() == f[i])
+                                    .ok_or_else(|| bad("cf scale threshold"))?;
                                 let colour = f
-                                    .get(13)
-                                    .filter(|c| c.len() == 6)
-                                    .and_then(|c| u32::from_str_radix(c, 16).ok())?;
-                                Some(CfKind::DataBar {
-                                    min,
-                                    max,
-                                    colour,
-                                    show_value: f.get(14).map(|v| v != "0").unwrap_or(true),
-                                })
-                            })(),
-                            Some("icons") => (|| {
-                                let set = f.get(11)?.clone();
-                                let count = cf_icon_count(&set)?;
-                                let thresholds: Vec<CfThreshold> = f
-                                    .iter()
-                                    .skip(14)
-                                    .map(|t| CfThreshold::decode(t))
-                                    .collect::<Option<Vec<_>>>()?;
-                                (thresholds.len() == count).then_some(CfKind::IconSet {
-                                    set,
-                                    thresholds,
-                                    reverse: f.get(12).map(|v| v == "1").unwrap_or(false),
-                                    show_value: f.get(13).map(|v| v != "0").unwrap_or(true),
-                                })
-                            })(),
-                            Some("time") => (|| {
-                                let period = f.get(11)?.clone();
-                                let reference_serial = match f.get(12) {
-                                    Some(v) if !v.is_empty() => Some(v.parse::<i64>().ok()?),
-                                    _ => None,
-                                };
-                                CF_TIME_PERIODS.contains(&period.as_str()).then_some(
-                                    CfKind::TimePeriod {
-                                        period,
-                                        reference_serial,
-                                    },
-                                )
-                            })(),
-                            _ => None,
-                        };
-                        if let Some(kind) = kind {
-                            sheet.add_cf_rule_quiet(CfRule {
-                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
-                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
-                                kind,
-                                style: CfStyle {
-                                    fill: colour(6),
-                                    ink: colour(7),
-                                    bold: opt_bool(8),
-                                    italic: opt_bool(9),
+                                    .get(i + 1)
+                                    .and_then(|c| own_color(c))
+                                    .flatten()
+                                    .ok_or_else(|| bad("cf scale colour"))?;
+                                stops.push((threshold, colour));
+                                i += 2;
+                            }
+                            if !(2..=3).contains(&stops.len()) {
+                                return Err(bad("cf scale needs 2 or 3 stops"));
+                            }
+                            CfKind::ColorScale { stops }
+                        }
+                        "bar" => {
+                            if f.len() != 15 {
+                                return Err(bad("cf bar record"));
+                            }
+                            CfKind::DataBar {
+                                min: CfThreshold::decode(&f[11])
+                                    .filter(|t| t.encode() == f[11])
+                                    .ok_or_else(|| bad("cf bar threshold"))?,
+                                max: CfThreshold::decode(&f[12])
+                                    .filter(|t| t.encode() == f[12])
+                                    .ok_or_else(|| bad("cf bar threshold"))?,
+                                colour: own_color(&f[13])
+                                    .flatten()
+                                    .ok_or_else(|| bad("cf bar colour"))?,
+                                show_value: flag(&f[14]).ok_or_else(|| bad("cf bar show flag"))?,
+                            }
+                        }
+                        "icons" => {
+                            if f.len() < 14 {
+                                return Err(bad("cf icons record"));
+                            }
+                            let set = f[11].clone();
+                            let n =
+                                cf_icon_count(&set).ok_or_else(|| bad("unknown cf icon set"))?;
+                            let thresholds: Vec<CfThreshold> = f[14..]
+                                .iter()
+                                .map(|t| CfThreshold::decode(t).filter(|d| d.encode() == *t))
+                                .collect::<Option<Vec<_>>>()
+                                .ok_or_else(|| bad("cf icon threshold"))?;
+                            if thresholds.len() != n {
+                                return Err(bad("cf icon threshold count"));
+                            }
+                            CfKind::IconSet {
+                                set,
+                                thresholds,
+                                reverse: flag(&f[12]).ok_or_else(|| bad("cf icons flag"))?,
+                                show_value: flag(&f[13]).ok_or_else(|| bad("cf icons flag"))?,
+                            }
+                        }
+                        "time" => {
+                            if f.len() != 13 || !CF_TIME_PERIODS.contains(&f[11].as_str()) {
+                                return Err(bad("cf time record"));
+                            }
+                            CfKind::TimePeriod {
+                                period: f[11].clone(),
+                                reference_serial: if f[12].is_empty() {
+                                    None
+                                } else {
+                                    Some(
+                                        canon_i64(&f[12])
+                                            .ok_or_else(|| bad("cf time reference"))?,
+                                    )
                                 },
-                                stop_if_true: f.get(5).map(|v| v == "1").unwrap_or(false),
-                            });
+                            }
                         }
+                        _ => return Err(bad("unknown cf kind")),
+                    };
+                    if !sheet.add_cf_rule_quiet(CfRule {
+                        lo,
+                        hi,
+                        kind,
+                        style,
+                        stop_if_true,
+                    }) {
+                        return Err(bad("cf rule over the range/count cap"));
                     }
                 }
-                Some("dv") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    let flag =
-                        |i: usize, default: bool| f.get(i).map(|v| v == "1").unwrap_or(default);
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
-                            f.get(15).and_then(|t| CfOp::from_token(t)).map(|op| {
-                                make(
-                                    op,
-                                    f.get(16).cloned().unwrap_or_default(),
-                                    f.get(17).filter(|v| !v.is_empty()).cloned(),
-                                )
-                            })
-                        };
-                        let kind = match f.get(14).map(|v| v.as_str()) {
-                            Some("whole") => cmp(|op, formula1, formula2| DvKind::Whole {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("decimal") => cmp(|op, formula1, formula2| DvKind::Decimal {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("date") => cmp(|op, formula1, formula2| DvKind::Date {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("time") => cmp(|op, formula1, formula2| DvKind::Time {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("textLength") => {
-                                cmp(|op, formula1, formula2| DvKind::TextLength {
-                                    op,
-                                    formula1,
-                                    formula2,
-                                })
-                            }
-                            Some("list") => {
-                                let items: Vec<String> = f.iter().skip(15).cloned().collect();
-                                (!items.is_empty()).then_some(DvKind::List { items })
-                            }
-                            Some("listrange") => match (n(15), n(16), n(17), n(18)) {
-                                (Some(a), Some(b), Some(c), Some(d)) => Some(DvKind::ListRange {
-                                    lo: CellAddr::new(a.min(c), b.min(d)),
-                                    hi: CellAddr::new(a.max(c), b.max(d)),
-                                }),
-                                _ => None,
-                            },
-                            Some("custom") => {
-                                f.get(15)
-                                    .filter(|v| !v.is_empty())
-                                    .map(|formula| DvKind::Custom {
-                                        formula: formula.clone(),
-                                    })
-                            }
-                            _ => None,
-                        };
-                        if let Some(kind) = kind {
-                            sheet.add_dv_rule_quiet(DvRule {
-                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
-                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
-                                kind,
-                                allow_blank: flag(5, true),
-                                show_dropdown: flag(6, true),
-                                error_style: f
-                                    .get(7)
-                                    .and_then(|t| DvErrorStyle::from_token(t))
-                                    .unwrap_or_default(),
-                                show_error: flag(8, true),
-                                show_prompt: flag(9, false),
-                                error_title: f.get(10).cloned().unwrap_or_default(),
-                                error_message: f.get(11).cloned().unwrap_or_default(),
-                                prompt_title: f.get(12).cloned().unwrap_or_default(),
-                                prompt_message: f.get(13).cloned().unwrap_or_default(),
-                            });
+                "dv" => {
+                    if !seen_name || f.len() < 15 {
+                        return Err(bad("dv record"));
+                    }
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("dv address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("dv address"))?;
+                    if lo.col > hi.col || lo.row > hi.row {
+                        return Err(bad("dv range unnormalized"));
+                    }
+                    let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
+                        if f.len() != 18 {
+                            return Err(bad("dv comparison record"));
                         }
+                        Ok(make(
+                            CfOp::from_token(&f[15]).ok_or_else(|| bad("unknown dv operator"))?,
+                            f[16].clone(),
+                            (!f[17].is_empty()).then(|| f[17].clone()),
+                        ))
+                    };
+                    let kind = match f[14].as_str() {
+                        "whole" => cmp(|op, formula1, formula2| DvKind::Whole {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "decimal" => cmp(|op, formula1, formula2| DvKind::Decimal {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "date" => cmp(|op, formula1, formula2| DvKind::Date {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "time" => cmp(|op, formula1, formula2| DvKind::Time {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "textLength" => cmp(|op, formula1, formula2| DvKind::TextLength {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "list" => DvKind::List {
+                            items: f[15..].to_vec(),
+                        },
+                        "listrange" => {
+                            if f.len() != 19 {
+                                return Err(bad("dv listrange record"));
+                            }
+                            let a = addr(&f[15], &f[16]).ok_or_else(|| bad("dv listrange"))?;
+                            let b = addr(&f[17], &f[18]).ok_or_else(|| bad("dv listrange"))?;
+                            if a.col > b.col || a.row > b.row {
+                                return Err(bad("dv listrange unnormalized"));
+                            }
+                            DvKind::ListRange { lo: a, hi: b }
+                        }
+                        "custom" => {
+                            if f.len() != 16 || f[15].is_empty() {
+                                return Err(bad("dv custom record"));
+                            }
+                            DvKind::Custom {
+                                formula: f[15].clone(),
+                            }
+                        }
+                        _ => return Err(bad("unknown dv kind")),
+                    };
+                    let rule = DvRule {
+                        lo,
+                        hi,
+                        kind,
+                        allow_blank: flag(&f[5]).ok_or_else(|| bad("dv flag"))?,
+                        show_dropdown: flag(&f[6]).ok_or_else(|| bad("dv flag"))?,
+                        error_style: DvErrorStyle::from_token(&f[7])
+                            .ok_or_else(|| bad("unknown dv error style"))?,
+                        show_error: flag(&f[8]).ok_or_else(|| bad("dv flag"))?,
+                        show_prompt: flag(&f[9]).ok_or_else(|| bad("dv flag"))?,
+                        error_title: f[10].clone(),
+                        error_message: f[11].clone(),
+                        prompt_title: f[12].clone(),
+                        prompt_message: f[13].clone(),
+                    };
+                    if !sheet.add_dv_rule_quiet(rule) {
+                        return Err(bad("dv rule over the range/count cap or malformed"));
                     }
                 }
-                Some("colw") => {
-                    if let (Some(c), Some(w)) = (
-                        f.get(1).and_then(|v| v.parse::<u32>().ok()),
-                        f.get(2).and_then(|v| v.parse::<f32>().ok()),
-                    ) {
-                        sheet.col_widths.insert(c, w);
-                    }
-                }
-                _ => {}
+                _ => return Err(bad("unknown or blank record")),
             }
+        }
+        if !seen_name {
+            return Err(bad("missing name record"));
+        }
+        if pending.is_some() {
+            return Err(bad("cell record not followed by its input"));
         }
         sheet.recalc();
         sheet.dirty = false;
@@ -11082,13 +11438,13 @@ impl Sheet {
     }
 
     /// Serialise a whole workbook (every tab + active index) in
-    /// the own `CRABWORKBOOK 1` format. Each sheet embeds its
-    /// `CRABSHEET 1` block length-prefixed by line count, so a
+    /// the own `CRABWORKBOOK 2` format. Each sheet embeds its
+    /// sealed `CRABSHEET 2` block length-prefixed by line count, so a
     /// multi-tab Save loses no tab (previously Save wrote the
     /// active sheet only).
     pub fn workbook_to_own_format(sheets: &[Sheet], active: usize) -> String {
         let mut out = format!(
-            "CRABWORKBOOK 1\nactive|{}\n",
+            "CRABWORKBOOK 2\nactive|{}\n",
             active.min(sheets.len().saturating_sub(1))
         );
         // Never silently drop a tab on Save: write every sheet.
@@ -11099,10 +11455,10 @@ impl Sheet {
             out.push_str(&format!("sheet|{}\n", body.lines().count()));
             out.push_str(&body);
         }
-        out
+        own_seal(out)
     }
 
-    /// Parse `CRABWORKBOOK 1`. Bounded (input size, at most 1024
+    /// Parse `CRABWORKBOOK 2` (legacy unsealed `CRABWORKBOOK 1` still read). Bounded (input size, at most 1024
     /// sheets, each block line-count checked with overflow-safe
     /// arithmetic) and strict about the header, the single
     /// `active` record and truncation: a corrupt workbook is an
@@ -11113,58 +11469,61 @@ impl Sheet {
         if s.len() > MAX_WORKBOOK_BYTES {
             return Err("workbook file is too large".into());
         }
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABWORKBOOK 1") {
-            return Err("not a CRABWORKBOOK 1 workbook".into());
+        if s.contains('\r') {
+            return Err("malformed CRABWORKBOOK workbook: raw carriage return".into());
         }
+        let (s, _sealed) = own_unseal(s, "CRABWORKBOOK 1", "CRABWORKBOOK 2")
+            .map_err(|e| e.replace("file", "workbook"))?;
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let rest: Vec<&str> = lines.collect();
-        let mut active: Option<usize> = None;
+        // Exactly one canonical `active` record, first: the
+        // writer clamps it into range on save, so an
+        // out-of-range or missing active is refused rather
+        // than silently reinterpreted as another tab.
+        let Some(first) = rest.first() else {
+            return Err("workbook has no active record".into());
+        };
+        let f = split_fields(first);
+        if f.len() != 2 || f[0] != "active" {
+            return Err("workbook active record must be the single first record".into());
+        }
+        let active = own_count(&f[1], MAX_WORKBOOK_SHEETS - 1)
+            .ok_or("workbook active record is not a canonical in-range number")?;
         let mut sheets = Vec::new();
-        let mut i = 0usize;
+        let mut i = 1usize;
         while i < rest.len() {
             let f = split_fields(rest[i]);
-            match f.first().map(|v| v.as_str()) {
-                Some("active") => {
-                    if active.is_some() {
-                        return Err("workbook has duplicate active records".into());
-                    }
-                    active = Some(
-                        f.get(1)
-                            .and_then(|v| v.parse().ok())
-                            .ok_or("workbook active record is not a number")?,
-                    );
-                    i += 1;
-                }
-                Some("sheet") => {
-                    if sheets.len() >= MAX_WORKBOOK_SHEETS {
-                        return Err("workbook has too many sheets".into());
-                    }
-                    let n: usize = f
-                        .get(1)
-                        .and_then(|v| v.parse().ok())
-                        .ok_or("workbook sheet block missing line count")?;
-                    let end = i
-                        .checked_add(1)
-                        .and_then(|v| v.checked_add(n))
-                        .filter(|end| *end <= rest.len())
-                        .ok_or("workbook sheet block is truncated")?;
-                    let body = rest[i + 1..end].join("\n");
-                    sheets.push(Self::from_own_format(&body)?);
-                    i = end;
-                }
-                _ => {
-                    return Err(format!(
-                        "unknown workbook line: {}",
-                        rest[i].chars().take(80).collect::<String>()
-                    ))
-                }
+            if f.len() != 2 || f[0] != "sheet" {
+                return Err(format!(
+                    "unknown workbook line: {}",
+                    rest[i].chars().take(80).collect::<String>()
+                ));
             }
+            if sheets.len() >= MAX_WORKBOOK_SHEETS {
+                return Err("workbook has too many sheets".into());
+            }
+            let n = own_count(&f[1], usize::MAX)
+                .filter(|n| *n >= 2)
+                .ok_or("workbook sheet block missing canonical line count")?;
+            let end = i
+                .checked_add(1)
+                .and_then(|v| v.checked_add(n))
+                .filter(|end| *end <= rest.len())
+                .ok_or("workbook sheet block is truncated")?;
+            // Restore the trailing newline the line join
+            // strips, so a sealed v2 sheet block verifies
+            // exactly as it was written.
+            let body = format!("{}\n", rest[i + 1..end].join("\n"));
+            sheets.push(Self::from_own_format(&body)?);
+            i = end;
         }
-        let active = active.unwrap_or(0);
         if sheets.is_empty() {
             return Err("workbook has no sheets".into());
         }
-        let active = active.min(sheets.len() - 1);
+        if active >= sheets.len() {
+            return Err("workbook active record is out of range".into());
+        }
         Ok((sheets, active))
     }
 
@@ -11388,6 +11747,9 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
     if !n.is_finite() || fmt.len() > 256 {
         return None;
     }
+    if fmt.trim().eq_ignore_ascii_case("general") {
+        return Some(format_number(n));
+    }
     // Split sections on ';' outside quotes.
     let mut sections: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -11411,6 +11773,82 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
     if sections.len() > 3 {
         return None;
     }
+    // Leading bracket groups per section: conditionals
+    // ([>100], [<=0], [=5], [<>5]) select the section, colour
+    // names ([Red], [Color 10]) and locale codes ([$-409])
+    // are accepted and ignored as TEXT has no colour to
+    // apply, and elapsed-time codes ([h]) stay in place.
+    // Anything else bracketed is refused honestly.
+    let mut conditions: Vec<Option<(String, f64)>> = Vec::new();
+    let mut stripped: Vec<String> = Vec::new();
+    for section in &sections {
+        let mut rest = section.trim_start();
+        let mut condition = None;
+        while let Some(after) = rest.strip_prefix('[') {
+            let Some(close) = after.find(']') else {
+                return None;
+            };
+            let inner = after[..close].trim();
+            let lower = inner.to_ascii_lowercase();
+            if ["h", "hh", "m", "mm", "s", "ss"].contains(&lower.as_str()) {
+                break;
+            }
+            if let Some(op) = ["<=", ">=", "<>", "<", ">", "="]
+                .iter()
+                .find(|op| inner.starts_with(**op))
+            {
+                if condition.is_some() {
+                    return None;
+                }
+                let bound: f64 = inner[op.len()..].trim().parse().ok()?;
+                condition = Some((op.to_string(), bound));
+            } else if [
+                "black", "blue", "cyan", "green", "magenta", "red", "white", "yellow",
+            ]
+            .contains(&lower.as_str())
+                || lower.starts_with("color")
+                || lower.starts_with('$')
+                || lower.starts_with("dbnum")
+            {
+                // Ignored: no colour/locale rendering in TEXT.
+            } else {
+                return None;
+            }
+            rest = after[close + 1..].trim_start();
+        }
+        conditions.push(condition);
+        stripped.push(rest.to_string());
+    }
+    if conditions.iter().any(|c| c.is_some()) {
+        // Conditional form: up to two conditioned sections
+        // plus an unconditional else. The value formats
+        // as-is (no sign stripping), per Excel.
+        if conditions[..conditions.len().saturating_sub(1)]
+            .iter()
+            .any(|c| c.is_none())
+            || conditions.iter().filter(|c| c.is_some()).count() > 2
+        {
+            return None;
+        }
+        for (condition, section) in conditions.iter().zip(&stripped) {
+            let hit = match condition {
+                None => true,
+                Some((op, bound)) => match op.as_str() {
+                    "<" => n < *bound,
+                    "<=" => n <= *bound,
+                    ">" => n > *bound,
+                    ">=" => n >= *bound,
+                    "=" => n == *bound,
+                    _ => n != *bound,
+                },
+            };
+            if hit {
+                return text_format_section(n, section);
+            }
+        }
+        return None;
+    }
+    let sections = stripped;
     let (section, neg_prefix) = if n < 0.0 {
         match sections.get(1) {
             Some(s) => (s.clone(), false),
@@ -11435,6 +11873,67 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
 }
 
 fn text_format_section(n: f64, section: &str) -> Option<String> {
+    // Scientific notation (0.00E+00 / 0.0E-00): handled before
+    // tokenising, since E is not a date code. The mantissa
+    // pattern (with any literal prefix) renders through the
+    // numeric path; exponent sign follows the pattern.
+    {
+        let chars: Vec<char> = section.chars().collect();
+        let mut in_q = false;
+        let mut sci: Option<usize> = None;
+        for i in 0..chars.len() {
+            match chars[i] {
+                '"' => in_q = !in_q,
+                '?' | '_' if !in_q => return None, // digit-pad/spacing codes unsupported
+                'e' | 'E' if !in_q => {
+                    let prev_ok = i > 0 && "0#.".contains(chars[i - 1]);
+                    let next_ok = i + 2 < chars.len()
+                        && (chars[i + 1] == '+' || chars[i + 1] == '-')
+                        && chars[i + 2..].iter().all(|c| *c == '0');
+                    if prev_ok && next_ok {
+                        sci = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(i) = sci {
+            let mantissa_pat: String = chars[..i].iter().collect();
+            let exp_digits = chars.len() - i - 2;
+            let always_sign = chars[i + 1] == '+';
+            let decimals = mantissa_pat
+                .rsplit_once('.')
+                .map(|(_, frac)| frac.chars().filter(|c| "0#".contains(*c)).count())
+                .unwrap_or(0);
+            let (mut mantissa, mut exponent) = if n == 0.0 {
+                (0.0, 0i32)
+            } else {
+                let e = n.abs().log10().floor() as i32;
+                (n / 10f64.powi(e), e)
+            };
+            // Rounding the mantissa can carry into the next
+            // power of ten (9.99 -> 10.0 at one decimal).
+            let scale = 10f64.powi(decimals as i32);
+            if (mantissa * scale).round() / scale >= 10.0 {
+                mantissa /= 10.0;
+                exponent += 1;
+            }
+            let body = text_format_section(mantissa, &mantissa_pat)?;
+            let sign = if exponent < 0 {
+                "-"
+            } else if always_sign {
+                "+"
+            } else {
+                ""
+            };
+            return Some(format!(
+                "{body}E{sign}{:0width$}",
+                exponent.abs(),
+                width = exp_digits
+            ));
+        }
+    }
     // Tokenise: quoted literals stay literal; runs of format
     // letters are codes; everything else is literal text.
     #[derive(Debug)]
@@ -11472,12 +11971,32 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                         .to_ascii_lowercase(),
                 ));
             }
+            '[' => {
+                // Elapsed-time code [h] [mm] [s]; any other
+                // bracket group was stripped or refused by
+                // text_format_value, so refuse here too.
+                let rest: String = chars[i..].iter().collect();
+                let lower = rest.to_ascii_lowercase();
+                let mut matched = None;
+                for code in ["[hh]", "[mm]", "[ss]", "[h]", "[m]", "[s]"] {
+                    if lower.starts_with(code) {
+                        matched = Some(code);
+                        break;
+                    }
+                }
+                let code = matched?;
+                toks.push(Tok::Code(code.into()));
+                i += code.len();
+            }
             c if c.is_ascii_alphabetic() => {
-                // AM/PM marker, else an unknown letter code.
+                // AM/PM or A/P marker, else an unknown code.
                 let rest: String = chars[i..].iter().collect();
                 if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
                     toks.push(Tok::Code("am/pm".into()));
                     i += 5;
+                } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("a/p") {
+                    toks.push(Tok::Code("a/p".into()));
+                    i += 3;
                 } else {
                     return None;
                 }
@@ -11487,7 +12006,11 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                 // handled by the numeric path below; collect
                 // the raw run as a literal for now.
                 let start = i;
-                while i < chars.len() && !chars[i].is_ascii_alphabetic() && chars[i] != '"' {
+                while i < chars.len()
+                    && !chars[i].is_ascii_alphabetic()
+                    && chars[i] != '"'
+                    && chars[i] != '['
+                {
                     i += 1;
                 }
                 let _ = c;
@@ -11507,7 +12030,7 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         let (mut hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
         let ampm = toks
             .iter()
-            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm"));
+            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm" || c == "a/p"));
         let pm = hour >= 12;
         if ampm {
             hour %= 12;
@@ -11518,9 +12041,35 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
+        const MONTHS_FULL: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        const DAYS_FULL: [&str; 7] = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ];
+        let weekday = serial_weekday_mon0(serial.max(1));
+        let total_secs = (n * 86_400.0).round() as i64;
         let mut out = String::new();
         let mut prev_was_hour = false;
-        for tok in &toks {
+        for (idx, tok) in toks.iter().enumerate() {
             match tok {
                 Tok::Lit(l) => {
                     if l.chars().any(|c| "0#".contains(c)) {
@@ -11529,31 +12078,77 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                     out.push_str(l);
                 }
                 Tok::Code(code) => {
+                    // m is minutes after h/[h] or before s,
+                    // month otherwise (Excel's rule).
+                    let next_is_second = toks[idx + 1..]
+                        .iter()
+                        .find_map(|t| match t {
+                            Tok::Code(c) => Some(c.as_str()),
+                            Tok::Lit(_) => None,
+                        })
+                        .is_some_and(|c| c.starts_with('s') || c == "[s]" || c == "[ss]");
                     let c = code.chars().next().unwrap();
                     let len = code.len();
-                    match c {
-                        'y' if len >= 4 => out.push_str(&format!("{year:04}")),
-                        'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-                        'd' if len >= 2 => out.push_str(&format!("{day:02}")),
-                        'd' => out.push_str(&day.to_string()),
-                        'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
-                        'h' => out.push_str(&hour.to_string()),
-                        's' if len >= 2 => out.push_str(&format!("{second:02}")),
-                        's' => out.push_str(&second.to_string()),
-                        'm' if prev_was_hour => {
-                            if len >= 2 {
-                                out.push_str(&format!("{minute:02}"));
+                    match code.as_str() {
+                        "[h]" | "[hh]" => {
+                            let v = total_secs / 3600;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
                             } else {
-                                out.push_str(&minute.to_string());
+                                out.push_str(&v.to_string());
                             }
                         }
-                        'm' if len >= 3 => out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize]),
-                        'm' if len == 2 => out.push_str(&format!("{month:02}")),
-                        'm' => out.push_str(&month.to_string()),
-                        'a' => out.push_str(if pm { "PM" } else { "AM" }),
-                        _ => return None,
+                        "[m]" | "[mm]" => {
+                            let v = total_secs / 60;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
+                            } else {
+                                out.push_str(&v.to_string());
+                            }
+                        }
+                        "[s]" | "[ss]" => {
+                            let v = total_secs;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
+                            } else {
+                                out.push_str(&v.to_string());
+                            }
+                        }
+                        "am/pm" => out.push_str(if pm { "PM" } else { "AM" }),
+                        "a/p" => out.push_str(if pm { "P" } else { "A" }),
+                        _ => match c {
+                            'y' if len >= 3 => out.push_str(&format!("{year:04}")),
+                            'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                            'd' if len >= 4 => out.push_str(DAYS_FULL[weekday]),
+                            'd' if len == 3 => out.push_str(DAYS[weekday]),
+                            'd' if len == 2 => out.push_str(&format!("{day:02}")),
+                            'd' => out.push_str(&day.to_string()),
+                            'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
+                            'h' => out.push_str(&hour.to_string()),
+                            's' if len >= 2 => out.push_str(&format!("{second:02}")),
+                            's' => out.push_str(&second.to_string()),
+                            'm' if len < 3 && (prev_was_hour || next_is_second) => {
+                                if len == 2 {
+                                    out.push_str(&format!("{minute:02}"));
+                                } else {
+                                    out.push_str(&minute.to_string());
+                                }
+                            }
+                            'm' if len >= 5 => {
+                                out.push_str(&MONTHS[(month.clamp(1, 12) - 1) as usize][..1])
+                            }
+                            'm' if len == 4 => {
+                                out.push_str(MONTHS_FULL[(month.clamp(1, 12) - 1) as usize])
+                            }
+                            'm' if len == 3 => {
+                                out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize])
+                            }
+                            'm' if len == 2 => out.push_str(&format!("{month:02}")),
+                            'm' => out.push_str(&month.to_string()),
+                            _ => return None,
+                        },
                     }
-                    prev_was_hour = c == 'h';
+                    prev_was_hour = c == 'h' || code == "[h]" || code == "[hh]";
                 }
             }
         }
@@ -11593,7 +12188,11 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         }
         return Some(out);
     };
-    let core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    let mut core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    // Trailing scaling commas belong to the core.
+    while core_end < sec_chars.len() && sec_chars[core_end] == ',' {
+        core_end += 1;
+    }
     let unquote = |s: &[char]| -> String {
         let mut out = String::new();
         let mut j = 0usize;
@@ -11626,13 +12225,19 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         Some((a, b)) => (a, b),
         None => (core, ""),
     };
+    // Trailing commas scale by thousands each (#,##0, shows
+    // 1,234,567 as 1,235); they may sit after the fraction.
+    let scale_commas = int_pat.chars().rev().take_while(|c| *c == ',').count()
+        + frac_pat.chars().rev().take_while(|c| *c == ',').count();
+    let int_pat = int_pat.trim_end_matches(',');
+    let frac_pat = frac_pat.trim_end_matches(',');
     if frac_pat.contains(',') {
         return None;
     }
     let grouping = int_pat.contains(',');
     let int_zeros = int_pat.chars().filter(|c| *c == '0').count();
     let frac_digits = frac_pat.len();
-    let scaled = if percent { n * 100.0 } else { n };
+    let scaled = (if percent { n * 100.0 } else { n }) / 1000f64.powi(scale_commas as i32);
     let mut body = fixed_text(scaled, frac_digits as i32, grouping);
     // Honour mandatory integer zeros (e.g. 000.00) and trim
     // optional fraction zeros for '#' fraction digits.
@@ -11823,25 +12428,70 @@ fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
 }
 
 /// Does `pattern` (Excel wildcards: `*` any run, `?` one char,
-/// `~` escapes the next char) match a prefix of `text`?
-/// Case-insensitive, for SEARCH.
+/// `~` escapes `*`, `?` and `~`) match a prefix of `text`?
+/// Unicode case-insensitive, for SEARCH. Iterative greedy
+/// scan with star backtracking (like `wildcard_match`), so a
+/// hostile pattern such as `*a*a*a*...b` against a long run
+/// of `a`s cannot force exponential work or deep recursion.
+/// The text need not be consumed: exhausting the pattern is
+/// a match wherever the scan has reached.
 fn wildcard_prefix_match(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return true;
-        }
-        match p[0] {
-            '*' => (0..=t.len()).any(|skip| go(&p[1..], &t[skip..])),
-            '?' => !t.is_empty() && go(&p[1..], &t[1..]),
-            '~' if p.len() > 1 => {
-                !t.is_empty() && t[0].eq_ignore_ascii_case(&p[1]) && go(&p[2..], &t[1..])
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        AnyOne,
+        AnySeq,
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => toks.push(Tok::AnySeq),
+            '?' => toks.push(Tok::AnyOne),
+            '~' if matches!(chars.peek(), Some('*' | '?' | '~')) => {
+                toks.push(Tok::Lit(chars.next().unwrap()));
             }
-            c => !t.is_empty() && t[0].eq_ignore_ascii_case(&c) && go(&p[1..], &t[1..]),
+            c => toks.push(Tok::Lit(c)),
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    go(&p, &t)
+    let pat: Vec<Tok> = toks
+        .into_iter()
+        .flat_map(|t| match t {
+            Tok::Lit(c) => c.to_lowercase().map(Tok::Lit).collect::<Vec<_>>(),
+            other => vec![other],
+        })
+        .collect();
+    let text: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut star_text) = (usize::MAX, 0usize);
+    loop {
+        if p == pat.len() {
+            return true;
+        }
+        match pat[p] {
+            Tok::AnySeq => {
+                star = p;
+                star_text = t;
+                p += 1;
+            }
+            Tok::AnyOne if t < text.len() => {
+                p += 1;
+                t += 1;
+            }
+            Tok::Lit(c) if t < text.len() && text[t] == c => {
+                p += 1;
+                t += 1;
+            }
+            _ => {
+                if star == usize::MAX || star_text >= text.len() {
+                    return false;
+                }
+                star_text += 1;
+                t = star_text;
+                p = star + 1;
+            }
+        }
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
@@ -11931,7 +12581,18 @@ fn add_months_serial(serial: f64, months: i64, end_of_month: bool) -> Option<f64
         .checked_add(months)?;
     let ny = total.div_euclid(12);
     let nm = (total.rem_euclid(12) + 1) as u32;
-    let last = days_in_month(ny, nm);
+    // Before 1900 is #NUM!; without this guard the year
+    // would fall into DATE()'s 0..=1899-adds-1900 rule and
+    // silently land in the 37xx-38xx range. February 1900
+    // has Excel's fictitious 29th day (serial 60).
+    if ny < 1900 {
+        return None;
+    }
+    let last = if (ny, nm) == (1900, 2) {
+        29
+    } else {
+        days_in_month(ny, nm)
+    };
     let nd = if end_of_month { last } else { d.min(last) };
     let base = excel_date_serial(ny, nm as i64, nd as i64)?;
     Some(base as f64 + frac)
@@ -12114,7 +12775,7 @@ fn weeknum(serial: f64, ty: i64) -> Option<i64> {
 /// serials. Units Y, M, D, YM (months past whole years), YD
 /// (days past whole years), MD (days past whole months).
 fn datedif(start: f64, end: f64, unit: &str) -> Option<i64> {
-    if !start.is_finite() || !end.is_finite() || start < 1.0 || end < start {
+    if !start.is_finite() || !end.is_finite() || start < 1.0 || end.floor() < start.floor() {
         return None;
     }
     let (sy, sm, sd) = excel_serial_ymd(start.floor() as i64);
@@ -12147,42 +12808,90 @@ fn datedif(start: f64, end: f64, unit: &str) -> Option<i64> {
 }
 
 fn month_from_name(name: &str) -> Option<u32> {
-    let n = name.trim().to_ascii_lowercase();
-    [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ]
-    .iter()
-    .position(|&m| n.starts_with(m))
-    .map(|i| i as u32 + 1)
+    // Exact English month names or abbreviations only: a
+    // prefix rule would read "Marx" as March.
+    let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let month = match n.as_str() {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    Some(month)
 }
 
-/// DATEVALUE core. Accepted, locale-independent forms:
-/// `YYYY-MM-DD`, `MM/DD/YYYY`, `DD-Mon-YYYY`, `Mon DD, YYYY`
-/// and `DD Mon YYYY` (month names English, any case). Anything
-/// else is #VALUE! rather than a locale guess.
-fn parse_datevalue(text: &str) -> Option<i64> {
+/// Serial for a validated calendar date: no overflow
+/// normalisation (DATEVALUE("2/30/2024") is #VALUE!, unlike
+/// DATE(2024,2,30)), years before 1900 refused, and Excel's
+/// fictitious 1900-02-29 kept as serial 60.
+fn strict_date_serial(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let last = if (year, month) == (1900, 2) {
+        29
+    } else {
+        days_in_month(year, month as u32) as i64
+    };
+    if !(1..=last).contains(&day) {
+        return None;
+    }
+    excel_date_serial(year, month, day)
+}
+
+/// Two-digit years use Excel's 1930-2029 window
+/// (00-29 -> 2000s, 30-99 -> 1900s).
+fn expand_year(year: i64) -> i64 {
+    if (0..=29).contains(&year) {
+        year + 2000
+    } else if (30..=99).contains(&year) {
+        year + 1900
+    } else {
+        year
+    }
+}
+
+/// DATEVALUE core, strict forms only (no time part):
+/// `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `DD-Mon-YYYY`,
+/// `Mon DD, YYYY` and `DD Mon YYYY` (month names English,
+/// any case). Locale is pinned: slash dates are month-first
+/// and anything else is #VALUE! rather than a locale guess.
+fn parse_datevalue_strict(text: &str) -> Option<i64> {
     let t = text.trim();
     let num = |s: &str| s.trim().parse::<i64>().ok();
-    // YYYY-MM-DD
+    // YYYY-MM-DD and DD-Mon-YYYY
     let parts: Vec<&str> = t.split('-').collect();
     if parts.len() == 3 {
-        if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
-            if parts[0].trim().len() == 4 {
-                return excel_date_serial(y, m, d);
+        if parts[0].trim().len() == 4 {
+            if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+                return strict_date_serial(y, m, d);
             }
         }
-        // DD-Mon-YYYY
         if let (Some(d), Some(m), Some(y)) =
             (num(parts[0]), month_from_name(parts[1]), num(parts[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
     }
-    // MM/DD/YYYY
+    // MM/DD/YYYY and YYYY/MM/DD
     let parts: Vec<&str> = t.split('/').collect();
     if parts.len() == 3 {
+        if parts[0].trim().len() == 4 {
+            if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+                return strict_date_serial(y, m, d);
+            }
+        }
         if let (Some(m), Some(d), Some(y)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
-            return excel_date_serial(y, m, d);
+            return strict_date_serial(expand_year(y), m, d);
         }
     }
     // Mon DD, YYYY / DD Mon YYYY
@@ -12192,20 +12901,38 @@ fn parse_datevalue(text: &str) -> Option<i64> {
         if let (Some(m), Some(d), Some(y)) =
             (month_from_name(words[0]), num(words[1]), num(words[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
         if let (Some(d), Some(m), Some(y)) =
             (num(words[0]), month_from_name(words[1]), num(words[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
     }
     None
 }
 
-/// TIMEVALUE core: `HH:MM[:SS]` with optional AM/PM. A leading
-/// date part is not accepted (DATEVALUE+TIMEVALUE composes).
-fn parse_timevalue(text: &str) -> Option<f64> {
+/// DATEVALUE: strict date text, with a trailing time part
+/// ignored as in Excel (DATEVALUE("8/22/2008 6:35") is the
+/// date serial).
+fn parse_datevalue(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if let Some(serial) = parse_datevalue_strict(t) {
+        return Some(serial);
+    }
+    for (i, _) in t.match_indices(' ') {
+        if parse_timevalue_strict(&t[i + 1..]).is_some() {
+            if let Some(serial) = parse_datevalue_strict(&t[..i]) {
+                return Some(serial);
+            }
+        }
+    }
+    None
+}
+
+/// TIMEVALUE core, strict form only (no date part):
+/// `HH:MM[:SS[.fraction]]` with optional AM/PM.
+fn parse_timevalue_strict(text: &str) -> Option<f64> {
     let mut t = text.trim().to_ascii_uppercase();
     let mut pm: Option<bool> = None;
     for suffix in ["AM", "PM"] {
@@ -12221,12 +12948,12 @@ fn parse_timevalue(text: &str) -> Option<f64> {
     }
     let mut h: i64 = parts[0].trim().parse().ok()?;
     let m: i64 = parts[1].trim().parse().ok()?;
-    let sec: i64 = if parts.len() == 3 {
+    let sec: f64 = if parts.len() == 3 {
         parts[2].trim().parse().ok()?
     } else {
-        0
+        0.0
     };
-    if !(0..60).contains(&m) || !(0..60).contains(&sec) {
+    if !(0..60).contains(&m) || !(0.0..60.0).contains(&sec) {
         return None;
     }
     match pm {
@@ -12247,7 +12974,24 @@ fn parse_timevalue(text: &str) -> Option<f64> {
             }
         }
     }
-    Some((h * 3600 + m * 60 + sec) as f64 / 86_400.0)
+    Some((h as f64 * 3600.0 + m as f64 * 60.0 + sec) / 86_400.0)
+}
+
+/// TIMEVALUE: strict time text, with a leading date part
+/// ignored as in Excel (TIMEVALUE("22-Aug-2008 6:35 AM")).
+fn parse_timevalue(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(frac) = parse_timevalue_strict(t) {
+        return Some(frac);
+    }
+    for (i, _) in t.match_indices(' ') {
+        if parse_datevalue_strict(&t[..i]).is_some() {
+            if let Some(frac) = parse_timevalue_strict(&t[i + 1..]) {
+                return Some(frac);
+            }
+        }
+    }
+    None
 }
 
 fn civil_from_days_sheet(z: i64) -> (i64, u32, u32) {
@@ -13577,6 +14321,318 @@ mod tests {
         assert_eq!(num(&s, "C10"), 1.0); // a*b only
         assert_eq!(num(&s, "C11"), 1.0);
         assert_eq!(num(&s, "C12"), 5.0);
+    }
+
+    // ---- Formula corpus (#759): *IFS, MATCH, INDEX 2-D, errors ----
+    //
+    // Reference basis for every expected value below: hand-computed
+    // per Excel/LibreOffice documented semantics (Microsoft support
+    // pages for SUMIFS, COUNTIFS, AVERAGEIFS, MATCH and INDEX; the
+    // LibreOffice Calc help for the same functions). None of these
+    // values were produced by running Excel or LibreOffice. The
+    // arithmetic is shown next to each case against this table:
+    //
+    //   row  A region  B item     C qty  D price
+    //    2   North     apple      10     2.5
+    //    3   South     apricot     4     3
+    //    4   North     pear        7     1.5
+    //    5   East      a*b         2     10
+    //    6   South     apple       5     2
+    //    7   West      a?c         1     4
+    //    8   North     x~y         3     1
+    //
+    // E1:E3 = 1, =NA(), 3 with labels F1:F3 = x, x, y; G1:G5 =
+    // 10..50 ascending, H1:H5 = 50..10 descending; J1:J3 is empty.
+    fn formula_corpus() -> Sheet {
+        let mut s = Sheet::from_csv(
+            "t",
+            "region,item,qty,price\n\
+             North,apple,10,2.5\n\
+             South,apricot,4,3\n\
+             North,pear,7,1.5\n\
+             East,a*b,2,10\n\
+             South,apple,5,2\n\
+             West,a?c,1,4\n\
+             North,x~y,3,1\n",
+        );
+        for (a, v) in [
+            ("E1", "1"),
+            ("E2", "=NA()"),
+            ("E3", "3"),
+            ("F1", "x"),
+            ("F2", "x"),
+            ("F3", "y"),
+        ] {
+            s.set(CellAddr::parse(a).unwrap(), v);
+        }
+        for i in 1..=5u32 {
+            s.set(CellAddr::new(6, i - 1), &(i * 10).to_string());
+            s.set(CellAddr::new(7, i - 1), &((6 - i) * 10).to_string());
+        }
+        s
+    }
+
+    /// Evaluate `formula` in a scratch cell outside every range.
+    fn ev(s: &mut Sheet, formula: &str) -> CellValue {
+        let at = CellAddr::parse("Z1").unwrap();
+        s.set(at, formula);
+        s.value(at)
+    }
+
+    /// Evaluate every case and report all mismatches at once.
+    fn check(s: &mut Sheet, cases: &[(&str, CellValue)]) {
+        let bad: Vec<String> = cases
+            .iter()
+            .filter_map(|(f, want)| {
+                let got = ev(s, f);
+                (got != *want).then(|| format!("{f}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    fn n(v: f64) -> CellValue {
+        CellValue::Number(v)
+    }
+    fn t(v: &str) -> CellValue {
+        CellValue::Text(v.into())
+    }
+    fn e(v: &str) -> CellValue {
+        CellValue::Error(v.into())
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_criteria_operators() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // North rows: 10 + 7 + 3.
+            ("=SUMIFS(C2:C8,A2:A8,\"North\")", n(20.0)),
+            // Text criteria are case-insensitive; North AND apple: row 2.
+            ("=SUMIFS(C2:C8,A2:A8,\"north\",B2:B8,\"APPLE\")", n(10.0)),
+            // >= on numbers: 10, 7, 5.
+            ("=COUNTIFS(C2:C8,\">=5\")", n(3.0)),
+            // qty >= 5 AND price < 2.5: rows 4 (7, 1.5) and 6 (5, 2).
+            ("=COUNTIFS(C2:C8,\">=5\",D2:D8,\"<2.5\")", n(2.0)),
+            // <> on text: every non-South row (no blanks in A2:A8).
+            ("=COUNTIFS(A2:A8,\"<>South\")", n(5.0)),
+            // Criteria built by concatenation: 4 + 2 + 5 + 1.
+            ("=SUMIFS(C2:C8,A2:A8,\"<>\"&\"North\")", n(12.0)),
+            // A number criterion is an equality test: price 2 is row 6.
+            ("=SUMIFS(C2:C8,D2:D8,2)", n(5.0)),
+            // Numeric text criteria match numbers, with or without "=".
+            ("=COUNTIFS(C2:C8,\"10\")", n(1.0)),
+            ("=COUNTIFS(C2:C8,\"=10\")", n(1.0)),
+            // Operator joined to a cell value: C4 = 7, so 10 and 7.
+            ("=COUNTIFS(C2:C8,\">=\"&C4)", n(2.0)),
+            // Text comparison (case-insensitive): pear and x~y sort >= "p".
+            ("=COUNTIFS(B2:B8,\">=P\")", n(2.0)),
+            // South prices: (3 + 2) / 2.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"South\")", n(2.5)),
+            // North AND qty > 5: rows 2, 4 -> (2.5 + 1.5) / 2.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"North\",C2:C8,\">5\")", n(2.0)),
+            // No qty above 100: SUMIFS of no match is 0.
+            ("=SUMIFS(C2:C8,C2:C8,\">100\")", n(0.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_wildcards_and_escapes() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // * is any run: apple 10 + apricot 4 + apple 5.
+            ("=SUMIFS(C2:C8,B2:B8,\"ap*\")", n(19.0)),
+            // ? is one character: apple twice.
+            ("=COUNTIFS(B2:B8,\"a?ple\")", n(2.0)),
+            // a* also matches the literal cells a*b and a?c: 5 rows.
+            ("=COUNTIFS(B2:B8,\"a*\")", n(5.0)),
+            // ~* is a literal asterisk: only a*b.
+            ("=COUNTIFS(B2:B8,\"a~*b\")", n(1.0)),
+            // ~? is a literal question mark anywhere: only a?c.
+            ("=COUNTIFS(B2:B8,\"*~?*\")", n(1.0)),
+            // ~~ is a literal tilde: only x~y.
+            ("=COUNTIFS(B2:B8,\"x~~y\")", n(1.0)),
+            // <> with a wildcard negates the match: pear, x~y.
+            ("=COUNTIFS(B2:B8,\"<>a*\")", n(2.0)),
+            // Wildcard text criterion with a second pair: South
+            // AND a* -> apricot 4 + apple 5, averaged = 4.5.
+            ("=AVERAGEIFS(C2:C8,A2:A8,\"South\",B2:B8,\"a*\")", n(4.5)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_empty_range_shape_and_type_errors() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // "" matches blank cells: J1:J3 is three blanks.
+            ("=COUNTIFS(J1:J3,\"\")", n(3.0)),
+            // "<>" matches non-blank cells: none.
+            ("=COUNTIFS(J1:J3,\"<>\")", n(0.0)),
+            // Blank cells are not numbers, so the sum is 0 ...
+            ("=SUMIFS(J1:J3,J1:J3,\"\")", n(0.0)),
+            // ... and the average has no numeric cell: #DIV/0!.
+            ("=AVERAGEIFS(J1:J3,J1:J3,\"\")", e("#DIV/0!")),
+            // No row matches: AVERAGEIFS is #DIV/0!.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"Nowhere\")", e("#DIV/0!")),
+            // criteria_range shape differs from sum_range: #VALUE!.
+            ("=SUMIFS(C2:C8,A2:A7,\"North\")", e("#VALUE!")),
+            // Second criteria_range shape differs from the first: #VALUE!.
+            ("=COUNTIFS(A2:A8,\"North\",B2:B7,\"apple\")", e("#VALUE!")),
+            // Odd criteria arguments (a range without criteria): the
+            // formula is malformed; reported as #VALUE! here.
+            ("=COUNTIFS(A2:A8,\"North\",B2:B8)", e("#VALUE!")),
+            // Type mismatch: text cells never satisfy a numeric
+            // comparison, numbers never satisfy a text comparison.
+            ("=COUNTIFS(A2:A8,\">=5\")", n(0.0)),
+            ("=COUNTIFS(C2:C8,\">=pear\")", n(0.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_error_cells() {
+        // Basis: Excel's observed behaviour (the `"<>#N/A"` guard
+        // idiom on a sum range exists because a matched error is
+        // the result). Microsoft's SUMIFS page does not state it
+        // outright; hand-computed, not run in Excel or LibreOffice.
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // The #N/A in E2 sits on an unmatched row: ignored, 3.
+            ("=SUMIFS(E1:E3,F1:F3,\"y\")", n(3.0)),
+            // An error in a matched sum_range cell is the result.
+            ("=SUMIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            ("=AVERAGEIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            ("=SUMIF(F1:F3,\"x\",E1:E3)", e("#N/A")),
+            ("=MAXIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            // COUNTIFS reads no value range: rows 1 and 2 match x.
+            ("=COUNTIFS(F1:F3,\"x\")", n(2.0)),
+            // An error inside a criteria_range never matches a
+            // numeric criterion and does not propagate: 1 and 3.
+            ("=COUNTIFS(E1:E3,\">0\")", n(2.0)),
+            // The usual guard idiom excludes the error row: 1 + 3.
+            ("=SUMIFS(E1:E3,E1:E3,\"<>#N/A\")", n(4.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_match_exact_approx_wildcard() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Exact: 30 is the third of 10..50.
+            ("=MATCH(30,G1:G5,0)", n(3.0)),
+            // Exact miss: #N/A.
+            ("=MATCH(35,G1:G5,0)", e("#N/A")),
+            // Type 1 (ascending): largest value <= 35 is 30, pos 3.
+            ("=MATCH(35,G1:G5,1)", n(3.0)),
+            // match_type omitted means 1.
+            ("=MATCH(35,G1:G5)", n(3.0)),
+            // Above every value: the last position.
+            ("=MATCH(99,G1:G5)", n(5.0)),
+            // Below every value with type 1: #N/A.
+            ("=MATCH(5,G1:G5,1)", e("#N/A")),
+            // Type -1 (descending 50..10): smallest value >= 35 is
+            // 40, position 2.
+            ("=MATCH(35,H1:H5,-1)", n(2.0)),
+            // Above every value with type -1: #N/A.
+            ("=MATCH(60,H1:H5,-1)", e("#N/A")),
+            // Exact text is case-insensitive: pear is item 3.
+            ("=MATCH(\"PEAR\",B2:B8,0)", n(3.0)),
+            // Wildcards (type 0 only): first ap* is apple, item 1.
+            ("=MATCH(\"AP*\",B2:B8,0)", n(1.0)),
+            // a?r* is apricot, item 2.
+            ("=MATCH(\"a?r*\",B2:B8,0)", n(2.0)),
+            // ~* and ~? are literal: a*b is item 4, a?c is item 6.
+            ("=MATCH(\"a~*b\",B2:B8,0)", n(4.0)),
+            ("=MATCH(\"a~?c\",B2:B8,0)", n(6.0)),
+            // Header lookup along a row: price is column 4.
+            ("=MATCH(\"price\",A1:D1,0)", n(4.0)),
+            // Type mismatch: the text "30" is not the number 30.
+            ("=MATCH(\"30\",G1:G5,0)", e("#N/A")),
+            // Empty lookup range: nothing to find.
+            ("=MATCH(1,J1:J3,0)", e("#N/A")),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_index_two_dimensional() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Row 3, column 2 of A2:D8 is B4.
+            ("=INDEX(A2:D8,3,2)", t("pear")),
+            // Row 6, column 4 is D7.
+            ("=INDEX(A2:D8,6,4)", n(4.0)),
+            // Row past the 7-row range: #REF!.
+            ("=INDEX(A2:D8,8,1)", e("#REF!")),
+            // Column past the 4-column range: #REF!.
+            ("=INDEX(A2:D8,1,5)", e("#REF!")),
+            // Non-integer indexes truncate: (2.9, 1.2) -> (2, 1) = A3.
+            ("=INDEX(A2:D8,2.9,1.2)", t("South")),
+            // Non-numeric index: #VALUE!.
+            ("=INDEX(A2:D8,\"x\",1)", e("#VALUE!")),
+            // Two-way lookup: apricot is row 2, price column 4 -> D3.
+            (
+                "=INDEX(A2:D8,MATCH(\"apricot\",B2:B8,0),MATCH(\"price\",A1:D1,0))",
+                n(3.0),
+            ),
+            // Array constant {1,2;3,4}: row 2, column 1.
+            ("=INDEX({1,2;3,4},2,1)", n(3.0)),
+            // Only the selected cell counts: E2's #N/A is not hit.
+            ("=INDEX(E1:F3,3,1)", n(3.0)),
+            // The selected cell's error is the result.
+            ("=INDEX(E1:F3,2,1)", e("#N/A")),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_error_propagation() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // An error lookup value is the result.
+            ("=MATCH(1/0,G1:G5,0)", e("#DIV/0!")),
+            // A failed MATCH feeds #N/A into INDEX.
+            ("=INDEX(C2:C8,MATCH(\"kiwi\",B2:B8,0))", e("#N/A")),
+            // IFERROR / ISNA catch it.
+            ("=IFERROR(MATCH(\"kiwi\",B2:B8,0),\"none\")", t("none")),
+            ("=ISNA(MATCH(\"kiwi\",B2:B8,0))", CellValue::Bool(true)),
+            // Arithmetic on the #N/A in E2 stays #N/A.
+            ("=E2+1", e("#N/A")),
+            // An error criterion is the result.
+            ("=SUMIFS(C2:C8,A2:A8,1/0)", e("#DIV/0!")),
+        ];
+        check(&mut s, cases);
+    }
+
+    /// Known gaps (#759 follow-up): these pin the CURRENT result
+    /// where it is believed to differ from Excel/LibreOffice. The
+    /// reference values in the comments are from general Excel
+    /// knowledge, not from documentation that states them and not
+    /// from running Excel or LibreOffice, so they are left unfixed
+    /// here. Changing any of them should update this test.
+    #[test]
+    fn sheet_corpus_known_gaps() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Blank cells compare as 0 under a numeric operator, so
+            // all three blanks are "<1". Excel is believed to skip
+            // blanks for numeric comparisons (result 0).
+            ("=COUNTIFS(J1:J3,\"<1\")", n(3.0)),
+            // "<>5" skips blank cells here (also pinned by
+            // criteria_wildcards_and_empty). Excel is believed to
+            // count blanks as "not 5" (result 3).
+            ("=COUNTIFS(J1:J3,\"<>5\")", n(0.0)),
+            // An error-literal text criterion does not match error
+            // cells. Excel is believed to count the #N/A in E2
+            // (result 1).
+            ("=COUNTIF(E1:E3,\"#N/A\")", n(0.0)),
+            // A two-dimensional MATCH lookup_array is #VALUE! here.
+            // Excel is believed to return #N/A.
+            ("=MATCH(1,A2:D8,0)", e("#VALUE!")),
+        ];
+        check(&mut s, cases);
     }
 
     #[test]
@@ -15954,6 +17010,14 @@ mod tests {
         assert_eq!(num(&s, "E1"), 21.0);
         assert_eq!(num(&s, "D2"), 12.0);
         assert_eq!(num(&s, "E2"), 22.0);
+        // Mismatched broadcast pads #N/A, as in Excel and as
+        // range broadcast already does (Leap-26): the anchor
+        // shows the first sum, the padded cell is #N/A, not a
+        // whole-formula #VALUE!.
+        s.set(CellAddr::parse("A12").unwrap(), "={1,2}+{1,2,3}");
+        assert_eq!(num(&s, "A12"), 2.0);
+        assert_eq!(num(&s, "B12"), 4.0);
+        assert_eq!(val(&s, "C12"), CellValue::Error("#N/A".into()));
         // Elementwise function and comparison spill.
         s.set(CellAddr::parse("A4").unwrap(), "=ABS({-1,2})");
         assert_eq!(num(&s, "A4"), 1.0);
@@ -16036,8 +17100,7 @@ mod tests {
             ("A7", "=SUM({1,2)"),        // unclosed
             ("A8", "=SUM({1,2,})"),      // trailing separator
             ("A9", "=ROW({1,2})"),       // no host row for a constant
-            ("A10", "={1,2}+{1,2,3}"),   // broadcast mismatch
-            ("A11", "=SUM({Totals,2})"), // name element
+            ("A10", "=SUM({Totals,2})"), // name element
         ] {
             s.set(CellAddr::parse(addr).unwrap(), formula);
             assert_eq!(
@@ -16112,5 +17175,324 @@ mod tests {
         // One undo step back.
         assert!(sheet.undo());
         assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
+    }
+
+    #[test]
+    fn proof54_cell_addr_and_text_number_strict() {
+        for bad in ["B01", "$$B12", "B$1$2", "$B12$", "B12$", " B12x"] {
+            assert_eq!(CellAddr::parse(bad), None, "{bad:?}");
+        }
+        assert!(CellAddr::parse("$B$12").is_some());
+        assert!(CellAddr::parse("b12").is_some());
+        for bad in ["NaN", "inf", "-inf", "1e999"] {
+            assert!(CellValue::Text(bad.into()).as_number().is_err(), "{bad}");
+        }
+        assert_eq!(CellValue::Text("1.5".into()).as_number().unwrap(), 1.5);
+    }
+
+    // ---- Issue #848: text/date formula corpus ----
+    // Reference behaviour is Microsoft Excel's documented
+    // function semantics (support.microsoft.com function
+    // reference) unless a case is marked as a pinned
+    // divergence. Locale is pinned to en-US / ISO forms:
+    // DATEVALUE("13/01/2024") is #VALUE! here, not a
+    // day-first guess. String indexing counts Unicode scalar
+    // values, not UTF-16 code units (Excel) and not grapheme
+    // clusters: LEN of an astral character is 1 here where
+    // Excel says 2, and a combining mark counts separately
+    // in both. That divergence is deliberate (a scalar can
+    // never split a surrogate pair) and listed in GAPS.md.
+    fn corpus(cases: &[(&str, CellValue)]) {
+        for (formula, expected) in cases {
+            let mut s = Sheet::new("t");
+            s.set(CellAddr::new(0, 0), *formula);
+            assert_eq!(&val(&s, "A1"), expected, "{formula}");
+        }
+    }
+    fn txt(s: &str) -> CellValue {
+        CellValue::Text(s.into())
+    }
+    fn err(s: &str) -> CellValue {
+        CellValue::Error(s.into())
+    }
+
+    #[test]
+    fn issue848_text_function_corpus() {
+        corpus(&[
+            // LEFT/RIGHT/MID/LEN (Excel LEFT/RIGHT/MID/LEN docs:
+            // counts truncate, negative counts and MID start
+            // below 1 are #VALUE!, overlong counts clamp).
+            ("=LEFT(\"harbor\")", txt("h")),
+            ("=LEFT(\"harbor\",0)", txt("")),
+            ("=LEFT(\"harbor\",99)", txt("harbor")),
+            ("=LEFT(\"abc\",-1)", err("#VALUE!")),
+            ("=LEFT(\"abc\",1.9)", txt("a")),
+            ("=RIGHT(\"harbor\",2)", txt("or")),
+            ("=RIGHT(\"abc\",-1)", err("#VALUE!")),
+            ("=RIGHT(\"abc\",0)", txt("")),
+            ("=MID(\"harbor\",2,3)", txt("arb")),
+            ("=MID(\"abc\",5,2)", txt("")),
+            ("=MID(\"abc\",0,2)", err("#VALUE!")),
+            ("=MID(\"abc\",2,-1)", err("#VALUE!")),
+            ("=MID(\"abc\",2.9,1.9)", txt("b")),
+            // Unicode scalar semantics (pinned divergence, see
+            // header): combining mark counts, astral is one.
+            ("=LEN(\"e\u{301}\")", CellValue::Number(2.0)),
+            ("=LEFT(\"e\u{301}\",1)", txt("e")),
+            ("=LEN(\"\u{1f600}x\")", CellValue::Number(2.0)),
+            ("=MID(\"a\u{1f600}b\",2,1)", txt("\u{1f600}")),
+            ("=LEN(\"\")", CellValue::Number(0.0)),
+            ("=LEN(12345)", CellValue::Number(5.0)),
+            ("=LEN(TRUE)", CellValue::Number(4.0)),
+            // UPPER/LOWER/PROPER/TRIM (Excel docs; TRIM removes
+            // only the ASCII space character, collapsing runs).
+            ("=UPPER(\"stra\u{df}e\")", txt("STRASSE")),
+            ("=LOWER(\"ABC\")", txt("abc")),
+            ("=PROPER(\"they're bill\")", txt("They'Re Bill")),
+            ("=PROPER(\"2-way street\")", txt("2-Way Street")),
+            ("=PROPER(\"e.e. cummings\")", txt("E.E. Cummings")),
+            ("=TRIM(\"  a   b  c \")", txt("a b c")),
+            ("=TRIM(\"\u{a0}a\u{a0}\")", txt("\u{a0}a\u{a0}")),
+            ("=UPPER(1/0)", err("#DIV/0!")),
+            // SUBSTITUTE/REPLACE/REPT (Excel docs examples and
+            // the 32,767-character cell limit).
+            ("=SUBSTITUTE(\"aaa\",\"aa\",\"b\")", txt("ba")),
+            ("=SUBSTITUTE(\"a-a-a\",\"a\",\"x\",0)", err("#VALUE!")),
+            ("=SUBSTITUTE(\"abc\",\"\",\"x\")", txt("abc")),
+            ("=SUBSTITUTE(\"abc\",\"z\",\"x\",5)", txt("abc")),
+            (
+                "=SUBSTITUTE(REPT(\"a\",20000),\"a\",REPT(\"b\",100))",
+                err("#VALUE!"),
+            ),
+            ("=REPLACE(\"abcdefghijk\",6,5,\"*\")", txt("abcde*k")),
+            ("=REPLACE(\"2009\",3,2,\"10\")", txt("2010")),
+            ("=REPLACE(\"abc\",5,2,\"x\")", txt("abcx")),
+            ("=REPLACE(\"abc\",2,0,\"x\")", txt("axbc")),
+            ("=REPLACE(\"abc\",0,1,\"x\")", err("#VALUE!")),
+            ("=REPLACE(\"abc\",2,-1,\"x\")", err("#VALUE!")),
+            ("=REPLACE(\"a\u{1f600}c\",2,1,\"b\")", txt("abc")),
+            ("=REPT(\"ab\",0)", txt("")),
+            ("=REPT(\"ab\",2.9)", txt("abab")),
+            ("=REPT(\"ab\",-1)", err("#VALUE!")),
+            ("=LEN(REPT(\"x\",32767))", CellValue::Number(32767.0)),
+            ("=REPT(\"x\",32768)", err("#VALUE!")),
+            ("=REPT(\"\",1000000000)", txt("")),
+            // FIND/SEARCH (Excel docs: FIND case-sensitive and
+            // literal, SEARCH case-insensitive with * ? ~;
+            // start truncates, start past the end is #VALUE!).
+            ("=FIND(\"b\",\"abcabc\",3)", CellValue::Number(5.0)),
+            ("=FIND(\"B\",\"abc\")", err("#VALUE!")),
+            ("=FIND(\"\",\"abc\")", CellValue::Number(1.0)),
+            ("=FIND(\"\",\"abc\",2)", CellValue::Number(2.0)),
+            ("=FIND(\"a\",\"abc\",4)", err("#VALUE!")),
+            ("=FIND(\"a\",\"abc\",0)", err("#VALUE!")),
+            ("=FIND(\"b\",\"abc\",1.9)", CellValue::Number(2.0)),
+            ("=SEARCH(\"B\",\"abc\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"b?d\",\"abcd\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"a*c\",\"abcabc\")", CellValue::Number(1.0)),
+            ("=SEARCH(\"~*\",\"a*b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"~?\",\"a?b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"~~\",\"a~b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"\u{c4}\",\"x\u{e4}y\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"*\",\"\")", CellValue::Number(1.0)),
+            ("=SEARCH(\"?\",\"\")", err("#VALUE!")),
+            ("=SEARCH(\"z\",\"abc\")", err("#VALUE!")),
+            ("=SEARCH(\"*a*a*a*a*a*b\",REPT(\"a\",45))", err("#VALUE!")),
+            // VALUE (Excel docs: recognises number, currency,
+            // percent, date and time text).
+            ("=VALUE(\"$1,000\")", CellValue::Number(1000.0)),
+            ("=VALUE(\" -$2,500.50 \")", CellValue::Number(-2500.5)),
+            ("=VALUE(\"1e3\")", CellValue::Number(1000.0)),
+            ("=VALUE(\".5\")", CellValue::Number(0.5)),
+            ("=VALUE(\"50%\")", CellValue::Number(0.5)),
+            ("=VALUE(\"(1,234)\")", CellValue::Number(-1234.0)),
+            ("=VALUE(\"\")", err("#VALUE!")),
+            ("=VALUE(\"abc\")", err("#VALUE!")),
+            ("=VALUE(\"16:48:00\")", CellValue::Number(0.7)),
+            ("=VALUE(\"1/1/2024\")", CellValue::Number(45292.0)),
+            ("=VALUE(\"12:00 PM\")", CellValue::Number(0.5)),
+            ("=VALUE(TRUE)", err("#VALUE!")),
+            ("=VALUE(5)", CellValue::Number(5.0)),
+            // CHAR/CODE/UNICHAR/UNICODE (Excel docs; CODE is
+            // the ANSI/Latin-1 subset, UNICODE is scalar).
+            ("=CODE(\"A\")", CellValue::Number(65.0)),
+            ("=LEN(CHAR(10))", CellValue::Number(1.0)),
+            ("=UNICHAR(128512)", txt("\u{1f600}")),
+            ("=UNICODE(\"\u{1f600}x\")", CellValue::Number(128512.0)),
+            ("=UNICHAR(0)", err("#VALUE!")),
+            ("=UNICHAR(1114112)", err("#VALUE!")),
+            ("=UNICODE(\"\")", err("#VALUE!")),
+            ("=LEFT(1/0,2)", err("#DIV/0!")),
+        ]);
+    }
+
+    #[test]
+    fn issue848_date_function_corpus() {
+        corpus(&[
+            // DATEVALUE (Excel docs; invalid calendar dates are
+            // #VALUE!, two-digit years use the 1930-2029
+            // window, a trailing time part is ignored, and
+            // Excel's fictitious 1900-02-29 is serial 60).
+            ("=DATEVALUE(\"2024-02-29\")", CellValue::Number(45351.0)),
+            ("=DATEVALUE(\"2023-02-29\")", err("#VALUE!")),
+            ("=DATEVALUE(\"2/30/2024\")", err("#VALUE!")),
+            ("=DATEVALUE(\"13/01/2024\")", err("#VALUE!")),
+            (
+                "=DATEVALUE(\"1/1/29\")-DATE(2029,1,1)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"1/1/30\")-DATE(1930,1,1)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"22-Aug-2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"August 22, 2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"22 August 2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"8/22/2008 6:35\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            ("=DATEVALUE(\"2/29/1900\")", CellValue::Number(60.0)),
+            ("=DATEVALUE(\"12/31/1899\")", err("#VALUE!")),
+            ("=DATEVALUE(\"\")", err("#VALUE!")),
+            ("=DATEVALUE(\"Marx 1, 2024\")", err("#VALUE!")),
+            ("=DATEVALUE(1/0)", err("#DIV/0!")),
+            // TIMEVALUE (Excel docs; a leading date part is
+            // ignored, fractional seconds count).
+            (
+                "=ROUND(TIMEVALUE(\"6:35 PM\")-TIME(18,35,0),9)",
+                CellValue::Number(0.0),
+            ),
+            ("=TIMEVALUE(\"12:00 AM\")", CellValue::Number(0.0)),
+            ("=TIMEVALUE(\"12:00 PM\")", CellValue::Number(0.5)),
+            ("=TIMEVALUE(\"23:59:60\")", err("#VALUE!")),
+            ("=TIMEVALUE(\"25:00\")", err("#VALUE!")),
+            ("=TIMEVALUE(\"6:75\")", err("#VALUE!")),
+            (
+                "=ROUND(TIMEVALUE(\"0:00:00.5\")*86400,6)",
+                CellValue::Number(0.5),
+            ),
+            (
+                "=ROUND(TIMEVALUE(\"22-Aug-2008 6:35 AM\")-TIME(6,35,0),9)",
+                CellValue::Number(0.0),
+            ),
+            ("=TIMEVALUE(\"\")", err("#VALUE!")),
+            // EDATE/EOMONTH (Excel docs: month-end clamping,
+            // time fraction preserved, before 1900 is #NUM!;
+            // Feb 1900 ends at the fictitious serial 60).
+            (
+                "=EDATE(DATE(2024,1,31),1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EDATE(DATE(2024,3,31),-1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EOMONTH(DATE(2024,2,3),0)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            ("=EOMONTH(DATE(1900,2,1),0)", CellValue::Number(60.0)),
+            ("=EDATE(DATE(1900,1,31),1)", CellValue::Number(60.0)),
+            ("=EDATE(DATE(1900,1,15),-1)", err("#NUM!")),
+            (
+                "=EDATE(\"2024-01-31\",1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EDATE(DATE(2024,1,15),1.9)-DATE(2024,2,15)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EOMONTH(DATE(2024,1,31),-1)-DATE(2023,12,31)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=ROUND(EDATE(DATE(2024,1,31)+0.5,1)-DATE(2024,2,29),9)",
+                CellValue::Number(0.5),
+            ),
+            // DATEDIF (Excel docs: complete units; invalid
+            // unit or end before start is #NUM!). Month-end
+            // clamping matches EDATE: Jan 31 -> Feb 29 is one
+            // complete month, Feb 29 -> Feb 28 one year.
+            (
+                "=DATEDIF(DATE(2020,2,29),DATE(2021,2,28),\"Y\")",
+                CellValue::Number(1.0),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,31),DATE(2024,3,30),\"MD\")",
+                CellValue::Number(30.0),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,1),DATE(2024,1,1),\"D\")",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEDIF(\"2020-01-15\",\"2024-03-20\",\"y\")",
+                CellValue::Number(4.0),
+            ),
+            (
+                "=DATEDIF(DATE(2020,1,1),DATE(2024,1,1),\"W\")",
+                err("#NUM!"),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,1),DATE(2020,1,1),\"Y\")",
+                err("#NUM!"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn issue848_text_format_corpus() {
+        corpus(&[
+            // TEXT date/time codes (Excel number-format docs:
+            // ddd/dddd weekday, mmm/mmmm/mmmmm month, m after
+            // h or before s is minutes, A/P, elapsed [h]/[m]/[s]).
+            (
+                "=TEXT(DATE(2026,12,18),\"dddd, mmmm d, yyyy\")",
+                txt("Friday, December 18, 2026"),
+            ),
+            ("=TEXT(DATE(2026,12,18),\"ddd mmm\")", txt("Fri Dec")),
+            ("=TEXT(DATE(2026,12,18),\"mmmmm\")", txt("D")),
+            ("=TEXT(TIME(0,5,30),\"mm:ss\")", txt("05:30")),
+            ("=TEXT(TIME(13,5,0),\"h:mm A/P\")", txt("1:05 P")),
+            ("=TEXT(1.5,\"[h]:mm\")", txt("36:00")),
+            ("=TEXT(1.5,\"[m]\")", txt("2160")),
+            ("=TEXT(0.5,\"[s]\")", txt("43200")),
+            ("=TEXT(DATE(1900,2,29),\"yyyy-mm-dd\")", txt("1900-02-29")),
+            // TEXT numeric codes: scientific, trailing-comma
+            // scaling, conditionals, colour codes (ignored),
+            // sections, General.
+            ("=TEXT(12345,\"0.00E+00\")", txt("1.23E+04")),
+            ("=TEXT(0.000123,\"0.0E+00\")", txt("1.2E-04")),
+            ("=TEXT(1234567,\"#,##0,\")", txt("1,235")),
+            ("=TEXT(1234567890,\"#,##0,,\")", txt("1,235")),
+            (
+                "=TEXT(150,\"[>100]\"\"big\"\" 0;[<=100]\"\"small\"\" 0\")",
+                txt("big 150"),
+            ),
+            (
+                "=TEXT(50,\"[>100]\"\"big\"\" 0;[<=100]\"\"small\"\" 0\")",
+                txt("small 50"),
+            ),
+            ("=TEXT(-5,\"[Red]0\")", txt("-5")),
+            ("=TEXT(5,\"[Blue]0.0\")", txt("5.0")),
+            ("=TEXT(0.5,\"0%\")", txt("50%")),
+            ("=TEXT(-0.5,\"0%;(0%)\")", txt("(50%)")),
+            ("=TEXT(5,\"General\")", txt("5")),
+            ("=TEXT(5,\"\"\"x\"\"\")", txt("x")),
+            ("=TEXT(\"abc\",\"0.00\")", txt("abc")),
+            ("=TEXT(TRUE,\"0\")", txt("TRUE")),
+            ("=TEXT(1/0,\"0\")", err("#DIV/0!")),
+        ]);
     }
 }
