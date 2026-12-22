@@ -34,9 +34,9 @@ use crate::model::{
 };
 use crate::planner::CivilDate;
 use crate::planner::{
-    alarm_dst_impacts, bedtimes_for_wake, daylight_year, dst_year_summary, offset_timeline,
-    pace_plan, parse_time_expression, timer_finish_timeline, AlarmDstDay, DaylightYear,
-    DstYearSummary, OffsetSegment, PacePlan, ParsedWhen, SleepOption, TimerFinish,
+    alarm_dst_impacts_checked, bedtimes_for_wake, daylight_year, dst_year_summary,
+    offset_timeline_checked, pace_plan, parse_time_expression, timer_finish_timeline, AlarmDstDay,
+    DaylightYear, DstYearSummary, OffsetSegment, PacePlan, ParsedWhen, SleepOption, TimerFinish,
 };
 use crate::solar::{daylight_summary, sun_times};
 use crate::time::civil_from_unix;
@@ -473,8 +473,11 @@ impl AgentApi {
     /// The next DST transitions for one city by exact
     /// catalogue name: `(instant, dst_after)` pairs, soonest
     /// first, `count` capped at 24. `None` for an unknown
-    /// city; an empty list for a known city with no modelled
-    /// transitions ahead (no-DST, abolished, or pre-era).
+    /// city or an instant outside the modelled coverage
+    /// (pre-era transitions exist but are not encoded, so
+    /// an empty list would claim none are ahead); an empty
+    /// list for a covered city with no transitions ahead
+    /// (no-DST or abolished).
     pub fn city_transitions(
         &self,
         name: &str,
@@ -485,6 +488,9 @@ impl AgentApi {
         let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
             return Ok(None);
         };
+        if effective_offset_checked(city, now_unix).is_none() {
+            return Ok(None);
+        }
         Ok(Some(next_transitions(city, now_unix, count)))
     }
 
@@ -571,6 +577,9 @@ impl AgentApi {
         end_hour: u32,
     ) -> Result<Option<(i64, i64)>, String> {
         self.read_gate()?;
+        if start_hour >= end_hour || end_hour > 24 {
+            return Err("business hours must satisfy start < end <= 24".into());
+        }
         let cities = self.cities_by_names(city_names, 64)?;
         Ok(next_business_overlap(
             &cities, now_unix, days_ahead, start_hour, end_hour,
@@ -586,7 +595,14 @@ impl AgentApi {
     ) -> Result<Vec<ConversionRow>, String> {
         self.read_gate()?;
         let cities = self.cities_by_names(city_names, 64)?;
-        Ok(conversion_table(&cities, now_unix))
+        let table = conversion_table(&cities, now_unix);
+        if table.is_empty() {
+            // Known cities but no table: the instant is
+            // outside modelled coverage. An empty table
+            // would read as a checked day with no hours.
+            return Err(format!("conversion table is not modelled at {now_unix}"));
+        }
+        Ok(table)
     }
 
     /// `Tokyo is 14h ahead of New York` for two named cities
@@ -684,7 +700,9 @@ impl AgentApi {
     }
 
     /// Contiguous UTC-offset segments for a named city over
-    /// `[from_unix, to_unix)`; `None` for an unknown city.
+    /// `[from_unix, to_unix)`; `None` for an unknown city
+    /// or a window the rule engine cannot honestly cover
+    /// (inverted, over-long, or pre-coverage).
     pub fn offset_timeline(
         &self,
         city_name: &str,
@@ -694,12 +712,13 @@ impl AgentApi {
         self.read_gate()?;
         Ok(self
             .city_by_name(city_name)
-            .map(|city| offset_timeline(city, from_unix, to_unix)))
+            .and_then(|city| offset_timeline_checked(city, from_unix, to_unix)))
     }
 
     /// Dates in `year` where a daily `hour:minute` alarm in a
     /// named city falls in a DST gap or fold; `None` for an
-    /// unknown city.
+    /// unknown city, an invalid time/year, or a year only
+    /// partially inside modelled coverage.
     pub fn alarm_dst_impacts(
         &self,
         city_name: &str,
@@ -710,7 +729,7 @@ impl AgentApi {
         self.read_gate()?;
         Ok(self
             .city_by_name(city_name)
-            .map(|city| alarm_dst_impacts(city, hour, minute, year)))
+            .and_then(|city| alarm_dst_impacts_checked(city, hour, minute, year)))
     }
 
     /// Every timer-cycle finish in the next `horizon_secs`

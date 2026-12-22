@@ -123,7 +123,18 @@ pub fn beta_from_rapidity20(rapidity: f64) -> Option<f64> {
     if !finite_in20(rapidity, -700.0, 700.0) {
         return None;
     }
-    Some(rapidity.tanh())
+    // tanh(20) rounds to exactly 1.0 in f64; a beta of
+    // exactly c is the one value every consumer refuses,
+    // so clamp to the largest representable beta below c
+    // (proof round 15).
+    Some(beta_below_c20(rapidity.tanh()))
+}
+
+/// Clamp a computed beta into the open interval (-1, 1):
+/// the largest f64 below 1 is `1 - EPSILON/2`.
+fn beta_below_c20(beta: f64) -> f64 {
+    let max = 1.0 - f64::EPSILON / 2.0;
+    beta.clamp(-max, max)
 }
 
 /// Proper time elapsed on a clock moving at `beta` while
@@ -168,7 +179,9 @@ pub fn add_velocities20(beta_u: f64, beta_v: f64) -> Option<f64> {
     {
         return None;
     }
-    Some((beta_u + beta_v) / (1.0 + beta_u * beta_v))
+    // Two near-c speeds compose to a beta that rounds to
+    // exactly 1.0; keep it below c like beta_from_rapidity.
+    Some(beta_below_c20((beta_u + beta_v) / (1.0 + beta_u * beta_v)))
 }
 
 /// Relativistic longitudinal Doppler factor: observed over

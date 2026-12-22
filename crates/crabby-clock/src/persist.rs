@@ -70,37 +70,104 @@ pub const MAX_UNIX_MS: i64 = 253_402_300_799_999;
 pub const MAX_UNIX_SECS: i64 = 253_402_300_799;
 
 const FUTURE_PREFIX: &str = "newer crabby-clock";
+const UNKNOWN_HEADER_PREFIX: &str = "unrecognised crabby-clock";
 
-/// Header version if `header` names a store/alarms format
-/// newer than this build writes, else `None`.
-fn future_version(header: &str) -> Option<u64> {
-    let (kind, version) = header.rsplit_once(' ')?;
-    let known = match kind {
-        "crabby-clock-alarms" => 1,
-        "crabby-clock-store" => 5,
-        _ => return None,
+/// Parse a header line loosely enough to recognise our own
+/// format family however a newer build (or a mangling copy)
+/// spelled it: BOM, any whitespace separator, any case, and
+/// version spellings like `v6`, `+6` or `6.0`. Returns
+/// `(is_store_kind, version)`; a version too large for u64
+/// saturates to `u64::MAX` (still a future version, not
+/// generic corruption to fall back from and then
+/// overwrite).
+fn header_kind_version(header: &str) -> Option<(bool, u64)> {
+    let header = header.trim().trim_start_matches('\u{feff}').trim();
+    let mut parts = header.split_whitespace();
+    let kind = parts.next()?;
+    let is_store = if kind.eq_ignore_ascii_case("crabby-clock-store") {
+        true
+    } else if kind.eq_ignore_ascii_case("crabby-clock-alarms") {
+        false
+    } else {
+        return None;
     };
-    // An all-digit version too large for u64 is still a
-    // future version, not generic corruption to fall back
-    // from (and then overwrite).
-    if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) {
-        return match version.parse::<u64>() {
-            Ok(v) if v > known => Some(v),
-            Ok(_) => None,
-            Err(_) => Some(u64::MAX),
-        };
+    let version = parts.next()?;
+    let version = version.trim_start_matches(['v', 'V', '+']);
+    let digits: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
     }
-    None
+    Some((is_store, digits.parse::<u64>().unwrap_or(u64::MAX)))
 }
 
 fn future_error(header: &str) -> String {
     format!(
-        "{FUTURE_PREFIX} store version in header {header:?};          refusing to load or overwrite it with this older build"
+        "{FUTURE_PREFIX} store version in header {header:?}; \
+         refusing to load or overwrite it with this older build"
     )
 }
 
+/// Refusal error for a header that names our format family
+/// but is not a header this build can load in this slot:
+/// a newer version, the wrong kind for the slot, or a
+/// non-canonical spelling of a known version. Such a file
+/// must never be treated as generic corruption: falling
+/// back to the older backup (or saving over it) would
+/// destroy a store this build merely cannot read.
+/// `None` for an exact known header for the slot, and for
+/// headers that do not name our family at all.
+fn header_refusal(header: &str, allow_store: bool, allow_alarms: bool) -> Option<String> {
+    let header = header.trim();
+    let known_here = (allow_store
+        && matches!(
+            header,
+            STORE_HEADER | STORE_HEADER_V3 | STORE_HEADER_V4 | STORE_HEADER_V5
+        ))
+        || (allow_alarms && header == HEADER);
+    if known_here {
+        return None;
+    }
+    let (is_store, version) = header_kind_version(header)?;
+    let known = if is_store { 5 } else { 1 };
+    if version > known {
+        return Some(future_error(header));
+    }
+    Some(format!(
+        "{UNKNOWN_HEADER_PREFIX} store header {header:?}; \
+         refusing to load or overwrite it with this build"
+    ))
+}
+
+/// Peek at a file's first line (bounded, regular files
+/// only) for a header refusal, without reading the whole
+/// store: the size/UTF-8 gates in [`read_store_text`] fire
+/// before the header is parsed, and a newer store that
+/// outgrew this build's cap or encoding is still a newer
+/// store, not corruption to recover over.
+fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Option<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        options.custom_flags(0o4000); // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        options.custom_flags(0x0004); // O_NONBLOCK (macOS/BSD)
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(512).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let header = text.lines().next().unwrap_or("");
+    header_refusal(header, allow_store, allow_alarms)
+}
+
 fn is_future_error(err: &str) -> bool {
-    err.starts_with(FUTURE_PREFIX)
+    err.starts_with(FUTURE_PREFIX) || err.starts_with(UNKNOWN_HEADER_PREFIX)
 }
 
 /// Ids share one allocation space across alarms and timers
@@ -138,8 +205,8 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
-        Some(h) if future_version(h.trim()).is_some() => {
-            return Err(future_error(h.trim()));
+        Some(h) if header_refusal(h, false, true).is_some() => {
+            return Err(header_refusal(h, false, true).unwrap());
         }
         _ => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
@@ -205,6 +272,11 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
 }
 
 pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
+    // Never overwrite a newer (or wrong-kind) file this
+    // build cannot read.
+    if let Some(refusal) = peek_header_refusal(path, false, true) {
+        return Err(refusal);
+    }
     validate_alarms(alarms)?;
     // The legacy v1 alarm file has no snooze record (the v5
     // store carries it separately): refuse rather than
@@ -218,6 +290,12 @@ pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
 }
 
 pub fn load_alarms(path: &Path) -> Result<Vec<Alarm>, String> {
+    // A newer alarms file that is oversized or non-UTF-8
+    // fails the read gates before its header is parsed;
+    // name it as newer, not generic corruption.
+    if let Some(refusal) = peek_header_refusal(path, false, true) {
+        return Err(refusal);
+    }
     deserialize_alarms(&read_store_text(path)?)
 }
 
@@ -603,8 +681,8 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             ..Store::default()
         });
     }
-    if future_version(header).is_some() {
-        return Err(future_error(header));
+    if let Some(refusal) = header_refusal(header, true, true) {
+        return Err(refusal);
     }
     // Records are version-gated: a v2 store carrying v3
     // records (or a v3 store carrying the v4 focus shape, or
@@ -1277,6 +1355,14 @@ pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), St
     // a save can never replace a good store+backup pair with
     // text the loader (or its backup fallback) would reject.
     validate_store(store, now_ms)?;
+    // Never overwrite a newer store (primary or backup)
+    // this build cannot read, even if the caller ignored
+    // the load refusal.
+    if let Some(refusal) = peek_header_refusal(path, true, true)
+        .or_else(|| peek_header_refusal(&backup_path(path), true, true))
+    {
+        return Err(refusal);
+    }
     let text = serialize_store_full(store, now_ms);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -1447,6 +1533,12 @@ pub fn load_store_at(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store,
         // A newer-format primary is never "recovered" from the
         // older backup: the next save would overwrite it.
         Err(primary_error) if is_future_error(&primary_error) => Err(primary_error),
+        // Oversized/non-UTF-8 primaries fail before the
+        // header is parsed; peek so a newer store is not
+        // recovered over from the older backup.
+        Err(_primary_error) if peek_header_refusal(path, true, true).is_some() => {
+            Err(peek_header_refusal(path, true, true).unwrap())
+        }
         Err(primary_error) => match load_one_store(&backup_path(path), now_ms, offset_min) {
             Ok(mut store) => {
                 store.recovered_from_backup = true;
@@ -1456,6 +1548,9 @@ pub fn load_store_at(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store,
             // Same for a newer-format backup behind a corrupt
             // primary: name it, so saving stays off.
             Err(backup_error) if is_future_error(&backup_error) => Err(backup_error),
+            Err(_) if peek_header_refusal(&backup_path(path), true, true).is_some() => {
+                Err(peek_header_refusal(&backup_path(path), true, true).unwrap())
+            }
             Err(backup_error) => Err(format!(
                 "{primary_error} (backup also unreadable: {backup_error})"
             )),
