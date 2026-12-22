@@ -104,7 +104,7 @@ impl Default for AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -113,7 +113,7 @@ pub struct AuditEntry {
     pub undo_note: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -123,7 +123,7 @@ pub struct ActionInfo {
 }
 
 /// One shell profile and whether it resolves on this machine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProfileInfo {
     pub kind: ProfileKind,
     pub label: &'static str,
@@ -135,7 +135,7 @@ pub struct ProfileInfo {
 
 /// Tab metadata. `title` and `cwd` are empty without the
 /// output grant: both can leak paths and command names.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TabSummary {
     pub index: usize,
     pub active: bool,
@@ -172,12 +172,77 @@ pub struct HealthInfo {
 /// and the sanitized line text so the caller need not page
 /// scrollback to see context. Output-grant only, like every
 /// other text this facade returns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub line: usize,
     pub col: usize,
     pub len: usize,
     pub text: String,
+}
+
+// Debug carries counts/lengths only: audit detail, tab
+// titles/cwds, profile paths and search text are user
+// content (proof 18).
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action_len", &self.action.len())
+            .field("detail_len", &self.detail.len())
+            .field("ok", &self.ok)
+            .field("undo_note_len", &self.undo_note.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("reason_len", &self.reason.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ProfileInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileInfo")
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("installed", &self.installed)
+            .field("program_len", &self.program.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for TabSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabSummary")
+            .field("index", &self.index)
+            .field("active", &self.active)
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("exited", &self.exited)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("scrollback_lines", &self.scrollback_lines)
+            .field("title_len", &self.title.len())
+            .field("cwd_len", &self.cwd.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SearchHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchHit")
+            .field("line", &self.line)
+            .field("col", &self.col)
+            .field("len", &self.len)
+            .field("text_len", &self.text.len())
+            .finish()
+    }
 }
 
 pub struct AgentApi {
@@ -2672,6 +2737,40 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "libreoffice",
     "soffice",
     "inkscape",
+    // g-prefixed GNU coreutils spellings of refused tools,
+    // clipboard readers/writers, credential-store CLIs and
+    // m4 (syscmd exec) (proof 18).
+    "grm",
+    "gcp",
+    "gmv",
+    "gchmod",
+    "gchown",
+    "gdd",
+    "ginstall",
+    "gln",
+    "gmkdir",
+    "grmdir",
+    "gshred",
+    "gtee",
+    "gtruncate",
+    "gsed",
+    "gawk",
+    "pbpaste",
+    "pbcopy",
+    "xclip",
+    "xsel",
+    "wl-paste",
+    "wl-copy",
+    "clip",
+    "security",
+    "secret-tool",
+    "gh",
+    "pass",
+    "gopass",
+    "op",
+    "bw",
+    "vault",
+    "m4",
 ];
 
 /// Extensions that are scripts, not programs: running one is
@@ -2810,6 +2909,34 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     {
         return Err(format!(
             "refusing to run {shown}: shells, interpreters, exec-wrappers and destructive tools are not agent-runnable"
+        ));
+    }
+    // Escape-interpreting argv forms reintroduce the
+    // control sequences the arg check kept out: `echo -e`
+    // and `printf` formats turn a backslash escape in an
+    // otherwise clean arg into an OSC 52 clipboard write
+    // in the tab (proof 18).
+    let has_escape = |arg: &str| {
+        let bytes = arg.as_bytes();
+        bytes
+            .windows(2)
+            .any(|w| w[0] == b'\\' && (matches!(w[1], b'e' | b'a' | b'x' | b'u' | b'0'..=b'7')))
+    };
+    let escape_argv = match stem {
+        "echo" => {
+            args.iter().any(|a| {
+                a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && a[1..].contains('e')
+            }) && args.iter().any(|a| has_escape(a))
+        }
+        "printf" => args.iter().any(|a| has_escape(a)),
+        _ => false,
+    };
+    if escape_argv {
+        return Err(format!(
+            "refusing to run {shown}: escape-interpreting arguments can emit terminal control sequences"
         ));
     }
     Ok(())

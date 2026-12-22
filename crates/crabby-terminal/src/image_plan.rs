@@ -109,8 +109,10 @@ pub enum Dimension {
 
 impl Dimension {
     pub fn parse(text: &str) -> Result<Dimension, String> {
-        let text = text.trim();
-        if text.eq_ignore_ascii_case("auto") || text.is_empty() {
+        // Exact grammar only: trimming, case-folding and
+        // empty-as-Auto accepted spellings the OSC 1337
+        // sequence never carries (proof 18).
+        if text == "auto" {
             return Ok(Dimension::Auto);
         }
         if let Some(px) = text.strip_suffix("px") {
@@ -161,7 +163,7 @@ fn parse_canonical_u32(raw: &str) -> Option<u32> {
 
 /// Parsed OSC 1337 `File=` arguments (payload sized, not kept
 /// beyond its decoded length unless the caller asks).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ITerm2Image {
     /// Sanitised basename, if a name was supplied.
     pub name: Option<String>,
@@ -179,13 +181,33 @@ pub struct ITerm2Image {
     pub multipart: bool,
 }
 
+// Debug carries lengths only: the filename is
+// program-controlled text (proof 18).
+impl std::fmt::Debug for ITerm2Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ITerm2Image")
+            .field("name_len", &self.name.as_ref().map(|n| n.len()))
+            .field("declared_size", &self.declared_size)
+            .field("decoded_len", &self.decoded_len)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("multipart", &self.multipart)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Reduce an untrusted filename to a safe basename: strip any
 /// directory components (both separators), controls, leading
 /// dots, and cap length. `None` when nothing safe remains —
 /// callers must not invent a name from hostile input.
 pub fn sanitize_filename(raw: &str) -> Option<String> {
+    // Examined bound (proof 18): a name hiding past a flood
+    // of stripped characters was scanned for whole.
+    if raw.chars().take(8193).count() > 8192 {
+        return None;
+    }
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let mut out: String = base
+    let out: String = base
         .chars()
         .filter(|c| {
             !c.is_control()
@@ -194,11 +216,26 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
         })
         .take(MAX_FILENAME_CHARS)
         .collect();
-    while out.starts_with('.') || out.starts_with(' ') {
-        out.remove(0);
+    // Leading dots/spaces and trailing dots/spaces are
+    // stripped by Windows openers: `file.txt.` is
+    // `file.txt` there, so the recorded name must be the
+    // opened name (proof 18).
+    let out = out
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if out.is_empty() {
+        return None;
     }
-    let out = out.trim_end().to_string();
-    if out.is_empty() || out == ".." {
+    // Windows device names open devices, not files,
+    // with any extension (proof 18).
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
         None
     } else {
         Some(out)
@@ -365,7 +402,7 @@ fn parse_bool01(value: &str, key: &str) -> Result<bool, String> {
 /// `FilePart=<base64>` chunks, then `FileEnd`. Bounded total;
 /// a stream that exceeds the cap or ends without `FileEnd`
 /// is dropped, mirroring the kitty assembler discipline.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ITerm2Assembler {
     header: Option<ITerm2Image>,
     encoded_chars: usize,
@@ -373,6 +410,17 @@ pub struct ITerm2Assembler {
     ended: bool,
     poisoned: bool,
     parts: usize,
+}
+
+impl std::fmt::Debug for ITerm2Assembler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ITerm2Assembler")
+            .field("in_progress", &self.header.is_some())
+            .field("encoded_chars", &self.encoded_chars)
+            .field("parts", &self.parts)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
 }
 
 /// Most `FilePart` chunks in one multipart image.
@@ -387,7 +435,27 @@ impl ITerm2Assembler {
         // silently replace the assembly in progress: it
         // poisons it, so finish() refuses rather than
         // reporting whichever image happened to be last.
-        if self.header.is_some() || !header.multipart {
+        // A forged header the parser could never emit
+        // (traversal name, zero/huge dimensions, over-cap
+        // declared size, pre-filled decoded_len) poisons it
+        // too: finish() returned it as a ready image
+        // (proof 18).
+        let header_ok = header.multipart
+            && header.decoded_len == 0
+            && header
+                .declared_size
+                .is_none_or(|d| d <= MAX_IMAGE_BYTES as u64)
+            && header
+                .name
+                .as_ref()
+                .is_none_or(|n| sanitize_filename(n).as_deref() == Some(n.as_str()))
+            && [header.width, header.height].iter().all(|dim| match dim {
+                Dimension::Auto => true,
+                Dimension::Cells(n) => (1..=MAX_VIEWPORT_CELLS).contains(n),
+                Dimension::Pixels(n) => (1..=MAX_IMAGE_DIM).contains(n),
+                Dimension::Percent(n) => (1..=100).contains(n),
+            });
+        if self.header.is_some() || !header_ok {
             self.poisoned = true;
         }
         if self.header.is_none() {
@@ -584,6 +652,11 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
     if request.encoded_bytes > MAX_IMAGE_BYTES {
         return Err("encoded image exceeds cap".into());
     }
+    // Intrinsic geometry with no encoded bytes planned a
+    // displayable image with invented wire cost (proof
+    // 18). Geometry-only planning stays available (the
+    // agent facade has no encoded size), but the wire
+    // estimate is honestly zero with a warning, below.
     // Forged dimensions bypass `Dimension::parse`'s domain:
     // zero/over-100% axes planned a 0px image as Ok.
     for dim in [request.want_width, request.want_height] {
@@ -680,10 +753,17 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
         (u64::from(w) * 1000 / u64::from(request.intrinsic_w_px)).min(u32::MAX as u64) as u32;
 
     let protocol = request.support.choose();
+    if request.encoded_bytes == 0 && protocol != ImageProtocol::None {
+        warnings.push("encoded size unknown; wire estimate is zero".into());
+    }
     if protocol == ImageProtocol::None {
         warnings.push("no inline-image protocol supported; alt text only".into());
     }
-    let (wire_bytes, chunks) = wire_cost(protocol, request.encoded_bytes, w, h);
+    let (wire_bytes, chunks) = if request.encoded_bytes == 0 {
+        (0, 0)
+    } else {
+        wire_cost(protocol, request.encoded_bytes, w, h)
+    };
     if protocol == ImageProtocol::Sixel && request.encoded_bytes > 0 {
         warnings.push("sixel is palette-limited; colours will quantise".into());
     }

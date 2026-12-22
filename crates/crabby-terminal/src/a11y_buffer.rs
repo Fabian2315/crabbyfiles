@@ -50,6 +50,15 @@ pub const MAX_REVIEW_LINE_CHARS: usize = 4_096;
 /// Max characters in one utterance (speech synthesisers choke
 /// on, and users cannot interrupt, megabyte utterances).
 pub const MAX_UTTERANCE_CHARS: usize = 1_024;
+/// Max characters retained across a whole snapshot (proof
+/// 18: the line-count and per-line caps multiplied to
+/// ~400M retained chars).
+pub const MAX_REVIEW_TOTAL_CHARS: usize = 4 * 1024 * 1024;
+/// Max characters examined from one input line while
+/// sanitising / scanning for words (proof 18: an
+/// all-stripped or all-space hostile line was scanned
+/// whole, and sanitize recounted its output per char).
+pub const MAX_EXAMINED_LINE_CHARS: usize = 16_384;
 /// Lines per "page" movement when the caller does not say.
 pub const DEFAULT_PAGE_LINES: usize = 24;
 
@@ -87,11 +96,23 @@ pub struct ReviewPos {
 
 /// Result of a movement: where we landed, whether we moved,
 /// and the utterance to speak.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MoveOutcome {
     pub pos: ReviewPos,
     pub moved: bool,
     pub utterance: String,
+}
+
+// Debug carries position/lengths only: the utterance is
+// screen content (proof 18).
+impl std::fmt::Debug for MoveOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveOutcome")
+            .field("pos", &self.pos)
+            .field("moved", &self.moved)
+            .field("utterance_len", &self.utterance.len())
+            .finish()
+    }
 }
 
 /// Strip controls, bidi overrides/isolates and zero-width
@@ -99,17 +120,24 @@ pub struct MoveOutcome {
 /// truth lives in the grid, speech needs words). Capped.
 pub fn sanitize_line(line: &str) -> String {
     let mut out = String::new();
-    for c in line.chars() {
-        if out.chars().count() >= MAX_REVIEW_LINE_CHARS {
+    let mut out_chars = 0usize;
+    for c in line.chars().take(MAX_EXAMINED_LINE_CHARS) {
+        if out_chars >= MAX_REVIEW_LINE_CHARS {
             break;
         }
         match c {
-            '\t' => out.push(' '),
+            '\t' => {
+                out.push(' ');
+                out_chars += 1;
+            }
             // Shared spoof-format set (proof round 3): the
             // narrow copy kept U+061C, U+206A-206F, tag
             // characters etc., and stripped ZWJ/ZWNJ.
             c if c.is_control() || crate::proof3::is_spoof_format(c) => {}
-            c => out.push(c),
+            c => {
+                out.push(c);
+                out_chars += 1;
+            }
         }
     }
     out
@@ -210,7 +238,9 @@ pub fn word_spans(line: &str) -> Vec<(usize, usize)> {
     const MAX_WORD_SPANS: usize = 8192;
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
-    for (i, c) in line.chars().enumerate() {
+    let mut examined = 0usize;
+    for (i, c) in line.chars().take(MAX_EXAMINED_LINE_CHARS).enumerate() {
+        examined = i + 1;
         if is_word_char(c) {
             if start.is_none() {
                 start = Some(i);
@@ -223,13 +253,13 @@ pub fn word_spans(line: &str) -> Vec<(usize, usize)> {
         }
     }
     if let Some(s) = start {
-        spans.push((s, line.chars().count()));
+        spans.push((s, examined));
     }
     spans
 }
 
 /// The review buffer over a line snapshot.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReviewBuffer {
     lines: Vec<String>,
     /// Absolute id of `lines[0]`.
@@ -242,6 +272,20 @@ pub struct ReviewBuffer {
     /// announces and clears via [`Self::take_eviction_notice`].
     eviction_notice: bool,
     dropped_lines: usize,
+}
+
+// Debug carries counts/position only: stored lines are
+// screen content (proof 18).
+impl std::fmt::Debug for ReviewBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewBuffer")
+            .field("lines", &self.lines.len())
+            .field("first_id", &self.first_id)
+            .field("pos", &self.pos)
+            .field("follow_tail", &self.follow_tail)
+            .field("dropped_lines", &self.dropped_lines)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ReviewBuffer {
@@ -273,18 +317,41 @@ impl ReviewBuffer {
     /// preserving the cursor by absolute id when possible.
     pub fn replace_snapshot(&mut self, lines: Vec<String>, first_id: u64) {
         let total = lines.len();
+        // Lines past the u64 id space have no addressable
+        // id: they were counted but unreachable when
+        // first_id sat near u64::MAX (proof 18). Those drop
+        // from the end; the caps below drop from the head.
+        let id_capacity = usize::try_from(u64::MAX - first_id)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let mut lines = lines;
+        lines.truncate(id_capacity);
+        let addressable = lines.len();
         // Keep the tail, not the head: follow-tail must
         // land on the newest line, and first_id shifts by
-        // the dropped head count (proof 13).
-        let skip = total.saturating_sub(MAX_REVIEW_LINES);
-        let kept: Vec<String> = lines
-            .into_iter()
-            .skip(skip)
-            .map(|l| sanitize_line(&l))
-            .collect();
-        self.dropped_lines = skip;
+        // the dropped head count (proof 13). Collect from
+        // the tail so the aggregate retained-char cap
+        // (proof 18) stops before sanitising shed lines.
+        let mut kept_rev: Vec<String> = Vec::new();
+        let mut kept_chars = 0usize;
+        for line in lines.into_iter().rev() {
+            if kept_rev.len() >= MAX_REVIEW_LINES {
+                break;
+            }
+            let sanitized = sanitize_line(&line);
+            let chars = sanitized.chars().count();
+            if !kept_rev.is_empty() && kept_chars.saturating_add(chars) > MAX_REVIEW_TOTAL_CHARS {
+                break;
+            }
+            kept_chars = kept_chars.saturating_add(chars);
+            kept_rev.push(sanitized);
+        }
+        kept_rev.reverse();
+        let kept = kept_rev;
+        self.dropped_lines = total - kept.len();
+        let head_dropped = addressable - kept.len();
         self.lines = kept;
-        let first_id = first_id.saturating_add(skip as u64);
+        let first_id = first_id.saturating_add(head_dropped as u64);
         self.first_id = first_id;
         if self.lines.is_empty() {
             self.pos = ReviewPos {
@@ -394,12 +461,23 @@ impl ReviewBuffer {
     /// Utterance for a whole line: trimmed, "blank" when empty,
     /// capped with an honest truncation marker.
     pub fn speak_line(&self, line: &str) -> String {
-        let trimmed = line.trim();
+        // Pub entry point over arbitrary program text: it
+        // returned ESC/bidi overrides verbatim and counted
+        // the whole unbounded input (proof 18). Strip
+        // sequences from a bounded prefix, then sanitise
+        // like ingestion does.
+        let mut end = line.len().min(8192);
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stripped = crate::vt::strip_sequences(line[..end].as_bytes());
+        let sanitized = sanitize_line(&stripped);
+        let trimmed = sanitized.trim();
         if trimmed.is_empty() {
             return "blank".to_string();
         }
         let mut out: String = trimmed.chars().take(MAX_UTTERANCE_CHARS).collect();
-        if trimmed.chars().count() > MAX_UTTERANCE_CHARS {
+        if trimmed.chars().take(MAX_UTTERANCE_CHARS + 1).count() > MAX_UTTERANCE_CHARS {
             out.push_str(" … truncated");
         }
         out
@@ -417,12 +495,23 @@ impl ReviewBuffer {
             },
             Unit::Word => match self.word_at_cursor() {
                 Some((s, e)) => {
-                    let word: String = line.chars().skip(s).take(e - s).collect();
-                    if self.verbosity == Verbosity::High && word.chars().any(|c| c.is_uppercase()) {
+                    // A 4096-char word was spoken whole, past
+                    // the utterance cap with no marker
+                    // (proof 18).
+                    let truncated = e - s > MAX_UTTERANCE_CHARS;
+                    let take = (e - s).min(MAX_UTTERANCE_CHARS);
+                    let word: String = line.chars().skip(s).take(take).collect();
+                    let mut out = if self.verbosity == Verbosity::High
+                        && word.chars().any(|c| c.is_uppercase())
+                    {
                         format!("{word}, capitalised")
                     } else {
                         word
+                    };
+                    if truncated {
+                        out.push_str(" … truncated");
                     }
+                    out
                 }
                 None => match self.char_at(self.pos.col) {
                     Some(c) => self.speak_char(c),
@@ -458,6 +547,7 @@ impl ReviewBuffer {
         };
         let mut parts: Vec<String> = Vec::new();
         for c in line.chars().skip(s).take(e - s).take(64) {
+            // (cap signalled below; proof 18)
             let name = phonetic(c)
                 .map(|p| p.to_string())
                 .or_else(|| punctuation_name(c).map(|p| p.to_string()))
@@ -469,6 +559,9 @@ impl ReviewBuffer {
             } else {
                 parts.push(name);
             }
+        }
+        if e - s > 64 {
+            parts.push("truncated".to_string());
         }
         parts.join(", ")
     }
@@ -536,10 +629,9 @@ impl ReviewBuffer {
         // Scan line by line for the next word start (forward)
         // or previous word start (backward).
         loop {
-            let Some(line) = self.current_line().map(|l| l.to_string()) else {
+            let Some(spans) = self.current_line().map(word_spans) else {
                 return false;
             };
-            let spans = word_spans(&line);
             if forward {
                 if let Some(&(s, _)) = spans.iter().find(|&&(s, _)| s > self.pos.col) {
                     self.pos.col = s;
@@ -551,8 +643,12 @@ impl ReviewBuffer {
                 self.pos.col = 0;
                 // Re-check this line from col 0: a word starting
                 // at 0 is > -1 but not > 0, handle explicitly.
-                let line2 = self.current_line().unwrap_or("").to_string();
-                if let Some(&(s, _)) = word_spans(&line2).first() {
+                if let Some(&(s, _)) = self
+                    .current_line()
+                    .map(word_spans)
+                    .as_deref()
+                    .and_then(|s| s.first())
+                {
                     self.pos.col = s;
                     return true;
                 }
@@ -564,9 +660,13 @@ impl ReviewBuffer {
                 if !self.step_line(false, 1) {
                     return false;
                 }
-                let line2 = self.current_line().unwrap_or("").to_string();
-                self.pos.col = line2.chars().count();
-                if let Some(&(s, _)) = word_spans(&line2).last() {
+                self.pos.col = self.current_line().map(|l| l.chars().count()).unwrap_or(0);
+                if let Some(&(s, _)) = self
+                    .current_line()
+                    .map(word_spans)
+                    .as_deref()
+                    .and_then(|s| s.last())
+                {
                     self.pos.col = s;
                     return true;
                 }

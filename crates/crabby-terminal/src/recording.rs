@@ -127,10 +127,7 @@ impl std::fmt::Debug for CastHeader {
             .field("timestamp", &self.timestamp)
             .field("title_len", &self.title.len())
             .field("command_len", &self.command.len())
-            .field(
-                "env_keys",
-                &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            )
+            .field("env_entries", &self.env.len().min(1024))
             .finish()
     }
 }
@@ -149,7 +146,10 @@ impl CastHeader {
 }
 
 fn sanitize_header(text: &str) -> String {
+    // Examined bound: an all-stripped hostile field was
+    // scanned whole (proof 18).
     text.chars()
+        .take(8192)
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_HEADER_CHARS)
         .collect()
@@ -264,6 +264,9 @@ impl Recorder {
         header.title = sanitize_header(&header.title);
         header.command = sanitize_header(&header.command);
         let mut env: Vec<(String, String)> = Vec::new();
+        // Examine a bounded prefix: a forged env vec was
+        // drained and scanned whole (proof 18).
+        header.env.truncate(64);
         for (key, value) in header.env.drain(..) {
             let key = sanitize_header(&key);
             if key.is_empty()
@@ -360,9 +363,12 @@ impl Recorder {
             Some(start) => combined.split_at(start),
             None => (combined.as_str(), ""),
         };
-        if tail.len() > 1024 * 1024 {
+        if tail.len() > 8192 {
             // A string that never terminates cannot be held
-            // forever; stop recording rather than leak or grow.
+            // forever; stop recording rather than leak or
+            // grow. The cap also bounds the per-chunk rescan
+            // of the held tail, which was quadratic in the
+            // tail length at 1 MiB (proof 18).
             self.truncated = true;
             self.dropped_events = self.dropped_events.saturating_add(1);
             return false;
@@ -400,21 +406,41 @@ impl Recorder {
 
     /// Record a resize as asciicast `r` data (`"colsxrows"`).
     pub fn record_resize(&mut self, now_ms: u64, cols: u32, rows: u32) -> bool {
-        let cols = cols.clamp(1, 1000);
-        let rows = rows.clamp(1, 1000);
+        // Refuse out-of-domain geometry instead of clamping
+        // it into a different size (proof 18).
+        if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
+            return false;
+        }
         self.push(now_ms, EventKind::Resize, format!("{cols}x{rows}"))
     }
 
     /// Record a named marker (asciicast `m`), e.g. a command
     /// boundary from shell integration.
     pub fn record_marker(&mut self, now_ms: u64, label: &str) -> bool {
-        self.push(now_ms, EventKind::Marker, sanitize_header(label))
+        let label = sanitize_header(label);
+        if label.is_empty() {
+            return false;
+        }
+        self.push(now_ms, EventKind::Marker, label)
     }
 
-    /// Serialize as asciicast v2 (JSON lines).
+    /// Serialize as asciicast v2 (JSON lines). Truncation,
+    /// dropped events and a held unterminated tail are
+    /// signalled in the header instead of vanishing from
+    /// the export (proof 18).
     pub fn export_asciicast(&self) -> String {
         let mut out = String::new();
-        out.push_str(&header_json(&self.header));
+        let mut header = header_json(&self.header);
+        if self.truncated || self.dropped_events > 0 || !self.pending_output.is_empty() {
+            header.pop(); // closing brace
+            header.push_str(&format!(
+                ",\"crabby_truncated\":{},\"crabby_dropped_events\":{},\"crabby_pending_bytes\":{}}}",
+                self.truncated,
+                self.dropped_events,
+                self.pending_output.len()
+            ));
+        }
+        out.push_str(&header);
         out.push('\n');
         for event in &self.events {
             out.push_str(&event_json(event));
@@ -424,7 +450,11 @@ impl Recorder {
     }
 
     pub fn summary(&self) -> CastSummary {
-        summarize(&self.events)
+        let mut summary = summarize(&self.events);
+        summary.truncated = self.truncated;
+        summary.dropped_events = self.dropped_events;
+        summary.pending_bytes = self.pending_output.len();
+        summary
     }
 }
 
@@ -502,12 +532,18 @@ pub struct CastSummary {
     pub output_bytes: usize,
     /// Longest gap between consecutive events (idle time).
     pub longest_idle_ms: u64,
+    /// Recording stopped at a cap (Recorder summaries only;
+    /// `summarize` over bare events cannot know).
+    pub truncated: bool,
+    pub dropped_events: usize,
+    /// Unterminated output tail held, not yet recorded.
+    pub pending_bytes: usize,
 }
 
 pub fn summarize(events: &[CastEvent]) -> CastSummary {
     let mut s = CastSummary::default();
     let mut prev: Option<u64> = None;
-    for e in events {
+    for e in events.iter().take(MAX_EVENTS) {
         s.duration_ms = s.duration_ms.max(e.time_ms);
         if let Some(p) = prev {
             s.longest_idle_ms = s.longest_idle_ms.max(e.time_ms.saturating_sub(p));
@@ -530,9 +566,12 @@ pub fn summarize(events: &[CastEvent]) -> CastSummary {
 /// most `max_idle_ms` (asciinema's `--idle-time-limit`).
 /// Event order and data are unchanged; times only move earlier.
 pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
+    // Bounded: a forged event slice was cloned whole.
+    let events = &events[..events.len().min(MAX_EVENTS)];
     let mut out = Vec::with_capacity(events.len());
     let mut shift: u64 = 0;
     let mut prev_original: Option<u64> = None;
+    let mut prev_out: u64 = 0;
     for e in events {
         if let Some(prev) = prev_original {
             let gap = e.time_ms.saturating_sub(prev);
@@ -541,8 +580,12 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
             }
         }
         prev_original = Some(e.time_ms);
+        // Non-monotonic input must not produce a timeline
+        // that runs backwards (proof 18).
+        let time_ms = e.time_ms.saturating_sub(shift).max(prev_out);
+        prev_out = time_ms;
         out.push(CastEvent {
-            time_ms: e.time_ms.saturating_sub(shift),
+            time_ms,
             kind: e.kind,
             data: e.data.clone(),
         });

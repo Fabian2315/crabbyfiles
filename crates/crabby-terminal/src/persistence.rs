@@ -298,6 +298,43 @@ impl SessionState {
                 self.tabs.len()
             ));
         }
+        // serialize() clamps/resets/empties the rest of the
+        // state silently: an out-of-range active index, a
+        // non-finite or out-of-domain font size, an
+        // out-of-domain split ratio, and an over-cap cwd
+        // (written empty = a different directory) all saved
+        // as Ok with different values than the caller held
+        // (proof 18). Refuse, leaving the prior file alone.
+        if self.active >= self.tabs.len() {
+            return Err("refusing to save: active tab out of range".to_string());
+        }
+        if !self.font_size.is_finite() || !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)
+        {
+            return Err("refusing to save: font size out of range".to_string());
+        }
+        let check_tab = |tab: &TabState| -> Result<(), String> {
+            if tab.cwd.as_os_str().len() > MAX_CWD_BYTES
+                || (!tab.cwd.as_os_str().is_empty() && escape_cwd(&tab.cwd).is_empty())
+            {
+                return Err("refusing to save: cwd over the session cap".to_string());
+            }
+            if tab.custom_title && sanitize_title(&tab.title).trim().is_empty() {
+                return Err("refusing to save: custom title is empty".to_string());
+            }
+            Ok(())
+        };
+        for tab in &self.tabs {
+            check_tab(tab)?;
+        }
+        if let Some(split) = &self.split {
+            if !split.layout.ratio.is_finite()
+                || !(crate::panes::MIN_RATIO..=crate::panes::MAX_RATIO)
+                    .contains(&split.layout.ratio)
+            {
+                return Err("refusing to save: split ratio out of range".to_string());
+            }
+            check_tab(&split.secondary)?;
+        }
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -536,11 +573,20 @@ impl SessionState {
                     if state.tabs.len() >= MAX_TABS {
                         continue;
                     }
-                    if let Some(kind) = parse_profile_key(profile) {
+                    // Non-canonical escapes (unknown `\q`,
+                    // `\x41` for 'A', a raw ESC in the cwd)
+                    // are spellings the writer never emits:
+                    // the record is malformed, not a second
+                    // spelling of the same value (proof 18).
+                    if let (Some(kind), Some(cwd), Some(title)) = (
+                        parse_profile_key(profile),
+                        parse_cwd(cwd),
+                        parse_title(title),
+                    ) {
                         state.tabs.push(TabState {
                             profile: kind,
-                            cwd: parse_cwd(cwd),
-                            title: sanitize_title(&unescape(title)),
+                            cwd,
+                            title,
                             custom_title: false,
                         });
                     }
@@ -549,7 +595,9 @@ impl SessionState {
                     // Empty titles and out-of-range indices do
                     // not claim a slot/cap entry: they blocked
                     // the real title after them (proof 9).
-                    let title = sanitize_title(&unescape(title));
+                    let Some(title) = parse_title(title) else {
+                        continue;
+                    };
                     if custom_titles.len() < MAX_TABS
                         && canonical_decimal(index)
                         && !title.trim().is_empty()
@@ -562,7 +610,9 @@ impl SessionState {
                     }
                 }
                 ["split-custom-title", title] => {
-                    let title = sanitize_title(&unescape(title));
+                    let Some(title) = parse_title(title) else {
+                        continue;
+                    };
                     if split_custom_title.is_none() && !title.trim().is_empty() {
                         split_custom_title = Some(title);
                     }
@@ -585,11 +635,20 @@ impl SessionState {
                         "secondary" => Some(PaneFocus::Secondary),
                         _ => None,
                     };
-                    if let (Some(orientation), Some(focus), Some(kind), Ok(milli)) = (
+                    if let (
+                        Some(orientation),
+                        Some(focus),
+                        Some(kind),
+                        Ok(milli),
+                        Some(cwd),
+                        Some(title),
+                    ) = (
                         orientation,
                         focus,
                         parse_profile_key(profile),
                         parse_canonical_i32(ratio),
+                        parse_cwd(cwd),
+                        parse_title(title),
                     ) {
                         let mut layout = SplitLayout::new(orientation);
                         layout.ratio = (milli as f32 / 1000.0)
@@ -599,8 +658,8 @@ impl SessionState {
                             layout,
                             secondary: TabState {
                                 profile: kind,
-                                cwd: parse_cwd(cwd),
-                                title: sanitize_title(&unescape(title)),
+                                cwd,
+                                title,
                                 custom_title: false,
                             },
                         });
@@ -749,7 +808,14 @@ fn parse_points(s: &str) -> Option<f32> {
         return None;
     }
     if let Some(frac) = frac {
-        if frac.is_empty() || frac.len() > 2 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        // No trailing zero: format_points emits `13.5`, so
+        // `13.50`/`13.00` are not writer spellings and must
+        // not claim the singleton slot (proof 18).
+        if frac.is_empty()
+            || frac.len() > 2
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || frac.ends_with('0')
+        {
             return None;
         }
     }
@@ -763,7 +829,12 @@ fn escape(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn unescape(s: &str) -> String {
+/// Inverse of [`escape`], exactly: an unknown escape or a
+/// trailing backslash is a spelling the writer never emits
+/// (`\q` parsed to the same value as the writer's `\\q`),
+/// so the field is malformed (proof 18). Raw control
+/// characters still sanitise away in titles, as before.
+fn unescape(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -773,17 +844,22 @@ fn unescape(s: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// A title field as the writer emits it: bounded escaped
+/// length, canonical escapes, sanitised value.
+fn parse_title(field: &str) -> Option<String> {
+    if field.len() > 4096 {
+        return None;
+    }
+    Some(sanitize_title(&unescape(field)?))
 }
 
 /// Titles are untrusted OSC output. Control characters (ESC
@@ -899,31 +975,33 @@ fn escape_cwd_str(s: &str) -> String {
 /// Inverse of [`escape_cwd`]. An over-cap field becomes the
 /// empty path (repaired to the fallback on restore), never a
 /// truncated directory.
-fn parse_cwd(field: &str) -> PathBuf {
-    let bytes = unescape_bytes(field);
+fn parse_cwd(field: &str) -> Option<PathBuf> {
+    let bytes = unescape_bytes(field)?;
     // A NUL can never appear in a real path: a crafted field
     // carrying one becomes the empty (repair-to-fallback)
     // path, not a NUL-bearing path no spawn can chdir to.
     if bytes.len() > MAX_CWD_BYTES || bytes.contains(&0) {
-        return PathBuf::new();
+        return Some(PathBuf::new());
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+        Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
     }
 }
 
 /// Byte-level inverse of the field escaping, including the
 /// `\xNN` form [`escape_cwd`] emits for non-UTF-8 Unix paths.
 /// A literal backslash-x in a real path was written `\\x`, so
-/// the two never collide. Unknown escapes keep both bytes,
-/// matching `unescape`.
-fn unescape_bytes(s: &str) -> Vec<u8> {
+/// the two never collide. Unknown escapes, `\xNN` for a
+/// printable ASCII byte (`\x41` = 'A'), and raw control/spoof
+/// characters are spellings the writer never emits: the
+/// field is malformed (proof 18).
+fn unescape_bytes(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -950,30 +1028,41 @@ fn unescape_bytes(s: &str) -> Vec<u8> {
                     let hex = |b: u8| -> Option<u8> {
                         match b {
                             b'0'..=b'9' => Some(b - b'0'),
+                            // Lowercase only: the writer's
+                            // spelling.
                             b'a'..=b'f' => Some(b - b'a' + 10),
-                            b'A'..=b'F' => Some(b - b'A' + 10),
                             _ => None,
                         }
                     };
-                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 2]), hex(bytes[i + 3])) {
-                        out.push(hi * 16 + lo);
-                        i += 4;
-                    } else {
-                        out.push(bytes[i]);
-                        i += 1;
+                    match (hex(bytes[i + 2]), hex(bytes[i + 3])) {
+                        (Some(hi), Some(lo)) => {
+                            let byte = hi * 16 + lo;
+                            // Only control / non-ASCII bytes
+                            // are byte-escaped by the writer.
+                            if (0x20..0x7f).contains(&byte) {
+                                return None;
+                            }
+                            out.push(byte);
+                            i += 4;
+                        }
+                        _ => return None,
                     }
                 }
-                _ => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
+                _ => return None,
             }
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
-    out
+    // Raw control/spoof characters never appear in a
+    // written field (they are byte-escaped).
+    if s.chars()
+        .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+    {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

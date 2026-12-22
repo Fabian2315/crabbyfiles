@@ -95,18 +95,16 @@ impl PlaybackPolicy {
             replay_input: self.replay_input,
         }
     }
-    /// Map a recording-time delta to playback-time delta.
-    fn scale(&self, delta_ms: u64) -> u64 {
-        let capped = if self.idle_cap_ms > 0 {
+    /// Idle-capped delta, before speed scaling. Scaling
+    /// accumulates remainders in `build`: dividing each
+    /// delta independently collapsed 10s of 1ms events at
+    /// 2x to a 0ms playback (proof 18).
+    fn capped_delta(&self, delta_ms: u64) -> u64 {
+        if self.idle_cap_ms > 0 {
             delta_ms.min(self.idle_cap_ms)
         } else {
             delta_ms
-        };
-        // capped * 100 / speed, saturating.
-        capped
-            .saturating_mul(100)
-            .checked_div(self.speed_x100 as u64)
-            .unwrap_or(capped)
+        }
     }
 }
 
@@ -188,6 +186,12 @@ pub struct PlaybackPlan {
     /// Playback time per event (parallel to events).
     playback_times: Vec<u64>,
     keyframes: Vec<usize>,
+    /// Geometry in effect after each event (prefix table
+    /// for O(log n) seek, proof 18).
+    geometry_prefix: Vec<(Option<u32>, Option<u32>)>,
+    /// `skipped_prefix[i]` = non-replayable events in
+    /// `[0, i)`.
+    skipped_prefix: Vec<usize>,
     chapters: Vec<Chapter>,
     policy: PlaybackPolicy,
     pub audit: SafetyAudit,
@@ -323,15 +327,19 @@ impl PlaybackPlan {
         // out-of-order input is counted above, not trusted.
         kept.sort_by_key(|e| e.time_ms);
 
-        // Playback times via idle-cap + speed on deltas.
+        // Playback times via idle-cap + speed on deltas,
+        // remainders accumulated (proof 18).
         let mut playback_times = Vec::with_capacity(kept.len());
-        let mut playback = 0u64;
+        let mut scaled_total: u128 = 0;
         let mut prev = kept.first().map(|e| e.time_ms).unwrap_or(0);
         for (i, e) in kept.iter().enumerate() {
             if i > 0 {
-                playback = playback.saturating_add(policy.scale(e.time_ms.saturating_sub(prev)));
+                scaled_total +=
+                    u128::from(policy.capped_delta(e.time_ms.saturating_sub(prev))) * 100;
             }
             prev = e.time_ms;
+            let playback = (scaled_total / u128::from(policy.speed_x100.max(1)))
+                .min(u128::from(u64::MAX)) as u64;
             playback_times.push(playback);
         }
 
@@ -375,11 +383,29 @@ impl PlaybackPlan {
             .iter()
             .map(|e| replayable_event(e, policy.replay_input))
             .collect();
+        let mut geometry_prefix = Vec::with_capacity(kept.len());
+        let mut geometry = (None, None);
+        for e in &kept {
+            if e.kind == EventKind::Resize {
+                if let Some((c, r)) = parse_resize(&e.data) {
+                    geometry = (Some(c), Some(r));
+                }
+            }
+            geometry_prefix.push(geometry);
+        }
+        let mut skipped_prefix = Vec::with_capacity(kept.len() + 1);
+        skipped_prefix.push(0usize);
+        for ok in &replayable {
+            let next = skipped_prefix.last().copied().unwrap_or(0) + usize::from(!ok);
+            skipped_prefix.push(next);
+        }
         Self {
             events: kept,
             replayable,
             playback_times,
             keyframes,
+            geometry_prefix,
+            skipped_prefix,
             chapters,
             policy,
             audit,
@@ -437,28 +463,18 @@ impl PlaybackPlan {
     /// [`SeekPlan::from_keyframe`] for why that is not by
     /// itself a clean-state start.
     pub fn seek(&self, target_ms: u64) -> SeekPlan {
+        // Binary searches + build-time prefix tables: seek
+        // was O(events) per call, so scrubbing was quadratic
+        // (proof 18).
         let to_event = self.events.partition_point(|e| e.time_ms <= target_ms);
-        let from_event = self
-            .keyframes
-            .iter()
-            .copied()
-            .filter(|&k| k < to_event || (k == 0 && to_event > 0))
-            .last()
-            .unwrap_or(0);
-        let mut cols = None;
-        let mut rows = None;
-        for e in &self.events[..to_event] {
-            if e.kind == EventKind::Resize {
-                if let Some((c, r)) = parse_resize(&e.data) {
-                    cols = Some(c);
-                    rows = Some(r);
-                }
-            }
-        }
-        let from_event = from_event.min(to_event);
-        let skipped_events = (from_event..to_event)
-            .filter(|&i| !self.replayable(i))
-            .count();
+        let kf = self.keyframes.partition_point(|&k| k < to_event);
+        let from_event = if kf > 0 { self.keyframes[kf - 1] } else { 0 }.min(to_event);
+        let (cols, rows) = if to_event > 0 {
+            self.geometry_prefix[to_event - 1]
+        } else {
+            (None, None)
+        };
+        let skipped_events = self.skipped_prefix[to_event] - self.skipped_prefix[from_event];
         SeekPlan {
             from_event,
             to_event,
@@ -466,7 +482,7 @@ impl PlaybackPlan {
             cols,
             rows,
             playback_ms: self.to_playback_ms(target_ms),
-            from_keyframe: self.keyframes.contains(&from_event) && to_event > 0,
+            from_keyframe: to_event > 0 && self.keyframes.binary_search(&from_event).is_ok(),
         }
     }
 
@@ -535,13 +551,12 @@ impl PlaybackPlan {
 
     /// Next/previous chapter relative to a recording time.
     pub fn chapter_at(&self, recording_ms: u64) -> Option<&Chapter> {
-        self.chapters
-            .iter()
-            .rev()
-            .find(|c| c.time_ms <= recording_ms)
+        let idx = self.chapters.partition_point(|c| c.time_ms <= recording_ms);
+        idx.checked_sub(1).map(|i| &self.chapters[i])
     }
     pub fn next_chapter(&self, recording_ms: u64) -> Option<&Chapter> {
-        self.chapters.iter().find(|c| c.time_ms > recording_ms)
+        let idx = self.chapters.partition_point(|c| c.time_ms <= recording_ms);
+        self.chapters.get(idx)
     }
 }
 

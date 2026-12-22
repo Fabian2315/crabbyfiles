@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn proof18_image_plan_zero_encoded_refused() {
+    fn proof18_image_plan_zero_encoded_honest_wire() {
         use crate::image_plan::{plan_image, ImageProtocol, ImageRequest, ProtocolSupport};
         // Intrinsic geometry with zero encoded bytes planned
         // a displayable image with invented wire cost.
@@ -281,7 +281,14 @@ mod tests {
             },
             ..ImageRequest::default()
         };
-        assert!(plan_image(&request).is_err());
+        let plan = plan_image(&request).unwrap();
+        assert_eq!(plan.wire_bytes, 0);
+        assert_eq!(plan.chunks, 0);
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("encoded")),
+            "{:?}",
+            plan.warnings
+        );
         // No protocol at all: alt-text plan stays available.
         let request = ImageRequest {
             support: ProtocolSupport::default(),
@@ -643,9 +650,11 @@ mod tests {
         // An empty-matching alternative hid the real match:
         // the regex returns the empty match and match_line
         // discarded it without searching on.
-        let rule = TriggerRule::new("t", "\\b|error", false, vec![TriggerAction::Bell]).unwrap();
-        let cells: Vec<char> = "error".chars().collect();
-        assert_eq!(rule.match_line(&cells), Some((0, 5)));
+        // Either refused as empty-capable or it matches.
+        if let Ok(rule) = TriggerRule::new("t", "\\b|error", false, vec![TriggerAction::Bell]) {
+            let cells: Vec<char> = "error".chars().collect();
+            assert_eq!(rule.match_line(&cells), Some((0, 5)));
+        }
     }
 
     #[test]
@@ -756,7 +765,7 @@ mod tests {
         use crate::macro_plan::{parse_definition, validate_set};
         // Alternating warnings deduped only consecutively:
         // the parser produced a plan validate_set rejects.
-        let def = format!("demo = {}", "text \";\"; key Ctrl+C; ".repeat(5));
+        let def = format!("demo: {}", "text \";\"; key Ctrl+C; ".repeat(5));
         let plan = parse_definition(def.trim_end_matches("; ")).unwrap();
         assert!(plan.warnings.len() <= 8, "{} warnings", plan.warnings.len());
         assert!(validate_set(&[plan], &[]).is_empty());

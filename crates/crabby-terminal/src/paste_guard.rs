@@ -905,9 +905,12 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 .filter(|t| t.starts_with('-') && !t.starts_with("--"))
                 .flat_map(|t| t[1..].chars())
                 .collect();
-            let long = toks.iter().any(|t| t == "--recursive" || t == "--force");
-            let recursive = flags.contains('r') || flags.contains('R') || long;
-            let force = flags.contains('f') || long;
+            // Each long flag counts for itself only: one
+            // `--force` counted as recursive+force (proof 18).
+            let recursive = flags.contains('r')
+                || flags.contains('R')
+                || toks.iter().any(|t| t == "--recursive");
+            let force = flags.contains('f') || toks.iter().any(|t| t == "--force");
             let rootish = toks
                 .iter()
                 .any(|t| matches!(t.as_str(), "/" | "~" | "~/" | "*" | "/*" | "$home"));
@@ -915,11 +918,32 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 push(PasteRisk::Danger, FindingKind::RecursiveDelete, Some(idx));
             }
         }
+        // Redirect spellings without a space (`>/dev/sda`,
+        // `2>/dev/vda`) and device families past
+        // sd/nvme/disk were missed (proof 18).
+        let device_target = |t: &str| {
+            let path = t
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches('>')
+                .trim_start_matches("of=");
+            [
+                "/dev/sd",
+                "/dev/nvme",
+                "/dev/disk",
+                "/dev/vd",
+                "/dev/xvd",
+                "/dev/mmcblk",
+                "/dev/loop",
+                "/dev/mapper/",
+                "/dev/dm-",
+                "/dev/hd",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        };
         if toks.iter().any(|t| {
             t.starts_with("of=/dev/")
-                || (t.starts_with("/dev/sd") && lower.contains('>'))
-                || (t.starts_with("/dev/nvme") && lower.contains('>'))
-                || (t.starts_with("/dev/disk") && lower.contains('>'))
+                || (device_target(t) && (lower.contains('>') || t.starts_with("of=")))
         }) || (cmds.iter().any(|c| c == "mkfs" || c.starts_with("mkfs."))
             && lower.contains("/dev/"))
         {

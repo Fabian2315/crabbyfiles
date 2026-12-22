@@ -564,7 +564,17 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
     if submits_command {
         warnings.push("macro submits a command (newline/Enter); confirmation is advised".into());
     }
-    warnings.dedup();
+    // Global dedup + cap: alternating warnings survived
+    // consecutive dedup and the parser produced plans its
+    // own validate_set rejects for >8 warnings (proof 18).
+    let mut unique: Vec<String> = Vec::new();
+    for warning in warnings {
+        if !unique.contains(&warning) {
+            unique.push(warning);
+        }
+    }
+    unique.truncate(8);
+    let warnings = unique;
     Ok(MacroPlan {
         name: name.to_string(),
         trigger,

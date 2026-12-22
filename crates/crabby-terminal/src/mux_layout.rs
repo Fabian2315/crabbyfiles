@@ -629,10 +629,24 @@ pub fn relayout(node: &mut Node, rect: Rect) -> Result<(), String> {
     // relaid out into a plausible layout; refuse the
     // shape the parser would reject (proof16 supplement).
     validate_tiling(node)?;
-    if rect.w == 0 || rect.h == 0 || rect.w > MAX_CELLS || rect.h > MAX_CELLS {
+    // Origin is part of the parser domain too: a target at
+    // x=60000 produced a tree validate_tiling itself
+    // rejects, reported Ok (proof 18).
+    if rect.w == 0
+        || rect.h == 0
+        || rect.w > MAX_CELLS
+        || rect.h > MAX_CELLS
+        || rect.x > MAX_CELLS
+        || rect.y > MAX_CELLS
+    {
         return Err("layout area out of range".into());
     }
-    relayout_inner(node, rect)
+    // Atomic: a failed relayout left the tree half-moved.
+    let mut next = node.clone();
+    relayout_inner(&mut next, rect)?;
+    validate_tiling(&next)?;
+    *node = next;
+    Ok(())
 }
 
 fn relayout_inner(node: &mut Node, rect: Rect) -> Result<(), String> {
@@ -749,6 +763,32 @@ pub fn preset_layout(
     }
     if area.w < MIN_PANE_CELLS || area.h < MIN_PANE_CELLS {
         return Err("area smaller than one minimum pane".into());
+    }
+    // Area past the parser's cell/coordinate domain planned
+    // a layout no parser would accept back (proof 18).
+    if area.w > MAX_CELLS || area.h > MAX_CELLS || area.x > MAX_CELLS || area.y > MAX_CELLS {
+        return Err("layout area out of range".into());
+    }
+    // main_cells is honoured exactly or refused: past the
+    // axis it silently became "almost everything", and on
+    // non-main presets it was silently ignored (proof 18).
+    let main_axis = match preset {
+        Preset::MainHorizontal => Some(area.h),
+        Preset::MainVertical => Some(area.w),
+        _ => None,
+    };
+    match main_axis {
+        Some(axis) if main_cells != 0 => {
+            if main_cells < MIN_PANE_CELLS
+                || u32::from(main_cells) + 1 + u32::from(MIN_PANE_CELLS) > u32::from(axis)
+            {
+                return Err("main pane size out of range for the area".into());
+            }
+        }
+        None if main_cells != 0 => {
+            return Err("main_cells only applies to main-* presets".into());
+        }
+        _ => {}
     }
     let n = ids.len();
     let tree = if n == 1 {
@@ -883,10 +923,29 @@ pub fn split_pane(
         return Err("split percent must be 5..=95".into());
     }
     let area = root.rect();
-    if !split_in(root, target, dir, new_id, percent, None) {
+    // Atomic, and minimum-size honest (proof 18): splitting
+    // a 3-cell pane minted 1-cell panes as Ok, and a failed
+    // relayout left the split half-applied.
+    let mut next = root.clone();
+    if !split_in(&mut next, target, dir, new_id, percent, None) {
         return Err(format!("no pane {target}"));
     }
-    relayout_inner(root, area)
+    relayout_inner(&mut next, area)?;
+    validate_tiling(&next)?;
+    for id in [target, new_id] {
+        let r = next.find(id).ok_or("split lost a pane")?;
+        let axis = match dir {
+            Dir::Horizontal => r.w,
+            Dir::Vertical => r.h,
+        };
+        if axis < MIN_PANE_CELLS {
+            return Err(format!(
+                "split leaves pane {id} at {axis} cells (minimum {MIN_PANE_CELLS})"
+            ));
+        }
+    }
+    *root = next;
+    Ok(())
 }
 
 fn split_in(
@@ -1019,9 +1078,13 @@ pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
             *node = child;
         }
     }
-    remove(root, target);
-    collapse(root);
-    relayout_inner(root, area)
+    let mut next = root.clone();
+    remove(&mut next, target);
+    collapse(&mut next);
+    relayout_inner(&mut next, area)?;
+    validate_tiling(&next)?;
+    *root = next;
+    Ok(())
 }
 
 /// Swap two panes' positions (ids move, geometry stays).
@@ -1158,10 +1221,14 @@ pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> R
         return Err(format!("no pane {target}"));
     }
     let area = root.rect();
-    if !resize_in(root, target, dir, delta) {
+    let mut next = root.clone();
+    if !resize_in(&mut next, target, dir, delta) {
         return Err("no border to move in that direction".into());
     }
-    relayout_inner(root, area)
+    relayout_inner(&mut next, area)?;
+    validate_tiling(&next)?;
+    *root = next;
+    Ok(())
 }
 
 fn resize_in(node: &mut Node, target: u32, dir: FocusDir, delta: i32) -> bool {

@@ -256,7 +256,7 @@ pub fn parse_style(spec: &str) -> Result<Style, String> {
     // errors never echo the hostile token.
     let mut style = Style::default();
     let mut seen: Vec<&'static str> = Vec::new();
-    let mut mark = |seen: &mut Vec<&'static str>, name: &'static str| -> Result<(), String> {
+    let mark = |seen: &mut Vec<&'static str>, name: &'static str| -> Result<(), String> {
         if seen.contains(&name) {
             return Err(format!("duplicate style token '{name}'"));
         }
@@ -634,6 +634,7 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
 fn sanitize(field: &str) -> String {
     field
         .chars()
+        .take(8192)
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_FIELD_CHARS)
         .collect()
@@ -1037,9 +1038,18 @@ pub fn decode_ps1(
     ctx: &PromptContext,
     options: &RenderOptions,
 ) -> (String, Vec<String>) {
+    // Bounded input, output and notes (proof 18: all three
+    // grew with a hostile PS1, and a note echoed the
+    // unknown escape char raw, ESC included).
+    const MAX_PS1_CHARS: usize = 4096;
+    const MAX_NOTES: usize = 16;
     let mut out = String::new();
     let mut notes = Vec::new();
-    let mut chars = ps1.chars();
+    let mut chars = ps1.chars().take(MAX_PS1_CHARS).peekable();
+    let truncated_input = ps1.chars().take(MAX_PS1_CHARS + 1).count() > MAX_PS1_CHARS;
+    if truncated_input {
+        notes.push("PS1 truncated at the examined bound".to_string());
+    }
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
@@ -1065,7 +1075,14 @@ pub fn decode_ps1(
             Some('\\') => out.push('\\'),
             Some('[') | Some(']') => {}
             Some(other) => {
-                notes.push(format!("unknown PS1 escape \\{other} left literal"));
+                if notes.len() < MAX_NOTES
+                    && !other.is_control()
+                    && !crate::proof3::is_spoof_format(other)
+                {
+                    notes.push(format!("unknown PS1 escape \\{other} left literal"));
+                } else if notes.len() < MAX_NOTES {
+                    notes.push("unknown PS1 escape left literal".to_string());
+                }
                 out.push('\\');
                 out.push(other);
             }

@@ -630,6 +630,13 @@ impl ImeSession {
                     self.preedit = None;
                     self.candidates = None;
                 } else {
+                    // A new composition invalidates candidates
+                    // from the previous one: plan_commit
+                    // preferred the stale candidate over the
+                    // actual preedit (proof 18).
+                    if self.preedit.as_ref().map(|old| &old.text) != Some(&p.text) {
+                        self.candidates = None;
+                    }
                     self.preedit = Some(p);
                 }
                 Ok(())
@@ -648,6 +655,13 @@ impl ImeSession {
         page_size: usize,
         labels: LabelStyle,
     ) -> Result<(), ImeError> {
+        // Candidates belong to a composition: accepting them
+        // with none let them commit into the next one
+        // (proof 18).
+        if !self.is_composing() {
+            self.refused_updates = self.refused_updates.saturating_add(1);
+            return Err(ImeError::NoComposition);
+        }
         match CandidateList::validate(items, selected, page_size, labels) {
             Ok(list) => {
                 self.candidates = if list.items.is_empty() {

@@ -69,7 +69,7 @@ pub enum AnnounceCategory {
     General,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Announcement {
     pub text: String,
     pub politeness: Politeness,
@@ -77,6 +77,32 @@ pub struct Announcement {
     pub created_ms: u64,
     /// How many identical events this one stands for (>= 1).
     pub repeat_count: u32,
+}
+
+// Debug carries lengths/counts only: announcement text is
+// program/user content (proof 18).
+impl std::fmt::Debug for Announcement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Announcement")
+            .field("text_len", &self.text.len())
+            .field("politeness", &self.politeness)
+            .field("category", &self.category)
+            .field("created_ms", &self.created_ms)
+            .field("repeat_count", &self.repeat_count)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Announcer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Announcer")
+            .field("queued", &self.queue.len())
+            .field("spoken", &self.spoken)
+            .field("coalesced", &self.coalesced)
+            .field("dropped", &self.dropped)
+            .field("expired", &self.expired)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Announcement {
@@ -125,7 +151,7 @@ pub struct AnnouncerSummary {
     pub expired: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Announcer {
     queue: VecDeque<Announcement>,
     last_polite_spoken_ms: Option<u64>,
