@@ -12,12 +12,15 @@
 //!   catalog (`crate::installed_apps`) and launched by the host.
 //! - Calculator is fully real (own evaluator, copy works).
 //! - Clipboard reads the real Crabby Clipboard store when
-//!   one is supplied (`--clipboard-store`); without it, it is
-//!   honestly not wired. Demo/injected entries are labelled
-//!   as such. Sensitive-looking entries are excluded at the
+//!   one is supplied (`--clipboard-store`), refreshing when
+//!   the store file changes; without it, it is honestly
+//!   not wired. Demo/injected entries are labelled as
+//!   such. Sensitive-looking entries are excluded at the
 //!   provider boundary and never become search items.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::calc;
 use crate::model::{
@@ -665,13 +668,14 @@ pub fn conversion_item_from_id(id: &str) -> Option<SearchItem> {
 
 // ---------- clipboard (real store / demo / injected) ----------
 
-/// One non-sensitive clipboard entry, snapshotted once at
-/// provider construction. Sensitive entries never enter the
-/// snapshot, so no `SearchItem` field (title, subtitle,
-/// keywords, preview, action, id) can carry a secret, and a
-/// query equal to a secret substring matches nothing: there
-/// is no match oracle. Deliberately no `Debug` derive: entry
-/// text must not reach logs through formatting.
+/// One non-sensitive clipboard entry in the current
+/// snapshot. Sensitive entries never enter a snapshot (the
+/// initial load or any refresh), so no `SearchItem` field
+/// (title, subtitle, keywords, preview, action, id) can
+/// carry a secret, and a query equal to a secret substring
+/// matches nothing: there is no match oracle. Deliberately
+/// no `Debug` derive: entry text must not reach logs
+/// through formatting.
 struct ClipboardEntrySnapshot {
     id: u64,
     text: String,
@@ -707,11 +711,90 @@ fn snapshot_entry(entry: &crabby_clipboard::Entry) -> Option<ClipboardEntrySnaps
     })
 }
 
-pub struct ClipboardProvider {
+/// Mutable provider state behind a `RefCell`: the
+/// [`Provider`] trait is `&self`, and a store-backed
+/// provider refreshes its snapshot when the store file
+/// changes (see [`ClipboardProvider::from_store`]).
+/// `RefCell` is `Send` (the trait bound) but not `Sync`;
+/// the overlay/agent host owns the provider on one thread,
+/// like every other provider.
+struct ClipboardState {
     entries: Vec<ClipboardEntrySnapshot>,
-    pub status: SourceStatus,
+    status: SourceStatus,
     note: String,
     now_unix: i64,
+    /// A store load has succeeded at least once, so a later
+    /// unreadable store keeps the last good snapshot instead
+    /// of dropping to not-wired.
+    store_loaded: bool,
+    /// Successful store reloads after construction.
+    refreshes: usize,
+    /// Store load attempts, initial load included. A stamp
+    /// is recorded per attempt, so an unchanged unreadable
+    /// store is not re-read on every keystroke.
+    load_attempts: usize,
+}
+
+/// Identity of one store file at one moment, for change
+/// detection without reading it: length + modification
+/// time, plus the filesystem identity where the platform
+/// exposes one, so an atomic-rename save that lands with
+/// the same length and timestamp still counts as a change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    identity: u128,
+}
+
+fn store_file_stamp(path: &Path) -> Option<StoreFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        ((meta.dev() as u128) << 64) | meta.ino() as u128
+    };
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::fs::MetadataExt;
+        meta.creation_time() as u128
+    };
+    #[cfg(not(any(unix, windows)))]
+    let identity = 0u128;
+    Some(StoreFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        identity,
+    })
+}
+
+/// What a store-backed provider watches: the primary store
+/// and its last-good backup (the loader recovers from the
+/// backup, so a backup-only change is a real change), and
+/// the stamps of the last load attempt.
+struct ClipboardStoreWatch {
+    path: PathBuf,
+    stamps: RefCell<(Option<StoreFileStamp>, Option<StoreFileStamp>)>,
+}
+
+impl ClipboardStoreWatch {
+    fn current_stamps(&self) -> (Option<StoreFileStamp>, Option<StoreFileStamp>) {
+        (
+            store_file_stamp(&self.path),
+            store_file_stamp(&crabby_clipboard::backup_path(&self.path)),
+        )
+    }
+}
+
+pub struct ClipboardProvider {
+    state: RefCell<ClipboardState>,
+    /// `Some` only for [`ClipboardProvider::from_store`]:
+    /// demo/injected/history snapshots are fixed by
+    /// construction and never refresh.
+    store: Option<ClipboardStoreWatch>,
 }
 
 /// Snapshot cap: a hostile or corrupted store must not make
@@ -729,11 +812,25 @@ impl ClipboardProvider {
         now_unix: i64,
     ) -> Self {
         Self {
-            entries,
-            status,
-            note,
-            now_unix,
+            state: RefCell::new(ClipboardState {
+                entries,
+                status,
+                note,
+                now_unix,
+                store_loaded: false,
+                refreshes: 0,
+                load_attempts: 0,
+            }),
+            store: None,
         }
+    }
+
+    /// Successful store reloads since construction (0 for
+    /// demo/injected/history providers, which never
+    /// refresh). Hosts can surface this as a freshness
+    /// diagnostic; it carries no entry data.
+    pub fn refresh_count(&self) -> usize {
+        self.state.borrow().refreshes
     }
 
     /// Sanitise plain strings (demo/injected) through the
@@ -812,17 +909,27 @@ impl ClipboardProvider {
     /// Snapshot a loaded Crabby Clipboard history. Store
     /// order (newest first, as the model maintains it) is
     /// preserved; sensitive entries are excluded entirely.
+    /// A fixed snapshot: it does not refresh (use
+    /// [`ClipboardProvider::from_store`] for a live store).
     pub fn from_history(history: crabby_clipboard::History, now_unix: i64) -> Self {
-        Self::from_history_with_counts(history, now_unix, 0, 0, 0)
+        let (entries, note) = Self::snapshot_history(&history, 0, 0, 0, false, false);
+        Self::from_snapshot(entries, SourceStatus::Live, note, now_unix)
     }
 
-    fn from_history_with_counts(
-        history: crabby_clipboard::History,
-        now_unix: i64,
+    /// Build a snapshot + honest note from a loaded history.
+    /// `store_backed` distinguishes a live store (refreshes
+    /// when the file changes) from a host-supplied snapshot;
+    /// `recovered_from_backup` is surfaced, never hidden:
+    /// the primary store could not be read and these entries
+    /// came from its last-good backup copy.
+    fn snapshot_history(
+        history: &crabby_clipboard::History,
         skipped: usize,
         sensitive_dropped: usize,
         duplicates_dropped: usize,
-    ) -> Self {
+        store_backed: bool,
+        recovered_from_backup: bool,
+    ) -> (Vec<ClipboardEntrySnapshot>, String) {
         // Count sensitive entries actually examined; entries
         // past the snapshot cap are neither shown nor counted
         // as hidden-sensitive.
@@ -837,10 +944,20 @@ impl ClipboardProvider {
                 None => hidden += 1,
             }
         }
-        let mut note = format!(
-            "Live Crabby Clipboard store · {} entries · loaded once at startup",
-            entries.len()
-        );
+        let mut note = if store_backed {
+            format!(
+                "Live Crabby Clipboard store · {} entries · refreshes when the store changes",
+                entries.len()
+            )
+        } else {
+            format!(
+                "Crabby Clipboard snapshot · {} entries · supplied by the host",
+                entries.len()
+            )
+        };
+        if recovered_from_backup {
+            note.push_str(" · recovered from the backup copy (primary store unreadable)");
+        }
         if hidden > 0 {
             note.push_str(&format!(" · {hidden} sensitive entries hidden"));
         }
@@ -850,39 +967,129 @@ impl ClipboardProvider {
         if duplicates_dropped > 0 {
             note.push_str(&format!(" · {duplicates_dropped} duplicates dropped"));
         }
-        Self::from_snapshot(entries, SourceStatus::Live, note, now_unix)
+        (entries, note)
     }
 
-    /// Load a Crabby Clipboard store file once, read-only.
-    /// Never saves: rewriting would drop corrupt lines and
-    /// race the Clipboard app. A missing file is an honest
-    /// live-but-empty provider; an unreadable/corrupt store
-    /// is not-wired with no entries. Notes carry counts
-    /// only — never entry text, raw errors, or paths.
+    /// Wire the provider to a Crabby Clipboard store file,
+    /// read-only. Never saves: rewriting would drop corrupt
+    /// lines and race the Clipboard app.
+    ///
+    /// The snapshot refreshes when the store (or its
+    /// last-good backup, which the loader recovers from)
+    /// changes on disk: the stamps are checked on every
+    /// `items`/`note`/`status` call, so entries copied
+    /// after the overlay started appear without a restart,
+    /// and entries removed from the store stop showing.
+    /// Transitions are honest in the note: a store that
+    /// appears after startup goes live; a store deleted
+    /// after loading clears its entries (deleted history
+    /// must not linger in search); a store that becomes
+    /// unreadable keeps the last good snapshot, labelled as
+    /// such, until a readable store replaces it. A missing
+    /// store is live-but-empty; a store that has never been
+    /// readable is not-wired with no entries. Notes carry
+    /// counts only — never entry text, raw errors, or paths.
     pub fn from_store(path: &Path, now_unix: i64) -> Self {
-        if !path.exists() {
-            return Self::from_snapshot(
-                Vec::new(),
-                SourceStatus::Live,
-                "Crabby Clipboard store not found; no entries shown".into(),
-                now_unix,
-            );
+        let watch = ClipboardStoreWatch {
+            path: path.to_path_buf(),
+            stamps: RefCell::new((None, None)),
+        };
+        let stamps = watch.current_stamps();
+        *watch.stamps.borrow_mut() = stamps;
+        let mut provider = Self::from_snapshot(
+            Vec::new(),
+            SourceStatus::Live,
+            "Crabby Clipboard store not found; no entries shown".into(),
+            now_unix,
+        );
+        provider.store = Some(watch);
+        if stamps != (None, None) {
+            provider.load_store(false);
         }
-        match crabby_clipboard::load_history_with_report(path) {
-            Ok(report) => Self::from_history_with_counts(
-                report.history,
-                now_unix,
-                report.skipped_total,
-                report.sensitive_dropped,
-                report.duplicates_dropped,
-            ),
-            Err(_) => Self::from_snapshot(
-                Vec::new(),
-                SourceStatus::NotWired,
-                "Crabby Clipboard store could not be read; no entries shown".into(),
-                now_unix,
-            ),
+        provider
+    }
+
+    /// One store load attempt against the current files.
+    /// `refresh` distinguishes a reload (counted, and an
+    /// unreadable store keeps the last good snapshot) from
+    /// the initial load. Callers record the stamps first,
+    /// so a file that changes again mid-load is picked up
+    /// by the next check instead of being lost.
+    fn load_store(&self, refresh: bool) {
+        let Some(watch) = &self.store else { return };
+        let result = crabby_clipboard::load_history_with_report(&watch.path);
+        let mut state = self.state.borrow_mut();
+        state.load_attempts += 1;
+        match result {
+            Ok(report) => {
+                let (entries, note) = Self::snapshot_history(
+                    &report.history,
+                    report.skipped_total,
+                    report.sensitive_dropped,
+                    report.duplicates_dropped,
+                    true,
+                    report.recovered_from_backup,
+                );
+                state.entries = entries;
+                state.status = SourceStatus::Live;
+                state.note = note;
+                state.store_loaded = true;
+                if refresh {
+                    state.refreshes += 1;
+                }
+                // Relative-time labels must not freeze at
+                // construction once the store is live.
+                state.now_unix = state.now_unix.max(crate::now_unix());
+            }
+            Err(_) => {
+                if state.store_loaded {
+                    // Keep serving the last good snapshot,
+                    // labelled; the recorded stamp stops a
+                    // re-read loop until the file changes.
+                    if !state.note.contains("refresh failed") {
+                        state
+                            .note
+                            .push_str(" · refresh failed; showing last loaded entries");
+                    }
+                } else {
+                    state.entries = Vec::new();
+                    state.status = SourceStatus::NotWired;
+                    state.note =
+                        "Crabby Clipboard store could not be read; no entries shown".into();
+                }
+            }
         }
+    }
+
+    /// Reload the snapshot if the store or its backup
+    /// changed since the last load attempt. Cheap when
+    /// unchanged: two `stat`s, no read. No-op for
+    /// demo/injected/history providers.
+    fn refresh_if_changed(&self) {
+        let Some(watch) = &self.store else { return };
+        let current = watch.current_stamps();
+        if current == *watch.stamps.borrow() {
+            return;
+        }
+        *watch.stamps.borrow_mut() = current;
+        if current == (None, None) {
+            // Store and backup both gone. Clear rather than
+            // keep showing history the user deleted; a store
+            // that reappears reloads on the next check.
+            let mut state = self.state.borrow_mut();
+            let had_entries = !state.entries.is_empty() || state.store_loaded;
+            state.entries = Vec::new();
+            state.status = SourceStatus::Live;
+            state.store_loaded = false;
+            state.refreshes += 1;
+            state.note = if had_entries {
+                "Crabby Clipboard store removed; entries cleared".into()
+            } else {
+                "Crabby Clipboard store not found; no entries shown".into()
+            };
+            return;
+        }
+        self.load_store(true);
     }
 }
 
@@ -917,14 +1124,19 @@ fn clipboard_preview_body(text: &str) -> String {
 }
 
 impl ClipboardProvider {
-    fn entry_item(&self, entry: &ClipboardEntrySnapshot) -> SearchItem {
+    fn entry_item(
+        &self,
+        entry: &ClipboardEntrySnapshot,
+        status: SourceStatus,
+        now_unix: i64,
+    ) -> SearchItem {
         let chars = entry.text.chars().count();
         let mut subtitle = format!("Clipboard · {}", entry.kind.label());
         if entry.pinned {
             subtitle.push_str(" · Pinned");
         }
         if let Some(created) = entry.created_unix {
-            subtitle.push_str(&format!(" · {}", relative_time(self.now_unix, created)));
+            subtitle.push_str(&format!(" · {}", relative_time(now_unix, created)));
         }
         subtitle.push_str(&format!(" · {chars} chars · Enter copies"));
         let mut keywords = vec![
@@ -937,7 +1149,7 @@ impl ClipboardProvider {
         }
         let mut meta = vec![
             ("Category".to_string(), "Clipboard".into()),
-            ("Source".to_string(), self.status.label().into()),
+            ("Source".to_string(), status.label().into()),
             ("Kind".to_string(), entry.kind.label().into()),
             ("Size".to_string(), format!("{chars} chars")),
             (
@@ -959,7 +1171,7 @@ impl ClipboardProvider {
             category: Category::Clipboard,
             keywords,
             provider: "Clipboard".into(),
-            status: self.status,
+            status,
             action: ItemAction::CopyText(entry.text.clone()),
             preview: Preview {
                 heading: "Clipboard entry".into(),
@@ -986,27 +1198,31 @@ impl Provider for ClipboardProvider {
         Category::Clipboard
     }
     fn status(&self) -> SourceStatus {
-        self.status
+        self.refresh_if_changed();
+        self.state.borrow().status
     }
     fn note(&self) -> String {
-        self.note.clone()
+        self.refresh_if_changed();
+        self.state.borrow().note.clone()
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
+        self.refresh_if_changed();
+        let state = self.state.borrow();
         let tokens: Vec<String> = query
             .split_whitespace()
             .take(crate::model::MAX_QUERY_TOKENS)
             .map(|t| t.to_lowercase())
             .collect();
         if tokens.is_empty() {
-            return self
+            return state
                 .entries
                 .iter()
                 .take(50)
-                .map(|e| self.entry_item(e))
+                .map(|e| self.entry_item(e, state.status, state.now_unix))
                 .collect();
         }
         let mut out = Vec::new();
-        for entry in &self.entries {
+        for entry in &state.entries {
             if out.len() >= 100 {
                 break;
             }
@@ -1022,7 +1238,7 @@ impl Provider for ClipboardProvider {
                 .collect::<String>()
                 .to_lowercase();
             let body_match = tokens.iter().all(|t| lower.contains(t.as_str()));
-            let mut it = self.entry_item(entry);
+            let mut it = self.entry_item(entry, state.status, state.now_unix);
             if body_match {
                 // Trust the provider match when the generic
                 // scorer cannot see it (token only in body);
@@ -1400,10 +1616,10 @@ pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn 
 }
 
 /// Live providers with the clipboard provider wired to a
-/// Crabby Clipboard store file (loaded once, read-only;
-/// sensitive entries excluded). `None` keeps clipboard
-/// honestly not wired: Crabby Clipboard has no canonical
-/// default store path, so this is opt-in.
+/// Crabby Clipboard store file (read-only, refreshes when
+/// the store changes; sensitive entries excluded). `None`
+/// keeps clipboard honestly not wired: Crabby Clipboard
+/// has no canonical default store path, so this is opt-in.
 pub fn live_providers_with_clipboard(
     now_unix: i64,
     scan_root: Option<PathBuf>,
@@ -1775,6 +1991,269 @@ mod tests {
         assert_eq!(provider.status(), SourceStatus::NotWired);
         assert!(provider.items("").is_empty());
         assert!(!provider.note().contains(&dir.display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_clip_store(path: &Path, entries: &[(u64, &str)]) {
+        let mut content = String::from("crabby-clipboard-history 2\n");
+        for (id, text) in entries {
+            content.push_str(&format!("entry {id} {NOW} 0 0 captured {text}\n"));
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn clipboard_store_refresh_picks_up_new_and_removed_entries() {
+        let dir = clip_temp_dir("refresh");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(51, "first copied note")]);
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.items("").len(), 1);
+        assert_eq!(provider.refresh_count(), 0);
+        assert!(
+            provider.note().contains("refreshes when the store changes"),
+            "{}",
+            provider.note()
+        );
+        // Unchanged store: repeated calls do not reload.
+        let _ = provider.items("");
+        let _ = provider.note();
+        let _ = provider.status();
+        assert_eq!(provider.refresh_count(), 0);
+        assert_eq!(provider.state.borrow().load_attempts, 1);
+        // A new copy lands in the store: it appears without
+        // rebuilding the provider (no overlay restart).
+        write_clip_store(
+            &path,
+            &[(52, "second copied note"), (51, "first copied note")],
+        );
+        let items = provider.items("");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "clipboard:52");
+        assert_eq!(provider.refresh_count(), 1);
+        assert!(provider.note().contains("2 entries"), "{}", provider.note());
+        // Removal is honoured too: deleted history must not
+        // linger in search.
+        write_clip_store(&path, &[(52, "second copied note")]);
+        assert!(provider.items("first").is_empty());
+        assert_eq!(provider.items("").len(), 1);
+        assert_eq!(provider.refresh_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_store_appearing_after_startup_goes_live() {
+        let dir = clip_temp_dir("appears");
+        let path = dir.join("clipboard.crabby");
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.status(), SourceStatus::Live);
+        assert!(provider.items("").is_empty());
+        assert!(provider.note().contains("not found"), "{}", provider.note());
+        write_clip_store(&path, &[(61, "arrived after startup")]);
+        let items = provider.items("arrived");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:61");
+        assert_eq!(provider.refresh_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_store_deleted_clears_entries_then_recovers() {
+        let dir = clip_temp_dir("deleted");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(71, "soon to be deleted note")]);
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.items("").len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(provider.items("").is_empty());
+        assert!(provider.items("deleted").is_empty());
+        assert_eq!(provider.status(), SourceStatus::Live);
+        assert!(
+            provider.note().contains("removed; entries cleared"),
+            "{}",
+            provider.note()
+        );
+        // A fresh store at the same path goes live again.
+        write_clip_store(&path, &[(72, "fresh store note")]);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:72");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_store_unreadable_refresh_keeps_last_good_without_looping() {
+        let dir = clip_temp_dir("refresh-bad");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(81, "last good note")]);
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.items("").len(), 1);
+        // Primary and backup both unreadable: keep serving
+        // the last good snapshot, labelled, and do not
+        // re-read the same broken files on every call.
+        std::fs::write(&path, "garbage, not a store, longer than before\n").unwrap();
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:81");
+        assert_eq!(provider.status(), SourceStatus::Live);
+        assert!(
+            provider
+                .note()
+                .contains("refresh failed; showing last loaded entries"),
+            "{}",
+            provider.note()
+        );
+        let attempts = provider.state.borrow().load_attempts;
+        let _ = provider.items("");
+        let _ = provider.note();
+        let _ = provider.status();
+        assert_eq!(provider.state.borrow().load_attempts, attempts);
+        assert_eq!(provider.refresh_count(), 0);
+        // A readable store replaces it and clears the label.
+        write_clip_store(&path, &[(82, "recovered note")]);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:82");
+        assert!(!provider.note().contains("refresh failed"));
+        assert_eq!(provider.refresh_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_store_backup_recovery_is_used_and_labelled() {
+        let dir = clip_temp_dir("backup");
+        let path = dir.join("clipboard.crabby");
+        // Only the backup copy exists (primary deleted or
+        // never written): recovery must still find entries.
+        write_clip_store(
+            &crabby_clipboard::backup_path(&path),
+            &[(91, "backup only note")],
+        );
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.status(), SourceStatus::Live);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:91");
+        assert!(
+            provider.note().contains("recovered from the backup copy"),
+            "{}",
+            provider.note()
+        );
+        // Primary reappears healthy: normal live note again.
+        write_clip_store(&path, &[(92, "primary is back note")]);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:92");
+        assert!(!provider.note().contains("recovered from the backup"));
+        // Primary corrupted while the backup is good:
+        // refresh recovers from the backup, labelled.
+        std::fs::write(&path, "corrupted primary, definitely not a store\n").unwrap();
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "clipboard:91");
+        assert!(
+            provider.note().contains("recovered from the backup copy"),
+            "{}",
+            provider.note()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_refresh_never_surfaces_sensitive_entries() {
+        let dir = clip_temp_dir("refresh-secret");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(101, "ordinary note")]);
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.items("").len(), 1);
+        let secret = fake_secret();
+        write_clip_store(&path, &[(102, &secret), (101, "ordinary note")]);
+        assert_eq!(provider.items("").len(), 1);
+        assert_eq!(provider.items("")[0].id, "clipboard:101");
+        // No match oracle: a token only the secret contains
+        // finds nothing (short fuzzy queries may still match
+        // the ordinary entry, which carries no secret text).
+        assert!(provider.items("1234567890abcdefghij").is_empty());
+        assert!(provider.items(&secret).is_empty());
+        assert!(
+            provider.note().contains("1 sensitive"),
+            "{}",
+            provider.note()
+        );
+        assert!(!provider.note().contains(&secret));
+        assert!(!format!("{:?}", provider.items("")).contains(&secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_engine_sees_refreshed_entries_without_rebuild() {
+        let dir = clip_temp_dir("refresh-engine");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(111, "engine visible note")]);
+        let engine = Engine::new(vec![Box::new(ClipboardProvider::from_store(&path, NOW))]);
+        assert!(engine
+            .search("clip:engine", None, 10, NOW)
+            .iter()
+            .any(|r| r.item.id == "clipboard:111"));
+        write_clip_store(
+            &path,
+            &[(112, "engine refreshed note"), (111, "engine visible note")],
+        );
+        assert!(engine
+            .search("clip:refreshed", None, 10, NOW)
+            .iter()
+            .any(|r| r.item.id == "clipboard:112"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_fixed_snapshots_never_refresh() {
+        for provider in [
+            ClipboardProvider::demo(),
+            ClipboardProvider::injected(vec!["host supplied note".into()]),
+            ClipboardProvider::not_wired(),
+            ClipboardProvider::from_history(
+                history_of(vec![clip_entry(121, "history note", false, NOW)]),
+                NOW,
+            ),
+        ] {
+            let before = provider.items("").len();
+            let _ = provider.note();
+            let _ = provider.status();
+            assert_eq!(provider.items("").len(), before);
+            assert_eq!(provider.refresh_count(), 0);
+            assert_eq!(provider.state.borrow().load_attempts, 0);
+        }
+        // The host-supplied snapshot note must not claim to
+        // be a live refreshing store.
+        let provider = ClipboardProvider::from_history(
+            history_of(vec![clip_entry(122, "history note", false, NOW)]),
+            NOW,
+        );
+        assert!(
+            provider.note().contains("supplied by the host"),
+            "{}",
+            provider.note()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_store_atomic_rename_same_size_is_detected() {
+        // Clipboard saves by atomic rename; a same-length
+        // replacement must still refresh (filesystem
+        // identity is part of the stamp).
+        let dir = clip_temp_dir("rename");
+        let path = dir.join("clipboard.crabby");
+        write_clip_store(&path, &[(131, "aaaa bbbb")]);
+        let provider = ClipboardProvider::from_store(&path, NOW);
+        assert_eq!(provider.items("aaaa").len(), 1);
+        let tmp = dir.join("clipboard.crabby.tmp");
+        write_clip_store(&tmp, &[(131, "cccc dddd")]);
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(provider.items("aaaa").is_empty());
+        assert_eq!(provider.items("cccc").len(), 1);
+        assert_eq!(provider.refresh_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

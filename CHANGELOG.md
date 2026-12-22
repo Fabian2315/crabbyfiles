@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Search: clipboard store refresh (2026-12-22)
+- **Clipboard results stay current without restarting the
+  overlay** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented load-once-at-startup limit. The
+  store-backed clipboard provider stamp-checks the Crabby
+  Clipboard store and its last-good backup (identity/length/
+  mtime) on every query/note/status call and reloads
+  read-only when either changes: new copies appear, removed
+  entries stop showing, a store created after startup goes
+  live, and a deleted store clears its entries instead of
+  leaving deleted history searchable. An unreadable primary
+  recovers from the backup copy with the provider note
+  saying so (previously backup recovery was bypassed when
+  the primary was missing and never surfaced); a store that
+  becomes unreadable keeps the last loaded entries, labelled
+  in the note, without re-reading the same broken files on
+  every keystroke. Sensitive entries stay excluded on every
+  refresh. Demo/injected/host-snapshot providers are fixed
+  and never refresh, and their notes no longer claim to be a
+  live store. No visual change (provider note text only), so
+  Light/Dark/Glass are unchanged; still owed: a canonical
+  default clipboard store path shared by Clipboard/Search/
+  shell, and real-host proof with the Clipboard app writing
+  the store live.
+
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,
   AI-assisted): proof round 9 across bundle/crdtmerge/exchange/

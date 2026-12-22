@@ -1339,8 +1339,9 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --store <path>   Persist recents/frequents history here
   --clipboard-store <path>
                    Read Crabby Clipboard history from this store
-                   file (loaded once at startup, read-only;
-                   sensitive entries are hidden). Without it,
+                   file (read-only, refreshes when the store
+                   changes; sensitive entries are hidden).
+                   Without it,
                    clipboard shows no entries: Crabby Clipboard
                    has no default store path
   --scan-root <p>  Live-scan this folder instead of home folders
@@ -1372,8 +1373,8 @@ default, or the persistent index with --index/--index-cache
 the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
-entries come from --clipboard-store, loaded once at startup
-(restart to refresh), with sensitive entries always hidden.
+entries come from --clipboard-store and refresh when the
+store changes, with sensitive entries always hidden.
 ";
 
 fn main() {
