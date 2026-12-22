@@ -585,3 +585,23 @@ mod proof9_tests {
             .is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_chord_duplicate_modifiers_and_junk_keys_refused() {
+        assert!(Chord::parse("Ctrl+Alt+T").is_ok());
+        for bad in [
+            "Ctrl+Ctrl+T",
+            "Super+Win+T",
+            "Ctrl+Control+T",
+            "Ctrl+\u{1}",
+            "Ctrl+My Key",
+            "Ctrl+F999999",
+            "Ctrl+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}

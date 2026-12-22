@@ -3430,3 +3430,25 @@ mod proof9_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_sysfs_numbers_canonical() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-proof11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (text, want) in [
+            ("73\n", Some(73)),
+            ("+73\n", None),
+            ("073\n", None),
+            ("-0\n", None),
+            (" 73\n", None),
+            ("73 \n", None),
+        ] {
+            std::fs::write(dir.join("capacity"), text).unwrap();
+            assert_eq!(read_sys_i64(&dir, "capacity"), want, "{text:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

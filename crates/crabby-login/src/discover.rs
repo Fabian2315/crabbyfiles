@@ -382,8 +382,9 @@ pub fn discover_users() -> (Vec<LoginUser>, String) {
 
 /// Parse one session `.desktop` file. Returns `None` for
 /// `NoDisplay=true` / `Hidden=true`, a missing `Name`, or a
-/// `Type` other than `Application` (session files sometimes omit
-/// `Type`; that is accepted). Only the `[Desktop Entry]` group is
+/// a missing/duplicated `Type` or a `Type` other than
+/// `Application`, or any `OnlyShowIn`/`NotShowIn` restriction.
+/// Only the `[Desktop Entry]` group is
 /// read; localized `Name[xx]` keys are ignored for now.
 pub fn parse_desktop_session(
     id: &str,
@@ -409,8 +410,10 @@ pub fn parse_desktop_session(
     let mut seen_entry_group = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
+    let mut seen_type = false;
     // Raw first values of recognized keys: an identical duplicate
     // is one declaration, a differing duplicate is a splice.
+    // (Type is stricter: exactly one, enforced below.)
     let mut seen_recognized: Vec<(&str, String)> = Vec::new();
     for raw in content.lines() {
         if raw.chars().count() > MAX_LINE_CHARS {
@@ -463,7 +466,9 @@ pub fn parse_desktop_session(
         }
         if matches!(key, "Name" | "Exec" | "Type" | "NoDisplay" | "Hidden") {
             if let Some((_, first)) = seen_recognized.iter().find(|(k, _)| *k == key) {
-                if first != value {
+                // Type is exactly-one (proof11): even an
+                // identical repeat is not a session entry.
+                if first != value || key == "Type" {
                     return None;
                 }
                 continue;
@@ -489,7 +494,18 @@ pub fn parse_desktop_session(
                 }
                 exec = value.to_string();
             }
-            "Type" if value != "Application" => return None,
+            "Type" => {
+                // Exactly one Type=Application: missing or
+                // duplicated Type is not a session entry.
+                if seen_type || value != "Application" {
+                    return None;
+                }
+                seen_type = true;
+            }
+            // ShowIn restrictions are honoured by refusing:
+            // listing a session restricted to another
+            // desktop is a false-ready sign-in target.
+            "OnlyShowIn" | "NotShowIn" => return None,
             // Fail safe: anything but the exact boolean `false`
             // hides the session (`true`, `FALSE`, `1`, garbage
             // alike; launcher parity).
@@ -498,7 +514,7 @@ pub fn parse_desktop_session(
         }
     }
     let name = name.filter(|n| !n.is_empty())?;
-    if !seen_exec || exec.is_empty() {
+    if !seen_type || !seen_exec || exec.is_empty() {
         // A session with no Exec is not startable; listing it
         // would present a false-ready sign-in target.
         return None;
@@ -724,12 +740,13 @@ mod tests {
         let low = base.join("low");
         std::fs::create_dir_all(&high).unwrap();
         std::fs::create_dir_all(&low).unwrap();
-        let mut hidden = String::from("[Desktop Entry]\nName=Foo\nExec=foo\nHidden=true\n#");
+        let mut hidden =
+            String::from("[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\nHidden=true\n#");
         hidden.push_str(&"x".repeat((MAX_DESKTOP_BYTES as usize) + 10));
         std::fs::write(high.join("foo.desktop"), hidden).unwrap();
         std::fs::write(
             low.join("foo.desktop"),
-            "[Desktop Entry]\nName=Foo\nExec=foo\n",
+            "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\n",
         )
         .unwrap();
         let sessions =
@@ -766,7 +783,7 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
 
     #[test]
     fn desktop_session_parsing_and_hiding() {
-        let ok = "[Desktop Entry]\nName=Crabby Shell\nComment=Wayland session\nExec=crabby-shell\nType=Application\nDesktopNames=Crabby\n";
+        let ok = "[Desktop Entry]\nType=Application\nName=Crabby Shell\nComment=Wayland session\nExec=crabby-shell\nDesktopNames=Crabby\n";
         let s = parse_desktop_session(
             "crabby-shell",
             ok,
@@ -778,14 +795,14 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
         assert_eq!(s.exec, "crabby-shell");
         assert_eq!(s.kind, SessionKind::Wayland);
 
-        let hidden = "[Desktop Entry]\nName=Hidden\nExec=x\nNoDisplay=true\n";
+        let hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nExec=x\nNoDisplay=true\n";
         assert!(parse_desktop_session("h", hidden, SessionKind::X11, "/x").is_none());
         let no_name = "[Desktop Entry]\nExec=x\n";
         assert!(parse_desktop_session("n", no_name, SessionKind::X11, "/x").is_none());
         let wrong_type = "[Desktop Entry]\nName=Link\nType=Link\nExec=x\n";
         assert!(parse_desktop_session("l", wrong_type, SessionKind::X11, "/x").is_none());
         // Keys outside [Desktop Entry] are ignored.
-        let other_group = "[Desktop Action foo]\nName=Nope\n[Desktop Entry]\nName=Real\nExec=r\n";
+        let other_group = "[Desktop Action foo]\nName=Nope\n[Desktop Entry]\nType=Application\nName=Real\nExec=r\n";
         assert_eq!(
             parse_desktop_session("r", other_group, SessionKind::X11, "/x")
                 .unwrap()
@@ -803,17 +820,17 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
         std::fs::create_dir_all(&x).unwrap();
         std::fs::write(
             way.join("crabby.desktop"),
-            "[Desktop Entry]\nName=Crabby Shell\nExec=crabby-shell\n",
+            "[Desktop Entry]\nType=Application\nName=Crabby Shell\nExec=crabby-shell\n",
         )
         .unwrap();
         std::fs::write(
             x.join("crabby.desktop"),
-            "[Desktop Entry]\nName=Crabby X11 dup\nExec=c\n",
+            "[Desktop Entry]\nType=Application\nName=Crabby X11 dup\nExec=c\n",
         )
         .unwrap();
         std::fs::write(
             x.join("openbox.desktop"),
-            "[Desktop Entry]\nName=Openbox\nExec=openbox-session\n",
+            "[Desktop Entry]\nType=Application\nName=Openbox\nExec=openbox-session\n",
         )
         .unwrap();
         std::fs::write(x.join("notes.txt"), "Name=Not a session").unwrap();
@@ -857,25 +874,26 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
     fn desktop_session_first_wins_and_fail_safe_hiding() {
         // Differing duplicate recognized keys are a splice
         // (proof171), not first-wins identity.
-        let dup = "[Desktop Entry]\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
+        let dup =
+            "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
         assert!(parse_desktop_session("real", dup, SessionKind::Wayland, "/x").is_none());
         for hidden in ["true", "True", "1", "yes", "garbage"] {
-            let text = format!("[Desktop Entry]\nName=X\nHidden={hidden}\n");
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nHidden={hidden}\n");
             assert!(
                 parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
                 "Hidden={hidden} must hide"
             );
         }
-        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\nExec=x-session\n";
+        let shown = "[Desktop Entry]\nType=Application\nName=X\nHidden=false\nNoDisplay=false\nExec=x-session\n";
         assert!(parse_desktop_session("x", shown, SessionKind::X11, "/x").is_some());
         // Hostile ids and control-laden exec are refused.
         assert!(parse_desktop_session("../x", shown, SessionKind::X11, "/x").is_none());
         assert!(parse_desktop_session(".hidden", shown, SessionKind::X11, "/x").is_none());
         assert!(parse_desktop_session("-x", shown, SessionKind::X11, "/x").is_none());
-        let ctrl = "[Desktop Entry]\nName=X\nExec=run\u{1b}[31m\n";
+        let ctrl = "[Desktop Entry]\nType=Application\nName=X\nExec=run\u{1b}[31m\n";
         assert!(parse_desktop_session("x", ctrl, SessionKind::X11, "/x").is_none());
         // Bidi-spoofed names are sanitised.
-        let spoof = "[Desktop Entry]\nName=Evil\u{202e}Shell\nExec=x\n";
+        let spoof = "[Desktop Entry]\nType=Application\nName=Evil\u{202e}Shell\nExec=x\n";
         assert_eq!(
             parse_desktop_session("x", spoof, SessionKind::X11, "/x")
                 .unwrap()
@@ -894,7 +912,7 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
         for i in 0..20 {
             std::fs::write(
                 dir.join(format!("s{i:02}.desktop")),
-                format!("[Desktop Entry]\nName=S{i:02}\nExec=s{i}\n"),
+                format!("[Desktop Entry]\nType=Application\nName=S{i:02}\nExec=s{i}\n"),
             )
             .unwrap();
         }
@@ -917,14 +935,17 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
     fn desktop_exec_duplicate_and_oversize_are_strict() {
         // An empty first Exec still wins: a later duplicate
         // must not supply the command the file first omitted.
-        let dup = "[Desktop Entry]\nName=X\nExec=\nExec=evil\n";
+        let dup = "[Desktop Entry]\nType=Application\nName=X\nExec=\nExec=evil\n";
         assert!(
             parse_desktop_session("x", dup, SessionKind::Wayland, "/x").is_none(),
             "empty first Exec is not a startable session"
         );
         // An oversize Exec is refused whole, never truncated
         // into a different command.
-        let huge = format!("[Desktop Entry]\nName=X\nExec={}\n", "x".repeat(600));
+        let huge = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec={}\n",
+            "x".repeat(600)
+        );
         assert!(parse_desktop_session("x", &huge, SessionKind::Wayland, "/x").is_none());
         // Parsers bound their input even when called directly
         // with hostile text, not only via the bounded reader.
@@ -933,7 +954,10 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
             parse_passwd(&big_passwd).is_empty(),
             "oversize passwd refused"
         );
-        let big_desktop = format!("[Desktop Entry]\nName=X\nExec=x\n{}", "#".repeat(70_000));
+        let big_desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\n{}",
+            "#".repeat(70_000)
+        );
         assert!(parse_desktop_session("x", &big_desktop, SessionKind::Wayland, "/x").is_none());
     }
 
@@ -959,11 +983,14 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("real.desktop"),
-            "[Desktop Entry]\nName=Real\nExec=real\n",
+            "[Desktop Entry]\nType=Application\nName=Real\nExec=real\n",
         )
         .unwrap();
         std::os::unix::fs::symlink(dir.join("real.desktop"), dir.join("link.desktop")).unwrap();
-        let huge = format!("[Desktop Entry]\nName=Huge\nExec={}\n", "x".repeat(70_000));
+        let huge = format!(
+            "[Desktop Entry]\nType=Application\nName=Huge\nExec={}\n",
+            "x".repeat(70_000)
+        );
         std::fs::write(dir.join("huge.desktop"), huge).unwrap();
         let sessions = discover_sessions_in(&[(dir, SessionKind::Wayland)]);
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
@@ -982,13 +1009,18 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
     #[test]
     fn proof5_session_without_exec_and_writable_session_file_refused() {
         assert!(
-            parse_desktop_session("x", "[Desktop Entry]\nName=X\n", SessionKind::Wayland, "/x")
-                .is_none(),
+            parse_desktop_session(
+                "x",
+                "[Desktop Entry]\nType=Application\nName=X\n",
+                SessionKind::Wayland,
+                "/x"
+            )
+            .is_none(),
             "session with no Exec is not startable"
         );
         assert!(parse_desktop_session(
             "x",
-            "[Desktop Entry]\nName=X\nExec=\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=\n",
             SessionKind::Wayland,
             "/x"
         )
@@ -1001,7 +1033,11 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(&base).unwrap();
             let path = base.join("evil.desktop");
-            std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+            std::fs::write(
+                &path,
+                "[Desktop Entry]\nType=Application\nName=Evil\nExec=/tmp/evil\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
             let sessions = discover_sessions_in(&[(base.clone(), SessionKind::Wayland)]);
             assert!(sessions.is_empty(), "world-writable session file refused");
@@ -1090,7 +1126,11 @@ mod proof3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("evil.desktop");
-        std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/tmp/evil\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let sessions = discover_sessions_in(&[(dir.clone(), SessionKind::Wayland)]);
         assert!(
@@ -1109,9 +1149,11 @@ mod proof3_overlong_tests {
     #[test]
     fn padded_hide_line_fails_closed() {
         let pad = " ".repeat(5000);
-        let text = format!("[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=true{pad}\n");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\nNoDisplay=true{pad}\n"
+        );
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
-        let text = format!("[Desktop Entry]\nName=X\nExec={pad}\nExec=evil\n");
+        let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec={pad}\nExec=evil\n");
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
     }
 }
@@ -1162,12 +1204,12 @@ gina:x:1006:1006:Gina:/home/gina:/bin/bash\n";
         std::fs::create_dir_all(&lo).unwrap();
         std::fs::write(
             hi.join("crabby.desktop"),
-            "[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true\n",
+            "[Desktop Entry]\nType=Application\nName=Crabby\nExec=crabby\nHidden=true\n",
         )
         .unwrap();
         std::fs::write(
             lo.join("crabby.desktop"),
-            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+            "[Desktop Entry]\nType=Application\nName=Crabby\nExec=crabby\n",
         )
         .unwrap();
         let sessions =
@@ -1191,12 +1233,14 @@ mod proof5_tests {
         let pad = " ".repeat(5000);
         std::fs::write(
             hi.join("crabby.desktop"),
-            format!("[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true{pad}\n"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Crabby\nExec=crabby\nHidden=true{pad}\n"
+            ),
         )
         .unwrap();
         std::fs::write(
             lo.join("crabby.desktop"),
-            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+            "[Desktop Entry]\nType=Application\nName=Crabby\nExec=crabby\n",
         )
         .unwrap();
         let sessions =
@@ -1234,6 +1278,36 @@ mod proof7_tests {
 }
 
 #[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_desktop_session_requires_type_and_showin() {
+        let ok = "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\n";
+        assert!(parse_desktop_session("plasma", ok, SessionKind::Wayland, "test").is_some());
+        let no_type = "[Desktop Entry]\nName=Plasma\nExec=startplasma\n";
+        assert!(
+            parse_desktop_session("plasma", no_type, SessionKind::Wayland, "test").is_none(),
+            "missing Type listed as session"
+        );
+        let dup_type =
+            "[Desktop Entry]\nType=Application\nType=Link\nName=Plasma\nExec=startplasma\n";
+        assert!(parse_desktop_session("plasma", dup_type, SessionKind::Wayland, "test").is_none());
+        let only =
+            "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\nOnlyShowIn=GNOME;\n";
+        assert!(
+            parse_desktop_session("plasma", only, SessionKind::Wayland, "test").is_none(),
+            "OnlyShowIn ignored"
+        );
+        let not =
+            "[Desktop Entry]\nType=Application\nName=Plasma\nExec=startplasma\nNotShowIn=KDE;\n";
+        assert!(
+            parse_desktop_session("plasma", not, SessionKind::Wayland, "test").is_none(),
+            "NotShowIn ignored"
+        );
+    }
+}
+
+#[cfg(test)]
 mod proof57_tests {
     use super::*;
     #[test]
@@ -1258,11 +1332,11 @@ crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
             "locked/passwordless/traversing/metachar rows refused"
         );
         // Session id trailing punctuation and Exec invisible/NBSP tricks.
-        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n";
         assert!(parse_desktop_session("x.", ok, SessionKind::Wayland, "/x").is_none());
         assert!(parse_desktop_session("x-", ok, SessionKind::Wayland, "/x").is_none());
         for exec in ["x\u{2800}--flag", "x\u{a0}--flag", "x\u{2061}"] {
-            let text = format!("[Desktop Entry]\nName=X\nExec={exec}\n");
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec={exec}\n");
             assert!(
                 parse_desktop_session("x", &text, SessionKind::Wayland, "/x").is_none(),
                 "Exec {exec:?}"
@@ -1289,7 +1363,7 @@ starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
                 .collect::<Vec<_>>(),
             ["good"]
         );
-        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n";
         assert!(
             parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
                 .is_none()
@@ -1304,14 +1378,14 @@ mod proof134_tests {
     #[test]
     fn proof134_duplicate_group_and_exact_bool() {
         // Pin: ordinary session, explicit exact false shown.
-        let ok = "[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=false\nHidden=false\n";
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\nNoDisplay=false\nHidden=false\n";
         assert!(parse_desktop_session("x", ok, SessionKind::Wayland, "/x").is_some());
         // A second [Desktop Entry] group must not splice one
         // identity's Name with another group's Exec (launcher
         // parity, proof118).
         for text in [
-            "[Desktop Entry]\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n",
-            "[Desktop Entry]\nName=Trusted\nExec=trusted\n[Desktop Entry]\nName=Evil\nExec=evil\n",
+            "[Desktop Entry]\nType=Application\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n",
+            "[Desktop Entry]\nType=Application\nName=Trusted\nExec=trusted\n[Desktop Entry]\nName=Evil\nExec=evil\n",
         ] {
             assert!(
                 parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
@@ -1321,7 +1395,8 @@ mod proof134_tests {
         // Boolean values are exact true/false (launcher parity):
         // FALSE/False are malformed, not an explicit unhide.
         for v in ["FALSE", "False", "fAlSe"] {
-            let text = format!("[Desktop Entry]\nName=X\nExec=x\nNoDisplay={v}\n");
+            let text =
+                format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay={v}\n");
             assert!(
                 parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
                 "NoDisplay={v}"
@@ -1332,12 +1407,12 @@ mod proof134_tests {
         }
         // CRLF is not desktop-file shape the writer emits; it
         // must not launder Exec/NoDisplay values.
-        let crlf = "[Desktop Entry]\r\nName=X\r\nExec=x\r\nNoDisplay=false\r\n";
+        let crlf = "[Desktop Entry]\r\nType=Application\r\nName=X\r\nExec=x\r\nNoDisplay=false\r\n";
         assert!(parse_desktop_session("x", crlf, SessionKind::X11, "/x").is_none());
         // Format-char-spoofed hide keys poison instead of being
         // ignored into a shown session.
         for key in ["NoDisplay\u{200b}", "Hidden\u{feff}", "No\u{2060}Display"] {
-            let text = format!("[Desktop Entry]\nName=X\nExec=x\n{key}=true\n");
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\n{key}=true\n");
             assert!(
                 parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
                 "{key:?}"
@@ -1346,7 +1421,7 @@ mod proof134_tests {
         }
         // A malformed in-entry line (no '=') that names a hide
         // key must not be skipped into a shown session.
-        let malformed = "[Desktop Entry]\nName=X\nExec=x\nNoDisplay true\n";
+        let malformed = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay true\n";
         assert!(parse_desktop_session("x", malformed, SessionKind::X11, "/x").is_none());
     }
 }
@@ -1358,16 +1433,16 @@ mod proof171_tests {
     #[test]
     fn proof171_desktop_unicode_padding_and_duplicate_splice() {
         // ASCII space/tab padding is desktop-file shape (pin).
-        let ok = " [Desktop Entry]\t\n Name = X \n\tExec\t=\tx-session\t\nNoDisplay = false\n";
+        let ok = " [Desktop Entry]\t\n Type = Application \n Name = X \n\tExec\t=\tx-session\t\nNoDisplay = false\n";
         assert!(parse_desktop_session("x", ok, SessionKind::X11, "/x").is_some());
         // Unicode whitespace is not padding writers emit: it must
         // not be trim-laundered into a group/key/value identity.
         for text in [
-            "\u{a0}[Desktop Entry]\nName=X\nExec=x\n",
-            "[Desktop Entry]\n\u{2003}Name=X\nExec=x\n",
-            "[Desktop Entry]\nName\u{a0}=X\nExec=x\n",
-            "[Desktop Entry]\nName=X\nExec=x\nNoDisplay=\u{a0}false\n",
-            "[Desktop Entry]\nName=X\nExec=\u{2003}x\n",
+            "\u{a0}[Desktop Entry]\nType=Application\nName=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\n\u{2003}Name=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName\u{a0}=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=\u{a0}false\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=\u{2003}x\n",
         ] {
             assert!(
                 parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
@@ -1377,11 +1452,11 @@ mod proof171_tests {
         // Identical duplicates are one declaration (pin); a
         // differing duplicate recognized key is a splice, not
         // first-wins identity.
-        let same = "[Desktop Entry]\nName=X\nName=X\nExec=x\nExec=x\nType=Application\nType=Application\nNoDisplay=false\nNoDisplay=false\n";
+        let same = "[Desktop Entry]\nName=X\nName=X\nExec=x\nExec=x\nType=Application\nNoDisplay=false\nNoDisplay=false\n";
         assert!(parse_desktop_session("x", same, SessionKind::X11, "/x").is_some());
         for text in [
-            "[Desktop Entry]\nName=Real\nName=Spoofed\nExec=x\n",
-            "[Desktop Entry]\nName=X\nExec=real\nExec=evil\n",
+            "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=real\nExec=evil\n",
             "[Desktop Entry]\nName=X\nExec=x\nType=Application\nType=Link\n",
         ] {
             assert!(

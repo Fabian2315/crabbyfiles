@@ -543,10 +543,14 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
                 .collect::<Option<_>>()
                 .ok_or_else(|| format!("bad rect {rect:?} (x,y,w,h)"))?;
             match nums.as_slice() {
-                [x, y, w, h] if *w >= 1 && *h >= 1 => Ok(ControlRequest::MoveResize {
-                    window: parse_window_id(id)?,
-                    rect: Geo::new(*x, *y, *w, *h),
-                }),
+                // Positive and bounded (proof11): a moveresize
+                // size no display reports is refused at parse.
+                [x, y, w, h] if *w >= 1 && *h >= 1 && *w <= 32768 && *h <= 32768 => {
+                    Ok(ControlRequest::MoveResize {
+                        window: parse_window_id(id)?,
+                        rect: Geo::new(*x, *y, *w, *h),
+                    })
+                }
                 _ => Err(format!("bad rect {rect:?} (x,y,w,h)")),
             }
         }
@@ -1094,5 +1098,30 @@ mod proof7b_tests {
             None
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_cli_spec_canonical_bounded_ids() {
+        assert!(parse_cli_spec("activate:0x200").is_ok());
+        assert!(parse_cli_spec("switch:2").is_ok());
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x000200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "moveresize:0x200:10,10,0,600",
+            "moveresize:0x200:10,10,-5,600",
+            "moveresize:0x200:+10,10,800,600",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
     }
 }
