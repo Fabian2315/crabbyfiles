@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup: encrypted snapshot envelopes v2 (2026-12-21)
+- New `.crabenc` v2 envelope format (`crates/crabby-backup/src/envelope.rs`):
+  random per-envelope data key wrapped into a password slot
+  (PBKDF2-HMAC-SHA256 + HKDF) and an optional recovery-key slot
+  (256-bit key, checksummed base32, shown once, never stored;
+  fingerprint safe for a recovery kit). Payload stays chunked
+  ChaCha20-Poly1305 with the immutable core header as AAD.
+- Password rotation and recovery-slot add/replace/remove are
+  header rewrites (payload bytes verbatim, recovery slot preserved
+  byte-for-byte, wrong old credential leaves the file identical);
+  `reseal_envelope` rotates the data key itself after suspected
+  compromise. Authenticated metadata binds snapshot id, job id and
+  manifest SHA-256; sealed snapshot bundles cross-check the
+  manifest against that metadata before import.
+- Hostile coverage: tamper in every header/slot/chunk region, KDF
+  downgrade, truncation at every boundary, trailing data, chunk
+  reorder, cross-envelope splice (same password), recovery-slot
+  stripping, attacker slot replacement, wrong password/recovery
+  key, metadata canonical strictness, v1/v2 cross-refusal, and
+  real snapshot seal/open fidelity with verify-healthy import.
+- Honest limits: library API only (no GUI/CLI/agent wiring yet),
+  snapshot folders/chunk store stay plain, metadata is
+  authenticated but readable without a credential, PBKDF2 is not
+  memory-hard. v1 exports remain readable. AI-assisted (Muse,
+  chief lane 4).
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
