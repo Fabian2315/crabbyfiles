@@ -29,6 +29,16 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+
+## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
+- [ ] Real-host proof: rename detection and unreadable-folder
+      partial-scan refusal on Windows/macOS (case-insensitive
+      volumes, ACL-denied folders), sparse-file duplicate scan
+      on NTFS/APFS, and large-tree rename-candidate hashing
+      cost on real hardware. Offline chief2341 tests cover the
+      model; permission fixtures self-skip under privileged
+      runners.
+
 ## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
 
 - [ ] Explorer search query/ranking/freshness depth (negation of
