@@ -385,7 +385,7 @@ fn coverage_override(city: &WorldCity) -> Option<i64> {
         "Caracas" => local_unix(2016, 5, 1, 7, 0),
         "Istanbul" => local_unix(2016, 9, 6, 21, 0),
         "Moscow" => local_unix(2014, 10, 25, 22, 0),
-        "Tehran" => local_unix(2022, 9, 21, 19, 0) + 1800,
+        "Tehran" => local_unix(2022, 9, 22, 19, 0) + 1800,
         "Baku" => local_unix(2015, 10, 25, 0, 0),
         _ => return None,
     })
@@ -632,6 +632,28 @@ pub fn resolve_local(
     }
 }
 
+/// Offset in force just before a [`coverage_override`]
+/// city's coverage instant (the DST or old standard offset
+/// the abolition/change fell back from, or sprang forward
+/// from for Caracas; Istanbul was already on +03 DST).
+/// The wall-clock fold/gap at the coverage boundary is
+/// invisible to the fixed-offset catalogue model, so the
+/// checked resolver needs it explicitly.
+fn pre_coverage_offset(city: &WorldCity) -> Option<i32> {
+    Some(match city.name {
+        "Montevideo" => -120,
+        "Suva" => 780,
+        "Apia" => 840,
+        "Almaty" => 360,
+        "Caracas" => -270,
+        "Istanbul" => 180,
+        "Moscow" => 240,
+        "Tehran" => 270,
+        "Baku" => 300,
+        _ => return None,
+    })
+}
+
 /// [`resolve_local`] with coverage honesty: None (the outer
 /// Option) when the requested wall time is before the city's
 /// modelled era, instead of silently resolving it at
@@ -651,8 +673,29 @@ pub fn resolve_local_checked(
         LocalResolution::Ambiguous(a, _) => a,
         LocalResolution::Nonexistent(t) => t,
     };
-    if approx < coverage_start_for_city(city) {
+    let coverage = coverage_start_for_city(city);
+    if approx < coverage {
         return None;
+    }
+    // A wall time inside the fold (or gap) created by the
+    // offset change at the coverage instant itself also
+    // occurred (or never occurred) before coverage: the
+    // fixed-offset model reports its second occurrence as
+    // Unique, which is not a checked answer.
+    if let Some(before) = pre_coverage_offset(city) {
+        let after = effective_offset(city, coverage).0;
+        let wall = days_from_civil(year, month, day) * 86_400
+            + hour as i64 * 3600
+            + minute as i64 * 60
+            + second as i64;
+        let (lo, hi) = if before > after {
+            (coverage + after as i64 * 60, coverage + before as i64 * 60)
+        } else {
+            (coverage + before as i64 * 60, coverage + after as i64 * 60)
+        };
+        if before != after && wall >= lo && wall < hi {
+            return None;
+        }
     }
     Some(resolved)
 }
@@ -1508,7 +1551,17 @@ pub struct ConversionRow {
 /// each hour, so a transition day shows the jump. Empty for
 /// no cities or an out-of-range instant.
 pub fn conversion_table(cities: &[&WorldCity], day_unix: i64) -> Vec<ConversionRow> {
-    if cities.is_empty() || !in_range(day_unix) {
+    // Same 64-city bound as `business_overlap`: without it
+    // a hostile slice forces 24 rows of unbounded width,
+    // and a forged offset produced day shifts far outside
+    // the documented -1..=1.
+    if cities.is_empty()
+        || cities.len() > 64
+        || !in_range(day_unix)
+        || cities
+            .iter()
+            .any(|c| !valid_std_offset(rule_for_city(c), c.offset_min))
+    {
         return Vec::new();
     }
     let day_start = day_unix.div_euclid(86_400) * 86_400;

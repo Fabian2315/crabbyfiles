@@ -166,15 +166,30 @@ fn clean_label(label: &str) -> Result<String, String> {
     if label.chars().any(|c| {
         matches!(
             c,
-            '\u{061c}'
+            '\u{00ad}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2066}'..='\u{206f}'
                 | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
         )
     }) {
-        return Err("label must not contain bidi or zero-width format characters".into());
+        return Err("label must not contain bidi, zero-width, or tag format characters".into());
     }
     if label.chars().count() > MAX_LABEL_CHARS {
         return Err(format!("label too long (cap {MAX_LABEL_CHARS} chars)"));
@@ -1897,10 +1912,14 @@ impl AgentApi {
         now_ms: i64,
         segment_ms: i64,
         max_segment_ms: i64,
+        allow_zero: bool,
     ) -> Result<(), String> {
-        // A zero segment is a paused-at-expiry resume: it
-        // ends immediately, as before, rather than refusing.
+        // A zero segment is only a paused-at-expiry resume:
+        // it ends immediately, as before, rather than
+        // refusing. An idle/finished zero-duration start
+        // would create a running state persistence refuses.
         if segment_ms < 0
+            || (segment_ms == 0 && !allow_zero)
             || segment_ms > max_segment_ms
             || now_ms
                 .checked_add(segment_ms)
@@ -1935,6 +1954,22 @@ impl AgentApi {
                 now,
                 action,
                 "stopwatch cannot be read before it started".into(),
+            );
+        }
+        // Elapsed before the last lap's total is a backwards
+        // clock relative to the lap: banking it would leave
+        // a stopped accumulated time below the lap total,
+        // which persistence refuses to save.
+        if self
+            .stopwatch
+            .laps
+            .last()
+            .is_some_and(|lap| self.stopwatch.elapsed_ms(now_ms) < lap.total_ms)
+        {
+            return self.refuse(
+                now,
+                action,
+                "stopwatch cannot be read before its last lap".into(),
             );
         }
         if self.stopwatch.elapsed_ms(now_ms) > crate::persist::MAX_STOPWATCH_MS {
@@ -2219,7 +2254,8 @@ impl AgentApi {
         let now_ms = self.check_now("start_timer", now)?;
         // Check state before mutating so the refusal is audited
         // without holding a borrow across the log call.
-        let (segment_ms, max_segment_ms) = match self.timers.iter().find(|t| t.id == id) {
+        let (segment_ms, max_segment_ms, allow_zero) = match self.timers.iter().find(|t| t.id == id)
+        {
             None => return self.refuse(now, "start_timer", format!("no timer with id {id}")),
             Some(t) if t.state == TimerState::Running => {
                 return self.refuse(now, "start_timer", format!("timer {id} is already running"));
@@ -2232,10 +2268,18 @@ impl AgentApi {
             Some(t) if t.state == TimerState::Paused => (
                 t.remaining_ms(now_ms),
                 t.duration_ms.min(crate::persist::MAX_TIMER_DURATION_MS),
+                true,
             ),
-            Some(t) => (t.duration_ms, crate::persist::MAX_TIMER_DURATION_MS),
+            Some(t) => (t.duration_ms, crate::persist::MAX_TIMER_DURATION_MS, false),
         };
-        self.check_start_end("start_timer", now, now_ms, segment_ms, max_segment_ms)?;
+        self.check_start_end(
+            "start_timer",
+            now,
+            now_ms,
+            segment_ms,
+            max_segment_ms,
+            allow_zero,
+        )?;
         let timer = self.timer_mut("start_timer", id, now)?;
         let before = timer.state;
         timer.start(now_ms);
@@ -2349,6 +2393,7 @@ impl AgentApi {
             now_ms,
             segment_ms,
             self.focus.phase_duration_ms(),
+            self.focus.state == TimerState::Paused,
         )?;
         let before = self.focus.state;
         self.focus.start(now_ms);
@@ -2522,9 +2567,13 @@ impl AgentApi {
     pub fn skip_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("skip_focus", confirmed, now)?;
         let before = self.focus.phase;
+        // Clamp to the persistable day-stamp range: an
+        // extreme `now` must not poison today_stamp into a
+        // state the next save refuses.
         let local_day = now
             .saturating_add(self.offset_min as i64 * 60)
-            .div_euclid(86_400);
+            .div_euclid(86_400)
+            .clamp(-100_000, 3_000_000);
         self.focus.skip_on_day(local_day);
         self.log(
             now,
@@ -2563,6 +2612,21 @@ impl AgentApi {
                 now,
                 "configure_focus",
                 "focus phase is running; pause or skip it before reconfiguring".into(),
+            );
+        }
+        // Reconfiguring a paused focus phase would credit
+        // the new configured length on completion, however
+        // little of it actually ran (or erase elapsed time
+        // when shrinking): refuse until it finishes/skips.
+        if self.focus.state == TimerState::Paused
+            && self.focus.phase == crate::model::FocusPhase::Focus
+            && focus_minutes != self.focus.focus_minutes
+        {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "focus phase is paused mid-session; finish or skip it before changing its length"
+                    .into(),
             );
         }
         let before = (

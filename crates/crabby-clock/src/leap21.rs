@@ -1290,7 +1290,8 @@ pub fn mm1_metrics21(arrival: f64, service: f64) -> Option<QueueMetrics21> {
     }
     let rho = arrival / service;
     let w = 1.0 / (service - arrival);
-    let wq = w - 1.0 / service;
+    // Direct form: w - 1/service cancels at tiny rho.
+    let wq = arrival / (service * (service - arrival));
     Some(QueueMetrics21 {
         utilisation: rho,
         mean_in_system: arrival * w,
@@ -1322,7 +1323,9 @@ pub fn mm1_wait_quantile21(arrival: f64, service: f64, p: f64) -> Option<f64> {
     if p <= 1.0 - metrics.utilisation {
         return Some(0.0);
     }
-    Some(-((1.0 - p) / metrics.utilisation).ln() / (service - arrival))
+    // ln1p form: the log argument is 1 - epsilon just
+    // above the idle probability.
+    Some(-(-(p - (1.0 - metrics.utilisation)) / metrics.utilisation).ln_1p() / (service - arrival))
 }
 
 /// Offered load in erlangs, `arrival / service`.
@@ -1402,7 +1405,7 @@ pub fn mmc_wait_quantile21(arrival: f64, service: f64, servers: u32, p: f64) -> 
         return Some(0.0);
     }
     let drain = servers as f64 * service - arrival;
-    Some(-((1.0 - p) / metrics.prob_wait).ln() / drain)
+    Some(-(-(p - (1.0 - metrics.prob_wait)) / metrics.prob_wait).ln_1p() / drain)
 }
 
 /// Smallest server count whose M/M/c service level at wait
@@ -1472,7 +1475,14 @@ pub fn sqrt_staffing21(offered_erlangs: f64, beta: f64) -> Option<u32> {
         return None;
     }
     let servers = offered_erlangs + beta * offered_erlangs.sqrt();
-    if servers < 0.0 || servers > MAX_SERVERS21 as f64 {
+    // A negative beta that lands staffing at or below the
+    // offered load is unstable and refused. Beta = 0
+    // (staffing exactly at the load) is the documented
+    // boundary case and still returns the load.
+    if (beta < 0.0 && servers.ceil() <= offered_erlangs)
+        || servers < 0.0
+        || servers > MAX_SERVERS21 as f64
+    {
         return None;
     }
     Some(servers.ceil() as u32)
@@ -1581,8 +1591,20 @@ pub fn mm1k_metrics21(arrival: f64, service: f64, capacity: u32) -> Option<Finit
     }
     let rho = arrival / service;
     let k = capacity as f64;
-    let (p0, mean) = if (rho - 1.0).abs() < 1.0e-12 {
-        (1.0 / (k + 1.0), k / 2.0)
+    let (p0, mean) = if (rho - 1.0).abs() < 0.01 {
+        // Near rho = 1 the closed form cancels two huge
+        // terms (mean reported as capacity at rho = 1+2e-12).
+        // Direct state weights are bounded here: capacity
+        // is capped and rho^capacity stays finite.
+        let mut weight = 1.0;
+        let mut sum = 0.0;
+        let mut weighted = 0.0;
+        for i in 0..=capacity {
+            sum += weight;
+            weighted += i as f64 * weight;
+            weight *= rho;
+        }
+        (1.0 / sum, weighted / sum)
     } else {
         let rho_k1 = rho.powf(k + 1.0);
         if !rho_k1.is_finite() {
@@ -1637,6 +1659,11 @@ pub fn priority_mean_waits21(classes: &[PriorityClass21]) -> Option<Vec<f64>> {
         if !positive21(class.arrival, 1.0e12)
             || !positive21(class.service_mean, 1.0e12)
             || !nonnegative21(class.service_second_moment, 1.0e24)
+            // E[S^2] >= E[S]^2, with equality only for
+            // deterministic service; below that is a
+            // negative variance (forged class).
+            || class.service_second_moment
+                < class.service_mean * class.service_mean * (1.0 - 1.0e-12)
         {
             return None;
         }

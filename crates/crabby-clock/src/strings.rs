@@ -113,6 +113,11 @@ impl Locale {
     /// unsupported language is refused so the caller can exit
     /// 2 instead of silently starting in English.
     pub fn parse_strict(tag: &str) -> Option<Locale> {
+        // Same bounded-tag policy as `parse`: a hostile
+        // megabyte suffix is refused, not scanned.
+        if tag.len() > 64 {
+            return None;
+        }
         let tag = tag.trim();
         let (primary, rest) = match tag.find(['-', '_', '.', '@']) {
             Some(i) => (&tag[..i], &tag[i..]),
@@ -146,6 +151,11 @@ impl Locale {
         // a longer primary (cs_CZ) is a different language.
         let primary = v.split(['-', '_', '.', '@']).next().unwrap_or("");
         if primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix") {
+            // The suffix must still be well-formed:
+            // `C-!!!` is not explicit English.
+            if v.len() > 64 || !valid_locale_suffix(&v[primary.len()..]) {
+                return None;
+            }
             return Some(Locale::En);
         }
         Locale::parse(v)

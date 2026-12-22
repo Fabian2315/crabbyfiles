@@ -2121,7 +2121,10 @@ impl FocusSession {
     /// to start them, so this is an earliest-finish plan, not
     /// a promise.
     pub fn plan(&self, now_ms: i64, count: usize) -> Vec<FocusPlanEntry> {
-        let count = count.min(MAX_PLAN_ENTRIES);
+        self.plan_capped(now_ms, count.min(MAX_PLAN_ENTRIES))
+    }
+
+    fn plan_capped(&self, now_ms: i64, count: usize) -> Vec<FocusPlanEntry> {
         let mut out = Vec::new();
         if count == 0 {
             return out;
@@ -3293,12 +3296,14 @@ impl FocusSession {
             None
         } else {
             // At most two plan entries per remaining session
-            // (focus + break), capped by MAX_PLAN_ENTRIES; a
-            // goal beyond the cap reports the cap's last focus
-            // end rather than inventing a time.
+            // (focus + break). The goal is clamped to 48
+            // sessions, so an internal projection past the
+            // public plan cap is bounded (<= 98 entries) and
+            // the ETA is the goal's real finish, not the
+            // capped plan's last focus end.
             let mut focus_seen = 0u32;
             let mut eta = None;
-            for entry in self.plan(now_ms, MAX_PLAN_ENTRIES) {
+            for entry in self.plan_capped(now_ms, remaining_sessions as usize * 2 + 2) {
                 if entry.phase == FocusPhase::Focus {
                     focus_seen += 1;
                     eta = Some(entry.ends_at_ms);

@@ -364,12 +364,27 @@ fn clean_label(label: &str) -> String {
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
-            '\u{061c}'
+            '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => None,
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => None,
             c => Some(c),
         })
         .collect::<String>()
@@ -859,6 +874,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     || completed_today > completed_total
                     || focused_ms_today < 0
                     || focused_ms_today > focused_ms_total
+                    // Daily analogue of the lifetime cap:
+                    // no more than 240 focused minutes per
+                    // session completed today.
+                    || focused_ms_today as i128 > completed_today as i128 * 240 * 60_000
                     || !(-100_000..=3_000_000).contains(&today_stamp)
                     || (today_stamp == 0 && (completed_today != 0 || focused_ms_today != 0))
                 {
@@ -1068,6 +1087,7 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             // completed session, and daily totals need a
             // real day stamp.
             || f.focused_ms_total as i128 > f.completed_total as i128 * 240 * 60_000
+            || f.focused_ms_today as i128 > f.completed_today as i128 * 240 * 60_000
             || (f.today_stamp == 0 && (f.completed_today != 0 || f.focused_ms_today != 0))
         {
             return Err("focus session out of range; refusing to save".into());
