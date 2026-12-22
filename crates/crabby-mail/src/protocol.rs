@@ -160,6 +160,11 @@ use std::time::Duration;
 
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
+use crate::imap_esearch::{
+    capabilities_offer_search, parse_esearch_line, parse_sort_line, parse_thread_line,
+    sort_keys_wire, validate_search_charset, EsearchResult, EsearchReturn, SortCriterion,
+    ThreadAlgorithm, ThreadTreeNode,
+};
 use crate::quota::{
     capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
@@ -1941,6 +1946,265 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         Ok(out)
+    }
+
+    // ---- ESEARCH / ESORT / SEARCHRES / SORT / THREAD ----
+    // Model and parsers live in crate::imap_esearch. Every
+    // command below is capability-gated by name: when the
+    // server's capabilities are known and the extension is
+    // absent, the call is refused locally with
+    // MailError::Unsupported and nothing is sent.
+
+    pub fn supports_esearch(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ESEARCH")
+    }
+    pub fn supports_esort(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ESORT")
+    }
+    pub fn supports_sort(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SORT")
+    }
+    pub fn supports_thread(&self, algorithm: ThreadAlgorithm) -> bool {
+        capabilities_offer_search(&self.capabilities, algorithm.capability())
+    }
+    pub fn supports_searchres(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SEARCHRES")
+    }
+
+    fn require_search_cap(&mut self, capability: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty()
+            && !capabilities_offer_search(&self.capabilities, capability)
+        {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {capability}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_selected(&self, what: &str) -> MailResult<()> {
+        if self.selected.is_none() {
+            return invalid(format!("{what} requires a selected folder"));
+        }
+        Ok(())
+    }
+
+    /// `UID SEARCH RETURN (...) criteria` (RFC 4731 ESEARCH;
+    /// SAVE in the return options is RFC 5182 SEARCHRES and
+    /// additionally requires that capability). Only the
+    /// requested aggregates cross the wire: COUNT/MIN/MAX
+    /// answers never transfer the full UID list.
+    pub fn esearch(
+        &mut self,
+        criteria: &ImapSearch,
+        options: EsearchReturn,
+    ) -> MailResult<EsearchResult> {
+        self.require_selected("UID SEARCH RETURN")?;
+        let wire = options.wire()?;
+        self.require_search_cap("ESEARCH")?;
+        if options.save {
+            self.require_search_cap("SEARCHRES")?;
+        }
+        let lines = self.command(
+            &format!("UID SEARCH {wire} {}", criteria.to_criteria()?),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_esearch_line(&line.text)? {
+                if !result.uid {
+                    return proto("ESEARCH reply to a UID SEARCH lacks the UID marker");
+                }
+                return Ok(result);
+            }
+        }
+        proto("server sent no ESEARCH reply")
+    }
+
+    /// `UID SORT (keys) charset criteria` (RFC 5256): UIDs in
+    /// server sort order. DISPLAYFROM/DISPLAYTO keys
+    /// (RFC 5957) ride the same SORT capability.
+    pub fn sort_search(
+        &mut self,
+        criteria: &ImapSearch,
+        keys: &[SortCriterion],
+        charset: &str,
+    ) -> MailResult<Vec<u64>> {
+        self.require_selected("UID SORT")?;
+        validate_search_charset(charset)?;
+        let keys = sort_keys_wire(keys)?;
+        self.require_search_cap("SORT")?;
+        let lines = self.command(
+            &format!("UID SORT {keys} {charset} {}", criteria.to_criteria()?),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_sort_line(&line.text)? {
+                return Ok(result);
+            }
+        }
+        proto("server sent no SORT reply")
+    }
+
+    /// `UID SORT RETURN (...) (keys) charset criteria`
+    /// (RFC 5267 ESORT): ESEARCH aggregates over the sorted
+    /// result; ALL keeps sort order (see
+    /// [`EsearchResult::all`]).
+    pub fn esort_search(
+        &mut self,
+        criteria: &ImapSearch,
+        keys: &[SortCriterion],
+        charset: &str,
+        options: EsearchReturn,
+    ) -> MailResult<EsearchResult> {
+        self.require_selected("UID SORT RETURN")?;
+        validate_search_charset(charset)?;
+        let keys = sort_keys_wire(keys)?;
+        let wire = options.wire()?;
+        self.require_search_cap("ESORT")?;
+        if options.save {
+            self.require_search_cap("SEARCHRES")?;
+        }
+        let lines = self.command(
+            &format!(
+                "UID SORT {wire} {keys} {charset} {}",
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_esearch_line(&line.text)? {
+                if !result.uid {
+                    return proto("ESORT reply to a UID SORT lacks the UID marker");
+                }
+                return Ok(result);
+            }
+        }
+        proto("server sent no ESEARCH reply to ESORT")
+    }
+
+    /// `UID THREAD algorithm charset criteria` (RFC 5256):
+    /// the server's thread forest, dummy roots (`id: None`)
+    /// preserved where a parent message is missing.
+    pub fn thread_search(
+        &mut self,
+        criteria: &ImapSearch,
+        algorithm: ThreadAlgorithm,
+        charset: &str,
+    ) -> MailResult<Vec<ThreadTreeNode>> {
+        self.require_selected("UID THREAD")?;
+        validate_search_charset(charset)?;
+        self.require_search_cap(algorithm.capability())?;
+        let lines = self.command(
+            &format!(
+                "UID THREAD {} {charset} {}",
+                algorithm.wire(),
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_thread_line(&line.text)? {
+                return Ok(result);
+            }
+        }
+        proto("server sent no THREAD reply")
+    }
+
+    /// `UID FETCH $ (...)` (RFC 5182): headers for the saved
+    /// search result, without re-sending the UID list. The
+    /// saved set is whatever the last SAVE search stored;
+    /// this client does not track its contents, so callers
+    /// must use it immediately after that search.
+    pub fn fetch_saved_headers(&mut self) -> MailResult<Vec<RemoteMessage>> {
+        self.require_selected("UID FETCH $")?;
+        self.require_search_cap("SEARCHRES")?;
+        let items = if self.condstore_active {
+            "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        } else {
+            "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        };
+        let lines = self.command(&format!("UID FETCH $ ({items})"), None)?;
+        let mut out = Vec::new();
+        for line in lines {
+            if let Some(msg) = parse_fetch_line(line) {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `UID STORE $ +|-FLAGS (...)` (RFC 5182). `\\Deleted`
+    /// is refused like [`ImapClient::store_flags_set`]:
+    /// permanent deletion goes through the expunge path.
+    pub fn store_saved_flags(&mut self, add: &Flags, remove: &Flags) -> MailResult<()> {
+        self.require_selected("UID STORE $")?;
+        if add.deleted || remove.deleted {
+            return invalid("UID STORE $ flag delta must not carry \\Deleted");
+        }
+        self.require_search_cap("SEARCHRES")?;
+        for (sign, flags) in [('+', add), ('-', remove)] {
+            let list = flags_to_imap(flags);
+            if list == "()" {
+                continue;
+            }
+            self.command(&format!("UID STORE $ {sign}FLAGS {list}"), None)?;
+        }
+        Ok(())
+    }
+
+    fn saved_move_or_copy(&mut self, verb: &str, dest_folder: &str) -> MailResult<MoveResult> {
+        self.require_selected(&format!("UID {verb} $"))?;
+        if let Some(selected) = &self.selected {
+            let same = selected == dest_folder
+                || (selected.eq_ignore_ascii_case("INBOX")
+                    && dest_folder.eq_ignore_ascii_case("INBOX"));
+            if same {
+                return invalid(format!(
+                    "UID {verb} $ destination is the selected folder itself"
+                ));
+            }
+        }
+        self.require_search_cap("SEARCHRES")?;
+        if verb == "MOVE" {
+            self.require_search_cap("MOVE")?;
+        }
+        let queued_before = self.pending_events.len();
+        let (lines, tagged) =
+            self.command_with_tagged(&format!("UID {verb} $ {}", imap_quote(dest_folder)?), None)?;
+        self.pending_events.truncate(queued_before);
+        let mut result = parse_copyuid(&tagged);
+        result.used_move = verb == "MOVE";
+        result.source_removed = verb == "MOVE";
+        result.expunged = lines
+            .iter()
+            .filter_map(|l| parse_untagged_event(&l.text))
+            .filter_map(|e| match e {
+                MailboxEvent::Expunge { seq } => Some(seq),
+                _ => None,
+            })
+            .collect();
+        Ok(result)
+    }
+
+    /// `UID COPY $ dest` (RFC 5182): copy the saved search
+    /// result without re-sending its UID list.
+    pub fn copy_saved(&mut self, dest_folder: &str) -> MailResult<MoveResult> {
+        self.saved_move_or_copy("COPY", dest_folder)
+    }
+
+    /// `UID MOVE $ dest` (RFC 5182 + RFC 6851). No COPY +
+    /// expunge fallback: without MOVE this refuses honestly
+    /// rather than approximating a move of a set whose
+    /// contents this client has not enumerated.
+    pub fn move_saved(&mut self, dest_folder: &str) -> MailResult<MoveResult> {
+        self.saved_move_or_copy("MOVE", dest_folder)
     }
 
     fn fetch(&mut self, uid_set: &str, items: &str) -> MailResult<Vec<RemoteMessage>> {
@@ -14781,6 +15045,144 @@ mod tests {
         client.capability().unwrap();
         assert!(!client.supports_quota());
         assert!(client.get_quota_root("INBOX").is_err());
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn esearch_esort_thread_searchres_over_mock_server() {
+        use crate::imap_esearch::{EsearchReturn, SortCriterion, SortKey, ThreadAlgorithm};
+        let caps = "IMAP4rev1 ESEARCH ESORT SORT THREAD=REFERENCES SEARCHRES MOVE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 3 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SORT RETURN") {
+                    send(w, "* ESEARCH UID COUNT 2 ALL 9,4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SORT") {
+                    send(w, "* SORT 9 4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID THREAD") {
+                    send(w, "* THREAD (4)(9)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH RETURN") {
+                    send(w, "* ESEARCH UID MIN 4 MAX 9 COUNT 2\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID STORE $") {
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID COPY $") {
+                    send(w, &format!("{tag} OK [COPYUID 888 4,9 1,2] copied\r\n"));
+                } else if upper.contains("UID MOVE $") {
+                    send(w, "* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK [COPYUID 888 4,9 3,4] moved\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_esearch() && client.supports_esort());
+        assert!(client.supports_sort() && client.supports_searchres());
+        assert!(client.supports_thread(ThreadAlgorithm::References));
+        assert!(!client.supports_thread(ThreadAlgorithm::OrderedSubject));
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        let result = client
+            .esearch(
+                &criteria,
+                EsearchReturn {
+                    min: true,
+                    max: true,
+                    count: true,
+                    save: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (result.min, result.max, result.count),
+            (Some(4), Some(9), Some(2))
+        );
+        let keys = [SortCriterion::reversed(SortKey::Date)];
+        assert_eq!(
+            client.sort_search(&criteria, &keys, "UTF-8").unwrap(),
+            vec![9, 4]
+        );
+        let sorted = client
+            .esort_search(&criteria, &keys, "UTF-8", EsearchReturn::all_only())
+            .unwrap();
+        assert_eq!(
+            sorted.expand_all(10).unwrap(),
+            vec![9, 4],
+            "sort order kept"
+        );
+        let roots = client
+            .thread_search(&criteria, ThreadAlgorithm::References, "UTF-8")
+            .unwrap();
+        assert_eq!(roots.len(), 2);
+        // ORDEREDSUBJECT not advertised: refused locally, no wire.
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .thread_search(&criteria, ThreadAlgorithm::OrderedSubject, "UTF-8")
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let flagged = Flags {
+            flagged: true,
+            ..Default::default()
+        };
+        client
+            .store_saved_flags(&flagged, &Flags::default())
+            .unwrap();
+        let copied = client.copy_saved("Archive").unwrap();
+        assert!(!copied.used_move);
+        let moved = client.move_saved("Archive").unwrap();
+        assert!(moved.used_move && moved.source_removed);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains("UID SEARCH RETURN (MIN MAX COUNT SAVE) UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SORT (REVERSE DATE) UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SORT RETURN (ALL) (REVERSE DATE) UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID THREAD REFERENCES UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(sent.contains("UID STORE $ +FLAGS (\\Flagged)"), "{sent}");
+        assert!(sent.contains("UID COPY $ \"Archive\""), "{sent}");
+        assert!(sent.contains("UID MOVE $ \"Archive\""), "{sent}");
         let _ = client.logout();
         server.join().unwrap();
     }

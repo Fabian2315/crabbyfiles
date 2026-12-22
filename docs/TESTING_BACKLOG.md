@@ -6053,3 +6053,13 @@ app, the testing still owed before the app can be called done.
       duplicate-review/merge UI (no UI in this bundle).
 - [ ] Real-library proof: large real note corpus scan timing
       and threshold tuning on real duplicates (fixtures only).
+
+## Mail IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22, chief lane 3)
+- [ ] Real-server proof owed: Cyrus/Dovecot/Gmail
+      advertisement spellings (ESEARCH/ESORT/SORT/
+      THREAD=/SEARCHRES), ESORT ALL wire ordering vs
+      compacted ranges, THREAD dummy-root shapes from a
+      real mailbox, and SEARCHRES `$` lifetime across
+      SELECT/EXPUNGE/other-client changes. Mock-server and
+      parser tests only so far; sync/GUI wiring owed
+      separately (plain UID SEARCH remains the live path).

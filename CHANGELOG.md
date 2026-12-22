@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+- **Server-side search aggregates, sorting, threading, and
+  saved results** (AI-assisted, Roshan-directed; chief lane 3):
+  new `crates/crabby-mail/src/imap_esearch.rs` plus
+  `ImapClient` methods beside `search()` — ESEARCH
+  `RETURN (MIN MAX ALL COUNT)` (RFC 4731, ALL kept in wire
+  order as ranges with capped expansion, cross-field
+  inconsistencies reported as warnings), ESORT (RFC 5267)
+  and plain SORT (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957,
+  REVERSE per key), THREAD REFERENCES/ORDEREDSUBJECT
+  (RFC 5256, bounded nested-tree parsing with dummy roots),
+  and SEARCHRES (RFC 5182) `SAVE` plus `UID FETCH/STORE/
+  COPY/MOVE $`. Every command is capability-gated by name;
+  unadvertised extensions are refused locally and nothing
+  is sent. Honest limits: protocol layer only — sync/GUI
+  still use plain `UID SEARCH` and local sort/thread, no
+  PARTIAL (RFC 9394) / FUZZY (RFC 6203), no real-server
+  proof yet.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
