@@ -75,6 +75,8 @@ pub mod phonetic;
 pub mod piecetable;
 #[cfg(test)]
 mod proof15;
+#[cfg(test)]
+mod proof16;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
