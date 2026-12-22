@@ -136,7 +136,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::transport_security::{nosniff_block, referrer_header, NosniffKind, ReferrerPolicy};
+use crate::transport_security::{
+    embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
+    PermissionsPolicy, ReferrerPolicy, XFrameOptions,
+};
 use crate::url::parse_absolute;
 use crate::web_security::{CspSet, ResourceKind};
 
@@ -582,6 +585,18 @@ pub struct Document {
     /// and policy-suppressed navigations. Set by the shell
     /// from the actual navigation, never by page content.
     pub referrer: String,
+    /// `Cross-Origin-Opener-Policy` from the document
+    /// response (header only; no meta equivalent exists).
+    pub coop: Coop,
+    /// `Cross-Origin-Embedder-Policy` from the document
+    /// response. Enforced on cross-origin subresource use
+    /// via [`Document::embedding_block_for`].
+    pub coep: Coep,
+    /// `Permissions-Policy` from the document response.
+    pub permissions_policy: PermissionsPolicy,
+    /// `X-Frame-Options` from the document response, when
+    /// a valid value arrived.
+    pub x_frame_options: Option<XFrameOptions>,
 }
 
 impl Document {
@@ -620,16 +635,68 @@ impl Document {
 
     /// Attach response security headers before subresources
     /// or scripts run: CSP (as [`Document::apply_csp_headers`])
-    /// plus `Referrer-Policy`, which overrides any
-    /// `<meta name="referrer">` policy from parse. HSTS is
-    /// handled in the fetch layer itself (it must apply to
-    /// redirect hops and non-document responses too).
-    /// Returns the number of enforced CSP header policies.
+    /// plus `Referrer-Policy` (overrides any
+    /// `<meta name="referrer">` policy from parse), COOP,
+    /// COEP, `Permissions-Policy`, and `X-Frame-Options`.
+    /// HSTS is handled in the fetch layer itself (it must
+    /// apply to redirect hops and non-document responses
+    /// too). Returns the number of enforced CSP header
+    /// policies.
     pub fn apply_response_security_headers(&mut self, headers: &[(String, String)]) -> usize {
         if let Some(policy) = ReferrerPolicy::from_headers(headers) {
             self.referrer_policy = policy;
         }
+        self.coop = Coop::from_headers(headers);
+        self.coep = Coep::from_headers(headers);
+        self.permissions_policy = PermissionsPolicy::from_headers(headers);
+        self.x_frame_options = XFrameOptions::from_headers(headers);
         self.apply_csp_headers(headers)
+    }
+
+    /// `window.isSecureContext` for this document.
+    pub fn is_secure_context(&self) -> bool {
+        crate::transport_security::is_secure_context_url(&self.source_url)
+    }
+
+    /// `window.crossOriginIsolated` for this document:
+    /// secure context + COOP `same-origin` + COEP
+    /// `require-corp`/`credentialless`.
+    pub fn cross_origin_isolated(&self) -> bool {
+        crate::transport_security::cross_origin_isolated(&self.source_url, self.coop, self.coep)
+    }
+
+    /// CORP/COEP decision for a fetched subresource of
+    /// this document: `Some(reason)` means the response
+    /// must not be used (not applied, executed, or
+    /// decoded). Callers check before use; the bytes were
+    /// already downloaded by the synchronous fetch layer.
+    pub fn embedding_block_for(
+        &self,
+        resource_url: &str,
+        response_headers: &[(String, String)],
+        mode: EmbedMode,
+    ) -> Option<String> {
+        embedding_block(
+            &self.source_url,
+            self.coep,
+            resource_url,
+            response_headers,
+            mode,
+        )
+    }
+
+    /// Framing decision for this document under the given
+    /// ancestor chain (empty = top-level). CSP
+    /// `frame-ancestors` takes precedence over
+    /// `X-Frame-Options`. No iframe model enforces this
+    /// yet; it is the evaluated decision, labeled as such.
+    pub fn framing_block(&self, ancestors: &[&str]) -> Option<String> {
+        crate::transport_security::framing_block(
+            &self.source_url,
+            &self.csp,
+            self.x_frame_options,
+            ancestors,
+        )
     }
 
     /// Re-apply current CSP to parsed DOM/cascade (base URI,
@@ -815,6 +882,7 @@ impl Document {
             base: &str,
             source_url: &str,
             csp: &CspSet,
+            coep: Coep,
             referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
@@ -861,7 +929,15 @@ impl Document {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
-                                    .is_none() =>
+                                    .is_none()
+                                && embedding_block(
+                                    source_url,
+                                    coep,
+                                    &fetched.final_url,
+                                    &fetched.headers,
+                                    EmbedMode::NoCors,
+                                )
+                                .is_none() =>
                         {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
@@ -872,6 +948,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 source_url,
                                 csp,
+                                coep,
                                 referrer_policy,
                                 depth + 1,
                                 visited,
@@ -962,6 +1039,7 @@ impl Document {
                         &base,
                         &source_url,
                         &csp,
+                        self.coep,
                         self.referrer_policy,
                         0,
                         &mut visited,
@@ -994,6 +1072,13 @@ impl Document {
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
                                     .is_none()
+                                && self
+                                    .embedding_block_for(
+                                        &fetched.final_url,
+                                        &fetched.headers,
+                                        EmbedMode::NoCors,
+                                    )
+                                    .is_none()
                                 && integrity.as_deref().is_none_or(|i| {
                                     crate::web_security::verify_integrity(i, &fetched.bytes).is_ok()
                                 }) =>
@@ -1014,6 +1099,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 &source_url,
                                 &csp,
+                                self.coep,
                                 self.referrer_policy,
                                 0,
                                 &mut visited,
@@ -1081,29 +1167,44 @@ impl Document {
                 }
             };
             let policy = element_policy.unwrap_or(self.referrer_policy);
-            match fetch_binary_with_referrer(&fetch_url, Some(&self.source_url.clone()), policy) {
-                Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
-                    Ok(img) if img.width <= 4096 && img.height <= 4096 => {
-                        // Downscale huge decodes so layout/paint stay
-                        // cheap; aspect is preserved by thumbnail().
-                        let img = if img.width > 1600 || img.height > 1600 {
-                            img.thumbnail(1600, 1600)
-                        } else {
-                            img
-                        };
-                        self.images.insert(url, Arc::new(img));
-                        loaded += 1;
-                    }
-                    Ok(_) => {
-                        self.image_errors
-                            .insert(url, "image larger than 4096x4096".into());
+            match fetch_binary_fetched_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
+                Ok(fetched) => {
+                    if let Some(reason) = self.embedding_block_for(
+                        &fetched.final_url,
+                        &fetched.headers,
+                        EmbedMode::NoCors,
+                    ) {
+                        self.image_errors.insert(url, reason);
                         failed += 1;
+                        continue;
                     }
-                    Err(e) => {
-                        self.image_errors.insert(url, e.to_string());
-                        failed += 1;
+                    match render::decode_image(&fetched.bytes) {
+                        Ok(img) if img.width <= 4096 && img.height <= 4096 => {
+                            // Downscale huge decodes so layout/paint stay
+                            // cheap; aspect is preserved by thumbnail().
+                            let img = if img.width > 1600 || img.height > 1600 {
+                                img.thumbnail(1600, 1600)
+                            } else {
+                                img
+                            };
+                            self.images.insert(url, Arc::new(img));
+                            loaded += 1;
+                        }
+                        Ok(_) => {
+                            self.image_errors
+                                .insert(url, "image larger than 4096x4096".into());
+                            failed += 1;
+                        }
+                        Err(e) => {
+                            self.image_errors.insert(url, e.to_string());
+                            failed += 1;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     self.image_errors.insert(url, e.to_string());
                     failed += 1;
@@ -1214,12 +1315,27 @@ impl Document {
                         continue;
                     }
                 };
-                match fetch_binary_with_referrer(
+                match fetch_binary_fetched_with_referrer(
                     &url,
                     Some(&self.source_url.clone()),
                     self.referrer_policy,
                 ) {
-                    Ok((final_url, _mime, bytes)) => {
+                    Ok(fetched) => {
+                        let final_url = fetched.final_url.clone();
+                        let bytes = &fetched.bytes;
+                        // Webfonts load in CORS mode in
+                        // browsers: a cross-origin font needs
+                        // Access-Control-Allow-Origin (which
+                        // also satisfies COEP); CORP alone
+                        // does not approve a font.
+                        if let Some(reason) = self.embedding_block_for(
+                            &fetched.final_url,
+                            &fetched.headers,
+                            EmbedMode::Cors,
+                        ) {
+                            last_error = reason;
+                            continue;
+                        }
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
                                 "font is {} bytes, over the {MAX_WEBFONT_BYTES}-byte cap",
@@ -1724,6 +1840,10 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         csp,
         referrer_policy,
         referrer: String::new(),
+        coop: Coop::default(),
+        coep: Coep::default(),
+        permissions_policy: PermissionsPolicy::default(),
+        x_frame_options: None,
     }
 }
 
@@ -16496,13 +16616,24 @@ pub fn fetch_binary_with_referrer(
     top_level_url: Option<&str>,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<(String, String, Vec<u8>)> {
-    let fetched = fetch_kind(
+    let fetched = fetch_binary_fetched_with_referrer(url, top_level_url, referrer_policy)?;
+    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+}
+
+/// [`fetch_binary_with_referrer`] keeping the whole
+/// [`Fetched`] (response headers included), for callers
+/// that must run CORP/COEP checks before using the bytes.
+pub fn fetch_binary_fetched_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
         &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
-    )?;
-    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+    )
 }
 
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -18819,6 +18950,80 @@ mod tests {
         let err = fetch(&format!("http://127.0.0.1:{port}/loop")).unwrap_err();
         assert!(err.to_string().contains("too many redirects"), "{err}");
         assert_eq!(server.join().unwrap().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn coep_corp_gate_cross_origin_stylesheet_use() {
+        // Document response carries COOP/COEP/Permissions-
+        // Policy/XFO; a cross-origin stylesheet without CORP
+        // must not be applied under require-corp, one with
+        // CORP cross-origin must.
+        let (port, server) = serve_n(2, |request| {
+            let (body, corp) = if request.contains("/allowed.css") {
+                (
+                    ".allowed { color: red }",
+                    "Cross-Origin-Resource-Policy: cross-origin\r\n",
+                )
+            } else {
+                (".blocked { color: blue }", "")
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n{corp}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let html = format!(
+            "<html><head>\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/blocked.css\">\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/allowed.css\">\
+             </head><body>hi</body></html>"
+        );
+        let mut doc = parse_html(&html, "https://example.com/page");
+        // http subresources on an https page would hit mixed
+        // content first; use an http document on another
+        // origin (different host) so CORP/COEP is the gate.
+        doc.source_url = "http://example.com/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        doc.apply_response_security_headers(&[
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            ("Cross-Origin-Embedder-Policy".into(), "require-corp".into()),
+            (
+                "Permissions-Policy".into(),
+                "camera=(), geolocation=(self)".into(),
+            ),
+            ("X-Frame-Options".into(), "DENY".into()),
+        ]);
+        assert_eq!(doc.coop, Coop::SameOrigin);
+        assert_eq!(doc.coep, Coep::RequireCorp);
+        // http public host is not a secure context, so not
+        // isolated despite COOP+COEP.
+        assert!(!doc.is_secure_context());
+        assert!(!doc.cross_origin_isolated());
+        assert!(!doc.permissions_policy.feature_allowed(
+            "camera",
+            &doc.source_url,
+            &doc.source_url
+        ));
+        assert!(doc.framing_block(&["https://example.com/wrap"]).is_some());
+        assert!(doc.framing_block(&[]).is_none());
+        // Load from a loopback document origin (different
+        // port = cross-origin): a public document fetching
+        // 127.0.0.1 would be refused by the private-address
+        // guard before CORP/COEP ever applies.
+        doc.source_url = "http://127.0.0.1:9/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        assert_eq!(server.join().unwrap().len(), 2);
+        // The allowed sheet is in the cascade; the blocked
+        // one never reached it.
+        let css_text = format!("{:?}", doc.stylesheets);
+        assert!(css_text.contains("allowed"), "{css_text}");
+        assert!(!css_text.contains("blocked"), "{css_text}");
+        // Same headers on https: isolated.
+        doc.source_url = "https://example.com/page".to_string();
+        assert!(doc.is_secure_context());
+        assert!(doc.cross_origin_isolated());
     }
 
     #[test]

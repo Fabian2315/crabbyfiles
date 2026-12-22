@@ -417,6 +417,23 @@ Real today:
   redirect resolution. Model only: not wired into the network
   stack, no dynamic/session rules or compiled index yet (see
   GAPS.md).
+- **Cross-origin isolation + embedding policies**
+  (`src/transport_security.rs`, with HSTS/Referrer-Policy/
+  nosniff): COOP/COEP parsed from the document response,
+  `window.crossOriginIsolated` (secure context + COOP
+  `same-origin` + COEP `require-corp`/`credentialless`) and
+  `window.isSecureContext` exposed to script; CORP/COEP
+  enforced before a cross-origin stylesheet/`@import`,
+  script, image, or webfont is used (fonts and module
+  scripts are CORS loads: cross-origin needs
+  `Access-Control-Allow-Origin`); `Permissions-Policy`
+  allowlists evaluated (header, else known-feature
+  defaults) as `document.permissionsPolicy`;
+  `X-Frame-Options` evaluated with CSP `frame-ancestors`
+  precedence. Honest limits: no opener severing, COEP
+  `credentialless` credential omission unmodeled, no
+  reporting client, no iframe model to refuse framing in,
+  Permissions-Policy gates no API yet (none exists).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -559,6 +576,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   parse/validate, match patterns, consent inventory.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate + request evaluation model.
+- `src/transport_security.rs` -- HSTS, Referrer-Policy,
+  nosniff, COOP/COEP/CORP, Permissions-Policy,
+  X-Frame-Options.
+- `src/web_security.rs` -- CSP, mixed content, CORS, SRI.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
