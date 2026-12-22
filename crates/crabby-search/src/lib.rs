@@ -40,6 +40,7 @@ pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
 pub mod overlay;
+pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
 pub mod query_recovery;
@@ -84,6 +85,10 @@ pub use model::{
 pub use overlay::{
     empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
     OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
+};
+pub use overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+    MAX_DIAGNOSTIC_CHIPS, MAX_EXPLANATION_CHIPS, MAX_RECOVERY_CHIPS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{

@@ -28,11 +28,25 @@ only, the preview pane stays opaque paper in every theme.
 - **Keyboard-first**: type to search (focus is always the
   query), Up/Down, PageUp/PageDown, Enter runs, Tab/Shift+Tab
   cycles category chips, Ctrl+1-9 quick-runs the numbered
-  rows, Ctrl+K clears, Ctrl+Z undoes, Esc clears then closes.
+  rows, Alt+1-8 applies a fix/recovery chip, Ctrl+K clears,
+  Ctrl+Z undoes, Esc clears then closes.
   Destructive actions require a second Enter to confirm.
 - **Query prefixes**: `app:` `file:` `set:` `act:` `clip:`,
   `>` actions, `=` calculator; bare math (`128*46`,
   `sqrt(144)`, `50%`) is detected automatically.
+- **Query-understanding chips** (`src/overlay_chips.rs`):
+  category chips carry facet counts over the unfiltered
+  top-60 (zero-count categories disabled-looking but still
+  clickable, capped counts marked `60+`); a row under them
+  shows scope/terms/phrases/exclusions/operators/conversion
+  as parsed, diagnostic chips for broken/contradictory
+  operators with a clickable fix, and an empty list explains
+  itself (headline reason) with widening-rewrite,
+  typo-suggestion (non-clipboard/non-sensitive titles only)
+  and clear-filter chips. Click or Alt+1..8 applies a chip;
+  chips only rewrite the query or clear the filter, never
+  execute. Scope prefixes are stripped before diagnosis and
+  re-attached to rewrites; labels are sanitised and bounded.
 - **Preview pane**: heading, category + honest source chips,
   description, metadata (kind/size/modified for files, etc.),
   and the action button whose label says whether Enter acts

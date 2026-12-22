@@ -30,6 +30,22 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
+- [ ] Real-host proof: drive the overlay on Linux, Windows,
+      and macOS with a broken operator (`file:exts:pdf`), a
+      contradictory filter pair, a typo with a suggestion,
+      and a category filter that alone empties the list;
+      confirm facet counts, diagnostic/fix/recovery chips,
+      click and Alt+1..8 application, and that no chip ever
+      executes a result. Offline chief1111 tests cover the
+      chip model (scope handling, sanitising, bounds, facet
+      labels) plus headless Light/Dark/Glass renders; live
+      keyboard/mouse and screen-reader announcement of the
+      chip row are unproven.
+- [ ] Facet counts beyond the overlay top-60 (currently
+      honest lower bounds marked `60+` when capped) if a
+      counted-search API lands in the engine.
+
 ## Search clipboard store refresh owed (2026-12-22 08:41 EST, chief/0841-lane5)
 - [ ] Real-host proof: run the overlay with
       `--clipboard-store` against a store the Crabby

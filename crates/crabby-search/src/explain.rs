@@ -16,7 +16,8 @@
 //! the engine's ranking inside each section and does not
 //! re-rank; the agent facade wires these helpers behind
 //! `AgentApi::explain_query` (permission-filtered suggestion
-//! vocabulary), overlay chips rendering is still owed.
+//! vocabulary), and the overlay renders them as
+//! query-understanding chips (`overlay_chips`).
 
 use crate::model::{parse_query, tokenize_query, Category, QueryToken, ScoredItem};
 use crate::unit_convert;

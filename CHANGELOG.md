@@ -311,6 +311,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   bus registration owed, metadata readable without a
   credential (authenticated on open), PBKDF2 not memory-hard,
   no real Windows/macOS proof yet.
+### Search: overlay query-understanding chips (2026-12-22)
+- **The explain/query-recovery layers now render in the
+  overlay** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented "overlay chips rendering is still
+  owed" gap: category chips carry facet counts (unfiltered
+  top-60, zero-count categories disabled-looking but
+  clickable, capped counts `60+`), a query-understanding row
+  shows scope/terms/phrases/exclusions/operators/conversion,
+  broken or contradictory operators get diagnostic chips
+  with a clickable fix, and an empty result list explains
+  itself with widening-rewrite, typo-suggestion
+  (non-clipboard/non-sensitive titles only, via new
+  `Engine::suggestion_titles`) and clear-filter chips.
+  Click or Alt+1..8 applies a chip; chips only rewrite the
+  query or clear the filter, never execute. Pure bounded
+  model in `crates/crabby-search/src/overlay_chips.rs`
+  (scope stripped before diagnosis and re-attached to
+  rewrites, sanitised/bounded labels); agent facade
+  unchanged. Honest limits: facet counts are top-60 lower
+  bounds when capped, chip cache refreshes on query/filter/
+  count change, and real-host keyboard/mouse proof is owed
+  (TESTING_BACKLOG).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

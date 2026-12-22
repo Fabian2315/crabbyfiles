@@ -32,7 +32,14 @@ Type to search. Prefixes scope results: `app:` `file:` `set:`
 math like `128*46` works too). Up/Down select, Enter runs,
 Tab cycles category, Ctrl+1-9 quick-runs, Ctrl+Z undoes,
 Esc clears then closes. Destructive actions need a second
-Enter to confirm.
+Enter to confirm. Category chips carry facet counts for the
+current query (zero-count categories render disabled but
+stay clickable); the row under them shows how the query was
+understood (scope, terms, phrases, exclusions, operators,
+conversion), diagnostics for a broken operator with a
+clickable fix, and an empty result list explains itself with
+widening-rewrite and typo-suggestion chips - click one or
+press its Alt+1..8 number to apply the rewritten query.
 
 ## Honest provider status
 
@@ -74,16 +81,26 @@ audit, and undo — not a network endpoint.
   phrases/exclusions/operators), category grouping + facet
   counts, bounded result pagination, and typo-correction
   suggestions drawn only from candidate titles. Wired into
-  the agent facade as `explain_query` (see `agent` below);
-  overlay chips rendering is still owed.
+  the agent facade as `explain_query` (see `agent` below)
+  and rendered in the overlay as query-understanding chips
+  (see `overlay_chips` below).
 - `query_recovery` — query diagnostics + zero-result recovery:
   validates a query against the operator grammar the index
   really implements (invalid/empty values, near-miss operator
   names with a rewritten fix, contradictory ext/kind/size/date
   filters, term caps), and plans ordered widening rewrites
   built only from the user's own tokens. Also behind the
-  agent `explain_query` verb; overlay chips rendering is
-  owed, like `explain`.
+  agent `explain_query` verb and the overlay chips.
+- `overlay_chips` — the overlay rendering model for
+  `explain` + `query_recovery`: facet-count category labels
+  (zeros disabled, capped counts marked `60+`), explanation
+  chips, diagnostic chips with clickable fixes, and
+  zero-result recovery chips (relaxations, typo suggestions
+  from non-clipboard/non-sensitive titles only, clear-filter
+  when the filter alone emptied the list). Scope prefixes
+  are stripped before diagnosis and re-attached to every
+  rewrite, labels are sanitised/bounded, and a chip can only
+  rewrite the query or clear the filter - never execute.
 - `calc` — arithmetic evaluator (`+ - * / % ^`, parens,
   percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/trig).
 - `agent` — semantic facade: query/execute/undo behind

@@ -1225,6 +1225,20 @@ impl Engine {
         self.candidates("", scope)
     }
 
+    /// Typo-suggestion vocabulary for the overlay: candidate
+    /// titles in `scope` with clipboard and sensitive items
+    /// always excluded, so clipboard text can never leak into
+    /// a "did you mean" chip. This is the only candidate-title
+    /// surface outside the crate; raw candidates stay behind
+    /// the agent facade's permission gate above.
+    pub fn suggestion_titles(&self, scope: Option<Category>) -> Vec<String> {
+        self.candidate_items(scope)
+            .into_iter()
+            .filter(|item| item.category != Category::Clipboard && !item.sensitive)
+            .map(|item| item.title)
+            .collect()
+    }
+
     pub fn find(&self, id: &str) -> Option<SearchItem> {
         if id.is_empty() || id.chars().count() > MAX_ITEM_ID_CHARS {
             return None;
