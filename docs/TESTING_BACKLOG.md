@@ -6287,3 +6287,13 @@ app, the testing still owed before the app can be called done.
       against a real profile home, jobs-file atomic save on
       NTFS/APFS, GUI instantiate/apply surfaces (not in this
       bundle), agent-bus verbs.
+## Browser Reporting API client model (2026-12-22, chief/1511-lane2b)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib reporting::` 15/15; full
+      `crabby-browser --lib` 891/891 (876 base + 15);
+      `rustfmt` clean on the new module, no new warnings.
+- [ ] Engine/fetch wiring proof: enqueue at CSP/COOP/COEP
+      violation sites and transmit planned deliveries
+      against a real reporting endpoint (model only so far).
+- [ ] Real-Windows Browser proof incl. TLS ROOT-store
+      retest (still owed by Roshan; not claimed here).

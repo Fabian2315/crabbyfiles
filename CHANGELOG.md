@@ -340,6 +340,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   English month/weekday chrome like the existing custom-time
   row, no daemon claim (reminders still do not fire while
   Notes is closed), VM/headless proof only.
+### Browser: Reporting API client model (2026-12-22)
+- **CSP/COOP/COEP/NEL reporting now has a client core**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented "no reporting client" gap at the model layer
+  in `crates/crabby-browser` (new `src/reporting.rs`).
+  Endpoint groups parse from `Reporting-Endpoints` and
+  legacy `Report-To` (https-only endpoints with a loopback
+  exception, credentials/fragments refused, `max_age`
+  expiry, `include_subdomains` scoping, priority/weighted
+  choice); NEL policies carry deterministic
+  success/failure sampling; typed report bodies
+  (csp-violation, coop, coep, deprecation, intervention,
+  crash, network-error) are redacted at construction
+  (cross-origin blocked URIs reduce to their origin,
+  credentials/fragments never enter a report); a bounded
+  per-origin queue coalesces duplicates, delivery planning
+  batches `application/reports+json` (plus the legacy
+  `application/csp-report` shape for `report-uri`), and
+  outcomes handle 410 endpoint removal and backoff retry.
+  Bounded persistence re-validates whole on load. Honest
+  limits: the model decides and plans -- nothing is
+  transmitted yet, and enqueueing at engine violation
+  sites plus fetch-layer delivery remain owed.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
