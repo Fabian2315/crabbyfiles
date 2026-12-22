@@ -315,9 +315,9 @@ pub use lzma::{
     encode_lzma_alone, lzma2_dict_size, LzmaProps,
 };
 pub use namecheck::{
-    audit_name, audit_names, audit_tree, names_collide, normalization_equivalence_key,
-    suggest_safe_name, windows_equivalence_key, NameAudit, NameAuditOptions, NameIssue,
-    NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
+    audit_name, audit_names, audit_tree, decode_os_name, names_collide,
+    normalization_equivalence_key, suggest_safe_name, windows_equivalence_key, NameAudit,
+    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
