@@ -316,7 +316,10 @@ pub const MAX_SHARED_FOLDERS: usize = 16;
 fn normalized_components(path: &std::path::Path) -> Vec<std::ffi::OsString> {
     use std::path::Component;
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    if path.is_absolute() {
+    // has_root, not is_absolute: a rooted Unix path (/etc)
+    // parsed on a Windows host is still root-anchored, and
+    // the sensitive-share checks key on this marker.
+    if path.has_root() {
         parts.push(std::ffi::OsString::from("/"));
     }
     for component in path.components() {
@@ -325,7 +328,7 @@ fn normalized_components(path: &std::path::Path) -> Vec<std::ffi::OsString> {
             Component::ParentDir => {
                 if parts.last().is_some_and(|last| last != "/" && last != "..") {
                     parts.pop();
-                } else if !path.is_absolute() {
+                } else if !path.has_root() {
                     parts.push(std::ffi::OsString::from(".."));
                 }
             }
@@ -481,7 +484,7 @@ fn firmware_path_problem(label: &str, path: &std::path::Path) -> Option<String> 
     let Some(shown) = path.to_str() else {
         return Some(format!("{label} path is not valid UTF-8"));
     };
-    if !path.is_absolute() {
+    if !path.has_root() {
         return Some(format!("{label} path {shown:?} must be absolute"));
     }
     if shown
@@ -665,7 +668,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     match spec.disk_path.to_str() {
         None => v.errors.push("disk image path is not valid UTF-8".into()),
         Some(shown) => {
-            if !spec.disk_path.is_absolute() {
+            if !spec.disk_path.has_root() {
                 v.errors
                     .push(format!("disk image path {shown:?} must be absolute"));
             }
@@ -690,7 +693,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 .push("guest-agent socket path is not valid UTF-8".into());
         }
         let s = socket.to_string_lossy();
-        if !socket.is_absolute() {
+        if !socket.has_root() {
             v.errors
                 .push(format!("guest-agent socket path {s} must be absolute"));
         }
@@ -739,7 +742,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 "QMP socket path {shown:?} must name a socket file, not a directory"
             ));
         }
-        if !socket.is_absolute() {
+        if !socket.has_root() {
             v.errors
                 .push(format!("QMP socket path {shown:?} must be absolute"));
         }
@@ -811,7 +814,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
         // because a share was added carelessly.
         let p = folder.host_path.as_path();
         let shown = p.display().to_string();
-        if !p.is_absolute() {
+        if !p.has_root() {
             v.errors.push(format!(
                 "shared folder {:?} path {shown:?} must be absolute",
                 folder.tag
@@ -914,7 +917,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 .errors
                 .push("SPICE socket path is not valid UTF-8 (argv safety)".into()),
             Some(s) => {
-                if !socket.is_absolute() {
+                if !socket.has_root() {
                     v.errors
                         .push(format!("SPICE socket path {s:?} must be absolute"));
                 }
@@ -1083,7 +1086,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             ));
         }
         let shown = lg.shm_path.display().to_string();
-        if !lg.shm_path.is_absolute() {
+        if !lg.shm_path.has_root() {
             v.errors
                 .push(format!("Looking Glass shm path {shown} is not absolute"));
         }
@@ -2725,6 +2728,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn qemu_bound_socket_problems_refuse_existing_paths() {
         // vm-run --execute must not hand QEMU an occupied

@@ -8,9 +8,10 @@
 //! (title bar, min/max/close with hover states, focus dimming,
 //! layered shadow, snap hints) and vector system-tray glyphs.
 //!
-//! Windows-familiar layout, Crabby identity: navy/teal depth with
-//! the crab-orange accent, rounded "squircle" tiles and the drawn
-//! crab mark. No emojis, no image assets, no cloned branding.
+//! Windows-familiar layout, Crabby identity: neutral OS surfaces
+//! with the crab-orange accent reserved for primary actions and
+//! selection, and the drawn crab mark. No emojis, no image
+//! assets, no cloned branding.
 
 use foundation::{Color, Point, Rect};
 use render::Painter;
@@ -19,16 +20,16 @@ use ui::ThemeKind;
 use crate::chrome::{crab_mark, hex, CRAB};
 
 /// Radius scale (logical px).
-pub const RADIUS_SM: f32 = 6.0;
-pub const RADIUS_MD: f32 = 10.0;
-pub const RADIUS_LG: f32 = 14.0;
-pub const RADIUS_XL: f32 = 18.0;
+pub const RADIUS_SM: f32 = 4.0;
+pub const RADIUS_MD: f32 = 6.0;
+pub const RADIUS_LG: f32 = 8.0;
+pub const RADIUS_XL: f32 = 12.0;
 /// Type scale (logical px).
-pub const TYPE_CAPTION: f32 = 11.5;
-pub const TYPE_BODY: f32 = 13.5;
-pub const TYPE_BODY_LG: f32 = 15.0;
-pub const TYPE_TITLE: f32 = 17.0;
-pub const TYPE_DISPLAY: f32 = 28.0;
+pub const TYPE_CAPTION: f32 = 12.0;
+pub const TYPE_BODY: f32 = 14.0;
+pub const TYPE_BODY_LG: f32 = 16.0;
+pub const TYPE_TITLE: f32 = 16.0;
+pub const TYPE_DISPLAY: f32 = 32.0;
 /// Window title-bar height used by [`draw_window_chrome`].
 pub const WINDOW_TITLE_H: f32 = 44.0;
 
@@ -91,20 +92,20 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(34),
             accent_ink: Color::WHITE,
-            surface0: hex(0xe9eef5),
-            surface1: hex(0xf5f7fb),
+            surface0: hex(0xf3f3f3),
+            surface1: hex(0xf9f9f9),
             surface2: Color::WHITE,
             surface3: Color::WHITE,
             hover: Color::BLACK.with_alpha(14),
             selected: accent.with_alpha(38),
             stroke: Color::BLACK.with_alpha(28),
             stroke_strong: Color::BLACK.with_alpha(52),
-            text: hex(0x17222f),
-            muted: hex(0x51606f),
-            faint: hex(0x7d8b99),
-            acrylic: Color::rgb(0xf4, 0xf7, 0xfb).with_alpha(216),
+            text: hex(0x1b1b1b),
+            muted: hex(0x4d4d4d),
+            faint: hex(0x595959),
+            acrylic: Color::rgb(0xf3, 0xf3, 0xf3).with_alpha(232),
             acrylic_strong: Color::rgb(0xf8, 0xfa, 0xfc).with_alpha(252),
-            shadow: Color::rgb(0x0b, 0x1c, 0x33).with_alpha(72),
+            shadow: Color::BLACK.with_alpha(56),
             danger: hex(0xc42b1c),
         },
         ThemeKind::Dark => OsTokens {
@@ -112,19 +113,19 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(46),
             accent_ink: Color::WHITE,
-            surface0: hex(0x141a23),
-            surface1: hex(0x1b232f),
-            surface2: hex(0x232e3d),
-            surface3: hex(0x2c3a4d),
+            surface0: hex(0x202020),
+            surface1: hex(0x2b2b2b),
+            surface2: hex(0x2d2d2d),
+            surface3: hex(0x383838),
             hover: Color::WHITE.with_alpha(20),
             selected: accent.with_alpha(56),
             stroke: Color::WHITE.with_alpha(30),
             stroke_strong: Color::WHITE.with_alpha(58),
-            text: hex(0xf2f6fb),
-            muted: hex(0xb4c2d2),
-            faint: hex(0x8496ab),
-            acrylic: Color::rgb(0x18, 0x22, 0x30).with_alpha(222),
-            acrylic_strong: Color::rgb(0x1d, 0x29, 0x3a).with_alpha(250),
+            text: hex(0xffffff),
+            muted: hex(0xd0d0d0),
+            faint: hex(0xb3b3b3),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(236),
+            acrylic_strong: Color::rgb(0x2b, 0x2b, 0x2b).with_alpha(252),
             shadow: Color::BLACK.with_alpha(130),
             danger: hex(0xe81123),
         },
@@ -133,19 +134,19 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(64),
             accent_ink: Color::WHITE,
-            surface0: Color::rgb(0x12, 0x26, 0x42).with_alpha(150),
-            surface1: Color::rgb(0x18, 0x32, 0x54).with_alpha(168),
+            surface0: Color::rgb(0x20, 0x20, 0x20).with_alpha(150),
+            surface1: Color::rgb(0x28, 0x28, 0x28).with_alpha(168),
             surface2: Color::WHITE.with_alpha(30),
             surface3: Color::WHITE.with_alpha(46),
             hover: Color::WHITE.with_alpha(34),
             selected: accent.with_alpha(84),
             stroke: Color::WHITE.with_alpha(64),
             stroke_strong: Color::WHITE.with_alpha(104),
-            text: hex(0xf5f9fd),
-            muted: hex(0xc9d8e8),
-            faint: hex(0x9db2c7),
-            acrylic: Color::rgb(0x16, 0x2f, 0x4e).with_alpha(196),
-            acrylic_strong: Color::rgb(0x1a, 0x38, 0x5c).with_alpha(228),
+            text: hex(0xffffff),
+            muted: hex(0xd8d8d8),
+            faint: hex(0xbcbcbc),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(210),
+            acrylic_strong: Color::rgb(0x28, 0x28, 0x28).with_alpha(236),
             shadow: Color::BLACK.with_alpha(150),
             danger: hex(0xe81123),
         },
@@ -426,8 +427,19 @@ pub enum WindowButton {
 /// Caption-button rects for a window: three 46px targets flush to
 /// the top-right, inside the title bar.
 pub fn window_button_rects(win: Rect) -> [(WindowButton, Rect); 3] {
-    let bw = 46.0 * crate::density::current().ui();
-    let bh = crate::density::metrics().title_h.min(win.height());
+    // Caption buttons stay inside the window: narrower than
+    // three full buttons they shrink to thirds instead of
+    // starting left of the window over neighbouring content,
+    // and hostile geometry yields finite empty rects.
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let win = Rect::new(
+        finite(win.x()),
+        finite(win.y()),
+        finite(win.width()).max(0.0),
+        finite(win.height()).max(0.0),
+    );
+    let bw = (46.0 * crate::density::current().ui()).min(win.width() / 3.0);
+    let bh = crate::density::metrics().title_h.min(win.height()).max(0.0);
     let x = win.right() - bw * 3.0;
     [
         (WindowButton::Minimize, Rect::new(x, win.y(), bw, bh)),
@@ -548,7 +560,7 @@ pub fn draw_window_chrome(
     );
     let ink = if focused { tok.text } else { tok.faint };
     let sub_ink = if focused { tok.muted } else { tok.faint };
-    let max_w = (win.width() - 210.0 * crate::density::current().ui()).max(80.0);
+    let max_w = (win.width() - 210.0 * crate::density::current().ui()).max(0.0);
     text.draw_bold(
         p,
         &text.fit(title, TYPE_BODY_LG, max_w),
@@ -575,11 +587,17 @@ pub fn draw_window_chrome(
         );
     }
     draw_window_buttons(p, win, tok, focused, hover);
+    // Content starts below the title bar but never below the
+    // window itself (short/hostile windows), and the returned
+    // rect is always finite with non-negative size.
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let win_h = finite(win.height()).max(0.0);
+    let title_eff = title_h.min(win_h);
     Rect::new(
-        win.x(),
-        win.y() + title_h,
-        win.width(),
-        (win.height() - title_h).max(0.0),
+        finite(win.x()),
+        finite(win.y()) + title_eff,
+        finite(win.width()).max(0.0),
+        (win_h - title_eff).max(0.0),
     )
 }
 
@@ -1033,5 +1051,55 @@ mod tests {
             assert!(tok.acrylic.a < 255, "{kind:?} acrylic must be translucent");
             assert!(tok.text.contrast_ratio(tok.surface1.with_alpha(255)) > 4.5);
         }
+    }
+
+    #[test]
+    fn proof61_window_chrome_stays_inside_small_windows() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        // Narrower than three 46px caption buttons: they used
+        // to start left of the window, over neighbouring
+        // content, while still claiming the close corner.
+        let win = Rect::new(10.0, 20.0, 90.0, 30.0);
+        let btns = window_button_rects(win);
+        for (_, r) in btns {
+            assert!(r.x() >= win.x() && r.right() <= win.right(), "{r:?}");
+            assert!(r.y() >= win.y() && r.bottom() <= win.bottom(), "{r:?}");
+            assert!(r.width() > 0.0 && r.height() > 0.0, "{r:?}");
+        }
+        assert_eq!(btns[2].1.right(), win.right());
+        for win in [
+            Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+            Rect::new(0.0, 0.0, 300.0, -10.0),
+        ] {
+            for (_, r) in window_button_rects(win) {
+                assert!(
+                    r.x().is_finite() && r.y().is_finite() && r.width() >= 0.0 && r.height() >= 0.0,
+                    "{r:?}"
+                );
+            }
+        }
+        // Shorter than the title bar: the returned content rect
+        // used to start below the window's bottom edge.
+        let text = crate::chrome::Text::load();
+        let tok = default_tokens(ThemeKind::Dark);
+        let mut fb = Framebuffer::new(320, 40);
+        let mut p = Painter::new(&mut fb);
+        let win = Rect::new(0.0, 0.0, 300.0, 20.0);
+        let content = draw_window_chrome(
+            &text,
+            &mut p,
+            win,
+            "Settings",
+            "System",
+            &tok,
+            true,
+            Point::new(-1.0, -1.0),
+        );
+        assert!(content.y() <= win.bottom(), "{content:?}");
+        assert!(content.bottom() <= win.bottom(), "{content:?}");
+        crate::density::set_current(crate::UiDensity::default());
     }
 }

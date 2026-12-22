@@ -103,7 +103,7 @@ pub struct LookingGlassPlan {
 fn path_problems(path: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let shown = path.display().to_string();
-    if !path.is_absolute() {
+    if !path.has_root() {
         problems.push(format!("shm path {shown} is not absolute"));
     }
     if shown.contains(',') {
@@ -654,6 +654,15 @@ pub fn client_present_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
+        // Windows executables carry their extension; a bare
+        // name probe must try the usual suffixes.
+        #[cfg(windows)]
+        for ext in ["exe", "bat", "cmd", "com"] {
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
     }
     None
 }
@@ -1021,7 +1030,14 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        // No mode bits off Unix: executability is the
+        // extension, and an extensionless file is not a
+        // program Windows would run.
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["exe", "bat", "cmd", "com"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        })
     }
 }
 

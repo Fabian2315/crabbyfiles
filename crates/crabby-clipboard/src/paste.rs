@@ -509,7 +509,16 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                         cells.push(format!("'{cell}"));
                     } else if lead.starts_with(['=', '@', '|'])
                         || (lead.starts_with(['+', '-'])
-                            && lead[1..].chars().any(|c| c.is_ascii_alphabetic()))
+                            && (lead[1..].chars().any(|c| c.is_ascii_alphabetic())
+                                // Signed arithmetic (`+2+2`,
+                                // `-2*3`) is a formula too;
+                                // a plain signed number
+                                // (`-42`, `+3.14`) is not.
+                                || lead[1..]
+                                    .trim_start_matches(|c: char| {
+                                        c.is_ascii_digit() || c == '.'
+                                    })
+                                    .starts_with(['+', '-', '*', '/', '^', '(', '%'])))
                     {
                         injected += 1;
                         cells.push(format!("'{cell}"));
@@ -545,7 +554,26 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                 } else {
                     host
                 };
-                work = format!("[{label}]({})", work.trim());
+                // Percent-encode destination-breaking
+                // characters: a URL carrying `)[evil](…)`
+                // must not inject a second link.
+                let dest: String = work
+                    .trim()
+                    .chars()
+                    .map(|c| match c {
+                        '(' => "%28".to_string(),
+                        ')' => "%29".to_string(),
+                        '[' => "%5B".to_string(),
+                        ']' => "%5D".to_string(),
+                        '<' => "%3C".to_string(),
+                        '>' => "%3E".to_string(),
+                        '"' => "%22".to_string(),
+                        '\'' => "%27".to_string(),
+                        ' ' => "%20".to_string(),
+                        c => c.to_string(),
+                    })
+                    .collect();
+                work = format!("[{label}]({dest})");
                 plan.step("url-to-markdown-link");
             } else if work.lines().count() > 1 && work.contains('|') {
                 // Pipes in prose break Markdown tables; escape
@@ -810,6 +838,8 @@ pub fn plan_paste_sequence(
         entries.to_vec()
     };
     let mut parts: Vec<String> = Vec::new();
+    let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parts_bytes = 0usize;
     for entry in ordered {
         if entry.is_sensitive() {
             plan.withheld_sensitive += 1;
@@ -830,10 +860,21 @@ pub fn plan_paste_sequence(
                 plan.warnings.push(warning);
             }
         }
-        if options.dedupe && parts.contains(&single.suggested_text) {
+        if options.dedupe && seen_parts.contains(&single.suggested_text) {
             plan.skipped_duplicates += 1;
             continue;
         }
+        // Aggregate budget enforced during planning, not
+        // after a quadratic dedupe and a full join.
+        parts_bytes = parts_bytes
+            .saturating_add(single.suggested_text.len())
+            .saturating_add(2);
+        if parts_bytes > MAX_PASTE_BYTES {
+            return Err(format!(
+                "joined paste exceeds {MAX_PASTE_BYTES} bytes; the limit is {MAX_PASTE_BYTES}"
+            ));
+        }
+        seen_parts.insert(single.suggested_text.clone());
         parts.push(single.suggested_text);
         plan.included_ids.push(entry.id);
     }

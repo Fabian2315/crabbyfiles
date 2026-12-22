@@ -81,6 +81,10 @@ pub struct PasswordPrompt<A> {
     input: String,
     error: Option<String>,
     attempts: u32,
+    /// Characters dropped from the current input (controls
+    /// and past the length cap), so the GUI can say the
+    /// submitted password is not what was pasted.
+    dropped_input: usize,
 }
 
 impl<A> PasswordPrompt<A> {
@@ -92,6 +96,7 @@ impl<A> PasswordPrompt<A> {
             input: String::new(),
             error: None,
             attempts: 0,
+            dropped_input: 0,
         }
     }
 
@@ -117,6 +122,13 @@ impl<A> PasswordPrompt<A> {
         self.input.chars().count()
     }
 
+    /// Characters dropped while typing/pasting the current
+    /// input (control characters, past the length cap).
+    /// Reset when the password is taken or rejected.
+    pub fn dropped_input(&self) -> usize {
+        self.dropped_input
+    }
+
     /// The only rendering of the input the GUI may draw: one
     /// bullet per character, never the characters themselves.
     pub fn masked(&self) -> String {
@@ -127,14 +139,30 @@ impl<A> PasswordPrompt<A> {
     /// newlines from a paste) are dropped, so Enter/Tab can
     /// never sneak into the password; length is capped.
     pub fn push_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch.is_control() {
+        // Count once: recounting per pushed char made a
+        // large paste quadratic in the cap.
+        let mut count = self.char_count();
+        let total = text.chars().count();
+        for (idx, ch) in text.chars().enumerate() {
+            // Bidi/format spoofing chars are invisible in
+            // the masked field yet change the submitted
+            // bytes: drop and count them like controls.
+            let spoofing_format = matches!(ch,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}');
+            if ch.is_control() || spoofing_format {
+                self.dropped_input = self.dropped_input.saturating_add(1);
                 continue;
             }
-            if self.char_count() >= MAX_PASSWORD_CHARS {
+            if count >= MAX_PASSWORD_CHARS {
+                // Count the rest as dropped, never silently
+                // truncate a pasted password.
+                self.dropped_input = self.dropped_input.saturating_add(total - idx);
                 break;
             }
             self.input.push(ch);
+            count += 1;
         }
     }
 
@@ -169,6 +197,7 @@ impl<A> PasswordPrompt<A> {
         let bytes = self.input.as_bytes().to_vec();
         self.scrub_input();
         self.error = None;
+        self.dropped_input = 0;
         bytes
     }
 
@@ -177,7 +206,8 @@ impl<A> PasswordPrompt<A> {
     /// attempt count for status text.
     pub fn reject(&mut self, message: impl Into<String>) -> u32 {
         self.scrub_input();
-        self.attempts += 1;
+        self.dropped_input = 0;
+        self.attempts = self.attempts.saturating_add(1);
         self.error = Some(message.into());
         self.attempts
     }
@@ -358,5 +388,38 @@ mod tests {
         assert!(password_required(
             &Document::open_bytes(&bytes).err().expect("locked")
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_dropped_input_is_counted_not_silent() {
+        // Over-cap and control characters are dropped; the
+        // prompt must be able to say so instead of silently
+        // submitting a different (truncated) password.
+        let mut p = PasswordPrompt::new("x.pdf", "t", "d");
+        p.push_str("ab\ncd");
+        assert_eq!(p.dropped_input(), 1);
+        p.push_str(&"x".repeat(MAX_PASSWORD_CHARS + 10));
+        assert!(p.dropped_input() > 1, "dropped {}", p.dropped_input());
+        assert_eq!(p.char_count(), MAX_PASSWORD_CHARS);
+        // A fresh attempt starts with a clean count.
+        let _ = p.take_password();
+        assert_eq!(p.dropped_input(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_bidi_format_input_dropped_and_counted() {
+        let mut p = PasswordPrompt::new((), "t", "d");
+        p.push_str("ab\u{202e}cd");
+        assert_eq!(p.char_count(), 4);
+        assert_eq!(p.dropped_input(), 1);
+        assert_eq!(p.take_password(), b"abcd");
     }
 }

@@ -33,7 +33,8 @@ pub const SUPPORTED_LANGUAGES: [&str; 4] = ["en", "es", "fr", "de"];
 /// (`ja`, `C`, `123`, `fr--FR`, `fr!`) so a typo errors
 /// instead of silently falling back to English.
 pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
-    let tag = tag.trim();
+    // Strict means strict (proof round 10): invisible
+    // padding is not trim-repaired into a supported tag.
     if tag.is_empty() {
         return None;
     }
@@ -52,16 +53,50 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
             return None;
         }
     }
-    // A modifier/encoding suffix, when present, must also
-    // be well-formed (`fr@`, `fr.` are malformed).
-    for suffix in tag[core.len()..].split(['@', '.']).skip(1) {
-        if suffix.is_empty()
-            || !suffix
+    // Suffixes, when present, are at most one encoding
+    // (`.UTF-8`) then at most one modifier (`@euro`), each
+    // starting alphanumeric: `fr@`, `fr.`, `fr@---`,
+    // `fr@euro@euro` and `fr.UTF-8.UTF-8` are malformed
+    // (proof round 6).
+    let rest = &tag[core.len()..];
+    let well_formed = |suffix: &str| {
+        !suffix.is_empty()
+            && suffix.len() <= 32
+            && suffix
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && suffix
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+    };
+    let mut rest = rest;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (encoding, tail) = match after_dot.split_once('@') {
+            Some((encoding, modifier)) => (encoding, Some(modifier)),
+            None => (after_dot, None),
+        };
+        if !well_formed(encoding) {
             return None;
         }
+        rest = match tail {
+            Some(modifier) => {
+                if !well_formed(modifier) {
+                    return None;
+                }
+                ""
+            }
+            None => "",
+        };
+    }
+    if let Some(modifier) = rest.strip_prefix('@') {
+        if !well_formed(modifier) {
+            return None;
+        }
+        rest = "";
+    }
+    if !rest.is_empty() {
+        return None;
     }
     let primary = primary.to_ascii_lowercase();
     SUPPORTED_LANGUAGES
@@ -544,13 +579,13 @@ mod tests {
             ("fr_FR.UTF-8", "fr"),
             ("de_DE@euro", "de"),
             ("es-ES.UTF-8", "es"),
-            (" en_US ", "en"),
         ] {
             assert_eq!(parse_supported_locale(tag), Some(want), "{tag}");
         }
         for tag in [
             "",
             " ",
+            " en_US ",
             "ja",
             "ja_JP.UTF-8",
             "C",

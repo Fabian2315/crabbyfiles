@@ -28,7 +28,7 @@ sums_name=${2:-SHA256SUMS.txt}
 # The sums file lives inside the release dir: a path-shaped name
 # (../, sub/dir, absolute) would read outside it.
 case "$sums_name" in
-  ''|.|..|*/*|*\\*)
+  ''|.|..|*/*|*\\*|*[[:cntrl:]]*)
     echo "verify-release: sums-file must be a bare filename inside the release dir" >&2
     exit 2 ;;
 esac
@@ -69,18 +69,22 @@ entries=0
 # file that generator would refuse to write or --check must not
 # verify here. CRLF endings and uppercase hashes (Windows
 # tooling) are normalized; everything else malformed fails.
+cr=$(printf '\r')
 while IFS= read -r line || [ -n "$line" ]; do
-  line=$(printf '%s' "$line" | tr -d '\r')
+  # Strip one trailing CR (CRLF from Windows tooling) only:
+  # deleting every CR laundered a CR inside the hash/name
+  # into a valid-looking line the generator would refuse.
+  line=${line%"$cr"}
   case "$line" in ''|'#'*) continue ;; esac
   expected=$(printf '%s' "$line" | cut -c1-64 | tr 'A-F' 'a-f')
   sep=$(printf '%s' "$line" | cut -c65-66)
   name=$(printf '%s' "$line" | cut -c67-)
   case "$expected" in *[!0-9a-f]*|'')
-    echo "MALFORMED $line"; fail=1; continue ;;
+    echo "MALFORMED (unparseable sums line)"; fail=1; continue ;;
   esac
-  [ ${#expected} -eq 64 ] || { echo "MALFORMED $line"; fail=1; continue; }
+  [ ${#expected} -eq 64 ] || { echo "MALFORMED (unparseable sums line)"; fail=1; continue; }
   case "$sep" in '  '|' *') ;; *)
-    echo "MALFORMED $line"; fail=1; continue ;;
+    echo "MALFORMED (unparseable sums line)"; fail=1; continue ;;
   esac
   # Closed charset, at parity with the generator: a glob-shaped
   # listed name (*.zip) is a pattern in the duplicate/unlisted
@@ -151,7 +155,8 @@ fi
 for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
   # Never echo a control-char filename raw into the report
   # (terminal escape injection from a planted asset name).
-  case "$(basename "$path")" in
+  base=${path##*/}
+  case "$base" in
     *[[:cntrl:]]*)
       echo "UNLISTED (control-char filename not in $sums_name)"
       fail=1; continue ;;
@@ -159,7 +164,6 @@ for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
   # Symlinks (even dangling) and non-regular entries are present in
   # the dir and must be accounted for, never silently skipped.
   if [ -L "$path" ]; then
-    base=$(basename "$path")
     [ "$base" = "$sums_name" ] && continue
     case " $listed " in
       *" $base "*) ;;
@@ -169,11 +173,10 @@ for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
   fi
   [ -e "$path" ] || continue
   if [ ! -f "$path" ]; then
-    echo "UNLISTED $(basename "$path") (not a regular file)"
+    echo "UNLISTED $base (not a regular file)"
     fail=1
     continue
   fi
-  base=$(basename "$path")
   [ "$base" = "$sums_name" ] && continue
   case " $listed " in
     *" $base "*) ;;

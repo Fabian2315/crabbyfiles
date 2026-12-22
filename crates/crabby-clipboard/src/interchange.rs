@@ -165,7 +165,16 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     {
         Some(raw) => {
             let (clean, had) = strip_userinfo(&raw);
-            (Some(clean), had)
+            // Userinfo stripping is not enough: a token in
+            // the query/fragment is still a credential, so
+            // a sensitive-looking source URL is withheld
+            // whole, like a sensitive fragment.
+            if looks_sensitive(&clean) {
+                diagnostics.push("source URL withheld: looks sensitive".into());
+                (None, had)
+            } else {
+                (Some(clean), had)
+            }
         }
         None => (None, false),
     };
@@ -268,7 +277,19 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
     }
     let source_line = match source_url {
         Some(url) => {
+            // The URL is interpolated into the offset
+            // header, so it must not carry control
+            // characters (CRLF would inject duplicate
+            // offset headers), must be size-bounded, and
+            // must not package a credential (token query)
+            // verbatim. Userinfo is stripped as before.
+            if url.len() > 16 * 1024 || url.chars().any(|c| c.is_control()) {
+                return Err("source URL is oversized or contains control characters".into());
+            }
             let (clean, _) = strip_userinfo(url);
+            if looks_sensitive(&clean) {
+                return Err("refused: sensitive-looking source URL is never packaged".into());
+            }
             format!("SourceURL:{clean}\r\n")
         }
         None => String::new(),
@@ -433,21 +454,30 @@ fn parse_one_uri(raw: &str) -> ParsedUri {
         };
     }
     let local_path = if kind == UriKind::LocalFile {
-        let rest = clean
-            .strip_prefix("file://")
-            .or_else(|| clean.strip_prefix("file:"))
-            .unwrap_or(&clean);
-        // file://host/path — a non-empty, non-localhost host
-        // is a network path; keep it visible in the path.
-        let path = if let Some(stripped) = rest.strip_prefix("localhost") {
-            stripped
-        } else if !rest.starts_with('/') {
-            // host/path form
-            rest
+        // Parse the authority properly (scheme is
+        // case-insensitive): only an empty authority or
+        // exact `localhost` is a local path. A remote
+        // host (`file://evilhost/etc/passwd`,
+        // `file://localhost.evil.com/path`) is a network
+        // path and must not be reported as a local file.
+        let after_scheme = clean.split_once(':').map(|(_, r)| r).unwrap_or(&clean);
+        let path = if let Some(rest) = after_scheme.strip_prefix("//") {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Empty authority: file:///path
+                Some(format!("/{path}"))
+            } else if let Some(path) = rest
+                .strip_prefix("localhost/")
+                .or_else(|| rest.strip_prefix("LOCALHOST/"))
+            {
+                Some(format!("/{path}"))
+            } else {
+                None
+            }
         } else {
-            rest
+            // file:/path or file:path forms.
+            Some(after_scheme.to_string())
         };
-        Some(percent_decode(path))
+        path.map(|p| percent_decode(&p))
     } else {
         None
     };

@@ -240,6 +240,51 @@ pub fn calendar_query_request(
     )
 }
 
+/// Full listing of one component type (`VTODO` / `VJOURNAL`,
+/// Leap-27): href + ETag for every member of that type. The
+/// VEVENT calendar-query cannot see tasks/journal, so a full
+/// round that syncs components asks for each type explicitly.
+/// Any other component name is refused by construction (the
+/// caller passes a fixed literal; this builder validates).
+pub fn calendar_component_query_request(
+    calendar_url: String,
+    component: &str,
+) -> Result<CalDavRequest> {
+    if !matches!(component, "VTODO" | "VJOURNAL") {
+        return err(format!("unsupported component query {component}"));
+    }
+    Ok(xml_request(
+        "REPORT",
+        calendar_url,
+        Some("1"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+             <c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+             <d:prop><d:getetag/><d:getcontenttype/></d:prop>\
+             <c:filter><c:comp-filter name=\"VCALENDAR\">\
+             <c:comp-filter name=\"{component}\"/>\
+             </c:comp-filter></c:filter></c:calendar-query>"
+        ),
+    ))
+}
+
+/// Collection properties (Leap-27): sync token, CTag, and the
+/// supported-calendar-component-set that gates whether
+/// VTODO/VJOURNAL uploads are even attempted.
+pub fn calendar_props_request(calendar_url: String) -> CalDavRequest {
+    xml_request(
+        "PROPFIND",
+        calendar_url,
+        Some("0"),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" \
+         xmlns:cs=\"http://calendarserver.org/ns/\"><d:prop><d:resourcetype/>\
+         <d:displayname/><cs:getctag/><d:sync-token/>\
+         <c:supported-calendar-component-set/></d:prop></d:propfind>"
+            .into(),
+    )
+}
+
 /// Incremental sync (RFC 6578): changes since `sync_token`
 /// (empty token = initial sync, i.e. every member). Deleted
 /// resources come back as 404 responses inside the multistatus.
@@ -442,6 +487,9 @@ pub struct RemoteResource {
     pub content_type: Option<String>,
     pub sync_token: Option<String>,
     pub ctag: Option<String>,
+    /// `supported-calendar-component-set` names (Leap-27),
+    /// e.g. `["VEVENT", "VTODO"]`; empty when unreported.
+    pub supported_components: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -567,6 +615,43 @@ fn element_texts(xml: &str, want: &str) -> Vec<String> {
     out
 }
 
+/// Component names from a `supported-calendar-component-set`
+/// (`<c:comp name="VEVENT"/>` elements) inside one response
+/// chunk. Bounded and de-duplicated; unknown names are kept
+/// verbatim (uppercased) so the UI can show what the server
+/// actually offers.
+fn parse_supported_components(chunk: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = chunk;
+    while let Some(lt) = rest.find('<') {
+        let tail = &rest[lt..];
+        let Some(gt) = tail.find('>') else { break };
+        let inner = tail[1..gt].trim().trim_end_matches('/');
+        let name = local_name(inner.split_whitespace().next().unwrap_or(""));
+        if name == "comp" {
+            if let Some(pos) = inner.find("name=") {
+                let after = &inner[pos + 5..];
+                let quote = after.chars().next().unwrap_or('"');
+                if quote == '"' || quote == '\'' {
+                    if let Some(end) = after[1..].find(quote) {
+                        let comp = after[1..1 + end].trim().to_ascii_uppercase();
+                        if !comp.is_empty()
+                            && comp.len() <= 32
+                            && comp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                            && out.len() < 16
+                            && !out.contains(&comp)
+                        {
+                            out.push(comp);
+                        }
+                    }
+                }
+            }
+        }
+        rest = &tail[gt + 1..];
+    }
+    out
+}
+
 /// Split a multistatus body into per-`<response>` chunks. The
 /// top-level sync-token lives outside any response.
 pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
@@ -637,6 +722,7 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
                 .into_iter()
                 .next()
                 .filter(|s| !s.is_empty()),
+            supported_components: parse_supported_components(chunk),
         });
     }
     // Top-level sync token: the sync-token outside every response
