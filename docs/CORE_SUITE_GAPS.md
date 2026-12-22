@@ -8,6 +8,23 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/Trash (2026-12-22, chief lane 1)
+
+- Closed: per-volume trash resolution was a stub
+  (`Trash::for_path` always returned home trash). It now
+  resolves mount point + sticky-`.Trash`/`.Trash-<uid>`
+  candidates with planted-symlink refusal; `.trashinfo`
+  parsing is strict (duplicate keys, bad percent/UTF-8,
+  control/`..` injection, symlinked info, orphan info);
+  trash-itself/ancestor refused; `empty()` sweeps orphans
+  and reports failures honestly. VM tests only.
+- Still open: Trash browser + app delete paths are
+  home-trash only (per-volume items not yet listed in UI);
+  Windows/macOS use the OS bin (read-only `$I`/`.Trash`
+  scans only); non-UTF-8 names lossy in `.trashinfo`;
+  `DeletionDate` written in UTC, not local time. No
+  real-hardware (removable volume) proof yet.
+
 ## Closed 2026-12-19 (Mail/Calendar/Notes Leap-34, chief)
 
 - Mail: focused-inbox explainable triage queue + confirmed

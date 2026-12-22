@@ -7,6 +7,48 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
+- **Per-volume trash actually resolves now.** `Trash::for_path`
+  was a stub that always returned the home trash; it now
+  canonicalizes the file's parent, compares its device with
+  the home volume's, finds the mount point from
+  `/proc/self/mountinfo` (longest component-wise prefix, later
+  overmount wins, octal escapes decoded) or a Unix
+  device-boundary walk, and probes the candidates: a sticky
+  shared `.Trash` (root/own uid) wins even before
+  `.Trash/<uid>` exists, else `.Trash-<uid>`. A planted
+  symlink, plain file, or other user's directory at either
+  candidate is refused — both unsafe means home trash, never
+  writing through the plant. New pure surface:
+  `mount_point_for_path`, `decide_volume_trash_root`,
+  `probe_volume_trash`, `parse_proc_status_uid` (real uid,
+  not effective), `current_uid`, `Trash::for_path_current`.
+- **`.trashinfo` parsing is strict.** The info file decides
+  where restore writes, so missing `[Trash Info]` header,
+  duplicate `Path=`/`DeletionDate=` keys, invalid UTF-8 or
+  percent escapes, literal spaces, decoded control
+  characters (NUL/newline), `..` components, and symlinked
+  info files are all malformed and never list; orphaned info
+  files (payload gone) are no longer phantom items either
+  (`health()` still reports them by name).
+- **Trash refuses itself**: trashing the trash root, anything
+  inside it, or an ancestor containing it is refused on
+  normalized absolute forms. Name allocation retries the
+  next counter when another process wins the exclusive
+  `.trashinfo` create instead of failing the delete.
+  Relative/empty `XDG_DATA_HOME` is ignored per the XDG spec.
+- **`empty()` is honest**: it sweeps orphaned payloads,
+  orphaned/malformed info files, and the stale
+  `directorysizes` cache, attempts every entry, and returns
+  one error naming what remains instead of reporting success
+  over silently leftover items.
+- Honest limits: the Trash browser and the app's delete
+  paths still use the home trash only — per-volume items
+  trashed via `for_path` are not yet listed/restored in the
+  UI, and Windows/macOS still route through the OS bin.
+  Non-UTF-8 file names are still lossy in `.trashinfo`
+  (percent-encoding is over the lossy string), and
+  `DeletionDate` is UTC rather than local time.
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus
