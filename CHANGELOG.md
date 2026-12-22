@@ -121,6 +121,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   badge background are labeled subset choices, and manifest
   `default_icon` sizes remain lost in the manifest model.
   Real-Windows Browser/TLS proof remains owed by Roshan.
+### Mail: Sieve date extension (2026-12-22)
+- **RFC 5260 `date`/`currentdate` Sieve tests** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the recognised-but-
+  not-implemented `date` capability in `crates/crabby-mail`
+  (`src/sieve.rs`): all 13 date parts (incl. Modified Julian
+  Day, restricted ISO 8601 with `Z` for zero offset, std11,
+  weekday 0=Sunday), `:zone` offsets strictly validated and
+  `:originalzone` in any tag order (both together refused),
+  validator checks (require, header name, keys, zone range),
+  and honest local preview — stored `Date` instant only
+  (`exists`/`header "Date"` agree; unknown date absent),
+  caller-supplied clock/original-zone/local-zone via
+  `SieveContext`, missing facts named false rather than
+  guessed, zoneless preview in UTC named in diagnostics.
+  Sibling `index` extension refused by name. Honest limits:
+  no real ManageSieve server proof, no local-timezone
+  database, non-`Date` date headers unmodelled in preview,
+  Mail real-Windows launch retest still owed.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

@@ -36,7 +36,21 @@ Known gaps / not proven:
   (`MailStore::run_local_vacation_trigger`, persistent Outbox
   queue entries, ledger-idempotent; no background daemon,
   dialog screenshots owed) — but there is still no real-server
-  (4190/STARTTLS socket) proof. PGP still absent.
+  (4190/STARTTLS socket) proof. The `date` extension
+  (RFC 5260) landed 2026-12-22: `date`/`currentdate` tests,
+  all 13 date parts, `:zone`/`:originalzone`, validated and
+  preview-evaluated; preview limits are honest — only the
+  stored `Date` instant is retained (other date headers such
+  as `Received` are named false in preview, not guessed),
+  `:originalzone` needs the caller-supplied original offset,
+  `currentdate` needs a caller-supplied clock, and a test
+  with neither zone argument previews in UTC (named in
+  diagnostics) because the crate has no local-timezone
+  database. The sibling `index` extension (`:index`/`:last`)
+  and the relational/variables/subaddress/duplicate/
+  editheader/ihave/mailbox/special-use/mime/foreverypart/
+  spamtest/virustest/include extensions remain recognised
+  but not implemented, named in validation. PGP still absent.
 - Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
   read from the receiving server's `Authentication-Results`
   (topmost only) / `Received-SPF` headers at import, aligned

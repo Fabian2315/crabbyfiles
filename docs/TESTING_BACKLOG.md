@@ -601,6 +601,15 @@ app, the testing still owed before the app can be called done.
       Thai/Vietnamese .eml from real clients, incl.
       ISO-8859-8 visual vs logical ordering) and the Mail
       real-Windows launch retest.
+- [ ] Mail Sieve date extension owed proof (2026-12-22, chief
+      lane 3): offline tests cover all 13 RFC 5260 date parts
+      in named zones, :originalzone/currentdate caller-fact
+      handling, validation and parse refusals, and a hostile
+      prefix/mutation sweep; still owed a real ManageSieve
+      server accepting and executing a date/currentdate
+      script (incl. its local-zone default vs the preview's
+      named-UTC fallback) and the Mail real-Windows launch
+      retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
