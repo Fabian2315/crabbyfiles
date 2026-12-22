@@ -33,9 +33,12 @@
 //! are classified, not decoded or rendered here; Windows
 //! hidden/system attributes on `desktop.ini` and the folder's
 //! read-only bit (which Explorer requires before honoring the
-//! file) are not set on non-Windows hosts; GUI wiring (listing
-//! display names/icons, Properties > Customize) is owed in the
-//! app crate. Pure `std`, no new dependencies, no telemetry.
+//! file) are not set on non-Windows hosts. GUI wiring (listing
+//! display names / custom-icon badge, Properties > Customize)
+//! lives in the app crate over [`FolderCustomization::
+//! resolved_display_name`] and [`scan_listing_customizations`];
+//! icon files are still classified, never loaded. Pure `std`,
+//! no new dependencies, no telemetry.
 
 use std::fs;
 use std::io::{self, Write};
@@ -194,6 +197,53 @@ impl FolderCustomization {
             && self.default_drop_effect.is_none()
             && self.sort_role.is_none()
             && self.view_mode.is_none()
+    }
+
+    /// The display name a listing should show for `locale`
+    /// (a BCP-47-ish tag like `de`, `de-DE`, `pt_BR`), or
+    /// `None` when the folder has no usable literal name and
+    /// the caller must fall back to the real folder name.
+    ///
+    /// Precedence: exact localized name (case-insensitive,
+    /// `_`/`-` equivalent), then a localized name whose
+    /// language subtag matches the locale's (so `Name[de]`
+    /// serves `de-DE` and `Name[de-DE]` serves `de`), then
+    /// the plain `display_name`. A resource reference
+    /// (`@shell32.dll,-21779`) is never resolved or faked:
+    /// it yields `None` here and stays reportable through
+    /// `display_name` itself. Blank localized values are
+    /// skipped rather than shown as an empty row.
+    pub fn resolved_display_name(&self, locale: &str) -> Option<&str> {
+        let wanted = normalize_locale_tag(locale);
+        if !wanted.is_empty() {
+            for (tag, name) in &self.localized_names {
+                if normalize_locale_tag(tag) == wanted && !name.trim().is_empty() {
+                    return Some(name.as_str());
+                }
+            }
+            let wanted_lang = wanted.split('-').next().unwrap_or("");
+            if !wanted_lang.is_empty() {
+                for (tag, name) in &self.localized_names {
+                    let tag = normalize_locale_tag(tag);
+                    if tag.split('-').next() == Some(wanted_lang) && !name.trim().is_empty() {
+                        return Some(name.as_str());
+                    }
+                }
+            }
+        }
+        self.display_name
+            .as_ref()
+            .and_then(DisplayText::plain)
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    /// Literal info tip for tooltips/status, `None` for a
+    /// resource reference (reported, never resolved).
+    pub fn info_tip_plain(&self) -> Option<&str> {
+        self.info_tip
+            .as_ref()
+            .and_then(DisplayText::plain)
+            .filter(|tip| !tip.trim().is_empty())
     }
 
     fn note(&mut self, message: String) {
@@ -720,6 +770,64 @@ fn read_custom_file(
             None
         }
     }
+}
+
+fn normalize_locale_tag(tag: &str) -> String {
+    tag.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .replace('_', "-")
+        .to_ascii_lowercase()
+}
+
+/// Most child folders one listing scan will read customization
+/// files for. A folder with more customized children than this
+/// still lists normally; the tail simply shows real names
+/// (Properties reads any single folder on demand, uncapped).
+pub const MAX_LISTING_CUSTOM_SCANS: usize = 512;
+/// Most child folders one listing scan will even stat for a
+/// customization file, so a 100k-folder listing never pays
+/// 200k stats on the UI thread. Children past the cap show
+/// real names in the listing; Properties reads any single
+/// folder on demand, uncapped.
+pub const MAX_LISTING_CUSTOM_EXAMINED: usize = 8192;
+
+/// Bounded listing scan: read customization for the child
+/// folders in `child_dirs` that actually carry a
+/// `desktop.ini` or `.directory` (one `symlink_metadata` per
+/// candidate file, so an ordinary listing pays two stats per
+/// child folder and no file reads), returning only non-empty
+/// results in input order. Duplicate paths collapse, missing
+/// or unreadable folders are skipped (a listing must never
+/// fail because a child's `desktop.ini` is hostile), and at
+/// most [`MAX_LISTING_CUSTOM_SCANS`] folders are read. The
+/// symlinked-customization-file refusal lives in
+/// [`read_folder_customization`], unchanged.
+pub fn scan_listing_customizations(child_dirs: &[PathBuf]) -> Vec<(PathBuf, FolderCustomization)> {
+    let mut out: Vec<(PathBuf, FolderCustomization)> = Vec::new();
+    let mut seen: Vec<&Path> = Vec::new();
+    let mut scanned = 0usize;
+    for dir in child_dirs.iter().take(MAX_LISTING_CUSTOM_EXAMINED) {
+        if scanned >= MAX_LISTING_CUSTOM_SCANS {
+            break;
+        }
+        if seen.contains(&dir.as_path()) {
+            continue;
+        }
+        seen.push(dir.as_path());
+        let carries = ["desktop.ini", ".directory"]
+            .iter()
+            .any(|name| fs::symlink_metadata(dir.join(name)).is_ok());
+        if !carries {
+            continue;
+        }
+        scanned += 1;
+        if let Ok(custom) = read_folder_customization(dir) {
+            if !custom.is_empty() {
+                out.push((dir.clone(), custom));
+            }
+        }
+    }
+    out
 }
 
 /// Read a folder's customization, merging `desktop.ini` over
@@ -1262,5 +1370,130 @@ mod tests {
         assert_eq!((text.as_str(), encoding), ("a", "utf-8"));
         let parsed = parse_desktop_ini(&utf16le("[.ShellClassInfo]\nInfoTip=ok\n"));
         assert_eq!(parsed.info_tip.as_ref().unwrap().plain(), Some("ok"));
+    }
+
+    #[test]
+    fn chief1241_resolved_display_name_locale_precedence() {
+        let custom = FolderCustomization {
+            display_name: Some(DisplayText::Plain("Music".into())),
+            localized_names: vec![
+                ("de".into(), "Musik".into()),
+                ("de-DE".into(), "Musik (DE)".into()),
+                ("fr".into(), "  ".into()),
+                ("pt_BR".into(), "Música".into()),
+            ],
+            info_tip: Some(DisplayText::Resource {
+                module: "shell32.dll".into(),
+                id: -12689,
+            }),
+            ..Default::default()
+        };
+        // Exact tag wins, case/underscore-insensitively.
+        assert_eq!(custom.resolved_display_name("de-DE"), Some("Musik (DE)"));
+        assert_eq!(custom.resolved_display_name("DE_de"), Some("Musik (DE)"));
+        assert_eq!(custom.resolved_display_name("pt-BR"), Some("Música"));
+        // Language-subtag fallback both ways.
+        assert_eq!(custom.resolved_display_name("de-AT"), Some("Musik"));
+        assert_eq!(custom.resolved_display_name("pt"), Some("Música"));
+        // Blank localized value never shadows the plain name.
+        assert_eq!(custom.resolved_display_name("fr-FR"), Some("Music"));
+        // Unknown / empty locale falls back to the plain name.
+        assert_eq!(custom.resolved_display_name("ja"), Some("Music"));
+        assert_eq!(custom.resolved_display_name(""), Some("Music"));
+        // Resource info tip is reported, not resolved.
+        assert_eq!(custom.info_tip_plain(), None);
+    }
+
+    #[test]
+    fn chief1241_resolved_display_name_resource_and_blank_fall_back() {
+        let resource_only = FolderCustomization {
+            display_name: Some(DisplayText::Resource {
+                module: "shell32.dll".into(),
+                id: -21779,
+            }),
+            ..Default::default()
+        };
+        // Never fake a resource string as a listing name.
+        assert_eq!(resource_only.resolved_display_name("en-US"), None);
+        let blank = FolderCustomization {
+            display_name: Some(DisplayText::Plain("   ".into())),
+            ..Default::default()
+        };
+        assert_eq!(blank.resolved_display_name("en"), None);
+        assert_eq!(
+            FolderCustomization::default().resolved_display_name("en"),
+            None
+        );
+        // A localized name still serves when the base is a resource.
+        let mut mixed = resource_only.clone();
+        mixed.localized_names = vec![("de".into(), "Dokumente".into())];
+        assert_eq!(mixed.resolved_display_name("de-DE"), Some("Dokumente"));
+        assert_eq!(mixed.resolved_display_name("en-US"), None);
+    }
+
+    #[test]
+    fn chief1241_scan_listing_customizations_bounded_and_honest() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-chief1241-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let plain = base.join("plain");
+        let ini = base.join("ini");
+        let dot = base.join("dot");
+        let empty = base.join("empty");
+        for dir in [&plain, &ini, &dot, &empty] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            ini.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=Family Photos\nIconResource=icons\\f.ico,0\n",
+        )
+        .unwrap();
+        fs::write(
+            dot.join(".directory"),
+            "[Desktop Entry]\nName[de]=Musik\nIcon=folder-music\n",
+        )
+        .unwrap();
+        // Carries a customization file but sets nothing: omitted.
+        fs::write(empty.join("desktop.ini"), "[.ShellClassInfo]\n").unwrap();
+        let missing = base.join("missing");
+        let input = vec![
+            plain.clone(),
+            ini.clone(),
+            dot.clone(),
+            ini.clone(), // duplicate collapses
+            empty.clone(),
+            missing,
+        ];
+        let found = scan_listing_customizations(&input);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0, ini);
+        assert_eq!(
+            found[0].1.resolved_display_name("en"),
+            Some("Family Photos")
+        );
+        assert_eq!(found[1].0, dot);
+        assert_eq!(found[1].1.resolved_display_name("de-DE"), Some("Musik"));
+        assert_eq!(found[1].1.resolved_display_name("en"), None);
+        // Cap: more customized children than the scan budget
+        // returns exactly the budget, in input order.
+        let mut many = Vec::new();
+        for i in 0..(MAX_LISTING_CUSTOM_SCANS + 8) {
+            let dir = base.join(format!("c{i:04}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("desktop.ini"),
+                format!("[.ShellClassInfo]\nLocalizedResourceName=N{i}\n"),
+            )
+            .unwrap();
+            many.push(dir);
+        }
+        let capped = scan_listing_customizations(&many);
+        assert_eq!(capped.len(), MAX_LISTING_CUSTOM_SCANS);
+        assert_eq!(capped[0].0, many[0]);
+        assert_eq!(
+            capped[MAX_LISTING_CUSTOM_SCANS - 1].0,
+            many[MAX_LISTING_CUSTOM_SCANS - 1]
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

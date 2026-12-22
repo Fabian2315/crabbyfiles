@@ -460,6 +460,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   Honest limits: only the canonical store-home roots
   are measured/cleared (apps writing elsewhere are not
   seen), and no real Windows/macOS proof yet.
+### Files: folder customization GUI wiring (2026-12-22)
+- **Explorer now shows and edits `desktop.ini` / `.directory`
+  folder customization** (AI-assisted, Roshan-directed; chief
+  lane 1), closing the GUI half of the folder-customization
+  gap. Core `folder_custom` gains locale-aware
+  `resolved_display_name` (exact localized name >
+  language-subtag > plain; `@module,-id` resource strings
+  reported, never faked as a label) and a bounded
+  `scan_listing_customizations` (at most 512 customization
+  files read / 8192 child folders examined per listing).
+  List/grid/columns/gallery rows show the customized display
+  name with a custom-icon badge (icon files are classified,
+  never loaded; the real folder name stays authoritative for
+  operations, sort, search, and rename). Properties gains a
+  sixth Customize tab: display name, info tip, icon
+  reference, and folder type over the merge-preserving
+  `desktop.ini` writer, edited-fields-only (resource
+  references and unknown keys survive unrelated edits),
+  restore defaults, honest source/icon-kind/localized-name/
+  diagnostic notes, keyboard + a11y wiring, 7 locales, and a
+  `properties-customize` headless scene. Honest limits: icons
+  are a badge, not rendered; resource strings unresolved;
+  Windows hidden/system attributes and the folder read-only
+  bit are still not set on non-Windows hosts; no
+  real-Windows/Dolphin proof yet (VM tests only).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

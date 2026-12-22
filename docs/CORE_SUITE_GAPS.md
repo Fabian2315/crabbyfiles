@@ -148,12 +148,26 @@ nothing here claims real-Windows/Mac proof.
   customization files, and writes desktop.ini
   merge-preservingly and atomically. Read-only agent verb
   `files.folder_customization` (catalog 1293). VM tests only.
-- Still open: GUI wiring (listing display names/icons,
-  Properties > Customize tab) not done; `@module,-id`
-  resource strings reported, not resolved; icons classified,
-  not decoded/rendered; Windows hidden/system attributes +
-  folder read-only bit not set on non-Windows hosts; no
-  real-Windows/Dolphin proof yet.
+- Closed (2026-12-22, chief lane 1, same day): GUI wiring.
+  Core gains locale-aware `resolved_display_name` (exact >
+  language-subtag > plain; resource strings never faked) and
+  a bounded `scan_listing_customizations` (512 reads / 8192
+  examined caps); Explorer list/grid/columns/gallery show
+  customized display names with a custom-icon badge (icon
+  files classified, never loaded; real name stays
+  authoritative for operations/sort/search/rename), and
+  Properties gains a Customize tab (display name / info tip
+  / icon reference / folder type, edited-fields-only
+  merge-preserving `desktop.ini` write, restore defaults,
+  resource references shown verbatim and preserved unless
+  edited, a11y nodes/actions, `properties-customize` scene).
+  VM tests only.
+- Still open: `@module,-id` resource strings reported, not
+  resolved; icons classified, not decoded/rendered (badge
+  only); Windows hidden/system attributes + folder
+  read-only bit not set on non-Windows hosts; listing scan
+  caps mean customized children past 8192 examined show
+  real names; no real-Windows/Dolphin proof yet.
 ## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
 - Closed: the filename portability audit compared siblings
   only under Windows equivalence, so NFC/NFD pairs (one name

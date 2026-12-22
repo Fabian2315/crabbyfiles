@@ -63,6 +63,25 @@ incremental update, so earlier revisions still contain the old
 values until the file is rewritten/linearized by another tool —
 the report names what the newest revision no longer carries.
 
+## Folder customization (Customize tab + listing)
+
+Single-folder Properties gains a Customize tab over core
+`folder_custom` (`desktop.ini` merged over `.directory`):
+display name, info tip, icon reference (`path,index`), and
+folder type, written back merge-preservingly to `desktop.ini`
+on Apply. Only fields the user actually edited write, so
+`@module,-id` resource references (shown verbatim, never
+resolved) and unknown keys survive unrelated edits; emptying
+a field removes its key, and Restore defaults clears all
+four. The tab reports its sources, icon classification
+(escaping/UNC/env-var/resource icons are named, never
+loaded), localized names, and parse diagnostics. Explorer
+list/grid/columns/gallery rows show the customized display
+name (exact locale > language subtag > plain, via core
+`resolved_display_name` over a bounded listing scan) with a
+custom-icon badge; the real folder name stays authoritative
+for operations, sort, search, and rename.
+
 ## Honest gaps
 
 - PDF: encrypted PDFs refuse (info strings are encrypted) and
@@ -86,3 +105,9 @@ the report names what the newest revision no longer carries.
   header/footer are refused rather than rewritten.
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
+- Folder customization: resource strings unresolved, icons
+  badge-only (classified, never decoded/rendered), Windows
+  hidden/system attributes + folder read-only bit not set on
+  non-Windows hosts, listing scan capped (512 reads / 8192
+  examined children); real-Windows Explorer / Dolphin proof
+  still owed.

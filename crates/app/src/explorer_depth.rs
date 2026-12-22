@@ -3701,6 +3701,23 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.open_properties(vec![photo], 4);
             app.tab().status.clear();
         }
+        "properties-customize" => {
+            // Customize tab over a seeded folder carrying a real
+            // desktop.ini (display name, info tip, icon, type).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-cust-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let folder = dir.join("IMG_2026");
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(
+                folder.join("desktop.ini"),
+                "[.ShellClassInfo]\nLocalizedResourceName=Summer 2026\nInfoTip=Family trip photos\nIconResource=icons\\trip.ico,0\n[ViewState]\nFolderType=Pictures\n",
+            );
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![folder], 5);
+            app.tab().status.clear();
+        }
         "clipboard-inspector" => {
             let dir =
                 std::env::temp_dir().join(format!("crabby-render-clip-{}", std::process::id()));

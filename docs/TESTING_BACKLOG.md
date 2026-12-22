@@ -103,10 +103,15 @@ app, the testing still owed before the app can be called done.
       Offline chief0511 tests cover parse/merge/write,
       hostile truncation/mutation, symlink refusal, and the
       agent verb on Linux.
-- [ ] GUI wiring proof: listing display names/icons and a
-      Properties > Customize surface (Light/Dark/Glass),
-      including escaping/UNC/env-var icon gating for
-      untrusted folders.
+- [ ] GUI wiring proof: listing display names + custom-icon
+      badge and the Properties > Customize tab landed
+      2026-12-22 (chief 1241 lane1; offline chief1241 core/app
+      tests + `properties-customize` scene); still owed:
+      Light/Dark/Glass live-UI screenshots on real
+      Windows/macOS/Linux, a Dolphin-written `.directory`
+      folder showing its localized name in the listing, and
+      escaping/UNC/env-var icon references staying
+      badge-only (never loaded) for untrusted folders.
 ## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
 - [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
       `Disabled` toggle on a real Mac (plutil-written and

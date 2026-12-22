@@ -1282,6 +1282,11 @@ impl App {
                         dlg.tag_preserve_modified = !dlg.tag_preserve_modified;
                     }
                 }
+                "cust-restore" => {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.cust_restore_defaults();
+                    }
+                }
                 _ => {
                     if let Some(tab) = id
                         .strip_prefix("tab:")
@@ -1300,6 +1305,16 @@ impl App {
                             if field < 8 {
                                 dlg.tab = 4;
                                 dlg.tag_focus = field;
+                            }
+                        }
+                    } else if let Some(field) = id
+                        .strip_prefix("cust:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(dlg) = &mut self.properties {
+                            if field < crate::properties::PROP_CUST_FIELDS.len() {
+                                dlg.tab = 5;
+                                dlg.cust_focus = field;
                             }
                         }
                     } else {
@@ -2163,6 +2178,36 @@ impl App {
                         checked: dlg.tag_strip_confirm,
                         ..Default::default()
                     }),
+                );
+            }
+            if dlg.tab == 5 && dlg.cust_editable() {
+                for (i, label) in crate::properties::PROP_CUST_FIELDS.iter().enumerate() {
+                    let value = dlg
+                        .cust_fields
+                        .get(i)
+                        .map(|f| f.text().to_string())
+                        .unwrap_or_default();
+                    prop_children.push(
+                        b.node(
+                            Role::TextField,
+                            i18n::t(label),
+                            crate::properties::prop_cust_rect(r, i),
+                        )
+                        .value(value)
+                        .action_id(format!("prop:cust:{i}"))
+                        .state(A11yState {
+                            focused: dlg.cust_focus == i,
+                            ..Default::default()
+                        }),
+                    );
+                }
+                prop_children.push(
+                    b.node(
+                        Role::Button,
+                        i18n::t("prop.cust_restore"),
+                        crate::properties::prop_cust_restore_rect(r),
+                    )
+                    .action_id("prop:cust-restore"),
                 );
             }
             prop_children.push(
