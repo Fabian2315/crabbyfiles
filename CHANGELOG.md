@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: per-volume routing for app delete paths (2026-12-22)
+- **Deletes now land in the file's own volume trash**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented Files/Trash gap: op-queue trash previously went
+  to a flat `~/.crabby-trash` fallback invisible to the Trash
+  browser, and cleanup/duplicate execution always used the
+  home trash. A bounded caching `TrashRouter` routes
+  Explorer delete (op-queue, progress/cancel preserved),
+  cleanup execution (outcomes name where each item landed),
+  duplicate execution (confirmation/re-hash/keeper guards
+  unchanged), and journal undo-of-copy removals to the
+  per-volume freedesktop trash (`.Trash/<uid>` /
+  `.Trash-<uid>`, home fallback when the volume cannot be
+  established safely). `CRABBY_TRASH_DIR` still pins a flat
+  folder; the agent sandbox trash stays isolated. Undo/redo
+  keep `.trashinfo` consistent (no orphans, re-trashed items
+  list again). Honest limits: VM tests only, no
+  real-removable-volume proof; pre-existing `~/.crabby-trash`
+  items are not migrated.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

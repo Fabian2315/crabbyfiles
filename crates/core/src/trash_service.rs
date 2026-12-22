@@ -1376,6 +1376,90 @@ impl Trash {
     }
 }
 
+/// Bounded routing cache for batch deletions: resolves each
+/// file's trash root once per parent directory instead of
+/// re-reading the mount table per file (cleanup and duplicate
+/// execution can trash thousands of items from a handful of
+/// folders, possibly spanning volumes).
+///
+/// The resolver is injectable so executors can be tested
+/// against fixture roots; production uses
+/// [`TrashRouter::per_volume`] ([`Trash::for_path_current`]:
+/// home trash on the home volume, the volume's own
+/// `.Trash/<uid>` / `.Trash-<uid>` elsewhere, home fallback
+/// whenever the volume cannot be established safely).
+/// [`TrashRouter::fixed`] pins every file to one root — the
+/// pre-routing behaviour, kept for explicit-root callers and
+/// tests. The cache is capped; past the cap the oldest parent
+/// is evicted and simply re-resolved if it recurs.
+pub struct TrashRouter {
+    cache: Vec<(PathBuf, PathBuf)>,
+    resolver: Box<dyn FnMut(&Path) -> Trash>,
+}
+
+/// Cap on cached parent directories in a [`TrashRouter`].
+pub const TRASH_ROUTER_CACHE_CAP: usize = 256;
+
+impl TrashRouter {
+    /// Route each file to its own volume's trash.
+    pub fn per_volume() -> Self {
+        Self::with_resolver(|path| Trash::for_path_current(path))
+    }
+
+    /// Route every file to `trash`, whatever volume it is on.
+    pub fn fixed(trash: Trash) -> Self {
+        let root = trash.root().to_path_buf();
+        Self::with_resolver(move |_| Trash::at(root.clone()))
+    }
+
+    /// Route with a caller-supplied resolver (tests, hosts with
+    /// their own volume knowledge).
+    pub fn with_resolver(resolver: impl FnMut(&Path) -> Trash + 'static) -> Self {
+        Self {
+            cache: Vec::new(),
+            resolver: Box::new(resolver),
+        }
+    }
+
+    /// The trash root `path` should be deleted into. Cached by
+    /// canonical parent directory, so symlinked spellings of
+    /// one folder share a resolution and a file whose parent
+    /// was swapped for a symlink to another volume resolves
+    /// against where it actually lives now.
+    pub fn route(&mut self, path: &Path) -> Trash {
+        let parent = path.parent().unwrap_or(path);
+        let key = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if let Some((_, root)) = self.cache.iter().find(|(k, _)| *k == key) {
+            return Trash::at(root.clone());
+        }
+        let trash = (self.resolver)(path);
+        if self.cache.len() >= TRASH_ROUTER_CACHE_CAP {
+            self.cache.remove(0);
+        }
+        self.cache.push((key, trash.root().to_path_buf()));
+        trash
+    }
+
+    /// Parent directories currently cached (bounded by
+    /// [`TRASH_ROUTER_CACHE_CAP`]).
+    pub fn cached_parents(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Distinct trash roots resolved so far, in first-use
+    /// order — what a batch summary names when a cleanup
+    /// spanned volumes.
+    pub fn roots_used(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for (_, root) in &self.cache {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    }
+}
+
 /// Linux mount point for a canonical path from
 /// `/proc/self/mountinfo` (bounded read; `/proc/self/mounts`
 /// fallback). `None` when neither table can be read or no row
@@ -2779,6 +2863,50 @@ mod tests {
             TrashRootRef::volume(base.join("usb/.Trash-1000"), base.join("usb")),
         ]);
         (base, multi, home_trash, usb_trash)
+    }
+
+    #[test]
+    fn chief1341_router_caches_per_parent_and_bounds() {
+        let base = temp_dir("chief1341-router");
+        let vol_a = base.join("volA");
+        let vol_b = base.join("volB");
+        fs::create_dir_all(vol_a.join("sub")).unwrap();
+        fs::create_dir_all(vol_b.join("sub")).unwrap();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = calls.clone();
+        let (a_root, b_root) = (base.join("trashA"), base.join("trashB"));
+        let (a2, b2) = (a_root.clone(), b_root.clone());
+        let vol_b_marker = vol_b.clone();
+        let mut router = TrashRouter::with_resolver(move |path| {
+            counter.set(counter.get() + 1);
+            if path.starts_with(&vol_b_marker) {
+                Trash::at(b2.clone())
+            } else {
+                Trash::at(a2.clone())
+            }
+        });
+        // Same parent twice: one resolution.
+        assert_eq!(router.route(&vol_a.join("sub/one.txt")).root(), a_root);
+        assert_eq!(router.route(&vol_a.join("sub/two.txt")).root(), a_root);
+        assert_eq!(calls.get(), 1);
+        // Other volume: its own root; roots_used names both.
+        assert_eq!(router.route(&vol_b.join("sub/three.txt")).root(), b_root);
+        assert_eq!(router.roots_used(), vec![a_root.clone(), b_root]);
+        assert_eq!(router.cached_parents(), 2);
+        // Fixed router pins everything to one root.
+        let mut fixed = TrashRouter::fixed(Trash::at(base.join("only")));
+        assert_eq!(
+            fixed.route(&vol_b.join("sub/x.txt")).root(),
+            base.join("only")
+        );
+        // Cache is bounded: flooding parents evicts, never grows
+        // past the cap.
+        let mut flood = TrashRouter::fixed(Trash::at(base.join("only")));
+        for n in 0..(TRASH_ROUTER_CACHE_CAP + 40) {
+            flood.route(&base.join(format!("missing-{n}/file.txt")));
+        }
+        assert_eq!(flood.cached_parents(), TRASH_ROUTER_CACHE_CAP);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

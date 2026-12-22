@@ -2640,6 +2640,25 @@ pub fn execute_recovery_actions(
     actions: &[RecoveryAction],
     trash_dir: Option<&Path>,
 ) -> RecoveryReport {
+    execute_recovery_actions_mode(actions, trash_dir, false)
+}
+
+/// [`execute_recovery_actions`] routing `RemoveToTrash` to
+/// each item's own volume trash (home trash on the home
+/// volume) instead of one flat folder, so undo-of-copy items
+/// land where the Trash browser can see and restore them.
+/// An explicit `$CRABBY_TRASH_DIR` override still pins the
+/// flat directory, matching [`crate::ops::move_to_trash`].
+pub fn execute_recovery_actions_routed(actions: &[RecoveryAction]) -> RecoveryReport {
+    execute_recovery_actions_mode(actions, None, true)
+}
+
+fn execute_recovery_actions_mode(
+    actions: &[RecoveryAction],
+    trash_dir: Option<&Path>,
+    route_per_volume: bool,
+) -> RecoveryReport {
+    let mut trash_router = crate::trash_service::TrashRouter::per_volume();
     let mut report = RecoveryReport::default();
     for action in actions {
         let description = action.describe();
@@ -2662,6 +2681,19 @@ pub fn execute_recovery_actions(
                                 }
                             }
                             rename_no_overwrite(from, to)?;
+                            // Journal undo of a trash move: the
+                            // payload left its trash root, so
+                            // remove its .trashinfo (only when
+                            // it records this destination).
+                            // Redo moves it back in: recreate
+                            // the info so the Trash browser
+                            // lists it again. Best-effort; the
+                            // move itself already succeeded.
+                            let _ =
+                                crate::trash::Trash::remove_info_for_payload_if_original(from, to);
+                            if crate::trash::Trash::payload_in_trash_root(to) {
+                                let _ = crate::trash::Trash::ensure_info_for_payload(to, from);
+                            }
                             Ok(true)
                         }
                         (Existence::Missing, Existence::Exists) => Ok(false),
@@ -2682,9 +2714,31 @@ pub fn execute_recovery_actions(
                     if probe_existence(path) == Existence::Missing {
                         return Ok(false);
                     }
-                    let trash = trash_dir.ok_or_else(|| {
-                        "no trash folder supplied; refusing to hard-delete".to_string()
-                    })?;
+                    if route_per_volume && crate::ops::trash_override_dir().is_none() {
+                        trash_router
+                            .route(path)
+                            .trash(path)
+                            .map_err(|e| format!("trash {}: {e}", path.display()))?;
+                        return Ok(true);
+                    }
+                    // Flat-folder path: an explicit folder, or
+                    // the $CRABBY_TRASH_DIR override in routed
+                    // mode. No folder at all still refuses —
+                    // never a hard delete.
+                    let trash_owned: PathBuf = match trash_dir {
+                        Some(dir) => dir.to_path_buf(),
+                        None if route_per_volume => {
+                            crate::ops::trash_override_dir().ok_or_else(|| {
+                                "no trash folder supplied; refusing to hard-delete".to_string()
+                            })?
+                        }
+                        None => {
+                            return Err(
+                                "no trash folder supplied; refusing to hard-delete".to_string()
+                            );
+                        }
+                    };
+                    let trash = trash_owned.as_path();
                     std::fs::create_dir_all(trash)
                         .map_err(|e| format!("create trash {}: {e}", trash.display()))?;
                     let name = path
@@ -2789,6 +2843,31 @@ pub fn execute_undo(
     Ok(report)
 }
 
+/// [`execute_undo`] with per-volume trash routing for
+/// undo-of-copy removals. This is the app path.
+pub fn execute_undo_routed(
+    journal: &mut Journal,
+    plan: &UndoPlan,
+) -> Result<RecoveryReport, JournalError> {
+    let report = execute_recovery_actions_routed(&plan.actions);
+    if report.succeeded() {
+        journal.transition(plan.transaction_id, TransactionState::Undone)?;
+    }
+    Ok(report)
+}
+
+/// [`execute_redo`] with per-volume trash routing. App path.
+pub fn execute_redo_routed(
+    journal: &mut Journal,
+    plan: &UndoPlan,
+) -> Result<RecoveryReport, JournalError> {
+    let report = execute_recovery_actions_routed(&plan.actions);
+    if report.succeeded() {
+        journal.transition(plan.transaction_id, TransactionState::Redone)?;
+    }
+    Ok(report)
+}
+
 /// Execute a redo plan and, when it fully succeeds, mark the
 /// transaction `Redone`.
 pub fn execute_redo(
@@ -2873,8 +2952,25 @@ pub fn execute_recovery(
     direction: RecoveryDirection,
     trash_dir: Option<&Path>,
 ) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
+    execute_recovery_mode(journal, direction, trash_dir, false)
+}
+
+/// [`execute_recovery`] with per-volume trash routing. App path.
+pub fn execute_recovery_routed(
+    journal: &mut Journal,
+    direction: RecoveryDirection,
+) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
+    execute_recovery_mode(journal, direction, None, true)
+}
+
+fn execute_recovery_mode(
+    journal: &mut Journal,
+    direction: RecoveryDirection,
+    trash_dir: Option<&Path>,
+    route_per_volume: bool,
+) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
     let plan = plan_recovery(journal, direction, &probe_existence);
-    let report = execute_recovery_actions(&plan.actions, trash_dir);
+    let report = execute_recovery_actions_mode(&plan.actions, trash_dir, route_per_volume);
     if report.succeeded() {
         let ids: Vec<u64> = journal
             .transactions
@@ -3714,6 +3810,56 @@ mod tests {
         assert!(report.succeeded(), "{report:?}");
         assert_eq!(std::fs::read(dir.path().join("x.txt")).unwrap(), b"1");
         assert_eq!(journal.transactions[0].state, TransactionState::Redone);
+    }
+
+    #[test]
+    fn chief1341_journal_trash_move_keeps_trashinfo_consistent() {
+        let dir = TempDir::new("chief1341-journal-info");
+        let trash = crate::trash::Trash::at(dir.path().join("Trash"));
+        let file = dir.write("gone.txt", b"data");
+        let item = trash.trash(&file).unwrap();
+        // Journal undo of the trash move (payload -> original):
+        // info removed, no orphan.
+        let undo = [RecoveryAction::Move {
+            from: item.trashed_path.clone(),
+            to: file.clone(),
+        }];
+        let report = execute_recovery_actions(&undo, None);
+        assert!(report.succeeded(), "{report:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        assert!(trash.list().unwrap().is_empty());
+        assert!(!dir.path().join("Trash/info/gone.txt.trashinfo").exists());
+        // Redo (original -> payload): info recreated, listed.
+        let redo = [RecoveryAction::Move {
+            from: file.clone(),
+            to: item.trashed_path.clone(),
+        }];
+        let report = execute_recovery_actions(&redo, None);
+        assert!(report.succeeded(), "{report:?}");
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, file);
+        // A generic move out of an unrelated files/ folder must
+        // not delete a stranger's .trashinfo: plant one whose
+        // recorded origin differs from the move destination.
+        let other = dir.write("elsewhere/files/keep.txt", b"x");
+        std::fs::create_dir_all(dir.path().join("elsewhere/info")).unwrap();
+        let info = dir.path().join("elsewhere/info/keep.txt.trashinfo");
+        std::fs::write(
+            &info,
+            "[Trash Info]\nPath=/somewhere/else/keep.txt\nDeletionDate=2026-01-01T00:00:00\n",
+        )
+        .unwrap();
+        let dest = dir.path().join("moved-keep.txt");
+        let report = execute_recovery_actions(
+            &[RecoveryAction::Move {
+                from: other,
+                to: dest.clone(),
+            }],
+            None,
+        );
+        assert!(report.succeeded(), "{report:?}");
+        assert!(info.exists(), "stranger trashinfo must survive");
     }
 
     #[test]

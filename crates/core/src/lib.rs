@@ -250,11 +250,12 @@ pub use checksum::{
     VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
-    classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
-    is_protected_path as cleanup_is_protected_path, scan_cleanup, scan_cleanup_filtered,
-    scan_cleanup_with, CategoryTotal as CleanupCategoryTotal, CleanupCandidate, CleanupCategory,
-    CleanupEntryError, CleanupEntryKind, CleanupError, CleanupExecution, CleanupOptions,
-    CleanupOutcome, CleanupPlan, CleanupReport, DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
+    classify_file as cleanup_classify_file, execute_cleanup, execute_cleanup_per_volume,
+    execute_cleanup_routed, format_cleanup_report, is_protected_path as cleanup_is_protected_path,
+    scan_cleanup, scan_cleanup_filtered, scan_cleanup_with, CategoryTotal as CleanupCategoryTotal,
+    CleanupCandidate, CleanupCategory, CleanupEntryError, CleanupEntryKind, CleanupError,
+    CleanupExecution, CleanupOptions, CleanupOutcome, CleanupPlan, CleanupReport,
+    DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
     DEFAULT_LOG_AFTER_SECS as CLEANUP_DEFAULT_LOG_AFTER_SECS,
     DEFAULT_MAX_DEPTH as CLEANUP_DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_ENTRIES as CLEANUP_DEFAULT_MAX_ENTRIES,
@@ -271,9 +272,9 @@ pub use dup_detect::{
     PARTIAL_HASH_COVER_BYTES, PARTIAL_HASH_EDGE_BYTES,
 };
 pub use dup_plan::{
-    build_plan, execute_plan, format_plan_text, reclaimable_report, set_modified_unix,
-    validate_plan, DuplicatePlan, ExecutionReport, KeepRule, PlanGroup, PlanOptions, PlanProblem,
-    ReclaimableReport, RemovalOutcome,
+    build_plan, execute_plan, execute_plan_per_volume, execute_plan_routed, format_plan_text,
+    reclaimable_report, set_modified_unix, validate_plan, DuplicatePlan, ExecutionReport, KeepRule,
+    PlanGroup, PlanOptions, PlanProblem, ReclaimableReport, RemovalOutcome,
 };
 pub use duplicates::{
     find_duplicates, find_duplicates_with, DuplicateGroup, DuplicateOptions, DuplicateReport,
@@ -287,10 +288,9 @@ pub use folder_compare::{
     sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
     FolderHashMode, FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate,
-    FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
-    FolderSyncApplyOptions, FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan,
-    FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES,
-    MAX_COMPARE_FAILURES,
+    FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
+    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
+    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
@@ -337,9 +337,10 @@ pub use ntfs_acl::{
 };
 pub use opjournal::{
     assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
-    execute_recovery, execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
-    plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
-    requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
+    execute_recovery, execute_recovery_actions, execute_recovery_actions_routed,
+    execute_recovery_routed, execute_redo, execute_redo_routed, execute_undo, execute_undo_routed,
+    plan_batch_renames, plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo,
+    probe_existence, requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
     JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError,
     PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue,
@@ -452,15 +453,16 @@ pub use transfer_plan::{
 pub use trash::{Trash, TrashItem};
 pub use trash_service::{
     choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
-    discover_trash_roots, stats_of_rooted as trash_stats_of_rooted, MultiTrash,
-    encode_recycle_info_v2, filetime_to_unix, format_directorysizes, mount_point_for_path,
-    parse_deletion_date, parse_directorysizes, parse_proc_status_uid, parse_recycle_info,
-    probe_volume_trash, scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of,
-    trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
-    OrphanPurge, PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo,
-    MultiTrashHealth, MultiTrashListing, RestorePolicy, RetentionPolicy, RootedTrashEntry,
+    discover_trash_roots, encode_recycle_info_v2, filetime_to_unix, format_directorysizes,
+    mount_point_for_path, parse_deletion_date, parse_directorysizes, parse_proc_status_uid,
+    parse_recycle_info, probe_volume_trash, scan_macos_trash, scan_recycle_bin,
+    stats_of as trash_stats_of, stats_of_rooted as trash_stats_of_rooted, trash_age_days,
+    trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, MultiTrash,
+    MultiTrashHealth, MultiTrashListing, OrphanPurge, PruneCandidate, PrunePlan, PruneReason,
+    RecycleBinEntry, RecycleInfo, RestorePolicy, RetentionPolicy, RootedTrashEntry,
     TrashBatchReport, TrashEntry, TrashEntryKey, TrashHealth, TrashRootProblem, TrashRootRef,
-    TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS, TRASH_SIZE_MAX_ENTRIES,
+    TrashRouter, TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS,
+    TRASH_ROUTER_CACHE_CAP, TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,
