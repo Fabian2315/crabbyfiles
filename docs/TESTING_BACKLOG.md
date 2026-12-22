@@ -6266,3 +6266,16 @@ app, the testing still owed before the app can be called done.
       SELECT/EXPUNGE/other-client changes. Mock-server and
       parser tests only so far; sync/GUI wiring owed
       separately (plain UID SEARCH remains the live path).
+## Backup template/set materialization (2026-12-22, chief lane 4)
+- [x] Offline VM: `cargo test --offline -j2 -p crabby-backup`
+      469 lib + 34 bin passed, then 7/7 new
+      `job_materialize` tests after adding the CLI-flag
+      test (470 lib total; strict retention/path labels,
+      disabled-job creation, duplicate refusal byte-identical
+      file, GFS-label refusal writes nothing, set
+      refuse/skip/rename all-or-nothing, malformed jobs file
+      never overwritten, apply flags require `--jobs`).
+- [ ] Real Windows/macOS proof owed: `~/...` expansion
+      against a real profile home, jobs-file atomic save on
+      NTFS/APFS, GUI instantiate/apply surfaces (not in this
+      bundle), agent-bus verbs.
