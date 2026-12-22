@@ -87,10 +87,12 @@ pub fn human_size(bytes: u64) -> String {
 /// (setting a new one replaces it); done reminders stay on the
 /// note so the history of "I dealt with this" is visible and
 /// undoable, but they leave the Reminders view and never count
-/// as overdue. Reminders are in-app only: the app has no
-/// background daemon, so nothing fires while it is closed —
-/// overdue reminders surface in the Reminders view, the sidebar
-/// badge and the note card on next launch.
+/// as overdue. While the window is closed, the headless
+/// reminder daemon (`reminder_daemon`, `--reminders-daemon` /
+/// `--reminders-once`) delivers due occurrences into the
+/// shared Crabby Notifications store; without it running,
+/// overdue reminders surface in the Reminders view, the
+/// sidebar badge and the note card on next launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reminder {
     pub at: i64,

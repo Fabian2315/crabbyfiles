@@ -45,8 +45,8 @@ pub enum JoiningType {
 pub fn joining_type(c: char) -> JoiningType {
     use JoiningType::*;
     match c as u32 {
-        0x200D => JoinCausing, // ZWJ
-        0x200C => NonJoining,  // ZWNJ breaks joining
+        0x200D | 0x0640 => JoinCausing, // ZWJ, tatweel
+        0x200C => NonJoining,           // ZWNJ breaks joining
         // Transparent: Arabic vowel marks and Quranic annotation marks.
         0x0610..=0x061A
         | 0x064B..=0x065F
@@ -81,7 +81,6 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x06D2..=0x06D5
         | 0x06EE
         | 0x06EF
-        | 0x06FA
         | 0x06FC
         | 0x06FF
         | 0x075C..=0x076D
@@ -100,7 +99,7 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x0628
         | 0x062A..=0x062E
         | 0x0633..=0x063A
-        | 0x0640..=0x0647
+        | 0x0641..=0x0647
         | 0x064A
         | 0x066E
         | 0x066F
@@ -130,6 +129,7 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0xFDF0..=0xFDFC
         | 0xFE70..=0xFE74
         | 0xFE76..=0xFEFC => Dual,
+        _ if crate::segment::is_combining_mark(c) => Transparent,
         _ => NonJoining,
     }
 }
@@ -259,9 +259,19 @@ fn is_ra(c: char) -> bool {
 }
 
 fn is_indic_consonant(c: char) -> bool {
-    // Approximation: the consonant span of each block (ka..ha + nukta forms).
+    // Approximation: the consonant span of each block (ka..ha). The
+    // nukta-consonant span (0x58..=0x5F) only holds in some blocks;
+    // elsewhere it is fractions/vowels (e.g. Malayalam 0D58..).
     let cp = c as u32;
-    is_indic(c) && matches!(cp & 0x7F, 0x15..=0x39 | 0x58..=0x5F) && !is_virama(c)
+    is_indic(c)
+        && (matches!(cp & 0x7F, 0x15..=0x39)
+            || (matches!(cp & 0x7F, 0x58..=0x5F)
+                && matches!(
+                    cp & !0x7F,
+                    0x0900 | 0x0980 | 0x0A00 | 0x0A80 | 0x0B00 | 0x0C00
+                ))
+            || cp == 0x0CDE)
+        && !is_virama(c)
 }
 
 /// Reorder Indic text from logical to visual order for the two moves that
@@ -309,7 +319,13 @@ pub fn indic_reorder(chars: &[(char, usize)]) -> Vec<(char, usize)> {
                 let mut j = i;
                 if j < chars.len() && is_virama(chars[j].0) {
                     j += 1;
-                    if j < chars.len() && matches!(chars[j].0, '\u{200D}' | '\u{200C}') {
+                    if j < chars.len() && chars[j].0 == '\u{200C}' {
+                        // ZWNJ: visible halant, syllable ends here;
+                        // the next consonant starts a new syllable.
+                        i = j + 1;
+                        break;
+                    }
+                    if j < chars.len() && chars[j].0 == '\u{200D}' {
                         j += 1;
                     }
                     if j < chars.len() && is_indic_consonant(chars[j].0) {
@@ -327,6 +343,14 @@ pub fn indic_reorder(chars: &[(char, usize)]) -> Vec<(char, usize)> {
                 }
                 break;
             }
+        }
+        if i == cluster_start {
+            // No consonant cluster (independent vowel, digit,
+            // fraction, lone mark): pass through untouched, so a
+            // following pre-base matra is not moved before it.
+            out.push(chars[start]);
+            i = start + 1;
+            continue;
         }
         // Trailing marks (vowel signs, anusvara, nukta, …).
         let marks_start = i;
@@ -462,5 +486,41 @@ mod tests {
         let mut idx: Vec<usize> = indic_reorder(&input).iter().map(|c| c.1).collect();
         idx.sort_unstable();
         assert_eq!(idx, (0..input.len()).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_arabic_transparent_and_tatweel() {
+        let forms = arabic_forms(&['\u{0628}', '\u{0301}', '\u{0628}']);
+        assert_eq!(forms[0], Some(ArabicForm::Initial));
+        assert_eq!(forms[2], Some(ArabicForm::Final));
+        let forms = arabic_forms(&['\u{0628}', '\u{05B0}', '\u{0628}']);
+        assert_eq!(forms[0], Some(ArabicForm::Initial));
+        assert_eq!(forms[2], Some(ArabicForm::Final));
+        assert_eq!(
+            arabic_forms(&['\u{0628}', '\u{0640}']),
+            vec![Some(ArabicForm::Initial), None]
+        );
+        assert_eq!(
+            arabic_forms(&['\u{06FA}', '\u{0628}']),
+            vec![Some(ArabicForm::Initial), Some(ArabicForm::Final)]
+        );
+    }
+    #[test]
+    fn proof82_indic_zwnj_and_fraction() {
+        let pair = |s: &str| -> Vec<(char, usize)> {
+            s.chars().enumerate().map(|(i, c)| (c, i)).collect()
+        };
+        let chars_of = |v: &[(char, usize)]| -> String { v.iter().map(|c| c.0).collect() };
+        let s = "\u{0915}\u{094D}\u{200C}\u{0937}\u{093F}";
+        assert_eq!(
+            chars_of(&indic_reorder(&pair(s))),
+            "\u{0915}\u{094D}\u{200C}\u{093F}\u{0937}"
+        );
+        let s = "\u{0D58}\u{0D3F}";
+        assert_eq!(chars_of(&indic_reorder(&pair(s))), s);
     }
 }

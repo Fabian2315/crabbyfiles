@@ -18,14 +18,36 @@ pub const MAX_DOWNLOADS: usize = 1_000;
 /// Strip control/bidi-format characters (title spoofing, profile
 /// line injection) and cap length on a char boundary.
 pub fn clean_display_text(text: &str, max_chars: usize) -> String {
-    text.chars()
+    // ZWJ/ZWNJ are kept (emoji sequences, Persian/Arabic
+    // orthography); the invisible format characters around
+    // them are spoofing surface and go.
+    let cleaned: String = text
+        .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                && !matches!(
+                    c,
+                    '\u{ad}'
+                        | '\u{61c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
         })
+        .collect();
+    // Trim before capping so leading padding cannot eat the
+    // whole budget and erase real text.
+    cleaned
+        .trim()
+        .chars()
         .take(max_chars)
         .collect::<String>()
-        .trim()
+        .trim_end()
         .to_string()
 }
 
@@ -200,14 +222,31 @@ impl History {
     /// "forget this site" privacy operation: bookmarks and
     /// the reading list are user-saved and untouched.
     pub fn forget_host(&mut self, host: &str) -> usize {
-        // Accept "example.com:8443" and "[::1]:8080" spellings.
+        // Accept "example.com:8443", "[::1]:8080", a root-dot
+        // spelling, and a whole URL: this is a privacy
+        // operation, so a spelling the caller plausibly hands
+        // over must not silently leave entries behind.
         let host = host.trim();
-        let host = if host.starts_with('[') {
-            host.split(']').next().unwrap_or(host)
+        let from_url;
+        let host = if host.contains("://") {
+            from_url = crate::url::parse_absolute(host).map(|u| u.host);
+            match &from_url {
+                Some(h) => h.as_str(),
+                None => return 0,
+            }
         } else {
-            host.split(':').next().unwrap_or(host)
+            let authority = host.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            if authority.starts_with('[') {
+                authority.split(']').next().unwrap_or(authority)
+            } else {
+                authority.split(':').next().unwrap_or(authority)
+            }
         };
-        let want = host.trim_matches(['[', ']']).to_lowercase();
+        let want = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_lowercase();
         if want.is_empty() {
             return 0;
         }
@@ -341,8 +380,10 @@ impl Bookmarks {
             self.items.retain(|b| b.url != normalized);
             false
         } else {
+            // Report the truth: a refused add (script URL,
+            // full list) is not "now bookmarked".
             self.add(title, url, "", now);
-            true
+            self.contains(url)
         }
     }
 
@@ -353,12 +394,18 @@ impl Bookmarks {
     }
 
     pub fn rename(&mut self, id: u64, title: &str) -> bool {
+        // A title that cleans to nothing (format characters
+        // only) is not a rename and must not blank the old one.
+        let title = clean_display_text(title, MAX_TITLE_CHARS);
+        if title.is_empty() {
+            return false;
+        }
         match self.items.iter_mut().find(|b| b.id == id) {
-            Some(b) if !title.trim().is_empty() => {
-                b.title = clean_display_text(title, MAX_TITLE_CHARS);
+            Some(b) => {
+                b.title = title;
                 true
             }
-            _ => false,
+            None => false,
         }
     }
     pub fn set_folder(&mut self, id: u64, folder: &str) -> bool {
@@ -1034,7 +1081,9 @@ pub fn sanitize_filename(name: &str) -> String {
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2069}'
             | '\u{feff}'
-            | '\u{00ad}' => '_',
+            | '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}' => '_',
             c => c,
         })
         .collect();
@@ -1366,6 +1415,57 @@ impl Downloads {
             d.last_modified = None;
         }
         Some(plan)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Download> {
+        self.items.iter().find(|d| d.id == id)
+    }
+
+    /// Queued (retry planned) -> Active: the GUI ranged
+    /// fetch is about to run (Leap-19).
+    pub fn activate(&mut self, id: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if d.state == DownloadState::Queued => {
+                d.state = DownloadState::Active;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record the exact held `.part` size from disk and
+    /// hold the row Paused (Leap-19 pause wiring): resume
+    /// planning trusts `received_bytes`, so it must be the
+    /// on-disk truth, never a stale progress report. Held
+    /// bytes clamp to a known total; finished rows refuse.
+    pub fn hold_paused(&mut self, id: u64, held: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.received_bytes = match d.total_bytes {
+                    Some(total) => held.min(total),
+                    None => held,
+                };
+                d.state = DownloadState::Paused;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sync held bytes after a ranged append/restart
+    /// without completing the row (verification/publish
+    /// decides completion, not progress).
+    pub fn note_held(&mut self, id: u64, held: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.received_bytes = match d.total_bytes {
+                    Some(total) => held.min(total),
+                    None => held,
+                };
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn resume_plan(&self, id: u64) -> Option<ResumePlan> {
@@ -1871,5 +1971,68 @@ mod tests {
         assert_eq!(b3.items()[0].title, "&lt;ok&gt;");
         assert_eq!(b3.items()[0].added, 42);
         assert_eq!(html_unescape("&#0;&#xD800;&bogus;"), "&#0;&#xD800;&bogus;");
+    }
+    #[test]
+    fn leap19_hold_activate_and_note_held() {
+        let mut d = Downloads::new();
+        let id = d.start_named("https://example.com/f.bin", "f.bin", Some(100), 1);
+        d.note_response(id, Some(100), Some("\"v1\""), None);
+        // Pause records on-disk truth (clamped to total).
+        assert!(d.hold_paused(id, 40));
+        assert_eq!(d.get(id).unwrap().received_bytes, 40);
+        assert_eq!(d.get(id).unwrap().state, DownloadState::Paused);
+        assert!(matches!(
+            d.resume_plan(id),
+            Some(ResumePlan::Range { from: 40, .. })
+        ));
+        let plan = d.retry(id).unwrap();
+        assert!(matches!(plan, ResumePlan::Range { from: 40, .. }));
+        assert!(d.activate(id));
+        assert!(!d.activate(id));
+        assert!(d.note_held(id, 100));
+        // Progress alone never completes: publish verifies.
+        assert_eq!(d.get(id).unwrap().state, DownloadState::Active);
+        assert!(d.hold_paused(id, 10_000));
+        assert_eq!(d.get(id).unwrap().received_bytes, 100);
+    }
+
+    #[test]
+    fn chief0025_library_false_ready_and_spoofing() {
+        // Format characters beyond the bidi controls (ZWSP,
+        // word joiner, Arabic letter mark, Mongolian vowel
+        // separator, soft hyphen) must not survive display
+        // cleaning; leading padding must not eat the cap.
+        assert_eq!(
+            clean_display_text("a\u{200b}b\u{2060}c\u{61c}d\u{180e}e\u{ad}f", 512),
+            "abcdef"
+        );
+        assert_eq!(
+            clean_display_text(&format!("{}abc", " ".repeat(600)), 512),
+            "abc"
+        );
+        assert!(!sanitize_filename("re\u{61c}port\u{180e}.pdf")
+            .chars()
+            .any(|c| matches!(c, '\u{61c}' | '\u{180e}')));
+        // Toggle must not claim "bookmarked" when the add was
+        // refused (script URL here; full list is the same path).
+        let mut b = Bookmarks::new();
+        assert!(!b.toggle("Evil", "javascript:alert(1)", 1));
+        assert!(b.is_empty());
+        // Rename to format-characters only is not a rename.
+        assert!(b.add("Real", "https://example.com/", "", 2));
+        let id = b.items()[0].id;
+        assert!(!b.rename(id, "\u{202e}\u{200b}"));
+        assert_eq!(b.items()[0].title, "Real");
+        // Forget-this-site (privacy) must match the spellings
+        // a caller can hand it: root dot, port, userinfo, a
+        // whole URL. Missing one leaves history behind.
+        let mut h = History::new();
+        h.record("https://example.com/a", "A", 10);
+        h.record("https://sub.example.com/b", "B", 20);
+        h.record("https://other.example/c", "C", 30);
+        assert_eq!(h.forget_host("https://user@EXAMPLE.com.:8443/a"), 1);
+        assert_eq!(h.forget_host("sub.example.com."), 1);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.entries()[0].url, "https://other.example/c");
     }
 }

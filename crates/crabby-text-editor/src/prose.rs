@@ -290,6 +290,15 @@ fn reflow_paragraph(para: &[&str], width: usize, mode: WrapMode) -> Vec<String> 
     wrap_with_prefix(&words, width, mode, indent, indent)
 }
 
+/// Longest prefix reflow repeats on every wrapped line.
+/// Copying an unbounded first-line indent/quote prefix onto
+/// every line amplified ~120KB of input into ~1GB.
+const MAX_REFLOW_PREFIX_CHARS: usize = 256;
+
+fn bound_prefix(prefix: &str) -> String {
+    prefix.chars().take(MAX_REFLOW_PREFIX_CHARS).collect()
+}
+
 fn wrap_with_prefix(
     words: &[&str],
     width: usize,
@@ -297,6 +306,9 @@ fn wrap_with_prefix(
     first_prefix: &str,
     rest_prefix: &str,
 ) -> Vec<String> {
+    let first_prefix = bound_prefix(first_prefix);
+    let rest_prefix = bound_prefix(rest_prefix);
+    let (first_prefix, rest_prefix) = (first_prefix.as_str(), rest_prefix.as_str());
     if words.is_empty() {
         return vec![first_prefix.trim_end().to_string()];
     }
@@ -359,11 +371,18 @@ pub fn split_sentences(text: &str) -> Vec<(usize, String)> {
             if c == '.' && !is_ellipsis {
                 // Abbreviation / initial check on the word
                 // before the stop.
+                // Bounded scan: abbreviations are at most
+                // 6 chars and initials 1, so a longer word
+                // can be neither. Taking the whole prefix
+                // here made "a.a.a..." quadratic (the word
+                // scan includes '.'), with an allocation
+                // per dot.
                 let before = &text[start..offset];
                 let word: String = before
                     .chars()
                     .rev()
                     .take_while(|ch| ch.is_alphabetic() || *ch == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -783,14 +802,21 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         if options.check_punctuation_spacing {
             let mut rebuilt = String::with_capacity(fixed.len());
             let chars: Vec<char> = fixed.chars().collect();
+            // Incremental indent tracking: rescanning the
+            // prefix per candidate was quadratic on a space
+            // flood. prefix_all_spaces describes chars[..i].
+            let mut prefix_all_spaces = true;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' '
                     && matches!(chars.get(i + 1), Some(',' | '.' | ';' | ':' | '!' | '?'))
                     && i > 0
-                    && !(i < 64 && chars[..i].iter().all(|&ch| ch == ' '))
+                    && !(i < 64 && prefix_all_spaces)
                 {
                     fixes += 1;
                     continue;
+                }
+                if c != ' ' {
+                    prefix_all_spaces = false;
                 }
                 rebuilt.push(c);
             }
@@ -799,15 +825,24 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         if options.check_double_space {
             let mut rebuilt = String::with_capacity(fixed.len());
             let chars: Vec<char> = fixed.chars().collect();
+            // Incremental state instead of rescanning back
+            // over the whole space run per space (quadratic
+            // on a space flood): whether chars[..=i] is all
+            // spaces, and the last non-space before i.
+            let mut prefix_all_spaces = true;
+            let mut prev_non_space: Option<char> = None;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' ' && chars.get(i + 1) == Some(&' ') {
-                    let in_indent = chars[..=i].iter().all(|&ch| ch == ' ') && i < 64;
-                    let prev_non_space = chars[..i].iter().rev().find(|&&ch| ch != ' ').copied();
+                    let in_indent = prefix_all_spaces && i < 64;
                     let sentence_gap = matches!(prev_non_space, Some('.' | '!' | '?'));
                     if !in_indent && !(sentence_gap && options.allow_sentence_double_space) {
                         fixes += 1;
                         continue;
                     }
+                }
+                if c != ' ' {
+                    prefix_all_spaces = false;
+                    prev_non_space = Some(c);
                 }
                 rebuilt.push(c);
             }
@@ -821,9 +856,16 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
                     && chars[i + 1] == ' '
                     && chars[i + 2].is_lowercase()
                 {
+                    // Bounded scan: abbreviations are short,
+                    // and an unbounded backward scan per stop
+                    // was quadratic on "a.a.a.\u{2026} b" text.
+                    // A word longer than the bound is not an
+                    // abbreviation, which the checks below
+                    // already conclude from the truncated form.
                     let word_before: String = chars[..i]
                         .iter()
                         .rev()
+                        .take(32)
                         .take_while(|ch| ch.is_alphabetic() || **ch == '.')
                         .collect::<Vec<_>>()
                         .into_iter()
@@ -991,5 +1033,33 @@ mod tests {
         }
         let big = "word ".repeat(300_000);
         assert!(lint_style(&big, &StyleOptions::default()).truncated);
+    }
+
+    #[test]
+    fn proof5_split_sentences_dot_flood_is_linear() {
+        let text = "a.".repeat(100_000);
+        let out = split_sentences(&text);
+        assert_eq!(out.len(), 1);
+    }
+    #[test]
+    fn proof8_style_fixes_space_flood_linear_and_reflow_prefix_bounded() {
+        // Double-space fix rescanned backwards over the whole
+        // space run for every space (and the indent check
+        // scanned the run forwards): quadratic on a space flood.
+        let text = format!(".{}x", " ".repeat(400_000));
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert_eq!(fixed, ". x\n");
+        let text = format!("{}x", " ".repeat(400_000));
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert!(fixed.trim_end().ends_with('x'));
+        // A huge first-line indent was copied onto every
+        // wrapped line: ~120KB in, ~1GB out.
+        let text = format!("{}a\n{}", " ".repeat(100_000), "a\n".repeat(10_000));
+        let out = reflow_text(&text, 8, WrapMode::Greedy);
+        assert!(
+            out.len() < 4_000_000,
+            "reflow prefix amplification: {} bytes",
+            out.len()
+        );
     }
 }

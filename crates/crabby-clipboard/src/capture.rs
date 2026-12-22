@@ -33,6 +33,13 @@ use crate::model::{looks_sensitive, MAX_ENTRY_BYTES};
 
 /// Observations in one simulation.
 pub const MAX_OBSERVATIONS: usize = 10_000;
+/// Aggregate observation text+app bytes in one
+/// simulation, charged before any sensitivity scan: the
+/// per-observation cap alone lets a stream of
+/// just-under-cap payloads make the simulation
+/// sensitivity-scan unbounded text. Refused whole, like
+/// the observation-count cap.
+pub const MAX_CAPTURE_SCAN_BYTES: usize = 4 << 20;
 /// Denylisted apps / ignored prefixes in one config.
 pub const MAX_CAPTURE_RULES: usize = 64;
 /// Bytes in one rule string.
@@ -110,12 +117,25 @@ impl CaptureConfig {
 /// One thing a poller saw. `self_write` marks Crabby's own
 /// clipboard writes (paste/copy actions), which arm echo
 /// suppression for the content written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Observation {
     pub at_ms: i64,
     pub app: String,
     pub text: String,
     pub self_write: bool,
+}
+
+/// Hand-written `Debug`: observation text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for Observation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Observation")
+            .field("at_ms", &self.at_ms)
+            .field("app_bytes", &self.app.len())
+            .field("text_bytes", &self.text.len())
+            .field("self_write", &self.self_write)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,6 +318,17 @@ pub fn simulate_capture(
             observations.len()
         ));
     }
+    let mut scan_bytes = 0usize;
+    for obs in observations {
+        scan_bytes = scan_bytes
+            .saturating_add(obs.text.len())
+            .saturating_add(obs.app.len());
+        if scan_bytes > MAX_CAPTURE_SCAN_BYTES {
+            return Err(format!(
+                "observation stream exceeds the {MAX_CAPTURE_SCAN_BYTES}-byte aggregate scan budget; refusing whole rather than sensitivity-scanning unbounded text"
+            ));
+        }
+    }
     let ignore_apps: Vec<String> = config
         .ignore_apps
         .iter()
@@ -381,26 +412,26 @@ pub fn simulate_capture(
             continue;
         }
         if let Some((echo_print, echo_at)) = echo {
-            if print == echo_print && obs.at_ms - echo_at <= config.echo_window_ms {
+            if print == echo_print && obs.at_ms.saturating_sub(echo_at) <= config.echo_window_ms {
                 decide(CaptureDecisionKind::EchoSuppressed, &mut stats);
                 continue;
             }
         }
         if let Some((last_print, last_at)) = last_accepted {
             if print == last_print {
-                if obs.at_ms - last_at <= config.debounce_ms {
+                if obs.at_ms.saturating_sub(last_at) <= config.debounce_ms {
                     decide(CaptureDecisionKind::Debounced, &mut stats);
                 } else {
                     decide(CaptureDecisionKind::Duplicate, &mut stats);
                 }
                 continue;
             }
-            if obs.at_ms - last_at < config.min_interval_ms {
+            if obs.at_ms.saturating_sub(last_at) < config.min_interval_ms {
                 decide(CaptureDecisionKind::TooSoon, &mut stats);
                 continue;
             }
         }
-        accepted_times.retain(|t| obs.at_ms - t < 60_000);
+        accepted_times.retain(|t| obs.at_ms.saturating_sub(*t) < 60_000);
         if accepted_times.len() >= config.max_per_minute {
             decide(CaptureDecisionKind::RateLimited, &mut stats);
             continue;
@@ -419,11 +450,11 @@ pub fn simulate_capture(
     let end_ms = observations.last().map(|o| o.at_ms).unwrap_or(0);
     let idle_ms = stats
         .last_accepted_ms
-        .map(|last| (end_ms - last).max(0))
+        .map(|last| end_ms.saturating_sub(last).max(0))
         .unwrap_or(i64::MAX / 2);
     let recent = accepted_times
         .iter()
-        .filter(|t| end_ms - **t < 60_000)
+        .filter(|t| end_ms.saturating_sub(**t) < 60_000)
         .count();
     Ok(CaptureReport {
         decisions,

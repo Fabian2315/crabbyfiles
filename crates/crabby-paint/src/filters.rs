@@ -65,6 +65,11 @@ fn usable(canvas: &Canvas) -> bool {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels have no colour: their
+    // stored RGB must not bleed into filtered neighbours.
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32,
         ((px >> 8) & 0xff) as f32,
@@ -73,6 +78,9 @@ fn rgb(px: u32) -> [f32; 3] {
 }
 
 fn pack(alpha: u32, c: [f32; 3]) -> u32 {
+    if alpha == 0 {
+        return 0; // canonical transparent
+    }
     let q = |v: f32| v.round().clamp(0.0, 255.0) as u32;
     (alpha << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
 }
@@ -135,8 +143,21 @@ pub fn convolve(
     if canvas.pixels.len() as u64 * (kw * kh) as u64 > MAX_FILTER_WORK {
         return None;
     }
+    // Scale the kernel by its largest tap before any
+    // summing: finite-but-huge taps (3e38) summed to inf
+    // (divisor inf -> bias-only output) or inf-inf=NaN
+    // (black), and tiny taps underflowed the same way.
+    // Scaling kernel and divisor by the same factor is
+    // exact; bias is added after division, unscaled.
+    let scale = kernel.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let kernel: Vec<f32> = if scale > 0.0 && scale != 1.0 {
+        kernel.iter().map(|v| v / scale).collect()
+    } else {
+        kernel.to_vec()
+    };
+    let kernel = &kernel[..];
     let divisor = if divisor.is_finite() && divisor != 0.0 {
-        divisor
+        divisor / scale.max(f32::MIN_POSITIVE)
     } else {
         let sum: f32 = kernel.iter().sum();
         if sum.abs() > 1e-9 {
@@ -144,6 +165,15 @@ pub fn convolve(
         } else {
             1.0
         }
+    };
+    let divisor = if divisor.is_finite() && divisor != 0.0 {
+        divisor
+    } else if divisor.is_infinite() {
+        // Divisor dwarfed the kernel: output is bias only,
+        // represented exactly by an infinite divisor.
+        divisor
+    } else {
+        1.0
     };
     let bias = if bias.is_finite() {
         bias.clamp(-255.0, 255.0)
@@ -199,11 +229,16 @@ pub fn convolve_separable(
         {
             return None;
         }
-        let sum: f32 = k.iter().sum();
+        let scale = k.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return Some(k.to_vec());
+        }
+        let scaled: Vec<f32> = k.iter().map(|v| v / scale).collect();
+        let sum: f32 = scaled.iter().sum();
         Some(if sum.abs() > 1e-9 {
-            k.iter().map(|v| v / sum).collect()
+            scaled.iter().map(|v| v / sum).collect()
         } else {
-            k.to_vec()
+            scaled
         })
     };
     let kx = norm(kernel_x)?;
@@ -257,7 +292,9 @@ pub fn motion_blur_kernel(length: u32, angle_deg: f32) -> (Vec<f32>, usize) {
     let length = length.clamp(1, MAX_KERNEL_SIDE as u32);
     let side = if length % 2 == 1 { length } else { length + 1 } as usize;
     let angle = if angle_deg.is_finite() {
-        angle_deg
+        // Reduce first: 1e38 degrees to_radians() is inf,
+        // sin/cos NaN, kernel collapses to identity.
+        angle_deg.rem_euclid(360.0)
     } else {
         0.0
     };
@@ -297,7 +334,10 @@ pub fn bilateral(
     sigma_space: f32,
     sigma_color: f32,
 ) -> Option<Canvas> {
-    let radius = radius.clamp(1, MAX_FILTER_RADIUS);
+    if radius == 0 {
+        return usable(canvas).then(|| canvas.clone());
+    }
+    let radius = radius.min(MAX_FILTER_RADIUS);
     if !window_work_ok(canvas, radius) {
         return None;
     }
@@ -352,7 +392,10 @@ pub fn anisotropic_diffusion(
     if !usable(canvas) {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_DIFFUSION_ITERATIONS);
+    if iterations == 0 {
+        return Some(canvas.clone());
+    }
+    let iterations = iterations.min(MAX_DIFFUSION_ITERATIONS);
     if canvas.pixels.len() as u64 * iterations as u64 > MAX_FILTER_WORK {
         return None;
     }
@@ -401,7 +444,10 @@ pub fn anisotropic_diffusion(
 /// lowest-variance quadrant of the `(2r+1)²` window —
 /// flattens texture while keeping edges crisp (painterly).
 pub fn kuwahara(canvas: &Canvas, radius: u32) -> Option<Canvas> {
-    let radius = radius.clamp(1, MAX_FILTER_RADIUS);
+    if radius == 0 {
+        return usable(canvas).then(|| canvas.clone());
+    }
+    let radius = radius.min(MAX_FILTER_RADIUS);
     if !window_work_ok(canvas, radius) {
         return None;
     }

@@ -34,19 +34,19 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot};
 pub use live::{
     chkpwd_verdict, discover_users as discover_live_users, extract_mpris, mpris_control,
-    mpris_refresh, mpris_set_volume, network_status, notifications_path, parse_default_route,
-    parse_notifications, parse_passwd_users, parse_wireless, read_battery, read_battery_from,
-    read_network, read_notifications, request_system_lock, signal_bars, UnixChkpwdAuthenticator,
-    UNIX_CHKPWD_PATH,
+    mpris_control_allowed, mpris_refresh, mpris_set_volume, network_status, notifications_path,
+    parse_default_route, parse_notifications, parse_notifications_at, parse_passwd_users,
+    parse_wireless, read_battery, read_battery_from, read_network, read_notifications,
+    request_system_lock, signal_bars, Connection, UnixChkpwdAuthenticator, UNIX_CHKPWD_PATH,
 };
 pub use model::{
-    caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
-    should_lock, AccessibilitySettings, AuthOutcome, Authenticator, AutoLockPolicy, BatteryState,
-    BatteryStatus, CredentialEntry, CredentialKind, DemoAuthenticator, EntryFeedback,
-    LockController, LockNotification, LockPhase, LockTrigger, LockoutPolicy, LockoutState,
-    MediaSession, NetworkKind, NetworkStatus, NotificationPreview, NotificationPrivacy,
-    PlaybackState, SecureAuthenticator, SecureEntry, SubmitResult, UnavailableAuthenticator,
-    UserAccount,
+    caps_lock_hint, format_media_time, notification_is_sensitive, preview_notification,
+    relative_age, shake_offset_ms, should_lock, AccessibilitySettings, AuthOutcome, Authenticator,
+    AutoLockPolicy, BatteryState, BatteryStatus, CredentialEntry, CredentialKind,
+    DemoAuthenticator, EntryFeedback, LockController, LockNotification, LockPhase, LockTrigger,
+    LockoutPolicy, LockoutState, MediaSession, NetworkKind, NetworkStatus, NotificationPreview,
+    NotificationPrivacy, PlaybackState, SecureAuthenticator, SecureEntry, SubmitResult,
+    UnavailableAuthenticator, UserAccount,
 };
 pub use persist::{
     default_path, default_path_from, IdleDecision, IdleTracker, LockInhibitor, LockPrefs,

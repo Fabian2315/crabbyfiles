@@ -292,7 +292,7 @@ pub fn eyring_rt60_22(volume_m3: f64, surface_m2: f64, mean_alpha: f64) -> Optio
     {
         return None;
     }
-    let denominator = -surface_m2 * (1.0 - mean_alpha).ln();
+    let denominator = -surface_m2 * (-mean_alpha).ln_1p();
     ok22b(24.0 * 10f64.ln() * volume_m3 / (343.0 * denominator))
 }
 
@@ -309,7 +309,7 @@ pub fn millington_sette_rt60_22(volume_m3: f64, surfaces: &[(f64, f64)]) -> Opti
         if !positive22b(area, 1.0e12) || !finite_in22b(alpha, 0.0, 1.0 - f64::EPSILON) {
             return None;
         }
-        denominator += -area * (1.0 - alpha).ln();
+        denominator += -area * (-alpha).ln_1p();
         if !denominator.is_finite() {
             return None;
         }
@@ -409,7 +409,11 @@ pub fn axial_modes22(length_m: f64, speed_m_s: f64, count: usize) -> Option<Vec<
     }
     let mut out = Vec::with_capacity(count);
     for n in 1..=count {
-        out.push(n as f64 * speed_m_s / (2.0 * length_m));
+        let mode = n as f64 * speed_m_s / (2.0 * length_m);
+        if !mode.is_finite() {
+            return None;
+        }
+        out.push(mode);
     }
     Some(out)
 }
@@ -1011,7 +1015,7 @@ pub fn first_order_step22(tau_secs: f64, t_secs: f64) -> Option<f64> {
     if !positive22b(tau_secs, 1.0e12) || !nonnegative22b(t_secs, 1.0e12) {
         return None;
     }
-    ok22b(1.0 - (-t_secs / tau_secs).exp())
+    ok22b(-(-t_secs / tau_secs).exp_m1())
 }
 
 /// Time for a first-order step to reach a fraction of final
@@ -1124,7 +1128,35 @@ pub fn second_order_settling_time22(zeta: f64, wn_rad_s: f64, band_fraction: f64
     } else {
         return None;
     };
-    ok22b(numerator / (zeta * wn_rad_s))
+    if zeta < 1.0 {
+        return ok22b(numerator / (zeta * wn_rad_s));
+    }
+    // Over/critically damped, the envelope formula is not
+    // even qualitatively right (settling grows with zeta
+    // through the slow pole; at zeta=100 it reported
+    // 0.04 s against a true ~782 s). The step response is
+    // monotone here, so bisect the exact response.
+    let mut lo = 0.0;
+    let mut hi = 1.0 / wn_rad_s;
+    for _ in 0..200 {
+        match second_order_step22(zeta, wn_rad_s, hi) {
+            Some(y) if 1.0 - y > band_fraction => hi *= 2.0,
+            Some(_) => break,
+            None => return None,
+        }
+        if !hi.is_finite() {
+            return None;
+        }
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        match second_order_step22(zeta, wn_rad_s, mid) {
+            Some(y) if 1.0 - y > band_fraction => lo = mid,
+            Some(_) => hi = mid,
+            None => return None,
+        }
+    }
+    ok22b(0.5 * (lo + hi))
 }
 
 /// Logarithmic decrement: log ratio of successive same-sign
@@ -1164,6 +1196,32 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
     if t_secs == 0.0 {
         return Some(0.0);
     }
+    let x = wn_rad_s * t_secs;
+    if x <= 1.0 && zeta * x <= 1.0 {
+        // Taylor series in x = wn t. Every closed form
+        // below cancels to exactly 0 at tiny t (the
+        // response is ~x^2/2, far below the f64 grid at
+        // 1). Coefficients from y'' + 2 zeta y' + y = 1,
+        // y(0) = y'(0) = 0; with x and zeta*x at most 1
+        // the terms decay factorially.
+        let (mut c_n, mut c_next) = (0.0f64, 0.0f64); // c_0, c_1
+        let mut sum = 0.0;
+        let mut x_pow = x * x; // x^(n+2) for n = 0
+        for n in 0..200usize {
+            let nf = n as f64;
+            let rhs = if n == 0 { 1.0 } else { 0.0 };
+            let c_n2 = (rhs - 2.0 * zeta * (nf + 1.0) * c_next - c_n) / ((nf + 2.0) * (nf + 1.0));
+            let term = c_n2 * x_pow;
+            sum += term;
+            if n > 4 && term.abs() <= 1e-18 * sum.abs() {
+                break;
+            }
+            c_n = c_next;
+            c_next = c_n2;
+            x_pow *= x;
+        }
+        return ok22b(sum);
+    }
     if zeta < 1.0 {
         let wd = wn_rad_s * (1.0 - zeta * zeta).sqrt();
         let phi = zeta.acos();
@@ -1175,10 +1233,18 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
         return ok22b(1.0 - (-x).exp() * (1.0 + x));
     }
     // Over-damped: two real poles s1 (slow) and s2 (fast).
+    // zeta - root cancels at large zeta; use the product
+    // form (zeta - root)(zeta + root) = 1.
     let root = (zeta * zeta - 1.0).sqrt();
-    let s1 = -wn_rad_s * (zeta - root);
-    let s2 = -wn_rad_s * (zeta + root);
-    ok22b(1.0 + (s2 * (s1 * t_secs).exp() - s1 * (s2 * t_secs).exp()) / (s1 - s2))
+    let slow = wn_rad_s / (zeta + root);
+    let fast = wn_rad_s * (zeta + root);
+    // exp_m1 form of 1 - (fast e^{-slow t} - slow
+    // e^{-fast t}) / (fast - slow), accurate when the
+    // fast pole has decayed but the slow one has barely
+    // moved.
+    ok22b(
+        (fast * (-(-slow * t_secs).exp_m1()) - slow * (-(-fast * t_secs).exp_m1())) / (fast - slow),
+    )
 }
 
 /// Poles of the standard second-order system as
@@ -1194,7 +1260,7 @@ pub fn second_order_poles22(zeta: f64, wn_rad_s: f64) -> Option<[(f64, f64); 2]>
     }
     let root = (zeta * zeta - 1.0).sqrt();
     Some([
-        (-wn_rad_s * (zeta - root), 0.0),
+        (-wn_rad_s / (zeta + root), 0.0),
         (-wn_rad_s * (zeta + root), 0.0),
     ])
 }
@@ -1264,11 +1330,16 @@ pub fn second_order_bandwidth_rad_s22(zeta: f64, wn_rad_s: f64) -> Option<f64> {
         return None;
     }
     let z2 = zeta * zeta;
-    let inner = 1.0 - 2.0 * z2 + (4.0 * z2 * z2 - 4.0 * z2 + 2.0).sqrt();
-    if inner < 0.0 {
+    // Rationalised: (sqrt(4z^4-4z^2+2) + 1 - 2z^2) times
+    // (sqrt(4z^4-4z^2+2) + 2z^2 - 1) equals 1, so the
+    // inner term is the reciprocal of the second factor.
+    // The direct form cancels to exactly 0 for large zeta
+    // (proof round 7: zeta=1e6 reported zero bandwidth).
+    let denom = (4.0 * z2 * z2 - 4.0 * z2 + 2.0).sqrt() + 2.0 * z2 - 1.0;
+    if !(denom > 0.0) {
         return None;
     }
-    ok22b(wn_rad_s * inner.sqrt())
+    ok22b(wn_rad_s / denom.sqrt())
 }
 
 /// Delay margin: extra pure delay a loop tolerates before
@@ -1366,11 +1437,20 @@ pub fn ziegler_nichols_reaction22(
     {
         return None;
     }
-    Some(PidGains22 {
-        kp: 1.2 * tau_secs / (process_gain * dead_secs),
-        ti_secs: Some(2.0 * dead_secs),
-        td_secs: Some(0.5 * dead_secs),
-    })
+    // Sequential division: gain*dead underflowed to 0 and
+    // kp came back inf inside Some.
+    let kp = 1.2 * tau_secs / process_gain / dead_secs;
+    let ti = 2.0 * dead_secs;
+    let td = 0.5 * dead_secs;
+    if kp.is_finite() && ti.is_finite() && td.is_finite() {
+        Some(PidGains22 {
+            kp,
+            ti_secs: Some(ti),
+            td_secs: Some(td),
+        })
+    } else {
+        None
+    }
 }
 
 /// First-order-plus-dead-time step response: zero until the
@@ -1386,7 +1466,8 @@ pub fn fopdt_step22(process_gain: f64, dead_secs: f64, tau_secs: f64, t_secs: f6
     if t_secs <= dead_secs {
         return Some(0.0);
     }
-    ok22b(process_gain * (1.0 - (-(t_secs - dead_secs) / tau_secs).exp()))
+    // exp_m1 form: 1 - exp(-x) cancels to 0 for tiny x.
+    ok22b(process_gain * (-(-(t_secs - dead_secs) / tau_secs).exp_m1()))
 }
 
 /// Equivalent delay of a zero-order hold: half the sample
@@ -1423,8 +1504,10 @@ pub fn alias_freq_hz22(freq_hz: f64, sample_rate_hz: f64) -> Option<f64> {
     if !nonnegative22b(freq_hz, 1.0e15) || !positive22b(sample_rate_hz, 1.0e15) {
         return None;
     }
-    let folded = (freq_hz - (freq_hz / sample_rate_hz).round() * sample_rate_hz).abs();
-    ok22b(folded)
+    // Exact remainder, then fold: the round(f/fs)*fs form
+    // returned values far outside [0, fs/2] at tiny fs.
+    let remainder = freq_hz % sample_rate_hz;
+    ok22b(remainder.min(sample_rate_hz - remainder))
 }
 
 /// Time for a slew-rate-limited output to move by `delta`:
@@ -1561,7 +1644,13 @@ pub fn bode_phase_second_order_deg22(zeta: f64, wn_rad_s: f64, w_rad_s: f64) -> 
         return None;
     }
     let r = w_rad_s / wn_rad_s;
-    ok22b(-(2.0 * zeta * r).atan2(1.0 - r * r).to_degrees())
+    if r == 0.0 {
+        return Some(0.0);
+    }
+    // Scale atan2 arguments by 1/r: at huge r both
+    // arguments overflowed and atan2(inf, -inf) fabricated
+    // -135 degrees instead of approaching -180.
+    ok22b(-(2.0 * zeta).atan2(1.0 / r - r).to_degrees())
 }
 
 /// Gain-crossover frequency of `K / (tau s + 1)` for

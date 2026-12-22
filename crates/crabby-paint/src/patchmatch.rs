@@ -32,7 +32,7 @@
 //! seeds make every randomised step reproducible, no
 //! panics.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
 /// Most pixels in a PatchMatch target or source.
@@ -118,9 +118,12 @@ fn rgb(canvas: &Canvas) -> Option<[Vec<f32>; 3]> {
     let n = canvas.pixels.len();
     let mut out = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        out[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        out[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        out[2][i] = (px & 0xff) as f32 / 255.0;
+        // Premultiplied: invisible stored RGB must not match,
+        // vote, or inpaint as if it were visible colour.
+        let a = ((px >> 24) & 0xff) as f32 / 255.0;
+        out[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        out[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        out[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     Some(out)
 }
@@ -379,6 +382,11 @@ pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
     if source.width != nnf.source_width || source.height != nnf.source_height {
         return None;
     }
+    if nnf.target_width > MAX_CANVAS_DIM || nnf.target_height > MAX_CANVAS_DIM {
+        // Canvas::new would clamp the axis and the vote loop
+        // would index past the clamped buffer.
+        return None;
+    }
     let (tw, th) = (nnf.target_width as usize, nnf.target_height as usize);
     let n = tw.checked_mul(th)?;
     if n == 0 || n > MAX_PATCH_PIXELS || nnf.matches.len() != n || nnf.distances.len() != n {
@@ -452,7 +460,9 @@ pub fn synthesize_texture(
     rounds: u32,
     seed: u64,
 ) -> Option<Canvas> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        // Refuse rather than silently synthesising a clamped
+        // (smaller) texture than requested.
         return None;
     }
     if (width as u64) * (height as u64) > MAX_PATCH_PIXELS as u64 {

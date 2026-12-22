@@ -13,30 +13,89 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        match s
-            .trim()
-            .to_ascii_lowercase()
-            .split(['-', '_', '.'])
-            .next()
-            .unwrap_or("")
+        // POSIX names carry an `@modifier` suffix
+        // (fr_FR@euro) and C/POSIX mean English. The shape
+        // is exact: empty subtags/modifiers (`fr@`,
+        // `fr--FR`) are not locales a writer produced.
+        let s = s.trim();
+        let (base, modifier) = match s.split_once('@') {
+            Some((base, modifier)) => (base, Some(modifier)),
+            None => (s, None),
+        };
+        if let Some(m) = modifier {
+            if m.is_empty()
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return None;
+            }
+        }
+        let (base, encoding) = match base.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (base, None),
+        };
+        if let Some(e) = encoding {
+            if e.is_empty()
+                || !e
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return None;
+            }
+        }
+        let mut tokens = base.split(['-', '_']);
+        let lang = tokens.next().unwrap_or("").to_ascii_lowercase();
+        let subtags: Vec<&str> = tokens.collect();
+        if subtags
+            .iter()
+            .any(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
         {
-            "en" => Some(Self::En),
-            "fr" => Some(Self::Fr),
-            "de" => Some(Self::De),
-            "es" => Some(Self::Es),
+            return None;
+        }
+        // The language token itself is exact (2-3 letters,
+        // ISO-639-1 or -2): "f"/"fr1" are not locales, and
+        // C/POSIX take no subtags. fra/deu/spa are French/
+        // German/Spanish, not an English fallthrough.
+        match lang.as_str() {
+            "en" | "eng" => Some(Self::En),
+            "c" | "posix" if subtags.is_empty() => Some(Self::En),
+            "fr" | "fra" | "fre" => Some(Self::Fr),
+            "de" | "deu" | "ger" => Some(Self::De),
+            "es" | "spa" => Some(Self::Es),
             _ => None,
         }
     }
     pub fn from_env() -> Self {
-        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LC_ALL", "LANG"] {
-            if let Ok(v) = std::env::var(key) {
-                if let Some(l) = Self::parse(&v) {
-                    return l;
-                }
-            }
-        }
-        Self::En
+        let var = |key: &str| std::env::var(key).ok();
+        locale_from_vars(
+            var("CRABBY_VIEWER_LOCALE").as_deref(),
+            var("CRABBY_LOCALE").as_deref(),
+            var("LC_ALL").as_deref(),
+            var("LC_MESSAGES").as_deref(),
+            var("LANG").as_deref(),
+        )
     }
+}
+
+/// Locale precedence: explicit Crabby overrides, then
+/// LC_ALL, LC_MESSAGES, LANG (POSIX order). A non-empty
+/// value at a level is absolute: an unparseable explicit
+/// override or LC_ALL means English, never a silent
+/// fallthrough to a lower-precedence locale. Empty is unset.
+pub(crate) fn locale_from_vars(
+    crabby_viewer: Option<&str>,
+    crabby: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Locale {
+    for value in [crabby_viewer, crabby, lc_all, lc_messages, lang] {
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            return Locale::parse(v).unwrap_or(Locale::En);
+        }
+    }
+    Locale::En
 }
 
 pub struct Strings {
