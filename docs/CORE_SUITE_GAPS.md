@@ -35,6 +35,22 @@ nothing here claims real-Windows/Mac proof.
   still offers SHA-256 only (core can build the others);
   no verification against a real-download manifest corpus
   (Debian/Ubuntu release files) yet.
+## Files/Folder customization (2026-12-22, chief lane 1)
+
+- Closed: `desktop.ini` / `.directory` folder customization
+  was unreadable. Core `folder_custom` now parses both
+  (bounded, hostile-input diagnostics, UTF-16/UTF-8/legacy
+  decoding), classifies icon references without loading
+  them, merges desktop.ini over .directory, refuses symlinked
+  customization files, and writes desktop.ini
+  merge-preservingly and atomically. Read-only agent verb
+  `files.folder_customization` (catalog 1293). VM tests only.
+- Still open: GUI wiring (listing display names/icons,
+  Properties > Customize tab) not done; `@module,-id`
+  resource strings reported, not resolved; icons classified,
+  not decoded/rendered; Windows hidden/system attributes +
+  folder read-only bit not set on non-Windows hosts; no
+  real-Windows/Dolphin proof yet.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 

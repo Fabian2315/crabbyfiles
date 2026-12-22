@@ -341,8 +341,8 @@ fn suite_actions_and_registry_listing() {
     // search.explain_query 2026-12-22 = 1293), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 1293);
-    assert!(list.len() < 1293);
+    assert_eq!(reg.descriptors().len(), 1294);
+    assert!(list.len() < 1294);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));

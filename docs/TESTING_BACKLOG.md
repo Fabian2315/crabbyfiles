@@ -43,6 +43,19 @@ app, the testing still owed before the app can be called done.
 - [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
       and a selected `.sfv`/`.md5` sidecar verify from the
       Explorer menu on real Windows/macOS.
+## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
+- [ ] Real-Windows proof: desktop.ini written by Crabby
+      honored by Explorer (display name/icon/tooltip, folder
+      read-only bit + hidden/system attributes), and
+      Explorer-written UTF-16 desktop.ini with resource-string
+      names read back; Dolphin .directory round-trip on KDE.
+      Offline chief0511 tests cover parse/merge/write,
+      hostile truncation/mutation, symlink refusal, and the
+      agent verb on Linux.
+- [ ] GUI wiring proof: listing display names/icons and a
+      Properties > Customize surface (Light/Dark/Glass),
+      including escaping/UNC/env-var icon gating for
+      untrusted folders.
 
 ## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
 - [ ] Real-host proof: Replace staging/undo/redo on Windows
