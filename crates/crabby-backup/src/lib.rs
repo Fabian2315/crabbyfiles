@@ -303,7 +303,8 @@ pub use backup_set::{
 };
 pub use catalog_search::{
     catalog_search_path, load_catalog_search, pattern_matches as catalog_pattern_matches,
-    save_catalog_search, CatalogQuery, CatalogSearchBook,
+    save_catalog_search, search_across_jobs, CatalogQuery, CatalogSearchBook, CrossJobHit,
+    CrossJobSearch,
 };
 pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
@@ -6357,6 +6358,13 @@ pub struct Args {
     /// recompute recorded query counts from the job's real
     /// snapshot manifests and save the refreshed book.
     pub catalog_refresh: bool,
+    /// `--catalog-search-all <pattern> [--jobs <path>]
+    /// [--catalog-limit <n>]`: search one pattern across every
+    /// job's snapshot manifests in the jobs file (Leap-47
+    /// cross-job completion); exact totals, bounded hits,
+    /// deleted-since marking. Read-only; nothing restored.
+    pub catalog_search_all: Option<String>,
+    pub catalog_limit: Option<u64>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -7086,7 +7094,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--notification-rules"
             | "--notification-add"
             | "--catalog-search"
-            | "--catalog-add" => {
+            | "--catalog-add"
+            | "--catalog-search-all"
+            | "--catalog-limit" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -7153,6 +7163,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--notification-add" => a.notification_add = Some(v),
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
+                    "--catalog-search-all" => a.catalog_search_all = Some(v),
+                    "--catalog-limit" => {
+                        a.catalog_limit = Some(parse_canonical_u64(&v).ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "--catalog-limit needs a count, got {v:?}"
+                            ))
+                        })?)
+                    }
                     "--window-bytes" => {
                         a.window_bytes = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
@@ -7461,6 +7479,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     }
     if a.catalog_refresh && a.catalog_search.is_none() {
         return invalid("--catalog-refresh needs --catalog-search <job-dir>");
+    }
+    if a.catalog_limit.is_some() && a.catalog_search_all.is_none() {
+        return invalid("--catalog-limit needs --catalog-search-all <pattern>");
+    }
+    if a.catalog_search_all.is_some()
+        && (a.catalog_search.is_some() || a.catalog_add.is_some() || a.catalog_refresh)
+    {
+        return invalid(
+            "--catalog-search-all cannot be combined with --catalog-search/--catalog-add/--catalog-refresh",
+        );
     }
     if a.catalog_refresh && a.catalog_add.is_some() {
         return invalid(
@@ -7809,6 +7837,16 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    (dir = job dir) recomputes counts
                    from real snapshot manifests and
                    saves them; nothing is restored
+  --catalog-search-all <pattern> [--jobs <path>]
+                   [--catalog-limit <n>]
+                   Search one pattern across every
+                   job's snapshot manifests in the
+                   jobs file: distinct (job, path,
+                   kind) matches, newest snapshot,
+                   deleted-since marking, exact
+                   totals with bounded hits
+                   (default limit 100). Read-only;
+                   nothing is restored
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
@@ -9635,6 +9673,27 @@ mod tests {
         assert_eq!(a.theme, Some(ThemeChoice::Dark));
         assert!(a.once);
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        let a = parse_args(
+            ["--catalog-search-all", "invoice", "--catalog-limit", "25"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.catalog_search_all.as_deref(), Some("invoice"));
+        assert_eq!(a.catalog_limit, Some(25));
+        assert!(parse_args(["--catalog-limit", "25"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(
+            ["--catalog-search-all", "x", "--catalog-search", "dir"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            ["--catalog-search-all", "x", "--catalog-limit", "01"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
         let a = parse_args(
             [
                 "--add-job",
