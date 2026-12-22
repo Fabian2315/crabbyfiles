@@ -67,6 +67,32 @@ version (currently 0.2.0, pre-release; packaging prep on
   of punycoding; pathname-only string pattern without a
   base and IPv6 literals in constructor strings are still
   accepted where the spec throws.
+### Mail: sync reconciliation depth (2026-12-21)
+- UIDVALIDITY change now strips stale sync labels from copies
+  filed into other local folders too (pending offline moves),
+  clears their old-epoch modseq, and re-matches them by
+  Message-ID under the new validity, so the move push proceeds
+  against the new UID instead of failing forever while the
+  import guard blocked the server copy. The folder modseq is
+  never carried across a validity epoch, and never regresses
+  within one validity.
+- Flag records are modseq-ordered everywhere (QRESYNC,
+  CHANGEDSINCE, header FETCH, IDLE events, conditional STORE
+  adoption): stale/duplicate/out-of-order records no longer
+  roll flags or the stored modseq backwards.
+- Duplicate local copies of one UID all reconcile on
+  expunge/VANISHED and flag refresh, instead of one copy
+  resurrecting deleted mail. IDLE flag/VANISHED events only
+  act on labels naming that folder under its synced validity,
+  never on a bare UID shared with another mailbox.
+- A previously synced mailbox missing from LIST is reported
+  (`SyncReport::vanished_folders`) with local mail and sync
+  state kept; duplicate LIST entries sync once; UID 0 in
+  SEARCH is ignored; UID reuse inside one validity is
+  detected by Message-ID on header-FETCH cycles and the old
+  copy replaced. Mock-server tests only; real-server interop
+  still owed (see `crates/crabby-mail/GAPS.md`).
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
