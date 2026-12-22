@@ -308,7 +308,7 @@ pub use deferral::{
 };
 pub mod filter_rules;
 pub use filter_rules::{
-    glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,
+    fold_case, glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,
     ConditionExplanation, DiagnosticSeverity, FilterAction, FilterCondition, FilterEvaluation,
     FilterRule, FilterRuleSet, ForwardPlan, Pattern, PlannedAction, RuleDiagnostic, RuleEvaluation,
     TextMatch, MAX_BATCH_MESSAGES, MAX_BODY_SCAN_CHARS, MAX_FILTER_ACTIONS, MAX_FILTER_CONDITIONS,
@@ -5191,7 +5191,7 @@ impl Condition {
             let needle = needle.trim();
             !needle.is_empty()
                 && needle.chars().count() <= 256
-                && hay.to_lowercase().contains(&needle.to_lowercase())
+                && filter_rules::fold_case(hay).contains(&filter_rules::fold_case(needle))
         };
         match self {
             Condition::FromContains(n) => {
@@ -5201,6 +5201,7 @@ impl Condition {
                 .to
                 .iter()
                 .chain(&msg.cc)
+                .chain(&msg.bcc)
                 .any(|a| contains(&a.display(), n) || contains(&a.email, n)),
             Condition::SubjectContains(n) => contains(&msg.subject, n),
             Condition::BodyContains(n) => {
@@ -5214,14 +5215,7 @@ impl Condition {
             Condition::HasAttachment => msg.has_attachment(),
             Condition::IsUnread => msg.is_unread(),
             Condition::FromDomain(n) => {
-                let want = n.trim().trim_start_matches('@').to_ascii_lowercase();
-                !want.is_empty()
-                    && msg
-                        .from
-                        .email
-                        .rsplit('@')
-                        .next()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(&want))
+                filter_rules::sender_domain_matches(&msg.from.email, n, false)
             }
             Condition::LabelContains(n) => msg.labels.iter().any(|l| contains(l, n)),
             Condition::AttachmentNameContains(n) => {
