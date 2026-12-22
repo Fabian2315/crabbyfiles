@@ -140,7 +140,7 @@ use crate::engine::{
 };
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
-use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
+use crate::transport_security::{nosniff_block, EmbedMode, NosniffKind, ReferrerPolicy};
 use crate::web_anim::{
     Composite, EffectTiming, IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe,
     SharedEffect, WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
@@ -7117,6 +7117,16 @@ impl<'d> Interp<'d> {
             if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
                 return Err(format!("module {url}: {reason}"));
             }
+            // Module scripts load in CORS mode: a
+            // cross-origin module needs
+            // Access-Control-Allow-Origin (CORP alone does
+            // not approve it), which also satisfies COEP.
+            if let Some(reason) =
+                self.doc
+                    .embedding_block_for(&fetched.final_url, &fetched.headers, EmbedMode::Cors)
+            {
+                return Err(format!("module {url}: {reason}"));
+            }
             if fetched.body.len() > MAX_SCRIPT_BYTES {
                 return Err(format!("module {url} exceeds the script size cap"));
             }
@@ -8954,6 +8964,45 @@ impl<'d> Interp<'d> {
                 .unwrap_or(Value::Null),
             "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
             "referrer" => Value::Str(self.doc.referrer.clone()),
+            "permissionsPolicy" => {
+                let policy = self.doc.permissions_policy.clone();
+                let doc_url = self.doc.source_url.clone();
+                let policy_allows = policy.clone();
+                let doc_allows = doc_url.clone();
+                Value::obj(vec![
+                    (
+                        "allowsFeature".into(),
+                        Value::native("allowsFeature", move |_i, _t, args| {
+                            let feature =
+                                args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                            // Optional second argument: origin
+                            // asking (defaults to this document).
+                            let target = args
+                                .get(1)
+                                .map(|v| v.to_js_string())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| doc_allows.clone());
+                            Ok(Value::Bool(policy_allows.feature_allowed(
+                                &feature,
+                                &doc_allows,
+                                &target,
+                            )))
+                        }),
+                    ),
+                    (
+                        "allowedFeatures".into(),
+                        Value::native("allowedFeatures", move |_i, _t, _a| {
+                            Ok(Value::arr(
+                                policy
+                                    .allowed_features(&doc_url)
+                                    .into_iter()
+                                    .map(Value::Str)
+                                    .collect(),
+                            ))
+                        }),
+                    ),
+                ])
+            }
             "readyState" => Value::Str("complete".into()),
             "timeline" if matches!(self.realm, Realm::Page) => self.timeline_facade(),
             "getAnimations" if matches!(self.realm, Realm::Page) => {
@@ -16101,6 +16150,15 @@ impl<'d> Interp<'d> {
         set("globalThis", Value::Window);
         set("document", Value::Document);
         set("location", Value::Location);
+        // Secure-context / cross-origin-isolation state from
+        // the document response headers (COOP/COEP); see
+        // transport_security. Worker realms remove these
+        // below with the other window-only globals.
+        set("isSecureContext", Value::Bool(self.doc.is_secure_context()));
+        set(
+            "crossOriginIsolated",
+            Value::Bool(self.doc.cross_origin_isolated()),
+        );
         set("undefined", Value::Undefined);
         set("NaN", Value::Num(f64::NAN));
         set("Infinity", Value::Num(f64::INFINITY));
@@ -18237,6 +18295,8 @@ impl<'d> Interp<'d> {
             for name in [
                 "window",
                 "document",
+                "isSecureContext",
+                "crossOriginIsolated",
                 "innerWidth",
                 "innerHeight",
                 "devicePixelRatio",
@@ -18857,6 +18917,15 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             if let Some(reason) =
                                 nosniff_block(&fetched.headers, NosniffKind::Script)
                             {
+                                report.skipped += 1;
+                                report.errors.push(format!("script {url}: {reason}"));
+                                continue;
+                            }
+                            if let Some(reason) = interp.doc.embedding_block_for(
+                                &fetched.final_url,
+                                &fetched.headers,
+                                EmbedMode::NoCors,
+                            ) {
                                 report.skipped += 1;
                                 report.errors.push(format!("script {url}: {reason}"));
                                 continue;
@@ -22979,6 +23048,47 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
         }
+    }
+
+    #[test]
+    fn secure_context_isolation_and_permissions_policy_surface() {
+        let html = page(
+            "document.getElementById('h').textContent = \
+             [window.isSecureContext, window.crossOriginIsolated, \
+              document.permissionsPolicy.allowsFeature('camera'), \
+              document.permissionsPolicy.allowsFeature('geolocation'), \
+              document.permissionsPolicy.allowsFeature('camera', 'https://meet.example'), \
+              document.permissionsPolicy.allowedFeatures().includes('camera'), \
+              document.permissionsPolicy.allowedFeatures().includes('geolocation')].join('|');",
+        );
+        let mut doc = parse_html(&html, "https://example.com/page.html");
+        doc.apply_response_security_headers(&[
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            (
+                "Cross-Origin-Embedder-Policy".into(),
+                "require-corp".into(),
+            ),
+            (
+                "Permissions-Policy".into(),
+                "camera=(self \"https://meet.example\"), geolocation=()".into(),
+            ),
+        ]);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("true|true|true|false|true|true|false"),
+            "{text}"
+        );
+        // Without the headers: secure (https) but not
+        // isolated, camera default self-only.
+        let (doc, report) = run(&page(
+            "document.getElementById('h').textContent = \
+             [window.isSecureContext, window.crossOriginIsolated, \
+              document.permissionsPolicy.allowsFeature('camera', 'https://other.example')].join('|');",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("true|false|false"), "{}", doc.plain_text());
     }
 
     #[test]

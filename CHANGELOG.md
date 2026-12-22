@@ -7,6 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: cross-origin isolation + embedding policies (2026-12-22)
+- **COOP/COEP/CORP, Permissions-Policy, X-Frame-Options**
+  (AI-assisted, Roshan-directed) in
+  `crates/crabby-browser/src/transport_security.rs`, closing
+  that module's named honest limit. Document responses now
+  carry parsed COOP/COEP/`Permissions-Policy`/
+  `X-Frame-Options` (`apply_response_security_headers`);
+  malformed or repeated isolation headers never grant
+  isolation.
+- **`window.crossOriginIsolated` + `window.isSecureContext`**
+  follow the platform rule (secure context + COOP
+  `same-origin` + COEP `require-corp`/`credentialless`).
+  CORP/COEP are enforced before a cross-origin stylesheet
+  or `@import`, classic script, or image is used
+  (schemeful same-site via the public-suffix site rule);
+  webfonts and module scripts are CORS loads, so
+  cross-origin ones now need `Access-Control-Allow-Origin`
+  as in browsers. `document.permissionsPolicy`
+  (`allowsFeature`/`allowedFeatures`) evaluates header
+  allowlists over known-feature defaults. Framing
+  evaluation combines CSP `frame-ancestors` (wins) with
+  `X-Frame-Options` (most restrictive wins, `ALLOW-FROM`
+  ignored).
+- **Honest limits**: no COOP opener severing, COEP
+  `credentialless` credential omission unmodeled, no
+  `report-to` reporting client, no iframe model for
+  framing refusal, Permissions-Policy gates no API yet
+  (none exists), CORP/COEP block use after download
+  (synchronous fetch), offline tests only -- no
+  real-Windows/TLS hardware proof claimed.
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

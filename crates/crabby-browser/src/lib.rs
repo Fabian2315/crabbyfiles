@@ -208,10 +208,11 @@ pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, computed_style_at,
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
-    fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
-    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
-    fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
-    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
+    fetch_binary_fetched_with_referrer, fetch_binary_from, fetch_binary_with_referrer,
+    fetch_download, fetch_from, fetch_from_with_policy, fetch_range, fetch_request,
+    fetch_subresource, fetch_subresource_from, fetch_subresource_with_referrer,
+    fetch_worker_script, host_address_space, hsts_pinned_count, hsts_upgraded_url, image_url_for,
+    is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
     open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
@@ -382,8 +383,9 @@ pub use webapi::{
 };
 
 pub use transport_security::{
-    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore, NosniffKind,
-    ReferrerPolicy,
+    content_type_essence, cross_origin_isolated, embedding_block, framing_block, has_nosniff,
+    is_secure_context_url, nosniff_block, referrer_header, schemeful_same_site, Coep, Coop, Corp,
+    EmbedMode, HstsStore, NosniffKind, PermissionsPolicy, ReferrerPolicy, XFrameOptions,
 };
 pub use urlpattern::{
     ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,

@@ -206,6 +206,27 @@ what is real today; this file is the owed list.
   per-site expiry editor in the shell yet (expiry is settable
   via the model/agent tightening verb and shown in rows),
   and no "ask every time" one-shot grants.
+  `Permissions-Policy` is parsed/evaluated
+  (`src/transport_security.rs`, `document.permissionsPolicy`)
+  but gates nothing yet for the same reason: no
+  powerful-feature API exists to veto.
+- Cross-origin isolation (2026-12-22): COOP/COEP/CORP,
+  `window.crossOriginIsolated`/`isSecureContext`, and
+  `X-Frame-Options` (CSP `frame-ancestors` precedence)
+  landed in `src/transport_security.rs`; CORP/COEP block
+  cross-origin stylesheet/`@import`/script/image use and
+  cross-origin fonts/modules need CORS approval. Still
+  owed: COOP opener/popup severing (no multi-window opener
+  graph), COEP `credentialless` credential omission
+  (same-site cross-origin loads may still carry cookies;
+  third-party cookies are already blocked by default),
+  COOP/COEP `report-to` reporting (no reporting client,
+  same as CSP), an iframe model for XFO/`frame-ancestors`
+  to refuse in, `crossorigin` attribute modes on element
+  loads (all element loads are no-cors today), and
+  real-Windows proof of the whole network path (the TLS
+  root-store fix is still not real-Windows-proven; this
+  bundle is offline-tested policy, not hardware proof).
 
 ## Localization / accessibility
 - Chrome i18n is partial: 189 keys en/es/fr/de/ar (print,
