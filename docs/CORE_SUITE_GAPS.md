@@ -8,6 +8,18 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Notes preferences / Organize reach (2026-12-22, chief lane 5)
+
+- Closed: sort order and panel state were session-only, and
+  Organize move covered Unfiled + first three notebooks (tag
+  rows busiest three). Theme/sort/panel/view/locale/selection
+  now persist in a strict, atomic, corrupt-never-overwritten
+  `<store>.prefs` sidecar (explicit CLI/env wins, vanished
+  targets fall back, unknown lines preserved); move targets
+  and tag rows page through everything. VM tests only.
+- Still open: window size/position and list scroll not
+  persisted; reminders still do not fire while closed; no
+  real-hardware proof.
 ## Files/Checksum manifests (2026-12-22, chief lane 1)
 
 - Closed: checksum create/verify was SHA-256-only, so the
