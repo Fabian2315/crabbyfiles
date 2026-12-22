@@ -290,7 +290,10 @@ pub use mirror::{
     AboutLayout, AutofillLayout, AutofillRowLayout, DialogButtons, FindBarLayout, MRect,
     PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
-pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
+pub use netstate::{
+    CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext, CookieJar,
+    HttpCache, NetState, RequestCacheDirectives, SameSite,
+};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{
     apply_expiry_sweep, canonical_origin, parent_origins, plan_expiry_sweep, plan_reset,

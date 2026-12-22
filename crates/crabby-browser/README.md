@@ -337,8 +337,11 @@ Real today:
   forms, Expires, Age/Date corrected-age, Last-Modified heuristic
   freshness capped at 24h, ETag/Last-Modified revalidation with
   304 reuse, cacheable statuses beyond 200 incl. permanent
-  redirects followed from cache, Vary handling, authorized GETs
-  neither served from nor stored in cache, unsafe-method
+  redirects followed from cache, Vary handling, RFC 5861
+  stale-while-revalidate/stale-if-error, request Cache-Control
+  and fetch() cache modes, authorized GETs served/stored only
+  under the RFC 9111 section 3.5 exceptions, HEAD cache
+  updates, unsafe-method
   invalidation, Set-Cookie never stored or replayed, LRU eviction
   to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
