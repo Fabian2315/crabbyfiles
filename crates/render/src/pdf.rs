@@ -6854,7 +6854,15 @@ fn canonical_cmap_name(name: &str) -> String {
 /// cross-source pieces, piece-subsequence caps,
 /// further letter-prefix sole-prefix shapes, a
 /// sharper huge-name edited-sole and multi-piece
-/// gate, and still larger decoy keeps proof215).
+/// gate, and still larger decoy keeps proof215,
+/// twenty-one interleaved custom split segments,
+/// a mixed confusable claim span past two
+/// hundred twenty-four segments, six edited
+/// cross-source pieces, piece-subsequence caps,
+/// further letter-prefix sole-prefix shapes, a
+/// sharper huge-name many-distinct and repeated
+/// pieces gate, and still larger decoy keeps
+/// proof216).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -7385,7 +7393,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // segments multiply past the bound is checked
     // by windowed mixed enumeration -- every
     // contiguous window of at most two hundred
-    // twenty-four segments (proof214 two hundred
+    // forty segments (proof215 two hundred
+    // twenty-four, proof214 two hundred
     // eight, proof213 one hundred
     // ninety-two, proof212 one hundred
     // seventy-six, proof211 one hundred sixty,
@@ -7543,7 +7552,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         let mut end = start;
         let mut window_product: usize = 1;
-        while end < segments.len() && end - start < 224 {
+        while end < segments.len() && end - start < 240 {
             let next_product = window_product.saturating_mul(strong_choices[end].len());
             if next_product > 256 {
                 break;
@@ -7696,7 +7705,10 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // forty-eight piece segments were truncated
     // away; proof215: past sixty-four piece
     // segments, and a piece buried in a segment
-    // past twelve characters) -- is checked whole, in
+    // past twelve characters; proof216: past
+    // ninety-six piece segments, and a piece
+    // buried in a segment past sixteen
+    // characters) -- is checked whole, in
     // name order, with repeated piece texts
     // capped at three occurrences so spread
     // decoys spelling the same piece neither
@@ -7837,7 +7849,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                         .map(str::to_string)
                                 })
                             };
-                            let buried_changed = (segment.len() <= 16)
+                            let buried_changed = (segment.len() <= 20)
                                 .then(|| {
                                     choices
                                         .iter()
@@ -7845,7 +7857,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                         .find_map(|reading| buried_piece(reading))
                                 })
                                 .flatten();
-                            let buried_literal = (segment.len() <= 16)
+                            let buried_literal = (segment.len() <= 20)
                                 .then(|| buried_piece(segment))
                                 .flatten();
                             let exact = |text: String, changed: bool| {
@@ -7893,9 +7905,9 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                     *count += 1;
                     subsequence.push(chosen);
                 }
-                if subsequence.len() > 96 {
-                    let tail: Vec<SubPiece> = subsequence.split_off(subsequence.len() - 48);
-                    subsequence.truncate(48);
+                if subsequence.len() > 128 {
+                    let tail: Vec<SubPiece> = subsequence.split_off(subsequence.len() - 64);
+                    subsequence.truncate(64);
                     subsequence.extend(tail);
                 }
                 if subsequence.len() < 3
@@ -8504,7 +8516,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         sole.len().abs_diff(remaining.len()) <= 2
             || ((sole.len() + 3 == remaining.len()
                 || sole.len() + 4 == remaining.len()
-                || sole.len() + 5 == remaining.len())
+                || sole.len() + 5 == remaining.len()
+                || sole.len() + 6 == remaining.len())
                 && (matches!(remaining.as_bytes().last(), Some(b'h' | b'v'))
                     || remaining.starts_with(sole)
                     || (remaining
@@ -8602,7 +8615,9 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // `gbucs2h`, `unig` for `unigb32v`) or five
         // (`uni` for `unigb32v`, proof215; a
         // two-character vowel-bearing prefix too,
-        // `ej` for `ejapan1`)
+        // `ej` for `ejapan1`) or six (`beid` for
+        // `beidentity`, `eid` for `eidentity`,
+        // proof216)
         // characters longer is the same claim
         // spelled short.
         // Shapes are tried
@@ -8627,7 +8642,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                 .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))))
                         || ((rem_norm.len() == sole_norm.len() + 3
                             || rem_norm.len() == sole_norm.len() + 4
-                            || rem_norm.len() == sole_norm.len() + 5)
+                            || rem_norm.len() == sole_norm.len() + 5
+                            || rem_norm.len() == sole_norm.len() + 6)
                             && (sole_norm.len() >= 3
                                 || sole
                                     .bytes()
@@ -8685,21 +8701,27 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             }
         }
     }
-    // Short pieces each occurring once and few of
-    // them: a completing spelling made of them is
-    // distinct pieces, not the repeated aggregate
-    // cover a decoy name spells at every occurrence
-    // (proof215 sharper huge-name gate).
-    let unique_short_pieces = short_piece_segments.len() <= 8
-        && short_piece_segments.iter().all(|(_, count)| *count == 1);
+    // Short pieces few distinct and each occurring
+    // only a few times: a completing spelling made
+    // of them is distinct pieces, not the repeated
+    // aggregate cover a decoy name spells at every
+    // occurrence (proof215 sharper huge-name gate;
+    // proof216: many distinct custom short
+    // segments beside the pieces, or the pieces
+    // repeated a few times, are still no aggregate
+    // cover -- the decoy tell is repetition
+    // hundreds of times over).
+    let few_short_pieces = short_piece_segments.len() <= 32
+        && short_piece_segments.iter().all(|(_, count)| *count <= 3);
     // Whether short segments spell a buried piece's
     // remaining source material whole in several
-    // pieces, one to five of them edited or
+    // pieces, one to six of them edited or
     // confusable (`hnx` for `hn` beside `ku` and
     // `a`, completing hankaku with a buried `ka`,
     // proof211; `hnx` and `kux` both edited,
     // proof212; three edited pieces, proof213;
-    // four, proof214; five, proof215):
+    // four, proof214; five, proof215; six,
+    // proof216):
     // the exact multi-piece spelling is
     // left to the extraction checks, and a custom
     // tail's short segments are no such cover --
@@ -8892,7 +8914,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             let key = (
                 index,
                 counts,
-                edited_used.min(5),
+                edited_used.min(6),
                 anchored_used.min(2),
                 pieces >= 2,
                 has_long,
@@ -8918,7 +8940,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             );
             if !found {
                 for (target, edited, anchored, literal) in &items[index] {
-                    if *edited && edited_used >= 5 {
+                    if *edited && edited_used >= 6 {
                         continue;
                     }
                     let target_counts = alnum_counts(target);
@@ -9701,7 +9723,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                     // repetition was the decoy
                                     // tell, not the edit).
                                     && (extraction_cost <= 64
-                                        || shortish_counts.get(sole) == Some(&1)
+                                        || shortish_counts.get(sole).is_some_and(|count| *count <= 3)
                                         || {
                                         let stripped = if matches!(
                                             remaining.as_bytes().last(),
@@ -9722,7 +9744,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                                 },
                                             )
                                     })
-                            }) || ((extraction_cost <= 64 || unique_short_pieces)
+                            }) || ((extraction_cost <= 64 || few_short_pieces)
                                 && sub_pieces.contains(piece)
                                 && multi_piece_remaining(piece, source, &remaining)))
                     })
@@ -9855,7 +9877,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                 // Unique edited pieces
                                 // spelling the remaining
                                 // material whole pass too.
-                                || ((extraction_cost <= 64 || unique_short_pieces)
+                                || ((extraction_cost <= 64 || few_short_pieces)
                                     && multi_piece_remaining(&piece, source, &remaining))
                                 || (shortish_distinct <= 128
                                     && shortish_segments.iter().any(|(position, sole)| {
@@ -9879,7 +9901,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                                     })
                                                 },
                                             )
-                                            || (shortish_counts.get(sole) == Some(&1)
+                                            || (shortish_counts.get(sole).is_some_and(|count| *count <= 3)
                                                 && sole_near(&remaining, sole)
                                                 && remainder_matches(&remaining, sole))
                                     }))
@@ -10364,8 +10386,8 @@ fn evaluate_split_run(
 /// (proof207), thirteen (proof208), fourteen
 /// (proof209), fifteen (proof210), sixteen
 /// (proof211), seventeen (proof212), eighteen
-/// (proof213), nineteen (proof214), or twenty
-/// (proof215).
+/// (proof213), nineteen (proof214), twenty
+/// (proof215), or twenty-one (proof216).
 /// The squashed shape is covered too: the whole squashed name, or
 /// a distinctive known name's segments concatenated
 /// in a permuted order behind a prefix
@@ -10420,7 +10442,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     // proof209, fifteen proof210, sixteen
     // proof211, seventeen proof212, eighteen
     // proof213, nineteen proof214, twenty
-    // proof215):
+    // proof215, twenty-one proof216):
     // can the run's segments be ordered to spell a
     // known/bare name or a family
     // base, exactly or one edit away, plus its
@@ -10701,15 +10723,15 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 }
             }
             let mut min_segment_letters = segment_letters[letter_positions[li]];
-            // The twenty largest segment letter counts
+            // The twenty-one largest segment letter counts
             // in the window, descending: skipping that
             // many segments can remove at most their
             // sum, which bounds how wide the window can
             // grow before no skip count can bring its
             // remaining letters under the cap.
-            let mut top_segment_letters = [0u32; 20];
+            let mut top_segment_letters = [0u32; 21];
             top_segment_letters[0] = segment_letters[letter_positions[li]];
-            let mut bottom_segment_letters = [u32::MAX; 20];
+            let mut bottom_segment_letters = [u32::MAX; 21];
             bottom_segment_letters[0] = segment_letters[letter_positions[li]];
             for lj in li..letter_positions.len() {
                 if lj > li {
@@ -10726,16 +10748,16 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     }
                     let added_letters = segment_letters[letter_positions[lj]];
                     min_segment_letters = min_segment_letters.min(added_letters);
-                    if added_letters < bottom_segment_letters[19] {
-                        let mut position = 19;
+                    if added_letters < bottom_segment_letters[20] {
+                        let mut position = 20;
                         while position > 0 && bottom_segment_letters[position - 1] > added_letters {
                             bottom_segment_letters[position] = bottom_segment_letters[position - 1];
                             position -= 1;
                         }
                         bottom_segment_letters[position] = added_letters;
                     }
-                    if added_letters > top_segment_letters[19] {
-                        let mut position = 19;
+                    if added_letters > top_segment_letters[20] {
+                        let mut position = 20;
                         while position > 0 && top_segment_letters[position - 1] < added_letters {
                             top_segment_letters[position] = top_segment_letters[position - 1];
                             position -= 1;
@@ -10871,16 +10893,16 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // combinations whose remaining letters
                 // could never fit the cap).
                 let skip_gates = if possible_remaining == 0 {
-                    [false; 21]
+                    [false; 22]
                 } else {
-                    let mut top_prefix = [0u32; 21];
-                    let mut bottom_prefix = [0u32; 21];
-                    for skips in 1..21 {
+                    let mut top_prefix = [0u32; 22];
+                    let mut bottom_prefix = [0u32; 22];
+                    for skips in 1..22 {
                         top_prefix[skips] = top_prefix[skips - 1] + top_segment_letters[skips - 1];
                         bottom_prefix[skips] = bottom_prefix[skips - 1]
                             + bottom_segment_letters[skips - 1].min(run_letters);
                     }
-                    let mut skip_gates = [false; 21];
+                    let mut skip_gates = [false; 22];
                     for (skips, gate) in skip_gates.iter_mut().enumerate().skip(1) {
                         let remaining_low = run_letters.saturating_sub(top_prefix[skips]);
                         let remaining_high = run_letters.saturating_sub(bottom_prefix[skips]);
@@ -10942,9 +10964,9 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     lj
                 };
                 // Interleaved custom segments skipped,
-                // one (proof195) through twenty
-                // (proof215: nineteen in proof214, so a
-                // split claim with twenty four-letter
+                // one (proof195) through twenty-one
+                // (proof216: twenty in proof215, so a
+                // split claim with twenty-one four-letter
                 // custom segments interleaved between
                 // its pieces, one of them edited or the
                 // pieces read under a mixed confusable
@@ -10976,7 +10998,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // order the nested per-count enumerations
                 // generated them, so the budget charges
                 // the same evaluations in the same order.
-                let window_key = if (1..=20usize).any(|skips| {
+                let window_key = if (1..=21usize).any(|skips| {
                     window_segments >= skips + 2
                         && skip_possible(skips as u32)
                         && skip_end - skip_start >= skips
@@ -11004,7 +11026,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     let skip_digits: Vec<u32> = (skip_start..skip_end)
                         .map(|position| segment_digits[letter_positions[position]])
                         .collect();
-                    for skips in 1..=20usize {
+                    for skips in 1..=21usize {
                         if window_segments < skips + 2 || !skip_possible(skips as u32) {
                             continue;
                         }
@@ -11106,7 +11128,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                         dead_windows.insert(key);
                     }
                 }
-                // Even skipping the twenty largest
+                // Even skipping the twenty-one largest
                 // segments, a wider window's remaining
                 // letters only grow past the cap.
                 if run_letters.saturating_sub(top_segment_letters.iter().sum::<u32>()) > letter_cap
@@ -28857,6 +28879,385 @@ mod tests {
         let aggregate = aggregate.join("-");
         let digit_suffix = vec![format!("M5x2-{spread}"); 800].join("-");
         let weak_suffix = vec![format!("L02-{spread}"); 800].join("-");
+        let keep = [
+            format!("{weak}-H"),
+            format!("{strong}-H"),
+            format!("{distinct}-H"),
+            format!("{distinct}-Custom-H"),
+            format!("{aggregate}-Custom-H"),
+            format!("{aggregate}-Custom"),
+            format!("{digit_suffix}-H"),
+            format!("{weak_suffix}-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(&[], &keep.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "decoy mixed enumeration unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof216_twenty_one_interleaved_custom_split_cmap_names() {
+        // Twenty-one four-letter custom segments
+        // interleaved between split pieces (proof215
+        // owed: its split run skipped twenty).
+        let refused = [
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NA",
+            "NA-Xxxx-KA-Yyyy-TA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-KA",
+            "KA-Xxxx-Yyyy-TA-Zzzz-KA-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NA",
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NX",
+            "KB-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NA",
+            "90-Xxxx-Rn5x-Yyyy-5j-Zzzz-Rk-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-H",
+            "KA-TA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-KA-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NA",
+            "KA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-TA-KA-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-NA",
+        ];
+        let keep = [
+            "Ab-Cd-Ef-Gh-H",
+            "Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-Dddd-Cccc-Bbbb-H",
+            "Custom-Ab-Cd-Ef-Gh-Ij-Kl-Mn-Op-Qr-St-Name-H",
+            "Acme-Custom-Extra-Name-H",
+            "Identityish-H",
+            "Uni-Custom-H",
+            "EUC-Custom-H",
+            "78-Custom-H",
+        ];
+        proof196_assert_refused(&refused, &keep);
+    }
+
+    #[test]
+    fn proof216_mixed_confusable_claim_span_past_two_hundred_twenty_four_segments_cmap_names() {
+        // Mixed confusable split claim pieces more
+        // than two hundred twenty-four segments
+        // apart (proof215 owed: its windowed mixed
+        // enumeration substituted only windows of at
+        // most two hundred twenty-four segments),
+        // and the same span whose completing piece
+        // is a two-character edited spelling (`rx`
+        // for `rk`) no piece subsequence spells.
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = format!("L0-{spread}-L0-{spread}-L0-{spread}-L0-{spread}");
+        let digits = vec!["2"; 222].join("-");
+        let claim = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let digits = vec!["2"; 230].join("-");
+        let wide = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let sparse = vec!["2-2-2-2-2-2-2-2-Custom"; 23].join("-");
+        let sparse = format!("90-Rn5x-{sparse}-5j-Rk-H");
+        let digits = vec!["2"; 222].join("-");
+        let edited = format!("90-Xx-Rn5-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rx-H");
+        let sparse_edited = vec!["2-2-2-2-2-2-2-2-Custom"; 27].join("-");
+        let sparse_edited = format!("90-Rn5-{sparse_edited}-5j-Rx-H");
+        // Piece pads either side truncate the piece
+        // subsequence, so only a window spanning the
+        // edited claim whole spells it.
+        let pads: Vec<String> = (0..40)
+            .map(|i| {
+                format!(
+                    "Ms{}{}",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pads = pads.join("-");
+        let padded_edited = format!("{pads}-{edited}-{pads}");
+        let strong = vec![format!("Rn5x-{spread}"); 8].join("-");
+        let filler = vec!["Custom"; 40].join("-");
+        let refused = [
+            format!("{decoys}-{claim}"),
+            claim,
+            wide,
+            sparse.clone(),
+            format!("{decoys}-{sparse}"),
+            edited,
+            sparse_edited,
+            padded_edited,
+        ];
+        let keep = [
+            format!("{decoys}-{}", vec!["Custom"; 225].join("-")),
+            vec!["Custom"; 240].join("-"),
+            format!("90-{strong}-{filler}-Custom-H"),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Identityish-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof216_cross_source_six_edited_pieces_cmap_names() {
+        // Six edited cross-source pieces (proof215
+        // owed: its multi-piece cover took at most
+        // five edited pieces): the remaining
+        // material spelled by short pieces six of
+        // which are edited (`jx`/`sx`/`0x`/`4x`/
+        // `tx`/`8x` for `ji`/`s2`/`00`/`4u`/`tf`/
+        // `8h` beside a buried `uni`, `unx`/`jx`/
+        // `sx`/`0x`/`4x`/`2x` for `uni`/`ji`/`s2`/
+        // `00`/`43`/`2h` beside a buried `utf`), or
+        // padded past the distinct short-segment
+        // bound. The same buried spellings with
+        // only a custom tail keep, as do the
+        // lenient pins.
+        let distinct: Vec<String> = (0..70)
+            .map(|i| {
+                format!(
+                    "Q{}{}z",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pad = distinct.join("-");
+        let refused = [
+            "QxzUniQxz-Jx-Sx-0x-4x-Tx-8x".to_string(),
+            "QxzUtfQxz-Unx-Jx-Sx-0x-4x-2x".to_string(),
+            "QxzUniQxz-8x-Tx-4x-0x-Sx-Jx".to_string(),
+            format!("QxzUniQxz-Jx-Sx-0x-4x-Tx-8x-{pad}"),
+            format!("QxzUtfQxz-Unx-Jx-Sx-0x-4x-2x-{pad}"),
+        ];
+        let keep = [
+            "QxzKataQxz-Custom-H".to_string(),
+            "QxzUtfQxz-Custom-H".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof216_piece_subsequence_caps_cmap_names() {
+        // Piece-subsequence caps (proof215 owed):
+        // completing pieces in the middle of a
+        // subsequence past ninety-six piece
+        // segments were truncated away between the
+        // head and tail it kept, and a piece buried
+        // in a segment past sixteen characters
+        // (`euc` in `qxzeuc0qxzqxzqxzqxz`) spelled
+        // no subsequence piece either. The same
+        // decoys with only a custom tail keep.
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = vec![format!("Rn5x-{spread}"); 10].join("-");
+        let pads: Vec<String> = (0..56)
+            .map(|i| {
+                format!(
+                    "Ms{}{}",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let head = pads.join("-");
+        let tail_pads: Vec<String> = (0..56)
+            .map(|i| {
+                format!(
+                    "Rk{}{}",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let tail = tail_pads.join("-");
+        let refused = [
+            format!("{head}-90-Rn5x-{decoys}-5j-Rk-H-{tail}"),
+            format!("QxzEuc0QxzQxzQxzQxz-Cns-{decoys}-H"),
+            format!("H-{decoys}-Cns-QxzEuc0QxzQxzQxzQxz"),
+            format!("QxzQxzEuc0QxzQxzQxz-Cns-{decoys}-H"),
+        ];
+        let keep = [
+            format!("90-Rn5x-{decoys}-Custom-H"),
+            format!("QxzEuc0QxzQxzQxzQxz-{decoys}-Custom-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof216_further_letter_prefix_sole_prefix_cmap_names() {
+        // Further letter-prefix sole-prefix shapes
+        // (proof215 owed: its prefix shape took a
+        // prefix only of a remainder at most five
+        // characters longer): a four-character
+        // prefix of a remainder six longer (`beid`
+        // for `beidentity` beside a buried `ado`),
+        // a three-character vowel-bearing prefix
+        // of a remainder six longer (`eid` for
+        // `eidentity` beside a buried `adob`), and
+        // the confusable spelling of the first
+        // (`be1d`). The `wp` pin keeps, as do the
+        // same buried spellings with a custom
+        // tail.
+        let distinct: Vec<String> = (0..70)
+            .map(|i| {
+                format!(
+                    "Q{}{}z",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pad = distinct.join("-");
+        let refused = [
+            "QxzAdoQxz-Beid".to_string(),
+            "QxzAdobQxz-Eid".to_string(),
+            "QxzAdoQxz-Be1d".to_string(),
+            format!("QxzAdoQxz-Beid-{pad}"),
+            format!("QxzAdobQxz-Eid-{pad}"),
+        ];
+        let keep = [
+            "QxzAdoQxz-Custom-H".to_string(),
+            "QxzAdobQxz-Custom-H".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof216_huge_name_many_distinct_and_repeated_pieces_cmap_names() {
+        // A sharper huge-name gate (proof215 owed:
+        // in a name too large to extract from, an
+        // edited sole remainder or multi-piece
+        // remaining spelling counted only when the
+        // short pieces were few and each occurred
+        // once): the same spellings beside many
+        // distinct custom short segments, or with
+        // the completing pieces repeated a few
+        // times, claim; the aggregate-cover decoys
+        // repeated hundreds of times beside them
+        // keep.
+        let started = std::time::Instant::now();
+        let huge = vec!["CustomCustom"; 2000].join("-");
+        let pads: Vec<String> = (0..24)
+            .map(|i| {
+                format!(
+                    "Q{}{}z",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pads = pads.join("-");
+        let aggregate_segments = [
+            "Qaaz", "Qanz", "Qarz", "Qnrz", "Qorz", "Qmrz", "Qaoz", "Qmoz", "Qnaz", "Qraz", "Qnoz",
+            "Qroz",
+        ];
+        let aggregate: Vec<String> = (0..300)
+            .map(|i| {
+                format!(
+                    "R0m2-{}Euc0QxzQxz-{}-{}-Qaaz-Qnrz-Qorz",
+                    aggregate_segments[i % 12],
+                    aggregate_segments[(i / 12) % 12],
+                    aggregate_segments[(i / 144) % 12]
+                )
+            })
+            .collect();
+        let aggregate = aggregate.join("-");
+        let refused = [
+            format!("QxzAdobQxz-Bx-Ix-Ex-Tx-Yx-{pads}-{huge}-H"),
+            format!("{huge}-QxzAdobQxz-Bx-Ix-Ex-Tx-Yx-Bx-Ix-Ex-Tx-Yx-Bx-Ix-Ex-Tx-Yx-H"),
+            format!("QxzAnQxz-Romx-Romx-Romx-{huge}-H"),
+            format!("{huge}-QxzAnQxz-Romx-{pads}-H"),
+        ];
+        let keep = [
+            format!("{aggregate}-Custom-H"),
+            format!("{huge}-Custom-H"),
+            format!("{pads}-{huge}-Custom-H"),
+            format!("QxzAnQxz-{huge}-Custom-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "huge-name gate enumeration unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof216_decoy_mixed_enumeration_keep_cmap_names() {
+        // Still larger decoy counts keep in bounded
+        // time (proof215 owed: four thousand weak,
+        // one thousand six hundred identical
+        // strong, one thousand two hundred
+        // distinct-context strong and six hundred
+        // aggregate-cover long-segment decoys were
+        // seeded): eight thousand weak, three
+        // thousand two hundred identical strong,
+        // two thousand four hundred distinct-context
+        // strong, and one thousand two hundred
+        // aggregate-cover long-segment decoys, with
+        // no claim anywhere.
+        let started = std::time::Instant::now();
+        let spread = vec!["Custom"; 6].join("-");
+        let weak = vec![format!("L0-{spread}"); 8000].join("-");
+        let strong = vec![format!("Rn5x-{spread}"); 3200].join("-");
+        let rotations = ["Custom", "Ustomc", "Stomcu", "Tomcus", "Omcust", "Mcusto"];
+        let distinct: Vec<String> = (0..2400)
+            .map(|i| {
+                format!(
+                    "Rn5x-{}-{}-{}-Custom-Custom-Custom",
+                    rotations[i % 6],
+                    rotations[(i / 6) % 6],
+                    rotations[(i / 36) % 6]
+                )
+            })
+            .collect();
+        let distinct = distinct.join("-");
+        let aggregate_segments = [
+            "Qaaz", "Qanz", "Qarz", "Qnrz", "Qorz", "Qmrz", "Qaoz", "Qmoz", "Qnaz", "Qraz", "Qnoz",
+            "Qroz",
+        ];
+        let aggregate: Vec<String> = (0..1200)
+            .map(|i| {
+                format!(
+                    "R0m2-{}Euc0QxzQxz-{}-{}-Qaaz-Qnrz-Qorz",
+                    aggregate_segments[i % 12],
+                    aggregate_segments[(i / 12) % 12],
+                    aggregate_segments[(i / 144) % 12]
+                )
+            })
+            .collect();
+        let aggregate = aggregate.join("-");
+        let digit_suffix = vec![format!("M5x2-{spread}"); 1600].join("-");
+        let weak_suffix = vec![format!("L02-{spread}"); 1600].join("-");
         let keep = [
             format!("{weak}-H"),
             format!("{strong}-H"),
