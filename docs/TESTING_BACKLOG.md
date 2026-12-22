@@ -5835,3 +5835,26 @@ app, the testing still owed before the app can be called done.
       ad-block ruleset on Windows/macOS/Linux, extension
       runtime execution, and Roshan's real-Windows Browser
       TLS ROOT-store retest (not claimed by this bundle).
+## Browser per-extension storage isolation (2026-12-22, chief/1111-lane2)
+      --offline -j2 --lib extension_storage` -- 11 passed,
+      0 failed (cross-extension isolation + deprovision,
+      get forms/defaults + onChanged records, storage
+      permission gate + managed read-only/policy replace,
+      session access levels + restart clearing, sync
+      per-item/total/item-count quotas atomic, sync
+      write-rate minute/hour windows, local quota +
+      unlimitedStorage lift, value validation/canonical
+      JSON/hostile parse refusal, persistence round-trip +
+      tamper/truncation/mutation refusal, persistence
+      quota/duplicate re-validation, provision cap).
+      826 passed, 0 failed (815 base + 11 new);
+      `rustfmt` clean on the new module, no warnings in
+      touched files. Log: `~/workspace/chief-1111-lane2-tests.log`.
+- [ ] Light/Dark/Glass screenshots owed with the future
+      install/consent + management UI (no UI in this bundle).
+- [ ] Real-host proof still owed: extension runtime
+      executing third-party code under sandbox, `chrome.*`
+      dispatch into the storage model, account-sync
+      transport for the sync area, and Roshan's
+      real-Windows Browser TLS ROOT-store retest (not
+      claimed by this bundle).

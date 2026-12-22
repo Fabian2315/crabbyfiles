@@ -259,6 +259,37 @@ version (currently 0.2.0, pre-release; packaging prep on
   explicit/restored size. Honest limit: window *position* is
   still not persisted -- the platform `WindowConfig` has no
   position API (backlogged); demo mode still saves nothing.
+### Browser: per-extension storage isolation (2026-12-22)
+- **Extensions get isolated `chrome.storage` areas**
+  (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_storage.rs` sits
+  above the manifest/package/registry models: local, sync,
+  session and managed areas keyed by validated extension
+  ID, so one extension can never read, overwrite, exhaust
+  or enumerate another's data. Chrome quotas (local/session
+  10 MiB, sync 100 KiB total / 8 KiB per item / 512 items)
+  and sync write-rate limits (120/minute, 1800/hour),
+  all-or-nothing `set` batches validated against the
+  post-image, `get` with key list or defaults object,
+  `getKeys`, `getBytesInUse`, and `onChanged`-shaped change
+  records for keys whose value actually changed. The
+  managed area is policy-owned (extension writes refuse;
+  only the host installs policy), the session area is
+  memory-only and trusted-contexts-only until
+  `setAccessLevel` widens it per extension, every operation
+  is gated on the granted `storage` permission
+  (`unlimitedStorage` lifts the local quota to a labeled
+  cap), uninstall deprovisioning wipes one extension's
+  areas only, and bounded length-prefixed persistence
+  re-validates IDs, quotas and duplicates whole on load
+  (session data and the sync write-rate log excluded by
+  design).
+- Honest limits: model layer only -- no extension runtime
+  or `chrome.*`/`browser.*` JS surface dispatches into it
+  yet, sync data is stored locally (no account-sync
+  transport), item size counts UTF-8 bytes where Chrome
+  counts UTF-16 code units (conservative for non-ASCII),
+  and the sync write-rate budget resets on restart.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

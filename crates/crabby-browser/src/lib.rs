@@ -87,9 +87,14 @@
 //! packages opened under zip-slip/bomb guards, cross-checked
 //! against their manifest (referenced files, declarativeNet-
 //! Request rulesets, `_locales` `__MSG_` resolution), with a
-//! contained unpack writer. Inspecting/unpacking grants and
-//! executes nothing; there is still no extension runtime or
-//! `chrome.*` API (see GAPS.md).
+//! contained unpack writer. [`extension_storage`] adds the
+//! per-extension `chrome.storage` model above the registry
+//! (local/sync/session/managed areas isolated by extension
+//! ID, Chrome quotas and sync write-rate limits, managed
+//! read-only policy, session access levels, bounded
+//! persistence re-validated on load). Inspecting/unpacking
+//! grants and executes nothing; there is still no extension
+//! runtime or `chrome.*` API (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -136,6 +141,7 @@ pub mod editor;
 pub mod engine;
 pub mod extension_package;
 pub mod extension_registry;
+pub mod extension_storage;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -253,6 +259,15 @@ pub use extension_registry::{
     MAX_ENABLED_STATIC_RULES_TOTAL, MAX_EVALUATION_REFS, MAX_INSTALLED_EXTENSIONS,
     MAX_MATCHED_RULE_HISTORY, MAX_MERGED_HEADER_OPS, MAX_REGISTRY_STATE_BYTES, MAX_SESSION_RULES,
     MAX_STATIC_RULESETS,
+};
+pub use extension_storage::{
+    ExtensionStorage, GetKeys, SessionAccessLevel, StorageArea, StorageChange,
+    StorageContext, StorageError, StoragePermissions, StorageUsage, StorageValue,
+    LOCAL_QUOTA_BYTES, MANAGED_QUOTA_BYTES, MAX_STORAGE_EXTENSIONS,
+    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_STATE_BYTES, MAX_STORAGE_VALUE_DEPTH,
+    MAX_STORAGE_VALUE_NODES, SESSION_QUOTA_BYTES, SYNC_MAX_ITEMS,
+    SYNC_MAX_WRITES_PER_HOUR, SYNC_MAX_WRITES_PER_MINUTE, SYNC_QUOTA_BYTES,
+    SYNC_QUOTA_BYTES_PER_ITEM, UNLIMITED_LOCAL_QUOTA_BYTES,
 };
 pub use extensions::{
     glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,

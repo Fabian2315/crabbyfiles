@@ -273,10 +273,27 @@ what is real today; this file is the owed list.
   pool mutated behind its index is fingerprint-detected and
   re-indexed on next evaluation. Still owed: everything
   that makes an extension run
+  load. Per-extension storage isolation landed on top of
+  the registry (2026-12-22, `src/extension_storage.rs`):
+  the `chrome.storage` model -- local/sync/session/managed
+  areas keyed by validated extension ID (one extension can
+  never read, overwrite, exhaust, or enumerate another's
+  data), Chrome quotas (local/session 10 MiB, sync 100 KiB
+  / 8 KiB per item / 512 items) and sync write-rate limits
+  (120/minute, 1800/hour), all-or-nothing batches with
+  `onChanged`-shaped change records, `get` defaults /
+  `getKeys` / `getBytesInUse`, managed read-only policy
+  area, session memory-only with trusted-context access
+  levels, `storage`/`unlimitedStorage` permission gating,
+  and bounded persistence re-validated on load (session
+  data and the sync write-rate log excluded; sync is
+  stored locally, no account-sync transport). Still owed:
+  everything that makes an extension run
   -- content-script injection, background service-worker
-  hosting, the `chrome.*`/`browser.*` API surface,
-  options/popup/action UI, update checks, per-extension
-  storage isolation, an install/consent UI driving the
+  hosting, the `chrome.*`/`browser.*` API surface
+  (including dispatching it into the storage model),
+  options/popup/action UI, update checks, an
+  install/consent UI driving the
   registry, wiring registry decisions into the live fetch
   path (evaluation returns a decision; nothing is blocked
   or rewritten yet), and `_metadata/` verified-contents proof

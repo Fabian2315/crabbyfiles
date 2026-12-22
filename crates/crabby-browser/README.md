@@ -436,6 +436,17 @@ Real today:
   bounded persistence re-validated on load. Decides only:
   no runtime executes extension code and decisions are not
   yet wired into the live fetch path (see GAPS.md).
+- **Per-extension storage isolation**
+  (`src/extension_storage.rs`): the `chrome.storage` model
+  -- local/sync/session/managed areas isolated by
+  validated extension ID, Chrome quotas and sync
+  write-rate limits, all-or-nothing batches with
+  `onChanged`-shaped change records, `get` defaults /
+  `getKeys` / `getBytesInUse`, managed read-only policy,
+  session memory-only with trusted-context access levels,
+  `storage`/`unlimitedStorage` gating, bounded persistence
+  re-validated on load. Model only: no `chrome.*` dispatch
+  yet and sync data stays local (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -617,6 +628,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   registry: consent-gated install/update, grants, DNR
   dynamic/session rules, cross-extension evaluation,
   persistence.
+- `src/extension_storage.rs` -- per-extension
+  `chrome.storage` model: local/sync/session/managed
+  isolation, quotas, write-rate limits, persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.
