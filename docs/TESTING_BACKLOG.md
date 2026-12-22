@@ -536,6 +536,15 @@ app, the testing still owed before the app can be called done.
       IMAP account sync landing new mail with the reply
       draining via SMTP exactly once per sender per window,
       and restart-mid-window no-double-reply on real hardware.
+- [ ] Mail Sieve date extension owed proof (2026-12-22, chief
+      lane 3): offline tests cover all 13 RFC 5260 date parts
+      in named zones, :originalzone/currentdate caller-fact
+      handling, validation and parse refusals, and a hostile
+      prefix/mutation sweep; still owed a real ManageSieve
+      server accepting and executing a date/currentdate
+      script (incl. its local-zone default vs the preview's
+      named-UTC fallback) and the Mail real-Windows launch
+      retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),

@@ -18,6 +18,14 @@
 //!   `${hex:...}` / `${unicode:...}` sequences decode only when
 //!   required, malformed sequences stay verbatim, well-formed
 //!   out-of-range unicode is an error;
+//! - the `date` extension (RFC 5260): `date`/`currentdate`
+//!   tests with all 13 date parts, `:zone` offsets and
+//!   `:originalzone`; the local preview evaluates the stored
+//!   `Date` instant and caller-supplied clock/zone facts from
+//!   [`SieveContext`], never guessing them (missing facts are
+//!   a named diagnostic plus false). The sibling `index`
+//!   extension (`:index`/`:last`) is recognised but not
+//!   implemented and is named as such in validation;
 //! - a validator that reports missing `require`s, unknown
 //!   capabilities, and unsupported constructs; `:regex` is
 //!   implemented locally since Leap-5 ([`crate::regex`]:
@@ -126,6 +134,65 @@ pub enum AddressPart {
     Domain,
 }
 
+/// RFC 5260 section 4.2 date-part values. Every part renders
+/// as a fixed-format string the match type/comparator then
+/// compare (`julian` is the Modified Julian Day: days since
+/// 00:00 UTC on 1858-11-17; `weekday` is 0=Sunday..6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatePart {
+    Year,
+    Month,
+    Day,
+    Date,
+    Julian,
+    Hour,
+    Minute,
+    Second,
+    Time,
+    Iso8601,
+    Std11,
+    Zone,
+    Weekday,
+}
+
+impl DatePart {
+    pub fn parse(name: &str) -> Option<DatePart> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "year" => DatePart::Year,
+            "month" => DatePart::Month,
+            "day" => DatePart::Day,
+            "date" => DatePart::Date,
+            "julian" => DatePart::Julian,
+            "hour" => DatePart::Hour,
+            "minute" => DatePart::Minute,
+            "second" => DatePart::Second,
+            "time" => DatePart::Time,
+            "iso8601" => DatePart::Iso8601,
+            "std11" => DatePart::Std11,
+            "zone" => DatePart::Zone,
+            "weekday" => DatePart::Weekday,
+            _ => return None,
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DatePart::Year => "year",
+            DatePart::Month => "month",
+            DatePart::Day => "day",
+            DatePart::Date => "date",
+            DatePart::Julian => "julian",
+            DatePart::Hour => "hour",
+            DatePart::Minute => "minute",
+            DatePart::Second => "second",
+            DatePart::Time => "time",
+            DatePart::Iso8601 => "iso8601",
+            DatePart::Std11 => "std11",
+            DatePart::Zone => "zone",
+            DatePart::Weekday => "weekday",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SieveTest {
     True,
@@ -163,6 +230,20 @@ pub enum SieveTest {
         match_type: MatchType,
         comparator: Comparator,
         transform: BodyTransform,
+    },
+    /// RFC 5260 `date` (header named) / `currentdate`
+    /// (`header: None`) test. `zone_offset_minutes` is the
+    /// `:zone` argument already decoded from `+hhmm`/`-hhmm`;
+    /// `original_zone` is `:originalzone` (date test only;
+    /// specifying both is a parse error, RFC 5260 4.1).
+    Date {
+        header: Option<String>,
+        part: DatePart,
+        keys: Vec<String>,
+        match_type: MatchType,
+        comparator: Comparator,
+        zone_offset_minutes: Option<i32>,
+        original_zone: bool,
     },
 }
 
@@ -693,6 +774,8 @@ struct TestArgs {
     comparator: Comparator,
     part: AddressPart,
     transform: BodyTransform,
+    zone_offset_minutes: Option<i32>,
+    original_zone: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -700,6 +783,30 @@ enum TestKind {
     Header,
     Address,
     Body,
+    /// RFC 5260 `date`: `:zone` and `:originalzone` allowed.
+    Date,
+    /// RFC 5260 `currentdate`: `:zone` only.
+    CurrentDate,
+}
+
+/// Decode an RFC 5260 `:zone` value: sign plus exactly four
+/// digits `hhmm`, hours 00..=23 and minutes 00..=59. Anything
+/// else is refused by name, never clamped or guessed.
+fn parse_zone_offset(value: &str) -> Option<i32> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || !matches!(bytes[0], b'+' | b'-') {
+        return None;
+    }
+    if !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = value[1..3].parse().ok()?;
+    let minutes: i32 = value[3..5].parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some(if bytes[0] == b'-' { -total } else { total })
 }
 
 /// Consume leading `:tag` arguments shared by string tests.
@@ -714,9 +821,12 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
         comparator: Comparator::default(),
         part: AddressPart::All,
         transform: BodyTransform::default(),
+        zone_offset_minutes: None,
+        original_zone: false,
     };
     let (mut seen_match, mut seen_comparator, mut seen_part, mut seen_transform) =
         (false, false, false, false);
+    let mut seen_zone = false;
     loop {
         let Some(Lexed {
             tok: Tok::Tag(tag),
@@ -792,6 +902,51 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
                 return Err(err(
                     line,
                     "body :content transform is not implemented (refused, not ignored)",
+                ));
+            }
+            // RFC 5260 4.1 zone arguments, in any tag order
+            // (the RFC examples put :originalzone after the
+            // match type). Both together is an error.
+            "zone" | "originalzone" => {
+                if !matches!(kind, TestKind::Date | TestKind::CurrentDate) {
+                    return Err(err(
+                        line,
+                        format!(":{tag} is only valid on date/currentdate tests"),
+                    ));
+                }
+                if tag == "originalzone" && kind == TestKind::CurrentDate {
+                    return Err(err(
+                        line,
+                        ":originalzone is only valid on the date test, not currentdate",
+                    ));
+                }
+                if seen_zone {
+                    return Err(err(
+                        line,
+                        "more than one of :zone/:originalzone given (RFC 5260 4.1)",
+                    ));
+                }
+                seen_zone = true;
+                if tag == "zone" {
+                    let raw = p.one_string(":zone")?;
+                    args.zone_offset_minutes = Some(parse_zone_offset(&raw).ok_or_else(|| {
+                        err(
+                            line,
+                            format!(
+                                ":zone {raw:?} is not a valid time-zone offset (sign plus hhmm, hours 00..=23, minutes 00..=59)"
+                            ),
+                        )
+                    })?);
+                } else {
+                    args.original_zone = true;
+                }
+            }
+            // RFC 5260 index extension: recognised, refused by
+            // name rather than silently matching every field.
+            "index" | "last" => {
+                return Err(err(
+                    line,
+                    format!(":{tag} (index extension) is not implemented (refused, not ignored)"),
                 ));
             }
             other => return Err(err(line, format!("unknown test tag :{other}"))),
@@ -900,9 +1055,43 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
                 transform: a.transform,
             })
         }
+        "date" | "currentdate" => {
+            let a = parse_test_tags(
+                p,
+                if name == "date" {
+                    TestKind::Date
+                } else {
+                    TestKind::CurrentDate
+                },
+            )?;
+            let header = if name == "date" {
+                Some(p.one_string("date header-name")?)
+            } else {
+                None
+            };
+            let part_raw = p.one_string("date-part")?;
+            let part = DatePart::parse(&part_raw).ok_or_else(|| {
+                err(
+                    line,
+                    format!(
+                        "unknown date-part {part_raw:?} (year/month/day/date/julian/hour/minute/second/time/iso8601/std11/zone/weekday)"
+                    ),
+                )
+            })?;
+            let keys = p.string_list()?;
+            Ok(SieveTest::Date {
+                header,
+                part,
+                keys,
+                match_type: a.match_type,
+                comparator: a.comparator,
+                zone_offset_minutes: a.zone_offset_minutes,
+                original_zone: a.original_zone,
+            })
+        }
         other => Err(err(
             line,
-            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/allof/anyof/not/true/false)"),
+            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/date/currentdate/allof/anyof/not/true/false)"),
         )),
     }
 }
@@ -1308,6 +1497,12 @@ fn decode_encoded_in_test(test: &mut SieveTest) -> Result<(), SieveError> {
         }
         SieveTest::Exists(names) => decode_encoded_in_strings(names)?,
         SieveTest::Body { keys, .. } => decode_encoded_in_strings(keys)?,
+        SieveTest::Date { header, keys, .. } => {
+            if let Some(header) = header {
+                *header = decode_encoded_character(header)?;
+            }
+            decode_encoded_in_strings(keys)?;
+        }
         SieveTest::True | SieveTest::False | SieveTest::Size { .. } => {}
     }
     Ok(())
@@ -1417,6 +1612,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "ihave",
     "mime",
     "foreverypart",
+    "index",
 ];
 
 /// Capabilities this client recognises but does not implement;
@@ -1425,7 +1621,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
 const UNSUPPORTED_CAPABILITIES: &[&str] = &[
     "variables",
     "relational",
-    "date",
+    "index",
     "subaddress",
     "spamtest",
     "virustest",
@@ -1561,6 +1757,58 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 check_match(out, script, *match_type, comparator, keys);
                 if keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "body test with no keys"));
+                }
+            }
+            SieveTest::Date {
+                header,
+                keys,
+                match_type,
+                comparator,
+                zone_offset_minutes,
+                original_zone,
+                ..
+            } => {
+                need(
+                    out,
+                    script,
+                    "date",
+                    if header.is_some() {
+                        "date test"
+                    } else {
+                        "currentdate test"
+                    },
+                );
+                check_match(out, script, *match_type, comparator, keys);
+                if keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "date test with no keys"));
+                }
+                if let Some(name) = header {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
+                }
+                if *original_zone && header.is_none() {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        ":originalzone is only valid on the date test, not currentdate",
+                    ));
+                }
+                if *original_zone && zone_offset_minutes.is_some() {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        ":zone and :originalzone together are an error (RFC 5260 4.1)",
+                    ));
+                }
+                if let Some(offset) = zone_offset_minutes {
+                    if !(-(23 * 60 + 59)..=(23 * 60 + 59)).contains(offset) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!(":zone offset {offset} minutes is out of range"),
+                        ));
+                    }
                 }
             }
             SieveTest::Exists(names) => {
@@ -1750,6 +1998,24 @@ pub struct SieveContext {
     /// Raw message size for the `size` test; `None` estimates
     /// from subject + body + attachment metadata.
     pub size_bytes: Option<u64>,
+    /// Clock for RFC 5260 `currentdate`; `None` makes the
+    /// test false with a named diagnostic (the preview never
+    /// reads a wall clock on its own, so a preview is
+    /// reproducible and every currentdate in one evaluation
+    /// sees the same instant, RFC 5260 section 5).
+    pub now_unix: Option<i64>,
+    /// Local zone offset (minutes east of UTC) for `date` /
+    /// `currentdate` tests with neither `:zone` nor
+    /// `:originalzone` (RFC 5260 4.1: the local time zone).
+    /// `None` previews in UTC and says so in diagnostics;
+    /// this crate carries no local-timezone database.
+    pub local_zone_offset_minutes: Option<i32>,
+    /// The zone offset the message's `Date` header originally
+    /// carried, for `:originalzone`. The store keeps only the
+    /// instant, so the caller supplies it; `None` makes an
+    /// `:originalzone` test false with a named diagnostic
+    /// rather than silently previewing in UTC.
+    pub original_zone_offset_minutes: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1888,6 +2154,17 @@ fn header_values(msg: &Message, name: &str) -> Vec<String> {
     };
     match name.to_ascii_lowercase().as_str() {
         "subject" => vec![msg.subject.clone()],
+        // The store keeps the Date instant, not the raw
+        // header; render it back as an RFC 5322 date-time in
+        // UTC so exists/header/date agree. Unknown (0) is
+        // honestly absent, never epoch-rendered.
+        "date" => {
+            if msg.date_unix == 0 {
+                Vec::new()
+            } else {
+                vec![date_part_value(msg.date_unix, 0, DatePart::Std11)]
+            }
+        }
         "from" => vec![addr(&msg.from)],
         "to" => msg.to.iter().map(addr).collect(),
         "cc" => msg.cc.iter().map(addr).collect(),
@@ -1966,6 +2243,64 @@ fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
         AddressPart::Domain => domain.to_string(),
         AddressPart::All => unreachable!(),
     })
+}
+
+/// Render one RFC 5260 date-part of `unix` shifted into the
+/// zone `offset_minutes` east of UTC. Pure arithmetic on the
+/// civil calendar (no timezone database: offsets only).
+pub fn date_part_value(unix: i64, offset_minutes: i32, part: DatePart) -> String {
+    let shifted = unix.saturating_add(i64::from(offset_minutes) * 60);
+    let days = shifted.div_euclid(86_400);
+    let secs = shifted.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let zone = {
+        let sign = if offset_minutes < 0 { '-' } else { '+' };
+        let abs = offset_minutes.unsigned_abs();
+        format!("{sign}{:02}{:02}", abs / 60, abs % 60)
+    };
+    match part {
+        DatePart::Year => format!("{year:04}"),
+        DatePart::Month => format!("{month:02}"),
+        DatePart::Day => format!("{day:02}"),
+        DatePart::Date => format!("{year:04}-{month:02}-{day:02}"),
+        // Modified Julian Day: 1970-01-01 is MJD 40587.
+        DatePart::Julian => format!("{}", days + 40_587),
+        DatePart::Hour => format!("{hour:02}"),
+        DatePart::Minute => format!("{minute:02}"),
+        DatePart::Second => format!("{second:02}"),
+        DatePart::Time => format!("{hour:02}:{minute:02}:{second:02}"),
+        DatePart::Iso8601 => {
+            // RFC 5260 4.2 restricted form: uppercase T, and a
+            // zero offset is "Z", never "+00:00".
+            if offset_minutes == 0 {
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+            } else {
+                let sign = if offset_minutes < 0 { '-' } else { '+' };
+                let abs = offset_minutes.unsigned_abs();
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+                    abs / 60,
+                    abs % 60
+                )
+            }
+        }
+        DatePart::Std11 => {
+            const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            // 1970-01-01 was a Thursday (weekday 4, Sunday=0).
+            let weekday = (days + 4).rem_euclid(7) as usize;
+            format!(
+                "{}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} {zone}",
+                WEEKDAYS[weekday],
+                MONTHS[(month - 1) as usize]
+            )
+        }
+        DatePart::Zone => zone,
+        DatePart::Weekday => format!("{}", (days + 4).rem_euclid(7)),
+    }
 }
 
 fn eval_test(
@@ -2061,6 +2396,81 @@ fn eval_test(
                 comparator,
                 diagnostics,
             )
+        }
+        SieveTest::Date {
+            header,
+            part,
+            keys,
+            match_type,
+            comparator,
+            zone_offset_minutes,
+            original_zone,
+        } => {
+            // Instant: the stored Date header instant, or the
+            // caller-supplied clock for currentdate. Anything
+            // the model does not carry is false plus a named
+            // diagnostic, never a guessed value (RFC 5260
+            // section 4: missing/invalid header date is false).
+            let instant = match header {
+                Some(name) if name.eq_ignore_ascii_case("date") => {
+                    if msg.date_unix == 0 {
+                        diagnostics.push(
+                            "date test: message Date is unknown locally; test is false".into(),
+                        );
+                        return false;
+                    }
+                    msg.date_unix
+                }
+                Some(name) => {
+                    diagnostics.push(format!(
+                        "date test on {name:?}: only the Date header instant is retained locally; test is false in preview"
+                    ));
+                    return false;
+                }
+                None => match ctx.now_unix {
+                    Some(now) => now,
+                    None => {
+                        diagnostics.push(
+                            "currentdate test: no clock supplied to the preview; test is false"
+                                .into(),
+                        );
+                        return false;
+                    }
+                },
+            };
+            let offset = if let Some(offset) = zone_offset_minutes {
+                *offset
+            } else if *original_zone {
+                match ctx.original_zone_offset_minutes {
+                    Some(offset) => offset,
+                    None => {
+                        diagnostics.push(
+                            "date :originalzone: original Date zone is not retained locally and none was supplied; test is false in preview"
+                                .into(),
+                        );
+                        return false;
+                    }
+                }
+            } else {
+                match ctx.local_zone_offset_minutes {
+                    Some(offset) => offset,
+                    None => {
+                        diagnostics.push(
+                            "date/currentdate preview has no local time zone; UTC used (RFC 5260 4.1 local zone on a server may differ)"
+                                .into(),
+                        );
+                        0
+                    }
+                }
+            };
+            if !(-(23 * 60 + 59)..=(23 * 60 + 59)).contains(&offset) {
+                diagnostics.push(format!(
+                    "date test zone offset {offset} minutes is out of range; test is false"
+                ));
+                return false;
+            }
+            let value = date_part_value(instant, offset, *part);
+            key_matches(&[value], keys, *match_type, comparator, diagnostics)
         }
     }
 }
@@ -3852,6 +4262,7 @@ mod tests {
             envelope_from: Some("bounce@b.com".into()),
             envelope_to: vec!["me@example.com".into()],
             size_bytes: Some(500),
+            ..Default::default()
         };
         let out = evaluate_sieve(&parsed, &msg("a@b.com", "news"), &ctx);
         assert_eq!(out.actions.len(), 1);
@@ -4693,12 +5104,13 @@ mod tests {
             "{:?}",
             validate_sieve(&parsed)
         );
-        // Known-but-unimplemented capability is named, not silent.
-        let parsed = parse_sieve("require \"date\"; keep;").unwrap();
+        // Known-but-unimplemented capability is named, not silent
+        // ("date" itself is implemented since RFC 5260 landed).
+        let parsed = parse_sieve("require \"variables\"; keep;").unwrap();
         assert!(
             validate_sieve(&parsed)
                 .iter()
-                .any(|d| d.message.contains("date") && d.message.contains("not implemented")),
+                .any(|d| d.message.contains("variables") && d.message.contains("not implemented")),
             "{:?}",
             validate_sieve(&parsed)
         );
@@ -5021,6 +5433,240 @@ mod tests {
                     assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
                     let _ = validate_sieve(&parsed);
                     let _ = evaluate_sieve(&parsed, &m, &SieveContext::default());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_extension_all_parts_zones_and_honest_preview() {
+        // msg() date_unix 1_700_000_000 = Tue 2023-11-14
+        // 22:13:20 UTC. Every RFC 5260 4.2 part, exact format.
+        let utc = |part| date_part_value(1_700_000_000, 0, part);
+        assert_eq!(utc(DatePart::Year), "2023");
+        assert_eq!(utc(DatePart::Month), "11");
+        assert_eq!(utc(DatePart::Day), "14");
+        assert_eq!(utc(DatePart::Date), "2023-11-14");
+        assert_eq!(utc(DatePart::Julian), "60262"); // Modified Julian Day
+        assert_eq!(utc(DatePart::Hour), "22");
+        assert_eq!(utc(DatePart::Minute), "13");
+        assert_eq!(utc(DatePart::Second), "20");
+        assert_eq!(utc(DatePart::Time), "22:13:20");
+        assert_eq!(utc(DatePart::Iso8601), "2023-11-14T22:13:20Z");
+        assert_eq!(utc(DatePart::Std11), "Tue, 14 Nov 2023 22:13:20 +0000");
+        assert_eq!(utc(DatePart::Zone), "+0000");
+        assert_eq!(utc(DatePart::Weekday), "2");
+        // :zone shifts across midnight; zero offset zone part
+        // always renders with a positive sign (RFC 5260 4.2).
+        assert_eq!(
+            date_part_value(1_700_000_000, 330, DatePart::Iso8601),
+            "2023-11-15T03:43:20+05:30"
+        );
+        assert_eq!(date_part_value(1_700_000_000, 330, DatePart::Weekday), "3");
+        assert_eq!(
+            date_part_value(1_700_000_000, -300, DatePart::Time),
+            "17:13:20"
+        );
+        assert_eq!(date_part_value(0, 0, DatePart::Julian), "40587");
+        assert_eq!(date_part_value(0, 0, DatePart::Weekday), "4"); // Thu epoch
+
+        let m = msg("a@b.com", "x");
+        // Weekend-style script in a named zone; tag order after
+        // the match type (RFC 5260 examples) also parses.
+        let out = eval(
+            "require [\"date\", \"fileinto\"]; if date :is :zone \"+0530\" \"date\" \"weekday\" \"3\" { fileinto \"Wed\"; }",
+            &m,
+        );
+        assert_eq!(out.actions.len(), 1, "{:?}", out.diagnostics);
+        // Default zone previews in UTC and says so.
+        let out = eval(
+            "require \"date\"; if date :is \"date\" \"hour\" \"22\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("UTC used")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Caller-supplied local zone suppresses that diagnostic.
+        let parsed =
+            parse_sieve("require \"date\"; if date :is \"date\" \"hour\" \"17\" { discard; }")
+                .unwrap();
+        let ctx = SieveContext {
+            local_zone_offset_minutes: Some(-300),
+            ..Default::default()
+        };
+        let out = evaluate_sieve(&parsed, &m, &ctx);
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        // :originalzone needs the caller-supplied original
+        // offset; without it the test is false, never UTC.
+        let parsed = parse_sieve(
+            "require \"date\"; if date :originalzone :is \"date\" \"zone\" \"+0530\" { discard; }",
+        )
+        .unwrap();
+        let out = evaluate_sieve(&parsed, &m, &SieveContext::default());
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains(":originalzone")),
+            "{:?}",
+            out.diagnostics
+        );
+        let ctx = SieveContext {
+            original_zone_offset_minutes: Some(330),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_sieve(&parsed, &m, &ctx).actions,
+            vec![SieveAction::Discard]
+        );
+        // exists/header now agree with the stored Date instant;
+        // unknown date (0) is absent and date tests are false.
+        let out = eval("if exists \"Date\" { discard; }", &m);
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        let mut unknown = msg("a@b.com", "x");
+        unknown.date_unix = 0;
+        let out = eval(
+            "require \"date\"; if anyof(exists \"Date\", date :zone \"+0000\" :is \"date\" \"year\" \"1970\") { discard; }",
+            &unknown,
+        );
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("unknown")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Non-Date date headers are not retained: named false.
+        let out = eval(
+            "require \"date\"; if date :zone \"+0000\" :is \"received\" \"weekday\" \"2\" { discard; }",
+            &m,
+        );
+        assert!(out.actions.is_empty());
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("received")),
+            "{:?}",
+            out.diagnostics
+        );
+        // :matches/:contains/comparator path is shared.
+        let out = eval(
+            "require \"date\"; if date :zone \"+0000\" :matches \"date\" \"iso8601\" \"2023-11-14T*Z\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+    }
+
+    #[test]
+    fn currentdate_clock_and_date_validation() {
+        let m = msg("a@b.com", "x");
+        let parsed = parse_sieve(
+            "require [\"date\", \"fileinto\"]; if currentdate :zone \"-0500\" :is \"weekday\" [\"0\", \"6\"] { fileinto \"Weekend\"; }",
+        )
+        .unwrap();
+        assert!(
+            validate_sieve(&parsed).is_empty(),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+        // Sat 2023-11-18 11:00 UTC = 06:00 at -0500.
+        let ctx = SieveContext {
+            now_unix: Some(1_700_305_200),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_sieve(&parsed, &m, &ctx).actions.len(), 1);
+        // No supplied clock: false plus named diagnostic.
+        let out = evaluate_sieve(&parsed, &m, &SieveContext::default());
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("no clock")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Missing require is an error; "date" is no longer an
+        // unsupported-capability warning, "index" still is.
+        let parsed = parse_sieve("if currentdate :is \"year\" \"2023\" { keep; }").unwrap();
+        assert!(validate_sieve(&parsed).iter().any(|d| {
+            d.severity == SieveSeverity::Error && d.message.contains("needs require \"date\"")
+        }));
+        let parsed = parse_sieve("require [\"date\", \"index\"]; keep;").unwrap();
+        let diags = validate_sieve(&parsed);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("\"index\" is not implemented"));
+        // Parse refusals, each by name.
+        for script in [
+            "require \"date\"; if date :zone \"+0000\" :originalzone \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if currentdate :originalzone \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+2460\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+05:30\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"0530\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+0000\" :zone \"-0500\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date \"date\" \"century\" \"21\" { keep; }",
+            "require [\"date\", \"index\"]; if date :index 2 \"received\" \"hour\" \"22\" { keep; }",
+            "if header :zone \"+0000\" :is \"Subject\" \"x\" { keep; }",
+            "require \"date\"; if date [\"date\"] \"hour\" \"22\" { keep; }",
+        ] {
+            assert!(parse_sieve(script).is_err(), "{script}");
+        }
+        // Manually built ASTs are validated too (bad header
+        // name, empty keys, out-of-range zone, both zone tags).
+        let script = SieveScript {
+            requires: vec!["date".into()],
+            commands: vec![SieveCommand::If {
+                branches: vec![(
+                    SieveTest::Date {
+                        header: Some("Bad:Name".into()),
+                        part: DatePart::Hour,
+                        keys: vec![],
+                        match_type: MatchType::Is,
+                        comparator: Comparator::AsciiCasemap,
+                        zone_offset_minutes: Some(99_999),
+                        original_zone: true,
+                    },
+                    vec![SieveCommand::Action(SieveAction::Discard)],
+                )],
+                else_block: None,
+            }],
+        };
+        let errors = validate_sieve(&script)
+            .iter()
+            .filter(|d| d.severity == SieveSeverity::Error)
+            .count();
+        assert!(errors >= 4, "{:?}", validate_sieve(&script));
+        // Evaluation of that hostile AST never panics/matches.
+        let out = evaluate_sieve(&script, &m, &SieveContext::default());
+        assert!(out.actions.is_empty());
+    }
+
+    #[test]
+    fn date_script_hostile_sweep_never_panics() {
+        let seed = "require [\"date\", \"fileinto\"]; if allof(date :zone \"+0530\" :matches \"date\" \"iso8601\" \"2023-*\", currentdate :is \"weekday\" [\"0\", \"6\"]) { fileinto \"W\"; } elsif date :originalzone :contains \"date\" \"std11\" \"Nov\" { discard; } else { keep; }\n";
+        let m = msg("a@example.com", "x");
+        let ctx = SieveContext {
+            now_unix: Some(1_700_000_000),
+            original_zone_offset_minutes: Some(330),
+            ..Default::default()
+        };
+        for end in 0..=seed.len() {
+            if seed.is_char_boundary(end) {
+                if let Ok(parsed) = parse_sieve(&seed[..end]) {
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &ctx);
+                }
+            }
+        }
+        let mut state: u64 = 0x5260_2026_1222;
+        let bytes = seed.as_bytes();
+        for _ in 0..800 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pos = (state >> 33) as usize % bytes.len();
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = b"{}()[];,:\"#/*0123456789+-"[(state >> 40) as usize % 25];
+            if let Ok(text) = std::str::from_utf8(&mutated) {
+                if let Ok(parsed) = parse_sieve(text) {
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &ctx);
                 }
             }
         }

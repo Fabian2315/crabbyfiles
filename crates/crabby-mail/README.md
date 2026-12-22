@@ -606,3 +606,33 @@ outbox; POP3 has no server folders, so sent mail stays in
 local Sent and nothing is APPENDed. Honest limits:
 mock-stream tested offline; real-server proof and
 setup-dialog screenshots (Light/Dark/Glass) still owed.
+
+## Sieve date extension (2026-12-22)
+
+`src/sieve.rs`: RFC 5260 `date` and `currentdate` tests,
+previously a parse error (`date` was recognised but not
+implemented). All 13 date parts (year/month/day/date/julian
+Modified Julian Day/hour/minute/second/time/iso8601
+restricted form with `Z` for zero offset/std11/zone/weekday
+0=Sunday), `:zone "+hhmm"` offsets (strictly validated,
+hours 00..=23, minutes 00..=59) and `:originalzone` in any
+tag order, both together refused, match types/comparators
+through the existing path, validator requiring
+`require "date"` and checking header name, keys, and zone
+range. Local preview evaluates the stored `Date` instant
+(`exists "Date"`/`header "Date"` now agree with it; unknown
+date is absent, never epoch); `currentdate` uses a
+caller-supplied clock in `SieveContext` (one instant for the
+whole evaluation), `:originalzone` a caller-supplied
+original offset, and a zoneless test a caller-supplied local
+offset — missing facts are a named diagnostic plus false,
+never guessed, and zoneless preview without a local offset
+uses UTC and says so. Date tests on headers other than
+`Date` (e.g. `Received`) are named false in preview because
+raw headers are not retained. The sibling `index` extension
+(`:index`/`:last`) is refused by name at parse and named
+unsupported in validation. Honest limits: no real
+ManageSieve server proof, no local-timezone database, local
+rule date conditions still generate no Sieve (exact-instant
+before/after needs the relational extension, not yet
+implemented).
