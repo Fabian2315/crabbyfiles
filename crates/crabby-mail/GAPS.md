@@ -57,8 +57,12 @@ Known gaps / not proven:
   GB18030 incl. four-byte plane, Big5-HKSCS,
   EUC-KR/Windows-949, ISO-2022-KR; decode-only, U+FFFD
   one-byte resync on invalid sequences) fall back to lossy
-  UTF-8. Still owed: ISO-2022-CN, JIS X 0213 ISO-2022-JP
-  states, and real-provider CJK mailbox proof. Date labels
+  UTF-8. ISO-2022-CN(-EXT) landed 2026-12-22 (GB2312-80 +
+  CNS 11643 planes 1-7, SO/SI + SS2/SS3 single-shifts;
+  ISO-IR-165 recognised but unmapped, pairs decode as
+  U+FFFD in sync). Still owed: JIS X 0213 ISO-2022-JP
+  states, ISO-IR-165 mapping, and real-provider CJK
+  mailbox proof. Date labels
   are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
