@@ -134,6 +134,13 @@ pub struct PlanSummary {
 
 impl PagePlan {
     pub fn identity(page_count: usize) -> PagePlan {
+        // Past the plan cap an identity plan cannot exist:
+        // return an empty (invalid) plan rather than a
+        // truncated one validate() would accept, which would
+        // silently drop the pages past the cap on organize.
+        if page_count > MAX_PLAN_PAGES {
+            return PagePlan::default();
+        }
         PagePlan {
             entries: (0..page_count).map(PageEntry::source).collect(),
         }
@@ -142,6 +149,9 @@ impl PagePlan {
     /// Extract a subset (in the given order) — the plan form
     /// of "save these pages as a new document".
     pub fn extract(pages: &[usize]) -> PagePlan {
+        if pages.len() > MAX_PLAN_PAGES {
+            return PagePlan::default();
+        }
         PagePlan {
             entries: pages.iter().map(|p| PageEntry::source(*p)).collect(),
         }
@@ -172,7 +182,7 @@ impl PagePlan {
                     if page >= page_count {
                         return err(format!(
                             "page {} is out of range (document has {page_count} pages)",
-                            page + 1
+                            page.saturating_add(1)
                         ));
                     }
                     if rotate_delta % 90 != 0 {
@@ -205,7 +215,9 @@ impl PagePlan {
     }
 
     pub fn summary(&self, page_count: usize) -> PlanSummary {
-        let mut seen = vec![false; page_count];
+        // Set of kept pages, not a bool per page: a forged
+        // page_count must not force a giant allocation.
+        let mut seen = std::collections::HashSet::new();
         let mut s = PlanSummary {
             output_pages: self.entries.len(),
             ..PlanSummary::default()
@@ -214,10 +226,10 @@ impl PagePlan {
             match *entry {
                 PageEntry::Source { page, .. } => {
                     if page < page_count {
-                        if seen[page] {
+                        if seen.contains(&page) {
                             s.duplicates += 1;
                         } else {
-                            seen[page] = true;
+                            seen.insert(page);
                             s.kept += 1;
                         }
                     }
@@ -238,8 +250,9 @@ impl PagePlan {
         if index >= self.entries.len() {
             return None;
         }
-        let target = index as isize + delta;
-        if target < 0 || target as usize >= self.entries.len() {
+        // i128: index + isize::MAX must not overflow.
+        let target = index as i128 + delta as i128;
+        if target < 0 || target >= self.entries.len() as i128 {
             return None;
         }
         let target = target as usize;
@@ -249,13 +262,24 @@ impl PagePlan {
     }
 
     pub fn rotate_entry(&mut self, index: usize, delta: i32) -> bool {
+        // A non-right-angle delta would make the plan invalid
+        // at organize time; refuse it here instead of
+        // reporting success. i64 math: current + i32::MAX
+        // must not overflow.
+        if delta % 90 != 0 {
+            return false;
+        }
+        let rotate = |current: i32| {
+            let sum = current as i64 + delta as i64;
+            (((sum % 360) + 360) % 360) as i32
+        };
         match self.entries.get_mut(index) {
             Some(PageEntry::Source { rotate_delta, .. }) => {
-                *rotate_delta = normalize_rotation(*rotate_delta + delta);
+                *rotate_delta = rotate(*rotate_delta);
                 true
             }
-            Some(PageEntry::Blank { rotate, .. }) => {
-                *rotate = normalize_rotation(*rotate + delta);
+            Some(PageEntry::Blank { rotate: r, .. }) => {
+                *r = rotate(*r);
                 true
             }
             None => false,
@@ -281,7 +305,15 @@ impl PagePlan {
     }
 
     pub fn insert_blank_after(&mut self, index: usize, width: f32, height: f32) -> Option<usize> {
-        if index >= self.entries.len() || self.entries.len() >= MAX_PLAN_PAGES {
+        // Same size rule validate() enforces, checked here so
+        // success never means "plan is now invalid".
+        if index >= self.entries.len()
+            || self.entries.len() >= MAX_PLAN_PAGES
+            || !width.is_finite()
+            || !height.is_finite()
+            || !(36.0..=14400.0).contains(&width)
+            || !(36.0..=14400.0).contains(&height)
+        {
             return None;
         }
         self.entries
@@ -295,39 +327,63 @@ impl PagePlan {
     /// removed pages are dropped and counted. Returns
     /// (remapped store, dropped count).
     pub fn remap_annotations(&self, store: &AnnotationStore) -> (AnnotationStore, usize) {
-        let mut items = Vec::new();
+        if self.entries.len() > MAX_PLAN_PAGES {
+            // Invalid plan: nothing remaps, everything counts
+            // dropped, and the entry flood is not walked.
+            return (AnnotationStore::new(), store.items.len());
+        }
+        // Group kept-page annotations once and stop producing
+        // copies at the store cap: a plan repeating one page
+        // 100x over a full store would otherwise clone 100x
+        // the cap (with full annotation text) before
+        // `from_items` truncated it. Dropped still counts
+        // every would-be copy past the cap, plus annotations
+        // on removed pages (once each).
+        let kept: std::collections::HashSet<usize> = self
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                PageEntry::Source { page, .. } => Some(*page),
+                PageEntry::Blank { .. } => None,
+            })
+            .collect();
+        let mut by_page: std::collections::HashMap<usize, Vec<&crate::annotations::Annotation>> =
+            std::collections::HashMap::new();
         let mut dropped = 0usize;
+        for ann in &store.items {
+            if kept.contains(&ann.page) {
+                by_page.entry(ann.page).or_default().push(ann);
+            } else {
+                dropped += 1;
+            }
+        }
+        let cap = crate::annotations::MAX_ANNOTATIONS;
+        let mut items = Vec::new();
+        let mut would_be = 0usize;
         let mut next_id = 1u64;
         for (new_page, entry) in self.entries.iter().enumerate() {
             let PageEntry::Source { page, .. } = *entry else {
                 continue;
             };
-            for ann in store.items.iter().filter(|a| a.page == page) {
-                let mut copy = ann.clone();
+            let Some(anns) = by_page.get(&page) else {
+                continue;
+            };
+            would_be = would_be.saturating_add(anns.len());
+            for ann in anns {
+                if items.len() >= cap {
+                    break;
+                }
+                let mut copy = (*ann).clone();
                 copy.id = next_id;
                 next_id += 1;
                 copy.page = new_page;
                 items.push(copy);
             }
         }
-        for ann in &store.items {
-            if !self
-                .entries
-                .iter()
-                .any(|e| matches!(e, PageEntry::Source { page, .. } if *page == ann.page))
-            {
-                dropped += 1;
-            }
-        }
-        {
-            let produced = items.len();
-            let remapped = AnnotationStore::from_items(items);
-            // Copies the store cap/dedupe dropped are dropped
-            // annotations too; count them, not just removed
-            // pages, so the report never understates the loss.
-            dropped += produced - remapped.items.len();
-            (remapped, dropped)
-        }
+        let produced = items.len();
+        let remapped = AnnotationStore::from_items(items);
+        dropped += would_be - remapped.items.len().min(produced);
+        (remapped, dropped)
     }
 }
 
@@ -351,7 +407,20 @@ pub struct OrganizeOutcome {
 
 /// Byte spans of each top-level entry: (key, entry_start,
 /// entry_end) where the span covers `/Key value`.
+/// Deepest dict/array nesting accepted in dict surgery.
+/// Real page/catalog dicts nest a handful deep; unbounded
+/// recursion on a planted `<< /A << /A << ...` dict is a
+/// stack-overflow abort, not an error.
+const MAX_DICT_DEPTH: usize = 64;
+
 fn dict_entries(dict: &str) -> Result<Vec<(String, usize, usize)>> {
+    dict_entries_depth(dict, 0)
+}
+
+fn dict_entries_depth(dict: &str, depth: usize) -> Result<Vec<(String, usize, usize)>> {
+    if depth > MAX_DICT_DEPTH {
+        return err("dictionary nesting too deep");
+    }
     let bytes = dict.as_bytes();
     let mut i = skip_ws_comments(bytes, 0);
     if !dict[i..].starts_with("<<") {
@@ -379,7 +448,7 @@ fn dict_entries(dict: &str) -> Result<Vec<(String, usize, usize)>> {
         // Keys compare unescaped: /K#69ds is /Kids.
         let key = crate::scan::unescape_name(&dict[key_start..i]);
         i = skip_ws_comments(bytes, i);
-        let value_end = value_span(dict, i)?;
+        let value_end = value_span_depth(dict, i, depth)?;
         out.push((key, start, value_end));
         i = value_end;
     }
@@ -422,7 +491,10 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
 }
 
 /// End byte (exclusive) of the PDF value starting at `i`.
-fn value_span(dict: &str, i: usize) -> Result<usize> {
+fn value_span_depth(dict: &str, i: usize, depth: usize) -> Result<usize> {
+    if depth > MAX_DICT_DEPTH {
+        return err("dictionary nesting too deep");
+    }
     let bytes = dict.as_bytes();
     if i >= bytes.len() {
         return err("missing dictionary value");
@@ -430,7 +502,7 @@ fn value_span(dict: &str, i: usize) -> Result<usize> {
     match bytes[i] {
         b'<' if dict[i..].starts_with("<<") => {
             // Nested dict: walk its entries recursively.
-            let entries = dict_entries(&dict[i..])?;
+            let entries = dict_entries_depth(&dict[i..], depth + 1)?;
             let mut end = entries.last().map(|(_, _, e)| i + e).unwrap_or(i + 2);
             end = skip_ws_comments(bytes, end);
             if dict[end..].starts_with(">>") {
@@ -479,7 +551,7 @@ fn value_span(dict: &str, i: usize) -> Result<usize> {
                 if bytes[j] == b']' {
                     return Ok(j + 1);
                 }
-                j = value_span(dict, j)?;
+                j = value_span_depth(dict, j, depth + 1)?;
             }
         }
         b'/' => {
@@ -736,7 +808,11 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
                 let base_rotate = inherited_value(page_obj, &objects, "Rotate")
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .unwrap_or(0);
-                let rot = normalize_rotation(base_rotate + rotate_delta);
+                // i64 math: a hostile /Rotate near i32::MAX
+                // plus a delta overflowed i32 (panic/wrap).
+                let rot = normalize_rotation(
+                    (base_rotate as i64 + rotate_delta as i64).rem_euclid(360) as i32,
+                );
                 new_dict = dict_set(&new_dict, "Parent", &format!("{pages_root} 0 R"))?;
                 new_dict = if rot == 0 {
                     dict_remove(&new_dict, "Rotate")?.0
@@ -1106,5 +1182,97 @@ mod tests {
         let ids: Vec<u64> = remapped.items.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![1, 2, 3], "fresh unique ids");
         assert_eq!(remapped.items[0].label(), "on three");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_dict_nesting_depth_is_refused_not_stack_overflow() {
+        // Hostile nested dicts/arrays recurse in value_span:
+        // past a sane depth this must be an error, never a
+        // stack-overflow abort on a planted page dict.
+        let mut dict = String::from("<< /A ");
+        for _ in 0..100_000 {
+            dict.push_str("<< /A ");
+        }
+        dict.push('1');
+        for _ in 0..100_001 {
+            dict.push_str(" >>");
+        }
+        assert!(dict_entries(&dict).is_err(), "deep dict accepted");
+        let mut arr = String::from("<< /A ");
+        for _ in 0..100_000 {
+            arr.push('[');
+        }
+        arr.push('1');
+        for _ in 0..100_000 {
+            arr.push(']');
+        }
+        arr.push_str(" >>");
+        assert!(dict_entries(&arr).is_err(), "deep array accepted");
+        // Ordinary nesting still parses.
+        assert!(dict_entries("<< /A << /B [1 [2 [3]]] >> >>").is_ok());
+    }
+
+    #[test]
+    fn proof13_remap_annotations_cap_production_and_count_drops() {
+        // Every plan entry repeats page 0, which carries a
+        // full store: would-be copies are 100x the store cap.
+        // Production must stop at the cap while the dropped
+        // count still names every lost copy.
+        let mut store = AnnotationStore::new();
+        for i in 0..crate::annotations::MAX_ANNOTATIONS {
+            store.add_note(0, (0.0, 0.0), format!("n{i}"), i as u64);
+        }
+        assert_eq!(store.items.len(), crate::annotations::MAX_ANNOTATIONS);
+        let plan = PagePlan::extract(&vec![0usize; 100]);
+        let (remapped, dropped) = plan.remap_annotations(&store);
+        assert_eq!(remapped.items.len(), crate::annotations::MAX_ANNOTATIONS);
+        assert_eq!(
+            dropped,
+            100 * crate::annotations::MAX_ANNOTATIONS - crate::annotations::MAX_ANNOTATIONS
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_plan_editing_rejects_invalid_and_never_overflows() {
+        let mut plan = PagePlan::identity(3);
+        assert_eq!(plan.move_entry(0, isize::MAX), None);
+        assert_eq!(plan.move_entry(2, isize::MIN), None);
+        assert!(
+            !plan.rotate_entry(0, 45),
+            "non-right-angle rotation accepted"
+        );
+        assert!(!plan.rotate_entry(0, i32::MAX));
+        assert!(plan.rotate_entry(0, 90));
+        assert_eq!(plan.insert_blank_after(0, f32::NAN, 100.0), None);
+        assert_eq!(plan.insert_blank_after(0, 10.0, 100.0), None);
+        assert!(plan.validate(3).is_ok(), "{:?}", plan.validate(3));
+        // Out-of-range page at usize::MAX: error, not overflow.
+        let plan = PagePlan {
+            entries: vec![PageEntry::source(usize::MAX)],
+        };
+        assert!(plan.validate(3).is_err());
+        // Identity/extract past the cap yield an invalid plan,
+        // not a silently truncated valid one.
+        assert!(PagePlan::identity(MAX_PLAN_PAGES + 1)
+            .validate(MAX_PLAN_PAGES + 1)
+            .is_err());
+        let many: Vec<usize> = (0..MAX_PLAN_PAGES + 1).collect();
+        assert!(PagePlan::extract(&many)
+            .validate(MAX_PLAN_PAGES + 1)
+            .is_err());
+        // Summary over a forged huge page count allocates nothing.
+        let plan = PagePlan::identity(2);
+        let s = plan.summary(usize::MAX);
+        assert_eq!(s.kept, 2);
+        assert_eq!(s.removed, usize::MAX - 2);
     }
 }

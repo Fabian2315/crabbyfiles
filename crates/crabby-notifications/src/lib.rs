@@ -57,8 +57,8 @@ pub use post::{
     post_to_store_with_offset, store_summary_line, store_summary_line_with_offset, Poster,
 };
 pub use schedule::{
-    days_label, days_tag, discover_offset_min, parse_days, parse_offset_hhmm,
-    weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+    days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,
+    parse_offset_hhmm, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
 };
 
 /// Wall-clock Unix seconds.

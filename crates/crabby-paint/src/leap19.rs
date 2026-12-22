@@ -123,8 +123,11 @@ fn channels(color: u32) -> (u8, u8, u8, u8) {
 }
 
 fn luma(color: u32) -> f64 {
-    let (_, r, g, b) = channels(color);
-    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+    // Premultiplied: stored RGB under alpha 0 is invisible
+    // and semi-transparent colour counts only in proportion
+    // to its alpha (proof round 5).
+    let (a, r, g, b) = channels(color);
+    (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) * a as f64 / 255.0
 }
 
 fn luma_field(canvas: &Canvas) -> Vec<f64> {
@@ -132,10 +135,11 @@ fn luma_field(canvas: &Canvas) -> Vec<f64> {
 }
 
 fn channel_field(canvas: &Canvas, shift: u32) -> Vec<f64> {
+    // Premultiplied channel, like `luma`.
     canvas
         .pixels
         .iter()
-        .map(|&p| ((p >> shift) & 0xff) as f64)
+        .map(|&p| ((p >> shift) & 0xff) as f64 * (p >> 24) as f64 / 255.0)
         .collect()
 }
 
@@ -511,26 +515,40 @@ pub fn quality_report19(a: &Canvas, b: &Canvas) -> Option<QualityReport19> {
     let (mut abs_sum, mut sq_sum) = (0f64, 0f64);
     let mut max_abs = 0u32;
     let mut changed = 0usize;
+    // Error over premultiplied RGBA: alpha is part of the
+    // image (opaque black vs transparent black is a real
+    // change), and stored RGB under alpha 0 is invisible
+    // (proof round 5).
+    let premul = |px: u32| -> [f64; 4] {
+        let a = (px >> 24) as f64;
+        [
+            a,
+            ((px >> 16) & 0xff) as f64 * a / 255.0,
+            ((px >> 8) & 0xff) as f64 * a / 255.0,
+            (px & 0xff) as f64 * a / 255.0,
+        ]
+    };
     for (&pa, &pb) in a.pixels.iter().zip(b.pixels.iter()) {
+        let (ca, cb) = (premul(pa), premul(pb));
         let mut differs = false;
-        for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            abs_sum += d as f64;
-            sq_sum += (d * d) as f64;
-            max_abs = max_abs.max(d as u32);
-            differs |= d != 0;
+        for ch in 0..4 {
+            let d = (ca[ch] - cb[ch]).abs();
+            abs_sum += d;
+            sq_sum += d * d;
+            max_abs = max_abs.max(d.round() as u32);
+            differs |= d > 0.5;
         }
         if differs {
             changed += 1;
         }
     }
-    let mse = sq_sum / (3.0 * n);
+    let mse = sq_sum / (4.0 * n);
     let ssim = windowed_ssim(a, b)?.mean;
     let ch = channel_ssim(a, b)?;
     let (ms, scales) = ms_ssim(a, b)?;
     let (g, mean_gms) = gmsd(a, b)?;
     Some(QualityReport19 {
-        mae: abs_sum / (3.0 * n),
+        mae: abs_sum / (4.0 * n),
         rmse: mse.sqrt(),
         psnr_db: if mse <= 0.0 {
             None

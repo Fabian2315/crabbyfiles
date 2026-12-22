@@ -1917,11 +1917,14 @@ impl CredentialMeta {
         if hint.is_empty() {
             return "(no username hint)".to_string();
         }
+        // First *char*, never first byte: `&hint[..1]` panics
+        // on a multi-byte first character.
+        let first = hint.chars().next().unwrap_or('*');
         match hint.split_once('@') {
-            Some((local, domain)) if local.len() > 1 => {
-                format!("{}***@{}", &local[..1], domain)
+            Some((local, domain)) if local.chars().count() > 1 => {
+                format!("{first}***@{domain}")
             }
-            _ if hint.len() > 2 => format!("{}***", &hint[..1]),
+            _ if hint.chars().count() > 2 => format!("{first}***"),
             _ => "***".to_string(),
         }
     }
@@ -2826,5 +2829,30 @@ mod tests {
                 a.id
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn meta(hint: &str) -> CredentialMeta {
+        CredentialMeta {
+            id: "x".into(),
+            kind: CredentialKind::Generic,
+            target: "example.com".into(),
+            username_hint: hint.into(),
+            created_unix: 0,
+            modified_unix: 0,
+            has_secret: false,
+        }
+    }
+    #[test]
+    fn redacted_username_multibyte_first_char_never_panics() {
+        assert_eq!(
+            meta("\u{e9}lise@example.com").redacted_username(),
+            "\u{e9}***@example.com"
+        );
+        assert_eq!(meta("\u{e9}\u{e9}\u{e9}").redacted_username(), "\u{e9}***");
+        assert_eq!(meta("\u{1f600}abc").redacted_username(), "\u{1f600}***");
     }
 }

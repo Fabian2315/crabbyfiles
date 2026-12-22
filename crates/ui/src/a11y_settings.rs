@@ -885,9 +885,14 @@ impl AccessibilitySettings {
 
     /// Parse config text over the defaults. Unknown keys and
     /// malformed values are ignored (forward/backward compatible),
-    /// everything numeric is clamped.
+    /// everything numeric is clamped. The first occurrence of a
+    /// known key wins: appended duplicate lines cannot rewrite
+    /// earlier settings. Numerics must be canonical decimal
+    /// (`+150`, `0125`, `-0`, `2e0`, `.5` are ignored, not
+    /// coerced); the writer only emits canonical forms.
     pub fn from_config_str(text: &str) -> Self {
         let mut s = Self::default();
+        let mut seen: Vec<String> = Vec::new();
         let mut density = s.scale.density;
         let mut ui_pct = s.scale.ui_scale_pct as i64;
         let mut text_pct = s.scale.text_scale_pct as i64;
@@ -911,7 +916,63 @@ impl AccessibilitySettings {
                 Some((v, _)) => v.trim(),
                 None => value.trim(),
             };
-            let finite_f32 = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
+            const KNOWN_KEYS: &[&str] = &[
+                "contrast",
+                "reduced_motion",
+                "reduced_transparency",
+                "density",
+                "ui_scale_pct",
+                "text_scale_pct",
+                "text_scale_follows_system",
+                "focus_thickness",
+                "focus_offset",
+                "focus_always_visible",
+                "underline_links",
+                "cursor_scale",
+                "sticky_keys",
+                "slow_keys",
+                "slow_keys_delay_ms",
+                "bounce_keys",
+                "bounce_keys_window_ms",
+                "mouse_keys",
+                "mouse_keys_speed",
+            ];
+            if KNOWN_KEYS.contains(&key) {
+                if seen.iter().any(|k| k == key) {
+                    continue;
+                }
+                seen.push(key_owned.clone());
+            }
+            fn canonical_i64(v: &str) -> Option<i64> {
+                let digits = v.strip_prefix('-').unwrap_or(v);
+                if digits.is_empty()
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                    || (digits.len() > 1 && digits.starts_with('0'))
+                    || v == "-0"
+                {
+                    return None;
+                }
+                v.parse().ok()
+            }
+            fn canonical_f32(v: &str) -> Option<f32> {
+                let body = v.strip_prefix('-').unwrap_or(v);
+                let (int, frac) = match body.split_once('.') {
+                    Some((i, f)) => (i, Some(f)),
+                    None => (body, None),
+                };
+                if int.is_empty()
+                    || !int.bytes().all(|b| b.is_ascii_digit())
+                    || (int.len() > 1 && int.starts_with('0'))
+                    || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+                    || (v.starts_with('-')
+                        && int == "0"
+                        && frac.is_none_or(|f| f.bytes().all(|b| b == b'0')))
+                {
+                    return None;
+                }
+                v.parse::<f32>().ok().filter(|x| x.is_finite())
+            }
+            let finite_f32 = canonical_f32;
             let bool_val = |v: &str| match v.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Some(true),
                 "false" | "no" | "off" | "0" => Some(false),
@@ -939,12 +1000,12 @@ impl AccessibilitySettings {
                     }
                 }
                 "ui_scale_pct" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         ui_pct = v;
                     }
                 }
                 "text_scale_pct" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         text_pct = v;
                         // An explicit slider value in the file means
                         // the user set it; stop following the host
@@ -993,7 +1054,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "slow_keys_delay_ms" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.key_filter.accept_delay_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
@@ -1003,7 +1064,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "bounce_keys_window_ms" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.key_filter.bounce_window_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
@@ -1013,7 +1074,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "mouse_keys_speed" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.mouse_keys_speed = v.clamp(0, 100_000) as u32;
                     }
                 }
@@ -1319,5 +1380,30 @@ mod tests {
         assert!(codes.contains(&"cursor-scale-out-of-range"));
         assert!(codes.contains(&"mouse-keys-speed-out-of-range"));
         assert!(AccessibilitySettings::default().diagnose().is_empty());
+    }
+
+    #[test]
+    fn proof43_config_first_wins_and_canonical_numbers() {
+        // Appended duplicate lines must not rewrite earlier settings
+        // (case variants are the same key).
+        let parsed = AccessibilitySettings::from_config_str(
+            "sticky_keys=true\nSTICKY_KEYS=false\ncontrast=off\ncontrast=night-sky\n",
+        );
+        assert!(parsed.sticky_keys);
+        assert_eq!(parsed.contrast, ContrastMode::Off);
+        // Non-canonical numerics are ignored, never coerced.
+        let parsed = AccessibilitySettings::from_config_str(
+            "ui_scale_pct=+150\ntext_scale_pct=0125\ncursor_scale=2e0\n\
+             focus_thickness=.5\nfocus_offset=2.\nslow_keys_delay_ms=-0\n\
+             mouse_keys_speed=0600\n",
+        );
+        assert_eq!(parsed.scale.ui_scale_pct, 100);
+        assert_eq!(parsed.scale.text_scale_pct, 100);
+        assert!(parsed.text_scale_follows_system);
+        assert_eq!(parsed.cursor_scale, 1.0);
+        assert_eq!(parsed.focus_indicator.thickness, 2.0);
+        assert_eq!(parsed.focus_indicator.offset, 2.0);
+        assert_eq!(parsed.key_filter.accept_delay_ms, 500);
+        assert_eq!(parsed.mouse_keys_speed, 400);
     }
 }

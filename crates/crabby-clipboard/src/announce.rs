@@ -187,7 +187,11 @@ impl AnnounceEvent {
 /// every caller-supplied label/title/message and to entry
 /// previews before they can reach a live region.
 pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut cleaned = String::with_capacity(text.len().min(1024));
+    let mut cleaned_chars = 0usize;
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
         let spoofing = c.is_control()
@@ -199,13 +203,15 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
         if spoofing || c.is_whitespace() {
             if !last_space {
                 cleaned.push(' ');
+                cleaned_chars += 1;
                 last_space = true;
             }
         } else {
             cleaned.push(c);
+            cleaned_chars += 1;
             last_space = false;
         }
-        if cleaned.chars().count() > max_chars.saturating_add(64) {
+        if cleaned_chars > max_chars.saturating_add(64) {
             break;
         }
     }
@@ -480,7 +486,10 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
         .count();
     let mut dropped_polite = 0usize;
     let mut summary_at: Option<i64> = None;
-    if polite_total > config.max_polite && config.max_polite > 0 {
+    // `max_polite: 0` means no polite announcement passes
+    // verbatim — all collapse into the summary. It must
+    // not disable rate limiting.
+    if polite_total > config.max_polite {
         let excess = polite_total - config.max_polite;
         let mut seen_polite = 0usize;
         let mut kept: Vec<Group> = Vec::with_capacity(groups.len());
@@ -566,28 +575,35 @@ pub struct FocusAudit {
 }
 
 pub fn audit_focus_order(labels: &[&str]) -> FocusAudit {
-    let bounded = &labels[..labels.len().min(MAX_ANNOUNCE_EVENTS)];
+    // Every label is examined: stopping at a window and
+    // reporting `ok` would bless empty/duplicate stops
+    // beyond it. Reported lists are capped, the verdict
+    // is not.
     let mut empty_labels = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut duplicate_labels: Vec<String> = Vec::new();
-    for (i, label) in bounded.iter().enumerate() {
+    let mut any_empty = false;
+    let mut any_duplicate = false;
+    for (i, label) in labels.iter().enumerate() {
         let clean = sanitize_spoken(label, MAX_ANNOUNCE_CHARS);
         if clean.is_empty() {
-            empty_labels.push(i);
+            any_empty = true;
+            if empty_labels.len() < MAX_ANNOUNCE_EVENTS {
+                empty_labels.push(i);
+            }
             continue;
         }
         let key = clean.to_lowercase();
-        if seen.contains(&key) {
-            if !duplicate_labels.contains(&clean) {
+        if !seen.insert(key) {
+            any_duplicate = true;
+            if duplicate_labels.len() < MAX_ANNOUNCE_EVENTS && !duplicate_labels.contains(&clean) {
                 duplicate_labels.push(clean);
             }
-        } else {
-            seen.push(key);
         }
     }
     FocusAudit {
-        stops: bounded.len(),
-        ok: empty_labels.is_empty() && duplicate_labels.is_empty(),
+        stops: labels.len(),
+        ok: !any_empty && !any_duplicate,
         empty_labels,
         duplicate_labels,
     }

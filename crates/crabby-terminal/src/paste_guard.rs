@@ -189,13 +189,11 @@ impl PasteReport {
 }
 
 fn is_hidden_unicode(c: char) -> bool {
-    matches!(c,
-        '\u{200b}'..='\u{200f}'   // zero-width + directional marks
-        | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
-        | '\u{2060}'..='\u{2064}' // word joiner, invisible ops
-        | '\u{2066}'..='\u{2069}' // bidi isolates
-        | '\u{feff}'              // BOM / zero-width no-break space
-        | '\u{00ad}') // soft hyphen
+    // Shared spoof-format set (proof round 3): the private
+    // copy here missed U+061C, U+206A–206F, tag characters,
+    // Mongolian FVS, … Variation selectors and ZWJ/ZWNJ stay
+    // legitimate (emoji sequences), so they are not flagged.
+    crate::proof3::is_spoof_format(c)
 }
 
 /// Split into logical lines on CR, LF, or CRLF (a CRLF pair is
@@ -333,7 +331,15 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     let text = &text[..end];
 
     let mut findings: Vec<PasteFinding> = Vec::new();
+    // Risk is tracked separately from the stored list: the
+    // findings cap must not downgrade the verdict when a
+    // Danger line arrives after 64 Notice findings filled
+    // the list (proof round 6).
+    let mut max_risk = PasteRisk::Clean;
     let mut push = |risk: PasteRisk, kind: FindingKind, line: Option<usize>| {
+        if risk > max_risk {
+            max_risk = risk;
+        }
         // One finding per (kind, line); duplicates add noise.
         if findings.len() < MAX_FINDINGS
             && !findings.iter().any(|f| f.kind == kind && f.line == line)
@@ -342,7 +348,14 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     };
 
-    if text.contains("\u{1b}[201~") {
+    // Both bracket markers, in ESC and C1-CSI spellings: a
+    // program honouring C1 must not be closable by a spelling
+    // the guard does not name.
+    if text.contains("\u{1b}[201~")
+        || text.contains("\u{9b}201~")
+        || text.contains("\u{1b}[200~")
+        || text.contains("\u{9b}200~")
+    {
         push(PasteRisk::Danger, FindingKind::PasteTerminator, None);
     }
     let mut saw_control = false;
@@ -480,11 +493,14 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     }
 
-    let risk = findings
-        .iter()
-        .map(|f| f.risk)
-        .max()
-        .unwrap_or(PasteRisk::Clean);
+    // An unanalysed tail that would execute on paste is
+    // Danger until proven otherwise: truncation must not
+    // hide the submitting lines past the analysis cap.
+    let risk = if truncated && submitting > 0 {
+        PasteRisk::Danger
+    } else {
+        max_risk
+    };
     let preview = non_blank
         .first()
         .map(|(_, l, _)| preview_line(l))

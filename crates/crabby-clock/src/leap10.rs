@@ -367,7 +367,10 @@ pub fn prayer_times_at(
     offset_min: i32,
     options: &PrayerOptions,
 ) -> Option<PrayerTimes> {
-    if !valid_geo(lat_deg, lon_deg, offset_min) || !(0..=9999).contains(&date.year) {
+    if !valid_geo(lat_deg, lon_deg, offset_min)
+        || !(0..=9999).contains(&date.year)
+        || !date.is_valid()
+    {
         return None;
     }
     let (fajr_angle, isha_rule, maghrib_angle) = options.method.params();
@@ -1035,17 +1038,23 @@ impl ZoneHistory {
     /// Era in force at an instant; instants before the first
     /// era report the first era (histories are samples, and
     /// the first era is usually LMT "since forever").
-    pub fn era_at(&self, unix: i64) -> &OffsetEra {
+    /// `None` for a hand-built history with no eras (the
+    /// fields are public, so `new` is not the only way in;
+    /// this used to panic on the empty vec).
+    pub fn era_at(&self, unix: i64) -> Option<&OffsetEra> {
+        if self.eras.is_empty() {
+            return None;
+        }
         let idx = match self.eras.binary_search_by_key(&unix, |e| e.from_unix) {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) => i - 1,
         };
-        &self.eras[idx.min(self.eras.len() - 1)]
+        self.eras.get(idx.min(self.eras.len() - 1))
     }
 
-    pub fn offset_secs_at(&self, unix: i64) -> i32 {
-        self.era_at(unix).offset_secs
+    pub fn offset_secs_at(&self, unix: i64) -> Option<i32> {
+        self.era_at(unix).map(|era| era.offset_secs)
     }
 
     /// Next era change strictly after `unix`, if any.
@@ -1401,7 +1410,7 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
             });
         }
         if i > 0 {
-            let rest = s.start_min - sorted[i - 1].end_min;
+            let rest = s.start_min.saturating_sub(sorted[i - 1].end_min);
             if rest < 0 {
                 violations.push(RosterViolation {
                     kind: ViolationKind::OverlappingShifts,
@@ -1470,11 +1479,12 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
     let mut night_run = 0usize;
     for (i, s) in sorted.iter().enumerate() {
         if s.night {
-            let continues =
-                i > 0 && sorted[i - 1].night && s.start_min - sorted[i - 1].end_min < 36 * 60;
+            let continues = i > 0
+                && sorted[i - 1].night
+                && s.start_min.saturating_sub(sorted[i - 1].end_min) < 36 * 60;
             night_run = if continues { night_run + 1 } else { 1 };
             longest_nights = longest_nights.max(night_run);
-            if night_run == rules.max_consecutive_nights + 1 {
+            if night_run == rules.max_consecutive_nights.saturating_add(1) {
                 violations.push(RosterViolation {
                     kind: ViolationKind::TooManyConsecutiveNights,
                     shift_index: i,
@@ -2776,9 +2786,9 @@ mod tests {
     fn zone_history_model() {
         let ny = sample_zone_history("America/New_York").unwrap();
         // LMT before 1883, EST after, War Time in 1943.
-        assert_eq!(ny.era_at(utc(1800, 1, 1, 0)).abbrev, "LMT");
-        assert_eq!(ny.offset_secs_at(utc(1900, 6, 1, 0)), -18_000);
-        assert_eq!(ny.era_at(utc(1943, 6, 1, 0)).abbrev, "EWT");
+        assert_eq!(ny.era_at(utc(1800, 1, 1, 0)).unwrap().abbrev, "LMT");
+        assert_eq!(ny.offset_secs_at(utc(1900, 6, 1, 0)), Some(-18_000));
+        assert_eq!(ny.era_at(utc(1943, 6, 1, 0)).unwrap().abbrev, "EWT");
         assert!(ny.next_change(utc(1943, 6, 1, 0)).is_some());
         assert!(ny.abbreviations_used().contains(&"EWT"));
         // DST seconds in 1943 (all year War Time) = full year.
@@ -2790,8 +2800,8 @@ mod tests {
         assert_eq!(apia.largest_jump_secs(), Some(86_400));
         // Kathmandu +5:45 now, +5:30 in 1980.
         let ktm = sample_zone_history("Asia/Kathmandu").unwrap();
-        assert_eq!(ktm.offset_secs_at(utc(2026, 1, 1, 0)), 20_700);
-        assert_eq!(ktm.offset_secs_at(utc(1980, 1, 1, 0)), 19_800);
+        assert_eq!(ktm.offset_secs_at(utc(2026, 1, 1, 0)), Some(20_700));
+        assert_eq!(ktm.offset_secs_at(utc(1980, 1, 1, 0)), Some(19_800));
         assert!(sample_zone_history("Nowhere/Special").is_none());
         // Validation refuses disorder.
         assert!(

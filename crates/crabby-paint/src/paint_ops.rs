@@ -24,8 +24,9 @@
 //! single dynamic stroke lays at most [`MAX_STROKE_STAMPS`]
 //! stamps, so hostile point lists cannot hang the app.
 
-use crate::canvas::{blend_over, clamp_or, clip_segment, lerp_color, Canvas};
+use crate::canvas::{blend_over, clamp_or, clip_segment, Canvas};
 use crate::document::Selection;
+use crate::imaging::is_consistent_canvas;
 
 /// One sampled pointer point along a stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -415,23 +416,50 @@ fn sorted_stops(stops: &[(f32, u32)]) -> Vec<(f32, u32)> {
     sorted
 }
 
+/// Premultiplied interpolation: a transparent stop's stored
+/// RGB contributes nothing to semi-transparent samples, and
+/// alpha-0 results canonicalise to 0.
+fn lerp_premul(c0: u32, c1: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let chan = |shift: u32| -> f32 {
+        let a0 = ((c0 >> 24) & 0xff) as f32 / 255.0;
+        let a1 = ((c1 >> 24) & 0xff) as f32 / 255.0;
+        let v0 = ((c0 >> shift) & 0xff) as f32 * a0;
+        let v1 = ((c1 >> shift) & 0xff) as f32 * a1;
+        v0 + (v1 - v0) * t
+    };
+    let a =
+        ((c0 >> 24) & 0xff) as f32 + (((c1 >> 24) & 0xff) as f32 - ((c0 >> 24) & 0xff) as f32) * t;
+    if a <= 0.5 {
+        return 0;
+    }
+    let un = 255.0 / a;
+    let pack = |v: f32| (v * un).round().clamp(0.0, 255.0) as u32;
+    ((a.round().clamp(0.0, 255.0) as u32) << 24)
+        | (pack(chan(16)) << 16)
+        | (pack(chan(8)) << 8)
+        | pack(chan(0))
+}
+
 fn sample_sorted(sorted: &[(f32, u32)], t: f32) -> u32 {
     if sorted.is_empty() || !t.is_finite() {
         return 0;
     }
     let t = t.clamp(0.0, 1.0);
     if t <= sorted[0].0 {
-        return sorted[0].1;
+        let c = sorted[0].1;
+        return if c >> 24 == 0 { 0 } else { c };
     }
     if t >= sorted[sorted.len() - 1].0 {
-        return sorted[sorted.len() - 1].1;
+        let c = sorted[sorted.len() - 1].1;
+        return if c >> 24 == 0 { 0 } else { c };
     }
     // Binary search for the segment containing t.
     let idx = sorted.partition_point(|(p, _)| *p <= t);
     let (p1, c1) = sorted[idx];
     let (p0, c0) = sorted[idx - 1];
     let span = (p1 - p0).max(1e-6);
-    lerp_color(c0, c1, (t - p0) / span)
+    lerp_premul(c0, c1, (t - p0) / span)
 }
 
 /// Sample a multi-stop gradient at `t` (0..=1). Stops are
@@ -481,6 +509,9 @@ pub fn gradient_fill_ex(
     cycles: f32,
     dither: bool,
 ) -> usize {
+    if !is_consistent_canvas(canvas) {
+        return 0;
+    }
     let angle = match kind {
         GradientKind::Linear { angle_deg } | GradientKind::Conic { angle_deg } => Some(angle_deg),
         _ => None,

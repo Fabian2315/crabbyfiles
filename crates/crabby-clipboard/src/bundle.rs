@@ -30,6 +30,7 @@
 
 use crate::model::{looks_sensitive, Entry, EntryKind};
 use crate::transform::{parse_pipeline, Transform};
+use std::collections::{HashMap, HashSet};
 
 /// Entries in one bundle.
 pub const MAX_BUNDLE_ENTRIES: usize = 256;
@@ -210,7 +211,10 @@ fn markdown_quote(text: &str) -> String {
         .map(|run| run.len())
         .max()
         .unwrap_or(0);
-    let fence = "`".repeat(longest.saturating_add(3).min(32));
+    // No cap below the payload run: a capped fence is
+    // exactly what a long backtick line breaks out of.
+    // The payload byte cap bounds the fence length.
+    let fence = "`".repeat(longest.saturating_add(3).max(3));
     format!("{fence}\n{text}\n{fence}")
 }
 
@@ -307,10 +311,15 @@ pub fn pack_bundle(
             payloads,
         });
     }
-    Ok(Bundle {
+    let bundle = Bundle {
         created_unix,
         entries: bundle_entries,
-    })
+    };
+    // Payloads at exactly the byte cap plus manifest
+    // framing serialise past the cap, producing a bundle
+    // its own parser rejects. Refuse at pack time.
+    serialize_bundle(&bundle)?;
+    Ok(bundle)
 }
 
 // ----------------------------------------------------------------
@@ -337,7 +346,30 @@ fn kind_from_token(token: &str) -> Option<EntryKind> {
 /// length-prefixed in bytes and followed by exactly one
 /// newline, so payloads may contain any text (including
 /// lines that look like manifest lines) without escaping.
-pub fn serialize_bundle(bundle: &Bundle) -> String {
+/// Fields are public, so a hand-built bundle is re-checked:
+/// a sensitive payload refuses serialisation rather than
+/// riding out in plaintext (`pack_bundle` already refuses
+/// sensitive entries; this closes the hand-built path).
+pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
+    if bundle.entries.len() > MAX_BUNDLE_ENTRIES {
+        return Err(format!(
+            "bundle has {} entries, cap is {MAX_BUNDLE_ENTRIES}",
+            bundle.entries.len()
+        ));
+    }
+    for entry in &bundle.entries {
+        if entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS {
+            return Err("bundle entry has too many payloads".into());
+        }
+        for payload in &entry.payloads {
+            if payload.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
+                return Err("bundle payload exceeds the size cap".into());
+            }
+            if looks_sensitive(&payload.text) {
+                return Err("sensitive payload is refused".into());
+            }
+        }
+    }
     let mut out = String::new();
     out.push_str(BUNDLE_HEADER);
     out.push('\n');
@@ -364,7 +396,10 @@ pub fn serialize_bundle(bundle: &Bundle) -> String {
         out.push_str("end-entry\n");
     }
     out.push_str("end-bundle\n");
-    out
+    if out.len() > MAX_BUNDLE_BYTES {
+        return Err("serialised bundle exceeds the size cap".into());
+    }
+    Ok(out)
 }
 
 struct Cursor<'a> {
@@ -654,6 +689,14 @@ pub struct BundleDiff {
 /// Diff two bundles by entry id + payload checksums.
 /// Content-free: ids only.
 pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
+    // Indexed once (first entry per id wins): rescanning
+    // per entry was quadratic on hand-built bundles, and
+    // duplicate ids previously reported repeatedly.
+    let mut old_by_id: HashMap<u64, &BundleEntry> = HashMap::new();
+    for entry in &old.entries {
+        old_by_id.entry(entry.id).or_insert(entry);
+    }
+    let mut new_ids: HashSet<u64> = HashSet::new();
     let mut diff = BundleDiff {
         added_ids: Vec::new(),
         removed_ids: Vec::new(),
@@ -661,7 +704,10 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
         unchanged_ids: Vec::new(),
     };
     for entry in &new.entries {
-        match old.entries.iter().find(|e| e.id == entry.id) {
+        if !new_ids.insert(entry.id) {
+            continue;
+        }
+        match old_by_id.get(&entry.id) {
             None => diff.added_ids.push(entry.id),
             Some(prev) => {
                 let same = prev.payloads.len() == entry.payloads.len()
@@ -678,8 +724,9 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
             }
         }
     }
+    let mut removed_seen: HashSet<u64> = HashSet::new();
     for entry in &old.entries {
-        if !new.entries.iter().any(|e| e.id == entry.id) {
+        if !new_ids.contains(&entry.id) && removed_seen.insert(entry.id) {
             diff.removed_ids.push(entry.id);
         }
     }
@@ -746,12 +793,13 @@ fn index_side<'a>(side: &'a [SyncSide], name: &str) -> Result<Vec<&'a SyncSide>,
             side.len()
         ));
     }
-    let mut seen: Vec<u64> = Vec::new();
+    // Hash set, not a Vec scan: duplicate checking was
+    // quadratic at the 10k-record cap.
+    let mut seen: HashSet<u64> = HashSet::new();
     for record in side {
-        if seen.contains(&record.id) {
+        if !seen.insert(record.id) {
             return Err(format!("duplicate id {} in {name}", record.id));
         }
-        seen.push(record.id);
     }
     Ok(side.iter().collect())
 }
@@ -782,29 +830,53 @@ pub fn resolve_sync(
             })
             .collect()
     }
-    fn find<'a>(side: &[&'a SyncSide], id: u64) -> Option<&'a SyncSide> {
-        side.iter().find(|r| r.id == id).copied()
+    fn index<'a>(side: &[&'a SyncSide]) -> HashMap<u64, &'a SyncSide> {
+        side.iter().map(|r| (r.id, *r)).collect()
     }
+    // An id flagged sensitive on any side gets no
+    // decision at all: cleaning it out of one side made
+    // a withheld record indistinguishable from a
+    // deletion, so the planner emitted DeleteRemote /
+    // DeleteLocal (or a manufactured delete-vs-edit
+    // conflict) for an entry that still exists.
+    let mut sensitive_ids: Vec<u64> = base
+        .iter()
+        .chain(&local)
+        .chain(&remote)
+        .filter(|r| r.sensitive)
+        .map(|r| r.id)
+        .collect();
+    sensitive_ids.sort_unstable();
+    sensitive_ids.dedup();
     let mut refused_sensitive = 0usize;
     let base = clean(base, &mut refused_sensitive);
     let local = clean(local, &mut refused_sensitive);
     let remote = clean(remote, &mut refused_sensitive);
 
     let same = |a: &SyncSide, b: &SyncSide| a.checksum == b.checksum && a.pinned == b.pinned;
-
-    let mut ids: Vec<u64> = Vec::new();
-    for record in base.iter().chain(&local).chain(&remote) {
-        if !ids.contains(&record.id) {
-            ids.push(record.id);
-        }
-    }
+    // Indexed lookups: per-id linear finds over three
+    // 10k-record sides were quadratic.
+    let base_by_id = index(&base);
+    let local_by_id = index(&local);
+    let remote_by_id = index(&remote);
+    let mut ids: Vec<u64> = base_by_id
+        .keys()
+        .chain(local_by_id.keys())
+        .chain(remote_by_id.keys())
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     ids.sort_unstable();
 
     let mut decisions = Vec::with_capacity(ids.len());
     for id in ids {
-        let b = find(&base, id);
-        let l = find(&local, id);
-        let r = find(&remote, id);
+        if sensitive_ids.binary_search(&id).is_ok() {
+            continue;
+        }
+        let b = base_by_id.get(&id).copied();
+        let l = local_by_id.get(&id).copied();
+        let r = remote_by_id.get(&id).copied();
         let (resolution, reason) = match (b, l, r) {
             (None, Some(_), None) => (SyncResolution::AddLocal, "new locally"),
             (None, None, Some(_)) => (SyncResolution::AddRemote, "new remotely"),
@@ -1204,7 +1276,7 @@ mod tests {
         ];
         let bundle = pack_bundle(&entries, &Representation::ALL, 1_797_100_000).unwrap();
         assert_eq!(bundle.payload_count(), 9);
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let parsed = parse_bundle(&text).unwrap();
         assert_eq!(parsed, bundle);
         let verification = verify_bundle(&parsed);
@@ -1224,7 +1296,7 @@ mod tests {
     fn bundle_payload_may_look_like_manifest() {
         let entries = vec![entry(1, "end-bundle\nentry 9 text 0 0\npayload plain x 1")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let candidates = unpack_bundle(&text).unwrap();
         assert_eq!(candidates[0].text, entries[0].text);
     }
@@ -1251,7 +1323,7 @@ mod tests {
     fn verify_catches_corruption_and_sensitive_payload() {
         let entries = vec![entry(1, "ordinary note")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let mut text = serialize_bundle(&bundle);
+        let mut text = serialize_bundle(&bundle).unwrap();
         // Flip a payload byte, same length.
         let pos = text.find("ordinary").unwrap();
         text.replace_range(pos..pos + 1, "O");
@@ -1278,7 +1350,17 @@ mod tests {
                 }],
             }],
         };
-        let text = serialize_bundle(&evil);
+        // Serialising the hand-built evil bundle refuses;
+        // verify/unpack still catch the same payload when
+        // it arrives as text from elsewhere.
+        assert!(serialize_bundle(&evil).is_err());
+        let secret_text = &evil.entries[0].payloads[0].text;
+        let text = format!(
+            "{BUNDLE_HEADER}\ncreated 0\nentries 1\nentry 9 text 0 0\npayload plain {} {}\n{}\nend-entry\nend-bundle\n",
+            evil.entries[0].payloads[0].checksum.token(),
+            secret_text.len(),
+            secret_text
+        );
         let v = verify_bundle(&parse_bundle(&text).unwrap());
         assert_eq!(v.sensitive_entry_ids, vec![9]);
         assert!(!v.ok);

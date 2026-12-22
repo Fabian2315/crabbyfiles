@@ -498,6 +498,7 @@ pub enum LintKind {
     DefaultAllow,
     FloorBelowRuleAllow,
     EmptyPolicy,
+    InvalidPolicy,
 }
 
 impl LintKind {
@@ -511,6 +512,7 @@ impl LintKind {
             LintKind::DefaultAllow => "default-allow",
             LintKind::FloorBelowRuleAllow => "floor-below-rule-allow",
             LintKind::EmptyPolicy => "empty-policy",
+            LintKind::InvalidPolicy => "invalid-policy",
         }
     }
 }
@@ -529,6 +531,16 @@ pub struct LintFinding {
 /// away: no finding suggests a rule could permit it,
 /// because evaluation blocks ahead of rules.
 pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
+    // A hand-built policy past the rule cap would make
+    // the pairwise shadow checks quadratic without bound;
+    // report it invalid instead of linting it.
+    if let Err(reason) = policy.validate() {
+        return vec![LintFinding {
+            kind: LintKind::InvalidPolicy,
+            rule: None,
+            detail: format!("policy is invalid: {reason}"),
+        }];
+    }
     let mut findings = Vec::new();
     if policy.rules.is_empty() {
         findings.push(LintFinding {
@@ -544,6 +556,10 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
             detail: "default action allows anything no rule matches".into(),
         });
     }
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for rule in &policy.rules {
+        *name_counts.entry(rule.name.as_str()).or_insert(0) += 1;
+    }
     // Evaluation order: priority desc, then declaration.
     let mut order: Vec<usize> = (0..policy.rules.len()).collect();
     order.sort_by(|a, b| {
@@ -554,7 +570,7 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
     });
     for (pos, idx) in order.iter().enumerate() {
         let rule = &policy.rules[*idx];
-        if policy.rules.iter().filter(|r| r.name == rule.name).count() > 1
+        if name_counts.get(rule.name.as_str()).copied().unwrap_or(0) > 1
             && order[..pos]
                 .iter()
                 .all(|earlier| policy.rules[*earlier].name != rule.name)
@@ -607,18 +623,33 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
             } else {
                 rule.destinations.clone()
             };
-            if let Some(dest) = exposed
+            // Every exposed destination is checked: a
+            // floor on the first one must not mask a bare
+            // allow to the rest.
+            let mut seen_dests: Vec<Destination> = Vec::new();
+            for dest in exposed
                 .iter()
-                .find(|d| d.exposure_rank() >= Destination::PersonalAccount.exposure_rank())
+                .filter(|d| d.exposure_rank() >= Destination::PersonalAccount.exposure_rank())
             {
-                // A floor at Warn or stricter neutralises
-                // the bare allow; only flag without one.
-                let floored = policy
-                    .floor_for(*dest)
-                    .map(|f| f >= DlpAction::Warn)
-                    .unwrap_or(false);
-                if !floored {
-                    findings.push(LintFinding {
+                if seen_dests.contains(dest) {
+                    continue;
+                }
+                seen_dests.push(*dest);
+                match policy.floor_for(*dest) {
+                    // A floor at Warn or stricter neutralises
+                    // the bare allow.
+                    Some(floor) if floor >= DlpAction::Warn => {}
+                    // A floor of Allow raises nothing.
+                    Some(_) => findings.push(LintFinding {
+                        kind: LintKind::FloorBelowRuleAllow,
+                        rule: Some(rule.name.clone()),
+                        detail: format!(
+                            "rule {} allows content to {} and its destination floor is allow",
+                            rule.name,
+                            dest.token()
+                        ),
+                    }),
+                    None => findings.push(LintFinding {
                         kind: LintKind::AllowToExposedDestination,
                         rule: Some(rule.name.clone()),
                         detail: format!(
@@ -626,7 +657,7 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
                             rule.name,
                             dest.token()
                         ),
-                    });
+                    }),
                 }
             }
         }

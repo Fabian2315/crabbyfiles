@@ -46,6 +46,8 @@ fn make_prefix(root: &PathBuf) {
     std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
 }
 
 struct Fixture {
@@ -80,7 +82,7 @@ impl Fixture {
             &self.registry,
             format!(
                 "# crabby-compat prefix registry v1\nP\t{id}\tGame\t{}\twine\twin64\t-\t{}\t-\n",
-                path.to_string_lossy(),
+                path.to_string_lossy().replace('\\', "\\\\"),
                 now_unix()
             ),
         )

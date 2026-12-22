@@ -121,14 +121,12 @@ impl std::fmt::Display for ImeError {
 impl std::error::Error for ImeError {}
 
 fn screen(text: &str) -> Result<(), ImeError> {
+    // Shared spoof-format set: the narrow copy admitted tag
+    // characters, U+061C and deprecated format controls into
+    // preedit/candidates, and rejected legitimate ZWJ/ZWNJ
+    // composition text.
     for c in text.chars() {
-        if c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}')
-        {
+        if c.is_control() || crate::proof3::is_spoof_format(c) {
             return Err(ImeError::ControlCharacters);
         }
     }
@@ -213,13 +211,10 @@ impl Preedit {
     /// Text of one segment, if in range.
     pub fn segment_text(&self, index: usize) -> Option<String> {
         let seg = self.segments.get(index)?;
-        Some(
-            self.text
-                .chars()
-                .skip(seg.start)
-                .take(seg.end - seg.start)
-                .collect(),
-        )
+        // Forged segment (public fields) with start > end
+        // must not underflow.
+        let len = seg.end.checked_sub(seg.start)?;
+        Some(self.text.chars().skip(seg.start).take(len).collect())
     }
 }
 
@@ -271,11 +266,26 @@ impl CandidateList {
         })
     }
 
+    /// Effective page size: `validate` clamps to 1..=26, but
+    /// the fields are public, so a forged list (page_size 0
+    /// or huge) must not divide by zero or overflow paging.
+    fn eff_page_size(&self) -> usize {
+        self.page_size.clamp(1, 26)
+    }
+
+    fn eff_selected(&self) -> usize {
+        if self.items.is_empty() {
+            0
+        } else {
+            self.selected.min(self.items.len() - 1)
+        }
+    }
+
     pub fn page_count(&self) -> usize {
         if self.items.is_empty() {
             0
         } else {
-            self.items.len().div_ceil(self.page_size)
+            self.items.len().div_ceil(self.eff_page_size())
         }
     }
 
@@ -283,24 +293,24 @@ impl CandidateList {
         if self.items.is_empty() {
             0
         } else {
-            self.selected / self.page_size
+            self.eff_selected() / self.eff_page_size()
         }
     }
 
     /// `(index, label, text, is_selected)` for the current page.
     pub fn page_items(&self) -> Vec<(usize, String, &str, bool)> {
-        let start = self.page() * self.page_size;
+        let start = self.page() * self.eff_page_size();
         self.items
             .iter()
             .enumerate()
             .skip(start)
-            .take(self.page_size)
+            .take(self.eff_page_size())
             .map(|(i, text)| {
                 (
                     i,
                     self.label_for(i - start),
                     text.as_str(),
-                    i == self.selected,
+                    i == self.eff_selected(),
                 )
             })
             .collect()
@@ -340,7 +350,7 @@ impl CandidateList {
                 _ => return None,
             },
         };
-        let idx = self.page() * self.page_size + slot;
+        let idx = self.page() * self.eff_page_size() + slot;
         (idx < self.items.len()).then_some(idx)
     }
 
@@ -351,8 +361,9 @@ impl CandidateList {
             return;
         }
         let n = self.items.len() as i64;
-        let cur = self.selected as i64;
-        self.selected = (cur + delta).rem_euclid(n) as usize;
+        let cur = self.eff_selected() as i64;
+        // Reduce the delta first: cur + i64::MAX overflows.
+        self.selected = (cur + delta.rem_euclid(n)).rem_euclid(n) as usize;
     }
 
     /// Page forward/backward, clamping at the ends and keeping
@@ -362,9 +373,11 @@ impl CandidateList {
             return;
         }
         let pages = self.page_count() as i64;
-        let slot = self.selected % self.page_size;
-        let page = (self.page() as i64 + delta).clamp(0, pages - 1);
-        let idx = page as usize * self.page_size + slot;
+        let slot = self.eff_selected() % self.eff_page_size();
+        let page = (self.page() as i64)
+            .saturating_add(delta)
+            .clamp(0, pages - 1);
+        let idx = page as usize * self.eff_page_size() + slot;
         self.selected = idx.min(self.items.len() - 1);
     }
 
@@ -432,13 +445,13 @@ pub fn plan_surrounding(line: &str, cursor_chars: usize, no_echo: bool) -> Surro
     let text: String = chars[start..end]
         .iter()
         .copied()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .collect();
     // Recompute cursor after control filtering by counting
     // kept chars before the original cursor.
     let kept_before = chars[start..cursor]
         .iter()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
         .count();
     SurroundingText {
         text,
@@ -572,7 +585,7 @@ impl ImeSession {
                     .text
                     .chars()
                     .skip(focused.start)
-                    .take(focused.end - focused.start)
+                    .take(focused.end.saturating_sub(focused.start))
                     .collect()
             });
         // Remaining = preedit with the focused clause removed.
@@ -590,7 +603,7 @@ impl ImeSession {
                 ends_composition: true,
             });
         }
-        let removed = focused.end - focused.start;
+        let removed = focused.end.saturating_sub(focused.start);
         let mut segments: Vec<Segment> = Vec::new();
         let mut next_focus_assigned = false;
         for seg in &preedit.segments {
@@ -702,7 +715,7 @@ impl ImeSession {
                     .text
                     .chars()
                     .skip(seg.start)
-                    .take(seg.end - seg.start)
+                    .take(seg.end.saturating_sub(seg.start))
                     .collect();
                 let start = str_width(&before, Ambiguous::Narrow);
                 let end = start + str_width(&inside, Ambiguous::Narrow);

@@ -465,6 +465,12 @@ pub fn run_batch(
         }
         let outcome = match execute_plan(runner, &step.plan, options.confirmed) {
             ApplyOutcome::Applied { via } => {
+                // The command ran: record it for rollback
+                // before verification, so a verify mismatch
+                // (applied, but read-back disagrees) is rolled
+                // back like any other failure instead of being
+                // left in place while earlier steps revert.
+                applied_stack.push(i);
                 let verified = match &step.verify_key {
                     Some(key) => match verifier(key) {
                         Ok(()) => true,
@@ -488,7 +494,6 @@ pub fn run_batch(
                         }
                     },
                 };
-                applied_stack.push(i);
                 StepOutcome::Applied { via, verified }
             }
             ApplyOutcome::StoredOnly { reason } => StepOutcome::StoredOnly { reason },
@@ -1415,21 +1420,29 @@ impl ApplyJournal {
     /// Tolerant reload: malformed lines skipped, bounded.
     pub fn from_text(text: &str) -> Self {
         let mut entries = Vec::new();
-        for line in text.lines() {
-            let mut parts = line.split('\t');
-            let (Some(at), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next())
-            else {
+        for line in text.lines().take(MAX_JOURNAL_ENTRIES * 4) {
+            // Exactly `at\tid\tcode`: extra fields or padded
+            // ids are not our format and must not forge an
+            // outcome for a real step id.
+            let parts: Vec<&str> = line.split('\t').collect();
+            let [at, id, code] = parts.as_slice() else {
                 continue;
             };
-            let Ok(at_unix) = at.trim().parse::<i64>() else {
+            let Ok(at_unix) = at.parse::<i64>() else {
                 continue;
             };
-            if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
+            if id.is_empty()
+                || id.chars().count() > MAX_ID_CHARS
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
                 continue;
             }
-            let code: &'static str = match code.trim() {
+            let code: &'static str = match *code {
                 "applied" => "applied",
                 "stored" => "stored",
+                "partial" => "partial",
                 "needs-confirmation" => "needs-confirmation",
                 "skipped-dependency" => "skipped-dependency",
                 "verify-failed" => "verify-failed",
@@ -1743,17 +1756,71 @@ pub fn journal_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl ApplyJournal {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
+        // Bounded, regular files only: a planted FIFO must
+        // not block the status read and an oversized file
+        // must not be slurped whole (512 capped lines fit
+        // well under this).
+        use std::io::Read;
+        const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_JOURNAL_BYTES => {}
+            _ => return ApplyJournal::default(),
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return ApplyJournal::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_JOURNAL_BYTES
+        {
+            return ApplyJournal::default();
+        }
+        String::from_utf8(buf)
             .map(|t| ApplyJournal::from_text(&t))
             .unwrap_or_default()
     }
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        // Unique create_new temp + rename, owner-only on
+        // Unix: a predictable temp name would let a
+        // pre-planted symlink redirect the truncate onto
+        // another file.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
     /// Record a report and persist; returns the journal
     /// summary for the status line. A save failure is
@@ -2843,5 +2910,49 @@ mod tests {
             );
         }
         assert!(report.summary().contains("stored only") || report.summary().contains("partially"));
+    }
+
+    #[test]
+    fn proof4_verify_failed_step_is_rolled_back() {
+        // The command applied, then read-back disagreed:
+        // rollback must still run the inverse for that step,
+        // not leave the unverified change in place.
+        let steps = vec![ApplyStep::new(plan("a", &["tool", "a-on"]))
+            .with_inverse(plan("a.off", &["tool", "a-off"]))
+            .verify("a=on")];
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let verifier = |_: &str| -> Result<(), String> { Err("read back a=off".into()) };
+        let report = run_batch(&r, &steps, BatchOptions::default(), &verifier).unwrap();
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::RolledBack { .. }),
+            "got {:?}",
+            report.steps[0].outcome
+        );
+    }
+
+    #[test]
+    fn proof4_apply_journal_partial_and_hostile_lines() {
+        let mut journal = ApplyJournal::default();
+        journal.record(
+            &BatchReport {
+                steps: vec![StepReport {
+                    id: "host.display",
+                    label: "display".into(),
+                    outcome: StepOutcome::Partial {
+                        detail: "some legs".into(),
+                    },
+                }],
+                dry_run: false,
+            },
+            7,
+        );
+        let back = ApplyJournal::from_text(&journal.to_text());
+        assert_eq!(back.last_outcome("host.display"), Some("partial"));
+        // Extra fields / padded ids are not our format and
+        // must not forge an applied outcome.
+        let hostile = "7\thost.display\tapplied\textra\n8\t host.display\tapplied\n9\thost.display\tapplied\n";
+        let loaded = ApplyJournal::from_text(hostile);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].at_unix, 9);
     }
 }

@@ -231,18 +231,34 @@ impl App {
             return;
         }
         if allow {
-            if let Some(plugin) = self
+            // Granted means a loaded plugin actually received it:
+            // a missing plugin or a failed apply must not report
+            // success, and a failed apply rolls the saved grant
+            // back so the next reload does not silently grant it.
+            let Some(plugin) = self
                 .plugins
                 .iter_mut()
                 .find(|p| p.manifest().id == pending.id)
-            {
-                if let Err(e) = plugin.apply_grant(granted) {
-                    self.tab().status = i18n::tf(
-                        "plugin.error",
-                        &[("id", &pending.id), ("error", &e.to_string())],
-                    );
-                    return;
-                }
+            else {
+                let _ = ui::save_plugin_grant(
+                    &settings::plugins_dir(),
+                    &pending.id,
+                    &ui::PermissionSet::new(),
+                );
+                self.tab().status = i18n::tf("plugin.not_loaded", &[("id", &pending.id)]);
+                return;
+            };
+            if let Err(e) = plugin.apply_grant(granted) {
+                let _ = ui::save_plugin_grant(
+                    &settings::plugins_dir(),
+                    &pending.id,
+                    &ui::PermissionSet::new(),
+                );
+                self.tab().status = i18n::tf(
+                    "plugin.error",
+                    &[("id", &pending.id), ("error", &e.to_string())],
+                );
+                return;
             }
             self.tab().status = i18n::tf("plugin.consent_granted", &[("id", &pending.id)]);
         } else {

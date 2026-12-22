@@ -191,6 +191,12 @@ fn plot_wu(out: &mut Vec<CoveragePoint>, x: i32, y: i32, coverage: f32) {
 /// them with [`draw_coverage`] gives a smooth 1px line at
 /// any angle. Endpoints are float pixel-centre coordinates;
 /// non-finite endpoints yield an empty vec.
+/// True fractional part in `0..1` (Rust `fract()` keeps the
+/// sign, which broke Wu coverage below zero).
+fn frac(v: f32) -> f32 {
+    v - v.floor()
+}
+
 pub fn wu_line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<CoveragePoint> {
     if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
         return Vec::new();
@@ -228,28 +234,28 @@ pub fn wu_line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<CoveragePoint> {
     // First endpoint.
     let x_end = x0.round();
     let y_end = y0 + gradient * (x_end - x0);
-    let x_gap = 1.0 - (x0 + 0.5).fract().abs();
+    let x_gap = 1.0 - frac(x0 + 0.5);
     let x_pxl1 = x_end as i32;
     let y_pxl1 = y_end.floor() as i32;
-    emit(&mut out, x_pxl1, y_pxl1, (1.0 - y_end.fract()) * x_gap);
-    emit(&mut out, x_pxl1, y_pxl1 + 1, y_end.fract() * x_gap);
+    emit(&mut out, x_pxl1, y_pxl1, (1.0 - frac(y_end)) * x_gap);
+    emit(&mut out, x_pxl1, y_pxl1 + 1, frac(y_end) * x_gap);
     let mut inter_y = y_end + gradient;
     // Second endpoint coordinates (plotted after the loop).
     let x_end2 = x1.round();
     let y_end2 = y1 + gradient * (x_end2 - x1);
-    let x_gap2 = (x1 + 0.5).fract().abs();
+    let x_gap2 = frac(x1 + 0.5);
     let x_pxl2 = x_end2 as i32;
     let y_pxl2 = y_end2.floor() as i32;
     let mut x = x_pxl1 + 1;
     while x < x_pxl2 && out.len() < MAX_RASTER_POINTS {
         let y = inter_y.floor() as i32;
-        emit(&mut out, x, y, 1.0 - inter_y.fract());
-        emit(&mut out, x, y + 1, inter_y.fract());
+        emit(&mut out, x, y, 1.0 - frac(inter_y));
+        emit(&mut out, x, y + 1, frac(inter_y));
         inter_y += gradient;
         x += 1;
     }
-    emit(&mut out, x_pxl2, y_pxl2, (1.0 - y_end2.fract()) * x_gap2);
-    emit(&mut out, x_pxl2, y_pxl2 + 1, y_end2.fract() * x_gap2);
+    emit(&mut out, x_pxl2, y_pxl2, (1.0 - frac(y_end2)) * x_gap2);
+    emit(&mut out, x_pxl2, y_pxl2 + 1, frac(y_end2) * x_gap2);
     out
 }
 

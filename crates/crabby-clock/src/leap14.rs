@@ -48,8 +48,11 @@ use crate::time::{civil_from_unix, Civil};
 
 pub const MAX_TZIF_WRITE_TRANSITIONS: usize = 4_096;
 pub const MAX_TZIF_WRITE_TYPES: usize = 64;
-pub const MAX_TZIF_WRITE_LEAPS: usize = 256;
-pub const MAX_TZIF_ABBREV_CHARS: usize = 32;
+/// Capped at the parser's limit so a written file always
+/// parses back (proof round 2: 256 leaps / 32-char
+/// abbreviations wrote files `parse_tzif` refused).
+pub const MAX_TZIF_WRITE_LEAPS: usize = 128;
+pub const MAX_TZIF_ABBREV_CHARS: usize = 16;
 pub const MAX_OFFSET_SEGMENTS: usize = 4_096;
 pub const MAX_LEAP_FILE_CHARS: usize = 65_536;
 pub const MAX_LEAP_FILE_ENTRIES: usize = 512;
@@ -330,18 +333,31 @@ pub fn tz_write_zone_from_parsed(zone: &TzifZone) -> TzWriteZone {
 
 fn format_posix_name(name: &str) -> String {
     // Bare names must be alphabetic and at least 3 chars;
-    // anything else is angle-quoted.
-    if name.len() >= 3 && name.chars().all(|c| c.is_ascii_alphabetic()) {
-        name.to_string()
+    // anything else is angle-quoted. A hand-built name with
+    // characters outside the POSIX name alphabet (spaces,
+    // `>`, controls) is reduced to that alphabet, and a
+    // name that reduces below 3 chars becomes `<UTC>`, so
+    // the output always parses back instead of emitting an
+    // unparseable string (proof round 2).
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.len() >= 3 && cleaned.chars().all(|c| c.is_ascii_alphabetic()) {
+        cleaned
+    } else if cleaned.chars().count() >= 3 {
+        format!("<{cleaned}>")
     } else {
-        format!("<{name}>")
+        "<UTC>".to_string()
     }
 }
 
 /// POSIX offsets are inverted: the text is what you add to
 /// local time to get UTC. Format `[-]hh[:mm[:ss]]`.
 fn format_posix_offset(offset_secs_east: i32) -> String {
-    let inverted = -offset_secs_east;
+    // Clamp before negating: `-i32::MIN` overflows.
+    let inverted = -offset_secs_east.clamp(-86_400, 86_400);
     let sign = if inverted < 0 { "-" } else { "" };
     let a = inverted.unsigned_abs();
     let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
@@ -355,22 +371,29 @@ fn format_posix_offset(offset_secs_east: i32) -> String {
 }
 
 fn format_posix_rule(rule: &PosixRule) -> String {
+    // Clamp hostile rule fields into the parseable ranges.
     let day = match rule.day {
-        PosixRuleDay::JulianNoLeap(n) => format!("J{n}"),
-        PosixRuleDay::ZeroBasedDay(n) => format!("{n}"),
+        PosixRuleDay::JulianNoLeap(n) => format!("J{}", n.clamp(1, 365)),
+        PosixRuleDay::ZeroBasedDay(n) => format!("{}", n.min(365)),
         PosixRuleDay::MonthWeekDay {
             month,
             week,
             weekday,
-        } => format!("M{month}.{week}.{weekday}"),
+        } => format!(
+            "M{}.{}.{}",
+            month.clamp(1, 12),
+            week.clamp(1, 5),
+            weekday.min(6)
+        ),
     };
-    if rule.secs_of_day == 2 * 3600 {
+    let secs_of_day = rule.secs_of_day.clamp(-167 * 3600, 167 * 3600);
+    if secs_of_day == 2 * 3600 {
         day
     } else {
         // Rule times are wall-clock, may be negative or
         // past 24h in the extended syntax.
-        let sign = if rule.secs_of_day < 0 { "-" } else { "" };
-        let a = rule.secs_of_day.unsigned_abs();
+        let sign = if secs_of_day < 0 { "-" } else { "" };
+        let a = secs_of_day.unsigned_abs();
         let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
         if s != 0 {
             format!("{day}/{sign}{h}:{m:02}:{s:02}")
@@ -394,7 +417,12 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
     );
     if let Some(dst) = &tz.dst {
         out.push_str(&format_posix_name(&dst.name));
-        if dst.offset_secs != tz.std_offset_secs + 3600 {
+        if dst.offset_secs.clamp(-86_400, 86_400)
+            != tz
+                .std_offset_secs
+                .clamp(-86_400, 86_400)
+                .saturating_add(3600)
+        {
             out.push_str(&format_posix_offset(dst.offset_secs));
         }
         out.push(',');
@@ -409,7 +437,7 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
 /// after `unix`, as `(instant, offset_secs_after, is_dst)`.
 /// `None` for fixed-offset zones or out-of-range input.
 pub fn posix_next_transition(tz: &PosixTz, unix: i64) -> Option<(i64, i32, bool)> {
-    if !bounded_unix(unix) {
+    if !bounded_unix(unix) || !tz.is_valid() {
         return None;
     }
     let dst = tz.dst.as_ref()?;
@@ -448,7 +476,8 @@ pub fn posix_offset_segments(
     from_unix: i64,
     to_unix: i64,
 ) -> Option<Vec<OffsetSegment14>> {
-    if !bounded_unix(from_unix) || !bounded_unix(to_unix) || to_unix <= from_unix {
+    if !bounded_unix(from_unix) || !bounded_unix(to_unix) || to_unix <= from_unix || !tz.is_valid()
+    {
         return None;
     }
     let mut cuts = vec![from_unix];
@@ -511,7 +540,7 @@ pub fn posix_resolve_local(
     secs_of_day: i64,
     policy: GapFoldPolicy,
 ) -> Option<LocalResolution14> {
-    if !(0..86_400).contains(&secs_of_day) {
+    if !(0..86_400).contains(&secs_of_day) || !date.is_valid() || !tz.is_valid() {
         return None;
     }
     let naive = date
@@ -557,19 +586,39 @@ pub fn posix_resolve_local(
             }),
         },
         _ => {
-            // Gap: the wall time never occurs. The gap size
-            // is the offset jump; find the transition whose
-            // local span covers `naive`.
-            let dst = tz.dst.as_ref()?;
-            let gap = i64::from(dst.offset_secs - tz.std_offset_secs);
-            if gap == 0 {
-                return None;
+            // Gap: the wall time never occurs. Find the
+            // transition whose local span covers `naive` and
+            // shift by the actual offset jump. Deriving the
+            // jump from `dst - std` assumed DST is ahead of
+            // standard; for negative-DST zones (Ireland:
+            // IST +01 standard, GMT 0 "DST") the gap is at
+            // the DST *end* and the old formula landed an
+            // hour wrong in both directions (proof round 2).
+            let mut found: Option<(i64, i32, i32)> = None;
+            for y in (date.year - 1)..=(date.year + 1) {
+                for (t, _) in crate::leap9::posix_transitions_for_year(tz, y) {
+                    let Some(before_unix) = t.checked_sub(1) else {
+                        continue;
+                    };
+                    let (Some((before, _, _)), Some((after, _, _))) =
+                        (posix_offset_at(tz, before_unix), posix_offset_at(tz, t))
+                    else {
+                        continue;
+                    };
+                    if after > before
+                        && naive >= t + i64::from(before)
+                        && naive < t + i64::from(after)
+                    {
+                        found = Some((t, before, after));
+                    }
+                }
             }
+            let (_, before, after) = found?;
+            let gap = i64::from(after - before);
             match policy {
                 GapFoldPolicy::Reject => None,
                 GapFoldPolicy::ShiftForwardEarlier => {
-                    let shifted = naive.checked_add(gap.abs())?;
-                    let unix = shifted.checked_sub(i64::from(dst.offset_secs))?;
+                    let unix = naive.checked_add(gap)?.checked_sub(i64::from(after))?;
                     let (offset, is_dst, _) = posix_offset_at(tz, unix)?;
                     Some(LocalResolution14 {
                         unix,
@@ -579,8 +628,7 @@ pub fn posix_resolve_local(
                     })
                 }
                 GapFoldPolicy::ShiftBackwardLater => {
-                    let shifted = naive.checked_sub(gap.abs())?;
-                    let unix = shifted.checked_sub(i64::from(tz.std_offset_secs))?;
+                    let unix = naive.checked_sub(gap)?.checked_sub(i64::from(before))?;
                     let (offset, is_dst, _) = posix_offset_at(tz, unix)?;
                     Some(LocalResolution14 {
                         unix,
@@ -1843,29 +1891,43 @@ pub fn next_moon_quarter(unix: i64, quarter: MoonQuarter14) -> Option<i64> {
     if to_go < 0.01 {
         to_go += 360.0;
     }
-    // Mean rate ~12.19 deg/day; bracket generously.
+    // Mean rate ~12.19 deg/day. Step in <=4-day increments
+    // accumulating *unwrapped* elongation travel: a single
+    // normalized difference wraps past 360 when the quarter
+    // is almost a full cycle away (just after a new moon,
+    // the next new moon read as unreachable).
     let approx_days = to_go / 12.19;
-    let mut lo = unix as f64;
-    let mut hi = unix as f64 + (approx_days + 2.0) * 86_400.0;
-    let travelled = |at: f64| -> Option<f64> {
-        let s = moon_state14(at as i64)?;
-        Some(norm360(s.elongation_deg - start.elongation_deg))
-    };
-    if travelled(hi)? < to_go {
-        hi += 3.0 * 86_400.0;
-        if travelled(hi)? < to_go {
+    let horizon = unix as f64 + (approx_days + 5.0) * 86_400.0;
+    let mut seg_start = unix as f64;
+    let mut seg_elongation = start.elongation_deg;
+    let mut travelled_before = 0.0f64;
+    loop {
+        let seg_end = (seg_start + 4.0 * 86_400.0).min(horizon);
+        let end_state = moon_state14(seg_end as i64)?;
+        let seg_travel = norm360(end_state.elongation_deg - seg_elongation);
+        if travelled_before + seg_travel >= to_go {
+            // Bisect inside this segment, where travel from
+            // the segment start cannot wrap.
+            let need = to_go - travelled_before;
+            let (mut lo, mut hi) = (seg_start, seg_end);
+            for _ in 0..48 {
+                let mid = (lo + hi) / 2.0;
+                let s = moon_state14(mid as i64)?;
+                if norm360(s.elongation_deg - seg_elongation) < need {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(((lo + hi) / 2.0).round() as i64);
+        }
+        travelled_before += seg_travel;
+        seg_start = seg_end;
+        seg_elongation = end_state.elongation_deg;
+        if seg_start >= horizon {
             return None;
         }
     }
-    for _ in 0..48 {
-        let mid = (lo + hi) / 2.0;
-        if travelled(mid)? < to_go {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(((lo + hi) / 2.0).round() as i64)
 }
 
 /// All four quarters in `(from_unix, from_unix + days]`,
@@ -2388,6 +2450,11 @@ pub enum DayCount {
 /// Year fraction between two dates under a convention.
 /// Negative when `to < from` (computed by symmetry).
 pub fn day_count_fraction(from: CivilDate, to: CivilDate, convention: DayCount) -> Option<f64> {
+    // A forged date must not launder through the epoch
+    // day-count fallback into a huge plausible fraction.
+    if !from.is_valid() || !to.is_valid() {
+        return None;
+    }
     if to < from {
         return day_count_fraction(to, from, convention).map(|f| -f);
     }
@@ -2499,6 +2566,24 @@ pub fn cron_next_in_zone(
     cron_next_in_zone_budgeted(expr, tz, after_unix, policy, &mut budget)
 }
 
+/// The other instant with the same wall minute as
+/// `candidate` under the zone's other offset, if the zone
+/// has a DST rule with a different offset.
+fn other_occurrence(tz: &PosixTz, candidate: i64, offset: i32) -> Option<i64> {
+    let dst = tz.dst.as_ref()?;
+    let other_offset = if offset == dst.offset_secs {
+        tz.std_offset_secs
+    } else if offset == tz.std_offset_secs {
+        dst.offset_secs
+    } else {
+        return None;
+    };
+    if other_offset == offset {
+        return None;
+    }
+    candidate.checked_add(i64::from(offset - other_offset))
+}
+
 /// [`cron_next_in_zone`] drawing minute-steps from a shared
 /// `budget`, so a multi-fire call cannot multiply the
 /// per-fire search bound by the fire count. Exhausting the
@@ -2530,7 +2615,7 @@ fn cron_next_in_zone_budgeted(
             return None;
         }
         *budget -= 1;
-        let (civil, offset, is_dst) = wall(candidate)?;
+        let (civil, offset, _is_dst) = wall(candidate)?;
         let wall_minute = candidate + i64::from(offset);
         // Detect a forward jump of the wall clock (gap):
         // wall time advanced by more than the 60 s step.
@@ -2563,14 +2648,18 @@ fn cron_next_in_zone_budgeted(
                 CronDstPolicy::WallClock | CronDstPolicy::ShiftForwardFirst => {
                     // ShiftForwardFirst must not double-fire
                     // in a fold: if this wall minute already
-                    // occurred an hour ago (the other offset),
-                    // skip the second occurrence.
-                    if policy == CronDstPolicy::ShiftForwardFirst && !is_dst {
-                        if let Some(dst) = &tz.dst {
-                            let earlier = candidate - i64::from(dst.offset_secs - offset);
-                            if earlier > after_unix {
-                                if let Some((ec, _, ed)) = wall(earlier) {
-                                    if ed && expr.matches(&ec) {
+                    // occurred at the other offset, skip this
+                    // second occurrence. Chronology, not the
+                    // DST label, decides which is second
+                    // (negative-DST zones fold the other way).
+                    if policy == CronDstPolicy::ShiftForwardFirst {
+                        if let Some(other) = other_occurrence(tz, candidate, offset) {
+                            // Even when the search starts
+                            // after the first occurrence, the
+                            // second is not this policy's fire.
+                            if other < candidate {
+                                if let Some((oc, _, _)) = wall(other) {
+                                    if expr.matches(&oc) {
                                         candidate += 60;
                                         continue;
                                     }
@@ -2581,20 +2670,18 @@ fn cron_next_in_zone_budgeted(
                     return Some(candidate);
                 }
                 CronDstPolicy::SkipGapFirst | CronDstPolicy::SkipGapSecond => {
-                    // In a fold, decide by whether the same
-                    // wall minute occurs at the other offset.
-                    if let Some(dst) = &tz.dst {
-                        let delta = i64::from(dst.offset_secs - tz.std_offset_secs);
-                        if delta != 0 {
-                            let other = if is_dst {
-                                candidate + delta
-                            } else {
-                                candidate - delta
-                            };
-                            if let Some((oc, _, od)) = wall(other) {
-                                if od != is_dst && expr.matches(&oc) {
-                                    let want_dst = policy == CronDstPolicy::SkipGapFirst;
-                                    if is_dst != want_dst {
+                    // In a fold, "first"/"second" are the
+                    // chronological occurrences of the wall
+                    // minute, whichever offset is labelled
+                    // DST (Ireland-style negative DST inverts
+                    // the usual assumption).
+                    if let Some(other) = other_occurrence(tz, candidate, offset) {
+                        if other != candidate {
+                            if let Some((oc, _, _)) = wall(other) {
+                                if expr.matches(&oc) {
+                                    let is_first = other > candidate;
+                                    let want_first = policy == CronDstPolicy::SkipGapFirst;
+                                    if is_first != want_first {
                                         candidate += 60;
                                         continue;
                                     }

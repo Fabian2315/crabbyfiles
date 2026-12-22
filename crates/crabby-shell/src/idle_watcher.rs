@@ -70,7 +70,16 @@ pub struct IdleWatcher {
     /// Per-action "already fired in this idle period" flags,
     /// indexed like `ACTIONS`.
     fired: [bool; 4],
+    /// Per-action earliest retry time after a rearmed
+    /// failure, indexed like `ACTIONS`.
+    retry_not_before: [i64; 4],
 }
+
+/// How long a failed idle action waits before the watcher
+/// offers it again. Long enough not to spin a broken
+/// actuator every loop tick, short enough that a transient
+/// lock/sleep failure still lands while the user is away.
+pub const IDLE_RETRY_BACKOFF_SECS: i64 = 60;
 
 impl IdleWatcher {
     /// A watcher for the given power-plan timeouts (minutes,
@@ -89,6 +98,7 @@ impl IdleWatcher {
             on_ac,
             last_activity_secs: None,
             fired: [false; 4],
+            retry_not_before: [i64::MIN; 4],
         }
     }
 
@@ -128,6 +138,25 @@ impl IdleWatcher {
     pub fn note_activity(&mut self, now_secs: i64) {
         self.last_activity_secs = Some(now_secs);
         self.fired = [false; 4];
+        self.retry_not_before = [i64::MIN; 4];
+    }
+
+    /// Re-arm an action whose actuator failed, so a transient
+    /// lock/sleep/display failure is retried (after
+    /// [`IDLE_RETRY_BACKOFF_SECS`]) instead of leaving the
+    /// session unlocked for the whole idle period. Returns
+    /// false when the action had not fired (nothing to
+    /// re-arm). Success needs no call: fired stays fired.
+    pub fn rearm(&mut self, action: IdleAction, now_secs: i64) -> bool {
+        let Some(i) = ACTIONS.iter().position(|a| *a == action) else {
+            return false;
+        };
+        if !self.fired[i] {
+            return false;
+        }
+        self.fired[i] = false;
+        self.retry_not_before[i] = now_secs.saturating_add(IDLE_RETRY_BACKOFF_SECS);
+        true
     }
 
     /// Switch power source, adopting the timeouts effective on
@@ -189,7 +218,7 @@ impl IdleWatcher {
         let mut due: Vec<(i64, IdleAction)> = ACTIONS
             .iter()
             .enumerate()
-            .filter(|(i, _)| !self.fired[*i])
+            .filter(|(i, _)| !self.fired[*i] && now_secs >= self.retry_not_before[*i])
             .filter_map(|(_, action)| {
                 self.timeout_secs(*action)
                     .filter(|timeout| idle >= *timeout)
@@ -217,8 +246,14 @@ impl IdleWatcher {
             .iter()
             .enumerate()
             .filter(|(i, _)| !self.fired[*i])
-            .filter_map(|(_, action)| self.timeout_secs(*action))
-            .map(|timeout| timeout.saturating_sub(idle).max(0))
+            .filter_map(|(i, action)| {
+                self.timeout_secs(*action).map(|timeout| {
+                    timeout
+                        .saturating_sub(idle)
+                        .max(self.retry_not_before[i].saturating_sub(now_secs))
+                        .max(0)
+                })
+            })
             .min()
     }
 }
@@ -423,5 +458,34 @@ mod tests {
         let empty = roots("empty");
         let w = IdleWatcher::load(&empty, true, &policy);
         assert_eq!(w.timeouts(), effective_timeouts_now(&empty, true));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn failed_action_can_be_rearmed_and_refires() {
+        let timeouts = EffectiveTimeouts {
+            display_mins: 0,
+            sleep_mins: 0,
+            hibernate_mins: 0,
+        };
+        let mut w = IdleWatcher::new(timeouts, 60, true);
+        w.note_activity(1_000);
+        assert_eq!(w.tick(1_061), vec![IdleAction::Lock]);
+        // Actuator failed: rearm, next tick offers Lock again.
+        assert!(w.rearm(IdleAction::Lock, 1_061));
+        // Backoff: not offered again immediately...
+        assert!(w.tick(1_062).is_empty());
+        // ...but retries after the backoff window.
+        assert_eq!(
+            w.tick(1_061 + IDLE_RETRY_BACKOFF_SECS),
+            vec![IdleAction::Lock]
+        );
+        // Without rearm it does not refire this idle period.
+        assert!(w.tick(1_200).is_empty());
+        // Rearming an action that never fired is a no-op.
+        assert!(!w.rearm(IdleAction::SleepRequest, 1_200));
     }
 }

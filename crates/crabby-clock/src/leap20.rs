@@ -154,7 +154,8 @@ pub fn twin_paradox20(beta: f64, distance_light_years: f64) -> Option<(f64, f64)
     }
     let gamma = lorentz_gamma20(beta)?;
     let home = 2.0 * distance_light_years / beta;
-    Some((home, home / gamma))
+    let traveller = home / gamma;
+    (home.is_finite() && traveller.is_finite()).then_some((home, traveller))
 }
 
 /// Relativistic velocity addition for collinear speeds, both
@@ -496,7 +497,10 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
             return None;
         }
         for &other in &lambdas[..i] {
-            if (lambda - other).abs() <= 1e-15 * lambda.max(other).max(1e-300) {
+            // Near-equal lambdas cancel catastrophically in
+            // the Bateman sum (terms ~1/(lambda_i-lambda_j));
+            // refuse a wider band than exact equality.
+            if (lambda - other).abs() <= 1e-8 * lambda.max(other).max(1e-300) {
                 return None;
             }
         }
@@ -526,11 +530,18 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
         }
         // Round-off can give tiny negatives for a member that
         // has effectively not grown in yet; clamp those.
-        amounts.push(if amount < 0.0 && amount > -1e-9 * initial {
-            0.0
-        } else {
-            amount
-        });
+        if amount < -1e-9 * initial {
+            return None;
+        }
+        amounts.push(if amount < 0.0 { 0.0 } else { amount });
+    }
+    // With a stable final member mass is conserved; a sum
+    // far from the initial amount means cancellation won.
+    if lambdas.last() == Some(&0.0) {
+        let sum: f64 = amounts.iter().sum();
+        if (sum - initial).abs() > 1e-6 * initial {
+            return None;
+        }
     }
     Some(amounts)
 }
@@ -642,28 +653,48 @@ pub fn isochron_fit20(system: DecaySystem20, points: &[IsochronPoint20]) -> Opti
             return None;
         }
     }
-    let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    // Centered, weight-scaled normal equations. The raw
+    // sums cancel completely for large closely-spaced x
+    // (delta computed as exactly 0 for an exact line at
+    // x ~ 1e8) and 1/sigma^2 overflows for tiny sigma
+    // (proof round 7). Weights are scaled by the smallest
+    // sigma; slope variance rescales accordingly.
+    let sigma_min = points
+        .iter()
+        .map(|p| p.sigma_y)
+        .fold(f64::INFINITY, f64::min);
+    let (x_ref, y_ref) = (points[0].x, points[0].y);
+    let (mut sw, mut swdx, mut swdy, mut swdxdx, mut swdxdy) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for point in points {
-        let w = 1.0 / (point.sigma_y * point.sigma_y);
+        let ratio = sigma_min / point.sigma_y;
+        let w = ratio * ratio;
+        let (dx, dy) = (point.x - x_ref, point.y - y_ref);
         sw += w;
-        swx += w * point.x;
-        swy += w * point.y;
-        swxx += w * point.x * point.x;
-        swxy += w * point.x * point.y;
+        swdx += w * dx;
+        swdy += w * dy;
+        swdxdx += w * dx * dx;
+        swdxdy += w * dx * dy;
     }
-    let delta = sw * swxx - swx * swx;
-    if !(delta > 0.0) || !delta.is_finite() {
+    if !(sw > 0.0) || !sw.is_finite() {
         return None;
     }
-    let slope = (sw * swxy - swx * swy) / delta;
-    let intercept = (swxx * swy - swx * swxy) / delta;
+    let (dx_bar, dy_bar) = (swdx / sw, swdy / sw);
+    let sxx = swdxdx - sw * dx_bar * dx_bar;
+    let sxy = swdxdy - sw * dx_bar * dy_bar;
+    if !(sxx > 0.0) || !sxx.is_finite() || !sxy.is_finite() {
+        return None;
+    }
+    let slope = sxy / sxx;
+    let intercept = (y_ref + dy_bar) - slope * (x_ref + dx_bar);
     if !positive20(slope, 1e12) || !intercept.is_finite() {
         return None;
     }
-    let slope_var = sw / delta;
+    let slope_var = sigma_min * sigma_min / sxx;
+    let intercept_offset = dy_bar - slope * dx_bar;
     let mut chi2 = 0.0;
     for point in points {
-        let residual = (point.y - intercept - slope * point.x) / point.sigma_y;
+        let residual_y = (point.y - y_ref) - intercept_offset - slope * (point.x - x_ref);
+        let residual = residual_y / point.sigma_y;
         chi2 += residual * residual;
     }
     let dof = (points.len() - 2) as f64;
@@ -1354,7 +1385,10 @@ pub fn orbital_period_secs20(mu: f64, semi_major_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(semi_major_m, 1e18) {
         return None;
     }
-    Some(2.0 * std::f64::consts::PI * (semi_major_m.powi(3) / mu).sqrt())
+    // a*sqrt(a/mu) factored to avoid a^3/mu overflowing
+    // for tiny mu (proof round 7); refuse non-finite.
+    let period = 2.0 * std::f64::consts::PI * (semi_major_m / mu.sqrt()) * semi_major_m.sqrt();
+    period.is_finite().then_some(period)
 }
 
 /// Mean motion in radians per second.
@@ -1362,7 +1396,8 @@ pub fn mean_motion20(mu: f64, semi_major_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(semi_major_m, 1e18) {
         return None;
     }
-    Some((mu / semi_major_m.powi(3)).sqrt())
+    let motion = mu.sqrt() / (semi_major_m * semi_major_m.sqrt());
+    motion.is_finite().then_some(motion)
 }
 
 /// Time of flight in seconds between two true anomalies on
@@ -2320,7 +2355,7 @@ pub fn doomsday_weekday20(year: i64) -> Option<u32> {
 /// (0 = Sunday), independent of the day-count arithmetic in
 /// `time` — the two agreeing is a real cross-check.
 pub fn doomsday_weekday_of_date20(year: i64, month: u32, day: u32) -> Option<u32> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day == 0 || day > crate::time::days_in_month(year, month) {
         return None;
     }
     let leap = crate::time::is_leap_year(year);

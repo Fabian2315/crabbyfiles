@@ -254,6 +254,13 @@ impl WidgetConfig {
     }
 }
 
+/// Sanitise a (possibly forged pub-field) title for display
+/// or agent/screen-reader labels: same cleaning and cap the
+/// store/agent paths apply via `WidgetConfig::sanitised`.
+pub fn sanitise_title(title: &str) -> String {
+    cap(&clean_line(title.trim()), MAX_TITLE_CHARS)
+}
+
 fn cap(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -268,15 +275,33 @@ pub const MAX_TODOS: usize = 24;
 /// Characters that must never reach a card or a log line:
 /// C0/C1 controls, DEL, zero-width and bidi controls.
 fn is_forbidden_text_char(c: char) -> bool {
-    matches!(c,
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
         '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'
+        | '\u{2028}' | '\u{2029}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 fn clean_line(s: &str) -> String {
+    // Invisible format payload is stripped (joining the word it
+    // split); real separators (controls, line/paragraph breaks)
+    // become a word break.
     s.chars()
-        .map(|c| if is_forbidden_text_char(c) { ' ' } else { c })
+        .filter_map(|c| {
+            if matches!(c, '\u{2028}' | '\u{2029}') || c.is_control() {
+                Some(' ')
+            } else if is_forbidden_text_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -492,9 +517,15 @@ impl Board {
 
     /// Structural invariants every mutation path relies on:
     /// bounded count, unique non-zero ids, `next_id` ahead of
-    /// every live id (or saturated at exhaustion). Persistence
-    /// checks this before writing so a save can never produce
-    /// a store the loader would reject.
+    /// every live id (or saturated at exhaustion), and every
+    /// config already sanitised. Persistence checks this
+    /// before writing so a save can never produce a store
+    /// the loader would reject — or silently change: the
+    /// loader caps/sanitises config text and range-checks
+    /// `next_id`, so an unsanitised config or an out-of-range
+    /// `next_id` (even on an empty board, where no live id
+    /// bounds it) must refuse here instead of round-tripping
+    /// into a different board.
     pub fn validate(&self) -> Result<(), String> {
         if self.widgets.len() > MAX_WIDGETS {
             return Err(format!(
@@ -502,8 +533,17 @@ impl Board {
                 self.widgets.len()
             ));
         }
+        if self.next_id == 0 || self.next_id > MAX_WIDGET_ID + 1 {
+            return Err(format!("next_id {} is out of range", self.next_id));
+        }
         let mut seen: Vec<u64> = Vec::new();
         for w in &self.widgets {
+            // A config sanitised() would rewrite must not pass:
+            // saving it would silently change the board, and an
+            // over-cap todo list would not round-trip.
+            if w.config.clone().sanitised() != w.config {
+                return Err(format!("widget {} config is not sanitised", w.id));
+            }
             if w.id == 0 || w.id > MAX_WIDGET_ID {
                 return Err(format!("widget id {} is out of range", w.id));
             }
@@ -517,16 +557,30 @@ impl Board {
                     self.next_id, w.id
                 ));
             }
+            if w.config.clone().sanitised() != w.config {
+                return Err(format!(
+                    "widget {} config is not sanitised (oversized or unclean text)",
+                    w.id
+                ));
+            }
         }
         Ok(())
+    }
+
+    fn notes_mut(&mut self, id: u64) -> Result<&mut WidgetInstance, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        if w.kind != WidgetKind::Notes {
+            return Err(format!("widget {id} is not a notes widget"));
+        }
+        Ok(w)
     }
 
     /// Append a to-do to a notes widget (sanitised, capped).
     /// Returns the new list length.
     pub fn add_todo(&mut self, id: u64, text: &str) -> Result<usize, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         if w.config.todos.len() >= MAX_TODOS {
             return Err(format!("to-do list is full ({MAX_TODOS} items)"));
         }
@@ -540,9 +594,7 @@ impl Board {
 
     /// Flip one to-do's done flag; returns the new flag.
     pub fn toggle_todo(&mut self, id: u64, index: usize) -> Result<bool, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         let item = w
             .config
             .todos
@@ -554,9 +606,7 @@ impl Board {
 
     /// Remove one to-do; returns the removed item.
     pub fn remove_todo(&mut self, id: u64, index: usize) -> Result<TodoItem, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         if index >= w.config.todos.len() {
             return Err(format!("widget {id} has no to-do {index}"));
         }
@@ -565,9 +615,7 @@ impl Board {
 
     /// Drop completed to-dos; returns how many were removed.
     pub fn clear_done_todos(&mut self, id: u64) -> Result<usize, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         let before = w.config.todos.len();
         w.config.todos.retain(|t| !t.done);
         Ok(before - w.config.todos.len())
@@ -585,8 +633,11 @@ impl Board {
         let columns = columns.clamp(1, MAX_BOARD_COLUMNS);
         // Occupancy rows, grown on demand.
         let mut occupied: Vec<Vec<bool>> = Vec::new();
-        let mut out = Vec::with_capacity(self.widgets.len());
-        for w in &self.widgets {
+        // `widgets` is a public field: a directly-constructed
+        // over-cap board must not make layout pack unbounded
+        // widgets. The cap `add` enforces applies here too.
+        let mut out = Vec::with_capacity(self.widgets.len().min(MAX_WIDGETS));
+        for w in self.widgets.iter().take(MAX_WIDGETS) {
             let (cs, rs) = w.size.span();
             let cs = cs.min(columns);
             let placed: Option<(usize, usize)>;
@@ -769,7 +820,12 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(interval), Some(last)) => now_unix.saturating_sub(last) >= interval as i64,
+            // A last-refresh far in the future must not
+            // suppress re-reads until the clock catches up.
+            (Some(interval), Some(last)) => {
+                last > now_unix.saturating_add(300)
+                    || now_unix.saturating_sub(last) >= i64::try_from(interval).unwrap_or(i64::MAX)
+            }
         }
     }
 
@@ -777,9 +833,10 @@ impl RefreshState {
     /// `None` for provider-less widgets. Saturating, so clock
     /// skew and extreme timestamps cannot overflow.
     pub fn next_due_in(&self, now_unix: i64) -> Option<i64> {
-        let interval = self.interval_secs? as i64;
+        let interval = i64::try_from(self.interval_secs?).unwrap_or(i64::MAX);
         match self.last_refresh_unix {
             None => Some(0),
+            Some(last) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => Some(0),
             Some(last) => Some(
                 last.saturating_add(interval)
                     .saturating_sub(now_unix)
@@ -794,8 +851,13 @@ impl RefreshState {
     /// honest labels.
     pub fn is_stale(&self, now_unix: i64) -> bool {
         match (self.interval_secs, self.last_refresh_unix) {
+            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => true,
             (Some(interval), Some(last)) => {
-                now_unix.saturating_sub(last) > (interval as i64).saturating_mul(2)
+                last > now_unix.saturating_add(300)
+                    || now_unix.saturating_sub(last)
+                        > i64::try_from(interval)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2)
             }
             _ => false,
         }
@@ -806,7 +868,13 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => "No provider connected".to_string(),
             (Some(_), None) => "Not read yet".to_string(),
+            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => {
+                "Stale (clock changed)".to_string()
+            }
             (Some(_), Some(last)) => {
+                if last > now_unix.saturating_add(300) {
+                    return "Stale \u{b7} timestamp in future".to_string();
+                }
                 let age = now_unix.saturating_sub(last).max(0);
                 if age <= 1 {
                     "Live".to_string()
@@ -999,5 +1067,164 @@ mod hardening_tests {
         // Extreme timestamps saturate instead of overflowing.
         state.mark_refreshed(i64::MAX - 1);
         assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
+    }
+    #[test]
+    fn proof75_config_invisible_and_board_validate_coherence() {
+        let cfg = WidgetConfig {
+            title: "A\u{00ad}B\u{2065}C\u{2028}D\u{e0041}E".into(),
+            location: "Os\u{180b}lo\u{2800}".into(),
+            note: "x\u{3164}y\u{ffa0}z".into(),
+            todos: vec![
+                TodoItem {
+                    text: "\u{200b}\u{2060}".into(),
+                    done: false,
+                },
+                TodoItem {
+                    text: "real\u{17b4}".into(),
+                    done: false,
+                },
+            ],
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert_eq!(cfg.title, "ABC DE");
+        assert!(!cfg
+            .title
+            .chars()
+            .any(|c| matches!(c, '\u{00ad}' | '\u{2065}' | '\u{2028}' | '\u{e0041}')));
+        assert_eq!(cfg.location, "Oslo");
+        assert!(!cfg
+            .note
+            .chars()
+            .any(|c| matches!(c, '\u{3164}' | '\u{ffa0}')));
+        assert_eq!(
+            cfg.todos.len(),
+            1,
+            "invisible-only todo kept: {:?}",
+            cfg.todos
+        );
+        assert_eq!(cfg.todos[0].text, "real");
+        // validate(): next_id the loader would refuse, and
+        // unsanitised config the serializer would rewrite.
+        let mut board = Board::new();
+        board.next_id = 0;
+        assert!(board.validate().is_err(), "next_id 0 validates");
+        board.next_id = MAX_WIDGET_ID + 2;
+        assert!(
+            board.validate().is_err(),
+            "next_id past loader ceiling validates"
+        );
+        board.next_id = 1;
+        let id = board.add(WidgetKind::Notes).unwrap();
+        board.widgets[0].config.title = "x".repeat(500);
+        assert!(board.validate().is_err(), "oversized config validates");
+        board.widgets[0].config = WidgetConfig::default();
+        board.widgets[0].config.todos = (0..40)
+            .map(|i| TodoItem {
+                text: format!("t{i}"),
+                done: false,
+            })
+            .collect();
+        assert!(board.validate().is_err(), "over-cap todos validate");
+        let _ = id;
+    }
+
+    #[test]
+    fn proof63_refresh_future_timestamp_not_live() {
+        let mut state = RefreshState::for_kind(WidgetKind::Battery);
+        state.mark_refreshed(10_000);
+        assert!(state.is_stale(0), "future refresh is not fresh");
+        assert_ne!(state.staleness_label(0), "Live");
+        assert!(state.is_due(0), "future refresh must not suppress re-read");
+        state.mark_refreshed(100);
+        assert!(!state.is_stale(100));
+        assert_eq!(state.staleness_label(100), "Live");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn layout_caps_directly_constructed_overfull_board() {
+        let mut board = Board::default();
+        for _ in 0..(MAX_WIDGETS + 40) {
+            let _ = board.add(WidgetKind::Clock);
+            // Bypass add()'s cap the way a direct field write can.
+            if let Some(w) = board.widgets.last().cloned() {
+                board.widgets.push(w);
+            }
+        }
+        assert!(board.widgets.len() > MAX_WIDGETS);
+        assert_eq!(board.layout(4).len(), MAX_WIDGETS);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_future_refresh_does_not_claim_live_forever() {
+        let mut s = RefreshState {
+            interval_secs: Some(60),
+            last_refresh_unix: None,
+        };
+        s.mark_refreshed(1_000_000);
+        // Clock corrected to 2000: data is not "Live", it is due/stale.
+        assert!(s.is_due(2_000));
+        assert!(s.is_stale(2_000));
+        assert_ne!(s.staleness_label(2_000), "Live");
+        assert_eq!(s.next_due_in(2_000), Some(0));
+    }
+    #[test]
+    fn proof7_todos_only_on_notes_widgets() {
+        let mut b = Board::new();
+        let clock = b.add(WidgetKind::Clock).unwrap();
+        assert!(
+            b.add_todo(clock, "task").is_err(),
+            "todo planted on clock widget"
+        );
+        let notes = b.add(WidgetKind::Notes).unwrap();
+        assert!(b.add_todo(notes, "task").is_ok());
+    }
+    #[test]
+    fn proof7_sanitised_strips_remaining_spoof_chars() {
+        let cfg = WidgetConfig {
+            title: "a\u{206a}b\u{61c}c\u{fe0f}d\u{e0065}e".into(),
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert!(
+            !cfg.title
+                .chars()
+                .any(|c| matches!(c, '\u{206a}' | '\u{61c}' | '\u{fe0f}' | '\u{e0065}')),
+            "spoof chars survived: {:?}",
+            cfg.title
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_forbidden_text_char(c), "{c:?} allowed");
+        }
     }
 }
