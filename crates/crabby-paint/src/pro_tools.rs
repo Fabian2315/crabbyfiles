@@ -58,6 +58,9 @@ use crate::canvas::{blend_over, clamp_or, Canvas, MAX_CANVAS_DIM};
 /// 8192x8192 canvas is 67M pixels; refusing past this keeps
 /// error buffers / float work planes bounded.
 pub const MAX_PRO_PIXELS: u64 = 16_777_216;
+/// Pixels x palette budget for dithering (nearest-colour
+/// scans the whole palette per pixel).
+const MAX_DITHER_WORK: u64 = 536_870_912;
 /// Most points one path operation will read.
 pub const MAX_PATH_POINTS: usize = 100_000;
 /// Most points one path operation will emit.
@@ -1075,7 +1078,6 @@ pub fn quantize_dithered(
     // Pixels x palette product budget: nearest-colour
     // scans the whole palette per pixel (1.7e10 distance
     // evaluations at the separate caps, proof round 7).
-    const MAX_DITHER_WORK: u64 = 536_870_912;
     if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
         return 0;
     }
@@ -1206,6 +1208,17 @@ pub fn dither_preview(
     strength: f32,
 ) -> Option<DitherPreview> {
     if palette.is_empty() || !consistent(canvas) {
+        return None;
+    }
+    // A palette past the cap would be truncated before
+    // measuring, and an over-budget quantize refuses
+    // whole — both reported a clean mean_abs_error of 0,
+    // indistinguishable from already-on-palette
+    // (proof round 11). Refuse instead of scoring work
+    // that was not done against a different palette.
+    if palette.len() > 1024
+        || (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK
+    {
         return None;
     }
     let mut copy = canvas.clone();

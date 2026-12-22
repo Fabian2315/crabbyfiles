@@ -1935,6 +1935,13 @@ pub fn lbp_distance(a: &LbpDescriptor, b: &LbpDescriptor) -> f64 {
     {
         return f64::INFINITY;
     }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if a.uniform_histogram.iter().sum::<f64>() <= 0.0
+        || b.uniform_histogram.iter().sum::<f64>() <= 0.0
+    {
+        return f64::INFINITY;
+    }
     a.uniform_histogram
         .iter()
         .zip(&b.uniform_histogram)

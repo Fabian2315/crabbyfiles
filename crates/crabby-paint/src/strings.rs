@@ -39,19 +39,45 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
         return None;
     }
     // Strip a POSIX modifier (`@euro`) and encoding
-    // (`.UTF-8`); what remains must be subtags joined by
-    // `-`/`_`, each 1-8 ASCII alphanumerics, none empty.
+    // (`.UTF-8`); what remains must follow BCP-47/POSIX
+    // subtag shape (proof round 11): primary, optional
+    // 4-alpha script, optional 2-alpha/3-digit region,
+    // then variants — one separator style throughout.
+    // `fr-1`, `fr-FR-FR` and `fr_FR-FR` are malformed,
+    // not French with decoration.
     let core = tag.split('@').next().unwrap_or("");
     let core = core.split('.').next().unwrap_or("");
-    let mut parts = core.split(['-', '_']);
-    let primary = parts.next().unwrap_or("");
+    if core.len() > 35 || (core.contains('-') && core.contains('_')) {
+        return None;
+    }
+    let parts: Vec<&str> = core.split(['-', '_']).collect();
+    let primary = parts.first().copied().unwrap_or("");
     if primary.len() != 2 || !primary.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    for part in parts {
-        if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let alpha = |s: &str| s.chars().all(|c| c.is_ascii_alphabetic());
+    let digit = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    let alnum = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
+    let mut idx = 1;
+    if idx < parts.len() && parts[idx].len() == 4 && alpha(parts[idx]) {
+        idx += 1; // script
+    }
+    if idx < parts.len()
+        && ((parts[idx].len() == 2 && alpha(parts[idx]))
+            || (parts[idx].len() == 3 && digit(parts[idx])))
+    {
+        idx += 1; // region
+    }
+    let mut variants: Vec<String> = Vec::new();
+    for part in &parts[idx..] {
+        let variant_shaped = (5..=8).contains(&part.len()) && alnum(part)
+            || part.len() == 4
+                && part.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && alnum(part);
+        if !variant_shaped || variants.iter().any(|v| v.eq_ignore_ascii_case(part)) {
             return None;
         }
+        variants.push(part.to_string());
     }
     // Suffixes, when present, are at most one encoding
     // (`.UTF-8`) then at most one modifier (`@euro`), each
@@ -59,16 +85,19 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
     // `fr@euro@euro` and `fr.UTF-8.UTF-8` are malformed
     // (proof round 6).
     let rest = &tag[core.len()..];
+    // Encoding/modifier start with a letter (`fr.123`
+    // is not an encoding) and encodings use hyphens,
+    // not underscores (`fr.UTF_8` is not UTF-8).
     let well_formed = |suffix: &str| {
         !suffix.is_empty()
             && suffix.len() <= 32
             && suffix
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
+                .is_some_and(|c| c.is_ascii_alphabetic())
             && suffix
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
     let mut rest = rest;
     if let Some(after_dot) = rest.strip_prefix('.') {

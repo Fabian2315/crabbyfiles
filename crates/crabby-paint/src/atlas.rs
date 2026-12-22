@@ -110,6 +110,20 @@ pub fn sanitize_sprite_name(name: &str) -> String {
     if crate::analyze::is_reserved_device_name(&out[..stem_end]) {
         out.insert(stem_end, '_');
     }
+    // The reserved-stem insertion must not push the name
+    // past the cap: a 97-char sanitised name was refused
+    // by parse_manifest, so the encoder's own output did
+    // not round-trip (proof round 11). Truncate after
+    // insertion so sanitising is idempotent.
+    while out.chars().count() > MAX_SPRITE_NAME_CHARS {
+        out.pop();
+    }
+    while out.ends_with('.') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "sprite".to_string();
+    }
     out
 }
 
@@ -164,7 +178,10 @@ pub fn pack_sprites(
             ));
         }
         let name = sanitize_sprite_name(&spec.name);
-        if names.contains(&name) {
+        // Case-insensitive: Hero/hero collide as files on
+        // default macOS/Windows filesystems, the same
+        // stance plan_batch_exports takes (proof 11).
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             return Err(format!("duplicate sprite name {name:?}"));
         }
         names.push(name);
@@ -383,7 +400,10 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
                 fields[0]
             ));
         }
-        if placements.iter().any(|p: &PlacedSprite| p.name == name) {
+        if placements
+            .iter()
+            .any(|p: &PlacedSprite| p.name.eq_ignore_ascii_case(&name))
+        {
             return Err(format!("duplicate sprite name {name:?}"));
         }
         let (x, y, pw, ph) = (

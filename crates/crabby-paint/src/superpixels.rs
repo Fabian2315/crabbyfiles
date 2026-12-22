@@ -102,6 +102,36 @@ impl SuperpixelMap {
             && self.labels.len() as u64 == self.width as u64 * self.height as u64
             && self.labels.len() <= MAX_SUPERPIXEL_PIXELS
     }
+
+    /// Label histogram, or `None` when a label points
+    /// past the centre list. Forged labels were rendered
+    /// black inside a `Some` and clamped into the last
+    /// region on merge (proof round 11); adjacency /
+    /// boundaries keep the loose `consistent` check so
+    /// watershed label maps still work there.
+    fn label_histogram(&self) -> Option<Vec<usize>> {
+        let mut hist = vec![0usize; self.centers.len()];
+        for &label in &self.labels {
+            *hist.get_mut(label as usize)? += 1;
+        }
+        Some(hist)
+    }
+
+    /// Centres agree with the label map: every label in
+    /// range, each centre's `count` equal to its label
+    /// histogram (a forged count saturated merged
+    /// colours), positions finite.
+    fn centers_consistent(&self) -> bool {
+        self.consistent()
+            && !self.centers.is_empty()
+            && self
+                .centers
+                .iter()
+                .all(|c| c.x.is_finite() && c.y.is_finite())
+            && self
+                .label_histogram()
+                .is_some_and(|hist| hist.iter().zip(&self.centers).all(|(n, c)| *n == c.count))
+    }
 }
 
 /// SLIC superpixels: approximately `k` regions (clamped to
@@ -280,16 +310,14 @@ pub fn slic(
 /// Mosaic render: every pixel replaced by its region's mean
 /// colour. `None` on an inconsistent map.
 pub fn superpixel_mean_canvas(map: &SuperpixelMap) -> Option<Canvas> {
-    if !map.consistent() {
+    if !map.consistent() || map.label_histogram().is_none() {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);
     for (i, &label) in map.labels.iter().enumerate() {
-        out.pixels[i] = map
-            .centers
-            .get(label as usize)
-            .map(|c| c.color)
-            .unwrap_or(0xff00_0000);
+        let color = map.centers[label as usize].color;
+        // Alpha-0 centre RGB is invisible, never a colour.
+        out.pixels[i] = if color >> 24 == 0 { 0 } else { color };
     }
     Some(out)
 }
@@ -377,7 +405,7 @@ pub fn region_adjacency(map: &SuperpixelMap) -> Vec<Adjacency> {
 /// means. Returns the merged map; region count only ever
 /// shrinks. An inconsistent map is returned unchanged.
 pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
-    if !map.consistent() || map.centers.is_empty() {
+    if !map.centers_consistent() {
         return map.clone();
     }
     let threshold = if threshold.is_finite() {

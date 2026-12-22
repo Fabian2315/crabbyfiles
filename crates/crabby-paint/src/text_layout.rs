@@ -613,7 +613,8 @@ pub struct BlockLayout {
     /// Total height (lines × line height).
     pub height: f32,
     pub line_height: f32,
-    /// True when `max_lines` cut the block short.
+    /// True when `max_lines` or the layout char cap cut
+    /// the block short.
     pub truncated: bool,
 }
 
@@ -639,7 +640,11 @@ pub fn layout_block(text: &str, spec: BlockSpec, advance: &dyn Fn(char) -> f32) 
     } else {
         spec.max_lines.min(MAX_LAYOUT_LINES)
     };
-    let truncated = wrapped.len() > cap;
+    // The char cap in prepare_words drops text before
+    // wrapping; that drop must set truncated too, or a
+    // 120k-char block reported complete (proof 11).
+    let truncated =
+        wrapped.len() > cap || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS;
     let mut lines = Vec::new();
     let mut width = 0f32;
     for (i, line) in wrapped.into_iter().take(cap).enumerate() {
