@@ -1351,3 +1351,30 @@ mod proof12_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_spoof_todos_do_not_crowd_out_real_todo() {
+        // 96 spoof-only to-dos (the MAX_TODOS * 4 scan window)
+        // before a real one at position 97: filtering must
+        // happen before the window closes.
+        let spoof = "{\"text\":\"\\u200b\"}";
+        let mut todos: Vec<&str> = vec![spoof; 96];
+        todos.push("{\"text\":\"real\"}");
+        let text = format!(
+            "{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{{\"id\":1,\"kind\":\"notes\",\"config\":{{\"todos\":[{}]}}}}]}}",
+            todos.join(",")
+        );
+        let board = deserialize_board(&text).expect("board");
+        let texts: Vec<&str> = board.widgets[0]
+            .config
+            .todos
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(texts, ["real"], "real to-do crowded out by spoof junk");
+    }
+}

@@ -753,3 +753,58 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn disk(id: &str, gib: u64) -> PoolDisk {
+        PoolDisk {
+            id: id.into(),
+            bytes: gib << 30,
+            health: DiskHealth::Healthy,
+        }
+    }
+
+    #[test]
+    fn proof17_empty_pool_health_and_resiliency_floor_and_zero_space() {
+        // No disks is not a healthy pool.
+        assert_ne!(
+            StoragePool::default().health(),
+            DiskHealth::Healthy,
+            "empty pool reported healthy"
+        );
+        // Removing disks must not drop a mirror space below
+        // its resiliency minimum: 3 -> 2 is fine, 2 -> 1 is not.
+        let mut pool = StoragePool::default();
+        for id in ["a", "b", "c"] {
+            pool.add_disk(disk(id, 100)).unwrap();
+        }
+        pool.add_space(Space {
+            name: "Data".into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 10 << 30,
+            thin: false,
+        })
+        .unwrap();
+        pool.remove_disk("c").unwrap();
+        assert!(
+            pool.remove_disk("b").is_err(),
+            "mirror left below its minimum disk count"
+        );
+        // A zero-byte space is not a space.
+        let mut pool = StoragePool::default();
+        pool.add_disk(disk("a", 100)).unwrap();
+        assert!(
+            pool.add_space(Space {
+                name: "Empty".into(),
+                resiliency: Resiliency::Simple,
+                provisioned_bytes: 0,
+                thin: false,
+            })
+            .is_err(),
+            "zero-byte space accepted"
+        );
+    }
+}

@@ -541,3 +541,37 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_forged_brightness_never_announced_or_enforced_raw() {
+        let mut state = QuickState::default();
+        state.brightness = 255;
+        let probe = Probe {
+            brightness_pct: Some(30),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::EnforceModel);
+        for entry in &out.report.entries {
+            assert!(
+                !entry.label().contains("255"),
+                "impossible percent announced: {}",
+                entry.label()
+            );
+        }
+        for change in &out.changes_to_confirm {
+            assert!(
+                !matches!(change, Change::Slider(_, v) if *v > 100),
+                "impossible percent enforced: {change:?}"
+            );
+            assert!(
+                !change.describe().contains("255"),
+                "impossible percent described: {}",
+                change.describe()
+            );
+        }
+    }
+}

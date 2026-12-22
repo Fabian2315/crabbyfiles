@@ -148,3 +148,18 @@ mod proof11_tests {
         assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::parse_offset_hhmm;
+
+    #[test]
+    fn proof17_offset_negative_beyond_twelve_hours_refused() {
+        // Real-world offsets run -12:00..=+14:00; the cap is
+        // sign-aware, not a symmetric 14 hours.
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1400"), None);
+        assert_eq!(parse_offset_hhmm("-1230"), None);
+    }
+}

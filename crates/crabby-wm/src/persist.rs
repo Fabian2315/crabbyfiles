@@ -1350,3 +1350,73 @@ mod proof15_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn proof17_blank_mru_z_and_hidden_focus_not_clean() {
+        let wm = demo_wm();
+        let text = serialize_wm(&wm);
+        // Blanking the mru/z lists while windows exist is
+        // damage the restore repairs by re-appending every
+        // window; it must not report a clean restore.
+        let blanked: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("mru\t") {
+                    "mru\t".to_string()
+                } else if l.starts_with("z\t") {
+                    "z\t".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let (_back, report) = deserialize_wm(&blanked);
+        assert!(
+            !report.is_clean(),
+            "blanked mru/z restored clean: {report:?}"
+        );
+        // Focus persisted onto a hidden-workspace window is a
+        // repair, and restored focus must rest somewhere
+        // visible (or nowhere), never on the hidden window.
+        let discord = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Discord")
+            .expect("demo Discord window")
+            .id;
+        assert!(
+            !wm.is_visible(wm.window(discord).unwrap()),
+            "fixture: Discord should start hidden"
+        );
+        let refocused: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("focused\t") {
+                    format!("focused\t{discord}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let (back, report) = deserialize_wm(&refocused);
+        assert!(
+            !report.is_clean(),
+            "hidden-workspace focus restored clean: {report:?}"
+        );
+        if let Some(id) = back.focused {
+            assert!(
+                back.window(id).is_some_and(|w| back.is_visible(w)),
+                "restored focus on hidden window {id}"
+            );
+        }
+    }
+}

@@ -1882,3 +1882,31 @@ mod proof16_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_plan_text_never_prints_impossible_percents() {
+        let mut s = QuickState::default();
+        s.brightness = 255;
+        s.volume = 200;
+        s.muted = false;
+        for change in [
+            Change::Slider(Slider::Brightness, 30),
+            Change::Slider(Slider::Volume, 30),
+            Change::Muted(true),
+        ] {
+            let plan = s.plan(change).expect("plan");
+            let text = format!(
+                "{} {} {:?} {} {}",
+                plan.title, plan.summary, plan.steps, plan.command, plan.reversible
+            );
+            assert!(
+                !text.contains("255") && !text.contains("200"),
+                "impossible percent in plan text: {text}"
+            );
+        }
+    }
+}

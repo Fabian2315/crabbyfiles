@@ -2147,3 +2147,30 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
+        );
+    }
+}

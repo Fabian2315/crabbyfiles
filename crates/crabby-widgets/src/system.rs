@@ -786,3 +786,19 @@ mod proof16_tests {
         assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_battery_capacity_over_100_refused() {
+        let full = parse_battery("BAT0", "Battery", "100", "Discharging")
+            .expect("100% battery refused");
+        assert_eq!(full.percent, 100);
+        assert!(
+            parse_battery("BAT0", "Battery", "101", "Discharging").is_none(),
+            "101% capacity accepted as a real battery"
+        );
+    }
+}

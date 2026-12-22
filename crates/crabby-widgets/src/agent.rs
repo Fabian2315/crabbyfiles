@@ -912,3 +912,52 @@ mod proof16_tests {
             .is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn proof17_add_todo_overlong_or_spoof_refused_not_applied() {
+        let mut api = AgentApi::new(
+            Board::starter(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let notes = api
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Notes)
+            .unwrap()
+            .id;
+        let before = api.board.get(notes).unwrap().config.todos.len();
+        // Overlong text: refused, not truncated-and-applied.
+        assert!(
+            api.add_todo(notes, &"x".repeat(500), true, NOW).is_err(),
+            "500-char to-do reported applied"
+        );
+        assert_eq!(
+            api.board.get(notes).unwrap().config.todos.len(),
+            before,
+            "overlong to-do changed the list"
+        );
+        // Spoof-bearing text: refused, not stripped-and-applied.
+        assert!(
+            api.add_todo(notes, "pay\u{202e}rent", true, NOW).is_err(),
+            "spoof to-do reported applied"
+        );
+        assert_eq!(
+            api.board.get(notes).unwrap().config.todos.len(),
+            before,
+            "spoof to-do changed the list"
+        );
+        // A normal to-do still applies.
+        assert_eq!(api.add_todo(notes, "pay rent", true, NOW).unwrap(), before + 1);
+    }
+}

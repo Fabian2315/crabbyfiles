@@ -1203,3 +1203,31 @@ mod proof16_tests {
         assert_eq!(sanitise_title("A\u{17b4}B\u{fff9}C\u{e0100}D"), "ABCD");
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_of_spoof_titled_widget_sanitises_copy() {
+        let mut board = Board::starter();
+        let original = board.widgets[0].id;
+        board.widgets[0].config.title = "Evil\u{202e}Title".into();
+        let copy_id = board.duplicate(original).expect("duplicate");
+        let copy = board.get(copy_id).expect("copy present");
+        assert!(
+            !copy.config.title.contains('\u{202e}'),
+            "spoof char copied into duplicate title: {:?}",
+            copy.config.title
+        );
+        assert_eq!(copy.config.title, "EvilTitle copy");
+        // With the forged original gone, the copy alone must
+        // leave a board that validates.
+        board.remove(original).expect("remove original");
+        assert!(
+            board.validate().is_ok(),
+            "board with sanitised copy does not validate: {:?}",
+            board.validate()
+        );
+    }
+}

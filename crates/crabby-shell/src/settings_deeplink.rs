@@ -572,3 +572,30 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_cross_category_native_rows_refused() {
+        // Positive control: notifications is hosted under Sound
+        // in the registry, so its native row resolves there.
+        let ok = parse_settings_deeplink("settings://sound/notifications.dnd")
+            .expect("hosted native row must parse");
+        assert_eq!(ok.category, Category::Sound);
+        // Native rows naming a module hosted in another
+        // category must not land on the wrong page (the ext.*
+        // form already refuses this; the bare form must too).
+        for link in [
+            "crabby-settings://display/notifications.dnd",
+            "settings://notifications/display.brightness",
+        ] {
+            assert!(
+                parse_settings_deeplink(link).is_err(),
+                "{link} accepted: {:?}",
+                parse_settings_deeplink(link)
+            );
+        }
+    }
+}

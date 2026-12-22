@@ -617,3 +617,54 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: file.trim_end_matches(".icc").into(),
+            class,
+        }
+    }
+
+    #[test]
+    fn proof17_duplicate_intent_assign_first_wins_and_remove_case_insensitive() {
+        // Duplicate color.intent / color.assign lines: first
+        // wins and later copies are counted, instead of the
+        // second line silently re-pointing the device/intent.
+        let (s, skipped) = ColorSettings::from_text(
+            "color.profile.sRGB.icc=display:sRGB\n\
+             color.profile.Adobe.icc=display:Adobe\n\
+             color.intent=perceptual\n\
+             color.intent=saturation\n\
+             color.assign.Monitor 1=display:sRGB.icc\n\
+             color.assign.Monitor 1=display:Adobe.icc\n",
+        )
+        .unwrap();
+        assert_eq!(s.intent, RenderingIntent::Perceptual, "duplicate intent last-won");
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            Some("sRGB.icc"),
+            "duplicate assign last-won"
+        );
+        assert!(skipped >= 1, "duplicates not counted: {skipped}");
+        // Install already treats file names case-insensitively;
+        // remove must find the same profile under another case
+        // (and clear assignments pointing at it).
+        let mut s = ColorSettings::default();
+        s.install(profile("sRGB.icc", DeviceClass::Display)).unwrap();
+        s.assign("Monitor 1", DeviceClass::Display, "sRGB.icc").unwrap();
+        s.remove("SRGB.ICC")
+            .expect("remove missed installed profile on case");
+        assert!(s.profiles.is_empty(), "profile not removed");
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "assignment survived profile removal"
+        );
+    }
+}

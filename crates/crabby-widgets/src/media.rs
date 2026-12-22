@@ -2432,3 +2432,47 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    fn session(bus_name: &str) -> MediaSession {
+        MediaSession {
+            title: "Song".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Playing,
+            position_secs: None,
+            duration_secs: None,
+            source: "good (MPRIS)".into(),
+            bus_name: bus_name.into(),
+            track_id: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: false,
+            can_go_previous: false,
+            can_seek: false,
+            can_control: true,
+        }
+    }
+
+    #[test]
+    fn proof17_invalid_sessions_do_not_crowd_out_valid_player() {
+        let good = session("org.mpris.MediaPlayer2.good");
+        assert_eq!(
+            select_session(vec![good.clone()]).map(|s| s.bus_name),
+            Some("org.mpris.MediaPlayer2.good".to_string()),
+            "valid session alone not picked"
+        );
+        // 64 invalid sessions fill the scan window before the
+        // one valid Playing session at position 65.
+        let mut sessions: Vec<MediaSession> = (0..64)
+            .map(|i| session(&format!("org.mpris.MediaPlayer2.bad name{i}")))
+            .collect();
+        sessions.push(good);
+        let picked = select_session(sessions).expect("valid player crowded out");
+        assert_eq!(picked.bus_name, "org.mpris.MediaPlayer2.good");
+        assert_eq!(picked.state, PlaybackState::Playing);
+    }
+}

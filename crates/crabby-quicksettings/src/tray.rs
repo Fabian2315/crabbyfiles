@@ -1252,3 +1252,88 @@ mod proof16_tests {
         assert!(!it.matches_query(&long), "truncated query prefix-matched");
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    fn item(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: Vec::new(),
+            menu_items: Vec::new(),
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn proof17_menu_junk_does_not_crowd_out_quit() {
+        // 128 empty/duplicate entries before a valid Quit at
+        // position 129: filtering must happen before the cap
+        // scan window closes, not after it.
+        let mut entries: Vec<TrayMenuEntry> = (0..64)
+            .map(|i| TrayMenuEntry {
+                id: i + 1,
+                label: String::new(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            })
+            .collect();
+        entries.extend((0..64).map(|_| TrayMenuEntry {
+            id: 1000,
+            label: "Same".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }));
+        entries.push(TrayMenuEntry {
+            id: 2000,
+            label: "Quit".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        });
+        let mut it = item(":1.17");
+        it.menu_entries = entries;
+        let mut r = TrayRegistry::new();
+        r.register(it);
+        let stored = r.get(":1.17", "/StatusNotifierItem").unwrap();
+        assert!(
+            stored.menu_items.iter().any(|m| m == "Quit"),
+            "Quit crowded out of menu_items: {:?}",
+            stored.menu_items
+        );
+        assert!(
+            stored.menu_entries.iter().any(|e| e.label == "Quit"),
+            "Quit crowded out of menu_entries: {:?}",
+            stored.menu_entries
+        );
+
+        // Same crowd-out on the label-only menu_items path.
+        let mut it = item(":1.18");
+        it.menu_path = String::new();
+        it.menu_items = (0..128).map(|_| "\u{200b}".to_string()).collect();
+        it.menu_items.push("Quit".into());
+        let mut r = TrayRegistry::new();
+        r.register(it);
+        let stored = r.get(":1.18", "/StatusNotifierItem").unwrap();
+        assert!(
+            stored.menu_items.iter().any(|m| m == "Quit"),
+            "Quit crowded out of label-only menu: {:?}",
+            stored.menu_items
+        );
+    }
+}

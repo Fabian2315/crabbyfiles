@@ -2179,3 +2179,80 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_focus_hidden_workspace_window_refused() {
+        // Discord sits on a workspace its monitor is not
+        // showing; focusing it would put keyboard focus on an
+        // invisible window. Focus must refuse and leave the
+        // current focus untouched.
+        let mut wm = demo_wm();
+        let discord = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Discord")
+            .expect("demo Discord window")
+            .id;
+        assert!(
+            !wm.is_visible(wm.window(discord).unwrap()),
+            "fixture: Discord should start hidden"
+        );
+        let before = wm.focused;
+        assert!(!wm.focus(discord), "hidden-workspace window focused");
+        assert_eq!(wm.focused, before, "focus moved to hidden window");
+    }
+
+    #[test]
+    fn proof17_upsert_external_window_hostile_refused() {
+        fn ext(workspace: u64, monitor: u64) -> ExternalWindow {
+            ExternalWindow {
+                id: 4242,
+                title: "Host window".into(),
+                app: "host".into(),
+                workspace,
+                monitor,
+                rect: None,
+                sticky: false,
+                urgent: false,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+            }
+        }
+        // Positive control: a well-formed external window lands.
+        let mut wm = Wm::new();
+        let (ws, mon) = (wm.workspaces[0].id, wm.primary_monitor().unwrap().id);
+        wm.upsert_external_window(ext(ws, mon));
+        assert!(wm.window(4242).is_some(), "valid external window refused");
+        // Hostile records are refused whole: the model must
+        // not gain a window it cannot place or identify.
+        for case in 0..5 {
+            let mut wm = Wm::new();
+            let (ws, mon) = (wm.workspaces[0].id, wm.primary_monitor().unwrap().id);
+            let mut e = ext(ws, mon);
+            match case {
+                0 => e.id = 0,
+                1 => e.workspace = 999,
+                2 => e.monitor = 999,
+                3 => {
+                    e.minimized = true;
+                    e.maximized = true;
+                    e.fullscreen = true;
+                }
+                _ => e.id = ws,
+            }
+            let id = e.id;
+            wm.upsert_external_window(e);
+            assert!(
+                wm.windows.is_empty() && wm.window(id).is_none(),
+                "hostile external window case {case} added: {:?}",
+                wm.windows.iter().map(|w| w.id).collect::<Vec<_>>()
+            );
+        }
+    }
+}

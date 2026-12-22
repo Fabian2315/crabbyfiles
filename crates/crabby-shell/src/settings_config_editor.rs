@@ -581,3 +581,34 @@ mod integrity_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_reserved_wrapper_key_and_duplicate_wrapper_first_wins() {
+        // `config_editor.show_protected` is the settings wrapper's
+        // own serialized key; storing it in the tree as well
+        // makes export/import ambiguous (two owners, one line).
+        let mut tree = ConfigTree::default();
+        assert!(
+            tree.set(
+                "config_editor.show_protected",
+                ConfigValue::Str("shadow".into())
+            )
+            .is_err(),
+            "reserved wrapper key accepted into tree: {:?}",
+            tree.get("config_editor.show_protected")
+        );
+        // Duplicate wrapper lines: first wins, later copy is
+        // counted skipped instead of silently flipping the pref.
+        let (s, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\n\
+             config_editor.show_protected=true\n",
+        )
+        .unwrap();
+        assert!(!s.show_protected, "duplicate wrapper line last-won");
+        assert!(skipped >= 1, "duplicate wrapper not counted: {skipped}");
+    }
+}

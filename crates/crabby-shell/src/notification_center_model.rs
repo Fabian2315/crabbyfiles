@@ -892,3 +892,29 @@ mod proof10_tests {
         assert_eq!(SnoozeStore::deserialize(&text).wake_at(7), Some(100));
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn notif(id: u64, app: &str, title: &str, urgency: Urgency, at: i64) -> Notification {
+        Notification::new(id, app, title, "body", urgency, at)
+    }
+
+    #[test]
+    fn proof17_spoof_only_title_toast_is_dropped() {
+        // A title made only of bidi/zero-width spoof codepoints
+        // renders as a blank banner; it must be dropped, not
+        // shown (and not queued for later either).
+        let mut queue = ToastQueue::new();
+        let n = notif(1, "Mail", "\u{202e}\u{200b}", Urgency::Normal, 0);
+        assert_eq!(
+            queue.offer(&n, 100),
+            ToastDecision::Dropped,
+            "spoof-only title was not dropped"
+        );
+        assert!(queue.visible().is_empty(), "blank toast visible");
+        assert_eq!(queue.queued_len(), 0, "blank toast queued");
+    }
+}

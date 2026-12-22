@@ -899,3 +899,44 @@ mod proof14_tests {
         assert!(skipped >= 3, "duplicates not counted: {skipped}");
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_folder_view_first_wins_and_validate_refuses_dupes() {
+        // Duplicate persisted folder_view lines for one path:
+        // first wins and the later copy is counted, instead of
+        // remember() silently overwriting the earlier view.
+        let (s, skipped) = ExplorerSettings::from_text(
+            "explorer.folder_view=/docs:details:name:true\n\
+             explorer.folder_view=/docs:icons:size:false\n",
+        )
+        .unwrap();
+        let entry = s.folder_views.recall("/docs").expect("folder view kept");
+        assert_eq!(entry.view_mode, FolderViewMode::Details, "duplicate last-won");
+        assert!(entry.ascending, "duplicate last-won");
+        assert!(skipped >= 1, "duplicate folder_view not counted: {skipped}");
+        // Forged pub-field memory with duplicate paths is not
+        // a valid memory (recall would serve the first while
+        // serialization emits both).
+        let forged = FolderViewMemory {
+            entries: vec![
+                FolderViewEntry {
+                    path: "/docs".into(),
+                    view_mode: FolderViewMode::Details,
+                    sort_key: SortKey::Name,
+                    ascending: true,
+                },
+                FolderViewEntry {
+                    path: "/docs".into(),
+                    view_mode: FolderViewMode::Icons,
+                    sort_key: SortKey::Size,
+                    ascending: false,
+                },
+            ],
+        };
+        assert!(forged.validate().is_err(), "duplicate entries validated");
+    }
+}

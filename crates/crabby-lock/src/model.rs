@@ -3105,3 +3105,63 @@ mod proof16_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
+        );
+    }
+
+    #[test]
+    fn proof17_idle_label_matches_sanitized_policy() {
+        // 481 minutes is outside the sanitised 1..=480 range;
+        // the label must describe the policy that will
+        // actually be enforced (480 = 8 hours), not the
+        // forged raw value.
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(481),
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(policy.idle_label(), policy.sanitized().idle_label());
+        assert_eq!(policy.idle_label(), "8 hours");
+    }
+
+    #[test]
+    fn proof17_sensitivity_unicode_minus_and_ligature() {
+        // A digit code grouped by U+2212 MINUS SIGN reads
+        // exactly like a hyphen-grouped code on screen.
+        let left: String = ['4', '8', '2'].into_iter().collect();
+        let right: String = ['9', '1', '7'].into_iter().collect();
+        let body = format!("{left}{}{right}", char::from_u32(0x2212).unwrap());
+        assert!(
+            notification_is_sensitive("Chat", "hi", &body, ""),
+            "unicode-minus digit code not sensitive: {body:?}"
+        );
+        // The fi ligature spells the keyword visually.
+        let title = format!("ver{}cation", char::from_u32(0xfb01).unwrap());
+        assert!(
+            notification_is_sensitive("Chat", &title, "hello", ""),
+            "ligature keyword spelling not sensitive: {title:?}"
+        );
+    }
+}

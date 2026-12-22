@@ -2844,3 +2844,47 @@ mod proof5_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn proof17_args_refuse_inline_flag_values_and_noncanonical_numbers() {
+        // Canonical forms stay accepted.
+        for good in [
+            vec!["--render=x.png"],
+            vec!["--offset-min=60"],
+            vec!["--offset-min=-60"],
+            vec!["--offset-min=0"],
+            vec!["--now=1"],
+            vec!["--state=locked"],
+        ] {
+            assert!(p(&good).is_ok(), "canonical {good:?} refused");
+        }
+        // Inline values get the same strictness as separate
+        // ones: a flag-shaped render path is a missing
+        // value, numbers are canonical decimal (no sign
+        // padding, leading zeros or negative zero), and
+        // state names are the documented lowercase forms.
+        let mut accepted = Vec::new();
+        for bad in [
+            vec!["--render=--demo"],
+            vec!["--offset-min=+60"],
+            vec!["--offset-min=060"],
+            vec!["--offset-min=-0"],
+            vec!["--now=0001"],
+            vec!["--state=LOCKED"],
+        ] {
+            if p(&bad).is_ok() {
+                accepted.push(bad);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "non-canonical args accepted: {accepted:?}"
+        );
+    }
+}

@@ -838,3 +838,38 @@ mod proof14_tests {
         assert!(skipped >= 3, "duplicates not counted: {skipped}");
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_profile_lookup_case_insensitive_and_empty_mic_not_calibrated() {
+        // Profile names are unique case-insensitively, so
+        // lookup/selection must be too, storing the canonical
+        // spelling of the profile that actually exists.
+        let mut sam = SpeechProfile::new("Sam", "en-US").unwrap();
+        sam.microphone_name = Some("Desk Mic".into());
+        sam.calibration = CalibrationState::Calibrated;
+        let mut s = SpeechSettings::default();
+        s.add_profile(sam).unwrap();
+        assert!(s.profile("sam").is_some(), "profile lookup missed on case");
+        s.set_active_profile(Some("SAM"))
+            .expect("set_active_profile missed on case");
+        assert_eq!(
+            s.active_profile.as_deref(),
+            Some("Sam"),
+            "active profile not stored canonically"
+        );
+        // Forged pub-field state: an empty microphone name is
+        // not a calibrated microphone, however calibration is
+        // labelled.
+        let mut forged = SpeechProfile::new("Jo", "en-US").unwrap();
+        forged.microphone_name = Some(String::new());
+        forged.calibration = CalibrationState::Calibrated;
+        assert!(
+            !forged.has_calibrated_microphone(),
+            "empty microphone counted as calibrated"
+        );
+    }
+}

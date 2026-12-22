@@ -1215,3 +1215,65 @@ mod proof16_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof17_ics_duration_ended_duplicate_or_with_dtend_not_upcoming() {
+        // Still running via DURATION: stays upcoming.
+        let running = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Live\n\
+            DTSTART:20261215T220000Z\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(running, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "running event lost: {out:?}");
+        // Started 35 min ago (inside the in-progress grace)
+        // but its DURATION already elapsed: not upcoming.
+        let ended = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Done\n\
+            DTSTART:20261215T213000Z\nDURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ended, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "duration-ended upcoming: {out:?}");
+        // Duplicate DURATION is conflicting evidence: drop.
+        let dup = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Dup\n\
+            DTSTART:20261220T120000Z\nDURATION:PT1H\nDURATION:PT2H\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "duplicate DURATION upcoming: {out:?}");
+        // DTEND and DURATION together are conflicting: drop.
+        let both = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Both\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T130000Z\nDURATION:PT1H\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(both, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "DTEND+DURATION upcoming: {out:?}");
+    }
+
+    #[test]
+    fn proof17_ics_duplicate_uid_never_double_or_resurrected() {
+        // A cancelled and a live event sharing one UID: the
+        // cancellation must not be resurrected by its twin.
+        let cancelled_twin = "BEGIN:VCALENDAR\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Gone\n\
+            DTSTART:20261220T120000Z\nSTATUS:CANCELLED\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Gone\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(cancelled_twin, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.is_empty(),
+            "cancelled UID resurrected by live twin: {out:?}"
+        );
+        // Two live events sharing one UID are one event, not
+        // two upcoming entries.
+        let live_twins = "BEGIN:VCALENDAR\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Meet\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Meet\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(live_twins, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.len() <= 1,
+            "duplicate UID listed twice: {out:?}"
+        );
+    }
+}

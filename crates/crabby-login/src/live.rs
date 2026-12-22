@@ -1512,3 +1512,53 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_resolve_program_refuses_assignment_shaped_name() {
+        // parse_exec_argv refuses `=` in the program slot
+        // (assignment-shaped, env-style); resolving directly
+        // must not resurrect such a name just because an
+        // executable file with that name exists.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof17-eq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("foo=bar");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let relative = resolve_program_in(&["foo=bar".to_string()], &[&dir]);
+        let absolute = resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            relative.is_err() && absolute.is_err(),
+            "assignment-shaped program resolved: relative={relative:?} absolute={absolute:?}"
+        );
+    }
+
+    #[test]
+    fn proof17_parse_exec_refuses_quoted_field_code() {
+        // Positive control: an explicitly quoted empty
+        // argument is a real argv entry, preserved in place.
+        assert_eq!(
+            parse_exec_argv("prog \"\" x").unwrap(),
+            vec!["prog".to_string(), String::new(), "x".to_string()],
+            "quoted empty arg not preserved"
+        );
+        // A quoted field code is not a quoted empty arg:
+        // stripping it must not manufacture an empty argv
+        // entry the session file never wrote.
+        assert!(
+            parse_exec_argv("prog \"%f\" x").is_err(),
+            "quoted field code repaired into empty arg: {:?}",
+            parse_exec_argv("prog \"%f\" x")
+        );
+    }
+}
