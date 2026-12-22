@@ -25,11 +25,14 @@
 //!   text chunks (CRC-validated walk, writes as uncompressed
 //!   `iTXt`), and JPEG `COM` comment editing plus privacy
 //!   stripping of EXIF/XMP (`APP1`), Photoshop (`APP13`) and ICC
-//!   (`APP2`) segments. Rewrites are atomic (temp file in the same
-//!   folder + rename), preserve permissions, and can preserve the
-//!   modification time. Unsupported shapes (ID3v2.2, ID3 extended
-//!   header/footer/unsynchronisation, corrupt PNG CRCs, PDF info
-//!   dictionaries) are refused with a typed error, never guessed.
+//!   (`APP2`) segments, and PDF document-information dictionaries
+//!   (incremental-update append: original bytes are never touched,
+//!   unknown info keys preserved, encrypted/signed PDFs refused).
+//!   Rewrites are atomic (temp file in the same folder + rename),
+//!   preserve permissions, and can preserve the modification time.
+//!   Unsupported shapes (ID3v2.2, ID3 extended
+//!   header/footer/unsynchronisation, corrupt PNG CRCs) are
+//!   refused with a typed error, never guessed.
 //!
 //! Pure `std`, no new dependencies, no telemetry.
 
@@ -936,6 +939,8 @@ pub enum TagFormat {
     Jpeg,
     /// Bare MP3 frame stream with no tag yet (a tag can be created).
     Mp3NoTag,
+    /// PDF document-information dictionary (incremental update).
+    Pdf,
 }
 
 impl TagFormat {
@@ -946,6 +951,7 @@ impl TagFormat {
             TagFormat::Png => "PNG text chunks",
             TagFormat::Jpeg => "JPEG segments",
             TagFormat::Mp3NoTag => "MP3 (no tag yet)",
+            TagFormat::Pdf => "PDF info dictionary",
         }
     }
 }
@@ -1102,6 +1108,8 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         Some(TagFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8]) {
         Some(TagFormat::Jpeg)
+    } else if data.starts_with(b"%PDF-") {
+        Some(TagFormat::Pdf)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -1904,6 +1912,1062 @@ fn read_jpeg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     })
 }
 
+// --- PDF info dictionary ---------------------------------------------------
+//
+// The document-information dictionary (Title/Author/Subject/
+// Keywords/Creator/Producer/dates) edited the way PDF requires:
+// an incremental update appended to the file. Original bytes are
+// never modified, so content streams, signatures over earlier
+// revisions, and xref offsets stay valid; a new revision of the
+// info object (and of the catalog, when stripping XMP) plus a
+// classic xref section and trailer chained via /Prev are appended.
+// Unknown info keys are preserved as parsed values (strings
+// byte-exact via hex serialization). Encrypted PDFs (info strings
+// are encrypted) and signed PDFs (an appended revision would
+// silently change a signed document) are refused, never guessed.
+
+#[derive(Debug, Clone, PartialEq)]
+enum PdfValue {
+    Name(String),
+    /// Number token kept verbatim (integers and reals).
+    Number(String),
+    Str(Vec<u8>),
+    Array(Vec<PdfValue>),
+    Dict(Vec<(String, PdfValue)>),
+    Ref(u32, u32),
+    Bool(bool),
+    Null,
+    Keyword(String),
+}
+
+impl PdfValue {
+    fn as_ref(&self) -> Option<(u32, u32)> {
+        match self {
+            PdfValue::Ref(n, g) => Some((*n, *g)),
+            _ => None,
+        }
+    }
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            PdfValue::Number(tok) => tok.parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+fn pdf_dict_get<'a>(dict: &'a [(String, PdfValue)], key: &str) -> Option<&'a PdfValue> {
+    // Last occurrence wins, as in PDF readers.
+    dict.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+struct PdfParser<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+const PDF_MAX_DEPTH: usize = 32;
+const PDF_MAX_ENTRIES: usize = 4096;
+
+fn pdf_invalid(msg: &str) -> PropertiesError {
+    PropertiesError::Invalid(format!("malformed PDF: {msg}"))
+}
+
+impl<'a> PdfParser<'a> {
+    fn new(data: &'a [u8], pos: usize) -> PdfParser<'a> {
+        PdfParser { data, pos }
+    }
+
+    fn skip_ws_comments(&mut self) {
+        loop {
+            while self.pos < self.data.len()
+                && matches!(self.data[self.pos], 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+            {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() && self.data[self.pos] == b'%' {
+                while self.pos < self.data.len() && !matches!(self.data[self.pos], b'\n' | b'\r') {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek_token(&mut self) -> &'a [u8] {
+        let save = self.pos;
+        self.skip_ws_comments();
+        let start = self.pos;
+        let mut end = start;
+        while end < self.data.len()
+            && !matches!(
+                self.data[end],
+                0 | b'\t'
+                    | b'\n'
+                    | 0x0C
+                    | b'\r'
+                    | b' '
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+            )
+        {
+            end += 1;
+        }
+        self.pos = save;
+        &self.data[start..end]
+    }
+
+    fn parse_value(&mut self, depth: usize) -> PropertiesResult<PdfValue> {
+        if depth > PDF_MAX_DEPTH {
+            return Err(pdf_invalid("object nesting too deep"));
+        }
+        self.skip_ws_comments();
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| pdf_invalid("unexpected end of file"))?;
+        match byte {
+            b'<' if self.data.get(self.pos + 1) == Some(&b'<') => {
+                self.pos += 2;
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_ws_comments();
+                    if self.data[self.pos..].starts_with(b">>") {
+                        self.pos += 2;
+                        break;
+                    }
+                    if entries.len() >= PDF_MAX_ENTRIES {
+                        return Err(pdf_invalid("dictionary too large"));
+                    }
+                    let key = match self.parse_value(depth + 1)? {
+                        PdfValue::Name(name) => name,
+                        _ => return Err(pdf_invalid("dictionary key is not a name")),
+                    };
+                    let value = self.parse_value(depth + 1)?;
+                    entries.push((key, value));
+                }
+                Ok(PdfValue::Dict(entries))
+            }
+            b'<' => {
+                // Hex string; odd nibble count pads a trailing 0.
+                self.pos += 1;
+                let mut nibbles: Vec<u8> = Vec::new();
+                loop {
+                    let c = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| pdf_invalid("unterminated hex string"))?;
+                    self.pos += 1;
+                    if c == b'>' {
+                        break;
+                    }
+                    if c.is_ascii_whitespace() {
+                        continue;
+                    }
+                    let v = (c as char)
+                        .to_digit(16)
+                        .ok_or_else(|| pdf_invalid("bad hex string digit"))?
+                        as u8;
+                    nibbles.push(v);
+                    if nibbles.len() > 2 * 1024 * 1024 {
+                        return Err(pdf_invalid("hex string too large"));
+                    }
+                }
+                if nibbles.len() % 2 == 1 {
+                    nibbles.push(0);
+                }
+                Ok(PdfValue::Str(
+                    nibbles
+                        .chunks_exact(2)
+                        .map(|p| (p[0] << 4) | p[1])
+                        .collect(),
+                ))
+            }
+            b'(' => Ok(PdfValue::Str(self.parse_literal_string()?)),
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_comments();
+                    if self.data.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if items.len() >= PDF_MAX_ENTRIES {
+                        return Err(pdf_invalid("array too large"));
+                    }
+                    items.push(self.parse_value(depth + 1)?);
+                }
+                Ok(PdfValue::Array(items))
+            }
+            b'/' => {
+                self.pos += 1;
+                let mut name = Vec::new();
+                while let Some(&c) = self.data.get(self.pos) {
+                    if matches!(
+                        c,
+                        0 | b'\t'
+                            | b'\n'
+                            | 0x0C
+                            | b'\r'
+                            | b' '
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'/'
+                            | b'%'
+                    ) {
+                        break;
+                    }
+                    if c == b'#' {
+                        let hex = self
+                            .data
+                            .get(self.pos + 1..self.pos + 3)
+                            .ok_or_else(|| pdf_invalid("truncated name escape"))?;
+                        let text =
+                            std::str::from_utf8(hex).map_err(|_| pdf_invalid("bad name escape"))?;
+                        let v = u8::from_str_radix(text, 16)
+                            .map_err(|_| pdf_invalid("bad name escape"))?;
+                        name.push(v);
+                        self.pos += 3;
+                    } else {
+                        name.push(c);
+                        self.pos += 1;
+                    }
+                    if name.len() > 1024 {
+                        return Err(pdf_invalid("name too long"));
+                    }
+                }
+                Ok(PdfValue::Name(String::from_utf8_lossy(&name).into_owned()))
+            }
+            _ => {
+                // Bare token: number, boolean, null, keyword, or the
+                // start of an indirect reference `n g R`.
+                let start = self.pos;
+                while let Some(&c) = self.data.get(self.pos) {
+                    if matches!(
+                        c,
+                        0 | b'\t'
+                            | b'\n'
+                            | 0x0C
+                            | b'\r'
+                            | b' '
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'/'
+                            | b'%'
+                    ) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if start == self.pos {
+                    return Err(pdf_invalid("unexpected delimiter"));
+                }
+                let token = String::from_utf8_lossy(&self.data[start..self.pos]).into_owned();
+                match token.as_str() {
+                    "true" => return Ok(PdfValue::Bool(true)),
+                    "false" => return Ok(PdfValue::Bool(false)),
+                    "null" => return Ok(PdfValue::Null),
+                    _ => {}
+                }
+                let is_number = {
+                    let t = token.strip_prefix(['+', '-']).unwrap_or(&token);
+                    !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        && t.bytes().any(|b| b.is_ascii_digit())
+                };
+                if !is_number {
+                    return Ok(PdfValue::Keyword(token));
+                }
+                // Indirect reference lookahead: `<int> <int> R`.
+                if let Ok(num) = token.parse::<u32>() {
+                    let save = self.pos;
+                    let gen_token = self.peek_token().to_vec();
+                    if let Ok(gen) = std::str::from_utf8(&gen_token).unwrap_or("").parse::<u32>() {
+                        let mut probe = PdfParser::new(self.data, self.pos);
+                        probe.skip_ws_comments();
+                        probe.pos += gen_token.len();
+                        if probe.peek_token() == b"R" {
+                            probe.skip_ws_comments();
+                            probe.pos += 1;
+                            self.pos = probe.pos;
+                            return Ok(PdfValue::Ref(num, gen));
+                        }
+                    }
+                    self.pos = save;
+                }
+                Ok(PdfValue::Number(token))
+            }
+        }
+    }
+
+    fn parse_literal_string(&mut self) -> PropertiesResult<Vec<u8>> {
+        // self.pos at '('.
+        self.pos += 1;
+        let mut out = Vec::new();
+        let mut depth = 1usize;
+        while self.pos < self.data.len() {
+            let c = self.data[self.pos];
+            self.pos += 1;
+            match c {
+                b'\\' => {
+                    let e = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| pdf_invalid("unterminated string escape"))?;
+                    self.pos += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'(' | b')' | b'\\' => out.push(e),
+                        b'\r' => {
+                            if self.data.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        b'\n' => {}
+                        b'0'..=b'7' => {
+                            let mut value = (e - b'0') as u32;
+                            for _ in 0..2 {
+                                match self.data.get(self.pos) {
+                                    Some(&d @ b'0'..=b'7') => {
+                                        value = value * 8 + (d - b'0') as u32;
+                                        self.pos += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            out.push((value & 0xFF) as u8);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(out);
+                    }
+                    out.push(c);
+                }
+                b'\r' => {
+                    // CR / CRLF inside a literal string normalize to LF.
+                    if self.data.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    out.push(b'\n');
+                }
+                _ => out.push(c),
+            }
+            if out.len() > 1024 * 1024 {
+                return Err(pdf_invalid("string too large"));
+            }
+        }
+        Err(pdf_invalid("unterminated literal string"))
+    }
+}
+
+fn pdf_write_value(out: &mut Vec<u8>, value: &PdfValue) {
+    match value {
+        PdfValue::Name(name) => {
+            out.push(b'/');
+            for &b in name.as_bytes() {
+                if matches!(
+                    b,
+                    0..=0x20
+                        | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'/'
+                        | b'%'
+                        | b'#'
+                ) {
+                    out.extend_from_slice(format!("#{b:02X}").as_bytes());
+                } else {
+                    out.push(b);
+                }
+            }
+        }
+        PdfValue::Number(tok) => out.extend_from_slice(tok.as_bytes()),
+        PdfValue::Str(bytes) => {
+            // Hex form: byte-exact for any preserved string.
+            out.push(b'<');
+            for b in bytes {
+                out.extend_from_slice(format!("{b:02X}").as_bytes());
+            }
+            out.push(b'>');
+        }
+        PdfValue::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                pdf_write_value(out, item);
+            }
+            out.push(b']');
+        }
+        PdfValue::Dict(entries) => {
+            out.extend_from_slice(b"<<");
+            for (key, val) in entries {
+                out.push(b' ');
+                pdf_write_value(out, &PdfValue::Name(key.clone()));
+                out.push(b' ');
+                pdf_write_value(out, val);
+            }
+            out.extend_from_slice(b" >>");
+        }
+        PdfValue::Ref(n, g) => out.extend_from_slice(format!("{n} {g} R").as_bytes()),
+        PdfValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        PdfValue::Null => out.extend_from_slice(b"null"),
+        PdfValue::Keyword(k) => out.extend_from_slice(k.as_bytes()),
+    }
+}
+
+/// PDF text string bytes -> String: UTF-16BE/LE with BOM, else
+/// PDFDocEncoding (Latin-1 above 0xA0, the standard 0x80..=0xA0
+/// specials below it).
+fn pdf_decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // PDFDocEncoding 0x80..=0xA0.
+    const SPECIALS: [char; 33] = [
+        '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{0192}',
+        '\u{2044}', '\u{2039}', '\u{203A}', '\u{2212}', '\u{2030}', '\u{201E}', '\u{201C}',
+        '\u{201D}', '\u{2018}', '\u{2019}', '\u{201A}', '\u{2122}', '\u{FB01}', '\u{FB02}',
+        '\u{0141}', '\u{0152}', '\u{0160}', '\u{0178}', '\u{017D}', '\u{0131}', '\u{0142}',
+        '\u{0153}', '\u{0161}', '\u{017E}', '\u{FFFD}', '\u{20AC}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80..=0xA0 => SPECIALS[(b - 0x80) as usize],
+            _ => b as char,
+        })
+        .collect()
+}
+
+/// String -> PDF text string bytes: PDFDocEncoding when every char
+/// fits it, UTF-16BE with BOM otherwise.
+fn pdf_encode_text(value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in value.chars() {
+        let code = c as u32;
+        if code < 0x80 || (0xA1..=0xFF).contains(&code) {
+            out.push(code as u8);
+        } else {
+            let mut utf16 = vec![0xFE, 0xFF];
+            for unit in value.encode_utf16() {
+                utf16.extend_from_slice(&unit.to_be_bytes());
+            }
+            return utf16;
+        }
+    }
+    out
+}
+
+struct PdfTrailer {
+    dict: Vec<(String, PdfValue)>,
+    /// Offset of the newest xref section (for /Prev chaining).
+    startxref: usize,
+    /// Classic-xref offsets by object number (newest section wins),
+    /// gathered along the /Prev chain when sections are tables.
+    xref_offsets: std::collections::BTreeMap<u32, usize>,
+}
+
+fn pdf_find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// Parse the newest trailer (classic xref table or xref stream)
+/// and validate the file tail. Refuses encrypted PDFs: their info
+/// strings are encrypted, so reading them as plain text would lie.
+fn pdf_parse_trailer(data: &[u8]) -> PropertiesResult<PdfTrailer> {
+    if !data.starts_with(b"%PDF-") {
+        return Err(pdf_invalid("missing %PDF- header"));
+    }
+    let eof = pdf_find_last(data, b"%%EOF").ok_or_else(|| pdf_invalid("missing %%EOF marker"))?;
+    if data[eof + 5..].iter().any(|b| !b.is_ascii_whitespace()) {
+        return Err(pdf_invalid("trailing data after %%EOF"));
+    }
+    let sx = pdf_find_last(&data[..eof], b"startxref")
+        .ok_or_else(|| pdf_invalid("missing startxref"))?;
+    let mut parser = PdfParser::new(data, sx + b"startxref".len());
+    let startxref = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<usize>()
+            .map_err(|_| pdf_invalid("bad startxref value"))?,
+        _ => return Err(pdf_invalid("bad startxref value")),
+    };
+    if startxref >= data.len() {
+        return Err(pdf_invalid("startxref past end of file"));
+    }
+    let mut offsets = std::collections::BTreeMap::new();
+    let dict = pdf_trailer_at(data, startxref, &mut offsets, 0)?;
+    if pdf_dict_get(&dict, "Encrypt").is_some() {
+        return Err(PropertiesError::Unsupported(
+            "encrypted PDF metadata (info strings are encrypted)".to_string(),
+        ));
+    }
+    if pdf_dict_get(&dict, "Root").is_none() {
+        return Err(pdf_invalid("trailer has no /Root"));
+    }
+    Ok(PdfTrailer {
+        dict,
+        startxref,
+        xref_offsets: offsets,
+    })
+}
+
+/// Trailer dict at one xref section; classic tables also record
+/// object offsets and follow /Prev for older sections (newest
+/// entries already recorded win).
+fn pdf_trailer_at(
+    data: &[u8],
+    offset: usize,
+    offsets: &mut std::collections::BTreeMap<u32, usize>,
+    depth: usize,
+) -> PropertiesResult<Vec<(String, PdfValue)>> {
+    if depth > 32 || offset >= data.len() {
+        return Err(pdf_invalid("xref chain too deep or out of range"));
+    }
+    let mut parser = PdfParser::new(data, offset);
+    parser.skip_ws_comments();
+    if data[parser.pos..].starts_with(b"xref") && !data[parser.pos + 4..].starts_with(b"stream") {
+        parser.pos += 4;
+        loop {
+            parser.skip_ws_comments();
+            if data[parser.pos..].starts_with(b"trailer") {
+                parser.pos += b"trailer".len();
+                break;
+            }
+            let first = match parser.parse_value(0)? {
+                PdfValue::Number(tok) => tok
+                    .parse::<u32>()
+                    .map_err(|_| pdf_invalid("bad xref subsection"))?,
+                _ => return Err(pdf_invalid("bad xref subsection")),
+            };
+            let count = match parser.parse_value(0)? {
+                PdfValue::Number(tok) => tok
+                    .parse::<u32>()
+                    .map_err(|_| pdf_invalid("bad xref subsection"))?,
+                _ => return Err(pdf_invalid("bad xref subsection")),
+            };
+            if count > 10_000_000 {
+                return Err(pdf_invalid("implausible xref subsection size"));
+            }
+            for i in 0..count {
+                let entry_offset = match parser.parse_value(0)? {
+                    PdfValue::Number(tok) => tok.parse::<usize>().unwrap_or(0),
+                    _ => return Err(pdf_invalid("bad xref entry")),
+                };
+                let _gen = parser.parse_value(0)?;
+                let kind = parser.parse_value(0)?;
+                if kind == PdfValue::Keyword("n".to_string()) && entry_offset > 0 {
+                    offsets.entry(first + i).or_insert(entry_offset);
+                }
+            }
+        }
+        let dict = match parser.parse_value(0)? {
+            PdfValue::Dict(entries) => entries,
+            _ => return Err(pdf_invalid("trailer is not a dictionary")),
+        };
+        if depth == 0 {
+            // Follow /Prev only to collect older object offsets;
+            // the newest trailer dict is authoritative. A broken
+            // older section does not block the newest revision.
+            let mut prev = pdf_dict_get(&dict, "Prev").and_then(PdfValue::as_int);
+            let mut hops = 0;
+            while let Some(p) = prev {
+                hops += 1;
+                if hops > 32 || p < 0 {
+                    break;
+                }
+                match pdf_trailer_at(data, p as usize, offsets, depth + 1) {
+                    Ok(older) => {
+                        prev = pdf_dict_get(&older, "Prev").and_then(PdfValue::as_int);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(dict)
+    } else {
+        // Xref stream: an indirect object whose dict is the trailer.
+        let (_num, _gen, dict) = pdf_parse_indirect_at(data, offset)?;
+        match pdf_dict_get(&dict, "Type") {
+            Some(PdfValue::Name(name)) if name == "XRef" => Ok(dict),
+            _ => Err(pdf_invalid(
+                "startxref points at neither xref table nor xref stream",
+            )),
+        }
+    }
+}
+
+/// Parse `n g obj <dict>` at a byte offset.
+fn pdf_parse_indirect_at(
+    data: &[u8],
+    offset: usize,
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>)> {
+    let mut parser = PdfParser::new(data, offset);
+    let num = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<u32>()
+            .map_err(|_| pdf_invalid("bad object number"))?,
+        _ => return Err(pdf_invalid("expected indirect object")),
+    };
+    let gen = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<u32>()
+            .map_err(|_| pdf_invalid("bad generation number"))?,
+        _ => return Err(pdf_invalid("expected indirect object")),
+    };
+    parser.skip_ws_comments();
+    if !data[parser.pos..].starts_with(b"obj") {
+        return Err(pdf_invalid("expected indirect object"));
+    }
+    parser.pos += 3;
+    match parser.parse_value(0)? {
+        PdfValue::Dict(entries) => Ok((num, gen, entries)),
+        _ => Err(pdf_invalid("indirect object is not a dictionary")),
+    }
+}
+
+/// Locate the newest plain (uncompressed) definition of an object
+/// dictionary. Trailer-referenced objects (info, catalog) may not
+/// live in object streams, so a plain definition must exist;
+/// classic-xref offsets are tried first, then a header scan
+/// (newest definition last in the file wins).
+fn pdf_find_object_dict(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    num: u32,
+    gen: u32,
+) -> Option<Vec<(String, PdfValue)>> {
+    if let Some(&offset) = trailer.xref_offsets.get(&num) {
+        if let Ok((n, _g, dict)) = pdf_parse_indirect_at(data, offset) {
+            if n == num {
+                return Some(dict);
+            }
+        }
+    }
+    let mut found = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        // Object headers start with a digit after whitespace/BOL.
+        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
+            if let Ok((n, g, dict)) = pdf_parse_indirect_at(data, i) {
+                if n == num && g == gen {
+                    found = Some(dict);
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Current info dictionary plus its object reference when indirect.
+fn pdf_info_dict(
+    data: &[u8],
+    trailer: &PdfTrailer,
+) -> PropertiesResult<(Vec<(String, PdfValue)>, Option<(u32, u32)>)> {
+    match pdf_dict_get(&trailer.dict, "Info") {
+        None => Ok((Vec::new(), None)),
+        Some(PdfValue::Dict(entries)) => Ok((entries.clone(), None)),
+        Some(value) => {
+            let (num, gen) = value
+                .as_ref()
+                .ok_or_else(|| pdf_invalid("/Info is not a reference or dictionary"))?;
+            let dict = pdf_find_object_dict(data, trailer, num, gen).ok_or_else(|| {
+                PropertiesError::Unsupported(format!(
+                    "PDF info object {num} {gen} is not a plain object (compressed or missing)"
+                ))
+            })?;
+            Ok((dict, Some((num, gen))))
+        }
+    }
+}
+
+fn pdf_field_key(field: TagField) -> Option<&'static str> {
+    match field {
+        TagField::Title => Some("Title"),
+        TagField::Artist => Some("Author"),
+        TagField::Comment => Some("Subject"),
+        TagField::Genre => Some("Keywords"),
+        TagField::Year => Some("CreationDate"),
+        // Album/Track/Composer have no info-dictionary equivalent.
+        TagField::Album | TagField::Track | TagField::Composer => None,
+    }
+}
+
+fn pdf_info_string(dict: &[(String, PdfValue)], key: &str) -> Option<String> {
+    match pdf_dict_get(dict, key) {
+        Some(PdfValue::Str(bytes)) => {
+            let text = pdf_decode_text(bytes).trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn read_pdf_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let trailer = pdf_parse_trailer(data)?;
+    let (info, _reference) = pdf_info_dict(data, &trailer)?;
+    let mut fields = Vec::new();
+    for field in [
+        TagField::Title,
+        TagField::Artist,
+        TagField::Year,
+        TagField::Genre,
+        TagField::Comment,
+    ] {
+        let key = pdf_field_key(field).expect("mapped field");
+        if let Some(value) = pdf_info_string(&info, key) {
+            let value = if field == TagField::Year {
+                // D:YYYYMMDDHHmmSS... -> the year the Details tab shows.
+                let digits: String = value
+                    .strip_prefix("D:")
+                    .unwrap_or(&value)
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if digits.len() >= 4 {
+                    digits[..4].to_string()
+                } else {
+                    continue;
+                }
+            } else {
+                value
+            };
+            fields.push((field, value));
+        }
+    }
+    Ok(TagSet {
+        format: TagFormat::Pdf,
+        fields,
+    })
+}
+
+fn pdf_now_date() -> String {
+    let unix = crate::entry::now_unix();
+    let date = format_date_utc(unix).replace('-', "");
+    let secs = unix.rem_euclid(86_400);
+    format!(
+        "D:{date}{:02}{:02}{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Year edit -> /CreationDate value, preserving the existing
+/// month/day/time when the edit names only a year.
+fn pdf_creation_date(value: &str, existing: Option<&str>) -> PropertiesResult<String> {
+    let parts: Vec<&str> = value.split('-').collect();
+    let year: u32 = parts[0]
+        .parse()
+        .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+    let (mut month, mut day) = (1u32, 1u32);
+    let mut tail = "000000Z".to_string();
+    if let Some(existing) = existing {
+        let digits: String = existing
+            .strip_prefix("D:")
+            .unwrap_or(existing)
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() >= 8 {
+            month = digits[4..6].parse().unwrap_or(1);
+            day = digits[6..8].parse().unwrap_or(1);
+            if digits.len() > 8 {
+                tail = format!("{}Z", &digits[8..digits.len().min(14)]);
+            }
+        }
+    }
+    if parts.len() >= 2 {
+        month = parts[1]
+            .parse()
+            .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+    }
+    if parts.len() >= 3 {
+        day = parts[2]
+            .parse()
+            .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+        tail = "000000Z".to_string();
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(PropertiesError::Invalid(format!(
+            "Year date out of range: {value:?}"
+        )));
+    }
+    Ok(format!("D:{year:04}{month:02}{day:02}{tail}"))
+}
+
+fn pdf_refuse_signed(data: &[u8]) -> PropertiesResult<()> {
+    // A signature dictionary carries /ByteRange; appending a
+    // revision would change a signed document under its signature.
+    if pdf_find_last(data, b"/ByteRange").is_some() {
+        return Err(PropertiesError::Unsupported(
+            "signed PDF metadata editing (appended revision would alter a signed document)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Append one incremental update: the given revised objects, a
+/// classic xref section, and a trailer chained to the previous
+/// revision. `info_ref` / `root` are the trailer values to carry.
+fn pdf_append_update(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    objects: &[(u32, u32, Vec<(String, PdfValue)>)],
+    info_ref: (u32, u32),
+    root: PdfValue,
+    size: u32,
+) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let mut entries: Vec<(u32, u32, usize)> = Vec::new();
+    for (num, gen, dict) in objects {
+        entries.push((*num, *gen, out.len()));
+        out.extend_from_slice(format!("{num} {gen} obj\n").as_bytes());
+        pdf_write_value(&mut out, &PdfValue::Dict(dict.clone()));
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    entries.sort_by_key(|(num, _, _)| *num);
+    let xref_offset = out.len();
+    out.extend_from_slice(b"xref\n");
+    // Group contiguous object numbers into subsections.
+    let mut i = 0;
+    while i < entries.len() {
+        let start = entries[i].0;
+        let mut j = i;
+        while j + 1 < entries.len() && entries[j + 1].0 == entries[j].0 + 1 {
+            j += 1;
+        }
+        out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
+        for (_num, gen, offset) in &entries[i..=j] {
+            out.extend_from_slice(format!("{offset:010} {gen:05} n\r\n").as_bytes());
+        }
+        i = j + 1;
+    }
+    let mut trailer_dict: Vec<(String, PdfValue)> = vec![
+        ("Size".to_string(), PdfValue::Number(size.to_string())),
+        ("Root".to_string(), root),
+        ("Info".to_string(), PdfValue::Ref(info_ref.0, info_ref.1)),
+        (
+            "Prev".to_string(),
+            PdfValue::Number(trailer.startxref.to_string()),
+        ),
+    ];
+    if let Some(id) = pdf_dict_get(&trailer.dict, "ID") {
+        trailer_dict.push(("ID".to_string(), id.clone()));
+    }
+    out.extend_from_slice(b"trailer\n");
+    pdf_write_value(&mut out, &PdfValue::Dict(trailer_dict));
+    out.extend_from_slice(format!("\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// Choose the (num, gen) for the revised info object and the new
+/// trailer /Size: reuse the existing object with gen+1, else
+/// allocate at /Size (skipping numbers already defined).
+fn pdf_info_target(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    existing: Option<(u32, u32)>,
+) -> (u32, u32, u32) {
+    let size = pdf_dict_get(&trailer.dict, "Size")
+        .and_then(PdfValue::as_int)
+        .filter(|s| *s > 0)
+        .unwrap_or(1) as u32;
+    match existing {
+        Some((num, gen)) if gen < 65_535 => (num, gen + 1, size.max(num + 1)),
+        _ => {
+            let mut num = size.max(1);
+            while pdf_find_object_dict(data, trailer, num, 0).is_some() {
+                num += 1;
+            }
+            (num, 0, num + 1)
+        }
+    }
+}
+
+fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    for edit in edits {
+        if pdf_field_key(edit.field).is_none() {
+            return Err(PropertiesError::Unsupported(format!(
+                "PDF {} editing (no info-dictionary equivalent; Title/Author/Subject/Keywords/CreationDate only)",
+                edit.field.label()
+            )));
+        }
+    }
+    pdf_refuse_signed(data)?;
+    let trailer = pdf_parse_trailer(data)?;
+    let (info, existing_ref) = pdf_info_dict(data, &trailer)?;
+    let mut revised: Vec<(String, PdfValue)> = info.clone();
+    for edit in edits {
+        let key = pdf_field_key(edit.field).expect("mapped field");
+        let existing_value = pdf_info_string(&info, key);
+        revised.retain(|(k, _)| k != key);
+        if let Some(value) = &edit.value {
+            let stored = if edit.field == TagField::Year {
+                pdf_creation_date(value, existing_value.as_deref())?
+            } else {
+                value.clone()
+            };
+            revised.push((key.to_string(), PdfValue::Str(pdf_encode_text(&stored))));
+        }
+    }
+    // No-op edits (removing absent fields, setting equal values)
+    // append nothing.
+    let normalized = |dict: &[(String, PdfValue)]| {
+        let mut rows: Vec<(String, PdfValue)> = dict.to_vec();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    if normalized(&revised) == normalized(&info) {
+        return Ok(data.to_vec());
+    }
+    revised.retain(|(k, _)| k != "ModDate");
+    revised.push((
+        "ModDate".to_string(),
+        PdfValue::Str(pdf_now_date().into_bytes()),
+    ));
+    let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref);
+    let root = pdf_dict_get(&trailer.dict, "Root")
+        .cloned()
+        .ok_or_else(|| pdf_invalid("trailer has no /Root"))?;
+    Ok(pdf_append_update(
+        data,
+        &trailer,
+        &[(num, gen, revised)],
+        (num, gen),
+        root,
+        size,
+    ))
+}
+
+fn strip_pdf(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    pdf_refuse_signed(data)?;
+    let trailer = pdf_parse_trailer(data)?;
+    let (info, existing_ref) = pdf_info_dict(data, &trailer)?;
+    let mut revised = info.clone();
+    if options.all_tags {
+        for (key, _) in &info {
+            removed.push(format!("PDF info /{key}"));
+        }
+        revised.clear();
+    } else if options.comments {
+        if pdf_dict_get(&info, "Subject").is_some() {
+            removed.push("PDF info /Subject".to_string());
+        }
+        revised.retain(|(k, _)| k != "Subject");
+    }
+    // XMP metadata (may carry EXIF/GPS) hangs off the catalog.
+    let root = pdf_dict_get(&trailer.dict, "Root")
+        .cloned()
+        .ok_or_else(|| pdf_invalid("trailer has no /Root"))?;
+    let mut objects: Vec<(u32, u32, Vec<(String, PdfValue)>)> = Vec::new();
+    let mut new_root = root.clone();
+    if options.exif || options.all_tags {
+        if let Some((root_num, root_gen)) = root.as_ref() {
+            if let Some(catalog) = pdf_find_object_dict(data, &trailer, root_num, root_gen) {
+                if pdf_dict_get(&catalog, "Metadata").is_some() {
+                    let cleaned: Vec<(String, PdfValue)> = catalog
+                        .into_iter()
+                        .filter(|(k, _)| k != "Metadata")
+                        .collect();
+                    let gen = if root_gen < 65_535 {
+                        root_gen + 1
+                    } else {
+                        root_gen
+                    };
+                    objects.push((root_num, gen, cleaned));
+                    new_root = PdfValue::Ref(root_num, gen);
+                    removed.push("PDF XMP /Metadata stream reference".to_string());
+                }
+            }
+        }
+    }
+    if revised == info && objects.is_empty() {
+        return Ok(data.to_vec());
+    }
+    let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref);
+    let size = objects
+        .iter()
+        .map(|(n, _, _)| n + 1)
+        .max()
+        .unwrap_or(0)
+        .max(size);
+    // XMP-only strip: keep pointing at the existing info object
+    // instead of appending an unchanged revision of it.
+    let info_ref = if revised == info {
+        existing_ref.unwrap_or((num, gen))
+    } else {
+        objects.push((num, gen, revised));
+        (num, gen)
+    };
+    Ok(pdf_append_update(
+        data, &trailer, &objects, info_ref, new_root, size,
+    ))
+}
+
 // --- Dispatch --------------------------------------------------------------
 
 /// Read embedded tags (Details tab values) by magic bytes.
@@ -1931,8 +2995,9 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Flac) => read_flac_tags(data),
         Some(TagFormat::Png) => read_png_tags(data),
         Some(TagFormat::Jpeg) => read_jpeg_tags(data),
+        Some(TagFormat::Pdf) => read_pdf_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )),
     }
 }
@@ -1948,7 +3013,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )
     })?;
     let new_data = match format {
@@ -1956,6 +3021,7 @@ pub fn edit_tags(
         TagFormat::Flac => edit_flac(&data, &edits)?,
         TagFormat::Png => edit_png(&data, &edits)?,
         TagFormat::Jpeg => edit_jpeg(&data, &edits)?,
+        TagFormat::Pdf => edit_pdf(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -2023,7 +3089,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )
     })?;
     let mut removed: Vec<String> = Vec::new();
@@ -2137,6 +3203,7 @@ pub fn strip_metadata(
             });
             write_jpeg(&segments)
         }
+        TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -2659,5 +3726,414 @@ mod tests {
             Err(PropertiesError::Unsupported(_))
         ));
         assert!(strip_metadata(&a, StripOptions::default(), TagEditOptions::default()).is_err());
+    }
+
+    /// Minimal classic-xref PDF: catalog 1, pages 2, info 3
+    /// (when `info` is Some), optional XMP metadata object 4.
+    fn pdf_fixture(info: Option<&str>, with_xmp: bool) -> Vec<u8> {
+        pdf_fixture_trailer(info, with_xmp, None)
+    }
+
+    fn pdf_fixture_trailer(
+        info: Option<&str>,
+        with_xmp: bool,
+        trailer_info: Option<&str>,
+    ) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets: Vec<(u32, usize)> = Vec::new();
+        let mut push_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
+            offsets.push((num, out.len()));
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        let metadata = if with_xmp { " /Metadata 4 0 R" } else { "" };
+        push_obj(
+            &mut out,
+            1,
+            &format!("<< /Type /Catalog /Pages 2 0 R{metadata} >>"),
+        );
+        push_obj(&mut out, 2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        if let Some(info) = info {
+            push_obj(&mut out, 3, info);
+        }
+        if with_xmp {
+            push_obj(
+                &mut out,
+                4,
+                "<< /Type /Metadata /Subtype /XML /Length 5 >>\nstream\n<x/>\nendstream",
+            );
+        }
+        let size = offsets.iter().map(|(n, _)| n + 1).max().unwrap_or(1);
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f\r\n");
+        for num in 1..size {
+            let offset = offsets
+                .iter()
+                .find(|(n, _)| *n == num)
+                .map(|(_, o)| *o)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        let info_ref = match trailer_info {
+            Some(text) => text.to_string(),
+            None if info.is_some() => " /Info 3 0 R".to_string(),
+            None => String::new(),
+        };
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root 1 0 R{info_ref} /ID [<0123456789ABCDEF0123456789ABCDEF> <0123456789ABCDEF0123456789ABCDEF>] >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    const PDF_INFO: &str = "<< /Title (Old \\(Title\\)) /Author <FEFF0041007500740068006F0072> \
+        /Subject (A subject) /Keywords (alpha, beta) /Creator (Crabby Test) \
+        /Producer (Keep Me) /CreationDate (D:20240305112233Z) /Trapped /False \
+        /CustomKey (keep (me)) /Nested << /Inner [1 2.5 /Name#20X] >> >>";
+
+    #[test]
+    fn pdf_read_info_fields() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.format, TagFormat::Pdf);
+        assert_eq!(tags.format.label(), "PDF info dictionary");
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        assert_eq!(tags.get(TagField::Artist), Some("Author"));
+        assert_eq!(tags.get(TagField::Comment), Some("A subject"));
+        assert_eq!(tags.get(TagField::Genre), Some("alpha, beta"));
+        assert_eq!(tags.get(TagField::Year), Some("2024"));
+        // No info dictionary at all: empty set, not an error.
+        let bare = pdf_fixture(None, false);
+        assert!(read_tags_from_bytes(&bare).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn pdf_edit_appends_incremental_update() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "New Title"),
+                TagEdit::set(TagField::Artist, "作者"),
+                TagEdit::remove(TagField::Comment),
+            ],
+        )
+        .unwrap();
+        // Original revision byte-exact prefix; update appended.
+        assert!(edited.starts_with(&data));
+        assert!(edited.len() > data.len());
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("作者"));
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Genre), Some("alpha, beta"));
+        // Unknown keys survive; ModDate stamped; /ID carried over.
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, reference) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(reference, Some((3, 1)));
+        assert_eq!(
+            pdf_info_string(&info, "Producer").as_deref(),
+            Some("Keep Me")
+        );
+        assert_eq!(
+            pdf_info_string(&info, "CustomKey").as_deref(),
+            Some("keep (me)")
+        );
+        assert!(pdf_info_string(&info, "ModDate").is_some());
+        assert!(pdf_dict_get(&info, "Nested").is_some());
+        assert!(pdf_dict_get(&trailer.dict, "ID").is_some());
+        assert!(pdf_dict_get(&trailer.dict, "Prev").is_some());
+        // A second edit chains on the first revision.
+        let again = edit_pdf(&edited, &[TagEdit::set(TagField::Title, "Third")]).unwrap();
+        assert!(again.starts_with(&edited));
+        assert_eq!(
+            read_tags_from_bytes(&again).unwrap().get(TagField::Title),
+            Some("Third")
+        );
+        let trailer = pdf_parse_trailer(&again).unwrap();
+        assert_eq!(pdf_info_dict(&again, &trailer).unwrap().1, Some((3, 2)));
+    }
+
+    #[test]
+    fn pdf_edit_creates_missing_info_and_noop_appends_nothing() {
+        let data = pdf_fixture(None, false);
+        // Removing an absent field is a no-op: identical bytes.
+        let noop = edit_pdf(&data, &[TagEdit::remove(TagField::Title)]).unwrap();
+        assert_eq!(noop, data);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Created")]).unwrap();
+        assert!(edited.starts_with(&data));
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Title),
+            Some("Created")
+        );
+        // Setting the same value again appends nothing.
+        let same = edit_pdf(&edited, &[TagEdit::set(TagField::Title, "Created")]).unwrap();
+        assert_eq!(same, edited);
+    }
+
+    #[test]
+    fn pdf_year_edit_preserves_date_tail() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Year, "1999")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(
+            pdf_info_string(&info, "CreationDate").as_deref(),
+            Some("D:19990305112233Z")
+        );
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Year, "2001-02-03")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(
+            pdf_info_string(&info, "CreationDate").as_deref(),
+            Some("D:20010203000000Z")
+        );
+        assert!(edit_pdf(&data, &[TagEdit::set(TagField::Year, "2001-13-40")]).is_err());
+    }
+
+    #[test]
+    fn pdf_xref_stream_trailer() {
+        // Catalog/info objects, then an xref-stream object as trailer.
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (num, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+            (3, "<< /Title (Streamed) >>"),
+        ] {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref_at = out.len();
+        let mut stream = vec![0u8; 5 * 7];
+        for (i, offset) in offsets.iter().enumerate() {
+            let row = (i + 1) * 7;
+            stream[row] = 1;
+            stream[row + 1..row + 5].copy_from_slice(&(*offset as u32).to_be_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /Root 1 0 R /Info 3 0 R /W [1 4 2] /Length {} >>\nstream\n",
+                stream.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&stream);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Title),
+            Some("Streamed")
+        );
+        let edited = edit_pdf(&out, &[TagEdit::set(TagField::Artist, "Ada")]).unwrap();
+        assert!(edited.starts_with(&out));
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Streamed"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada"));
+    }
+
+    #[test]
+    fn pdf_refusals_are_typed_and_leave_bytes_alone() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        // Album/Track/Composer have no info equivalent.
+        for field in [TagField::Album, TagField::Track, TagField::Composer] {
+            assert!(matches!(
+                edit_pdf(&data, &[TagEdit::set(field, "x")]),
+                Err(PropertiesError::Unsupported(_))
+            ));
+        }
+        // Encrypted: trailer /Encrypt refuses read and edit.
+        let mut encrypted = data.clone();
+        let at = pdf_find_last(&encrypted, b" /Info 3 0 R").unwrap();
+        encrypted[at..at + 12].copy_from_slice(b" /Encrypt 9 ");
+        assert!(matches!(
+            read_tags_from_bytes(&encrypted),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        // Signed: /ByteRange refuses edit/strip, read still works.
+        let signed = pdf_fixture(
+            Some("<< /Title (Signed) /ByteRange [0 100 200 100] >>"),
+            false,
+        );
+        assert_eq!(
+            read_tags_from_bytes(&signed).unwrap().get(TagField::Title),
+            Some("Signed")
+        );
+        assert!(matches!(
+            edit_pdf(&signed, &[TagEdit::set(TagField::Title, "x")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        let mut removed = Vec::new();
+        assert!(strip_pdf(
+            &signed,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed
+        )
+        .is_err());
+        // Malformed tails are Invalid, never guessed.
+        assert!(matches!(
+            read_tags_from_bytes(b"%PDF-1.7\nno xref here"),
+            Err(PropertiesError::Invalid(_))
+        ));
+        let mut trailing = data.clone();
+        trailing.extend_from_slice(b"garbage");
+        assert!(read_tags_from_bytes(&trailing).is_err());
+        let mut bad_startxref = data.clone();
+        let at = pdf_find_last(&bad_startxref, b"startxref\n").unwrap() + b"startxref\n".len();
+        let mut i = at;
+        while bad_startxref[i].is_ascii_digit() {
+            bad_startxref[i] = b'9';
+            i += 1;
+        }
+        assert!(read_tags_from_bytes(&bad_startxref).is_err());
+    }
+
+    #[test]
+    fn pdf_strip_scopes() {
+        let data = pdf_fixture(Some(PDF_INFO), true);
+        // Comments: only /Subject goes, XMP stays.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed, vec!["PDF info /Subject".to_string()]);
+        assert!(out.starts_with(&data));
+        let tags = read_tags_from_bytes(&out).unwrap();
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        // EXIF scope: XMP reference goes, info stays.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        let trailer = pdf_parse_trailer(&out).unwrap();
+        let (root_num, root_gen) = pdf_dict_get(&trailer.dict, "Root")
+            .and_then(PdfValue::as_ref)
+            .unwrap();
+        let catalog = pdf_find_object_dict(&out, &trailer, root_num, root_gen).unwrap();
+        assert!(pdf_dict_get(&catalog, "Metadata").is_none());
+        assert!(pdf_dict_get(&catalog, "Pages").is_some());
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Title),
+            Some("Old (Title)")
+        );
+        // All tags: info emptied and XMP reference removed.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(removed.iter().any(|r| r == "PDF info /Title"));
+        assert!(removed.iter().any(|r| r.contains("XMP")));
+        assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+        // Stripping again appends nothing.
+        let mut removed = Vec::new();
+        let again = strip_pdf(
+            &out,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(again, out);
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn pdf_hostile_info_shapes() {
+        // Duplicate keys: last wins on read, edit removes both.
+        let data = pdf_fixture(
+            Some("<< /Title (First) /Title (Second) /Author (A\\050B\\051) >>"),
+            false,
+        );
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Second"));
+        assert_eq!(tags.get(TagField::Artist), Some("A(B)"));
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Only")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(info.iter().filter(|(k, _)| k == "Title").count(), 1);
+        // Direct info dictionary in the trailer (nonstandard but seen).
+        let direct = pdf_fixture_trailer(None, false, Some(" /Info << /Title (Direct) >>"));
+        assert_eq!(
+            read_tags_from_bytes(&direct).unwrap().get(TagField::Title),
+            Some("Direct")
+        );
+        let edited = edit_pdf(&direct, &[TagEdit::set(TagField::Artist, "Ada")]).unwrap();
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Direct"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada"));
+        // PDFDocEncoding specials round-trip through read.
+        let doc_enc = pdf_fixture(Some("<< /Title <93> >>"), false);
+        assert_eq!(
+            read_tags_from_bytes(&doc_enc).unwrap().get(TagField::Title),
+            Some("\u{FB01}")
+        );
+    }
+
+    #[test]
+    fn pdf_tags_via_file_and_batch() {
+        let dir = TempDir::new("props-pdf");
+        let pdf = dir.write("doc.pdf", &pdf_fixture(Some(PDF_INFO), true));
+        let report = edit_tags(
+            &pdf,
+            &[TagEdit::set(TagField::Title, "File Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, TagFormat::Pdf);
+        assert!(report.bytes_after > report.bytes_before);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Title),
+            Some("File Title")
+        );
+        let strip = strip_metadata(
+            &pdf,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.format, TagFormat::Pdf);
+        assert!(!strip.removed.is_empty());
+        assert!(read_tags(&pdf).unwrap().fields.is_empty());
+        // Batch across formats: PDF + PNG in one call.
+        let png = dir.write("img.png", &png_fixture());
+        let batch = batch_edit_tags(
+            &[pdf.clone(), png],
+            &[TagEdit::set(TagField::Title, "Batch")],
+            TagEditOptions::default(),
+        );
+        assert_eq!(batch.succeeded(), 2);
+        assert_eq!(batch.failed(), 0);
+        assert_eq!(read_tags(&pdf).unwrap().get(TagField::Title), Some("Batch"));
     }
 }

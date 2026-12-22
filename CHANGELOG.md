@@ -16,6 +16,86 @@ version (currently 0.2.0, pre-release; packaging prep on
   fixing #821, AI:W disclosed): M3U/PLS/XSPF Unicode round-trip
   corpus, 10,000-entry cap exact count, truncation sweep, and
   hostile/traversal policy tests; tests only, no source change.
+### Files: PDF info-dictionary editing (2026-12-22)
+- **PDF Title/Author/Subject/Keywords/Year are editable in
+  Properties** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented read-only gap. Core `properties` gains
+  `TagFormat::Pdf`: strict trailer/startxref parsing for
+  classic-xref and xref-stream files, info-dict read
+  (PDFDocEncoding + UTF-16BE, literal/hex strings), and
+  edit/remove/strip as an appended incremental update — original
+  bytes are never touched, unknown info keys are preserved,
+  `/ID` is carried and `/ModDate` stamped, a missing info object
+  is created, no-op edits append nothing, and strip removes the
+  catalog XMP `/Metadata` reference. Encrypted PDFs and signed
+  PDFs refuse with typed errors; Album/Track/Composer (no info
+  equivalent) refuse per-file. Wired through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain PDF with no catalog change. Honest
+  limits: XMP packet contents are not edited and earlier
+  revisions retain stripped values until a rewrite; verified
+  on spec-built fixtures plus one Ghostscript-produced PDF
+  read back with poppler `pdfinfo` on the VM (broader producer
+  corpus and real-Windows proof still owed).
+
+### Notes: persisted UI preferences + full Organize paging (2026-12-22)
+- **Sort order and panel state are no longer session-only**
+  (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
+  open inspector panel, sidebar view, chrome locale and the
+  selected note persist in a `<store>.prefs` sidecar
+  (`crates/crabby-notes/src/prefs.rs`): strict v1 grammar
+  (canonical ids, normalised tag views, duplicate/invalid known
+  keys refused, 64 KiB/1 KiB caps, control characters refused),
+  unknown newer-build lines preserved verbatim, atomic unique-
+  temp `create_new` 0600 save shared with the store writer,
+  corrupt/oversized/dangling-symlink sidecar reported and left
+  byte-for-byte untouched (session-only prefs that run).
+  Explicit `--theme`/env and `--locale`/env win; deleted
+  notebook/tag/note targets fall back; search query never
+  persisted; demo mode writes nothing.
+- **Organize move/tag management reach everything.** Move
+  targets were Unfiled + first three notebooks (rest agent-
+  only) and tag rows the busiest three; both now page
+  (4 move targets / 3 tag rows per page, Previous/Next with
+  page + total counts, clamped never wrapping).
+- Honest limits: window size/position and list scroll are not
+  persisted; VM tests only, no real-hardware proof.
+### Backup: cross-job catalog search (2026-12-22)
+- **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
+  Leap-47 refresh only counted one job's manifests and its `jobs`
+  scope could only answer 0/1. New `search_across_jobs` searches
+  one pattern (substring or anchored glob, case-insensitive, same
+  semantics as refresh) over every job's snapshot manifests:
+  distinct (job, path, kind) matches naming the newest snapshot
+  holding each, deleted-since marking for matches surviving only
+  in older snapshots, exact totals with a bounded hit list
+  (limit 1..=1000 refused outside, never clamped), and jobs with
+  no snapshots named instead of silently skipped. Duplicate job
+  ids, a manifest naming another job, duplicate snapshot ids, or
+  any malformed manifest refuse the whole search rather than
+  undercounting. Wired as CLI `--catalog-search-all <pattern>
+  [--jobs <path>] [--catalog-limit <n>]` and read-only audited
+  agent facade verb `catalog_search_all`. Honest limits:
+  manifests only (no file bytes read, nothing restored); bus
+  registration and a GUI cross-job surface remain open.
+### Mail: multi-byte charset decoding (2026-12-22)
+- **Japanese, Chinese, and Korean mail is readable.**
+  `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
+  Roshan-directed) decodes Shift_JIS/Windows-31J (CP932
+  NEC/IBM extensions, halfwidth katakana), EUC-JP (JIS X
+  0208/0212), ISO-2022-JP, GBK (`gb2312` label included),
+  GB18030 including its four-byte astral plane, Big5-HKSCS,
+  EUC-KR/Windows-949, and ISO-2022-KR in bodies, RFC 2047
+  encoded-words, and RFC 2231 parameters; previously all of
+  these fell back to lossy UTF-8. Generated packed mapping
+  tables (`charset_mb_tables.rs`, ~72k entries) are
+  binary-searched; invalid/truncated sequences yield U+FFFD
+  with one-byte resync so one corrupt byte never swallows a
+  body. Honest limits: decode-only (compose stays UTF-8),
+  no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
+  user-defined gaiji decode to private-use scalars, and no
+  real-provider CJK mailbox or real-Windows proof yet.
 ### Browser: HTTP cache directives depth (2026-12-22)
 - **RFC 5861 stale windows, request directives and fetch()
   cache modes are real** (AI-assisted, Roshan-directed):
