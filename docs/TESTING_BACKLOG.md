@@ -6308,3 +6308,12 @@ app, the testing still owed before the app can be called done.
       against a real reporting endpoint (model only so far).
 - [ ] Real-Windows Browser proof incl. TLS ROOT-store
       retest (still owed by Roshan; not claimed here).
+## Backup retention pinning (2026-12-22, chief lane 4 NEXT-2)
+- [ ] Real-host proof owed: pin a snapshot on a real
+      Windows/macOS job directory, run retention past it,
+      confirm it survives and the history entry names it;
+      corrupt the restore-tags book and confirm retention
+      refuses without pruning. VM unit tests only so far.
+- [ ] GUI pin/unpin surface (health dialog) screenshots
+      Light/Dark/Glass owed; CLI + agent paths only in
+      this bundle.

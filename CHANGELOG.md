@@ -382,6 +382,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   layer only (sync/GUI still use `BODY.PEEK` re-fetch and
   single APPEND), no URLAUTH minting, no real-server proof
   yet.
+### Backup: retention pinning enforced (2026-12-22)
+- **Pinned snapshots are never pruned** (AI-assisted,
+  Roshan-directed; chief lane 4 NEXT-2), closing the
+  Leap-42 backend-pinning gap: restore-point pins were a
+  recorded book only and `apply_retention` never consulted
+  it, so a pinned snapshot could still be pruned. Now a
+  pinned point naming a real snapshot id wins over every
+  retention candidate rule (kept candidates named in
+  history), an unreadable/malformed/symlinked
+  restore-tags book refuses retention fail-closed instead
+  of pruning blind, and `--restore-tags <job-dir>
+  --tags-pin <snapshot-id>` / `--tags-unpin <snapshot-id>`
+  (plus agent `restore_tags_record` `pin:`/`unpin:`)
+  pin/unpin a real catalog snapshot with day/size derived
+  from its manifest; typo/non-snapshot ids refuse.
+  Honest limits: expiry of unpinned points stays with the
+  retention policy (no new deletion path), recorded
+  points naming no real snapshot pin nothing, no GUI
+  pin/unpin surface, offline VM tests only.
 
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**

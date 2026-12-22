@@ -276,6 +276,13 @@ temp directories:
   the job's `snapshots/` directory (empty directories inside go
   with the snapshot), never the newest, and never runs implicitly
   during a backup.
+  A snapshot pinned in the job's restore-tags book
+  (`--restore-tags <job-dir> --tags-pin <snapshot-id>`, Leap-42)
+  is never pruned — pin wins over keep-last/keep-days, kept
+  candidates are named in history, and an unreadable
+  restore-tags book refuses retention fail-closed rather than
+  pruning blind. `--tags-unpin <snapshot-id>` ends the
+  protection; pinning a non-snapshot id refuses.
 
 - **Template instantiate / set apply** — recorded job
   templates (Leap-37) and backup sets (Leap-38) materialize
