@@ -257,8 +257,23 @@ fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
     format!("{stem}{suffix}.{ext}")
 }
 
+/// Forged transform scale reported as a usable value.
+fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
+    }
+}
+
 impl AgentApi {
-    pub fn new(gallery: Gallery, permissions: AgentPermissions) -> Self {
+    pub fn new(mut gallery: Gallery, permissions: AgentPermissions) -> Self {
+        // The facade caps what it holds, whatever the
+        // caller constructed.
+        gallery.paths.truncate(MAX_GALLERY);
+        if gallery.index >= gallery.paths.len() {
+            gallery.index = gallery.paths.len().saturating_sub(1);
+        }
         Self {
             gallery,
             transform: ViewTransform::default(),
@@ -315,6 +330,13 @@ impl AgentApi {
             extension: path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .or_else(|| {
+                    // A file literally named ".jpg".
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix('.'))
+                        .map(|e| e.to_ascii_lowercase())
+                })
                 .unwrap_or_default(),
             size_bytes: std::fs::metadata(path)
                 .ok()
@@ -341,9 +363,9 @@ impl AgentApi {
         let total = self.gallery.len();
         Ok(HealthReport {
             total,
-            index: self.gallery.index,
+            index: self.gallery.index.min(total.saturating_sub(1)),
             has_current: self.gallery.current().is_some(),
-            scale: self.transform.scale,
+            scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
                 Rotation::Deg0 => 0,
                 Rotation::Deg90 => 90,
@@ -381,7 +403,8 @@ impl AgentApi {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for (i, path) in self.gallery.paths.iter().enumerate() {
+        // Forged gallery growth past the cap is not scanned.
+        for (i, path) in self.gallery.paths.iter().take(MAX_GALLERY).enumerate() {
             // Match on the path text only; summary() stats the
             // file, which only matched entries (<= MAX_RESULTS)
             // should pay for.
@@ -573,7 +596,7 @@ impl AgentApi {
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
         Ok(ViewState {
-            index: self.gallery.index,
+            index: self.gallery.index.min(self.gallery.len().saturating_sub(1)),
             total: self.gallery.len(),
             current_name: self
                 .gallery
@@ -581,7 +604,7 @@ impl AgentApi {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            scale: self.transform.scale,
+            scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
                 Rotation::Deg0 => 0,
                 Rotation::Deg90 => 90,

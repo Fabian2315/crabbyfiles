@@ -179,7 +179,7 @@ impl ViewerPrefs {
                 || line.starts_with('#')
                 || line.len() > 1024
                 || matches!(
-                    k.trim(),
+                    k.trim().to_ascii_lowercase().as_str(),
                     "theme"
                         | "sort"
                         | "export_format"
@@ -206,6 +206,11 @@ impl ViewerPrefs {
     }
 
     pub fn from_text(text: &str) -> Self {
+        // Raw-text callers get the load cap too: past it the
+        // duplicate-tracking scan grew quadratically.
+        if text.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+            return Self::default();
+        }
         let mut p = Self::default();
         let d = Self::default();
         // Duplicate keys are ambiguous: a repeated known key
@@ -221,11 +226,32 @@ impl ViewerPrefs {
                 continue;
             };
             let v = v.trim();
-            let key = k.trim();
+            // Keys fold case like values: `SORT=name` is the
+            // sort setting, not an unknown future key.
+            let key_owned = k.trim().to_ascii_lowercase();
+            let key = key_owned.as_str();
             // A later invalid (or identical) value never
             // clobbers; two different valid values are the
             // ambiguity that resets to default.
             let vl0 = v.to_ascii_lowercase();
+            // Canonical spelling for duplicate comparison:
+            // `jpg`/`jpeg`, `on`/`true`, `085`/`85` are one
+            // value, not a conflicting duplicate.
+            let canon = match key {
+                "sort" => parse_sort(&vl0).map(|x| sort_name(x).to_string()),
+                "export_format" => parse_format(&vl0).map(|x| format_name(x).to_string()),
+                "resample" => parse_resample(&vl0).map(|x| resample_name(x).to_string()),
+                "batch_scope" => BatchScope::parse(&vl0).map(|x| x.name().to_string()),
+                "info_open" => match vl0.as_str() {
+                    "on" | "true" | "yes" | "1" => Some("on".to_string()),
+                    "off" | "false" | "no" | "0" => Some("off".to_string()),
+                    _ => None,
+                },
+                "export_jpeg_quality" => v.parse::<u8>().ok().map(|n| n.to_string()),
+                "export_max_dim" | "contact_cols" => v.parse::<u32>().ok().map(|n| n.to_string()),
+                _ => Some(vl0.clone()),
+            }
+            .unwrap_or_else(|| vl0.clone());
             let valid = match key {
                 "theme" => matches!(vl0.as_str(), "light" | "dark" | "glass"),
                 "sort" => parse_sort(&vl0).is_some(),
@@ -241,7 +267,7 @@ impl ViewerPrefs {
                 _ => false,
             };
             if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
-                if !(valid && *first != vl0) {
+                if !(valid && *first != canon) {
                     continue;
                 }
                 match key {
@@ -272,7 +298,7 @@ impl ViewerPrefs {
                         | "contact_cols"
                 )
             {
-                seen.push((key.to_string(), vl0));
+                seen.push((key.to_string(), canon));
             }
             // Enum/bool values fold case like theme always did:
             // `export_format=JPG` must not revert to PNG.
