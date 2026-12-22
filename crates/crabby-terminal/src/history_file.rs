@@ -103,8 +103,10 @@ impl HistoryFormat {
 }
 
 /// One history entry. Command text is the user's own history;
-/// summaries never include it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// summaries never include it, and neither does `Debug`
+/// (proof 16: derived Debug carried secret-bearing
+/// commands and paths into any log).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub command: String,
     /// Unix seconds, when the format recorded one.
@@ -117,9 +119,21 @@ pub struct HistoryEntry {
     pub truncated: bool,
 }
 
+impl std::fmt::Debug for HistoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryEntry")
+            .field("command_chars", &self.command.chars().count())
+            .field("started_at", &self.started_at)
+            .field("elapsed_secs", &self.elapsed_secs)
+            .field("paths", &self.paths.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 /// Parse outcome: entries plus honest accounting of what was
 /// skipped or repaired.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HistoryReport {
     pub format: Option<HistoryFormat>,
     pub entries: Vec<HistoryEntry>,
@@ -135,6 +149,21 @@ pub struct HistoryReport {
     /// see `command_analytics::contains_secret_marker`.
     pub secret_bearing: usize,
     pub with_timestamps: usize,
+}
+
+impl std::fmt::Debug for HistoryReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryReport")
+            .field("format", &self.format)
+            .field("entries", &self.entries.len())
+            .field("malformed", &self.malformed)
+            .field("dropped_oldest", &self.dropped_oldest)
+            .field("lossy_entries", &self.lossy_entries)
+            .field("truncated_input", &self.truncated_input)
+            .field("secret_bearing", &self.secret_bearing)
+            .field("with_timestamps", &self.with_timestamps)
+            .finish()
+    }
 }
 
 /// Bounded entry collector: retains only the newest
@@ -794,13 +823,26 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
 /// Counts-only summary, safe for agent/audit surfaces: format
 /// and counts, never command text.
 pub fn summary(report: &HistoryReport) -> String {
+    // Subset counts are recomputed from the entries
+    // (bounded), not echoed: a forged report claimed
+    // more timestamped/secret-bearing entries than it
+    // holds (proof 16).
+    let entries = &report.entries[..report.entries.len().min(MAX_ENTRIES)];
+    let with_timestamps = entries
+        .iter()
+        .filter(|e| e.started_at.and_then(valid_timestamp).is_some())
+        .count();
+    let secret_bearing = entries
+        .iter()
+        .filter(|e| contains_secret_marker(&e.command))
+        .count();
     format!(
         "history file: {} format, {} entr(ies), {} with timestamps, \
          {} secret-bearing, {} malformed, {} lossy, {} dropped-oldest{}",
         report.format.map(|f| f.name()).unwrap_or("unknown"),
         report.entries.len(),
-        report.with_timestamps,
-        report.secret_bearing,
+        with_timestamps,
+        secret_bearing,
         report.malformed,
         report.lossy_entries,
         report.dropped_oldest,

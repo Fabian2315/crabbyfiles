@@ -109,8 +109,15 @@ impl Node {
         }
     }
 
-    /// Leaf pane ids in layout order.
+    /// Leaf pane ids in layout order. A forged tree past
+    /// the parser's pane/depth/children caps yields no
+    /// ids (proof 16): collecting them recursed on
+    /// nesting the parser would never emit, up to a
+    /// stack-overflow abort.
     pub fn leaf_ids(&self) -> Vec<u32> {
+        if !shape_ok(self) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         self.collect_ids(&mut out);
         out
@@ -127,14 +134,35 @@ impl Node {
         }
     }
 
+    /// Leaf count, capped at `MAX_PANES + 1` as an
+    /// over-cap sentinel. Iterative, so forged nesting
+    /// cannot overflow the stack (proof 16).
     pub fn leaf_count(&self) -> usize {
-        match self {
-            Node::Leaf { .. } => 1,
-            Node::Split { children, .. } => children.iter().map(Node::leaf_count).sum(),
+        let mut count = 0usize;
+        let mut stack: Vec<&Node> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Leaf { .. } => {
+                    count += 1;
+                    if count > MAX_PANES {
+                        return MAX_PANES + 1;
+                    }
+                }
+                Node::Split { children, .. } => {
+                    if children.len() > MAX_PANES {
+                        return MAX_PANES + 1;
+                    }
+                    stack.extend(children.iter());
+                }
+            }
         }
+        count
     }
 
     pub fn find(&self, id: u32) -> Option<Rect> {
+        if !shape_ok(self) {
+            return None;
+        }
         match self {
             Node::Leaf { id: leaf, rect } => (*leaf == id).then_some(*rect),
             Node::Split { children, .. } => children.iter().find_map(|c| c.find(id)),
@@ -143,11 +171,43 @@ impl Node {
 
     /// Pane id at a cell, if any (borders hit nothing).
     pub fn pane_at(&self, x: u16, y: u16) -> Option<u32> {
+        if !shape_ok(self) {
+            return None;
+        }
         match self {
             Node::Leaf { id, rect } => rect.contains(x, y).then_some(*id),
             Node::Split { children, .. } => children.iter().find_map(|c| c.pane_at(x, y)),
         }
     }
+}
+
+/// Parser shape invariants a forged tree bypasses: depth,
+/// pane count, and split arity within caps. Iterative
+/// with early refusal, so checking a hostile tree is
+/// bounded work even when the tree is not (proof 16).
+fn shape_ok(root: &Node) -> bool {
+    let mut leaves = 0usize;
+    let mut stack: Vec<(&Node, usize)> = vec![(root, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match node {
+            Node::Leaf { .. } => {
+                leaves += 1;
+                if leaves > MAX_PANES {
+                    return false;
+                }
+            }
+            Node::Split { children, .. } => {
+                if children.len() < 2 || children.len() > MAX_PANES {
+                    return false;
+                }
+                stack.extend(children.iter().map(|c| (c, depth + 1)));
+            }
+        }
+    }
+    true
 }
 
 /// tmux layout checksum (layout-custom.c): rotate-right by
@@ -370,10 +430,10 @@ pub fn validate_tiling(node: &Node) -> Result<(), String> {
     // Parser invariants a forged tree bypasses: pane cap
     // and unique ids (proof 14). Depth is already bounded
     // by validate_tiling_at, so collecting ids is safe.
-    let mut ids = node.leaf_ids();
-    if ids.len() > MAX_PANES {
+    if node.leaf_count() > MAX_PANES {
         return Err(format!("more than {MAX_PANES} panes"));
     }
+    let mut ids = node.leaf_ids();
     ids.sort_unstable();
     if ids.windows(2).any(|w| w[0] == w[1]) {
         return Err("duplicate pane id in layout".into());
@@ -481,8 +541,15 @@ fn write_node(node: &Node, out: &mut String) {
     }
 }
 
-/// Serialise with tmux checksum prefix.
+/// Serialise with tmux checksum prefix. A tree that
+/// fails tiling/shape validation serialises to empty
+/// (proof 16): writing it recursed on forged nesting
+/// and minted a layout string no parser would accept
+/// back.
 pub fn serialize_layout(node: &Node) -> String {
+    if validate_tiling(node).is_err() {
+        return String::new();
+    }
     let mut body = String::new();
     write_node(node, &mut body);
     format!("{:04x},{}", layout_checksum(&body), body)
@@ -539,6 +606,13 @@ fn distribute(available: u32, weights: &[u32]) -> Option<Vec<u16>> {
 /// proportional share along its container axis. This is the
 /// resize path: structure and ratios survive, cells change.
 pub fn relayout(node: &mut Node, rect: Rect) -> Result<(), String> {
+    if !shape_ok(node) {
+        return Err("layout shape past pane/depth caps".into());
+    }
+    relayout_inner(node, rect)
+}
+
+fn relayout_inner(node: &mut Node, rect: Rect) -> Result<(), String> {
     match node {
         Node::Leaf { rect: r, .. } => {
             *r = rect;
@@ -576,7 +650,7 @@ pub fn relayout(node: &mut Node, rect: Rect) -> Result<(), String> {
                     Dir::Vertical => Rect::new(rect.w, size, rect.x, cursor),
                 };
                 cursor = cursor.saturating_add(size).saturating_add(1);
-                relayout(child, child_rect)?;
+                relayout_inner(child, child_rect)?;
             }
             Ok(())
         }
@@ -703,7 +777,7 @@ pub fn preset_layout(
     // share so relayout's proportional pass honours it.
     let mut tree = tree;
     seed_weights(&mut tree, preset, area, main_cells);
-    relayout(&mut tree, area)?;
+    relayout_inner(&mut tree, area)?;
     // Minimum-size honesty: a solved layout where some pane
     // is a sliver is a refusal, not a surprise.
     for id in ids {
@@ -775,6 +849,9 @@ pub fn split_pane(
     new_id: u32,
     percent: u16,
 ) -> Result<(), String> {
+    if !shape_ok(root) {
+        return Err("layout shape past pane/depth caps".into());
+    }
     if root.leaf_count() >= MAX_PANES {
         return Err(format!("pane cap ({MAX_PANES}) reached"));
     }
@@ -788,7 +865,7 @@ pub fn split_pane(
     if !split_in(root, target, dir, new_id, percent, None) {
         return Err(format!("no pane {target}"));
     }
-    relayout(root, area)
+    relayout_inner(root, area)
 }
 
 fn split_in(
@@ -886,6 +963,9 @@ fn split_in(
 /// Killing the last pane is refused (a window with no panes
 /// is a closed window — the session layer decides that).
 pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
+    if !shape_ok(root) {
+        return Err("layout shape past pane/depth caps".into());
+    }
     if root.leaf_count() <= 1 {
         return Err("cannot kill the last pane".into());
     }
@@ -922,11 +1002,14 @@ pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
     }
     remove(root, target);
     collapse(root);
-    relayout(root, area)
+    relayout_inner(root, area)
 }
 
 /// Swap two panes' positions (ids move, geometry stays).
 pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
+    if !shape_ok(root) {
+        return Err("layout shape past pane/depth caps".into());
+    }
     if a == b {
         return Ok(());
     }
@@ -1044,6 +1127,9 @@ fn overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> i64 {
 /// (positive grows the pane toward `dir`). Walks ancestors
 /// for the first container on that axis with a neighbour.
 pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> Result<(), String> {
+    if !shape_ok(root) {
+        return Err("layout shape past pane/depth caps".into());
+    }
     if delta == 0 {
         return Ok(());
     }
@@ -1054,7 +1140,7 @@ pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> R
     if !resize_in(root, target, dir, delta) {
         return Err("no border to move in that direction".into());
     }
-    relayout(root, area)
+    relayout_inner(root, area)
 }
 
 fn resize_in(node: &mut Node, target: u32, dir: FocusDir, delta: i32) -> bool {
@@ -1257,7 +1343,12 @@ impl Session {
     }
 
     pub fn pane_count(&self) -> usize {
-        self.windows.iter().map(|w| w.layout.leaf_count()).sum()
+        // Bounded like a parsed session; each window's
+        // count is itself capped (proof 16).
+        self.windows
+            .iter()
+            .take(MAX_WINDOWS)
+            .fold(0usize, |acc, w| acc.saturating_add(w.layout.leaf_count()))
     }
 
     /// Counts-and-names summary; no pane content exists at
@@ -1305,6 +1396,9 @@ impl Session {
 
 /// One-line description of a layout for agent/UI summaries.
 pub fn describe(node: &Node) -> String {
+    if !shape_ok(node) {
+        return "invalid layout (past pane/depth caps); ids []".to_string();
+    }
     let r = node.rect();
     format!(
         "{} pane(s) in {}x{} at {},{}; ids {:?}",

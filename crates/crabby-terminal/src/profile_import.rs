@@ -41,6 +41,16 @@ pub const MAX_NAME_CHARS: usize = 128;
 pub const MAX_COMMAND_TOKENS: usize = 64;
 pub const MAX_FIELD_BYTES: usize = 4096;
 const MAX_JSON_DEPTH: usize = 64;
+/// Most keys in one JSON object. Duplicate-key refusal
+/// with a hash set is linear, but an object past this is
+/// not a settings object this importer may half-read
+/// (proof 16; the old linear duplicate check was
+/// quadratic in keys per object).
+pub const MAX_JSON_KEYS_PER_OBJECT: usize = 8192;
+/// Most JSON values in one document: a 4 MiB file of
+/// minimal values otherwise builds ~10^6 nodes (and
+/// per-entry skipped notes) before the profile cap.
+pub const MAX_JSON_NODES: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedProfile {
@@ -66,7 +76,18 @@ pub struct ImportReport {
 /// for POSIX shell strings without expansions. No variable or
 /// glob expansion is performed (documented; `%USERPROFILE%` in a
 /// starting directory is expanded by [`expand_env`]).
+///
+/// Fail-closed (proof 16): an unterminated quote, more than
+/// [`MAX_COMMAND_TOKENS`] tokens, or a token past
+/// [`MAX_FIELD_BYTES`] yields no tokens at all — the caps
+/// `validate_report` enforces, applied during the split
+/// instead of after an unbounded allocation, and never a
+/// silently-closed quote importing a different command
+/// than the one written.
 pub fn split_command_line(cmd: &str) -> Vec<String> {
+    if cmd.len() > MAX_COMMAND_TOKENS * (MAX_FIELD_BYTES + 1) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -74,6 +95,9 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
     let mut chars = cmd.chars().peekable();
     let mut has_token = false;
     while let Some(c) = chars.next() {
+        if cur.len() > MAX_FIELD_BYTES {
+            return Vec::new();
+        }
         match c {
             c if in_single => {
                 if c == '\'' {
@@ -98,6 +122,9 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
             }
             c if c.is_whitespace() && !in_quotes => {
                 if has_token {
+                    if out.len() >= MAX_COMMAND_TOKENS {
+                        return Vec::new();
+                    }
                     out.push(std::mem::take(&mut cur));
                     has_token = false;
                 }
@@ -108,7 +135,13 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
             }
         }
     }
+    if in_quotes || in_single || cur.len() > MAX_FIELD_BYTES {
+        return Vec::new();
+    }
     if has_token {
+        if out.len() >= MAX_COMMAND_TOKENS {
+            return Vec::new();
+        }
         out.push(cur);
     }
     out
@@ -116,15 +149,20 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
 
 /// Largest output [`expand_env`] will produce. Expansion
 /// is an amplifier (a short template naming a long value
-/// many times); past the cap the output is truncated
-/// rather than allocated without bound (proof 14).
+/// many times); past the cap the expansion fails closed
+/// (empty) rather than truncating to a plausible-looking
+/// path that may name a different directory (proof 16).
 pub const MAX_EXPANDED_BYTES: usize = 8192;
 
 /// Expand `%VAR%` (Windows) and `$VAR` / `${VAR}` (POSIX) using
 /// `lookup`. Unknown variables are left as-is. Names must
 /// match `[A-Za-z_][A-Za-z0-9_]*`; anything else is literal
 /// text, never a lookup. Output is capped at
-/// [`MAX_EXPANDED_BYTES`].
+/// [`MAX_EXPANDED_BYTES`]: an expansion that would cross
+/// the cap, or a template past the examined-input cap,
+/// returns empty instead of a silently truncated result
+/// (proof 16). An exact-cap result with nothing left to
+/// expand is returned whole.
 pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     fn valid_name(name: &str) -> bool {
         let mut chars = name.chars();
@@ -132,26 +170,29 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
     fn push_capped(out: &mut String, text: &str) -> bool {
-        // Returns false when the cap is reached.
-        let room = MAX_EXPANDED_BYTES.saturating_sub(out.len());
-        if text.len() <= room {
+        // False when the text does not fit whole: no
+        // partial copy is left behind to be mistaken for
+        // a complete expansion.
+        if text.len() <= MAX_EXPANDED_BYTES.saturating_sub(out.len()) {
             out.push_str(text);
             true
         } else {
-            let mut end = room;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&text[..end]);
             false
         }
     }
     let mut out = String::new();
-    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2).collect();
+    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2 + 1).collect();
+    if chars.len() > MAX_EXPANDED_BYTES * 2 {
+        // Examined-input cap: the tail was previously
+        // dropped silently, even mid-token.
+        return String::new();
+    }
     let mut i = 0;
     while i < chars.len() {
         if out.len() >= MAX_EXPANDED_BYTES {
-            break;
+            // At the cap with input unprocessed: the full
+            // expansion is not the string built so far.
+            return String::new();
         }
         match chars[i] {
             '%' => {
@@ -169,14 +210,14 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                             expanded = true;
                             i += end + 2;
                             if !push_capped(&mut out, &v) {
-                                break;
+                                return String::new();
                             }
                         }
                     }
                 }
                 if !expanded {
                     if !push_capped(&mut out, "%") {
-                        break;
+                        return String::new();
                     }
                     i += 1;
                 }
@@ -196,33 +237,44 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                         None => (String::new(), i + 1),
                     }
                 } else {
+                    // Same 128-char name cap as %VAR%/${VAR}:
+                    // an overlong bare name is literal text,
+                    // never a lookup of its truncated prefix.
                     let mut j = i + 1;
-                    while chars
-                        .get(j)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    while j - i - 1 < 128
+                        && chars
+                            .get(j)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
                     {
                         j += 1;
                     }
-                    (chars[i + 1..j].iter().collect::<String>(), j)
+                    if chars
+                        .get(j)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        (String::new(), i + 1)
+                    } else {
+                        (chars[i + 1..j].iter().collect::<String>(), j)
+                    }
                 };
                 if valid_name(&name) {
                     if let Some(v) = lookup(&name) {
                         i = next;
                         if !push_capped(&mut out, &v) {
-                            break;
+                            return String::new();
                         }
                         continue;
                     }
                 }
                 if !push_capped(&mut out, "$") {
-                    break;
+                    return String::new();
                 }
                 i += 1;
             }
             c => {
                 let mut buf = [0u8; 4];
                 if !push_capped(&mut out, c.encode_utf8(&mut buf)) {
-                    break;
+                    return String::new();
                 }
                 i += 1;
             }
@@ -315,6 +367,7 @@ fn strip_json_comments(src: &str) -> String {
 struct JsonParser {
     chars: Vec<char>,
     pos: usize,
+    nodes: usize,
 }
 
 impl JsonParser {
@@ -343,10 +396,16 @@ impl JsonParser {
         if depth > MAX_JSON_DEPTH {
             return None;
         }
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return None;
+        }
         match self.peek()? {
             '{' => {
                 self.pos += 1;
                 let mut pairs: Vec<(String, Json)> = Vec::new();
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 // JSONC trailing comma: one comma after the
                 // last pair, never a leading/doubled comma.
                 let mut after_comma = false;
@@ -366,8 +425,13 @@ impl JsonParser {
                             // last-wins: a second
                             // `commandline`/`hidden` must not
                             // replace the value a reviewer read
-                            // first (proof round 9).
-                            if pairs.iter().any(|(k, _)| *k == key) {
+                            // first (proof round 9). Hash set,
+                            // not a linear scan: the scan was
+                            // quadratic in keys per object
+                            // (proof 16).
+                            if pairs.len() >= MAX_JSON_KEYS_PER_OBJECT
+                                || !seen_keys.insert(key.clone())
+                            {
                                 return None;
                             }
                             if self.peek()? != ':' {
@@ -543,6 +607,7 @@ fn parse_json(src: &str) -> Option<Json> {
     let mut p = JsonParser {
         chars: stripped.chars().collect(),
         pos: 0,
+        nodes: 0,
     };
     let value = p.value()?;
     // Nothing but whitespace may follow the root value: a
@@ -987,6 +1052,9 @@ pub fn import_kitty(conf: &str) -> ImportReport {
         return report;
     }
     let mut shell: Option<String> = None;
+    let mut seen_shell = false;
+    let mut duplicate_shell = false;
+    let mut include_notes = 0usize;
     for raw in conf.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -997,15 +1065,40 @@ pub fn import_kitty(conf: &str) -> ImportReport {
             continue;
         };
         if key == "shell" {
-            shell = Some(value.trim().to_string());
+            // Duplicate `shell` is refused, not silent
+            // last-wins (the JSON/TOML rule, proof 16): a
+            // second line a reviewer did not read must not
+            // replace the first.
+            if seen_shell {
+                if !duplicate_shell {
+                    report
+                        .skipped
+                        .push("kitty: duplicate shell key; refusing to import".to_string());
+                }
+                duplicate_shell = true;
+                shell = None;
+            } else {
+                seen_shell = true;
+                shell = Some(value.trim().to_string());
+            }
         } else if key == "include" {
-            report.skipped.push(format!(
-                "kitty: include {} not followed",
-                note_safe(value.trim())
-            ));
+            // Bound notes during the scan, not after a
+            // hostile file minted one per line (proof 16).
+            include_notes += 1;
+            if include_notes <= 32 {
+                report.skipped.push(format!(
+                    "kitty: include {} not followed",
+                    note_safe(value.trim())
+                ));
+            } else if include_notes == 33 {
+                report
+                    .skipped
+                    .push("kitty: further include lines omitted".to_string());
+            }
         }
     }
     match shell {
+        _ if duplicate_shell => {}
         Some(cmd) if cmd != "." => {
             let command = split_command_line(&cmd);
             if command.is_empty() {
@@ -1329,7 +1422,15 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     // report may claim (proof round 9).
     report.default_profile = report.default_profile.and_then(|d| {
         let d = d.trim().to_string();
-        report.profiles.iter().any(|p| p.name == d).then_some(d)
+        // Duplicate renaming is case-insensitive, so the
+        // default match is too, canonicalised to the kept
+        // profile's spelling instead of silently dropped
+        // (proof 16).
+        report
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&d))
+            .map(|p| p.name.clone())
     });
     report
 }

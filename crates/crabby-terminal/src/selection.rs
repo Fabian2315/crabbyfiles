@@ -408,9 +408,25 @@ pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
     while start > 0 && col - start < MAX_WORD_CHARS / 2 && is_word_char(chars[start - 1]) {
         start -= 1;
     }
+    // Expansion stopped at the cap with word characters
+    // still beyond it (or beyond the examined window):
+    // the range would be a silently truncated token, so
+    // refuse instead of presenting part as the word
+    // (proof 16).
+    if col - start >= MAX_WORD_CHARS / 2
+        && ((start == 0 && win_start > 0) || (start > 0 && is_word_char(chars[start - 1])))
+    {
+        return None;
+    }
     let mut end = col;
     while end + 1 < chars.len() && end - col < MAX_WORD_CHARS / 2 && is_word_char(chars[end + 1]) {
         end += 1;
+    }
+    if end - col >= MAX_WORD_CHARS / 2
+        && ((end + 1 < chars.len() && is_word_char(chars[end + 1]))
+            || (end + 1 >= chars.len() && line.chars().nth(win_start + end + 1).is_some()))
+    {
+        return None;
     }
     while end > start && matches!(chars[end], '.' | ':') && chars[end - 1].is_alphanumeric() {
         end -= 1;
@@ -849,10 +865,10 @@ mod hardening_tests {
         let line = "cafe\u{301} open";
         let (a, b) = word_range(line, 1).unwrap();
         assert_eq!((a, b), (0, 4));
-        // Expansion cap.
+        // Expansion cap: an over-cap token is refused,
+        // not returned as a truncated range (proof 16).
         let long = "a".repeat(50_000);
-        let (a, b) = word_range(&long, 25_000).unwrap();
-        assert!(b - a + 1 <= MAX_WORD_CHARS + 1);
+        assert_eq!(word_range(&long, 25_000), None);
     }
 
     #[test]

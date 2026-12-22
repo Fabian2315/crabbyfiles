@@ -261,7 +261,7 @@ fn note_safe(text: &str) -> String {
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(48)
         .collect();
-    if text.chars().count() > 48 {
+    if text.chars().take(49).count() > 48 {
         out.push('\u{2026}');
     }
     out
@@ -441,37 +441,64 @@ pub fn parse(text: &str) -> ParseReport {
 /// ssh glob match: `*` any run, `?` one char. Iterative
 /// two-pointer matcher, linear-ish and allocation-free, so
 /// a hostile pattern cannot backtrack the UI to death.
+/// Pattern/text past [`MAX_VALUE_CHARS`] never match
+/// (proof 16: both sides were collected whole into
+/// `Vec<char>` despite the allocation-free doc).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if pattern.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS
+        || text.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS
+    {
+        return false;
+    }
+    fn next(s: &str, at: usize) -> Option<(char, usize)> {
+        s[at..].chars().next().map(|c| (c, at + c.len_utf8()))
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+    // (pattern index after the star, text index the star
+    // has consumed up to) for backtracking.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        let (tc, tnext) = next(text, ti).expect("ti is a char boundary");
+        match next(pattern, pi) {
+            Some(('?', pnext)) => {
+                pi = pnext;
+                ti = tnext;
+            }
+            Some(('*', pnext)) => {
+                star = Some((pnext, ti));
+                pi = pnext;
+            }
+            Some((pc, pnext)) if pc == tc => {
+                pi = pnext;
+                ti = tnext;
+            }
+            _ => match star {
+                Some((pnext, mark)) => {
+                    let (_, mnext) = next(text, mark).expect("mark is a char boundary");
+                    star = Some((pnext, mnext));
+                    pi = pnext;
+                    ti = mnext;
+                }
+                None => return false,
+            },
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    while let Some(('*', pnext)) = next(pattern, pi) {
+        pi = pnext;
     }
-    pi == p.len()
+    pi == pattern.len()
 }
 
 /// Does a `Host` pattern list match `alias`? A negated
 /// match vetoes the block even if a positive pattern also
 /// matches (ssh_config(5) semantics).
 pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
+    // Past the parser's pattern cap the deciding pattern
+    // could hide beyond examination: refuse whole
+    // (proof 16).
+    if patterns.len() > MAX_PATTERNS {
+        return false;
+    }
     let mut positive = false;
     for pattern in patterns {
         if let Some(negated) = pattern.strip_prefix('!') {
@@ -490,7 +517,8 @@ pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
 pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for block in &config.blocks {
+    // Forged configs are bounded like parsed ones.
+    for block in config.blocks.iter().take(MAX_BLOCKS) {
         if let BlockKind::Host(patterns) = &block.kind {
             for pattern in patterns {
                 if !pattern.starts_with('!')
@@ -633,7 +661,10 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
 /// The effective options for one alias after first-value-wins
 /// resolution. Modelled fields are typed; everything else
 /// known lands in `extras` (lower-cased keyword → value).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `Debug` carries counts/presence only: command hooks,
+/// identity paths and extras values never reach a log
+/// through it (proof 16).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EffectiveHost {
     pub alias: String,
     pub hostname: String,
@@ -653,6 +684,28 @@ pub struct EffectiveHost {
     /// Blocks that contributed, by opening line.
     pub matched_block_lines: Vec<usize>,
     pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for EffectiveHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveHost")
+            .field(
+                "alias",
+                &crate::host_osc::sanitize_host_text(&self.alias, 64),
+            )
+            .field("port", &self.port)
+            .field("identity_files", &self.identity_files.len())
+            .field("certificate_files", &self.certificate_files.len())
+            .field("forwards", &self.forwards.len())
+            .field("proxy_jump", &self.proxy_jump.is_some())
+            .field("proxy_command", &self.proxy_command.is_some())
+            .field("local_command", &self.local_command.is_some())
+            .field("remote_command", &self.remote_command.is_some())
+            .field("extras", &self.extras.len())
+            .field("matched_block_lines", &self.matched_block_lines.len())
+            .field("warnings", &self.warnings.len())
+            .finish_non_exhaustive()
+    }
 }
 
 fn truthy(value: &str) -> bool {
@@ -757,18 +810,28 @@ pub fn expand_tokens(
     // hostname amplified a 2 KiB value into megabytes, and
     // unknown tokens minted a note each (proof 13). Past
     // the cap the expansion stops and says so once.
+    // Examined input is capped too, and the output length
+    // is tracked, not recounted per character: empty
+    // replacements never grew the output, so the output
+    // cap alone let a hostile value scan without bound,
+    // and `out.chars().count()` per step was quadratic
+    // (proof 16).
     const MAX_EXPANDED_CHARS: usize = 8192;
+    const MAX_EXAMINED_CHARS: usize = 16_384;
     const MAX_NOTES: usize = 32;
     let mut out = String::with_capacity(value.len().min(MAX_EXPANDED_CHARS));
+    let mut out_chars = 0usize;
     let mut notes = Vec::new();
-    let mut note = |notes: &mut Vec<String>, text: String| {
+    let note = |notes: &mut Vec<String>, text: String| {
         if notes.len() < MAX_NOTES {
             notes.push(text);
         }
     };
     let mut chars = value.chars();
+    let mut examined = 0usize;
     while let Some(c) = chars.next() {
-        if out.chars().count() >= MAX_EXPANDED_CHARS {
+        examined += 1;
+        if examined > MAX_EXAMINED_CHARS || out_chars >= MAX_EXPANDED_CHARS {
             note(
                 &mut notes,
                 "token expansion cap reached; value truncated".into(),
@@ -777,8 +840,10 @@ pub fn expand_tokens(
         }
         if c != '%' {
             out.push(c);
+            out_chars += 1;
             continue;
         }
+        examined += 1;
         let replacement: Option<String> = match chars.next() {
             Some('%') => Some("%".into()),
             Some('h') => Some(hostname.to_string()),
@@ -804,8 +869,9 @@ pub fn expand_tokens(
             }
         };
         if let Some(replacement) = replacement {
-            let room = MAX_EXPANDED_CHARS.saturating_sub(out.chars().count());
-            if replacement.chars().count() > room {
+            let room = MAX_EXPANDED_CHARS.saturating_sub(out_chars);
+            let replacement_chars = replacement.chars().take(room + 1).count();
+            if replacement_chars > room {
                 out.extend(replacement.chars().take(room));
                 note(
                     &mut notes,
@@ -813,6 +879,7 @@ pub fn expand_tokens(
                 );
                 break;
             }
+            out_chars += replacement_chars;
             out.push_str(&replacement);
         }
     }
@@ -1196,13 +1263,26 @@ pub struct JumpHop {
 /// `ProxyCommand`/`LocalCommand`; when one is configured the
 /// plan says so in `blocked` and the caller must decide
 /// explicitly rather than the planner smuggling it in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts only, never argv values.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionPlan {
     pub target: EffectiveHost,
     pub hops: Vec<JumpHop>,
     pub argv: Vec<String>,
     pub risks: Vec<Risk>,
     pub blocked: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionPlan")
+            .field("target", &self.target)
+            .field("hops", &self.hops.len())
+            .field("argv", &self.argv.len())
+            .field("risks", &self.risks.len())
+            .field("blocked", &self.blocked.is_some())
+            .finish()
+    }
 }
 
 /// Parse one `ProxyJump` element: `[user@]host[:port]`.
@@ -1379,19 +1459,27 @@ pub fn plan_connection(
 }
 
 /// Content-light summary for agent/UI lists: counts and
-/// risk codes, no paths, no command text.
+/// risk codes, no paths, no command text. Forged plan
+/// fields are sanitised and bounded (proof 16): the
+/// summary is an agent/UI surface, not an escape echo.
 pub fn summary(plan: &ConnectionPlan) -> String {
-    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code).collect();
+    let codes: Vec<String> = plan
+        .risks
+        .iter()
+        .take(16)
+        .map(|r| crate::host_osc::sanitize_host_text(r.code, 32))
+        .collect();
     format!(
-        "{} -> {}@{}:{} via {} hop(s), {} identit(y/ies), {} forward(s), risks [{}]{}",
-        plan.target.alias,
-        plan.target.user,
-        plan.target.hostname,
+        "{} -> {}@{}:{} via {} hop(s), {} identit(y/ies), {} forward(s), risks [{}{}]{}",
+        crate::host_osc::sanitize_host_text(&plan.target.alias, 64),
+        crate::host_osc::sanitize_host_text(&plan.target.user, 64),
+        crate::host_osc::sanitize_host_text(&plan.target.hostname, 64),
         plan.target.port,
         plan.hops.len(),
         plan.target.identity_files.len(),
         plan.target.forwards.len(),
         codes.join(", "),
+        if plan.risks.len() > 16 { ", ..." } else { "" },
         if plan.blocked.is_some() {
             "; BLOCKED: local command hook configured"
         } else {

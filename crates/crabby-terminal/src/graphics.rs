@@ -641,9 +641,24 @@ impl KittyCommand {
     }
 }
 
+/// Decoded length implied by the encoded length and
+/// trailing padding alone, without scanning the payload:
+/// the cap check must not need the alphabet scan first
+/// (proof 16).
+fn base64_implied_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = bytes.iter().rev().take(2).filter(|b| **b == b'=').count();
+    Some(bytes.len() / 4 * 3 - padding)
+}
+
 /// Strict base64 validation + decoded-length computation.
 /// Whitespace is *not* accepted inside a kitty payload (the
 /// spec forbids it and leniency hides truncation bugs).
+/// A payload whose implied decoded length passes
+/// [`MAX_KITTY_TOTAL_BYTES`] is refused before the
+/// alphabet scan, not after scanning it whole.
 pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -653,6 +668,15 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
         return Err(GraphicsError::Malformed(
             "base64 length not a multiple of 4",
         ));
+    }
+    if let Some(implied) = base64_implied_len(bytes) {
+        if implied > MAX_KITTY_TOTAL_BYTES {
+            return Err(GraphicsError::TooLarge {
+                what: "decoded base64",
+                limit: MAX_KITTY_TOTAL_BYTES as u64,
+                got: implied as u64,
+            });
+        }
     }
     let mut padding = 0usize;
     for (idx, &b) in bytes.iter().enumerate() {
@@ -697,6 +721,17 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
 /// Decode bounded base64 (used for PNG header probing and by
 /// tests). Refuses to allocate past `cap` decoded bytes.
 pub fn base64_decode_capped(text: &str, cap: usize) -> Result<Vec<u8>, GraphicsError> {
+    // Cap from the implied length first: an over-cap
+    // payload is refused without scanning its alphabet.
+    if let Some(implied) = base64_implied_len(text.as_bytes()) {
+        if implied > cap {
+            return Err(GraphicsError::TooLarge {
+                what: "decoded base64",
+                limit: cap as u64,
+                got: implied as u64,
+            });
+        }
+    }
     let len = base64_decoded_len(text)?;
     if len > cap {
         return Err(GraphicsError::TooLarge {

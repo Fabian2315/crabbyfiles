@@ -28,11 +28,26 @@ pub const MAX_TOP: usize = 20;
 pub const MAX_DISPLAY_CHARS: usize = 80;
 
 /// One finished-or-running command, distilled from a block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts/lengths only, never command
+/// text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRecord {
     pub command: Option<String>,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for CommandRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandRecord")
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().count()),
+            )
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 impl From<&CommandBlock> for CommandRecord {
@@ -135,6 +150,10 @@ pub struct HistoryStats {
     pub longest_failure_streak: usize,
     /// Failures at the tail (most recent commands).
     pub current_failure_streak: usize,
+    /// Input past [`MAX_RECORDS`] was dropped; the stats
+    /// cover only the most recent records (proof 16:
+    /// previously silent).
+    pub truncated_input: bool,
 }
 
 /// Percentile of a sorted slice, nearest-rank, `p` in 1..=100.
@@ -150,13 +169,15 @@ fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
 /// `top_n` is clamped to [`MAX_TOP`].
 pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     let top_n = top_n.min(MAX_TOP);
-    let records = if records.len() > MAX_RECORDS {
+    let truncated_input = records.len() > MAX_RECORDS;
+    let records = if truncated_input {
         &records[records.len() - MAX_RECORDS..]
     } else {
         records
     };
     let mut stats = HistoryStats {
         total: records.len(),
+        truncated_input,
         ..HistoryStats::default()
     };
     let mut durations: Vec<u64> = Vec::new();

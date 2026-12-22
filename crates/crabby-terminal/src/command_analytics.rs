@@ -48,7 +48,9 @@ pub const DEFAULT_SLOW_MS: u64 = 5_000;
 
 /// One command block, reduced to what analytics may see.
 /// Construct directly or via [`BlockRecord::from_block`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts/lengths only, never command
+/// text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct BlockRecord {
     pub prompt_line: usize,
     /// Command text as reported by OSC 133;E. Consumed for
@@ -61,6 +63,22 @@ pub struct BlockRecord {
     pub duration_ms: Option<u64>,
     /// True once OSC 133;D (or the next prompt) closed it.
     pub finished: bool,
+}
+
+impl std::fmt::Debug for BlockRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockRecord")
+            .field("prompt_line", &self.prompt_line)
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().count()),
+            )
+            .field("output_lines", &self.output_lines)
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl BlockRecord {
@@ -123,13 +141,22 @@ pub struct CommandReport {
     pub top_programs: Vec<(String, usize)>,
     /// Commands whose text carried a secret marker.
     pub redacted_commands: usize,
+    /// Input past [`MAX_BLOCKS`] was dropped; the report
+    /// covers only the most recent blocks (proof 16:
+    /// previously silent).
+    pub truncated_input: bool,
 }
 
 impl CommandReport {
-    /// One-line, agent-safe summary: counts only.
+    /// One-line, agent-safe summary: counts only. Forged
+    /// counts are clamped to the report's own total and
+    /// the permille to 1000 (proof 16).
     pub fn summary(&self) -> String {
         let success = match self.success_permille {
-            Some(p) => format!("{}.{}% success", p / 10, p % 10),
+            Some(p) => {
+                let p = p.min(1000);
+                format!("{}.{}% success", p / 10, p % 10)
+            }
             None => "no exit codes reported".into(),
         };
         let duration = match &self.durations {
@@ -137,22 +164,26 @@ impl CommandReport {
                 ", median {} ms, p90 {} ms, {} slow",
                 d.median_ms,
                 d.p90_ms,
-                self.slow_blocks.len()
+                self.slow_blocks.len().min(self.total)
             ),
             None => String::new(),
         };
-        format!(
+        let mut text = format!(
             "{} command(s): {} succeeded, {} failed, {} unknown exit ({}){}; \
              longest failure streak {}, current {}",
             self.total,
-            self.succeeded,
-            self.failed,
-            self.unknown_exit,
+            self.succeeded.min(self.total),
+            self.failed.min(self.total),
+            self.unknown_exit.min(self.total),
             success,
             duration,
-            self.longest_failure_streak,
-            self.current_failure_streak
-        )
+            self.longest_failure_streak.min(self.total),
+            self.current_failure_streak.min(self.total)
+        );
+        if self.truncated_input {
+            text.push_str("; input truncated to most recent blocks");
+        }
+        text
     }
 }
 
@@ -462,7 +493,8 @@ pub fn analyse(blocks: &[BlockRecord]) -> CommandReport {
 /// Analyse blocks; `slow_ms` is the slow-block threshold.
 /// Input past [`MAX_BLOCKS`] keeps the most recent blocks.
 pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
-    let blocks = if blocks.len() > MAX_BLOCKS {
+    let truncated_input = blocks.len() > MAX_BLOCKS;
+    let blocks = if truncated_input {
         &blocks[blocks.len() - MAX_BLOCKS..]
     } else {
         blocks
@@ -485,6 +517,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
         max_output_lines: 0,
         top_programs: Vec::new(),
         redacted_commands: 0,
+        truncated_input,
     };
     let mut exit_counts: BTreeMap<i32, usize> = BTreeMap::new();
     let mut program_counts: BTreeMap<String, usize> = BTreeMap::new();

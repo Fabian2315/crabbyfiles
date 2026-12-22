@@ -392,6 +392,12 @@ impl ITerm2Assembler {
         if self.parts > MAX_ITERM2_PARTS {
             return Err(fail(self, "too many FilePart chunks; image dropped"));
         }
+        // Cap before content: a part past the remaining
+        // budget is refused without scanning it whole
+        // (proof 16).
+        if base64_part.len() > MAX_OSC1337_BYTES.saturating_sub(self.encoded_chars) {
+            return Err(fail(self, "multipart image exceeds cap; dropped"));
+        }
         // Validate shape without decoding the whole stream.
         if let Err(e) = base64_decoded_len(base64_part) {
             return Err(fail(self, &format!("bad FilePart: {e:?}")));

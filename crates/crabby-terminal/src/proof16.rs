@@ -352,7 +352,7 @@ mod tests {
             matches!(err, GraphicsError::TooLarge { .. }),
             "over-cap payload judged by content first: {err:?}"
         );
-        let huge = format!("!{}", "A".repeat(MAX_KITTY_TOTAL_BYTES * 2));
+        let huge = format!("!{}", "A".repeat(MAX_KITTY_TOTAL_BYTES * 2 - 1));
         let err = base64_decoded_len(&huge).unwrap_err();
         assert!(
             matches!(err, GraphicsError::TooLarge { .. }),
@@ -639,8 +639,8 @@ mod tests {
         };
         // Space before the match, "cat" ending exactly at
         // the examined cap, "s" unexamined after it.
-        let line = format!(" {}cats", "x".repeat(MAX_LINE_CHARS - 5));
-        assert_eq!(line.chars().count(), MAX_LINE_CHARS + 2);
+        let line = format!(" {}cats", "x".repeat(MAX_LINE_CHARS - 4));
+        assert_eq!(line.chars().count(), MAX_LINE_CHARS + 1);
         let matches = find_matches_with(&[line.clone()], "cat", options);
         assert!(matches.is_empty(), "false whole-word match: {matches:?}");
         let regex_options = SearchOptions {

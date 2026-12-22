@@ -519,7 +519,11 @@ impl FunctionalKey {
             PrintScreen => 57361,
             Pause => 57362,
             Menu => 57363,
-            F(n) => 57363 + n.clamp(1, 35) as u32,
+            // Forged F(0)/F(36+) are not F1/F35: codepoint
+            // 0 is invalid, so encoders refuse the report
+            // instead of sending a different key (proof 16).
+            F(n) if (1..=35).contains(&n) => 57363 + n as u32,
+            F(_) => 0,
             Keypad0 => 57399,
             Keypad1 => 57400,
             Keypad2 => 57401,
