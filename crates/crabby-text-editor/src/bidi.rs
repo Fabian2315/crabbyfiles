@@ -246,6 +246,9 @@ pub struct BidiReport {
     pub formatting_removed: usize,
     pub overflow_embeddings: usize,
     pub base_rtl: bool,
+    /// Input exceeded [`MAX_BIDI_CHARS`]; counts/layout cover
+    /// only the capped prefix.
+    pub truncated: bool,
 }
 
 impl BidiReport {
@@ -257,7 +260,7 @@ impl BidiReport {
             self.max_level,
             self.runs,
             if self.base_rtl { "rtl" } else { "ltr" }
-        )
+        ) + if self.truncated { " (truncated)" } else { "" }
     }
 }
 
@@ -309,12 +312,15 @@ pub fn resolve_levels(
     text: &str,
     base: Option<BaseDirection>,
 ) -> (Vec<(BidiClass, u8)>, BidiReport) {
-    let chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS).collect();
+    let mut chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS + 1).collect();
+    let truncated = chars.len() > MAX_BIDI_CHARS;
+    chars.truncate(MAX_BIDI_CHARS);
     let base_dir = base.unwrap_or_else(|| paragraph_direction(text));
     let base_level = base_dir.level();
     let mut report = BidiReport {
         chars: chars.len(),
         base_rtl: base_dir == BaseDirection::Rtl,
+        truncated,
         ..Default::default()
     };
 
@@ -628,6 +634,11 @@ pub fn resolve_levels(
         .iter()
         .filter(|&&c| bidi_class(c).is_formatting())
         .count();
+    report.runs = levels
+        .windows(2)
+        .filter(|w| (w[0] % 2) != (w[1] % 2))
+        .count()
+        + usize::from(!levels.is_empty());
     (classes.into_iter().zip(levels).collect(), report)
 }
 
@@ -845,5 +856,16 @@ mod tests {
         assert!(r.rtl_chars >= 3);
         assert!(!r.base_rtl);
         assert!(r.summary().contains("chars"));
+    }
+    #[test]
+    fn proof7_bidi_truncation_reported() {
+        let text = "a".repeat(MAX_BIDI_CHARS + 10);
+        let (_, report) = resolve_levels(&text, None);
+        assert!(report.truncated);
+        assert!(report.runs >= 1);
+        let (_, report) = visual_order(&text, None);
+        assert!(report.truncated);
+        let (_, report) = resolve_levels("abc", None);
+        assert!(!report.truncated);
     }
 }

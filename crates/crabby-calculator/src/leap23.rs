@@ -201,7 +201,9 @@ impl SectionProps {
     }
     /// Elastic section modulus about x, `i_x / c` (m^3), `c` = distance from centroidal x-axis to the extreme fibre (m, positive).
     pub fn section_modulus_x(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        // Public fields: a forged negative second moment must
+        // not dress up as a (negative) section modulus.
+        if sf_pos_bounded(c) && nonneg(self.i_x) {
             ok(self.i_x / c)
         } else {
             None
@@ -209,7 +211,7 @@ impl SectionProps {
     }
     /// Elastic section modulus about y, `i_y / c` (m^3).
     pub fn section_modulus_y(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        if sf_pos_bounded(c) && nonneg(self.i_y) {
             ok(self.i_y / c)
         } else {
             None
@@ -252,12 +254,25 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if pts.len() < 3 || pts.len() > MAX_SECTION_POLYGON_VERTICES {
         return None;
     }
+    // Translate to the first vertex before accumulating:
+    // raw line-integral moments cancel catastrophically
+    // for a small section far from the origin (a unit
+    // square at 1e6 reported i_x = 21.08, not 1/12). The
+    // centroid is shifted back at the end; centroidal
+    // moments are translation-invariant.
+    let (ox, oy) = pts[0];
+    if !sf_bounded(ox, 1.0e7) || !sf_bounded(oy, 1.0e7) {
+        return None;
+    }
     let (mut cross_sum, mut cx_sum, mut cy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut ix_sum, mut iy_sum, mut ixy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..pts.len() {
-        let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % pts.len()];
-        if !sf_bounded(x1, 1.0e7) || !sf_bounded(y1, 1.0e7) {
+        let (x1, y1) = (pts[i].0 - ox, pts[i].1 - oy);
+        let (x2, y2) = (
+            pts[(i + 1) % pts.len()].0 - ox,
+            pts[(i + 1) % pts.len()].1 - oy,
+        );
+        if !sf_bounded(pts[i].0, 1.0e7) || !sf_bounded(pts[i].1, 1.0e7) {
             return None;
         }
         let cross = x1 * y2 - x2 * y1;
@@ -274,6 +289,9 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     }
     let cx = cx_sum / (6.0 * signed_area);
     let cy = cy_sum / (6.0 * signed_area);
+    // Centroid in the original frame (moments below use the
+    // translated cx/cy, as the parallel-axis shift requires).
+    let (centroid_x, centroid_y) = (cx + ox, cy + oy);
     // Raw moments carry the winding sign; normalise after the axis shift.
     let sign = signed_area.signum();
     let i_x = sign * (ix_sum / 12.0 - signed_area * cy * cy);
@@ -282,7 +300,7 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if i_x < 0.0 || i_y < 0.0 {
         return None;
     }
-    SectionProps::sf_new(signed_area.abs(), cx, cy, i_x, i_y, i_xy)
+    SectionProps::sf_new(signed_area.abs(), centroid_x, centroid_y, i_x, i_y, i_xy)
 }
 
 // ---- Structural mechanics: stress state, buckling, torsion, axial ----
@@ -1179,7 +1197,16 @@ pub fn heat_thermal_resistance_cylindrical(
     {
         return None;
     }
-    ok((r_outer / r_inner).ln() / (2.0 * SF_PI * conductivity * length))
+    // ln(r_outer) - ln(r_inner): the ratio itself overflows
+    // for radii at opposite ends of the accepted domain;
+    // ln_1p keeps precision when the radii are close.
+    let ratio_minus_one = (r_outer - r_inner) / r_inner;
+    let log_ratio = if ratio_minus_one < 0.5 {
+        ratio_minus_one.ln_1p()
+    } else {
+        r_outer.ln() - r_inner.ln()
+    };
+    ok(log_ratio / (2.0 * SF_PI * conductivity * length))
 }
 
 /// Fin parameter `m = sqrt(h P / (k A_c))` (1/m) for a straight fin of uniform cross-section: perimeter `perimeter` (m), cross-sectional
@@ -2694,12 +2721,13 @@ fn ml23_uniform(rng: &mut SplitMix64) -> f64 {
 }
 /// Euclidean distance; `None` if the squared sum overflows to non-finite.
 fn ml23_distance(a: &[f64], b: &[f64]) -> Option<f64> {
-    let mut s = 0.0;
+    // hypot accumulation: d*d overflows at |d| ~ 1e200
+    // though the distance itself is representable.
+    let mut dist = 0.0f64;
     for i in 0..a.len() {
-        let d = a[i] - b[i];
-        s += d * d;
+        dist = dist.hypot(a[i] - b[i]);
     }
-    ok(s.sqrt())
+    ok(dist)
 }
 /// Feature standardiser: per-column mean / population standard deviation.
 /// Zero-variance columns get scale 1 (so they map to 0 after centring).
@@ -3788,13 +3816,38 @@ fn interp23_check_scattered(
 /// the node range is refused (`None`), never extrapolated or clamped.
 #[derive(Clone, Debug, PartialEq)]
 struct Hermite23 {
+    /// Nodes divided by `x_scale` (a power of two, 1.0 for
+    /// ordinary magnitudes); slopes are dy/dx in scaled
+    /// coordinates.
     xs: Vec<f64>,
     ys: Vec<f64>,
     slopes: Vec<f64>,
+    /// Power-of-two node scaling, as in the natural cubic
+    /// spline: a span like [-1e308, 1e308] has h = inf in
+    /// raw coordinates, which made delta = 0 and returned
+    /// the left value at the midpoint instead of the true
+    /// interpolant. Exact scaling, engaged only past 2^500.
+    x_scale: f64,
+}
+
+/// Power-of-two scale bringing the largest |x| into
+/// [1, 2), or 1.0 when the nodes are already ordinary.
+fn node23_x_scale(xs: &[f64]) -> f64 {
+    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs <= 2f64.powi(500) {
+        return 1.0;
+    }
+    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
+    f64::from_bits(exp_field << 52)
 }
 impl Hermite23 {
     fn segment(&self, x: f64) -> Option<usize> {
-        if !fin(x) || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        // `x` is in original coordinates; nodes are scaled.
+        if !fin(x) {
+            return None;
+        }
+        let x = x / self.x_scale;
+        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         match self
@@ -3807,6 +3860,7 @@ impl Hermite23 {
     }
     fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let t = (x - self.xs[i]) / h;
         let (t2, t3) = (t * t, t * t * t);
@@ -3817,17 +3871,22 @@ impl Hermite23 {
     }
     fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let t = (x - self.xs[i]) / h;
-        ok(((6.0 * t * t - 6.0 * t) * self.ys[i]
+        // Derivative in scaled coordinates, divided by the
+        // scale to return to original coordinates.
+        ok((((6.0 * t * t - 6.0 * t) * self.ys[i]
             + (3.0 * t * t - 4.0 * t + 1.0) * h * self.slopes[i]
             + (-6.0 * t * t + 6.0 * t) * self.ys[i + 1]
             + (3.0 * t * t - 2.0 * t) * h * self.slopes[i + 1])
             / h)
+            / self.x_scale)
     }
     /// Antiderivative from `xs[0]` to `x` (exact for the cubic pieces).
     fn integral_to(&self, x: f64) -> Option<f64> {
         let seg = self.segment(x)?;
+        let x = x / self.x_scale;
         let mut total = 0.0;
         for i in 0..=seg {
             let h = self.xs[i + 1] - self.xs[i];
@@ -3839,7 +3898,8 @@ impl Hermite23 {
                     + (-0.5 * t4 + t3) * self.ys[i + 1]
                     + (0.25 * t4 - t3 / 3.0) * h * self.slopes[i + 1]);
         }
-        ok(total)
+        // Antiderivative is in scaled coordinates.
+        ok(total * self.x_scale)
     }
 }
 /// PCHIP: monotone piecewise cubic Hermite interpolation with
@@ -3852,6 +3912,9 @@ impl Pchip {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<Self> {
         interp23_check_nodes(xs, ys, 2)?;
         let n = xs.len();
+        let x_scale = node23_x_scale(xs);
+        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
+        let xs = &xs[..];
         let h: Vec<f64> = (0..n - 1).map(|i| xs[i + 1] - xs[i]).collect();
         let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
         if delta.iter().any(|v| !fin(*v)) {
@@ -3882,6 +3945,7 @@ impl Pchip {
             xs: xs.to_vec(),
             ys: ys.to_vec(),
             slopes,
+            x_scale,
         }))
     }
     /// One-sided endpoint slope with the Fritsch-Carlson limiter.
@@ -3923,13 +3987,23 @@ pub fn idw_interpolate(
     }
     let (n, d) = interp23_check_scattered(points, values, MAX_INTERP23_POINTS)?;
     ml23_check_row(query, d)?;
-    let (mut num, mut den) = (0.0, 0.0);
+    // Scale weights by the nearest distance: raw d^-power
+    // overflows for a very close point and underflows to
+    // all-zero for very far ones, though the weighted
+    // average is representable either way.
+    let mut dists = Vec::with_capacity(n);
+    let mut d_min = f64::INFINITY;
     for i in 0..n {
         let dist = ml23_distance(&points[i], query)?;
         if dist == 0.0 {
             return ok(values[i]);
         }
-        let w = dist.powf(-power);
+        d_min = d_min.min(dist);
+        dists.push(dist);
+    }
+    let (mut num, mut den) = (0.0, 0.0);
+    for i in 0..n {
+        let w = (d_min / dists[i]).powf(power);
         if !fin(w) {
             return None;
         }

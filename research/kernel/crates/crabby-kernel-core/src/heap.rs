@@ -191,6 +191,10 @@ impl<'a> Heap<'a> {
     /// handled outcome — early boot must degrade, not panic, when
     /// a driver asks for more than the arena holds).
     pub fn alloc(&mut self, size: usize, align: usize) -> Result<Option<usize>, HeapError> {
+        // Fail closed on a corrupt chain even when an early
+        // free hole would fit: handing out memory from a heap
+        // validate()/free() refuse masks the corruption.
+        self.validate()?;
         if size == 0 {
             return Err(HeapError::InvalidSize);
         }
@@ -394,6 +398,9 @@ impl<'a> Heap<'a> {
     /// the shell's zeroing/canary checks; the shell normally hands
     /// out raw pointers instead).
     pub fn payload_mut(&mut self, payload: usize, size: usize) -> Option<&mut [u8]> {
+        // Same fail-closed rule as alloc/free: a corrupt chain
+        // exposes no payload, even a well-formed early one.
+        self.validate().ok()?;
         // Only a live allocation's exact payload, up to its
         // requested size: an arbitrary offset would let callers
         // rewrite block headers / other allocations through this
@@ -709,5 +716,35 @@ mod proof3_tests {
         let _a = heap.alloc(128, 16).unwrap().unwrap();
         heap.write_u64(24, 36);
         assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_alloc_and_payload_mut_refuse_corrupt_chain() {
+        // Seeded: alloc first-fit returned a payload from an early
+        // free block and payload_mut exposed a live payload even
+        // when a later block header was corrupt; free()/validate()
+        // refused the same heap. Corruption must fail closed on
+        // every entry point, not only on free.
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let a = heap.alloc(64, 16).unwrap().unwrap();
+        let b = heap.alloc(64, 16).unwrap().unwrap();
+        heap.free(a).unwrap(); // early free hole alloc would reuse
+        let next = align_up(b + 64, 16);
+        heap.arena[next] = 0xFF; // corrupt free neighbour magic
+        let a = b;
+        assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
+        assert!(
+            heap.alloc(32, 16).is_err(),
+            "alloc succeeded on corrupt heap"
+        );
+        assert!(
+            heap.payload_mut(a, 64).is_none(),
+            "payload exposed on corrupt heap"
+        );
     }
 }

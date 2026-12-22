@@ -29,6 +29,14 @@ pub const MAX_METADATA_ITEMS: usize = 1_024;
 pub const MAX_EXIF_ENTRIES: usize = 512;
 /// Longest metadata string kept (chars).
 pub const MAX_METADATA_STRING_CHARS: usize = 256;
+/// Most pixels one soft-proof/gamut pass processes. A
+/// consistent canvas can be 8192x8192 (67M px); sibling
+/// modules cap canvas passes at 16.7M px.
+pub const MAX_COLOR_MGMT_PIXELS: usize = 16_777_216;
+
+fn canvas_ok(canvas: &Canvas) -> bool {
+    crate::imaging::is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_COLOR_MGMT_PIXELS
+}
 
 /// ICC rendering intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +164,12 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
         return Err("missing ICC 'acsp' signature".into());
     }
     let declared_size = be_u32(bytes, 0).ok_or("truncated ICC header")?;
+    // The size field is the profile length: a mismatch
+    // means truncation or trailing junk, and a profile
+    // without even a tag-count word is not a profile.
+    if declared_size as usize != bytes.len() || bytes.len() < 132 {
+        return Err("ICC declared size does not match the profile length".into());
+    }
     let version = be_u32(bytes, 8).ok_or("truncated ICC header")?;
     let intent_code = be_u32(bytes, 64).ok_or("truncated ICC header")?;
 
@@ -181,6 +195,12 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
                 .ok_or("ICC tag overflow")?;
             if end > bytes.len() as u64 {
                 return Err(format!("ICC tag {sig:?} data runs past the profile"));
+            }
+            // Tag data lives after the tag table; pointing
+            // into the header/table (or nowhere, size 0 with
+            // a wild offset) is corrupt, not a shared tag.
+            if size == 0 || (offset as usize) < table_end {
+                return Err(format!("ICC tag {sig:?} points into the header/table"));
             }
             tags.push(IccTag {
                 signature: sig,
@@ -228,7 +248,12 @@ fn naive_srgb(c: f32, m: f32, y: f32, k: f32, alpha: u32) -> u32 {
 }
 
 /// Total ink coverage 0..=4 for a colour's naive CMYK.
+/// A fully transparent pixel lays down no ink: its stored
+/// RGB is invisible and must not report an ink load.
 pub fn naive_total_ink(color: u32) -> f32 {
+    if color >> 24 == 0 {
+        return 0.0;
+    }
     let (c, m, y, k) = naive_cmyk(color);
     c + m + y + k
 }
@@ -239,11 +264,12 @@ pub fn naive_total_ink(color: u32) -> f32 {
 /// the simulation slightly: Saturation boosts saturation
 /// before conversion, Perceptual compresses towards mid-grey
 /// by 5%, colorimetric intents pass through. Alpha preserved;
-/// fully transparent pixels pass through untouched.
+/// fully transparent pixels canonicalise to transparent
+/// black (their stored RGB is not a colour to proof).
 pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> u32 {
     let alpha = (color >> 24) & 0xff;
     if alpha == 0 {
-        return color;
+        return 0;
     }
     let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
     let prepared = match intent {
@@ -281,7 +307,7 @@ pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> 
 /// Apply [`soft_proof_pixel`] to every pixel; returns how
 /// many changed. Inconsistent canvases are left alone.
 pub fn apply_soft_proof(canvas: &mut Canvas, intent: RenderingIntent, ink_limit: f32) -> usize {
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    if !canvas_ok(canvas) {
         return 0;
     }
     let mut changed = 0;
@@ -311,7 +337,9 @@ impl GamutReport {
         if self.total_pixels == 0 {
             0.0
         } else {
-            self.out_of_gamut as f32 / self.total_pixels as f32
+            // Fields are pub: a forged report cannot claim
+            // a fraction past 1.
+            (self.out_of_gamut as f64 / self.total_pixels as f64).min(1.0) as f32
         }
     }
 }
@@ -324,7 +352,7 @@ pub fn gamut_report(canvas: &Canvas, ink_limit: f32) -> GamutReport {
         max_ink: 0.0,
         ink_limit: limit,
     };
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    if !canvas_ok(canvas) {
         return report;
     }
     for &px in &canvas.pixels {
@@ -345,7 +373,10 @@ pub fn gamut_report(canvas: &Canvas, ink_limit: f32) -> GamutReport {
 /// is out of gamut, transparent elsewhere (the classic gamut
 /// warning overlay). `None` for an inconsistent canvas.
 pub fn gamut_warning_mask(canvas: &Canvas, ink_limit: f32) -> Option<Canvas> {
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    // Full consistency, not just buffer length: Canvas::new
+    // clamps dimensions, so a 10000x1 hand-built canvas
+    // would otherwise yield a silently truncated 8192x1 mask.
+    if !canvas_ok(canvas) {
         return None;
     }
     let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
@@ -395,6 +426,8 @@ impl JpegSegment {
             0xC4 => "DHT".into(),
             0xFE => "COM".into(),
             0xE0..=0xEF => format!("APP{}", self.marker - 0xE0),
+            0xC8 => "JPG".into(),
+            0xCC => "DAC".into(),
             0xC0..=0xCF => format!("SOF{}", self.marker - 0xC0),
             other => format!("FF{other:02X}"),
         }
@@ -435,6 +468,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             return Err(format!("unexpected JPEG marker FF{marker:02X}"));
         }
         if marker == 0xD9 {
+            if at + 2 != bytes.len() {
+                return Err("trailing bytes after JPEG EOI".into());
+            }
             segments.push(JpegSegment { marker, length: 0 });
             return Ok(segments);
         }
@@ -525,6 +561,13 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     if entries_end > bytes.len() {
         return Err("EXIF IFD runs past the block".into());
     }
+    // The next-IFD offset word must also be present and,
+    // when nonzero, point inside the block (a cycle back
+    // to IFD0 is a classic hostile TIFF).
+    let next_ifd = u32_at(entries_end).ok_or("EXIF IFD missing next-offset word")? as usize;
+    if next_ifd != 0 && (next_ifd >= bytes.len() || next_ifd == ifd0) {
+        return Err("EXIF next-IFD offset out of range".into());
+    }
 
     // Value bytes for an entry: inline when they fit in the
     // 4-byte field, else at the pointed-to offset.
@@ -594,23 +637,46 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
         little_endian: little,
         ..ExifSummary::default()
     };
+    let mut seen_known: Vec<u16> = Vec::new();
     for i in 0..count {
         let at = ifd0 + 2 + i * 12;
         let tag = match u16_at(at) {
             Some(t) => t,
             None => continue,
         };
+        // Known tags have fixed types; a Make stored as
+        // SHORTs or an Orientation as ASCII is corrupt, and
+        // a duplicate known tag must not silently overwrite
+        // (or erase) the first value.
+        let want_type = match tag {
+            0x010F | 0x0110 | 0x0131 | 0x0132 => Some(2u16), // ASCII
+            0x0112 => Some(3),                               // SHORT
+            0x011A | 0x011B => Some(5),                      // RATIONAL
+            _ => None,
+        };
+        if let Some(want) = want_type {
+            if seen_known.contains(&tag) {
+                return Err(format!("duplicate EXIF tag {tag:#06x}"));
+            }
+            seen_known.push(tag);
+            if u16_at(at + 2) != Some(want) {
+                return Err(format!("EXIF tag {tag:#06x} has the wrong type"));
+            }
+        }
         match tag {
             0x010F => summary.make = ascii(at),
             0x0110 => summary.model = ascii(at),
             0x0112 => {
                 summary.orientation = value_bytes(at).and_then(|raw| {
                     if raw.len() >= 2 {
-                        Some(if little {
+                        let v = if little {
                             u16::from_le_bytes([raw[0], raw[1]])
                         } else {
                             u16::from_be_bytes([raw[0], raw[1]])
-                        })
+                        };
+                        // Orientation is 1..=8; anything else
+                        // is not a rotation we can report.
+                        (1..=8).contains(&v).then_some(v)
                     } else {
                         None
                     }
@@ -672,10 +738,11 @@ mod tests {
         let mut bad2 = fake_icc();
         bad2[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(parse_icc(&bad2).is_err());
-        // Header-only profile (no tag table) is fine.
+        // Header-only profile (no tag table) is refused:
+        // declared size no longer matches / no tag count.
         let mut head = fake_icc();
         head.truncate(128);
-        assert_eq!(parse_icc(&head).unwrap().tags.len(), 0);
+        assert!(parse_icc(&head).is_err());
     }
 
     #[test]
@@ -716,9 +783,11 @@ mod tests {
             naive_total_ink(proofed)
         );
         assert_eq!(proofed >> 24, 0xff);
+        // Fully transparent canonicalises (proof round 8):
+        // stored RGB is not a colour to proof.
         assert_eq!(
             soft_proof_pixel(0x0012_3456, RenderingIntent::Perceptual, 2.0),
-            0x0012_3456
+            0
         );
         // Generous limit: colorimetric proof is identity-ish.
         assert_eq!(

@@ -196,7 +196,12 @@ fn is_date(t: &str) -> bool {
     (1..=12).contains(&m) && d >= 1 && d <= dim
 }
 fn is_time(t: &str) -> bool {
-    // RFC 3339 full-time: HH:MM:SS[.frac](Z|±HH:MM)
+    // RFC 3339 full-time: HH:MM:SS[.frac](Z|±HH:MM). Valid
+    // times are pure ASCII; rejecting non-ASCII up front keeps
+    // the fixed-width tail slicing on char boundaries.
+    if !t.is_ascii() {
+        return false;
+    }
     let (main, off) = if let Some(x) = t.strip_suffix(['Z', 'z']) {
         (x, true)
     } else if t.len() > 6 {
@@ -1412,5 +1417,12 @@ mod tests {
         let c = r#"{"type":"bogus"}|1|0;; {"minLength":-1}|"x"|0;; {"required":"name"}|{}|0;; {"properties":[]}|{}|0;; {"items":42}|[1]|0;; 42|1|0"#;
         seq!(t(c); let report = rep(r#"{"allOf":[{"type":"integer"},{"minimum":10}]}"#, "5"););
         assert!(!report.valid && report.errors[0].schema_path == "/allOf/1/minimum");
+    }
+    #[test]
+    fn proof7b_time_format_multibyte_no_panic() {
+        for v in ["ééééx", "ééééé", "12:00:00éé", "é12:00:00+01:00"] {
+            assert!(!ok(r#"{"format":"time"}"#, &format!(r#""{v}""#)), "{v}");
+        }
+        assert!(ok(r#"{"format":"time"}"#, r#""12:00:00+01:00""#));
     }
 }

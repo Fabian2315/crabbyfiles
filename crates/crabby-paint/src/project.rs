@@ -252,6 +252,13 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             doc.layers.len()
         ));
     }
+    if doc.active >= doc.layers.len() {
+        return Err(format!(
+            "document active layer {} is out of range for {} layers",
+            doc.active,
+            doc.layers.len()
+        ));
+    }
     if doc.next_text_id == u64::MAX {
         return Err("document text-object id counter is exhausted".into());
     }
@@ -378,7 +385,11 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&doc.width.to_le_bytes());
     out.extend_from_slice(&doc.height.to_le_bytes());
-    out.extend_from_slice(&(doc.active as u32).to_le_bytes());
+    // Clamp, never wrap: `active as u32` turned 1<<32
+    // into layer 0, silently reselecting a different
+    // layer on decode (proof round 7).
+    let active = doc.active.min(doc.layers.len().saturating_sub(1));
+    out.extend_from_slice(&(active as u32).to_le_bytes());
     out.extend_from_slice(&(doc.layers.len() as u32).to_le_bytes());
     out.extend_from_slice(&doc.next_text_id.to_le_bytes());
     for layer in &doc.layers {

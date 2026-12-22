@@ -52,6 +52,27 @@
 //! as written; whether the current desktop matches is the
 //! desktop's call, so an entry restricted to another desktop is
 //! labelled, not silently dropped or called enabled-for-here.
+//!
+//! Parsing/dedupe policy (#853): a startup command is only ever
+//! *parsed for display* — never executed, never shell-expanded,
+//! and environment variables / field codes are kept verbatim
+//! (flagged, not expanded). Malformed-but-identifiable entries
+//! (unterminated quote, invalid boolean, missing executable,
+//! empty command) stay listed with the problem named, so the
+//! user can still disable/remove them; entries with nothing
+//! identifiable (no `[Desktop Entry]` group, non-Application
+//! type, no name and no command, blank Run value name) are
+//! refused. `TryExec` is surfaced but its existence is not
+//! checked: whether the desktop finds it depends on that
+//! session's `PATH`, so claiming "missing" from here would be
+//! a guess. Dedupe is deterministic regardless of input order:
+//! XDG shadowing is user > earlier system dir > later system
+//! dir with a total-order tie-break, and Windows Run records
+//! dedupe per (scope, case-insensitive value name) — the same
+//! name in the per-user and machine keys both run on Windows,
+//! so both stay listed. The Run-record parser below is a pure
+//! model for records a future registry reader would supply;
+//! it does not read the registry itself.
 
 use std::path::{Path, PathBuf};
 
@@ -240,17 +261,646 @@ impl StartupScan {
     }
 }
 
+/// Control / invisible-format / bidi code points that must
+/// never ride in a displayed startup field: a planted entry
+/// named with an ESC sequence or a right-to-left override
+/// could spoof the row (or an agent reading it) into looking
+/// like a different program. Replaced with U+FFFD, visibly.
+fn is_hostile_display_char(c: char) -> bool {
+    let u = c as u32;
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(u,
+            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+            | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF0..=0xFFFF
+            | 0xFDD0..=0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+}
+
+/// Display field that must stay one line (names, labels):
+/// escaped newlines/tabs become spaces so a planted entry
+/// cannot fake a second row.
+fn sanitize_single_line(value: &str) -> String {
+    sanitize_display(value)
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_display(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if is_hostile_display_char(c) {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// A way a startup command is malformed or ambiguous. The
+/// entry is still shown with the issue named (never executed,
+/// never panicking); see the module policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupCommandIssue {
+    /// No program at all (blank, or `""`).
+    Empty,
+    /// A double quote was never closed.
+    UnterminatedQuote,
+    /// The command ends in a lone escape backslash.
+    TrailingBackslash,
+    /// Control/bidi characters were present (shown as U+FFFD).
+    ControlCharacter,
+    /// Windows only: an unquoted program path containing
+    /// spaces, so where the program ends is a heuristic guess
+    /// (the classic unquoted-service-path ambiguity).
+    AmbiguousUnquotedPath,
+    /// Input/argument caps cut the command (shown truncated).
+    Truncated,
+}
+
+impl StartupCommandIssue {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty command",
+            Self::UnterminatedQuote => "unterminated quote",
+            Self::TrailingBackslash => "trailing backslash",
+            Self::ControlCharacter => "control characters",
+            Self::AmbiguousUnquotedPath => "unquoted path with spaces (ambiguous)",
+            Self::Truncated => "command truncated",
+        }
+    }
+}
+
+/// One startup command parsed for display: program + arguments
+/// with quoting/escaping resolved, credential-shaped argument
+/// values redacted, everything bounded. Parsing never
+/// executes, expands environment variables, or resolves a
+/// `.lnk` target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedStartupCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The program token was (partly) double-quoted.
+    pub quoted_program: bool,
+    /// Program ends in `.lnk`: a shortcut whose target is
+    /// deliberately not resolved or guessed.
+    pub program_is_shortcut: bool,
+    /// `%VAR%` / `$VAR` present, kept verbatim (not expanded).
+    pub has_env_vars: bool,
+    /// XDG field codes (`%U`, `%f`, …) present, kept verbatim;
+    /// `%%` collapses to a literal `%` per the desktop spec.
+    pub has_field_codes: bool,
+    pub issues: Vec<StartupCommandIssue>,
+}
+
+impl ParsedStartupCommand {
+    pub fn is_well_formed(&self) -> bool {
+        self.issues.is_empty() && !self.program.is_empty()
+    }
+
+    /// One-line issue summary for a row comment, when malformed.
+    pub fn issue_label(&self) -> Option<String> {
+        if self.issues.is_empty() {
+            None
+        } else {
+            Some(
+                self.issues
+                    .iter()
+                    .map(|i| i.label())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+    }
+}
+
+const MAX_COMMAND_CHARS: usize = 16_384;
+
+fn finish_command(
+    tokens: Vec<String>,
+    quoted_program: bool,
+    mut issues: Vec<StartupCommandIssue>,
+    xdg: bool,
+) -> ParsedStartupCommand {
+    let mut tokens = tokens.into_iter();
+    let raw_program = tokens.next().unwrap_or_default();
+    if raw_program.is_empty() && !issues.contains(&StartupCommandIssue::Empty) {
+        issues.push(StartupCommandIssue::Empty);
+    }
+    let mut args: Vec<String> = Vec::new();
+    let mut prev = raw_program.clone();
+    for arg in tokens {
+        if args.len() >= crate::bounded::MAX_ARGS {
+            if !issues.contains(&StartupCommandIssue::Truncated) {
+                issues.push(StartupCommandIssue::Truncated);
+            }
+            break;
+        }
+        // Redact credential-shaped values, including the
+        // `--token value` two-token shape. A quoted secret
+        // containing spaces is one token here, so mask the
+        // whole token: the space-joined redactor alone would
+        // mask only its first word and leak the rest.
+        let prev_is_secret_flag = (prev.starts_with('-') || prev.ends_with(':'))
+            && !prev.contains('=')
+            && crate::bounded::redact_cmdline(&format!("{prev} probe")) != format!("{prev} probe");
+        let masked = if prev_is_secret_flag {
+            "\u{2022}\u{2022}\u{2022}".to_string()
+        } else if arg.contains('=') && crate::bounded::redact_cmdline(&arg).contains('\u{2022}') {
+            let key = arg.split('=').next().unwrap_or_default();
+            format!("{key}=\u{2022}\u{2022}\u{2022}")
+        } else {
+            let pair = crate::bounded::redact_cmdline(&format!("{prev} {arg}"));
+            pair.strip_prefix(&prev)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::bounded::redact_cmdline(&arg))
+        };
+        prev = arg;
+        args.push(crate::bounded::truncate_chars(
+            &masked,
+            crate::bounded::MAX_ARG_CHARS,
+        ));
+    }
+    // Redact a credential-shaped program token (`--token=x`
+    // in program position) without letting the cmdline
+    // redactor's whitespace handling eat a quoted/escaped
+    // space that is part of the program path.
+    let program = crate::bounded::truncate_chars(
+        &if raw_program.contains('=')
+            && crate::bounded::redact_cmdline(&raw_program).contains('\u{2022}')
+        {
+            let key = raw_program.split('=').next().unwrap_or_default();
+            format!("{key}=\u{2022}\u{2022}\u{2022}")
+        } else {
+            raw_program.clone()
+        },
+        crate::bounded::MAX_ARG_CHARS,
+    );
+    let all: Vec<&str> = std::iter::once(raw_program.as_str())
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let has_env_vars = all.iter().any(|t| {
+        // %VAR% (Windows) or $VAR / ${VAR} (XDG/shell-shaped).
+        let bytes: Vec<char> = t.chars().collect();
+        bytes.windows(3).any(|w| {
+            (w[0] == '%'
+                && (w[1].is_ascii_alphanumeric() || w[1] == '_')
+                && t.matches('%').count() >= 2)
+                || (w[0] == '$' && (w[1].is_ascii_alphabetic() || w[1] == '_' || w[1] == '{'))
+        })
+    });
+    let has_field_codes = xdg
+        && all.iter().any(|t| {
+            t.chars()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] == '%' && "fFuUdDnNickvm".contains(w[1]))
+        });
+    ParsedStartupCommand {
+        program_is_shortcut: program.to_ascii_lowercase().ends_with(".lnk"),
+        program,
+        args,
+        quoted_program,
+        has_env_vars,
+        has_field_codes,
+        issues,
+    }
+}
+
+fn bounded_command_input(command: &str, issues: &mut Vec<StartupCommandIssue>) -> Vec<char> {
+    let mut chars: Vec<char> = command.chars().take(MAX_COMMAND_CHARS + 1).collect();
+    if chars.len() > MAX_COMMAND_CHARS {
+        chars.truncate(MAX_COMMAND_CHARS);
+        issues.push(StartupCommandIssue::Truncated);
+    }
+    if chars.iter().any(|c| is_hostile_display_char(*c)) {
+        issues.push(StartupCommandIssue::ControlCharacter);
+        for c in &mut chars {
+            if is_hostile_display_char(*c) {
+                *c = '\u{FFFD}';
+            }
+        }
+    }
+    chars
+}
+
+/// Parse an XDG `Exec=` value as written in the file.
+/// Double-quoted sections may be part of a token; inside
+/// quotes a backslash escapes `"`, `` ` ``, `$` and `\` (any
+/// other backslash is kept); outside quotes a backslash
+/// escapes the next character (so an escaped space stays in
+/// the token). Shell metacharacters (`;`, `|`, `&`, `$(…)`)
+/// are literal argument text — desktop entries are not shell
+/// commands and nothing here runs them.
+pub fn parse_xdg_exec_command(exec: &str) -> ParsedStartupCommand {
+    let mut issues = Vec::new();
+    let chars = bounded_command_input(exec, &mut issues);
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut started = false;
+    let mut in_quotes = false;
+    let mut quoted_program = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' => match chars.get(i) {
+                    Some(next @ ('"' | '`' | '$' | '\\')) => {
+                        token.push(*next);
+                        i += 1;
+                    }
+                    Some(next) => {
+                        token.push('\\');
+                        token.push(*next);
+                        i += 1;
+                    }
+                    None => issues.push(StartupCommandIssue::TrailingBackslash),
+                },
+                _ => token.push(c),
+            }
+            continue;
+        }
+        match c {
+            ' ' | '\t' => {
+                if started {
+                    tokens.push(std::mem::take(&mut token));
+                    started = false;
+                }
+            }
+            '"' => {
+                in_quotes = true;
+                started = true;
+                if tokens.is_empty() {
+                    quoted_program = true;
+                }
+            }
+            '\\' => {
+                started = true;
+                match chars.get(i) {
+                    Some(next) => {
+                        token.push(*next);
+                        i += 1;
+                    }
+                    None => issues.push(StartupCommandIssue::TrailingBackslash),
+                }
+            }
+            _ => {
+                started = true;
+                token.push(c);
+            }
+        }
+    }
+    if in_quotes {
+        issues.push(StartupCommandIssue::UnterminatedQuote);
+    }
+    if started {
+        tokens.push(token);
+    }
+    // `%%` is a literal percent; other field codes stay
+    // verbatim (flagged in finish_command before collapsing
+    // would hide them, so detect on the raw tokens there by
+    // passing xdg=true and collapsing after).
+    let raw_tokens = tokens.clone();
+    for token in &mut tokens {
+        *token = token.replace("%%", "%");
+    }
+    let mut parsed = finish_command(tokens, quoted_program, issues, false);
+    // Field codes on the raw tokens, with `%%` skipped as the
+    // literal percent it is (`%%U` is text, not a field code).
+    parsed.has_field_codes = raw_tokens.iter().any(|t| {
+        let chars: Vec<char> = t.chars().collect();
+        let mut i = 0;
+        while i + 1 < chars.len() {
+            if chars[i] == '%' && chars[i + 1] == '%' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '%' && "fFuUdDnNickvm".contains(chars[i + 1]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    });
+    parsed
+}
+
+/// Tokenize Windows arguments (CommandLineToArgvW rules):
+/// quotes toggle mid-token, a run of backslashes before a
+/// quote halves (odd run leaves a literal quote), other
+/// backslashes are literal path separators, single quotes
+/// are ordinary characters.
+fn windows_args(chars: &[char], issues: &mut Vec<StartupCommandIssue>) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut started = false;
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            let run = chars[i..].iter().take_while(|c| **c == '\\').count();
+            if chars.get(i + run) == Some(&'"') {
+                token.extend(std::iter::repeat_n('\\', run / 2));
+                if run % 2 == 1 {
+                    token.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                started = true;
+                i += run + 1;
+            } else {
+                token.extend(std::iter::repeat_n('\\', run));
+                started = true;
+                i += run;
+            }
+            continue;
+        }
+        i += 1;
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            ' ' | '\t' if !in_quotes => {
+                if started {
+                    tokens.push(std::mem::take(&mut token));
+                    started = false;
+                }
+            }
+            _ => {
+                started = true;
+                token.push(c);
+            }
+        }
+    }
+    if in_quotes {
+        issues.push(StartupCommandIssue::UnterminatedQuote);
+    }
+    if started {
+        tokens.push(token);
+    }
+    tokens
+}
+
+const WINDOWS_PROGRAM_EXTENSIONS: &[&str] = &[
+    ".exe", ".bat", ".cmd", ".com", ".lnk", ".msi", ".ps1", ".vbs", ".js",
+];
+const WINDOWS_LAUNCHERS: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "mshta",
+    "mshta.exe",
+    "rundll32",
+    "rundll32.exe",
+    "regsvr32",
+    "regsvr32.exe",
+    "explorer",
+    "explorer.exe",
+    "conhost",
+    "conhost.exe",
+    "wt",
+    "wt.exe",
+];
+
+/// Parse a Windows Run-key style command line as written.
+/// A quoted program is exact. An unquoted program path with
+/// spaces is ambiguous (Windows itself probes progressively
+/// longer prefixes against the filesystem, which a display
+/// parser must not do): the program is taken up to the first
+/// known program extension followed by space/end and flagged
+/// [`StartupCommandIssue::AmbiguousUnquotedPath`]. Known
+/// launcher programs (`rundll32`, `cmd`, …) take the first
+/// token as the program. `%VAR%` is kept verbatim, `&`/`|`/`;`
+/// are literal (Run values are not shell commands), and a
+/// `.lnk` program is flagged, its target never resolved.
+pub fn parse_windows_run_command(command: &str) -> ParsedStartupCommand {
+    let mut issues = Vec::new();
+    let chars = bounded_command_input(command, &mut issues);
+    let start = chars
+        .iter()
+        .position(|c| *c != ' ' && *c != '\t')
+        .unwrap_or(chars.len());
+    let chars = &chars[start..];
+    if chars.is_empty() {
+        issues.push(StartupCommandIssue::Empty);
+        return finish_command(Vec::new(), false, issues, false);
+    }
+    if chars[0] == '"' {
+        // Quoted program: backslash-quote rules apply, the
+        // closing quote ends the program token.
+        let mut program = String::new();
+        let mut i = 1;
+        let mut closed = false;
+        while i < chars.len() {
+            if chars[i] == '\\' {
+                let run = chars[i..].iter().take_while(|c| **c == '\\').count();
+                if chars.get(i + run) == Some(&'"') {
+                    program.extend(std::iter::repeat_n('\\', run / 2));
+                    if run % 2 == 1 {
+                        program.push('"');
+                        i += run + 1;
+                        continue;
+                    }
+                    closed = true;
+                    i += run + 1;
+                    break;
+                }
+                program.extend(std::iter::repeat_n('\\', run));
+                i += run;
+                continue;
+            }
+            if chars[i] == '"' {
+                closed = true;
+                i += 1;
+                break;
+            }
+            program.push(chars[i]);
+            i += 1;
+        }
+        if !closed {
+            issues.push(StartupCommandIssue::UnterminatedQuote);
+        }
+        let mut tokens = vec![program];
+        tokens.extend(windows_args(&chars[i..], &mut issues));
+        return finish_command(tokens, true, issues, false);
+    }
+    let text: String = chars.iter().collect();
+    let first_token_end = text.find([' ', '\t']).unwrap_or(text.len());
+    let first_token = &text[..first_token_end];
+    let first_base = first_token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(first_token)
+        .to_ascii_lowercase();
+    let first_is_program = WINDOWS_LAUNCHERS.contains(&first_base.as_str())
+        || WINDOWS_PROGRAM_EXTENSIONS
+            .iter()
+            .any(|ext| first_base.ends_with(ext));
+    if !first_is_program && first_token_end < text.len() {
+        // Ambiguous unquoted path with spaces?
+        let lower = text.to_ascii_lowercase();
+        let mut boundary: Option<usize> = None;
+        for ext in WINDOWS_PROGRAM_EXTENSIONS {
+            let mut from = 0;
+            while let Some(at) = lower[from..].find(ext) {
+                let end = from + at + ext.len();
+                let after_ok = end == text.len() || matches!(text.as_bytes()[end], b' ' | b'\t');
+                let prefix = &text[..end];
+                if after_ok && prefix.contains([' ', '\t']) && prefix.contains(['\\', '/']) {
+                    boundary = Some(match boundary {
+                        Some(prev) => prev.min(end),
+                        None => end,
+                    });
+                    break;
+                }
+                from = end;
+            }
+        }
+        if let Some(end) = boundary {
+            issues.push(StartupCommandIssue::AmbiguousUnquotedPath);
+            let rest: Vec<char> = text[end..].chars().collect();
+            let mut tokens = vec![text[..end].to_string()];
+            tokens.extend(windows_args(&rest, &mut issues));
+            return finish_command(tokens, false, issues, false);
+        }
+    }
+    let tokens = windows_args(chars, &mut issues);
+    finish_command(tokens, false, issues, false)
+}
+
+/// Which Windows Run key a record came from. The same value
+/// name in different scopes both run at login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WindowsRunScope {
+    CurrentUser,
+    LocalMachine,
+    CurrentUserOnce,
+    LocalMachineOnce,
+}
+
+impl WindowsRunScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentUser => "HKCU Run",
+            Self::LocalMachine => "HKLM Run",
+            Self::CurrentUserOnce => "HKCU RunOnce",
+            Self::LocalMachineOnce => "HKLM RunOnce",
+        }
+    }
+}
+
+/// One Windows Run-key record as a pure model (the registry
+/// itself is not read yet — see module docs). `disabled` is
+/// the caller's `StartupApproved` verdict, supplied, never
+/// guessed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsRunRecord {
+    pub name: String,
+    pub scope: WindowsRunScope,
+    pub command: ParsedStartupCommand,
+    pub status: StartupStatus,
+}
+
+/// Build a Run record from a value name + command line.
+/// `None` only when the name is blank/hostile-only (nothing
+/// identifiable); a malformed or empty command stays listed
+/// with its issues named.
+pub fn parse_windows_run_record(
+    name: &str,
+    scope: WindowsRunScope,
+    command_line: &str,
+    disabled: bool,
+) -> Option<WindowsRunRecord> {
+    let name = crate::bounded::truncate_chars(
+        sanitize_single_line(name.trim()).trim(),
+        crate::bounded::MAX_NAME_CHARS,
+    );
+    if name.is_empty() || name.chars().all(|c| c == '\u{FFFD}') {
+        return None;
+    }
+    Some(WindowsRunRecord {
+        name,
+        scope,
+        command: parse_windows_run_command(command_line),
+        status: if disabled {
+            StartupStatus::Disabled
+        } else {
+            StartupStatus::Enabled
+        },
+    })
+}
+
+/// De-duplicate Run records deterministically, regardless of
+/// input order: one winner per (scope, case-insensitive name)
+/// — Windows value names are case-insensitive, and the same
+/// name in another scope is a different entry that also runs.
+/// Conflicting duplicates (impossible in a real registry,
+/// possible in merged/hostile records) resolve fail-safe:
+/// Disabled beats Enabled (never claim a suppressed entry
+/// runs), then a total lexical order over command/name.
+/// Output is sorted by (name, scope, name-as-written).
+pub fn dedupe_windows_run_records(records: Vec<WindowsRunRecord>) -> Vec<WindowsRunRecord> {
+    let mut records = records;
+    records.sort_by(|a, b| {
+        (a.scope, a.name.to_lowercase())
+            .cmp(&(b.scope, b.name.to_lowercase()))
+            .then_with(|| {
+                // Disabled (false) sorts before Enabled.
+                a.status.is_enabled().cmp(&b.status.is_enabled())
+            })
+            .then_with(|| a.command.program.cmp(&b.command.program))
+            .then_with(|| a.command.args.cmp(&b.command.args))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    records.dedup_by(|next, kept| {
+        next.scope == kept.scope && next.name.eq_ignore_ascii_case(&kept.name)
+    });
+    records.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.scope.cmp(&b.scope))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    records
+}
+
 /// The fields of one `.desktop` file this tab needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedDesktop {
     pub name: String,
     pub comment: String,
     pub exec: String,
+    /// `Exec=` parsed for display (quoted program/args,
+    /// issues named); `None` when there is no `Exec=`.
+    pub command: Option<ParsedStartupCommand>,
+    /// `TryExec=` as written; existence is not checked (the
+    /// desktop session's `PATH` decides, not this tab).
+    pub try_exec: String,
     pub icon: String,
     pub hidden: bool,
     pub gnome_autostart_enabled: Option<bool>,
     pub only_show_in: Vec<String>,
     pub not_show_in: Vec<String>,
+    /// Malformed keys that were shown, not refused, with the
+    /// fallback applied (e.g. an invalid `Hidden=` value is
+    /// treated as not-hidden, matching a desktop ignoring it).
+    pub malformed: Vec<String>,
 }
 
 /// Unescape a desktop-entry string value (`\s \n \t \r \\`).
@@ -279,23 +929,37 @@ fn unescape(value: &str) -> String {
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
+    // The spec spells these lowercase; real-world files and
+    // tools also write `True`/`TRUE`, and a desktop that
+    // honours those must not read as enabled here. Anything
+    // else is malformed (reported by the caller), not guessed.
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
 fn parse_list(value: &str) -> Vec<String> {
     // Bounded during collection, not after: a hostile value
     // of `a;a;a;…` must not materialise 100k items first.
-    value
-        .split(';')
-        .map(|s| unescape(s.trim()))
-        .filter(|s| !s.is_empty())
-        .take(64)
-        .map(|s| crate::bounded::truncate_chars(&s, crate::bounded::MAX_NAME_CHARS))
-        .collect()
+    // Duplicates collapse to their first occurrence, so
+    // `GNOME;KDE;GNOME` reports each desktop once.
+    let mut out: Vec<String> = Vec::new();
+    for item in value.split(';').map(|s| unescape(s.trim())) {
+        let item = crate::bounded::truncate_chars(&item, crate::bounded::MAX_NAME_CHARS);
+        if item.is_empty() || out.contains(&item) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
 }
 
 /// Parse the `[Desktop Entry]` group of a `.desktop` file.
@@ -307,10 +971,21 @@ fn parse_list(value: &str) -> Vec<String> {
 /// falls back to. Later duplicate keys win, matching how
 /// desktop parsers read the file.
 pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
+    // A UTF-8 BOM (Windows editors add one) must not hide the
+    // group header on the first line.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut parsed = ParsedDesktop::default();
     let mut in_group = false;
     let mut saw_group = false;
     let mut type_ok = true;
+    let malformed = |parsed: &mut ParsedDesktop, note: String| {
+        if parsed.malformed.len() < 8 && !parsed.malformed.contains(&note) {
+            parsed.malformed.push(crate::bounded::truncate_chars(
+                &sanitize_display(&note),
+                crate::bounded::MAX_NAME_CHARS,
+            ));
+        }
+    };
     for raw in text.lines().take(8_192) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -333,11 +1008,38 @@ pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
             "Name" => parsed.name = unescape(value),
             "Comment" => parsed.comment = unescape(value),
             "Exec" => parsed.exec = value.to_string(),
+            "TryExec" => parsed.try_exec = unescape(value),
             "Icon" => parsed.icon = unescape(value),
-            "Hidden" => parsed.hidden = parse_bool(value).unwrap_or(false),
-            "X-GNOME-Autostart-enabled" => {
-                parsed.gnome_autostart_enabled = parse_bool(value);
-            }
+            "Hidden" => match parse_bool(value) {
+                Some(v) => {
+                    parsed.hidden = v;
+                    parsed
+                        .malformed
+                        .retain(|m| !m.starts_with("malformed Hidden"));
+                }
+                None => {
+                    parsed.hidden = false;
+                    malformed(
+                        &mut parsed,
+                        "malformed Hidden value treated as not hidden".into(),
+                    );
+                }
+            },
+            "X-GNOME-Autostart-enabled" => match parse_bool(value) {
+                Some(v) => {
+                    parsed.gnome_autostart_enabled = Some(v);
+                    parsed
+                        .malformed
+                        .retain(|m| !m.starts_with("malformed X-GNOME"));
+                }
+                None => {
+                    parsed.gnome_autostart_enabled = None;
+                    malformed(
+                        &mut parsed,
+                        "malformed X-GNOME-Autostart-enabled value ignored".into(),
+                    );
+                }
+            },
             "OnlyShowIn" => parsed.only_show_in = parse_list(value),
             "NotShowIn" => parsed.not_show_in = parse_list(value),
             _ => {}
@@ -346,20 +1048,50 @@ pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
     if !saw_group || !type_ok || (parsed.name.is_empty() && parsed.exec.is_empty()) {
         return None;
     }
+    // Parse the command before redaction so quoted arguments
+    // tokenize correctly; the stored tokens are redacted and
+    // bounded by the command parser itself.
+    if !parsed.exec.is_empty() {
+        parsed.command = Some(parse_xdg_exec_command(&parsed.exec));
+    }
     // Field bounds: the file is size-capped, but one field
     // could still be the whole 256 KiB. Exec is redacted as
     // well as truncated — it is a command line, and this
     // parsed form feeds display and the agent surface. (The
     // toggle rewrite re-reads the file itself, so redaction
-    // here cannot corrupt a written override.)
-    parsed.name = crate::bounded::truncate_chars(&parsed.name, crate::bounded::MAX_NAME_CHARS);
-    parsed.comment =
-        crate::bounded::truncate_chars(&parsed.comment, crate::bounded::MAX_NAME_CHARS);
-    parsed.icon = crate::bounded::truncate_chars(&parsed.icon, crate::bounded::MAX_NAME_CHARS);
-    parsed.exec = crate::bounded::truncate_chars(
-        &crate::bounded::redact_cmdline(&parsed.exec),
+    // here cannot corrupt a written override.) Display fields
+    // are sanitized so control/bidi characters in a planted
+    // entry cannot spoof its row.
+    parsed.name = crate::bounded::truncate_chars(
+        &sanitize_single_line(&parsed.name),
+        crate::bounded::MAX_NAME_CHARS,
+    );
+    parsed.comment = crate::bounded::truncate_chars(
+        &sanitize_display(&parsed.comment),
+        crate::bounded::MAX_NAME_CHARS,
+    );
+    parsed.icon = crate::bounded::truncate_chars(
+        &sanitize_single_line(&parsed.icon),
+        crate::bounded::MAX_NAME_CHARS,
+    );
+    parsed.try_exec = crate::bounded::truncate_chars(
+        &sanitize_single_line(&parsed.try_exec),
         crate::bounded::MAX_CMDLINE_CHARS,
     );
+    parsed.exec = crate::bounded::truncate_chars(
+        &crate::bounded::redact_cmdline(&sanitize_display(&parsed.exec)),
+        crate::bounded::MAX_CMDLINE_CHARS,
+    );
+    parsed.only_show_in = parsed
+        .only_show_in
+        .iter()
+        .map(|s| sanitize_single_line(s))
+        .collect();
+    parsed.not_show_in = parsed
+        .not_show_in
+        .iter()
+        .map(|s| sanitize_single_line(s))
+        .collect();
     parsed.only_show_in.truncate(64);
     parsed.not_show_in.truncate(64);
     Some(parsed)
@@ -547,14 +1279,36 @@ fn read_dir_entries(dir: &Path, source: StartupSource) -> (Vec<StartupEntry>, bo
             continue;
         };
         let disabled = parsed.hidden || parsed.gnome_autostart_enabled == Some(false);
+        // Malformed-but-identifiable entries stay listed with
+        // the problem named (module policy), and TryExec is
+        // surfaced without claiming it is missing: the desktop
+        // session's PATH decides that, not this scan.
+        let mut notes: Vec<String> = Vec::new();
+        if !parsed.try_exec.is_empty() {
+            notes.push(format!(
+                "TryExec {} (existence not checked)",
+                parsed.try_exec
+            ));
+        }
+        if let Some(issues) = parsed.command.as_ref().and_then(|c| c.issue_label()) {
+            notes.push(format!("Exec: {issues}"));
+        }
+        notes.extend(parsed.malformed.iter().cloned());
+        let comment = if notes.is_empty() {
+            parsed.comment.clone()
+        } else if parsed.comment.is_empty() {
+            notes.join("; ")
+        } else {
+            format!("{} \u{00B7} {}", parsed.comment, notes.join("; "))
+        };
         entries.push(StartupEntry {
             name: if parsed.name.is_empty() {
-                id.trim_end_matches(".desktop").to_string()
+                sanitize_display(id.trim_end_matches(".desktop"))
             } else {
-                parsed.name
+                parsed.name.clone()
             },
             id,
-            comment: parsed.comment,
+            comment: crate::bounded::truncate_chars(&comment, 512),
             exec: parsed.exec,
             icon: parsed.icon,
             path,
@@ -578,31 +1332,23 @@ fn read_dir_entries(dir: &Path, source: StartupSource) -> (Vec<StartupEntry>, bo
 /// then the user dir shadowing any same-named system entry.
 /// Sorted by name, case-insensitively, then id.
 pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan {
-    let mut by_id: std::collections::HashMap<String, StartupEntry> =
-        std::collections::HashMap::new();
-    // Later system dirs have lower precedence: insert in reverse
-    // so the first-listed directory's entry is the one kept.
+    // Precedence ranks: user highest, earlier system dirs
+    // above later ones (basedir spec). The dedupe winner is
+    // chosen by rank with a total-order tie-break, so the
+    // result never depends on directory-listing order.
+    let mut ranked: Vec<(usize, StartupEntry)> = Vec::new();
     let mut truncated = false;
-    for dir in system_dirs.iter().rev() {
+    for (index, dir) in system_dirs.iter().enumerate() {
         let (found, cut) = read_dir_entries(dir, StartupSource::System);
         truncated |= cut;
-        for entry in found {
-            by_id.insert(entry.id.clone(), entry);
-        }
+        let rank = system_dirs.len() - index;
+        ranked.extend(found.into_iter().map(|entry| (rank, entry)));
     }
     let (user_entries, cut) = read_dir_entries(user_dir, StartupSource::User);
     truncated |= cut;
-    for mut entry in user_entries {
-        entry.overrides_system = by_id.contains_key(&entry.id);
-        by_id.insert(entry.id.clone(), entry);
-    }
-    let mut entries: Vec<StartupEntry> = by_id.into_values().collect();
-    entries.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let user_rank = system_dirs.len() + 1;
+    ranked.extend(user_entries.into_iter().map(|entry| (user_rank, entry)));
+    let entries = dedupe_xdg_entries(ranked);
     StartupScan {
         entries,
         kind: StartupKind::XdgDesktop,
@@ -615,6 +1361,44 @@ pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan 
             )
         }),
     }
+}
+
+/// De-duplicate XDG entries by file name (`id`), one winner
+/// per id: highest precedence rank wins, ties break by a
+/// total order (disabled first — never claim a suppressed
+/// copy runs — then path, name, exec, comment), so any input
+/// permutation yields the same output. A user winner that
+/// shadowed a system entry is flagged `overrides_system`.
+/// Output sorted by name (case-insensitive), then id.
+fn dedupe_xdg_entries(ranked: Vec<(usize, StartupEntry)>) -> Vec<StartupEntry> {
+    let system_ids: std::collections::HashSet<String> = ranked
+        .iter()
+        .filter(|(_, e)| e.source == StartupSource::System)
+        .map(|(_, e)| e.id.clone())
+        .collect();
+    let mut ranked = ranked;
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        a.id.cmp(&b.id)
+            .then_with(|| rank_b.cmp(rank_a))
+            .then_with(|| a.status.is_enabled().cmp(&b.status.is_enabled()))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.exec.cmp(&b.exec))
+            .then_with(|| a.comment.cmp(&b.comment))
+    });
+    ranked.dedup_by(|next, kept| next.1.id == kept.1.id);
+    let mut entries: Vec<StartupEntry> = ranked.into_iter().map(|(_, e)| e).collect();
+    for entry in &mut entries {
+        entry.overrides_system =
+            entry.source == StartupSource::User && system_ids.contains(&entry.id);
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
 }
 
 /// Scan this machine's startup entries. Linux reads XDG
@@ -956,6 +1740,7 @@ impl<'a> PlistParser<'a> {
 /// `None` on anything malformed, a non-dict root, or trailing
 /// content after `</plist>`.
 pub fn parse_plist_dict(text: &str) -> Option<Vec<(String, PlistValue)>> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut parser = PlistParser {
         text,
         pos: 0,
@@ -1097,14 +1882,20 @@ pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
     // search or the agent surface. (The toggle rewrite
     // re-reads the file itself, so this cannot corrupt it.)
     Some(ParsedLaunchAgent {
-        label: crate::bounded::truncate_chars(&label, crate::bounded::MAX_NAME_CHARS),
+        label: crate::bounded::truncate_chars(
+            &sanitize_single_line(&label),
+            crate::bounded::MAX_NAME_CHARS,
+        ),
         exec: crate::bounded::truncate_chars(
-            &crate::bounded::redact_cmdline(&exec),
+            &crate::bounded::redact_cmdline(&sanitize_display(&exec)),
             crate::bounded::MAX_CMDLINE_CHARS,
         ),
         disabled: get("Disabled").and_then(|v| v.as_bool()).unwrap_or(false),
         run_at_load,
-        comment: crate::bounded::truncate_chars(&comment, crate::bounded::MAX_NAME_CHARS),
+        comment: crate::bounded::truncate_chars(
+            &sanitize_display(&comment),
+            crate::bounded::MAX_NAME_CHARS,
+        ),
     })
 }
 
@@ -1314,7 +2105,10 @@ fn read_windows_startup_dir(
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| file_name.clone());
-            let name = crate::bounded::truncate_chars(&name, crate::bounded::MAX_NAME_CHARS);
+            let name = crate::bounded::truncate_chars(
+                &sanitize_single_line(&name),
+                crate::bounded::MAX_NAME_CHARS,
+            );
             entries.push(StartupEntry {
                 // Scope + state + file name: the same file name
                 // can exist enabled and disabled, and in both
@@ -2821,5 +3615,592 @@ mod tests {
             plist
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---- #853: startup-entry parsing, hostile entries, dedupe ----
+
+    #[test]
+    fn xdg_exec_quoting_and_hostile_corpus() {
+        // (input, program, args) — quoting/escaping exactly as
+        // documented on parse_xdg_exec_command.
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("sync-thing --daemon %U", "sync-thing", &["--daemon", "%U"]),
+            (
+                "\"/opt/My App/run\" --flag \"a b\"",
+                "/opt/My App/run",
+                &["--flag", "a b"],
+            ),
+            ("/opt/my\\ app/run --x\\ y", "/opt/my app/run", &["--x y"]),
+            (
+                "prog \"a\\\"b\" \"c\\\\d\" \"e\\$f\" \"g\\`h\" \"i\\zj\"",
+                "prog",
+                &["a\"b", "c\\d", "e$f", "g`h", "i\\zj"],
+            ),
+            // Single quotes are literal in desktop entries.
+            ("prog 'a b'", "prog", &["'a", "b'"]),
+            ("env FOO=bar prog %f", "env", &["FOO=bar", "prog", "%f"]),
+            ("prog %% %U 100%", "prog", &["%", "%U", "100%"]),
+            ("prog %%U", "prog", &["%U"]),
+            ("prog $HOME/x ${HOME}", "prog", &["$HOME/x", "${HOME}"]),
+            // Shell metacharacters are literal argument text.
+            ("prog; rm -rf /", "prog;", &["rm", "-rf", "/"]),
+            ("prog $(touch /tmp/x)", "prog", &["$(touch", "/tmp/x)"]),
+            ("prog a|b c&d e>f", "prog", &["a|b", "c&d", "e>f"]),
+            ("prog\\ ", "prog ", &[]),
+            ("/opt/\"my app\"/run", "/opt/my app/run", &[]),
+            ("prog \"a\"b\"c\"", "prog", &["abc"]),
+            ("prog --token secret123", "prog", &["--token", "•••"]),
+            ("prog --token \"a b\"", "prog", &["--token", "•••"]),
+            ("prog --token=secret123", "prog", &["--token=•••"]),
+            (
+                "\"/opt/应用/run\" --名前 \"値 ✓\"",
+                "/opt/应用/run",
+                &["--名前", "値 ✓"],
+            ),
+            ("prog\t--tab\tseparated", "prog", &["--tab", "separated"]),
+            ("prog %i %c %k %v", "prog", &["%i", "%c", "%k", "%v"]),
+            ("  prog   --spaced  ", "prog", &["--spaced"]),
+        ];
+        assert!(cases.len() >= 20);
+        for (input, program, args) in cases {
+            let parsed = parse_xdg_exec_command(input);
+            assert_eq!(&parsed.program, program, "input {input:?}");
+            assert_eq!(parsed.args, *args, "input {input:?}");
+            assert!(parsed.is_well_formed(), "input {input:?}: {parsed:?}");
+        }
+        // Flags, not expansion.
+        let p = parse_xdg_exec_command("prog %U $HOME/x");
+        assert!(p.has_field_codes && p.has_env_vars);
+        assert!(!parse_xdg_exec_command("prog %%U").has_field_codes);
+        assert!(parse_xdg_exec_command("\"/opt/My App/run\"").quoted_program);
+        // Malformed: shown with issues, never panic.
+        for (input, issue) in [
+            ("", StartupCommandIssue::Empty),
+            ("   ", StartupCommandIssue::Empty),
+            ("\"\" --flag", StartupCommandIssue::Empty),
+            ("\"unterminated", StartupCommandIssue::UnterminatedQuote),
+            (
+                "prog \"unterminated arg",
+                StartupCommandIssue::UnterminatedQuote,
+            ),
+            ("prog trail\\", StartupCommandIssue::TrailingBackslash),
+            (
+                "prog \u{1b}[31mred\u{202e}evil",
+                StartupCommandIssue::ControlCharacter,
+            ),
+        ] {
+            let parsed = parse_xdg_exec_command(input);
+            assert!(
+                parsed.issues.contains(&issue),
+                "input {input:?}: {parsed:?}"
+            );
+            assert!(!parsed.program.contains('\u{1b}'));
+            assert!(parsed.args.iter().all(|a| !a.contains('\u{202e}')));
+        }
+        // Empty program still keeps its arguments visible.
+        assert_eq!(parse_xdg_exec_command("\"\" --flag").args, ["--flag"]);
+    }
+
+    #[test]
+    fn windows_run_command_corpus() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "\"C:\\Program Files\\Vendor\\app.exe\" /background",
+                "C:\\Program Files\\Vendor\\app.exe",
+                &["/background"],
+            ),
+            (
+                "C:\\Program Files\\Vendor\\app.exe /background",
+                "C:\\Program Files\\Vendor\\app.exe",
+                &["/background"],
+            ),
+            (
+                "C:\\Tools\\app.exe -flag \"a b\"",
+                "C:\\Tools\\app.exe",
+                &["-flag", "a b"],
+            ),
+            ("app.exe /flag", "app.exe", &["/flag"]),
+            (
+                "rundll32 shell32.dll,Control_RunDLL desk.cpl",
+                "rundll32",
+                &["shell32.dll,Control_RunDLL", "desk.cpl"],
+            ),
+            (
+                "regsvr32 /s \"C:\\My Dir\\x.dll\"",
+                "regsvr32",
+                &["/s", "C:\\My Dir\\x.dll"],
+            ),
+            (
+                "wscript \"C:\\My Scripts\\a.vbs\" //B",
+                "wscript",
+                &["C:\\My Scripts\\a.vbs", "//B"],
+            ),
+            (
+                "cmd /c \"C:\\My App\\a.bat\"",
+                "cmd",
+                &["/c", "C:\\My App\\a.bat"],
+            ),
+            (
+                "%ProgramFiles%\\Vendor\\app.exe",
+                "%ProgramFiles%\\Vendor\\app.exe",
+                &[],
+            ),
+            (
+                "\"%LOCALAPPDATA%\\My App\\app.exe\"",
+                "%LOCALAPPDATA%\\My App\\app.exe",
+                &[],
+            ),
+            (
+                "\"\\\\server\\share\\My App\\app.exe\" /x",
+                "\\\\server\\share\\My App\\app.exe",
+                &["/x"],
+            ),
+            (
+                "\\\\server\\share\\My App\\app.exe /x",
+                "\\\\server\\share\\My App\\app.exe",
+                &["/x"],
+            ),
+            ("C:\\Tools\\sync.lnk", "C:\\Tools\\sync.lnk", &[]),
+            (
+                "\"C:\\Tools\\app.exe\" \"arg \\\"quoted\\\" end\"",
+                "C:\\Tools\\app.exe",
+                &["arg \"quoted\" end"],
+            ),
+            (
+                "\"C:\\Tools\\app.exe\" C:\\dir\\",
+                "C:\\Tools\\app.exe",
+                &["C:\\dir\\"],
+            ),
+            (
+                "\"C:\\Tools\\app.exe\" \"C:\\dir\\\\\"",
+                "C:\\Tools\\app.exe",
+                &["C:\\dir\\"],
+            ),
+            (
+                "C:\\Tools\\app.exe & calc.exe",
+                "C:\\Tools\\app.exe",
+                &["&", "calc.exe"],
+            ),
+            (
+                "mshta https://example.invalid/x",
+                "mshta",
+                &["https://example.invalid/x"],
+            ),
+            (
+                "Tools\\My App\\app.exe /x",
+                "Tools\\My App\\app.exe",
+                &["/x"],
+            ),
+            ("C:app.exe /x", "C:app.exe", &["/x"]),
+            (
+                "\"C:\\应用\\同步.exe\" --名前 \"値 ✓\"",
+                "C:\\应用\\同步.exe",
+                &["--名前", "値 ✓"],
+            ),
+            (
+                "powershell.exe -WindowStyle Hidden -Command \"Start-Thing\"",
+                "powershell.exe",
+                &["-WindowStyle", "Hidden", "-Command", "Start-Thing"],
+            ),
+            (
+                "C:\\My Dir\\setup.exe.msi /quiet",
+                "C:\\My Dir\\setup.exe.msi",
+                &["/quiet"],
+            ),
+            (
+                "C:\\Tools\\app.exe --token secret123",
+                "C:\\Tools\\app.exe",
+                &["--token", "•••"],
+            ),
+        ];
+        assert!(cases.len() >= 20);
+        for (input, program, args) in cases {
+            let parsed = parse_windows_run_command(input);
+            assert_eq!(&parsed.program, program, "input {input:?}");
+            assert_eq!(parsed.args, *args, "input {input:?}");
+        }
+        // Ambiguity is flagged only for the unquoted-with-spaces form.
+        assert!(
+            parse_windows_run_command("C:\\Program Files\\Vendor\\app.exe /b")
+                .issues
+                .contains(&StartupCommandIssue::AmbiguousUnquotedPath)
+        );
+        assert!(
+            parse_windows_run_command("\"C:\\Program Files\\Vendor\\app.exe\" /b").is_well_formed()
+        );
+        assert!(parse_windows_run_command("cmd /c \"C:\\My App\\a.bat\"").is_well_formed());
+        // .lnk flagged, target never resolved; env vars verbatim.
+        assert!(parse_windows_run_command("C:\\Tools\\sync.lnk").program_is_shortcut);
+        assert!(parse_windows_run_command("%ProgramFiles%\\Vendor\\app.exe").has_env_vars);
+        // Single quotes are not Windows quoting.
+        let p = parse_windows_run_command("'C:\\My App\\app.exe'");
+        assert_eq!(p.program, "'C:\\My");
+        assert_eq!(p.args, ["App\\app.exe'"]);
+        // Malformed: shown with issues, never panic.
+        for (input, issue) in [
+            ("", StartupCommandIssue::Empty),
+            ("\"\" /flag", StartupCommandIssue::Empty),
+            (
+                "\"C:\\Tools\\app.exe",
+                StartupCommandIssue::UnterminatedQuote,
+            ),
+            (
+                "C:\\Tools\\app.exe \u{202e}evil",
+                StartupCommandIssue::ControlCharacter,
+            ),
+        ] {
+            let parsed = parse_windows_run_command(input);
+            assert!(
+                parsed.issues.contains(&issue),
+                "input {input:?}: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_run_records_dedupe_deterministically() {
+        let rec = |name: &str, scope, cmd: &str, disabled: bool| {
+            parse_windows_run_record(name, scope, cmd, disabled).unwrap()
+        };
+        use WindowsRunScope::*;
+        let records = vec![
+            rec("Sync", CurrentUser, "\"C:\\Sync\\sync.exe\"", false),
+            // Same name, machine scope: both run, both listed.
+            rec("Sync", LocalMachine, "\"C:\\Sync\\sync.exe\"", false),
+            // Case-variant duplicate in the same scope, disabled:
+            // fail-safe winner, regardless of order.
+            rec("SYNC", CurrentUser, "\"C:\\Other\\sync.exe\"", true),
+            rec("Updater", CurrentUser, "C:\\Tools\\up.exe", false),
+            // Same command under another name is a second entry.
+            rec("UpdaterCopy", CurrentUser, "C:\\Tools\\up.exe", false),
+            rec("OnceThing", CurrentUserOnce, "C:\\Tools\\once.exe", false),
+        ];
+        let expected = dedupe_windows_run_records(records.clone());
+        assert_eq!(expected.len(), 5);
+        let sync_user = expected
+            .iter()
+            .find(|r| r.scope == CurrentUser && r.name.eq_ignore_ascii_case("sync"))
+            .unwrap();
+        assert_eq!(sync_user.status, StartupStatus::Disabled);
+        assert!(expected
+            .iter()
+            .any(|r| r.scope == LocalMachine && r.name == "Sync"));
+        // Every rotation and the reverse give the same output.
+        for shift in 0..records.len() {
+            let mut permuted = records.clone();
+            permuted.rotate_left(shift);
+            assert_eq!(dedupe_windows_run_records(permuted), expected);
+        }
+        let mut reversed = records;
+        reversed.reverse();
+        assert_eq!(dedupe_windows_run_records(reversed), expected);
+        // Blank/hostile-only names refused; empty command shown.
+        assert!(parse_windows_run_record("  ", CurrentUser, "app.exe", false).is_none());
+        assert!(parse_windows_run_record("\u{202e}", CurrentUser, "app.exe", false).is_none());
+        let empty = parse_windows_run_record("Broken", CurrentUser, "", true).unwrap();
+        assert_eq!(empty.status, StartupStatus::Disabled);
+        assert!(empty.command.issues.contains(&StartupCommandIssue::Empty));
+    }
+
+    fn xdg_entry(
+        id: &str,
+        name: &str,
+        source: StartupSource,
+        status: StartupStatus,
+    ) -> StartupEntry {
+        StartupEntry {
+            id: id.into(),
+            name: name.into(),
+            comment: String::new(),
+            exec: format!("{name}-bin"),
+            icon: String::new(),
+            path: PathBuf::from(format!("/{}/{id}", source.label().to_lowercase())),
+            source,
+            kind: StartupKind::XdgDesktop,
+            status,
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn xdg_dedupe_is_stable_regardless_of_input_order() {
+        // Ranks as scan_startup_in assigns: user 3, first system
+        // dir 2, second system dir 1.
+        let ranked = vec![
+            (
+                1,
+                xdg_entry(
+                    "sync.desktop",
+                    "SyncSys2",
+                    StartupSource::System,
+                    StartupStatus::Enabled,
+                ),
+            ),
+            (
+                3,
+                xdg_entry(
+                    "sync.desktop",
+                    "SyncUser",
+                    StartupSource::User,
+                    StartupStatus::Disabled,
+                ),
+            ),
+            (
+                2,
+                xdg_entry(
+                    "sync.desktop",
+                    "SyncSys1",
+                    StartupSource::System,
+                    StartupStatus::Enabled,
+                ),
+            ),
+            (
+                2,
+                xdg_entry(
+                    "only.desktop",
+                    "OnlySys1",
+                    StartupSource::System,
+                    StartupStatus::Enabled,
+                ),
+            ),
+            (
+                1,
+                xdg_entry(
+                    "only.desktop",
+                    "OnlySys2",
+                    StartupSource::System,
+                    StartupStatus::Enabled,
+                ),
+            ),
+            (
+                3,
+                xdg_entry(
+                    "mine.desktop",
+                    "Mine",
+                    StartupSource::User,
+                    StartupStatus::Enabled,
+                ),
+            ),
+        ];
+        let expected = dedupe_xdg_entries(ranked.clone());
+        assert_eq!(expected.len(), 3);
+        let sync = expected.iter().find(|e| e.id == "sync.desktop").unwrap();
+        assert_eq!(sync.name, "SyncUser");
+        assert_eq!(sync.status, StartupStatus::Disabled);
+        assert!(sync.overrides_system);
+        let only = expected.iter().find(|e| e.id == "only.desktop").unwrap();
+        assert_eq!(only.name, "OnlySys1", "earlier system dir wins");
+        assert!(!only.overrides_system);
+        for shift in 0..ranked.len() {
+            let mut permuted = ranked.clone();
+            permuted.rotate_left(shift);
+            assert_eq!(dedupe_xdg_entries(permuted), expected);
+        }
+        let mut reversed = ranked;
+        reversed.reverse();
+        assert_eq!(dedupe_xdg_entries(reversed), expected);
+        // Scan-level: two system dirs, earlier wins; user shadows.
+        let base = temp_dir("dedupe-scan");
+        let (user, sys1, sys2) = (base.join("user"), base.join("sys1"), base.join("sys2"));
+        let entry =
+            |name: &str| format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name}\n");
+        write(&sys2, "sync.desktop", &entry("Sys2"));
+        write(&sys1, "sync.desktop", &entry("Sys1"));
+        write(&sys1, "only.desktop", &entry("Only1"));
+        write(&sys2, "only.desktop", &entry("Only2"));
+        let scan = scan_startup_in(&user, &[sys1.clone(), sys2.clone()]);
+        assert_eq!(scan.entries.len(), 2);
+        assert_eq!(
+            scan.entries
+                .iter()
+                .find(|e| e.id == "sync.desktop")
+                .unwrap()
+                .name,
+            "Sys1"
+        );
+        write(&user, "sync.desktop", &entry("User"));
+        let scan = scan_startup_in(&user, &[sys1, sys2]);
+        let sync = scan
+            .entries
+            .iter()
+            .find(|e| e.id == "sync.desktop")
+            .unwrap();
+        assert_eq!(sync.name, "User");
+        assert!(sync.overrides_system);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_entry_hostile_corpus() {
+        let parse = |text: &str| parse_desktop_entry(text);
+        // BOM + CRLF (Windows-edited file) still parses.
+        let p = parse("\u{FEFF}[Desktop Entry]\r\nType=Application\r\nName=Sync\r\nExec=sync\r\n")
+            .unwrap();
+        assert_eq!(p.name, "Sync");
+        // Boolean spellings: case-insensitive honoured, invalid
+        // shown as malformed with the documented fallback.
+        for (value, hidden, malformed) in [
+            ("true", true, false),
+            ("TRUE", true, false),
+            ("True", true, false),
+            ("false", false, false),
+            ("maybe", false, true),
+            ("1", false, true),
+            ("", false, true),
+        ] {
+            let p = parse(&format!(
+                "[Desktop Entry]\nName=X\nExec=x\nHidden={value}\n"
+            ))
+            .unwrap();
+            assert_eq!(p.hidden, hidden, "Hidden={value:?}");
+            assert_eq!(!p.malformed.is_empty(), malformed, "Hidden={value:?}");
+        }
+        let p =
+            parse("[Desktop Entry]\nName=X\nExec=x\nX-GNOME-Autostart-enabled=maybe\n").unwrap();
+        assert_eq!(p.gnome_autostart_enabled, None);
+        assert_eq!(p.malformed.len(), 1);
+        // Control/bidi in display fields is visibly replaced;
+        // a legitimate escaped newline in Comment survives.
+        let p =
+            parse("[Desktop Entry]\nName=Ev\u{1b}[31mil\u{202e}Sync\nComment=Line\\none\nExec=x\n")
+                .unwrap();
+        assert!(!p.name.contains('\u{1b}') && !p.name.contains('\u{202e}'));
+        assert!(p.name.contains('\u{FFFD}'));
+        assert_eq!(p.comment, "Line\none");
+        // An escaped newline in Name cannot fake a second row.
+        let p = parse("[Desktop Entry]\nName=Sync\\nFake Row\nExec=x\n").unwrap();
+        assert_eq!(p.name, "Sync Fake Row");
+        // A later valid duplicate clears the malformed note.
+        let p = parse("[Desktop Entry]\nName=X\nExec=x\nHidden=maybe\nHidden=true\n").unwrap();
+        assert!(p.hidden && p.malformed.is_empty());
+        // Duplicate keys and duplicate groups: later wins.
+        let p = parse("[Desktop Entry]\nName=First\nExec=first\n[Desktop Entry]\nName=Second\n")
+            .unwrap();
+        assert_eq!(p.name, "Second");
+        assert_eq!(p.exec, "first");
+        // Localized-only name: Exec keeps the entry identifiable.
+        let p = parse("[Desktop Entry]\nName[de]=Sync\nExec=sync\n").unwrap();
+        assert!(p.name.is_empty());
+        // Type is exact; a missing Type with Name/Exec is shown.
+        assert!(parse("[Desktop Entry]\nType=application\nName=X\nExec=x\n").is_none());
+        assert!(parse("[Desktop Entry]\nName=X\nExec=x\n").is_some());
+        // Group header must be exact; key spacing is tolerated.
+        assert!(parse("[Desktop Entry] extra\nName=X\nExec=x\n").is_none());
+        assert_eq!(
+            parse("[Desktop Entry]\nName = X\nExec = x\n").unwrap().name,
+            "X"
+        );
+        // Name without Exec: listed, no command. Neither: refused.
+        let p = parse("[Desktop Entry]\nName=NoExec\n").unwrap();
+        assert!(p.command.is_none());
+        assert!(parse("[Desktop Entry]\nComment=only\n").is_none());
+        // OnlyShowIn duplicates collapse; list is capped.
+        let p = parse("[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn=GNOME;KDE;GNOME;;\n").unwrap();
+        assert_eq!(p.only_show_in, ["GNOME", "KDE"]);
+        let many = (0..200)
+            .map(|i| format!("D{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let p = parse(&format!(
+            "[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn={many}\n"
+        ))
+        .unwrap();
+        assert_eq!(p.only_show_in.len(), 64);
+        // Quoted Exec with a secret: command tokens and the raw
+        // Exec display are both redacted.
+        let p = parse("[Desktop Entry]\nName=X\nExec=\"/opt/My App/run\" --token secret123 %U\n")
+            .unwrap();
+        let command = p.command.unwrap();
+        assert_eq!(command.program, "/opt/My App/run");
+        assert_eq!(command.args, ["--token", "•••", "%U"]);
+        assert!(!p.exec.contains("secret123"), "{}", p.exec);
+        // TryExec is surfaced; a missing executable (TryExec or
+        // Exec) stays listed, existence honestly not checked.
+        let base = temp_dir("tryexec");
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        write(
+            &user,
+            "gone.desktop",
+            "[Desktop Entry]\nType=Application\nName=Gone\n\
+             Exec=/nonexistent/crabby-gone --daemon\n\
+             TryExec=/nonexistent/crabby-gone\n",
+        );
+        let scan = scan_startup_in(&user, std::slice::from_ref(&sys));
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].status, StartupStatus::Enabled);
+        assert!(
+            scan.entries[0]
+                .comment
+                .contains("TryExec /nonexistent/crabby-gone"),
+            "{}",
+            scan.entries[0].comment
+        );
+        assert!(scan.entries[0].comment.contains("existence not checked"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_parsing_never_executes_and_never_panics_on_mutation() {
+        // A command that would create a marker if anything ran
+        // it: parsing (all three shapes) must not.
+        let base = temp_dir("no-exec");
+        let marker = base.join("pwned");
+        let marker_s = marker.display().to_string();
+        let _ = parse_xdg_exec_command(&format!("touch {marker_s}"));
+        let _ = parse_windows_run_command(&format!("cmd /c echo x > {marker_s}"));
+        let _ = parse_desktop_entry(&format!("[Desktop Entry]\nName=X\nExec=touch {marker_s}\n"));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&base);
+        // Seeded mutation fuzz: deterministic, bounded output.
+        let seeds: &[&str] = &[
+            "[Desktop Entry]\nType=Application\nName=Sync\nExec=\"/opt/My App/run\" --token x %U\nHidden=true\nOnlyShowIn=GNOME;KDE;\n",
+            "\"C:\\Program Files\\Vendor\\app.exe\" /background %VAR%",
+            "<plist><dict><key>Label</key><string>com.example.Sync</string></dict></plist>",
+        ];
+        let mut state: u64 = 0x8530_2026_1222;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..512 {
+            let seed = seeds[(next() % seeds.len() as u64) as usize];
+            let mut chars: Vec<char> = seed.chars().collect();
+            for _ in 0..(next() % 8 + 1) {
+                if chars.is_empty() {
+                    break;
+                }
+                let at = (next() % chars.len() as u64) as usize;
+                match next() % 3 {
+                    0 => chars[at] = char::from_u32((next() % 0x3000) as u32).unwrap_or('?'),
+                    1 => {
+                        chars.remove(at);
+                    }
+                    _ => chars.insert(
+                        at,
+                        ['"', '\\', '%', ';', '=', '[', ']'][(next() % 7) as usize],
+                    ),
+                }
+            }
+            let text: String = chars.into_iter().collect();
+            if let Some(p) = parse_desktop_entry(&text) {
+                assert!(p.name.chars().count() <= crate::bounded::MAX_NAME_CHARS + 1);
+                if let Some(c) = p.command {
+                    assert!(c.args.len() <= crate::bounded::MAX_ARGS);
+                }
+            }
+            for parsed in [
+                parse_xdg_exec_command(&text),
+                parse_windows_run_command(&text),
+            ] {
+                assert!(parsed.args.len() <= crate::bounded::MAX_ARGS);
+                assert!(parsed.program.chars().count() <= crate::bounded::MAX_ARG_CHARS + 1);
+            }
+            let _ = parse_launch_agent(&text);
+            let _ = parse_windows_run_record(&text, WindowsRunScope::CurrentUser, &text, false);
+        }
     }
 }

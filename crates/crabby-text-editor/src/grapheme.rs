@@ -165,18 +165,22 @@ fn is_regional_indicator(c: char) -> bool {
 /// Start of the grapheme cluster ending at `offset` (byte
 /// offset on a char boundary). Returns `offset` itself at 0.
 pub fn prev_grapheme(text: &str, offset: usize) -> usize {
-    let offset = offset.min(text.len());
+    // A stale offset inside a scalar snaps up to its end, so
+    // stepping back returns that scalar's cluster start
+    // instead of panicking on a non-boundary slice.
+    let mut offset = offset.min(text.len());
+    while offset < text.len() && !text.is_char_boundary(offset) {
+        offset += 1;
+    }
     if offset == 0 {
         return 0;
     }
     let before = &text[..offset];
-    let mut chars: Vec<(usize, char)> = before.char_indices().collect();
-    // Only the tail can belong to the last cluster; cap the
-    // scan so a pathological run of combining marks cannot
-    // make one keypress O(document).
-    if chars.len() > 512 {
-        chars.drain(..chars.len() - 512);
-    }
+    // Only the tail can belong to the last cluster; collect
+    // just that tail (backwards) so one keypress is never
+    // O(document) on a long line.
+    let mut chars: Vec<(usize, char)> = before.char_indices().rev().take(512).collect();
+    chars.reverse();
     let mut i = chars.len();
     // CRLF is one cluster (in-memory text is LF, but pasted
     // text can carry CR).
@@ -219,7 +223,12 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
 
 /// End of the grapheme cluster starting at `offset`.
 pub fn next_grapheme(text: &str, offset: usize) -> usize {
-    let offset = offset.min(text.len());
+    // Snap a stale mid-scalar offset down to the scalar start
+    // so the returned end is that cluster's end, not a panic.
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     if offset >= text.len() {
         return text.len();
     }
@@ -322,5 +331,13 @@ mod tests {
         assert_eq!(seen, vec!["y", flag, "e\u{301}", "x"]);
         assert_eq!(prev_grapheme(&text, 0), 0);
         assert_eq!(next_grapheme(&text, text.len()), text.len());
+    }
+    #[test]
+    fn proof4_non_boundary_offsets_do_not_panic() {
+        // Stale caret inside a multibyte scalar (session/LSP offset).
+        assert_eq!(next_grapheme("éx", 1), 2);
+        assert_eq!(prev_grapheme("éx", 1), 0);
+        assert_eq!(next_grapheme("a🦀b", 3), 5);
+        assert_eq!(prev_grapheme("a🦀b", 3), 1);
     }
 }

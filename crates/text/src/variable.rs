@@ -67,6 +67,8 @@ impl VariationAxis {
             || !self.max.is_finite()
             || !self.default.is_finite()
             || self.min > self.max
+            || self.default < self.min
+            || self.default > self.max
         {
             return 0.0;
         }
@@ -90,8 +92,21 @@ impl VariationAxis {
     }
 }
 
+/// Spec-shaped avar map: (-1,-1), (0,0) and (1,1) pairs present,
+/// `from` strictly increasing, `to` non-decreasing, all in range.
+fn avar_map_valid(map: &[(f32, f32)]) -> bool {
+    map.len() >= 3
+        && map.first() == Some(&(-1.0, -1.0))
+        && map.last() == Some(&(1.0, 1.0))
+        && map.contains(&(0.0, 0.0))
+        && map.iter().all(|&(f, t)| {
+            f.is_finite() && t.is_finite() && (-1.0..=1.0).contains(&f) && (-1.0..=1.0).contains(&t)
+        })
+        && map.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+}
+
 fn apply_avar(map: &[(f32, f32)], n: f32) -> f32 {
-    if map.len() < 2 || !n.is_finite() {
+    if !avar_map_valid(map) || !n.is_finite() {
         return if n.is_finite() { n } else { 0.0 };
     }
     for w in map.windows(2) {
@@ -140,14 +155,26 @@ impl VariableInfo {
 }
 
 /// Scalar for one axis of a region/tuple: 0 outside [start,end], ramps
-/// to 1 at peak. A peak of 0 (or start>0 / end<0 malformed) means the
-/// axis does not participate.
+/// to 1 at peak. A peak of 0 means the axis does not participate
+/// (neutral scalar 1). A malformed region (inverted ordering, sign
+/// crossing, values outside -1..=1) contributes no delta at all —
+/// it must not silently apply the full delta.
 fn axis_scalar(coord: f32, start: f32, peak: f32, end: f32) -> f32 {
     if !coord.is_finite() || !start.is_finite() || !peak.is_finite() || !end.is_finite() {
         return 0.0;
     }
-    if peak == 0.0 || start > peak || peak > end {
+    if peak == 0.0 {
         return 1.0;
+    }
+    if start > peak
+        || peak > end
+        || (peak > 0.0 && start < 0.0)
+        || (peak < 0.0 && end > 0.0)
+        || !(-1.0..=1.0).contains(&start)
+        || !(-1.0..=1.0).contains(&peak)
+        || !(-1.0..=1.0).contains(&end)
+    {
+        return 0.0;
     }
     if coord < start || coord > end {
         0.0
@@ -411,49 +438,80 @@ impl Font {
         let fvar = self.table_data(b"fvar")?;
         // major(2) minor(2) axesArrayOffset(2) reserved(2) axisCount(2)
         // axisSize(2) instanceCount(2) instanceSize(2)
+        if u16be(fvar, 0)? != 1 {
+            return None; // fvar major version
+        }
         let axes_off = u16be(fvar, 4)? as usize;
         let axis_count = u16be(fvar, 8)? as usize;
         let axis_size = u16be(fvar, 10)? as usize;
         let instance_count = u16be(fvar, 12)? as usize;
         let instance_size = u16be(fvar, 14)? as usize;
-        if axis_size < 20
+        if axes_off < 16
+            || axis_size < 20
+            || axis_count == 0
             || axis_count > 64
             || instance_count > 4096
-            || (instance_count > 0 && instance_size < 4 + axis_count * 4)
+            || (instance_count > 0
+                && instance_size != 4 + axis_count * 4
+                && instance_size != 6 + axis_count * 4)
         {
             return None;
         }
-        // avar segment maps, one per axis.
+        // avar segment maps, one per axis. A present-but-malformed
+        // avar (wrong version/axis count, truncated or non-spec
+        // map) refuses the whole info rather than silently
+        // applying a partial map to some axes.
         let mut avar_maps: Vec<Vec<(f32, f32)>> = vec![Vec::new(); axis_count];
         if let Some(avar) = self.table_data(b"avar") {
-            if let Some(avar_axes) = u16be(avar, 6) {
-                let mut pos = 8usize;
-                for map in avar_maps.iter_mut().take(avar_axes as usize) {
-                    let Some(pairs) = u16be(avar, pos) else { break };
-                    if pairs > 1024 {
-                        break;
-                    }
-                    pos += 2;
-                    for _ in 0..pairs {
-                        if let (Some(from), Some(to)) = (f2dot14(avar, pos), f2dot14(avar, pos + 2))
-                        {
-                            map.push((from, to));
-                        }
-                        pos += 4;
-                    }
+            if u16be(avar, 0)? != 1
+                || u16be(avar, 4)? != 0
+                || u16be(avar, 6)? as usize != axis_count
+            {
+                return None;
+            }
+            let mut pos = 8usize;
+            for map in avar_maps.iter_mut() {
+                let pairs = u16be(avar, pos)? as usize;
+                if pairs > 1024 {
+                    return None;
+                }
+                pos += 2;
+                for _ in 0..pairs {
+                    map.push((f2dot14(avar, pos)?, f2dot14(avar, pos + 2)?));
+                    pos += 4;
+                }
+                if !avar_map_valid(map) {
+                    return None;
                 }
             }
         }
-        let mut axes = Vec::with_capacity(axis_count);
+        let mut axes: Vec<VariationAxis> = Vec::with_capacity(axis_count);
         for i in 0..axis_count {
             let rec = axes_off + i * axis_size;
             let tag: [u8; 4] = fvar.get(rec..rec + 4)?.try_into().ok()?;
+            // Tags are printable ASCII, unique per font; flags only
+            // define HIDDEN_AXIS (0x0001).
+            if !tag.iter().all(|b| (0x20..=0x7E).contains(b))
+                || tag.iter().all(|&b| b == b' ')
+                || axes.iter().any(|a: &VariationAxis| a.tag == tag)
+                || u16be(fvar, rec + 16)? & !0x0001 != 0
+            {
+                return None;
+            }
+            let (min, default, max) = (
+                fixed(fvar, rec + 4)?,
+                fixed(fvar, rec + 8)?,
+                fixed(fvar, rec + 12)?,
+            );
+            if !(min < max && min <= default && default <= max) {
+                return None;
+            }
             let name_id = u16be(fvar, rec + 18)?;
             axes.push(VariationAxis {
                 tag,
-                min: fixed(fvar, rec + 4)?,
-                default: fixed(fvar, rec + 8)?,
-                max: fixed(fvar, rec + 12)?,
+                min,
+                default,
+                max,
                 name_id,
                 name: self.name_string(name_id),
                 avar: avar_maps.get(i).cloned().unwrap_or_default(),
@@ -466,11 +524,18 @@ impl Font {
             let name_id = u16be(fvar, rec)?;
             let mut coordinates = Vec::with_capacity(axis_count);
             for a in 0..axis_count {
-                coordinates.push(fixed(fvar, rec + 4 + a * 4)?);
+                let coord = fixed(fvar, rec + 4 + a * 4)?;
+                // Named-instance coordinates live inside the axis
+                // range; outside it the instance names a position
+                // the font cannot take.
+                if coord < axes[a].min || coord > axes[a].max {
+                    return None;
+                }
+                coordinates.push(coord);
             }
             let ps_off = rec + 4 + axis_count * 4;
             let post_script_name_id = if instance_size >= 4 + axis_count * 4 + 2 {
-                u16be(fvar, ps_off)
+                Some(u16be(fvar, ps_off)?)
             } else {
                 None
             };
@@ -1096,6 +1161,29 @@ mod tests {
         assert!(font.coverage().iter().any(|&(s, e)| s <= 0x41 && 0x41 <= e));
     }
     #[test]
+    fn proof52_fvar_mutations_refused() {
+        let base = synthetic_variable_font();
+        let wght = base
+            .windows(4)
+            .position(|w| w == b"wght")
+            .expect("axis tag present");
+        // Default (wght+8) below min.
+        let mut bad = base.clone();
+        bad[wght + 8..wght + 12].copy_from_slice(&((50.0f32 * 65536.0) as i32).to_be_bytes());
+        assert!(Font::load(bad).unwrap().variable_info().is_none());
+        // Instance coordinate (after axis record + name/flags)
+        // outside the axis range.
+        let mut bad = base.clone();
+        let coord = wght + 20 + 4;
+        bad[coord..coord + 4].copy_from_slice(&((2000.0f32 * 65536.0) as i32).to_be_bytes());
+        assert!(Font::load(bad).unwrap().variable_info().is_none());
+        // fvar major version (header is 16 bytes before the axis).
+        let mut bad = base;
+        bad[wght - 16..wght - 14].copy_from_slice(&2u16.to_be_bytes());
+        assert!(Font::load(bad).unwrap().variable_info().is_none());
+    }
+
+    #[test]
     fn hostile_variable_inputs() {
         let axis = VariationAxis {
             tag: *b"wght",
@@ -1134,5 +1222,55 @@ mod tests {
             let _ = parse_packed_points(&data, 0, 100);
             let _ = parse_packed_deltas(&data, 0, 100);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof52_tests {
+    use super::*;
+    fn axis(min: f32, default: f32, max: f32, avar: Vec<(f32, f32)>) -> VariationAxis {
+        VariationAxis {
+            tag: *b"wght",
+            min,
+            default,
+            max,
+            name_id: 0,
+            name: None,
+            avar,
+        }
+    }
+    #[test]
+    fn proof52_malformed_region_axis_does_not_participate() {
+        // Peak 0 = axis does not participate (neutral scalar 1).
+        assert_eq!(axis_scalar(0.5, 0.0, 0.0, 0.0), 1.0);
+        // Malformed ordering must contribute no delta, not full.
+        assert_eq!(axis_scalar(0.5, 0.8, 0.5, 1.0), 0.0);
+        assert_eq!(axis_scalar(0.5, 0.0, 0.5, 0.2), 0.0);
+        assert_eq!(axis_scalar(-0.5, -1.0, -0.5, 0.5), 0.0);
+        assert_eq!(axis_scalar(0.5, -0.5, 0.5, 1.0), 0.0);
+        // Well-formed still ramps.
+        assert_eq!(axis_scalar(0.5, 0.0, 1.0, 1.0), 0.5);
+        assert_eq!(axis_scalar(-0.5, -1.0, -1.0, 0.0), 0.5);
+    }
+    #[test]
+    fn proof52_avar_and_default_sanity() {
+        // Default outside [min, max] is a hostile axis: no movement.
+        assert_eq!(axis(100.0, 50.0, 900.0, vec![]).normalize(900.0), 0.0);
+        assert_eq!(axis(100.0, 950.0, 900.0, vec![]).normalize(100.0), 0.0);
+        // avar maps must be spec-shaped: (-1,-1) (0,0) (1,1)
+        // endpoints, strictly increasing from, monotonic to.
+        // Anything else is ignored (identity), never applied.
+        let bad_maps: Vec<Vec<(f32, f32)>> = vec![
+            vec![(-1.0, -1.0), (0.5, 0.25), (1.0, 1.0)], // no (0,0)
+            vec![(-1.0, -0.5), (0.0, 0.0), (1.0, 1.0)],  // endpoint moved
+            vec![(-1.0, -1.0), (0.0, 0.0), (0.0, 0.5), (1.0, 1.0)], // dup from
+            vec![(-1.0, -1.0), (0.0, 0.0), (0.5, -0.5), (1.0, 1.0)], // to decreases
+            vec![(-1.0, -1.0), (0.0, 0.0), (1.5, 1.0)],  // out of range
+        ];
+        for map in bad_maps {
+            assert_eq!(apply_avar(&map, 0.5), 0.5, "{map:?}");
+        }
+        let good = vec![(-1.0, -1.0), (0.0, 0.0), (0.5, 0.25), (1.0, 1.0)];
+        assert_eq!(apply_avar(&good, 0.5), 0.25);
     }
 }

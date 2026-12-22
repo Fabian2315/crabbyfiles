@@ -36,6 +36,9 @@ pub const MAX_TOKENS: usize = 200_000;
 pub const MAX_VOCABULARY: usize = 50_000;
 /// Largest n for n-grams.
 pub const MAX_NGRAM: usize = 5;
+/// Cap on KWIC context words per side; an unbounded context
+/// cloned the whole sentence per hit (quadratic memory).
+pub const MAX_KWIC_CONTEXT: usize = 64;
 
 /// Common English stopwords filtered by default in frequency
 /// and collocation views (never in KWIC — the user asked for
@@ -351,6 +354,10 @@ impl Kwic {
 /// capped at `limit` lines. Matching is whole-token and
 /// case-folded; stopwords are never filtered here.
 pub fn kwic(text: &str, query: &str, context_words: usize, limit: usize) -> Vec<Kwic> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let context_words = context_words.min(MAX_KWIC_CONTEXT);
     let query_tokens = tokenize(query, true);
     let needle: Vec<String> = query_tokens.tokens.iter().map(|t| t.word.clone()).collect();
     if needle.is_empty() || needle.len() > MAX_NGRAM {
@@ -403,7 +410,7 @@ pub fn kwic(text: &str, query: &str, context_words: usize, limit: usize) -> Vec<
 /// Stopwords and the word itself are excluded.
 pub fn collocates(text: &str, word: &str, window: usize, limit: usize) -> Vec<(String, usize)> {
     let window = window.clamp(1, 10);
-    let target = word.trim().to_ascii_lowercase();
+    let target: String = word.trim().chars().flat_map(|c| c.to_lowercase()).collect();
     let stream = tokenize(text, true);
     let tokens = &stream.tokens;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -434,7 +441,7 @@ pub fn collocates(text: &str, word: &str, window: usize, limit: usize) -> Vec<(S
 /// throughout differs from one clustered in a single passage.
 pub fn dispersion(text: &str, word: &str, sections: usize) -> Vec<usize> {
     let sections = sections.clamp(1, 100);
-    let target = word.trim().to_ascii_lowercase();
+    let target: String = word.trim().chars().flat_map(|c| c.to_lowercase()).collect();
     let stream = tokenize(text, true);
     let total = stream.tokens.len();
     let mut out = vec![0usize; sections];
@@ -696,5 +703,22 @@ mod tests {
         let _ = ngrams(&text, 5, &opts(), 5);
         assert_eq!(word_frequencies("", &opts(), 5).kept_tokens, 0);
         assert!(concordance_summary(&r).contains("tokens"));
+    }
+    #[test]
+    fn proof4_kwic_context_capped_and_unicode_target() {
+        let text = format!("{} needle {}", "word ".repeat(5_000), "tail ".repeat(5_000));
+        let hits = kwic(&text, "needle", usize::MAX, 10);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].left.len() <= 64, "{}", hits[0].left.len());
+        assert!(hits[0].right.len() <= 64, "{}", hits[0].right.len());
+        // Unicode case folding: Éclair tokenised lowercase, query upper.
+        assert_eq!(dispersion("Éclair éclair", "ÉCLAIR", 2), vec![1, 1]);
+        assert!(!collocates("Éclair sweet éclair sweet", "ÉCLAIR", 2, 10).is_empty());
+    }
+    #[test]
+    fn proof8_kwic_zero_limit_returns_none() {
+        // Limit check ran after the push: limit 0 returned 1.
+        assert!(kwic("the cat sat", "cat", 2, 0).is_empty());
+        assert_eq!(kwic("the cat sat", "cat", 2, 1).len(), 1);
     }
 }

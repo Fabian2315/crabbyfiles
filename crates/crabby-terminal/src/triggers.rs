@@ -147,8 +147,21 @@ impl TriggerRule {
         if name.is_empty() || name.chars().count() > 64 {
             return Err("trigger name must be 1..=64 chars".to_string());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+        {
             return Err("trigger name contains control characters".to_string());
+        }
+        // The text format is `name | pattern | actions` per
+        // line: a separator or newline in either field
+        // round-trips into extra fields / whole injected
+        // rules (proof round 6).
+        if name.contains('|') {
+            return Err("trigger name must not contain '|'".to_string());
+        }
+        if pattern.contains(['\n', '\r']) {
+            return Err("trigger pattern must not contain a newline".to_string());
         }
         if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS {
             return Err(format!("pattern must be 1..={MAX_PATTERN_CHARS} chars"));
@@ -336,7 +349,7 @@ impl TriggerSet {
                 }
                 let matched: String = chars[span.0..span.1]
                     .iter()
-                    .filter(|c| !c.is_control())
+                    .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
                     .take(120)
                     .collect();
                 report.firings.push(Firing {
@@ -457,7 +470,11 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
             .split_once('=')
             .ok_or_else(|| format!("bad option '{part}' (want key=value)"))?;
         if k.trim() == "insensitive" {
-            insensitive = v.trim() == "1";
+            insensitive = match v.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return Err(format!("bad insensitive value '{}'", v.trim())),
+            };
         }
         options.push((k.trim().to_string(), v.trim().to_string()));
     }
@@ -476,12 +493,16 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
                 let ms: u64 = v.parse().map_err(|_| format!("bad cooldown_ms '{v}'"))?;
                 rule = rule.with_cooldown(ms);
             }
-            "once" => {
-                if v == "1" {
-                    rule = rule.once();
-                }
-            }
-            "enabled" => rule.enabled = v != "0",
+            "once" => match v.as_str() {
+                "1" => rule = rule.once(),
+                "0" => {}
+                _ => return Err(format!("bad once value '{v}'")),
+            },
+            "enabled" => match v.as_str() {
+                "1" => rule.enabled = true,
+                "0" => rule.enabled = false,
+                _ => return Err(format!("bad enabled value '{v}'")),
+            },
             "insensitive" => {}
             other => return Err(format!("unknown option '{other}'")),
         }

@@ -208,6 +208,13 @@ pub struct EntrySchedule {
 
 /// Is `unix` inside the quiet window (local time)?
 pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
+    // Validate like the report paths: a degenerate
+    // window (start == end) is disabled, and an extreme
+    // UTC offset clamps instead of saturating into a
+    // wrong minute.
+    let Ok(policy) = policy.clone().validated() else {
+        return false;
+    };
     let Some((start, end)) = policy.quiet else {
         return false;
     };
@@ -223,6 +230,10 @@ pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
 /// Defer an instant out of quiet hours: the end of the
 /// current quiet window (same or next local day).
 pub fn defer_out_of_quiet(policy: &SchedulePolicy, unix: i64) -> i64 {
+    let Ok(validated) = policy.clone().validated() else {
+        return unix;
+    };
+    let policy = &validated;
     let Some((_, end)) = policy.quiet else {
         return unix;
     };
@@ -249,7 +260,8 @@ pub fn schedule_entry(
     if entry.is_sensitive() {
         return Err("sensitive entry refused".into());
     }
-    Ok(schedule_entry_inner(policy, entry, now_unix))
+    let policy = policy.clone().validated()?;
+    Ok(schedule_entry_inner(&policy, entry, now_unix))
 }
 
 fn schedule_entry_inner(

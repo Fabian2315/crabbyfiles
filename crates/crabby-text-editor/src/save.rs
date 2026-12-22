@@ -33,6 +33,26 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let existing = std::fs::metadata(path).ok();
     if let Some(meta) = &existing {
+        if !meta.is_file() {
+            // FIFO/device/socket: rename would destroy it and
+            // report success. Refuse explicitly.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path exists and is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                // Rename replaces the inode, silently splitting
+                // the hardlink (the other name keeps old text).
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "file has multiple hard links; atomic replace would split them",
+                ));
+            }
+        }
         if meta.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -57,6 +77,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "document".into());
+    // Keep the temp name well under NAME_MAX even when the
+    // document name itself is near the limit.
+    let name: String = name.chars().take(64).collect();
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_err = None;
     for _ in 0..16 {
@@ -225,6 +248,22 @@ mod tests {
         assert!(!missing.exists());
         // A directory destination is refused by name.
         assert!(write_atomic(&d, b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof4_refuses_fifo_hardlink_and_long_names() {
+        let d = dir("proof4");
+        // Hardlinked file: rename would silently split the link.
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        std::fs::write(&a, b"old").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        assert!(write_atomic(&a, b"new").is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+        // Very long (but valid) filename still saves.
+        let long = d.join("n".repeat(240));
+        write_atomic(&long, b"data").unwrap();
+        assert_eq!(std::fs::read(&long).unwrap(), b"data");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
