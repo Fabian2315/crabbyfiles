@@ -120,7 +120,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, HoverMap, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw,
-    TextField, Theme,
+    TextField, Theme, MAX_TABS,
 };
 
 mod a11y;
@@ -605,6 +605,15 @@ enum Focus {
     Address,
     Search,
     Rename,
+}
+
+/// Persisted scroll offset: finite, non-negative pixels.
+pub(crate) fn scroll_px_of(scroll: f32) -> u32 {
+    if scroll.is_finite() && scroll > 0.0 {
+        scroll.min((1 << 30) as f32) as u32
+    } else {
+        0
+    }
 }
 
 struct TabState {
@@ -1819,6 +1828,18 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, path: PathBuf) {
+        // A locked tab keeps its folder: navigating away opens
+        // the target in a new tab instead (the locked tab's
+        // history/selection/scroll are untouched).
+        if self
+            .tabs
+            .active_id()
+            .is_some_and(|id| self.tabs.is_locked(id))
+            && self.tab_ref().current != path
+        {
+            self.new_tab_at(path);
+            return;
+        }
         self.remember_current_folder_view();
         self.network.session = None;
         self.network.confirm_delete = None;
@@ -1833,11 +1854,11 @@ impl App {
         self.drag = None;
         {
             let tab = self.tab();
-            if tab.current != path {
-                tab.history.truncate(tab.hist_idx + 1);
-                tab.history.push(path.clone());
-                tab.hist_idx = tab.history.len() - 1;
-            }
+            // Shared core history model: branch truncation,
+            // same-folder dedupe, and the SESSION_HISTORY_CAP
+            // bound live in one place (the live history used to
+            // grow without bound in a long session).
+            crabby_core::history_navigate(&mut tab.history, &mut tab.hist_idx, path.clone());
             tab.current = path;
             tab.selected.clear();
             tab.anchor = None;
@@ -1864,12 +1885,11 @@ impl App {
         self.remember_current_folder_view();
         let target = {
             let tab = self.tab();
-            let next = tab.hist_idx as isize + delta;
-            if next < 0 || next as usize >= tab.history.len() {
+            let Some(landed) = crabby_core::history_step(&tab.history, &mut tab.hist_idx, delta)
+            else {
                 return;
-            }
-            tab.hist_idx = next as usize;
-            tab.current = tab.history[tab.hist_idx].clone();
+            };
+            tab.current = landed;
             tab.selected.clear();
             tab.anchor = None;
             tab.scroll = 0.0;
@@ -4575,7 +4595,45 @@ impl App {
         self.sync_address();
         self.focus = Focus::None;
     }
+    /// Open `path` in a fresh tab (locked-tab navigation).
+    fn new_tab_at(&mut self, path: PathBuf) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
+        self.remember_current_folder_view();
+        // Same session cleanup as navigate(): leaving the
+        // locked folder's context abandons its network/archive
+        // sessions and drag state.
+        self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            dlg.abandoned = true;
+        }
+        self.archive.session = None;
+        self.tag_filter = None;
+        self.drag = None;
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.tabs.open(title);
+        self.states.insert(id, TabState::new(path.clone()));
+        self.apply_folder_view(&path);
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+        let here = path.display().to_string();
+        self.announce(here.clone(), false);
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
+    }
     fn close_tab(&mut self, id: u64) {
+        if self.tabs.is_locked(id) {
+            self.tab().status = "Tab is locked — unlock it to close it".to_string();
+            return;
+        }
         if self.tabs.tabs().len() <= 1 {
             return;
         }
@@ -4587,7 +4645,12 @@ impl App {
             closed.history = state.history.clone();
             closed.hist_idx = state.hist_idx;
             closed.pinned = tab.map(|t| t.pinned).unwrap_or(false);
+            closed.locked = tab.map(|t| t.locked).unwrap_or(false);
             closed.title = tab.map(|t| t.title.clone());
+            closed.view_state.scroll_px = scroll_px_of(state.scroll);
+            let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+            selected.sort();
+            closed.view_state.selected = selected;
             closed.normalize();
             self.closed_tabs.push(closed);
             if self.closed_tabs.len() > crabby_core::SESSION_CLOSED_CAP {

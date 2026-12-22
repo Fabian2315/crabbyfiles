@@ -169,6 +169,38 @@ version (currently 0.2.0, pre-release; packaging prep on
   bounded scan, first occurrence fixes order, and prune
   canonicalizes installed ids. AI-assisted (Muse, chief
   lane 5). Real compositor/hardware proof still owed.
+### Explorer: session/tab restore + navigation history depth (2026-12-21)
+- One shared history model (core `history_navigate`/
+  `history_step`) for live tabs and restore: branch truncation
+  after Back, same-folder dedupe, 50-entry cap (the live
+  history previously grew unbounded), end-clamping steps.
+  Normalize remaps the cursor over collapsed duplicates and
+  dropped empty/oversized entries (previously the cursor could
+  land on the wrong folder) and trims a window around the
+  cursor.
+- Session format v2: locked tabs (refuse single/bulk close,
+  navigation away opens a new tab; duplicates do not inherit
+  the lock) and per-tab view state (sort spec, group-by,
+  collapsed groups, view mode, show-hidden, scroll offset,
+  selection) persist and restore. v1 files still parse; v1
+  readers ignore the new keys; newer versions parse
+  best-effort by known keys (`Session::declared_version`).
+- Hostile/corrupt recovery: BOM/CRLF files, truncated tail
+  (only the incomplete section lost), duplicate keys
+  last-wins, empty-path tabs dropped (duplicate tabs on one
+  folder kept), scattered pinned tabs stable-partitioned with
+  the active index remapped, title control/bidi stripping,
+  parse-time collection bounds, non-UTF8 preserved as
+  `.corrupt-backup`. Dead folders are pruned from restored
+  and reopened-closed-tab history with cursor remap instead
+  of substituting home or stranding the user.
+- Honest limits: no lock/unlock toggle in the tab UI yet
+  (locked state arrives via session restore; close refusal
+  explains itself in the status bar), sort/group remain
+  per-folder live (per-tab copies restore the arrangement),
+  multi-window session save is last-writer-wins, and
+  real-Windows restore proof is still owed. AI-assisted
+  (Muse, chief lane 1).
 
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
