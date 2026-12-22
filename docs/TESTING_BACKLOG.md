@@ -266,6 +266,21 @@ app, the testing still owed before the app can be called done.
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
 
+## Explorer per-volume delete routing (2026-12-22, chief lane1)
+- [ ] Real removable-volume proof: Explorer Del, cleanup
+      execution, and duplicate execution on a USB/SD volume
+      land in that volume's `.Trash-<uid>` (and sticky
+      `.Trash/<uid>`), appear in the Trash browser and in
+      GNOME/KDE, restore to the volume; home-volume deletes
+      unchanged; volume unmounted mid-batch reported per
+      item without losing the rest (VM fixture tests only)
+- [ ] `CRABBY_TRASH_DIR` flat-override behaviour on a real
+      profile; legacy `~/.crabby-trash` items from before
+      routing (not migrated, not listed) — decide/document
+      migration if users hit it
+- [ ] Undo/redo after restart (journal) for a per-volume
+      trashed item on real hardware
+
 ## Explorer per-volume Trash browser (2026-12-22, chief lane1)
 - [ ] Real removable-volume proof: USB/SD volume with
       `.Trash-<uid>` and sticky `.Trash/<uid>` items listed

@@ -2506,8 +2506,9 @@ impl App {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let trash = crabby_core::trash::Trash::home();
-            match crabby_core::execute_plan(&plan, &plan.fingerprint(), &trash) {
+            // Per-volume: copies on other volumes land in
+            // that volume's trash, not the home trash.
+            match crabby_core::execute_plan_per_volume(&plan, &plan.fingerprint()) {
                 Ok(report) => {
                     // Journal exactly what was trashed (per-file
                     // outcomes), so the cleanup is recoverable /

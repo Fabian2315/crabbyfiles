@@ -222,12 +222,32 @@ nothing here claims real-Windows/Mac proof.
   control/`..` injection, symlinked info, orphan info);
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
-- Still open: app delete paths (cleanup/duplicate execution,
-  op-queue trash) still target the home/fallback trash rather
-  than the file's per-volume root; Windows/macOS use the OS
-  bin (read-only `$I`/`.Trash` scans only); non-UTF-8 names
-  lossy in `.trashinfo`; `DeletionDate` written in UTC, not
-  local time. No real-hardware (removable volume) proof yet.
+- Still open: Windows/macOS use the OS bin (read-only
+  `$I`/`.Trash` scans only); non-UTF-8 names lossy in
+  `.trashinfo`; `DeletionDate` written in UTC, not local
+  time. No real-hardware (removable volume) proof yet.
+- Closed (2026-12-22, chief lane 1, same day): app delete
+  paths route per-volume. `Trash::for_path_current` had zero
+  production callers — op-queue trash went to the flat
+  `~/.crabby-trash` fallback (invisible to the Trash
+  browser), cleanup/duplicate execution were hard-wired to
+  `Trash::home()`. Now a bounded caching `TrashRouter`
+  (per canonical parent, 256 cap, injectable resolver)
+  routes cleanup (`execute_cleanup_per_volume`, outcomes
+  name `trashed_to`), duplicate execution
+  (`execute_plan_per_volume`, guards unchanged), op-queue
+  trash (one router per job, progress/cancel reaching the
+  move via `trash_with_progress`), and journal
+  undo/redo/recovery removals (`execute_*_routed`) to each
+  file's own volume trash. Explicit `CRABBY_TRASH_DIR`
+  keeps flat-directory semantics; the agent sandbox trash
+  stays deliberately isolated (security boundary). Undo/redo
+  (in-memory and journal) remove/recreate `.trashinfo` so
+  no orphans linger and re-trashed items list again;
+  journal moves only touch info that records the move's
+  destination. Legacy `~/.crabby-trash` items from before
+  this change are not migrated (still on disk, not listed).
+  VM tests only.
 - Closed (2026-12-22, chief lane 1, same day): Trash browser
   per-volume aggregation. Core `trash_service::MultiTrash`
   discovers home + per-volume `.Trash/<uid>`/`.Trash-<uid>`

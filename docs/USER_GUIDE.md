@@ -84,6 +84,13 @@ system font (DejaVu/Noto).
 - **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
   like `{name}`, `{n:04}`, `{date}` with a live preview.
 - **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
+  On Linux each file goes to its own volume's trash (the home
+  trash for files on the home volume, the volume's
+  `.Trash-<uid>` on other volumes), the same place GNOME/KDE
+  would put it, so it shows in the Trash browser and in other
+  file managers. Cleanup and duplicate-cleanup deletions route
+  the same way. Setting `CRABBY_TRASH_DIR` pins deletes to one
+  flat folder instead.
 - **Trash browser** — command palette → *Open Trash* lists what
   is in the Trash (original location, deletion date, size),
   newest first. Enter/R restores (beside the occupant when the

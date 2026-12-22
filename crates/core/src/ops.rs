@@ -1,8 +1,11 @@
 //! File operations: copy / move / delete with progress reporting,
 //! cancellation, conflict policies, and an undo stack.
 //!
-//! Delete-to-trash moves items into a `.trash` directory (fallback until
-//! platform trash integration lands), which makes delete undoable.
+//! Delete-to-trash routes each item to its own volume's
+//! freedesktop trash (home trash on the home volume), so deletes
+//! are undoable and visible in the Trash browser; an explicit
+//! `$CRABBY_TRASH_DIR` override keeps the flat-directory
+//! semantics for hosts/tests that pin a trash folder.
 //!
 //! Replace is atomic and undoable through the queue / undo-stack
 //! paths: the item being replaced (or, for a folder merge, each
@@ -1533,13 +1536,23 @@ pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
 // Trash + undo
 // ---------------------------------------------------------------------------
 
-/// Fallback trash directory: `$CRABBY_TRASH_DIR`, else `~/.local/share/Trash`
-/// style path under home (`.crabby-trash`), else `./.trash`.
+/// Explicit flat trash directory override (`$CRABBY_TRASH_DIR`),
+/// when set and non-empty. An override pins every delete to
+/// that one directory (hosts/tests); without it deletes route
+/// per-volume (see [`move_to_trash`]).
+pub fn trash_override_dir() -> Option<PathBuf> {
+    std::env::var_os("CRABBY_TRASH_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Legacy flat fallback trash directory: `$CRABBY_TRASH_DIR`,
+/// else `.crabby-trash` under home, else `./.trash`. Kept for
+/// journal recovery callers that still name a flat folder;
+/// new delete paths route per-volume instead.
 pub fn trash_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CRABBY_TRASH_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Some(dir) = trash_override_dir() {
+        return dir;
     }
     if let Some(home) = crate::entry::home_dir() {
         return home.join(".crabby-trash");
@@ -1547,17 +1560,47 @@ pub fn trash_dir() -> PathBuf {
     PathBuf::from(".trash")
 }
 
-/// Move an item into the trash directory. Returns where it landed.
+/// Move an item into its own volume's trash (home trash on the
+/// home volume, the volume's `.Trash/<uid>` / `.Trash-<uid>`
+/// elsewhere, home fallback when the volume cannot be
+/// established safely). Returns where it landed
+/// (`<trash-root>/files/<name>`), so the item is visible in
+/// the Trash browser and undoable. An explicit
+/// `$CRABBY_TRASH_DIR` override keeps the flat-directory
+/// semantics instead.
 pub fn move_to_trash(path: &Path) -> OpResult<PathBuf> {
-    move_to_trash_in(path, &trash_dir())
+    let cancel = AtomicBool::new(false);
+    move_to_trash_progress_routed(
+        path,
+        &mut crate::trash_service::TrashRouter::per_volume(),
+        &cancel,
+        &mut |_| {},
+    )
 }
 
-pub(crate) fn move_to_trash_progress(
+/// [`move_to_trash`] through a shared [`crate::trash_service::TrashRouter`]
+/// so a batch job resolves each parent folder's volume once.
+pub(crate) fn move_to_trash_progress_routed(
     path: &Path,
+    router: &mut crate::trash_service::TrashRouter,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&OpProgress),
 ) -> OpResult<PathBuf> {
-    move_to_trash_in_mode(path, &trash_dir(), cancel, progress)
+    if let Some(dir) = trash_override_dir() {
+        return move_to_trash_in_mode(path, &dir, cancel, progress);
+    }
+    guard_not_root(path, "trash")?;
+    if fs::symlink_metadata(path).is_err() {
+        return Err(OpError::NotFound(path.to_path_buf()));
+    }
+    match router
+        .route(path)
+        .trash_with_progress(path, cancel, progress)
+    {
+        Ok(item) => Ok(item.trashed_path),
+        Err(_) if cancel.load(Ordering::Relaxed) => Err(OpError::Cancelled),
+        Err(e) => Err(OpError::Io(e)),
+    }
 }
 
 pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
@@ -2245,6 +2288,11 @@ impl UndoAction {
                     &cancel,
                     &mut |_| {},
                 )?;
+                // The payload left the trash; its .trashinfo
+                // must not linger as an orphan. Best-effort: the
+                // restore already succeeded, and health/purge
+                // report a leftover honestly.
+                let _ = crate::trash::Trash::remove_info_for_payload(trashed);
             }
         }
         Ok(())
@@ -2403,6 +2451,11 @@ impl UndoAction {
                     &cancel,
                     &mut |_| {},
                 )?;
+                // Undo removed the .trashinfo; recreate it so
+                // the re-trashed payload is visible in the
+                // Trash browser again. Best-effort for the
+                // same reason as undo.
+                let _ = crate::trash::Trash::ensure_info_for_payload(trashed, original);
             }
         }
         Ok(())
@@ -2725,6 +2778,33 @@ mod tests {
             rename_path(&dest, "other.txt"),
             Err(OpError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn chief1341_undo_redo_trashinfo_consistency() {
+        let dir = TempDir::new("chief1341-undo-info");
+        let trash = crate::trash::Trash::at(dir.path().join("Trash"));
+        let file = dir.write("note.txt", b"body");
+        let item = trash.trash(&file).unwrap();
+        assert_eq!(trash.list().unwrap().len(), 1);
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::Trash {
+            original: file.clone(),
+            trashed: item.trashed_path.clone(),
+        });
+        // Undo restores the file and removes the .trashinfo —
+        // no orphan left for health to report.
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"body");
+        assert!(trash.list().unwrap().is_empty());
+        assert!(!dir.path().join("Trash/info/note.txt.trashinfo").exists());
+        // Redo re-trashes and recreates the info, so the item
+        // is listed again with its original path.
+        stack.redo().unwrap();
+        assert!(!file.exists());
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, file);
     }
 
     #[test]

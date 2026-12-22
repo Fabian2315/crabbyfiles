@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::dup_detect::escape_display_text;
 use crate::entry::{format_size, now_unix};
 use crate::trash::Trash;
+use crate::trash_service::TrashRouter;
 
 /// Default cap on entries examined by one scan.
 pub const DEFAULT_MAX_ENTRIES: usize = 200_000;
@@ -445,6 +446,11 @@ impl CleanupPlan {
 pub enum CleanupOutcome {
     Trashed {
         path: PathBuf,
+        /// Where the item landed (`<trash-root>/files/<name>`).
+        /// With per-volume routing different items in one batch
+        /// land in different roots; naming the destination is
+        /// what makes the batch auditable and journalable.
+        trashed_to: PathBuf,
         reclaimable_bytes: u64,
     },
     /// Fingerprint no longer matches (size/mtime/kind changed).
@@ -1111,11 +1117,26 @@ fn record_error(report: &mut CleanupReport, path: &Path, tag: &'static str, reas
     }
 }
 
-/// Execute a plan: trash each item whose fingerprint still
-/// matches. Items are processed deepest-first so an empty
-/// folder ticked alongside its (also ticked) contents goes
-/// after them. Never permanently deletes.
+/// Execute a plan into one explicit trash root. Kept for
+/// callers that pin a root (tests, hosts); the app uses
+/// [`execute_cleanup_per_volume`] so items on other volumes
+/// land in that volume's trash, not the home trash.
 pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
+    execute_cleanup_routed(plan, &mut TrashRouter::fixed(trash.clone()))
+}
+
+/// Execute a plan routing each item to its own volume's trash
+/// (home trash on the home volume). This is the app path.
+pub fn execute_cleanup_per_volume(plan: &CleanupPlan) -> CleanupExecution {
+    execute_cleanup_routed(plan, &mut TrashRouter::per_volume())
+}
+
+/// Execute a plan: trash each item whose fingerprint still
+/// matches, into the root `router` resolves for that item.
+/// Items are processed deepest-first so an empty folder ticked
+/// alongside its (also ticked) contents goes after them.
+/// Never permanently deletes.
+pub fn execute_cleanup_routed(plan: &CleanupPlan, router: &mut TrashRouter) -> CleanupExecution {
     let mut items: Vec<&CleanupCandidate> = plan.items.iter().collect();
     items.sort_by(|a, b| {
         b.path
@@ -1126,7 +1147,7 @@ pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
     });
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
-        outcomes.push(execute_one(plan, item, trash));
+        outcomes.push(execute_one(plan, item, router));
     }
     // Present outcomes in plan order, not execution order.
     let order: HashMap<&Path, usize> = plan
@@ -1139,7 +1160,11 @@ pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
     CleanupExecution { outcomes }
 }
 
-fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> CleanupOutcome {
+fn execute_one(
+    plan: &CleanupPlan,
+    item: &CleanupCandidate,
+    router: &mut TrashRouter,
+) -> CleanupOutcome {
     let path = item.path.clone();
     if is_protected_path(&path) {
         return CleanupOutcome::Refused {
@@ -1179,9 +1204,10 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
     if !fingerprint_matches {
         return CleanupOutcome::Changed { path };
     }
-    match trash.trash(&path) {
-        Ok(_) => CleanupOutcome::Trashed {
+    match router.route(&path).trash(&path) {
+        Ok(trashed) => CleanupOutcome::Trashed {
             path,
+            trashed_to: trashed.trashed_path,
             reclaimable_bytes: item.reclaimable_bytes,
         },
         Err(e) => CleanupOutcome::Failed {
@@ -1761,6 +1787,74 @@ mod chief1641_tests {
     }
 
     #[test]
+    fn chief1341_cleanup_routed_per_volume() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-cleanup-chief1341-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Two subtrees stand in for two volumes under one plan.
+        let a = root.join("volA/junk.tmp");
+        let b = root.join("volB/junk.tmp");
+        for (path, body) in [(&a, b"aaaa".as_slice()), (&b, b"bbbbbb".as_slice())] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+            let when =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let item = |path: PathBuf, size: u64| CleanupCandidate {
+            path,
+            category: CleanupCategory::Temporary,
+            size,
+            reclaimable_bytes: size,
+            modified_unix: 1_000_000,
+            is_dir: false,
+            is_symlink: false,
+            link_count: 1,
+            preselected: true,
+        };
+        let plan = CleanupPlan {
+            root: root.clone(),
+            created_at_unix: 1,
+            items: vec![item(a.clone(), 4), item(b.clone(), 6)],
+        };
+        let trash_a = root.join("trashA");
+        let trash_b = root.join("trashB");
+        let vol_b = root.join("volB");
+        let (ta, tb) = (trash_a.clone(), trash_b.clone());
+        let mut router = TrashRouter::with_resolver(move |path| {
+            if path.starts_with(&vol_b) {
+                Trash::at(tb.clone())
+            } else {
+                Trash::at(ta.clone())
+            }
+        });
+        let exec = execute_cleanup_routed(&plan, &mut router);
+        assert_eq!(exec.trashed(), 2, "{:?}", exec.outcomes);
+        assert!(!a.exists() && !b.exists());
+        // Each item landed in its own volume's trash, named in
+        // the outcome, with a .trashinfo the browser can list.
+        let landed: Vec<&PathBuf> = exec
+            .outcomes
+            .iter()
+            .map(|o| match o {
+                CleanupOutcome::Trashed { trashed_to, .. } => trashed_to,
+                other => panic!("expected trashed, got {other:?}"),
+            })
+            .collect();
+        assert!(landed[0].starts_with(trash_a.join("files")), "{landed:?}");
+        assert!(landed[1].starts_with(trash_b.join("files")), "{landed:?}");
+        assert_eq!(Trash::at(&trash_a).list().unwrap().len(), 1);
+        assert_eq!(Trash::at(&trash_b).list().unwrap().len(), 1);
+        assert_eq!(router.roots_used().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn chief1641_reclaimable_sums_saturate() {
         let plan = CleanupPlan {
             root: PathBuf::from("/tmp/root"),
@@ -1775,10 +1869,12 @@ mod chief1641_tests {
             outcomes: vec![
                 CleanupOutcome::Trashed {
                     path: PathBuf::from("/tmp/root/a.tmp"),
+                    trashed_to: PathBuf::from("/tmp/trash/files/a.tmp"),
                     reclaimable_bytes: u64::MAX,
                 },
                 CleanupOutcome::Trashed {
                     path: PathBuf::from("/tmp/root/b.tmp"),
+                    trashed_to: PathBuf::from("/tmp/trash/files/b.tmp"),
                     reclaimable_bytes: u64::MAX,
                 },
             ],
