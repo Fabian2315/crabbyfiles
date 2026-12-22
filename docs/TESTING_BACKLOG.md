@@ -30,6 +30,20 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Notifications per-app sound owed (2026-12-22, chief lane 5)
+- [ ] Real sound engine / OS bridge honouring the recorded
+      `SoundDecision` (theme sound-name lookup, volume,
+      output device), then advertise the D-Bus `sound`
+      capability only once playback is real; confirm on
+      Linux/Windows/macOS that sound-off apps, focus/quiet
+      silencing, and `suppress-sound` senders stay silent
+      while allowed banners sound once. Offline chief
+      lane-5 tests cover the decision matrix, hint
+      consumption/refusal, persistence/merge, CLI/agent/GUI
+      toggles, and headless Light/Dark/Glass Apps renders.
+- [ ] Screen-reader announcement of the Apps Sound toggle
+      and the details-dialog sound row (Orca/UIA/VoiceOver).
+
 ## Notifications digest daemon owed (2026-12-22, chief lane 5)
 - [ ] Real-session proof: run `--digest-daemon` against a
       live shared store on Linux (and the one-shot under a

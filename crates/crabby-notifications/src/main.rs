@@ -560,7 +560,7 @@ impl App {
                 // a = app_id (no colons), b = field
                 if !matches!(
                     b,
-                    "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest"
+                    "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
                 ) {
                     self.status = format!("Unknown permission field {b}.");
                     return;
@@ -608,6 +608,10 @@ impl App {
                     "allow_in_focus" => {
                         perm.allow_in_focus = !perm.allow_in_focus;
                         ("Banners in Focus", perm.allow_in_focus)
+                    }
+                    "sound" => {
+                        perm.sound = !perm.sound;
+                        ("Sound", perm.sound)
                     }
                     _ => {
                         perm.keep_history = !perm.keep_history;
@@ -1540,22 +1544,22 @@ fn draw_apps(
     glass: bool,
 ) {
     chrome::heading(text, p, "Per-app permissions", x, y + 16.0, pal);
-    let note = "Unknown apps are allowed on first post (OS convention) and appear here. \
-                Blocked apps are suppressed and recorded in History. Digest off keeps \
-                silenced items out of the summary.";
+    let note = "Unknown apps are allowed on first post and appear here. Blocked apps \
+                are recorded in History. Sound off banners silently; no engine plays yet.";
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let list_y = y + 54.0;
     let list_h = h - 54.0;
-    // Column headers for the five toggles.
+    // Column headers for the six toggles.
     let cols = [
         app.locale.t("allowed"),
         app.locale.t("banners"),
         app.locale.t("in_focus"),
         app.locale.t("keep_history"),
         app.locale.t("digest"),
+        app.locale.t("sound"),
     ];
-    let col_w = 112.0;
-    let cols_x = x + w - col_w * 5.0 - 8.0;
+    let col_w = 96.0;
+    let cols_x = x + w - col_w * 6.0 - 8.0;
     for (i, label) in cols.iter().enumerate() {
         text.draw_right(
             p,
@@ -1596,6 +1600,7 @@ fn draw_apps(
                 ("allow_in_focus", perm.allow_in_focus),
                 ("keep_history", perm.keep_history),
                 ("digest", perm.digest),
+                ("sound", perm.sound),
             ];
             for (i, (field, on)) in values.iter().enumerate() {
                 let tx = cols_x + i as f32 * col_w;
@@ -1826,7 +1831,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 return;
             };
             let dw = 580.0f32.min(w - 48.0);
-            let dh = 392.0;
+            let dh = 416.0;
             let x = (w - dw) / 2.0;
             let y = (h - dh) / 2.0;
             let r = Rect::new(x, y, dw, dh);
@@ -1867,6 +1872,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                         _ => "never (critical or persistent)".into(),
                     },
                 ),
+                ("Sound", n.sound.label()),
                 (
                     "State",
                     if n.is_snoozed(now) {
@@ -2100,7 +2106,8 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             // Calendar row keeps its seeded allow-in-Focus.
             app.activate("app-toggle:crabby-store:allowed");
             app.activate("app-toggle:crabby-backup:banners");
-            app.status = "Per-app permissions: Store blocked, Backup banners off.".into();
+            app.activate("app-toggle:crabby-backup:sound");
+            app.status = "Per-app permissions: Store blocked, Backup banners and sound off.".into();
         }
         Some("dnd") => {
             app.tab = 0;
@@ -2137,6 +2144,7 @@ struct Args {
     digest_threshold: Option<usize>,
     digest_max_age: Option<i64>,
     digest_opt: Option<(String, bool)>,
+    sound_opt: Option<(String, bool)>,
     digest_daemon: bool,
     digest_once: bool,
     digest_poll_secs: Option<u64>,
@@ -2176,6 +2184,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         digest_threshold: None,
         digest_max_age: None,
         digest_opt: None,
+        sound_opt: None,
         digest_daemon: false,
         digest_once: false,
         digest_poll_secs: None,
@@ -2342,6 +2351,11 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.digest_opt.is_some(), "--digest-opt-out/--digest-opt-in")?;
                 let v = value(&mut it, key.as_str(), false)?;
                 a.digest_opt = Some((v, key == "--digest-opt-in"));
+            }
+            "--sound-off" | "--sound-on" => {
+                dup(a.sound_opt.is_some(), "--sound-off/--sound-on")?;
+                let v = value(&mut it, &key, false)?;
+                a.sound_opt = Some((v, key == "--sound-on"));
             }
             "--digest-daemon" => {
                 flag(&inline, "--digest-daemon")?;
@@ -2535,6 +2549,22 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--digest-opt-out/--digest-opt-in cannot be combined with other --digest flags".into(),
         );
     }
+    if a.sound_opt.is_some()
+        && (digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--sound-off/--sound-on cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
     Ok(a)
 }
 
@@ -2649,6 +2679,12 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    digest (drops its queued entries)
   --digest-opt-in <app-id>
                    Include an app in the digest again
+  --sound-off <app-id>
+                   Record sound off for an app (future posts
+                   banner silently, critical included)
+  --sound-on <app-id>
+                   Allow sound for an app again (decision is
+                   recorded; no sound engine plays yet)
   --digest-once    One headless digest tick (expire/wake, then
                    deliver if due; never force-flushes) and
                    exit; for cron/systemd timers. A missing
@@ -2966,6 +3002,29 @@ fn main() {
         ) {
             Ok(line) => {
                 println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some((app_id, enabled)) = &args.sound_opt {
+        let store = require_store(&shared_store);
+        match crabby_notifications::set_app_sound_in_store(
+            &store,
+            app_id,
+            *enabled,
+            crabby_notifications::now_unix(),
+            &clock,
+        ) {
+            Ok(()) => {
+                println!(
+                    "sound_{}={} (recorded for future posts; no sound engine yet)",
+                    if *enabled { "on" } else { "off" },
+                    app_id
+                );
                 return;
             }
             Err(e) => {
@@ -3401,6 +3460,14 @@ mod tests {
         assert!(p(&["--digest", "on", "--digest-interval", "1800"]).is_ok());
         assert!(p(&["--digest-threshold", "5"]).is_ok());
         assert!(p(&["--digest-opt-out", "mail"]).is_ok());
+        assert_eq!(
+            p(&["--sound-off", "mail"]).unwrap().sound_opt,
+            Some(("mail".into(), false))
+        );
+        assert!(p(&["--sound-on", "mail"]).is_ok());
+        assert!(p(&["--sound-off", "mail", "--sound-on", "mail"]).is_err());
+        assert!(p(&["--sound-off", "mail", "--digest", "status"]).is_err());
+        assert!(p(&["--sound-off", "mail", "--demo"]).is_err());
         assert!(p(&["--digest-once"]).is_ok());
         assert!(p(&["--digest-once", "--digest-dry-run"]).is_ok());
         assert!(p(&["--digest-daemon", "--digest-poll-secs", "30"]).is_ok());

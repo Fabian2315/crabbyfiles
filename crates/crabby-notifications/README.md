@@ -123,7 +123,9 @@ the banner toast are opaque in every theme). Tabs:
   confirmation.
 - **Apps** — per-app toggles: allowed, banners, banners in
   Focus, keep history, digest (opt an app out of the
-  silenced-notification summary).
+  silenced-notification summary), sound (banner silently;
+  see the sound rule below). The details dialog shows the
+  sound decision recorded for that item.
 - **Platform** — honest bridge status (see below).
 
 Keyboard: Tab cycles tabs, Up/Down move selection, Enter
@@ -183,6 +185,22 @@ Mouse wheel scrolls lists.
   entries; it persists as `digestoptout` store lines (older
   binaries skip them and keep the permission row) and a
   merge conflict resolves to opted-out.
+- Sound is decided at post time and recorded on the item
+  (`SoundDecision`): only a banner may make sound, the
+  per-app Sound toggle (`AppPermission::sound`, default on,
+  Apps tab, `--sound-off`/`--sound-on <app-id>`, agent
+  `set_app_permission` field `sound`) beats critical
+  urgency, focus/quiet/banners-off silencing is silent too,
+  and the freedesktop `suppress-sound` / `sound-name` hints
+  are consumed (wrong-typed or duplicated hints refused
+  like the other consumed hints; the requested name is
+  bounded/sanitised and stored with the decision). It
+  persists as `soundoff` / `itemsound` store lines (older
+  binaries skip them; a pre-sound store loads items as
+  "no sound decision recorded", never a fabricated play)
+  and a merge conflict resolves to sound off. Toggling
+  applies to future posts only; live items keep the
+  decision they posted with.
 
 ## Semantic agent API
 
@@ -227,7 +245,11 @@ library facade, not a network endpoint.
   freedesktop spec has no app authentication; this stops
   casual impersonation and privilege inheritance, it does
   not prove provenance.
-- No sound engine yet, so there are no per-app sound settings.
+- No sound engine yet: per-app sound settings and the
+  recorded decision exist (above), but nothing is actually
+  played, the D-Bus `sound` capability is not advertised,
+  and the UI says so wherever the decision is shown. A
+  future engine / OS bridge honours the recorded decision.
 - The digest delivers on the GUI tick, on an explicit flush
   (`--digest flush`, agent `flush_digest`), or headlessly:
   `--digest-daemon` (single-instance per store, bounded

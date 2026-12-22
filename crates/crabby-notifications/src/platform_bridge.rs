@@ -110,7 +110,8 @@ pub const SERVER_VERSION: &str = "0.2.0";
 pub const SPEC_VERSION: &str = "1.2";
 
 /// Capabilities `GetCapabilities` advertises (wired server).
-/// Deliberately conservative: no `icon-static`, no sound, no
+/// Deliberately conservative: no `icon-static`, no sound
+/// (sound hints are recorded, nothing is played), no
 /// markup beyond plain body text until those are real.
 pub fn dbus_capabilities() -> Vec<&'static str> {
     vec!["body", "actions", "persistence"]
