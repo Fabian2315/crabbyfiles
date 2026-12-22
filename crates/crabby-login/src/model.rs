@@ -544,9 +544,11 @@ fn cycle(i: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
     }
-    // Normalise first: the picker fields are public, so a stale
-    // or forged index (up to usize::MAX) must not overflow.
-    let i = i % len;
+    // A forged/out-of-range index falls back to the default
+    // (as locale()/keyboard() do, proof14) and steps from
+    // there (proof16): modulo would silently adopt it as an
+    // unrelated real selection.
+    let i = if i >= len { 0 } else { i };
     if forward {
         (i + 1) % len
     } else {
@@ -656,8 +658,17 @@ impl SecureEntry {
                 !c.is_control()
                     && !matches!(c,
                         '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                        // Invisible format chars (proof16):
+                        // soft hyphen, arabic letter mark,
+                        // mongolian vowel separator, variation
+                        // selectors, combining grapheme joiner,
+                        // khmer inherent, tag characters — none
+                        // may hide in a masked credential.
+                        | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
+                        | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}')
             }
         };
         if !ok || self.chars >= kind.max_len() {

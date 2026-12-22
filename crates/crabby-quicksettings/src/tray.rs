@@ -418,15 +418,20 @@ impl TrayItem {
     /// tooltip, for overflow-flyout search. Empty query matches
     /// everything.
     pub fn matches_query(&self, query: &str) -> bool {
+        // A spoof-only query is not an empty query, and an
+        // overlong query must not prefix-match by truncation
+        // (proof16): both match nothing.
+        if query.chars().count() > 128 {
+            return false;
+        }
         let q: String = query
             .trim()
             .chars()
             .filter(|c| !is_format_spoof(*c))
-            .take(128)
             .collect::<String>()
             .to_lowercase();
         if q.is_empty() {
-            return true;
+            return query.trim().is_empty();
         }
         let contains = |field: &str| {
             field
@@ -580,27 +585,41 @@ impl TrayRegistry {
             .find(|i| i.service == service && i.path == path)
         {
             Some(i) => {
+                // Report only an actual change (proof16): a
+                // spoof-only title that sanitises to empty,
+                // or an all-None update, applied nothing and
+                // must not report success to the signal caller.
+                let mut changed = false;
                 if let Some(t) = title {
                     let t = sanitize_text(t, MAX_TITLE_CHARS);
-                    if !t.is_empty() {
+                    if !t.is_empty() && i.title != t {
                         i.title = t;
+                        changed = true;
                     }
                 }
                 if let Some(t) = tooltip {
-                    i.tooltip = sanitize_text(t, MAX_TOOLTIP_CHARS);
+                    let t = sanitize_text(t, MAX_TOOLTIP_CHARS);
+                    if i.tooltip != t {
+                        i.tooltip = t;
+                        changed = true;
+                    }
                 }
                 if let Some(n) = icon_name {
                     // Same validation as registration: a
                     // path-like icon name must not be stored
                     // (or spoof a themed glyph by substring).
                     let n = sanitize_text(n, MAX_ID_CHARS);
-                    i.icon_name = if valid_icon_name(&n) {
+                    let n = if valid_icon_name(&n) {
                         n
                     } else {
                         String::new()
                     };
+                    if i.icon_name != n {
+                        i.icon_name = n;
+                        changed = true;
+                    }
                 }
-                true
+                changed
             }
             None => false,
         }

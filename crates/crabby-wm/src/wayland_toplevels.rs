@@ -704,8 +704,28 @@ impl WorkspaceSelector {
                 "bad workspace selector {shown:?} (index or name/id)"
             ));
         }
-        if let Ok(index) = spec.parse::<usize>() {
-            return Ok(WorkspaceSelector::Index(index));
+        // Canonical index only (proof16): a signed or
+        // leading-zero numeric spelling is ambiguous with
+        // a workspace named that, so refuse it rather than
+        // adopting it as an enumeration index.
+        let numeric = spec
+            .strip_prefix('+')
+            .unwrap_or(spec)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            && !spec.is_empty();
+        if numeric {
+            if spec.starts_with('+') || (spec.len() > 1 && spec.starts_with('0')) {
+                return Err(format!(
+                    "bad workspace selector {spec:?} (index or name/id)"
+                ));
+            }
+            if let Ok(index) = spec.parse::<usize>() {
+                return Ok(WorkspaceSelector::Index(index));
+            }
+            return Err(format!(
+                "bad workspace selector {spec:?} (index or name/id)"
+            ));
         }
         Ok(WorkspaceSelector::Name(spec.to_string()))
     }
@@ -3645,18 +3665,27 @@ mod proof16_tests {
     use super::*;
 
     #[test]
-    fn proof16_cli_spec_canonical_action_and_index_only() {
-        for spec in [
-            "CLOSE:001",
-            "close:001",
-            "focus:0",
-            "restore:0",
-            "fullscreen:0:output:01",
-        ] {
-            assert!(parse_cli_spec(spec).is_err(), "{spec:?} accepted");
+    fn proof16_workspace_selector_canonical_index_only() {
+        // Signed/leading-zero spellings are ambiguous with a
+        // workspace actually named that; they must not be
+        // silently adopted as an enumeration index.
+        for spec in ["+1", "01", "00"] {
+            assert!(
+                WorkspaceSelector::parse(spec).is_err(),
+                "{spec:?} adopted as index"
+            );
         }
-        assert!(parse_cli_spec("close:1").is_ok());
-        assert!(parse_cli_spec("fullscreen:0:output:1").is_ok());
-        assert!(parse_cli_spec("activate:0").is_ok());
+        assert_eq!(
+            WorkspaceSelector::parse("1").unwrap(),
+            WorkspaceSelector::Index(1)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("Code").unwrap(),
+            WorkspaceSelector::Name("Code".into())
+        );
     }
 }

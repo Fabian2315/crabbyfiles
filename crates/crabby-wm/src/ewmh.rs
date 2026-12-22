@@ -249,6 +249,18 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     if !snap.supported {
         return;
     }
+    // Duplicate or zero window ids are ambiguous identity
+    // evidence (proof16): refuse the whole sync rather
+    // than letting the last copy win and take focus.
+    {
+        let mut ids: Vec<u64> = Vec::new();
+        for w in &snap.windows {
+            if w.id == 0 || ids.contains(&w.id) {
+                return;
+            }
+            ids.push(w.id);
+        }
+    }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;

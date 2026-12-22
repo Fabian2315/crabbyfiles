@@ -336,9 +336,11 @@ impl QuickState {
         }
     }
     pub fn slider(&self, s: Slider) -> u8 {
+        // Never surface an impossible percent (proof16):
+        // forged pub fields clamp like summary_line.
         match s {
-            Slider::Brightness => self.brightness,
-            Slider::Volume => self.volume,
+            Slider::Brightness => self.brightness.min(100),
+            Slider::Volume => self.volume.min(100),
         }
     }
 
@@ -1336,7 +1338,7 @@ impl QuickState {
             role: AccessRole::Switch,
             label: "Mute".into(),
             value: if self.muted { "on" } else { "off" }.into(),
-            detail: format!("Volume stays at {} percent", self.volume),
+            detail: format!("Volume stays at {} percent", self.volume.min(100)),
             enabled: true,
             focusable: true,
         });

@@ -412,6 +412,7 @@ impl EnvSet {
         }
         let mut set = EnvSet::default();
         let mut skipped = 0usize;
+        let mut seen: Vec<(Scope, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -424,7 +425,15 @@ impl EnvSet {
                 Some((scope, name.to_string(), unesc(value)))
             })();
             match parsed {
-                Some((scope, name, value)) if set.set(scope, &name, &value).is_ok() => {}
+                // First valid occurrence wins (proof16):
+                // a duplicate line must not silently
+                // replace the earlier value.
+                Some((scope, name, value))
+                    if !seen.contains(&(scope, name.clone()))
+                        && set.set(scope, &name, &value).is_ok() =>
+                {
+                    seen.push((scope, name));
+                }
                 _ => skipped += 1,
             }
         }
@@ -563,15 +572,22 @@ impl EnvSettings {
         let mut s = EnvSettings::default();
         let mut skipped = 0usize;
         let mut var_lines = Vec::new();
+        let (mut seen_expand, mut seen_system) = (false, false);
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("env.expand_preview", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.expand_preview = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_expand => {
+                        seen_expand = true;
+                        s.expand_preview = b;
+                    }
+                    _ => skipped += 1,
                 },
                 Some(("env.show_system", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.show_system = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_system => {
+                        seen_system = true;
+                        s.show_system = b;
+                    }
+                    _ => skipped += 1,
                 },
                 _ => var_lines.push(line),
             }

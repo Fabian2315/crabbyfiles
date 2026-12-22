@@ -141,7 +141,11 @@ impl AgentApi {
                 NetworkKind::Offline => "offline",
                 NetworkKind::AirplaneMode => "airplane",
             },
-            vpn_active: network.vpn_active,
+            vpn_active: network.vpn_active
+                && matches!(
+                    network.kind,
+                    crate::model::NetworkKind::Wifi | crate::model::NetworkKind::Ethernet
+                ),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
             // Directly-constructed policies are not trusted:

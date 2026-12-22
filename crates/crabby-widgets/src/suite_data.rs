@@ -288,6 +288,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut seen_next_id = false;
+    let mut next_id: Option<u64> = None;
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -314,18 +315,24 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 if !seen_ids.insert(id) {
                     return Err(bad("duplicate id"));
                 }
-                if f[1] != "-" && canonical(f[1]).is_none() {
+                if f[1] != "-" && canonical(f[1]).filter(|id| *id > 0).is_none() {
                     return Err(bad("notebook"));
                 }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
                 let trashed = flag(f[4])?;
-                if canonical(f[5]).is_none() {
-                    return Err(bad("timestamp"));
-                }
+                let created = canonical(f[5]).ok_or_else(|| bad("timestamp"))?;
                 let updated_at: i64 = canonical(f[6])
                     .and_then(|v| i64::try_from(v).ok())
                     .ok_or_else(|| bad("timestamp"))?;
+                // Coherence (proof16): created after updated
+                // is not a record the writer produces.
+                if created > updated_at as u64 {
+                    return Err(bad("timestamp order"));
+                }
+                // Tags validated like the title (proof16):
+                // a bad escape must not hide in an unread field.
+                unescape_notes_field(f[7])?;
                 // Archived/trashed titles still validated
                 // (proof14: bad escapes hid behind the flag).
                 let title = unescape_notes_field(f[8])?;
@@ -348,6 +355,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     return Err(format!("notes store line {}: bad next-id", n + 2));
                 }
                 seen_next_id = true;
+                next_id = canonical(f[0]);
             }
             Some("notebook" | "body" | "attachment") => {
                 if fields.next().is_none() {
@@ -364,6 +372,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 ))
             }
             None => {}
+        }
+    }
+    // next-id must not reissue a live note id (proof16).
+    if let Some(next) = next_id {
+        if seen_ids.iter().any(|id| *id >= next) {
+            return Err("notes store: next-id collides with a live note id".into());
         }
     }
     let active = rows.len();
@@ -685,6 +699,8 @@ pub fn parse_calendar_ics(
     let mut summary_seen = false;
     let mut status_seen = false;
     let mut rrule_seen = false;
+    let mut end: Option<(i64, bool)> = None;
+    let mut end_seen = false;
     // Subcomponent nesting inside a VEVENT (VALARM etc.):
     // nested fields are the subcomponent's, not the event's.
     let mut nested = 0usize;
@@ -703,6 +719,8 @@ pub fn parse_calendar_ics(
             summary_seen = false;
             status_seen = false;
             rrule_seen = false;
+            end = None;
+            end_seen = false;
             nested = 0;
             continue;
         }
@@ -738,7 +756,12 @@ pub fn parse_calendar_ics(
                     // one-hour in-progress grace hid them by
                     // mid-morning.
                     let grace = if all_day { 86_400 } else { 3600 };
-                    if start_unix >= now_unix.saturating_sub(grace) {
+                    // An event whose DTEND has passed (or
+                    // precedes its start) is over, however
+                    // recent its start (proof16).
+                    let ended = end
+                        .is_some_and(|(end_unix, _)| end_unix <= now_unix || end_unix < start_unix);
+                    if !ended && start_unix >= now_unix.saturating_sub(grace) {
                         upcoming.push(UpcomingEvent {
                             title: if title.is_empty() {
                                 "Untitled event".into()
@@ -776,6 +799,19 @@ pub fn parse_calendar_ics(
             "DTSTART" if !start_seen => {
                 start_seen = true;
                 start = parse_dtstart(params, value, offset_min);
+            }
+            "DTEND" if !end_seen => {
+                end_seen = true;
+                end = parse_dtstart(params, value, offset_min);
+                if end.is_none() {
+                    // Present but unparseable end is
+                    // incoherent evidence: drop the event.
+                    cancelled = true;
+                }
+            }
+            // Duplicate DTEND is conflicting evidence.
+            "DTEND" => {
+                cancelled = true;
             }
             "RRULE" if !rrule_seen => {
                 rrule_seen = true;
@@ -1132,7 +1168,7 @@ mod proof16_tests {
         // Started 30 min ago (inside the in-progress grace)
         // but already ended: not upcoming.
         let ended = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Done\n\
-            DTSTART:20261215T220000Z\nDTEND:20261215T221500Z\nEND:VEVENT\nEND:VCALENDAR\n";
+            DTSTART:20261215T213000Z\nDTEND:20261215T214500Z\nEND:VEVENT\nEND:VCALENDAR\n";
         let out = parse_calendar_ics(ended, NOW, OFFSET).expect("calendar");
         assert!(out.upcoming.is_empty(), "ended event upcoming: {out:?}");
         // End before start is incoherent evidence: drop.

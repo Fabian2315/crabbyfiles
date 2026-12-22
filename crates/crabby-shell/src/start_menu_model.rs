@@ -215,6 +215,12 @@ impl StartPins {
     /// Drag one pinned app onto another: forms a folder at the
     /// target's grid position (or joins the target's folder).
     pub fn group(&mut self, dragged: &str, target: &str) -> Result<String, String> {
+        // Canonicalise like pin/is_pinned (proof16): a
+        // padded id must not end up both top-level and in
+        // a folder under its raw spelling.
+        let dragged_owned = clean_id(dragged).ok_or("invalid app id")?;
+        let target_owned = clean_id(target).ok_or("invalid app id")?;
+        let (dragged, target) = (dragged_owned.as_str(), target_owned.as_str());
         if dragged == target {
             return Err("cannot group an app with itself".into());
         }
@@ -272,6 +278,8 @@ impl StartPins {
     }
 
     pub fn add_to_folder(&mut self, app_id: &str, folder_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         if !self.is_pinned(app_id) {
             return Err("app is not pinned".into());
         }
@@ -295,6 +303,8 @@ impl StartPins {
     /// after the folder cell. Dissolves the folder if it shrinks
     /// below two apps.
     pub fn remove_from_folder(&mut self, app_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         let fi = self.folder_of(app_id).ok_or("app is not in a folder")?;
         self.folders[fi].app_ids.retain(|a| a != app_id);
         let key = format!("folder:{}", self.folders[fi].id);

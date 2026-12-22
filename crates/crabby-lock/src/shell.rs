@@ -335,7 +335,12 @@ pub fn accessibility_tree(
         AccessRole::Status,
         "Network".into(),
         network_kind_label(network.kind).into(),
-        if network.vpn_active {
+        if network.vpn_active
+            && matches!(
+                network.kind,
+                crate::model::NetworkKind::Wifi | crate::model::NetworkKind::Ethernet
+            )
+        {
             "VPN on".into()
         } else {
             String::new()

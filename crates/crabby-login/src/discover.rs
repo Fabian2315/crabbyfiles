@@ -193,13 +193,16 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // (unresolvable) identity, not this user. The cap is
         // applied after sorting so filler rows cannot push a
         // legitimate user out; input bytes bound the work.
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // Claims are taken from the head fields below, before
+        // the overlong/field-count rejection (proof16,
+        // mirroring crabby-lock): padding must not bypass
+        // the first-row claim.
+        let overlong = line.chars().count() > MAX_LINE_CHARS;
         let f: Vec<&str> = line.split(':').collect();
-        // Exactly seven fields: an extra colon means the shell
-        // field is not where this parser thinks it is.
-        if f.len() != 7 {
+        if f.len() < 4 {
             continue;
         }
         // Canonical fields only: trimming/sign/leading-zero
@@ -241,7 +244,10 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             Some(uid) => !seen_uids.insert(uid),
             None => false,
         };
-        if name_claimed || uid_claimed {
+        // Exactly seven fields: an extra colon means the shell
+        // field is not where this parser thinks it is. The
+        // row still claimed its name/uid above.
+        if overlong || f.len() != 7 || name_claimed || uid_claimed {
             continue;
         }
         let Some(uid) = canonical else {
@@ -394,8 +400,12 @@ pub fn parse_desktop_session(
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // A non-empty, non-comment line without '=' is not a
+        // Desktop Entry line (proof16): skipping it let a
+        // malformed first `Hidden`/`Exec`/`Type` declaration
+        // hide behind a later valid duplicate.
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            return None;
         };
         let (key, value) = (key.trim(), value.trim());
         match key {
@@ -422,6 +432,11 @@ pub fn parse_desktop_session(
                     || value
                         .chars()
                         .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+                    // Validate the command at discovery
+                    // (proof16): a wrapper/field-code-only/
+                    // manufactured-option Exec can never
+                    // start, so listing it is false-ready.
+                    || crate::live::parse_exec_argv(value).is_err()
                 {
                     return None;
                 }
@@ -495,6 +510,12 @@ fn desktop_session_is_hidden(content: &str) -> bool {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            // A malformed bare hide/restrict declaration
+            // still masks (proof16): it must not resurrect
+            // the lower-priority duplicate.
+            if matches!(line, "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn") {
+                return true;
+            }
             continue;
         };
         let key = key.trim();

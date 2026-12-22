@@ -45,16 +45,13 @@ pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        let bidi = matches!(
-            c,
-            '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{feff}'
-        );
-        if c.is_control() || bidi || c.is_whitespace() {
+        // Full spoof set (proof16), shared with media text:
+        // zero-width/tag/filler chars must not survive into
+        // a place label or cache key.
+        if crate::media::is_format_spoof(c) && !c.is_control() {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
             if !last_space {
                 out.push(' ');
                 last_space = true;
@@ -1230,6 +1227,19 @@ pub fn parse_forecast(
         ));
     }
     if current
+        .get("relative_humidity_2m")
+        .is_some_and(|v| !matches!(v, Json::Null))
+    {
+        // Humidity unit checked like wind (proof16): a
+        // fraction 0.85 read as percent is a fabricated 1%.
+        let humidity_unit = units.get("relative_humidity_2m").and_then(Json::as_str);
+        if humidity_unit != Some("%") {
+            return Err(format!(
+                "forecast humidity unit {humidity_unit:?} is not %; refusing to relabel it"
+            ));
+        }
+    }
+    if current
         .get("wind_speed_10m")
         .is_some_and(|v| !matches!(v, Json::Null))
     {
@@ -1604,7 +1614,7 @@ mod tests {
     use std::cell::Cell;
 
     const GEOCODE: &[u8] = br#"{"results":[{"id":5183975,"name":"Bethlehem","latitude":40.62593,"longitude":-75.37046,"admin1":"Pennsylvania","country":"United States","population":75781}],"generationtime_ms":0.5}"#;
-    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
+    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
 
     #[test]
     fn percent_encoding_and_paths() {
@@ -1711,7 +1721,7 @@ mod tests {
         let evil =
             "{\"results\":[{\"name\":\"Evil\\u202eTown\\u0007\",\"latitude\":0,\"longitude\":0}]}";
         let place = parse_geocode(evil.as_bytes()).unwrap();
-        assert_eq!(place.label, "Evil Town");
+        assert_eq!(place.label, "EvilTown");
     }
 
     #[test]

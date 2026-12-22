@@ -232,7 +232,34 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // (unresolvable) identity, not this user. The cap is
         // applied after sorting so filler rows cannot push
         // the current user out of the list.
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > 4096 {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Claim name and (canonical) uid independently, and
+        // claim them BEFORE the overlong/field-count
+        // rejection (proof16): padding the GECOS past the
+        // line cap must not bypass proof15's first-row
+        // claim, since NSS still resolves that first row.
+        // A duplicate-name row still claims its uid and vice
+        // versa. A non-canonical uid/gid claims no uid: it
+        // is not the identity other passwd readers resolve
+        // and must not shadow the canonical row.
+        let mut head = line.split(':');
+        let username = head.next().unwrap_or("");
+        let _passwd = head.next();
+        let canonical = match (
+            head.next().and_then(parse_canonical_id),
+            head.next().and_then(parse_canonical_id),
+        ) {
+            (Some(uid), Some(_gid)) => Some(uid),
+            _ => None,
+        };
+        let name_claimed = !claimed_names.insert(username.to_string());
+        let uid_claimed = match canonical {
+            Some(uid) => !claimed_uids.insert(uid),
+            None => false,
+        };
+        if line.chars().count() > 4096 || name_claimed || uid_claimed {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
@@ -242,26 +269,6 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
         // is a malformed row, not alice. Fields are exact, and
         // uid/gid must be canonical decimal spellings.
-        let username = f[0];
-        // Claim name and (canonical) uid independently: a
-        // duplicate-name row still claims its uid, and a
-        // duplicate-uid row still claims its name, so neither
-        // filtered row can be bypassed via the other key.
-        // A non-canonical uid/gid claims no uid: it is not
-        // the identity other passwd readers resolve and must
-        // not shadow the canonical row.
-        let name_claimed = !claimed_names.insert(username.to_string());
-        let canonical = match (parse_canonical_id(f[2]), parse_canonical_id(f[3])) {
-            (Some(uid), Some(_gid)) => Some(uid),
-            _ => None,
-        };
-        let uid_claimed = match canonical {
-            Some(uid) => !claimed_uids.insert(uid),
-            None => false,
-        };
-        if name_claimed || uid_claimed {
-            continue;
-        }
         let Some(uid) = canonical else {
             continue;
         };
@@ -341,11 +348,9 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     let mut found: Option<&str> = None;
     let mut claimed = false;
     for line in content.lines() {
-        if line.len() > 4096 || line.chars().count() > 4096 {
-            continue;
-        }
+        let overlong = line.len() > 4096 || line.chars().count() > 4096;
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() != 7
+        if f.len() < 4
             || parse_canonical_id(f[2]) != Some(uid)
             || parse_canonical_id(f[3]).is_none()
         {
@@ -353,6 +358,13 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         }
         if !claimed {
             claimed = true;
+            // An overlong (or wrong-field-count) first row
+            // still claims the uid (proof16): it is the row
+            // NSS resolves, so no later row may be resolved
+            // in its place.
+            if overlong || f.len() != 7 {
+                return None;
+            }
             // The first canonical row for this uid is the
             // identity NSS resolves (proof15): if it is not
             // a login-ready identity (invalid name, or for a
@@ -369,7 +381,11 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
                 return None;
             }
         }
-        if is_valid_username(f[0]) && (!login_range || is_login_shell(f[6])) {
+        if !overlong
+            && f.len() == 7
+            && is_valid_username(f[0])
+            && (!login_range || is_login_shell(f[6]))
+        {
             match found {
                 Some(prev) if prev != f[0] => return None,
                 _ => found = Some(f[0]),
@@ -1340,9 +1356,10 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Unknown title".into());
     let artist = match dict_get(metadata, "xesam:artist") {
+        // Filter before capping (proof16): junk artists
+        // must not crowd the real one out of the list.
         Some(Value::Array { items, .. }) => items
             .iter()
-            .take(16)
             .filter_map(|v| as_str(Some(v)))
             .filter(|a| !a.is_empty())
             .take(4)

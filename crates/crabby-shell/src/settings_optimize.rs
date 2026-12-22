@@ -362,6 +362,7 @@ impl OptimizeSettings {
         }
         let mut s = OptimizeSettings::default();
         let mut skipped = 0usize;
+        let mut seen_scalars: Vec<&str> = Vec::new();
         let mut order: Vec<String> = Vec::new();
         let mut fields: Vec<(String, String, String)> = Vec::new();
         let mut history: Vec<(usize, HistoryEntry)> = Vec::new();
@@ -375,16 +376,26 @@ impl OptimizeSettings {
                 continue;
             };
             match key {
+                // Duplicate schedule scalars: first valid
+                // wins and duplicates are counted (proof16),
+                // like drive/history fields already were.
                 "optimize.enabled" => match parse_bool(value.trim()) {
-                    Some(b) => s.schedule.enabled = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_scalars.contains(&"enabled") => {
+                        seen_scalars.push("enabled");
+                        s.schedule.enabled = b;
+                    }
+                    _ => skipped += 1,
                 },
                 "optimize.cadence" => match Cadence::from_slug(value.trim()) {
-                    Some(c) => s.schedule.cadence = c,
-                    None => skipped += 1,
+                    Some(c) if !seen_scalars.contains(&"cadence") => {
+                        seen_scalars.push("cadence");
+                        s.schedule.cadence = c;
+                    }
+                    _ => skipped += 1,
                 },
                 "optimize.defrag_min_fragmentation_pct" => match value.trim().parse::<u8>() {
-                    Ok(n) if n <= 100 => {
+                    Ok(n) if n <= 100 && !seen_scalars.contains(&"defrag") => {
+                        seen_scalars.push("defrag");
                         s.schedule.defrag_min_fragmentation_pct = n;
                     }
                     _ => skipped += 1,

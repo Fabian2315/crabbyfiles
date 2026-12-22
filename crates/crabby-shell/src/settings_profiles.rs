@@ -52,6 +52,9 @@ fn esc(s: &str) -> String {
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('=', "%3D")
+        // Comma joins the monitor fingerprint (proof16):
+        // an id containing one must not split into two.
+        .replace(',', "%2C")
 }
 
 fn unesc(s: &str) -> String {
@@ -59,6 +62,7 @@ fn unesc(s: &str) -> String {
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%3D", "=")
+        .replace("%2C", ",")
         .replace("%25", "%")
 }
 
@@ -726,7 +730,11 @@ impl DisplayRecallStore {
         for set in &self.sets {
             out.push_str(&format!(
                 "set\t{}\t{}\n",
-                esc(&set.monitors.join(",")),
+                set.monitors
+                    .iter()
+                    .map(|m| esc(m))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 esc(set.profile_id.as_deref().unwrap_or(""))
             ));
             for o in &set.overrides {
@@ -762,9 +770,11 @@ impl DisplayRecallStore {
             match parts.as_slice() {
                 ["set", monitors, profile] => {
                     flush(&mut store, &mut current);
-                    let ids: Vec<String> = unesc(monitors)
+                    // Split on separator commas first, then
+                    // unescape each id (proof16).
+                    let ids: Vec<String> = monitors
                         .split(',')
-                        .map(|s| s.to_string())
+                        .map(unesc)
                         .filter(|s| !s.is_empty())
                         .collect();
                     let profile = unesc(profile);

@@ -448,7 +448,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate_control("configure_widget", confirmed, now)?;
-        let Some(current) = self.board.get(id).map(|w| w.config.clone()) else {
+        let Some((kind, current)) = self.board.get(id).map(|w| (w.kind, w.config.clone())) else {
             let e = format!("no widget with id {id}");
             self.log(
                 now,
@@ -462,6 +462,24 @@ impl AgentApi {
         let mut next = current;
         patch.apply(&mut next);
         let fields = patch.describe();
+        // Refuse rather than silently drop/truncate
+        // (proof16): an empty patch, a field this kind
+        // cannot display, or text sanitisation would alter
+        // must not report "configured" while applying
+        // something else (or nothing).
+        if fields == "no fields" || next.clone().sanitised_for_kind(kind) != next {
+            let e = format!(
+                "configure patch for widget {id} ({fields}) would not apply verbatim; refused"
+            );
+            self.log(
+                now,
+                "configure_widget",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         match self.board.configure(id, next) {
             Ok(_) => {
                 self.log(

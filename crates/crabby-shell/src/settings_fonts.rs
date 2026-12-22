@@ -193,7 +193,9 @@ impl FontInventory {
         let idx = self
             .faces
             .iter()
-            .position(|f| f.family == family && f.style == style)
+            .position(|f| {
+                f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
+            })
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -216,7 +218,7 @@ impl FontInventory {
         let face = self
             .faces
             .iter_mut()
-            .find(|f| f.family == family && f.style == style)
+            .find(|f| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style))
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -241,7 +243,10 @@ impl FontInventory {
     }
 
     pub fn faces_of(&self, family: &str) -> Vec<&FontFace> {
-        self.faces.iter().filter(|f| f.family == family).collect()
+        self.faces
+            .iter()
+            .filter(|f| f.family.eq_ignore_ascii_case(family))
+            .collect()
     }
 
     pub fn search(&self, query: &str) -> Vec<String> {

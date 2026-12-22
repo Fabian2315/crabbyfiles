@@ -208,6 +208,11 @@ pub fn format_offset(offset_min: i32) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
+    // `date +%z` output ends with one newline (proof16:
+    // refusing it made SystemDate discovery unreachable).
+    // Exactly one trailing newline is stripped; other
+    // padding stays refused.
+    let s = s.strip_suffix('\n').unwrap_or(s);
     // Sign is mandatory (`date +%z` always emits one): an
     // unsigned value must not be guessed positive, and
     // negative zero is not an offset spelling.
@@ -274,12 +279,29 @@ impl OffsetSource {
 
 /// Discover the local fixed offset. See module docs for the
 /// chain; the returned source lets the UI label it honestly.
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical decimal only,
+/// whole minutes only (proof16: 3599 silently truncated to
+/// 59 minutes and labelled "from env").
+fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || v == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if !(-14 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
+        return None;
+    }
+    Some((secs / 60) as i32)
+}
+
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return ((secs / 60) as i32, OffsetSource::Env);
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return (min, OffsetSource::Env);
         }
     }
     #[cfg(unix)]
@@ -422,5 +444,20 @@ mod proof16_tests {
         assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
         assert_eq!(parse_offset_hhmm("+0530\n\n"), None);
         assert_eq!(parse_offset_hhmm("+0530 "), None);
+    }
+}
+
+#[cfg(test)]
+mod env_offset_tests {
+    use super::*;
+
+    #[test]
+    fn env_offset_secs_canonical_whole_minutes_only() {
+        assert_eq!(parse_env_offset_secs("19800"), Some(330));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        assert_eq!(parse_env_offset_secs("0"), Some(0));
+        for bad in ["3599", "+3600", "03600", " 3600", "-0", "999999"] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?} accepted");
+        }
     }
 }

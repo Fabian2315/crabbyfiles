@@ -300,15 +300,30 @@ impl TrayStore {
     /// Load preferences/order into this store (icons register
     /// live each session; only user choices persist).
     pub fn load_prefs_text(&mut self, text: &str) {
-        for line in text.lines().take(1024) {
+        // The header is required (proof16): headerless text
+        // is not a prefs file, and within one load the
+        // first pref/order wins — a duplicate line must
+        // not flip a hidden icon back to shown.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-tray-prefs\t1") {
+            return;
+        }
+        let mut seen_prefs: Vec<String> = Vec::new();
+        let mut seen_order = false;
+        for line in lines.take(1024) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["pref", id, v] => {
-                    if let Some(v) = TrayVisibility::parse(v) {
-                        self.set_visibility(&unesc(id), v);
+                    let id = unesc(id);
+                    if !seen_prefs.contains(&id) {
+                        if let Some(v) = TrayVisibility::parse(v) {
+                            seen_prefs.push(id.clone());
+                            self.set_visibility(&id, v);
+                        }
                     }
                 }
-                ["order", v] if !v.is_empty() => {
+                ["order", v] if !v.is_empty() && !seen_order => {
+                    seen_order = true;
                     // Dedupe preserving first occurrence: a
                     // planted `order a,a,a` must not render
                     // icon `a` three times in the layout.

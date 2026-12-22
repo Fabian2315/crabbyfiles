@@ -378,7 +378,19 @@ pub fn parse_battery(
     if !["Charging", "Discharging", "Full", "Not charging", "Unknown"].contains(&status) {
         return None;
     }
-    if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
+    // Name is a sysfs entry name (proof16): path/bidi/space
+    // payloads must not reach UI/source labels, and "Full"
+    // at 0% is incoherent (mirroring quicksettings probe).
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if percent == 0 && status == "Full" {
         return None;
     }
     Some(BatteryInfo {

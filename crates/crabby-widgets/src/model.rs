@@ -305,12 +305,28 @@ fn is_forbidden_text_char(c: char) -> bool {
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}' | '\u{00ad}'
         | '\u{034f}' | '\u{180e}' | '\u{fe00}'..='\u{fe0f}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        // Hangul/Khmer fillers, interlinear anchors and
+        // supplementary variation selectors (proof16).
+        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn clean_line(s: &str) -> String {
+    // Controls separate words; invisible format chars are
+    // stripped outright (proof16), not turned into spaces
+    // that split the visible word they hid inside.
     s.chars()
-        .map(|c| if is_forbidden_text_char(c) { ' ' } else { c })
+        .filter_map(|c| {
+            if c.is_control() {
+                Some(' ')
+            } else if is_forbidden_text_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()

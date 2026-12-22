@@ -329,6 +329,15 @@ impl PhoneModemSettings {
         if self.modems.iter().any(|m| m.name == modem.name) {
             return Err(PhoneModemError::DuplicateModem(modem.name));
         }
+        // One port is one modem (proof16): a second name on
+        // the same port is conflicting inventory.
+        if self
+            .modems
+            .iter()
+            .any(|m| m.port.eq_ignore_ascii_case(&modem.port))
+        {
+            return Err(PhoneModemError::DuplicateModem(modem.name));
+        }
         if self.modems.len() >= MAX_MODEMS {
             return Err(PhoneModemError::TooManyModems);
         }
@@ -359,7 +368,10 @@ impl PhoneModemSettings {
         }
         for (i, modem) in self.modems.iter().enumerate() {
             modem.validate()?;
-            if self.modems[..i].iter().any(|m| m.name == modem.name) {
+            if self.modems[..i]
+                .iter()
+                .any(|m| m.name == modem.name || m.port.eq_ignore_ascii_case(&modem.port))
+            {
                 return Err(PhoneModemError::DuplicateModem(modem.name.clone()));
             }
         }

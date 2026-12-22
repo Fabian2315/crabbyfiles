@@ -189,11 +189,13 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: self.state.brightness,
-            volume: self.state.volume,
+            // Forged pub-field percents are never reported
+            // raw (proof16): clamp like summary_line does.
+            brightness: self.state.brightness.min(100),
+            volume: self.state.volume.min(100),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
-            battery_percent: self.state.battery.as_ref().map(|b| b.percent),
+            battery_percent: self.state.battery.as_ref().map(|b| b.percent.min(100)),
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
