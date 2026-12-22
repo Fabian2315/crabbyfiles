@@ -28,8 +28,14 @@ Known gaps / not proven:
   Leap-6), queue as real Outbox drafts, and record a
   persistent per-sender ledger; Leap-7 adds the automatic
   trigger (`VacationConfig` + `run_vacation_trigger`, bounded
-  idempotent passes queueing Outbox drafts; host calls it on
-  arrival, GUI surface owed) — but there is still no real-server
+  idempotent passes queueing Outbox drafts). Since 2026-12-22
+  the GUI surface is in: non-JMAP accounts edit the local
+  config in the vacation dialog (`VacationForm`, repeat
+  window + `:addresses`, whole-UTC-day window) and the GUI
+  host runs the trigger after a sync cycle lands new mail
+  (`MailStore::run_local_vacation_trigger`, persistent Outbox
+  queue entries, ledger-idempotent; no background daemon,
+  dialog screenshots owed) — but there is still no real-server
   (4190/STARTTLS socket) proof. PGP still absent.
 - Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
   read from the receiving server's `Authentication-Results`
@@ -117,15 +123,19 @@ Known gaps / not proven:
   (strongest offered algorithm wins; foundation
   `sha512_256` from the audited `sha2` crate). Still owed: OAuth
   flow and real-server proof.
-- DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
-  disposition parsing and a safe follow-up planner in
-  `src/dsn.rs` (delayed is never final, permanent failures are
-  never auto-resent, unmatched recipients flagged); no GUI
-  bounce/receipt surface or real-server DSN corpus proof yet.
-- ARC (2026-12-18): RFC 8617 chain structural validation and
-  advisory trust/sealing planners in `src/arc.rs`; no
-  cryptographic signature verification, DNS key lookup, GUI
-  banner, or real-server corpus proof yet, so ARC never
+- DSN/MDN (2026-12-18, GUI Leap-26): RFC 3464 delivery-status
+  + RFC 3798 disposition parsing and a safe follow-up planner
+  in `src/dsn.rs` (delayed is never final, permanent failures
+  are never auto-resent, unmatched recipients flagged), with
+  the delivery-center dialog and reading-pane report banner
+  (`src/delivery.rs`); real-server DSN corpus proof still owed.
+- ARC (2026-12-18, GUI Leap-26, crypto Leap-27): RFC 8617
+  chain structural validation and advisory trust/sealing
+  planners in `src/arc.rs`, reading-pane banner stays
+  structural (stored mail has no raw bytes), and
+  `src/arc_verify.rs` verifies rsa-sha256/ed25519-sha256
+  signatures over a caller-supplied raw message + DKIM TXT
+  records; real-server corpus proof still owed, so ARC never
   overrides DMARC here.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.

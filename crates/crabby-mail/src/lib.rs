@@ -148,8 +148,9 @@ pub use sieve::{
     ManageSieveCaps, ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo,
     ManageSieveSession, ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext,
     SieveDiagnostic, SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest,
-    VacationConfig, VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
-    MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
+    VacationConfig, VacationForm, VacationLedger, VacationReplyDraft, VacationSuppression,
+    VacationTriggerReport, MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES,
+    MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod thread_view;
 pub use thread_view::{
@@ -2673,6 +2674,110 @@ impl MailStore {
             .iter()
             .position(|p| p.account_id == account_id)?;
         Some(self.pending_vacation.remove(index))
+    }
+
+    /// Host half of the local vacation reply (the GUI surface
+    /// Leap-7 left owed): run the stored [`VacationConfig`]
+    /// over one account's Inbox after a sync cycle lands new
+    /// mail. Queued replies materialize exactly like a GUI
+    /// send — a persistent [`QueuedMessage`] in
+    /// `outbox_queue` plus its Outbox message — and are never
+    /// sent here; the next sync cycle drains them. The
+    /// suppression ledger is updated by the trigger itself,
+    /// so re-running over the same Inbox queues nothing twice.
+    /// A queueing failure is named in the report's suppressed
+    /// list (the ledger entry stands, conservatively: no
+    /// duplicate auto-reply) and the draft is kept in Drafts
+    /// so the user can send it by hand. Inactive configs
+    /// (disabled/window/invalid) change nothing.
+    pub fn run_local_vacation_trigger(
+        &mut self,
+        account_id: &str,
+        now_unix: i64,
+    ) -> crate::sieve::VacationTriggerReport {
+        let inbox_ids: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| f.account_id == account_id && f.kind == FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .collect();
+        // Newest first, so the bounded batch spends itself on
+        // fresh arrivals rather than old Inbox backlog.
+        let mut messages: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.account_id == account_id && inbox_ids.contains(&m.folder_id))
+            .cloned()
+            .collect();
+        messages.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
+        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
+        let own_refs: Vec<&str> = own.iter().map(|e| e.as_str()).collect();
+        let config = self.vacation.clone();
+        let mut ledger = std::mem::take(&mut self.vacation_replies);
+        let mut next = 0usize;
+        let existing: Vec<String> = self
+            .drafts
+            .iter()
+            .map(|d| d.id.clone())
+            .chain(self.outbox_queue.iter().map(|q| q.draft_id.clone()))
+            .collect();
+        let (drafts, mut report) = crate::sieve::run_vacation_trigger(
+            &config,
+            &messages,
+            &own_refs,
+            &mut ledger,
+            account_id,
+            now_unix,
+            || loop {
+                next += 1;
+                let id = format!("vacation-{now_unix}-{next}");
+                if !existing.contains(&id) {
+                    break id;
+                }
+            },
+        );
+        self.vacation_replies = ledger;
+        if report.inactive.is_some() {
+            return report;
+        }
+        let from = match self.account(account_id) {
+            Some(a) => Address::new(Some(&a.display_name), &a.email),
+            None => Address::new(Some("Demo User"), "demo@crabby.local"),
+        };
+        let outbox_id = self
+            .system_folder(account_id, FolderKind::Outbox)
+            .map(|f| f.id.clone());
+        for draft in drafts {
+            let recipient = draft.to.first().cloned().unwrap_or_default();
+            let outgoing = OutgoingMessage::from_draft(&draft, from.clone(), now_unix);
+            match QueuedMessage::new(
+                &format!("queue-{}", draft.id),
+                account_id,
+                &draft.id,
+                &outgoing,
+                now_unix,
+            ) {
+                Ok(queued) => {
+                    self.outbox_queue.retain(|q| q.id != queued.id);
+                    self.outbox_queue.push(queued);
+                    if let Some(outbox) = &outbox_id {
+                        let mut msg = draft.to_message(outbox, from.clone(), now_unix);
+                        msg.id = format!("outbox-{}", draft.id);
+                        msg.flags.draft = false;
+                        self.messages.retain(|m| m.id != msg.id);
+                        self.messages.push(msg);
+                    }
+                }
+                Err(e) => {
+                    report.queued.retain(|(_, to)| to != &recipient);
+                    report
+                        .suppressed
+                        .push((draft.id.clone(), format!("queue failed: {e}")));
+                    self.drafts.push(draft);
+                }
+            }
+        }
+        report
     }
 
     pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
@@ -9729,6 +9834,83 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].email, "maya@example.com");
     }
+    #[test]
+    fn local_vacation_trigger_host_queues_outbox_once() {
+        let now = 1_700_100_000;
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let outbox = store
+            .system_folder(&acc, FolderKind::Outbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut human = parse_mime_message(
+            "From: Person <person@example.com>\r\nTo: me@example.com\r\nSubject: Question\r\n\r\nHi\r\n",
+        )
+        .into_message(&acc, &inbox, now - 60);
+        human.id = "m-human".into();
+        human.date_unix = now - 60;
+        store.messages.push(human);
+        // Disabled by default: inactive, nothing queued.
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert!(report.inactive.is_some());
+        assert!(store.outbox_queue.is_empty());
+        // Enabled via the form model, as the GUI saves it.
+        store.vacation = VacationForm {
+            enabled: true,
+            subject: "Away".into(),
+            message: "Back on Monday.".into(),
+            from_date: String::new(),
+            until_date: String::new(),
+            days: "7".into(),
+            addresses: String::new(),
+        }
+        .to_config()
+        .unwrap();
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert_eq!(report.queued.len(), 1, "{report:?}");
+        assert_eq!(store.outbox_queue.len(), 1);
+        let queued = &store.outbox_queue[0];
+        assert_eq!(queued.recipients, vec!["person@example.com".to_string()]);
+        assert!(
+            queued.raw_message.contains("Auto-Submitted: auto-replied"),
+            "raw: {}",
+            queued.raw_message
+        );
+        assert!(
+            store
+                .messages
+                .iter()
+                .any(|m| m.folder_id == outbox && m.id.starts_with("outbox-vacation-")),
+            "Outbox message materialized"
+        );
+        assert!(store.drafts.is_empty(), "queued, not left as a draft");
+        // Ledger idempotence: a second arrival pass (next sync)
+        // queues nothing and names the suppression.
+        let report = store.run_local_vacation_trigger(&acc, now + 3600);
+        assert!(report.queued.is_empty());
+        assert_eq!(store.outbox_queue.len(), 1);
+        assert!(
+            report
+                .suppressed
+                .iter()
+                .any(|(_, r)| r.contains("already replied")),
+            "{report:?}"
+        );
+        // Config + ledger survive a store round-trip, so a
+        // restart does not double-reply either.
+        let mut back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert!(back.vacation.enabled);
+        let report = back.run_local_vacation_trigger(&acc, now + 7200);
+        assert!(report.queued.is_empty());
+        assert_eq!(back.outbox_queue.len(), 1);
+    }
+
     #[test]
     fn leap8_sender_authentication_parse_mime_and_store_round_trip() {
         let raw = "From: Example Bank <alerts@bank.example.com>\r\n\

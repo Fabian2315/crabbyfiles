@@ -525,6 +525,17 @@ app, the testing still owed before the app can be called done.
       real ISO-2022-CN(-EXT) mailbox corpus (Thunderbird/Apple
       Mail produced .eml) and the Mail real-Windows launch
       retest.
+      machine, single-shifts, hostile resync; still owed a real
+      ISO-2022-CN mailbox corpus (Thunderbird/Apple Mail produced
+      .eml) and ISO-IR-165 mapping if a corpus ever shows it.
+- [ ] Mail local vacation GUI owed proof (2026-12-22, chief
+      lane 3): offline tests cover VacationForm strict
+      conversion and the host trigger queueing/idempotence;
+      still owed Light/Dark/Glass dialog screenshots
+      (local form at real window sizes, es/fr/de), a real
+      IMAP account sync landing new mail with the reply
+      draining via SMTP exactly once per sender per window,
+      and restart-mid-window no-double-reply on real hardware.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),

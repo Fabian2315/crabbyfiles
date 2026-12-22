@@ -355,11 +355,30 @@ before the window and future-dated mail, with a report
 naming every queued/suppressed/skipped decision. Agent verb
 `run_vacation_trigger` added in-crate (can_send + always
 confirmation; bus catalog wiring owed outside this crate).
-Honest limits: the host must call the trigger on arrival
-(no background daemon in this crate; GUI surface and
-Light/Dark/Glass screenshots owed), replies still send via
-the normal Outbox/SMTP path, no real ManageSieve server
-proof, Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
+Honest limits then: the host had to call the trigger on
+arrival and the GUI surface was owed (both landed
+2026-12-22, see below); replies still send via the normal
+Outbox/SMTP path, no real ManageSieve server proof,
+Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
+
+## Local vacation GUI + host trigger (2026-12-22)
+
+`VacationForm` (`src/sieve.rs`): strict config <-> form
+conversion for the vacation dialog on non-JMAP accounts
+(subject/message, whole-UTC-day from/until, repeat window
+1..=365 days, `:addresses` deduped/capped; impossible dates
+and unusable addresses refused by name; disabled drafts may
+save empty, enabled replies must validate). The dialog
+(en/es/fr/de) saves to the stored local config; JMAP
+accounts keep the server VacationResponse flow.
+`MailStore::run_local_vacation_trigger` is the host half:
+after a sync cycle the GUI runs it for that account, replies
+materialize as persistent Outbox queue entries + Outbox
+messages, the ledger makes re-runs/restarts idempotent, and
+queue failures are named with the draft kept. Honest limits:
+no background daemon (trigger runs on sync while the app is
+open), dialog Light/Dark/Glass screenshots and real-server
+vacation proof owed.
 
 ## Leap-8: sender authentication trust surface (2026-12-18)
 

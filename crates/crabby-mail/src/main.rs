@@ -790,18 +790,28 @@ type OAuthResult = Result<
 /// the fetched bytes or the honest failure.
 type RefetchResult = (MailStore, SessionVault, Result<AttachmentRefetch, String>);
 
-/// Leap-24 vacation reply dialog state (JMAP
-/// VacationResponse). Dates are typed as YYYY-MM-DD and
-/// converted to UTCDate on save; saving queues the update
-/// for the next sync cycle and never claims the server
-/// applied it.
+/// Vacation reply dialog state. JMAP accounts edit the
+/// server VacationResponse (Leap-24: dates typed as
+/// YYYY-MM-DD, saving queues the update for the next sync
+/// cycle and never claims the server applied it); other
+/// accounts edit the local Sieve vacation config
+/// (`local == true`, the GUI surface Leap-7 left owed:
+/// saved on this device, replies queue to the Outbox when
+/// sync lands new Inbox mail, plus the RFC 5230 repeat
+/// window and :addresses fields JMAP does not have).
 struct VacationState {
+    local: bool,
     enabled: bool,
     subject: String,
     body: String,
     from_date: String,
     to_date: String,
-    /// Focused field: 0 subject, 1 body, 2 from, 3 until.
+    /// Local only: repeat window in days, as typed.
+    days: String,
+    /// Local only: :addresses list, comma-separated.
+    addresses: String,
+    /// Focused field: 0 subject, 1 body, 2 from, 3 until,
+    /// 4 days (local), 5 addresses (local).
     field: usize,
     notice: String,
     /// User edited since opening: a background refresh
@@ -818,14 +828,42 @@ impl VacationState {
                 .unwrap_or_default()
         };
         VacationState {
+            local: false,
             enabled: vacation.enabled,
             subject: vacation.subject.clone().unwrap_or_default(),
             body: vacation.text_body.clone().unwrap_or_default(),
             from_date: date(&vacation.from_date),
             to_date: date(&vacation.to_date),
+            days: "7".into(),
+            addresses: String::new(),
             field: 0,
             notice,
             dirty: false,
+        }
+    }
+
+    fn from_local(config: &VacationConfig, notice: String) -> VacationState {
+        let form = VacationForm::from_config(config);
+        VacationState {
+            local: true,
+            enabled: form.enabled,
+            subject: form.subject,
+            body: form.message,
+            from_date: form.from_date,
+            to_date: form.until_date,
+            days: form.days,
+            addresses: form.addresses,
+            field: 0,
+            notice,
+            dirty: false,
+        }
+    }
+
+    fn field_count(&self) -> usize {
+        if self.local {
+            6
+        } else {
+            4
         }
     }
 
@@ -834,7 +872,9 @@ impl VacationState {
             0 => &mut self.subject,
             1 => &mut self.body,
             2 => &mut self.from_date,
-            _ => &mut self.to_date,
+            3 => &mut self.to_date,
+            4 => &mut self.days,
+            _ => &mut self.addresses,
         }
     }
 }
@@ -1847,15 +1887,20 @@ impl App {
         }
     }
 
-    /// Leap-24: open the vacation reply dialog. Seeds
+    /// Open the vacation reply dialog. JMAP accounts seed
     /// from the queued update when one exists, else the
     /// cached server value, else blank/unknown; then
-    /// refreshes from the server in the background when a
-    /// credential is in hand. Non-JMAP accounts get the
-    /// dialog with a named refusal instead of a fake form.
+    /// refresh from the server in the background when a
+    /// credential is in hand. Non-JMAP accounts edit the
+    /// local Sieve vacation config stored on this device.
     fn open_vacation(&mut self) {
         self.accounts_open = false;
         let account_id = self.account_id.clone();
+        if self.account().is_none_or(|a| a.jmap.is_none()) {
+            let notice = VacationForm::from_config(&self.store.vacation).summary(now_unix());
+            self.vacation = Some(VacationState::from_local(&self.store.vacation, notice));
+            return;
+        }
         let pending = self
             .store
             .pending_vacation
@@ -1883,7 +1928,7 @@ impl App {
             },
             (None, None) => (
                 JmapVacation::default(),
-                "VacationResponse needs a JMAP account; this account cannot use it.".into(),
+                "Server value not fetched yet; refreshing...".into(),
             ),
         };
         self.vacation = Some(VacationState::from_vacation(&vacation, notice));
@@ -1971,9 +2016,28 @@ impl App {
         let Some(state) = &self.vacation else {
             return;
         };
-        if self.account().is_none_or(|a| a.jmap.is_none()) {
-            if let Some(state) = &mut self.vacation {
-                state.notice = "VacationResponse needs a JMAP account; nothing was queued.".into();
+        if state.local {
+            let form = VacationForm {
+                enabled: state.enabled,
+                subject: state.subject.clone(),
+                message: state.body.clone(),
+                from_date: state.from_date.clone(),
+                until_date: state.to_date.clone(),
+                days: state.days.clone(),
+                addresses: state.addresses.clone(),
+            };
+            match form.to_config() {
+                Ok(config) => {
+                    self.store.vacation = config;
+                    self.save();
+                    self.vacation = None;
+                    self.status = form.summary(now_unix());
+                }
+                Err(problem) => {
+                    if let Some(state) = &mut self.vacation {
+                        state.notice = problem;
+                    }
+                }
             }
             return;
         }
@@ -2339,6 +2403,27 @@ impl App {
                 self.session
                     .finish(&self.store, &account_id, &outcome, now_unix());
                 self.status = self.session.status_line(now_unix());
+                // Local vacation reply: sync just landed new
+                // mail, so run the stored trigger for this
+                // account. Replies queue to the Outbox (the
+                // next cycle sends them); the ledger keeps
+                // re-runs from double-replying. JMAP accounts
+                // use the server VacationResponse instead.
+                if outcome.error.is_none()
+                    && self.account().is_none_or(|a| a.jmap.is_none())
+                    && self.store.vacation.enabled
+                {
+                    let report = self
+                        .store
+                        .run_local_vacation_trigger(&account_id, now_unix());
+                    if !report.queued.is_empty() {
+                        self.status = format!(
+                            "{}; vacation reply queued to Outbox for {} sender(s)",
+                            self.status,
+                            report.queued.len()
+                        );
+                    }
+                }
                 if imported > 0 {
                     self.status = format!(
                         "{}; harvested {imported} Autocrypt peer key(s) (unverified)",
@@ -4898,13 +4983,14 @@ fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 4] {
 
 /// Leap-24 vacation dialog geometry: card, enable toggle,
 /// (subject, body, from, until) fields, (save, close).
-fn vacation_card(w: f32, h: f32) -> Rect {
+fn vacation_card(w: f32, h: f32, local: bool) -> Rect {
     let cw = 640.0f32.min(w - 64.0);
-    let ch = 560.0f32.min(h - 80.0);
+    // Local form carries the repeat-window/addresses row.
+    let ch = (if local { 640.0 } else { 560.0 }).min(h - 80.0);
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 
-fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
+fn vacation_rects(card: Rect, local: bool) -> (Rect, [Rect; 6], [Rect; 2]) {
     let x = card.x() + 28.0;
     let width = card.width() - 56.0;
     let toggle = Rect::new(x, card.y() + 92.0, 220.0, 38.0);
@@ -4913,6 +4999,14 @@ fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
     let half = (width - 12.0) / 2.0;
     let from = Rect::new(x, card.y() + 392.0, half, 38.0);
     let until = Rect::new(x + half + 12.0, card.y() + 392.0, half, 38.0);
+    let (days, addresses) = if local {
+        (
+            Rect::new(x, card.y() + 462.0, 180.0, 38.0),
+            Rect::new(x + 192.0, card.y() + 462.0, width - 192.0, 38.0),
+        )
+    } else {
+        (Rect::new(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0))
+    };
     let save = Rect::new(
         card.right() - 28.0 - 196.0,
         card.bottom() - 58.0,
@@ -4920,7 +5014,11 @@ fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
         38.0,
     );
     let close = Rect::new(save.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
-    (toggle, [subject, body, from, until], [save, close])
+    (
+        toggle,
+        [subject, body, from, until, days, addresses],
+        [save, close],
+    )
 }
 
 /// Smart-panel import/export geometry (left column, below the
@@ -10890,7 +10988,7 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     let t = &app.theme;
     let Some(state) = &app.vacation else { return };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
-    let card = vacation_card(w, h);
+    let card = vacation_card(w, h, state.local);
     p.shadow(
         card,
         16.0,
@@ -10920,14 +11018,22 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     );
     text.draw(
         p,
-        &text.fit(app.t("vacation_note"), 12.5, card.width() - 56.0),
+        &text.fit(
+            app.t(if state.local {
+                "vacation_local_note"
+            } else {
+                "vacation_note"
+            }),
+            12.5,
+            card.width() - 56.0,
+        ),
         card.x() + 28.0,
         card.y() + 66.0,
         12.5,
         t.text_muted,
     );
 
-    let (toggle, fields, buttons) = vacation_rects(card);
+    let (toggle, fields, buttons) = vacation_rects(card, state.local);
     // Enable toggle.
     p.rounded_rect(
         toggle,
@@ -10962,20 +11068,26 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         app.t("vacation_message"),
         app.t("vacation_from"),
         app.t("vacation_until"),
+        app.t("vacation_days"),
+        app.t("vacation_addresses"),
     ];
     let values = [
         state.subject.clone(),
         state.body.clone(),
         state.from_date.clone(),
         state.to_date.clone(),
+        state.days.clone(),
+        state.addresses.clone(),
     ];
     let placeholders = [
         app.t("vacation_subject"),
         app.t("vacation_message"),
         "YYYY-MM-DD",
         "YYYY-MM-DD",
+        "7",
+        "me@example.com",
     ];
-    for i in 0..4 {
+    for i in 0..state.field_count() {
         let r = fields[i];
         text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
         let focused = state.field == i;
@@ -11056,7 +11168,15 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         text,
         p,
         buttons[0],
-        &text.fit(app.t("vacation_save"), 13.5, buttons[0].width() - 12.0),
+        &text.fit(
+            app.t(if state.local {
+                "vacation_local_save"
+            } else {
+                "vacation_save"
+            }),
+            13.5,
+            buttons[0].width() - 12.0,
+        ),
         suite::Btn::Accent,
         app.hover,
         app.theme.kind,
@@ -11808,8 +11928,8 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         return hits;
     }
     if let Some(state) = &app.vacation {
-        let card = vacation_card(w, h);
-        let (toggle, fields, buttons) = vacation_rects(card);
+        let card = vacation_card(w, h, state.local);
+        let (toggle, fields, buttons) = vacation_rects(card, state.local);
         btn(
             &mut hits,
             toggle,
@@ -11825,9 +11945,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             app.t("vacation_message"),
             app.t("vacation_from"),
             app.t("vacation_until"),
+            app.t("vacation_days"),
+            app.t("vacation_addresses"),
         ]
         .iter()
         .enumerate()
+        .take(state.field_count())
         {
             hits.push_semantic(
                 fields[i],
@@ -11839,7 +11962,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             &mut hits,
             buttons[0],
             "vacation-save".into(),
-            app.t("vacation_save").into(),
+            app.t(if state.local {
+                "vacation_local_save"
+            } else {
+                "vacation_save"
+            })
+            .into(),
         );
         btn(
             &mut hits,
@@ -13318,8 +13446,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 
     if app.vacation.is_some() {
-        let card = vacation_card(w, h);
-        let (toggle, fields, buttons) = vacation_rects(card);
+        let local = app.vacation.as_ref().is_some_and(|v| v.local);
+        let card = vacation_card(w, h, local);
+        let (toggle, fields, buttons) = vacation_rects(card, local);
         if toggle.contains(pt) {
             if let Some(state) = &mut app.vacation {
                 state.enabled = !state.enabled;
@@ -13330,7 +13459,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         } else if buttons[1].contains(pt) || !card.contains(pt) {
             app.vacation = None;
         } else {
-            for (i, r) in fields.iter().enumerate() {
+            let count = app.vacation.as_ref().map_or(4, |v| v.field_count());
+            for (i, r) in fields.iter().enumerate().take(count) {
                 if r.contains(pt) {
                     if let Some(state) = &mut app.vacation {
                         state.field = i;
@@ -13916,8 +14046,10 @@ fn handle_text(app: &mut App, s: &str) {
             .filter(|c| {
                 if field == 1 {
                     !c.is_control() || *c == '\n'
-                } else if field >= 2 {
+                } else if field == 2 || field == 3 {
                     c.is_ascii_digit() || *c == '-'
+                } else if field == 4 {
+                    c.is_ascii_digit()
                 } else {
                     !c.is_control()
                 }
@@ -14754,7 +14886,7 @@ fn main() {
                     } else if let Some(state) = &mut app.rules {
                         state.field = (state.field + 1) % 3;
                     } else if let Some(state) = &mut app.vacation {
-                        state.field = (state.field + 1) % 4;
+                        state.field = (state.field + 1) % state.field_count();
                     } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
                     } else if let Some(state) = &mut app.setup {

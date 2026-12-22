@@ -409,6 +409,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   new catalog verb). Honest limits: VM tests only, no
   real-download/`b2sum`-producer corpus or live-UI proof yet,
   and sibling manifests are hashed like any other file.
+### Mail: local Sieve vacation GUI + host trigger (2026-12-22)
+- **Non-JMAP accounts get a real vacation reply** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the GUI surface
+  Leap-7 left owed. The vacation dialog now edits the stored
+  local `VacationConfig` on this device (subject/message,
+  whole-UTC-day from/until window, RFC 5230 repeat window in
+  days, `:addresses` list; en/es/fr/de chrome) instead of
+  refusing non-JMAP accounts; JMAP accounts keep the server
+  VacationResponse flow unchanged. New tested `VacationForm`
+  model (`src/sieve.rs`) converts config <-> form strictly:
+  impossible calendar dates, out-of-range days and unusable
+  addresses are refused by name, never clamped; a disabled
+  draft may save without a message, an enabled reply must be
+  fireable. After a sync cycle lands new mail, the GUI host
+  runs `MailStore::run_local_vacation_trigger` for that
+  account: replies materialize as persistent Outbox queue
+  entries plus Outbox messages (`Auto-Submitted:
+  auto-replied`), never sent directly, with the suppression
+  ledger making re-runs and restarts idempotent and queue
+  failures named. Honest limits: no background daemon (the
+  trigger runs when the app syncs), dialog screenshots
+  Light/Dark/Glass and real-server vacation proof still owed.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
