@@ -506,3 +506,36 @@ password-redacted `Debug`. Honest limits: no SHA-512-256
 (credentials stay pinned to the configured origin), MD5
 only where the server mandates it, and no real-server proof
 yet — RFC 7616 worked example plus mock-stream tests only.
+
+## POP3 client (2026-12-22)
+
+`src/pop3.rs`: Crabby previously had no POP3 client at all
+(autodiscovery recorded POP3 servers only to refuse them).
+Now a full protocol client over any transport: RFC 1939
+session state machine (authorization/transaction/update),
+CAPA (RFC 2449; a refusal means capabilities unknown, not
+unsupported), STLS upgrade (RFC 2595, pre-TLS capability and
+APOP-timestamp state discarded and CAPA re-read), USER/PASS,
+APOP (RFC 1939 worked-example digest pinned), SASL PLAIN and
+XOAUTH2/OAUTHBEARER via `AUTH` (RFC 5034/7628, JSON error
+challenge answered with the empty response, only its status
+surfaced), STAT/LIST/UIDL (single and full listings;
+duplicate numbers or uidls refused), TOP, RETR
+(dot-unstuffed, CRLF preserved, size-capped with bounded
+drain so an oversized message does not kill the session),
+DELE/RSET/NOOP/QUIT (deletions commit only on QUIT), and
+`RESP-CODES` extraction (`[AUTH]`, `[IN-USE]`, ...).
+Credentials are refused on plaintext for every mechanism,
+server error text is secret-scrubbed, and CR/LF injection in
+username/password is refused before sending. The
+`fetch_new` executor dedupes on UIDL (refusing to run
+without it rather than re-download or lose mail), marks a
+message seen only after its bytes arrive complete, records
+per-message failures without aborting the pass, and deletes
+after download only on explicit opt-in (leave-on-server is
+the default). Autodiscovery wording now says POP3 account
+setup is not wired yet instead of claiming no client
+exists. Honest limits: protocol + sync-executor layer,
+mock-stream tested offline; POP3 account kind in the store,
+account-setup GUI wiring, seen-uidl persistence, and
+real-server proof are still owed.

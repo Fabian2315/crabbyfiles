@@ -40,6 +40,14 @@ Known gaps / not proven:
   `sender_authentication` agent verb. No DNS lookups, no DKIM
   signature verification of our own, no ARC chain validation;
   banner screenshots (Light/Dark/Glass) owed.
+- POP3 (2026-12-22): protocol client + UIDL download
+  executor in `src/pop3.rs` (CAPA/STLS/APOP/SASL
+  PLAIN/XOAUTH2/OAUTHBEARER, LIST/UIDL/TOP/RETR/DELE,
+  delete-after-download opt-in only, credentials refused
+  on plaintext, mock-stream tests). Still owed: POP3
+  account kind in the store, account-setup GUI wiring
+  (autodiscovery records POP3 servers but cannot select
+  them yet), seen-uidl persistence, real-server proof.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

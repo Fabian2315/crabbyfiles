@@ -7,6 +7,23 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: POP3 client (2026-12-22)
+- **New `crates/crabby-mail/src/pop3.rs`** (AI-assisted,
+  Roshan-directed): Crabby had no POP3 client (autodiscovery
+  recorded POP3 servers only to refuse them). Now RFC 1939
+  session + CAPA (RFC 2449), STLS (RFC 2595, pre-TLS state
+  discarded), USER/PASS, APOP, SASL PLAIN/XOAUTH2/
+  OAUTHBEARER (RFC 5034), STAT/LIST/UIDL/TOP/RETR/DELE/
+  RSET/QUIT, RESP-CODES, and a UIDL download executor
+  (seen only after complete download, per-message failures
+  recorded, delete-after-download opt-in only, refuses
+  without UIDL). Credentials refused on plaintext for every
+  mechanism; server errors secret-scrubbed; listings and
+  messages bounded with duplicate-refusal. Autodiscovery
+  wording updated honestly. Limits: mock-stream tests only;
+  POP3 account kind, setup GUI wiring, seen-uidl
+  persistence, and real-server proof owed.
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing
