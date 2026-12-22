@@ -525,7 +525,8 @@ Big5-HKSCS incl. its four two-scalar sequences), and Korean
 (Windows-949 with the `euc-kr` label decoding as 949,
 ISO-2022-KR), ISO-2022-CN(-EXT) (GB2312-80 and CNS 11643
 planes 1-7, SO/SI locking shifts and SS2/SS3 single-shifts;
-ISO-IR-165 recognised but unmapped), and JIS X 0213 in all
+ISO-IR-165 `ESC $ ) E` mapped into G1, 8,388 entries), and
+JIS X 0213 in all
 three forms (ISO-2022-JP-3/2004 ESC $ ( O/P/Q states,
 EUC-JISX0213/EUC-JIS-2004, Shift_JISX0213/Shift_JIS-2004,
 with the 2000/2004 revision split), mail now decodes in
@@ -534,7 +535,8 @@ encoded-words, and RFC 2231 parameters instead of falling
 back to lossy UTF-8. Tables are packed sorted
 `(code << 16) | scalar` entries, binary-searched; invalid
 or truncated sequences yield U+FFFD and resync one byte
-later. Honest limits: decode-only, no ISO-IR-165 mapping,
+later. Honest limits: decode-only, ISO-IR-165 G1-only
+(G2/G3 forms unmapped, per RFC 1922),
 JIS X 0213 0x8F codes outside the assigned plane-2 rows
 refused rather than reinterpreted as JIS X 0212, CP932
 user-defined gaiji decode to private-use scalars as in

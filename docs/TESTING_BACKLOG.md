@@ -491,9 +491,13 @@ app, the testing still owed before the app can be called done.
       client) and the Mail real-Windows launch retest.
 - [ ] Mail ISO-2022-CN owed proof (2026-12-22, chief lane 3):
       offline unit tests cover GB2312/CNS planes 1-7 state
-      machine, single-shifts, hostile resync; still owed a real
-      ISO-2022-CN mailbox corpus (Thunderbird/Apple Mail produced
-      .eml) and ISO-IR-165 mapping if a corpus ever shows it.
+      machine, single-shifts, hostile resync, and ISO-IR-165
+      (`ESC $ ) E`, G1 only, 8,388-entry table enumerated
+      against iconv ISO-2022-CN-EXT; supplementary/changed/
+      unmapped codes, mid-shift redesignation); still owed a
+      real ISO-2022-CN(-EXT) mailbox corpus (Thunderbird/Apple
+      Mail produced .eml) and the Mail real-Windows launch
+      retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),

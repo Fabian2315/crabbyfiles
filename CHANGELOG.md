@@ -505,6 +505,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   escapes U+FFFD with one-byte resync; no real-provider CJK
   mailbox proof; Mail real-Windows launch retest still owed.
 
+### Mail: ISO-IR-165 mapping for ISO-2022-CN-EXT (2026-12-22)
+- **ISO-IR-165 pairs no longer decode as U+FFFD**
+  (AI-assisted, Roshan-directed; chief lane 3).
+  `ESC $ ) E` in `decode_iso2022_cn`
+  (`crates/crabby-mail/src/charset_mb.rs`) now designates
+  ISO-IR-165 into G1 (locking shift only; G2/G3 forms not
+  honoured, RFC 1922), backed by an 8,388-entry packed
+  table appended to `charset_mb_tables.rs`, enumerated
+  against the system iconv ISO-2022-CN-EXT reference codec
+  (factual mapping data). 945 codes differ from the
+  GB2312/GBK lookup (e.g. 0x21-0x2B U+007E, 0x21-0x67
+  U+0024); 29 GBK-extension over-mapped codes stay
+  unmapped (e.g. 0x22-0x23 U+FFFD). Tests cover a
+  supplementary-row code, changed codes, A->E->A
+  redesignation mid-shift, unmapped pairs, G2/G3 refusal,
+  and the `iso-2022-cn-ext` label.
+- Honest limits: decode-only; no real ISO-2022-CN-EXT
+  mailbox corpus proof; Mail real-Windows launch retest
+  still owed.
+
 ### Office: TEXTBEFORE/TEXTAFTER + VALUETOTEXT/ARRAYTOTEXT (2026-12-22)
 - **Sheets gains the four modern text functions as real
   evaluated functions** (AI-assisted, Roshan-directed; chief
