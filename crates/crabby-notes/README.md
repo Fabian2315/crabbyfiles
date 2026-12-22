@@ -22,7 +22,16 @@ With no `--store`, seeded demo notes are shown (labelled
 "DEMO DATA") and nothing is saved. With `--store PATH`, notes
 persist to that local file (atomic unique-temp create_new 0600
 write, fsync, rename; bounded 128 MiB load) and autosave on
-change.
+change. UI preferences — theme, sort order, open inspector
+panel, sidebar view, chrome locale and the selected note —
+persist in a `<store>.prefs` sidecar with the same atomic
+0600 write; explicit `--theme`/`CRABBY_NOTES_THEME` and
+`--locale`/`CRABBY_NOTES_LOCALE` win over it, a saved
+notebook/tag/note that no longer exists falls back to All
+Notes / first listed, unknown lines from a newer build are
+preserved verbatim, and a corrupt sidecar is reported and
+left untouched (preferences are session-only that run). The
+search query is never persisted.
 
 ## Window
 
@@ -51,8 +60,10 @@ not an image or emoji.
   pinned always first, current order shown in the list header),
   new note from a template (meeting, daily journal, project,
   reading — ordinary markdown notes with a template tag), move
-  the selected note to Unfiled or a notebook, rename/delete
-  the busiest tags store-wide (delete is two-click; renaming
+  the selected note to Unfiled or any notebook (four targets
+  per page, Previous/Next paging), rename/delete
+  tags store-wide (busiest first, three per page with paging;
+  delete is two-click; renaming
   onto an existing tag merges), delete the viewed notebook
   (two-click; its notes become Unfiled, never deleted), and a
   library-health line (live notes, words, broken links,
@@ -320,11 +331,9 @@ a network service or MCP endpoint.
   so repeats do not follow local DST.
 - No network sync protocol (folder transport only, folder not
   encrypted by the app; see `SYNC_DESIGN.md`).
-- Organize move buttons cover Unfiled + the first three
-  notebooks; further notebooks are reachable via the agent
-  `move_note` verb (the panel says so when truncated).
-- Sort order and panel state are session state, not persisted
-  preferences.
+- Preferences persist only beside a real `--store` (demo mode
+  saves nothing); window size/position and list scroll are not
+  persisted.
 - Folder sync refuses libraries past the sync-state cap
   (100,000 notes) or manifest cap (200,000 records incl.
   tombstones) rather than writing unloadable state; the store

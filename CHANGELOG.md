@@ -64,6 +64,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   agent facade verb `catalog_search_all`. Honest limits:
   manifests only (no file bytes read, nothing restored); bus
   registration and a GUI cross-job surface remain open.
+### Notes: persisted UI preferences + full Organize paging (2026-12-22)
+- **Sort order and panel state are no longer session-only**
+  (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
+  open inspector panel, sidebar view, chrome locale and the
+  selected note persist in a `<store>.prefs` sidecar
+  (`crates/crabby-notes/src/prefs.rs`): strict v1 grammar
+  (canonical ids, normalised tag views, duplicate/invalid known
+  keys refused, 64 KiB/1 KiB caps, control characters refused),
+  unknown newer-build lines preserved verbatim, atomic unique-
+  temp `create_new` 0600 save shared with the store writer,
+  corrupt/oversized/dangling-symlink sidecar reported and left
+  byte-for-byte untouched (session-only prefs that run).
+  Explicit `--theme`/env and `--locale`/env win; deleted
+  notebook/tag/note targets fall back; search query never
+  persisted; demo mode writes nothing.
+- **Organize move/tag management reach everything.** Move
+  targets were Unfiled + first three notebooks (rest agent-
+  only) and tag rows the busiest three; both now page
+  (4 move targets / 3 tag rows per page, Previous/Next with
+  page + total counts, clamped never wrapping).
+- Honest limits: window size/position and list scroll are not
+  persisted; VM tests only, no real-hardware proof.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
