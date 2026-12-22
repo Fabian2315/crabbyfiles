@@ -407,8 +407,20 @@ what is real today; this file is the owed list.
   graph), COEP `credentialless` credential omission
   (same-site cross-origin loads may still carry cookies;
   third-party cookies are already blocked by default),
-  COOP/COEP `report-to` reporting (no reporting client,
-  same as CSP), an iframe model for XFO/`frame-ancestors`
+  COOP/COEP `report-to` reporting (the client model landed
+  2026-12-22, `src/reporting.rs`: `Reporting-Endpoints` /
+  legacy `Report-To` endpoint groups, NEL policies with
+  deterministic sampling, typed redacted report bodies for
+  csp-violation/coop/coep/deprecation/intervention/crash/
+  network-error, bounded dedupe-coalescing queue, delivery
+  planning with priority/weighted endpoint choice and
+  `application/reports+json` + legacy
+  `application/csp-report` shapes, 410 endpoint removal and
+  backoff retry, bounded persistence re-validated on load;
+  still owed is the wiring -- enqueueing at each violation
+  site in the engine and transmitting planned deliveries
+  from the fetch layer, plus a `ReportingObserver` JS
+  surface), an iframe model for XFO/`frame-ancestors`
   to refuse in, `crossorigin` attribute modes on element
   loads (all element loads are no-cors today), and
   real-Windows proof of the whole network path (the TLS

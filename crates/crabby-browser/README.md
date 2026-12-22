@@ -401,6 +401,25 @@ Real today:
   `WebSocket` constructor or live socket yet, no
   `permessage-deflate`, handshake redirects not followed
   (see GAPS.md).
+- **Reporting API client model** (`src/reporting.rs`):
+  endpoint groups from `Reporting-Endpoints` and legacy
+  `Report-To` (https-only endpoints, loopback-http
+  exception, credentials/fragments refused, `max_age`
+  expiry, `include_subdomains` scoping, priority/weighted
+  endpoint choice), NEL policies with deterministic
+  success/failure sampling, typed report bodies
+  (`csp-violation`, `coop`, `coep`, `deprecation`,
+  `intervention`, `crash`, `network-error`) redacted at
+  construction (cross-origin blocked URIs reduce to their
+  origin, credentials/fragments never enter a report), a
+  bounded per-origin queue with dedupe coalescing, delivery
+  planning (`application/reports+json` batches with
+  age/expires, legacy `application/csp-report` for
+  `report-uri`), outcome handling (410 removes the
+  endpoint, 429/5xx/transport retry with backoff), and
+  bounded persistence re-validated on load. Model only:
+  nothing is transmitted yet and engine hookup at each
+  violation site is owed (see GAPS.md).
 - **Extension manifest model** (`src/extensions.rs`):
   MV2/MV3 `manifest.json` parse/validate (strict bounded
   JSON, duplicate keys refused, every diagnostic collected
@@ -689,6 +708,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   nosniff, COOP/COEP/CORP, Permissions-Policy,
   X-Frame-Options.
 - `src/web_security.rs` -- CSP, mixed content, CORS, SRI.
+- `src/reporting.rs` -- Reporting API client model:
+  endpoint groups, NEL, report queue, delivery planning.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
