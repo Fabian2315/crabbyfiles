@@ -6804,7 +6804,14 @@ fn canonical_cmap_name(name: &str) -> String {
 /// buried in a segment of at most thirty-two
 /// characters, and extraction candidate-generation
 /// and concatenated near-miss huge-name perf bounds
-/// proof207).
+/// proof207, thirteen interleaved custom split
+/// segments, a mixed confusable claim span past
+/// ninety-six segments, an edited crossing-boundary
+/// piece buried in a segment of at most twelve
+/// characters, distinct-window huge-name perf bounds
+/// for the concatenated, internal-edit and squashed
+/// family scans, and a buried piece leaving only
+/// single characters proof208).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -7314,9 +7321,10 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // variants alone). A name whose claim-like
     // segments multiply past the bound is checked
     // by windowed mixed enumeration -- every
-    // contiguous window of at most ninety-six
-    // segments (proof206 eighty, proof205
-    // sixty-four: a mixed claim whose pieces sat
+    // contiguous window of at most one hundred
+    // twelve segments (proof207 ninety-six,
+    // proof206 eighty, proof205 sixty-four: a
+    // mixed claim whose pieces sat
     // more than that many segments apart, spread by
     // interleaved custom and supplement digit
     // segments, escaped)
@@ -7436,7 +7444,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         let mut end = start;
         let mut window_product: usize = 1;
-        while end < segments.len() && end - start < 96 {
+        while end < segments.len() && end - start < 112 {
             let next_product = window_product.saturating_mul(choices[end].len());
             if next_product > 256 {
                 break;
@@ -7512,7 +7520,15 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // segment of at most thirty-two characters
     // escaped the same way, a crossing piece being
     // no known segment the interleaved check can
-    // match buried there): the segment is replaced
+    // match buried there; proof208: an edited
+    // four-character crossing piece so buried in a
+    // segment of at most twelve characters, gated
+    // on the other segments spelling the remaining
+    // pieces as short segments of the source, so a
+    // many-distinct-segment custom name whose
+    // segments spell no such remaining piece keeps
+    // without charging the extraction budget): the
+    // segment is replaced
     // by each short claim piece it spells, literally
     // or under a confusable reading of the window
     // spelling it, and the substituted name is
@@ -7543,7 +7559,17 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // `ec-custom-h` would itself claim as an edited
     // interleaving) with only a custom tail keeps,
     // while the remaining claim pieces spell such a
-    // substring. Windows are deduplicated, so the
+    // substring. A candidate whose remaining source
+    // material is only single characters spelled as
+    // whole other segments, or exactly the other
+    // segments' material, is gated too (proof208:
+    // `oma` buried leaving `r` and `n` spelled no
+    // further bigram, so it was never substituted
+    // and the budget was never charged), as is a
+    // whole short source name buried with at least
+    // three characters of extra material (`roman`
+    // so buried, where `romance` keeps). Windows
+    // are deduplicated, so the
     // scan is bounded by the segment length, not by
     // its readings product. Candidate generation is
     // linear in the name however many long segments
@@ -7574,10 +7600,15 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     static PIECES: std::sync::OnceLock<(
         std::collections::HashMap<String, Vec<String>>,
         std::collections::HashMap<String, Vec<String>>,
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
     )> = std::sync::OnceLock::new();
-    let (pieces, pieces_by_deletion) = PIECES.get_or_init(|| {
+    let (pieces, pieces_by_deletion, crossing_pieces, source_names) = PIECES.get_or_init(|| {
         let mut pieces: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
+        let mut crossing_pieces: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut source_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         for known in KNOWN_PREDEFINED_CMAP_NAMES
             .iter()
             .copied()
@@ -7585,8 +7616,25 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             .chain(FAMILY_CMAP_BASES.iter().copied())
         {
             let squashed: String = known.chars().filter(|c| *c != '-').collect();
+            source_names.insert(squashed.clone());
+            // Segment boundaries in the squashed name,
+            // so a piece crossing one is known as such
+            // (proof208 short-segment extraction).
+            let mut boundaries: Vec<usize> = Vec::new();
+            let mut position = 0usize;
+            for part in known.split('-') {
+                position += part.len();
+                boundaries.push(position);
+            }
+            boundaries.pop();
             for start in 0..squashed.len() {
                 for end in start + 2..=(start + 4).min(squashed.len()) {
+                    if boundaries
+                        .iter()
+                        .any(|boundary| start < *boundary && *boundary < end)
+                    {
+                        crossing_pieces.insert(squashed[start..end].to_string());
+                    }
                     let sources = pieces.entry(squashed[start..end].to_string()).or_default();
                     if !sources.contains(&squashed) {
                         sources.push(squashed.clone());
@@ -7612,7 +7660,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 }
             }
         }
-        (pieces, pieces_by_deletion)
+        (pieces, pieces_by_deletion, crossing_pieces, source_names)
     });
     let extraction_cost = 1
         + canonical.len() / 256
@@ -7645,61 +7693,190 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         Vec<[(u8, u8); 8]>,
     );
     let mut bigram_tables: Option<BigramTables> = None;
-    let mut source_counts: std::collections::HashMap<&str, [u32; 36]> =
+    // Candidate generation per distinct segment, so a
+    // name repeating a segment does not regenerate its
+    // candidates at every position (proof208 perf:
+    // short segments are extraction candidates too).
+    type SegmentCandidates = (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        Vec<String>,
+    );
+    let mut candidate_cache: std::collections::HashMap<&str, SegmentCandidates> =
         std::collections::HashMap::new();
+    // Short remaining pieces a short-segment crossing
+    // candidate is gated on (proof208, see below).
+    let short_segments: Vec<&str> = segments
+        .iter()
+        .copied()
+        .filter(|segment| segment.len() <= 4)
+        .collect();
+    // Single-character segments, for the remaining-
+    // material gate below; an extraction segment is
+    // never one of them, so the counts are the same
+    // whichever segment is excluded.
+    let mut single_counts = [0u32; 36];
+    for segment in &segments {
+        if segment.len() == 1 {
+            single_counts[alnum_index(segment.as_bytes()[0])] += 1;
+        }
+    }
     for (index, segment) in segments.iter().enumerate() {
-        if segment.len() <= 12 {
+        if segment.len() <= 4 {
             continue;
         }
-        let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut spellings: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut windows_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for start in 0..segment.len() - 1 {
-            for end in start + 2..=(start + 5).min(segment.len()) {
-                let window = &segment[start..end];
-                if !windows_seen.insert(window) {
-                    continue;
-                }
-                let Some(readings) = confusable_segment_readings(window) else {
-                    continue;
-                };
-                for reading in &readings {
-                    spellings.insert(reading.clone());
-                    for piece_start in 0..reading.len() {
-                        for piece_end in piece_start + 2..=(piece_start + 4).min(reading.len()) {
-                            let piece = &reading[piece_start..piece_end];
-                            if pieces.contains_key(piece) {
-                                found.insert(piece.to_string());
+        let short_segment = segment.len() <= 12;
+        if short_segment && short_segments.len() < 2 {
+            // No remaining short pieces for the
+            // short-segment gate to spell, unless the
+            // segment buries a whole source name: a
+            // substring lookup, not candidate
+            // generation over every short segment of a
+            // many-distinct-segment custom name.
+            let buries_source = (0..segment.len()).any(|start| {
+                (start + 5..=segment.len()).any(|end| {
+                    segment.len() - (end - start) >= 3
+                        && source_names.contains(&segment[start..end])
+                })
+            });
+            if !buries_source {
+                continue;
+            }
+        }
+        let (found, edited, whole_sources) = candidate_cache.entry(segment).or_insert_with(|| {
+            let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut spellings: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut windows_seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for start in 0..segment.len() - 1 {
+                for end in start + 2..=(start + 5).min(segment.len()) {
+                    let window = &segment[start..end];
+                    if !windows_seen.insert(window) {
+                        continue;
+                    }
+                    let Some(readings) = confusable_segment_readings(window) else {
+                        continue;
+                    };
+                    for reading in &readings {
+                        spellings.insert(reading.clone());
+                        for piece_start in 0..reading.len() {
+                            for piece_end in piece_start + 2..=(piece_start + 4).min(reading.len())
+                            {
+                                let piece = &reading[piece_start..piece_end];
+                                if pieces.contains_key(piece) {
+                                    found.insert(piece.to_string());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut edited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for spelling in &spellings {
-            let mut keys: Vec<String> = Vec::with_capacity(spelling.len() + 1);
-            keys.push(spelling.clone());
-            for position in 0..spelling.len() {
-                let mut deletion = String::with_capacity(spelling.len() - 1);
-                deletion.push_str(&spelling[..position]);
-                deletion.push_str(&spelling[position + 1..]);
-                if pieces.contains_key(&deletion) && !found.contains(&deletion) {
-                    edited.insert(deletion.clone());
+            let mut edited: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for spelling in &spellings {
+                let mut keys: Vec<String> = Vec::with_capacity(spelling.len() + 1);
+                keys.push(spelling.clone());
+                for position in 0..spelling.len() {
+                    let mut deletion = String::with_capacity(spelling.len() - 1);
+                    deletion.push_str(&spelling[..position]);
+                    deletion.push_str(&spelling[position + 1..]);
+                    if pieces.contains_key(&deletion) && !found.contains(&deletion) {
+                        edited.insert(deletion.clone());
+                    }
+                    keys.push(deletion);
                 }
-                keys.push(deletion);
-            }
-            for key in &keys {
-                if let Some(candidates) = pieces_by_deletion.get(key) {
-                    for piece in candidates {
-                        if !found.contains(piece) && edit_distance_one(spelling, piece) {
-                            edited.insert(piece.clone());
+                for key in &keys {
+                    if let Some(candidates) = pieces_by_deletion.get(key) {
+                        for piece in candidates {
+                            if !found.contains(piece) && edit_distance_one(spelling, piece) {
+                                edited.insert(piece.clone());
+                            }
                         }
                     }
                 }
             }
-        }
-        if found.is_empty() && edited.is_empty() {
+            // A whole short source name buried in
+            // the segment, exact or under a uniform
+            // confusable reading, with at least
+            // three characters of extra material
+            // (proof208: `roman` so buried was no
+            // two-to-four-character piece and its
+            // sub-pieces spelled no further bigram
+            // against a custom tail).
+            let mut whole_sources: Vec<String> = Vec::new();
+            let mut variants: Option<Vec<String>> = None;
+            for piece in found.iter().chain(edited.iter()) {
+                if let Some(sources) = pieces.get(piece) {
+                    for source in sources {
+                        if source.len() < 5
+                            || segment.len() < source.len() + 3
+                            || whole_sources.contains(source)
+                        {
+                            continue;
+                        }
+                        // The exact lenient continuations
+                        // the pins spell are no buried
+                        // claim (`acmeunigbee`, where the
+                        // `ee` after `unigb` is the
+                        // lenient continuation, not extra
+                        // material around a buried base).
+                        let buried_in = |text: &str| {
+                            text.match_indices(source.as_str()).any(|(offset, _)| {
+                                let tail = &text[offset + source.len()..];
+                                !(source.as_str() == "unigb" && tail == "ee")
+                                    && !(source.as_str() == "roman" && tail == "ce")
+                            })
+                        };
+                        let buried = buried_in(segment)
+                            || variants
+                                .get_or_insert_with(|| {
+                                    [
+                                        (true, false, false),
+                                        (false, true, false),
+                                        (false, false, true),
+                                        (true, true, false),
+                                        (true, false, true),
+                                        (false, true, true),
+                                        (true, true, true),
+                                    ]
+                                    .iter()
+                                    .map(|(digits, ell, pairs)| {
+                                        confusable_segment_reading(segment, *digits, *ell, *pairs)
+                                    })
+                                    .collect()
+                                })
+                                .iter()
+                                .any(|variant| buried_in(variant));
+                        if buried {
+                            whole_sources.push(source.clone());
+                        }
+                    }
+                }
+            }
+            (found, edited, whole_sources)
+        });
+        let (found, edited, whole_sources) = (found.clone(), edited.clone(), whole_sources.clone());
+        // A short segment extracts only a
+        // four-character crossing piece, exact or
+        // edited, or a whole buried source: a shorter
+        // or non-crossing piece buried there is a
+        // known segment the interleaved check can
+        // match, or incidental custom material
+        // (proof208).
+        let (found, edited) = if short_segment {
+            (
+                found
+                    .into_iter()
+                    .filter(|piece| piece.len() == 4 && crossing_pieces.contains(piece))
+                    .collect(),
+                edited
+                    .into_iter()
+                    .filter(|piece| piece.len() == 4 && crossing_pieces.contains(piece))
+                    .collect(),
+            )
+        } else {
+            (found, edited)
+        };
+        if found.is_empty() && edited.is_empty() && whole_sources.is_empty() {
             continue;
         }
         let (within_counts, boundary_counts, segment_bigrams, segment_ends) = bigram_tables
@@ -7792,24 +7969,6 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             bigram_cache.insert(bigram, spelled);
             spelled
         };
-        let mut gated_pieces: Vec<String> = Vec::new();
-        for piece in found.iter().chain(edited.iter()) {
-            let gated = pieces.get(piece).is_some_and(|sources| {
-                sources.iter().any(|source| {
-                    (0..source.len().saturating_sub(1)).any(|start| {
-                        let further = &source[start..start + 2];
-                        !piece.contains(further)
-                            && other_spells(
-                                (u16::from(further.as_bytes()[0]) << 8)
-                                    | u16::from(further.as_bytes()[1]),
-                            )
-                    })
-                })
-            });
-            if gated {
-                gated_pieces.push(piece.clone());
-            }
-        }
         // How much of a piece's source name the other
         // segments spell, by character counts: the
         // remaining claim pieces spell most of it, a
@@ -7818,34 +7977,115 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         for byte in segment.bytes() {
             other_counts[alnum_index(byte)] -= 1;
         }
-        let mut candidates: Vec<(usize, String)> = gated_pieces
+        let other_total: u32 = other_counts.iter().sum();
+        let other_single_counts = single_counts;
+        let mut gated_pieces: Vec<(String, Vec<String>)> = Vec::new();
+        for piece in found.iter().chain(edited.iter()) {
+            let Some(sources) = pieces.get(piece) else {
+                continue;
+            };
+            let gated = sources.iter().any(|source| {
+                let further_bigram = (0..source.len().saturating_sub(1)).any(|start| {
+                    let further = &source[start..start + 2];
+                    !piece.contains(further)
+                        && other_spells(
+                            (u16::from(further.as_bytes()[0]) << 8)
+                                | u16::from(further.as_bytes()[1]),
+                        )
+                });
+                // The remaining source material spelled
+                // as whole single-character segments, or
+                // exactly the other segments' material
+                // (proof208: `oma` leaving `r` and `n`
+                // spelled no further bigram).
+                let remaining_spelled = source.match_indices(piece.as_str()).any(|(start, _)| {
+                    let remaining: Vec<u8> = source[..start]
+                        .bytes()
+                        .chain(source[start + piece.len()..].bytes())
+                        .collect();
+                    if remaining.is_empty() {
+                        return false;
+                    }
+                    let mut remaining_counts = [0u32; 36];
+                    for byte in &remaining {
+                        remaining_counts[alnum_index(*byte)] += 1;
+                    }
+                    (0..36).all(|i| remaining_counts[i] <= other_single_counts[i])
+                        || (other_total as usize == remaining.len()
+                            && remaining_counts == other_counts)
+                });
+                further_bigram || remaining_spelled
+            });
+            if gated {
+                gated_pieces.push((piece.clone(), sources.clone()));
+            }
+        }
+        for source in &whole_sources {
+            if !gated_pieces.iter().any(|(piece, _)| piece == source) {
+                gated_pieces.push((source.clone(), vec![source.clone()]));
+            }
+        }
+        let mut candidates: Vec<(usize, usize, String, Vec<String>)> = gated_pieces
             .into_iter()
-            .map(|piece| {
-                let score = pieces
-                    .get(&piece)
-                    .map(|sources| {
-                        sources
-                            .iter()
-                            .map(|source| {
-                                let mut remaining = *source_counts
-                                    .entry(source.as_str())
-                                    .or_insert_with(|| alnum_counts(source));
-                                for byte in piece.bytes() {
-                                    remaining[alnum_index(byte)] -= 1;
-                                }
-                                (0..36)
-                                    .map(|i| remaining[i].min(other_counts[i]) as usize)
-                                    .sum::<usize>()
-                            })
-                            .max()
-                            .unwrap_or(0)
+            .filter_map(|(piece, sources)| {
+                let (score, remaining_len) = sources
+                    .iter()
+                    .map(|source| {
+                        let mut remaining = alnum_counts(source);
+                        for byte in piece.bytes() {
+                            remaining[alnum_index(byte)] -= 1;
+                        }
+                        let score = (0..36)
+                            .map(|i| remaining[i].min(other_counts[i]) as usize)
+                            .sum::<usize>();
+                        (score, source.len() - piece.len())
                     })
-                    .unwrap_or(0);
-                (score, piece)
+                    .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+                    .unwrap_or((0, 0));
+                // A short segment's crossing piece is
+                // extracted only when the other segments
+                // spell all but at most one character of
+                // the remaining source and at least two
+                // of them are short pieces of that
+                // source (proof208): the aggregate
+                // letters of a many-distinct-segment
+                // custom name spell every remaining
+                // source, but its segments are no such
+                // pieces, so it keeps uncharged. A whole
+                // buried source needs neither.
+                if short_segment && remaining_len > 0 {
+                    if score + 1 < remaining_len {
+                        return None;
+                    }
+                    let remaining_pieces = sources.iter().any(|source| {
+                        let mut count = 0usize;
+                        for other in &short_segments {
+                            if source.contains(other) {
+                                count += 1;
+                                if count >= 2 {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    });
+                    if !remaining_pieces {
+                        return None;
+                    }
+                }
+                Some((score, remaining_len, piece, sources))
             })
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, piece) in candidates {
+        // Most of a source spelled first, counting the
+        // piece itself, so a whole buried source is
+        // reached before incidental pieces.
+        candidates.sort_by(|a, b| {
+            (b.0 + b.2.len())
+                .cmp(&(a.0 + a.2.len()))
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, piece, _) in candidates {
             if *extraction_budget < extraction_cost {
                 return true;
             }
@@ -8197,8 +8437,8 @@ fn evaluate_split_run(
 /// four interleaved custom segments (proof199),
 /// five (proof200), six (proof201), seven
 /// (proof202), eight (proof203), nine (proof204),
-/// ten (proof205), eleven (proof206), or twelve
-/// (proof207).
+/// ten (proof205), eleven (proof206), twelve
+/// (proof207), or thirteen (proof208).
 /// The squashed shape is covered too: the whole squashed name, or
 /// a distinctive known name's segments concatenated
 /// in a permuted order behind a prefix
@@ -8249,7 +8489,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     // five proof200, six proof201, seven
     // proof202, eight proof203, nine proof204,
     // ten proof205, eleven proof206, twelve
-    // proof207):
+    // proof207, thirteen proof208):
     // can the run's segments be ordered to spell a
     // known/bare name or a family
     // base, exactly or one edit away, plus its
@@ -8517,13 +8757,13 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 }
             }
             let mut min_segment_letters = segment_letters[letter_positions[li]];
-            // The twelve largest segment letter counts
+            // The thirteen largest segment letter counts
             // in the window, descending: skipping that
             // many segments can remove at most their
             // sum, which bounds how wide the window can
             // grow before no skip count can bring its
             // remaining letters under the cap.
-            let mut top_segment_letters = [0u32; 12];
+            let mut top_segment_letters = [0u32; 13];
             top_segment_letters[0] = segment_letters[letter_positions[li]];
             for lj in li..letter_positions.len() {
                 if lj > li {
@@ -8539,8 +8779,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     }
                     let added_letters = segment_letters[letter_positions[lj]];
                     min_segment_letters = min_segment_letters.min(added_letters);
-                    if added_letters > top_segment_letters[11] {
-                        let mut position = 11;
+                    if added_letters > top_segment_letters[12] {
+                        let mut position = 12;
                         while position > 0 && top_segment_letters[position - 1] < added_letters {
                             top_segment_letters[position] = top_segment_letters[position - 1];
                             position -= 1;
@@ -8584,7 +8824,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // the interior skips can remove, so the
                 // gate never prunes a claim (proof206
                 // perf: rescanning the window for it
-                // multiplied the twelve-skip widening
+                // multiplied the thirteen-skip widening
                 // over a many-distinct-segment name).
                 // Only letters past their bound can
                 // gate a skip: the smallest skip count
@@ -8618,8 +8858,10 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // the eight-skip enumeration in
                 // proof203, the nine-skip enumeration
                 // in proof204, the ten-skip
-                // enumeration in proof205 and the
-                // twelve-skip enumeration in proof207:
+                // enumeration in proof205, the
+                // twelve-skip enumeration in proof207
+                // and the thirteen-skip enumeration in
+                // proof208:
                 // the skip
                 // enumeration over a
                 // hostile many-distinct-segment window
@@ -8648,7 +8890,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // Each skip count's gate, settled once
                 // per window (proof206 perf) rather
                 // than at every enumeration block.
-                let mut skip_gates = [false; 13];
+                let mut skip_gates = [false; 14];
                 for (skips, gate) in skip_gates.iter_mut().enumerate().skip(1) {
                     let skips = skips as u32;
                     let remaining_low = run_letters.saturating_sub(skips * top_segment_letters[0]);
@@ -8708,11 +8950,11 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     lj
                 };
                 // Interleaved custom segments skipped,
-                // one (proof195) through twelve
-                // (proof207: eleven in proof206, so a
-                // split claim with twelve custom
-                // segments interleaved between its
-                // pieces, one of them edited or the
+                // one (proof195) through thirteen
+                // (proof208: twelve in proof207, so a
+                // split claim with thirteen four-letter
+                // custom segments interleaved between
+                // its pieces, one of them edited or the
                 // pieces read under a mixed confusable
                 // spelling, escaped), adjacent or
                 // separated, with claim pieces on both
@@ -8742,7 +8984,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // order the nested per-count enumerations
                 // generated them, so the budget charges
                 // the same evaluations in the same order.
-                for skips in 1..=12usize {
+                for skips in 1..=13usize {
                     if window_segments < skips + 2 || !skip_possible(skips as u32) {
                         continue;
                     }
@@ -8825,7 +9067,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                         }
                     }
                 }
-                // Even skipping the twelve largest
+                // Even skipping the thirteen largest
                 // segments, a wider window's remaining
                 // letters only grow past the cap.
                 if run_letters.saturating_sub(top_segment_letters.iter().sum::<u32>()) > letter_cap
@@ -8913,9 +9155,15 @@ fn alnum_counts(s: &str) -> [u32; 36] {
 /// base's distinct characters, so a candidate
 /// missing two or more spells no such base.
 fn alnum_mask(s: &str) -> u64 {
-    s.bytes()
-        .filter(|b| b.is_ascii_alphanumeric())
-        .fold(0u64, |mask, b| mask | (1u64 << alnum_index(b)))
+    let mut mask = 0u64;
+    for b in s.bytes() {
+        match b {
+            b'0'..=b'9' => mask |= 1u64 << (b - b'0'),
+            b'a'..=b'z' => mask |= 1u64 << (10 + b - b'a'),
+            _ => {}
+        }
+    }
+    mask
 }
 
 /// The family bases' distinct-character masks, in
@@ -9279,6 +9527,216 @@ fn near_miss_known_squashed() -> &'static [(String, u64)] {
     })
 }
 
+/// Anchor-bigram occurrence and candidate-offset
+/// lists shared by the concatenated scans (proof207:
+/// a huge candidate was rescanned for each known
+/// name spelling the same bigrams; proof208: their
+/// pair intersections are cached too, so a huge
+/// candidate spelling the bigrams at the wrong
+/// relative positions, every window distinct, is
+/// settled by merging occurrence lists, not by
+/// comparing every anchored window against every
+/// known name it anchors on).
+type AnchorOccurrences = std::collections::HashMap<[u8; 2], std::rc::Rc<Vec<usize>>>;
+type AnchorOffsets =
+    std::collections::HashMap<([u8; 2], usize, [u8; 2], usize, bool), std::rc::Rc<Vec<usize>>>;
+
+fn anchor_occurrences(
+    candidate: &str,
+    bigram: [u8; 2],
+    occurrences: &mut AnchorOccurrences,
+) -> std::rc::Rc<Vec<usize>> {
+    occurrences
+        .entry(bigram)
+        .or_insert_with(|| {
+            std::rc::Rc::new(
+                candidate
+                    .match_indices(std::str::from_utf8(&bigram).unwrap_or(""))
+                    .map(|(offset, _)| offset)
+                    .collect(),
+            )
+        })
+        .clone()
+}
+
+/// Offsets at which two anchor bigrams both spell,
+/// at the given window positions, or either spells
+/// (`intersection` false): a merge of their sorted
+/// occurrence lists, or a binary search of the
+/// shorter list in the longer when they differ
+/// greatly in size.
+fn anchor_pair_offsets(
+    candidate: &str,
+    first: [u8; 2],
+    first_position: usize,
+    second: [u8; 2],
+    second_position: usize,
+    intersection: bool,
+    occurrences: &mut AnchorOccurrences,
+    merged: &mut AnchorOffsets,
+) -> std::rc::Rc<Vec<usize>> {
+    let key = (first, first_position, second, second_position, intersection);
+    if let Some(offsets) = merged.get(&key) {
+        return offsets.clone();
+    }
+    let first_offsets = anchor_occurrences(candidate, first, occurrences);
+    let second_offsets = anchor_occurrences(candidate, second, occurrences);
+    let mut offsets: Vec<usize> = Vec::new();
+    if intersection
+        && first_offsets.len().max(second_offsets.len())
+            > 8 * first_offsets.len().min(second_offsets.len()).max(1)
+    {
+        // Search the shorter list's offsets in the
+        // longer list, rather than merging past every
+        // occurrence of a frequent bigram.
+        let (short, short_position, long, long_position) =
+            if first_offsets.len() <= second_offsets.len() {
+                (
+                    &first_offsets,
+                    first_position,
+                    &second_offsets,
+                    second_position,
+                )
+            } else {
+                (
+                    &second_offsets,
+                    second_position,
+                    &first_offsets,
+                    first_position,
+                )
+            };
+        for occurrence in short.iter() {
+            if let Some(offset) = occurrence.checked_sub(short_position) {
+                if long.binary_search(&(offset + long_position)).is_ok() {
+                    offsets.push(offset);
+                }
+            }
+        }
+    } else if intersection {
+        let mut first_index = first_offsets.partition_point(|offset| *offset < first_position);
+        let mut second_index = second_offsets.partition_point(|offset| *offset < second_position);
+        while first_index < first_offsets.len() && second_index < second_offsets.len() {
+            let first_offset = first_offsets[first_index] - first_position;
+            let second_offset = second_offsets[second_index] - second_position;
+            if first_offset < second_offset {
+                first_index += 1;
+            } else if second_offset < first_offset {
+                second_index += 1;
+            } else {
+                offsets.push(first_offset);
+                first_index += 1;
+                second_index += 1;
+            }
+        }
+    } else {
+        let mut first_index = first_offsets.partition_point(|offset| *offset < first_position);
+        let mut second_index = second_offsets.partition_point(|offset| *offset < second_position);
+        loop {
+            let next_first = first_offsets
+                .get(first_index)
+                .map(|offset| offset - first_position);
+            let next_second = second_offsets
+                .get(second_index)
+                .map(|offset| offset - second_position);
+            let next = match (next_first, next_second) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            if next_first == Some(next) {
+                first_index += 1;
+            }
+            if next_second == Some(next) {
+                second_index += 1;
+            }
+            if offsets.last() != Some(&next) {
+                offsets.push(next);
+            }
+        }
+    }
+    let offsets = std::rc::Rc::new(offsets);
+    merged.insert(key, offsets.clone());
+    offsets
+}
+
+/// Candidate offsets a one-edit window of `known`
+/// could start at, from its anchor bigrams
+/// (proof207, generalised to the internal-edit and
+/// squashed family scans in proof208, which
+/// compared every offset against every known name).
+/// A longer known name has three separated anchor
+/// bigrams -- opening, middle and closing -- and
+/// one edit disturbs at most one of them, so the
+/// window spells at least two at positions the edit
+/// allows: an insertion or deletion before a bigram
+/// shifts it by one, and the shifts of two bigrams
+/// in one window are ordered by where the edit
+/// falls. A shorter known name has two anchor
+/// bigrams one edit cannot disturb at the same
+/// time, so the window spells either.
+fn anchored_candidate_offsets(
+    candidate: &str,
+    known: &str,
+    sub_len: usize,
+    occurrences: &mut AnchorOccurrences,
+    merged: &mut AnchorOffsets,
+) -> std::rc::Rc<Vec<usize>> {
+    let bytes = known.as_bytes();
+    if known.len() < 8 {
+        let second = if known.len() >= 7 { 3 } else { known.len() - 2 };
+        let shift = match sub_len.cmp(&known.len()) {
+            std::cmp::Ordering::Less => second - 1,
+            std::cmp::Ordering::Equal => second,
+            std::cmp::Ordering::Greater => second + 1,
+        };
+        return anchor_pair_offsets(
+            candidate,
+            [bytes[0], bytes[1]],
+            0,
+            [bytes[second], bytes[second + 1]],
+            shift,
+            false,
+            occurrences,
+            merged,
+        );
+    }
+    let positions = [0usize, 3, known.len() - 2];
+    let shift_pairs: &[(isize, isize)] = match sub_len.cmp(&known.len()) {
+        std::cmp::Ordering::Less => &[(0, 0), (0, -1), (-1, -1)],
+        std::cmp::Ordering::Equal => &[(0, 0)],
+        std::cmp::Ordering::Greater => &[(0, 0), (0, 1), (1, 1)],
+    };
+    let mut offsets: Vec<usize> = Vec::new();
+    for first_index in 0..positions.len() {
+        for second_index in first_index + 1..positions.len() {
+            let (first_position, second_position) =
+                (positions[first_index], positions[second_index]);
+            for (first_shift, second_shift) in shift_pairs {
+                let first_window = first_position as isize + first_shift;
+                let second_window = second_position as isize + second_shift;
+                if first_window < 0 || second_window < 0 {
+                    continue;
+                }
+                let pair = anchor_pair_offsets(
+                    candidate,
+                    [bytes[first_position], bytes[first_position + 1]],
+                    first_window as usize,
+                    [bytes[second_position], bytes[second_position + 1]],
+                    second_window as usize,
+                    true,
+                    occurrences,
+                    merged,
+                );
+                offsets.extend(pair.iter().copied());
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    std::rc::Rc::new(offsets)
+}
+
 /// A candidate exactly one edit from a known name.
 /// Known names are grouped by length once
 /// (proof198 many-distinct-segment perf bound):
@@ -9354,19 +9812,29 @@ fn near_miss_predefined_name(canonical: &str) -> bool {
     for start in 0..segments.len() {
         let mut joined = String::new();
         for segment in &segments[start..] {
+            // Bounded before copying, so a huge segment
+            // is not copied to learn it is past the
+            // bound (proof208 perf).
+            if joined.len() + segment.len() + usize::from(!joined.is_empty()) > 19 {
+                break;
+            }
             if !joined.is_empty() {
                 joined.push('-');
             }
             joined.push_str(segment);
-            if joined.len() > 19 {
-                break;
-            }
             if near_miss_known_name(&joined) {
                 return true;
             }
         }
     }
-    let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
+    // Borrowed when there is no separator to squash,
+    // so a huge single segment is not copied
+    // (proof208 perf).
+    let squashed: std::borrow::Cow<'_, str> = if canonical.contains('-') {
+        std::borrow::Cow::Owned(canonical.chars().filter(|c| *c != '-').collect())
+    } else {
+        std::borrow::Cow::Borrowed(canonical)
+    };
     let present_mask = alnum_mask(&squashed);
     if squashed.len() >= 3
         && near_miss_known_squashed()
@@ -9383,32 +9851,55 @@ fn near_miss_predefined_name(canonical: &str) -> bool {
     // Concatenated behind a prefix: a substring one
     // internal edit from a distinctive known name
     // squashed. An internal edit keeps the first and
-    // last characters, which bounds the scan.
-    near_miss_known_squashed()
-        .iter()
-        .any(|(known_squashed, known_mask)| {
-            let known_len = known_squashed.len();
-            if known_len < 7
-                || squashed.len() <= known_len
-                || (known_mask & !present_mask).count_ones() > 1
-            {
-                return false;
-            }
-            let (first, last) = (
-                known_squashed.as_bytes()[0],
-                known_squashed.as_bytes()[known_len - 1],
-            );
-            (known_len - 1..=known_len + 1).any(|sub_len| {
-                squashed.len() >= sub_len
-                    && (0..=squashed.len() - sub_len).any(|start| {
-                        let sub = &squashed[start..start + sub_len];
-                        sub.as_bytes()[0] == first
-                            && sub.as_bytes()[sub_len - 1] == last
+    // last characters, and candidate offsets come
+    // from the known name's anchor bigrams, not
+    // every offset against every known
+    // name (proof208 distinct-window perf bound: a
+    // huge candidate spelling the first and last
+    // characters at every window, every window
+    // distinct, multiplied that scan by the known
+    // names sharing them).
+    let internal_edit = {
+        let mut occurrences = AnchorOccurrences::new();
+        let mut merged = AnchorOffsets::new();
+        near_miss_known_squashed()
+            .iter()
+            .filter(|(known_squashed, known_mask)| {
+                known_squashed.len() >= 7
+                    && squashed.len() > known_squashed.len()
+                    && (known_mask & !present_mask).count_ones() <= 1
+            })
+            .any(|(known_squashed, _)| {
+                let known_len = known_squashed.len();
+                (known_len - 1..=known_len + 1).any(|sub_len| {
+                    if squashed.len() < sub_len {
+                        return false;
+                    }
+                    let offsets = anchored_candidate_offsets(
+                        &squashed,
+                        known_squashed,
+                        sub_len,
+                        &mut occurrences,
+                        &mut merged,
+                    );
+                    offsets.iter().any(|&offset| {
+                        if offset + sub_len > squashed.len() {
+                            return false;
+                        }
+                        let sub = &squashed[offset..offset + sub_len];
+                        sub.as_bytes()[0] == known_squashed.as_bytes()[0]
+                            && sub.as_bytes()[sub_len - 1]
+                                == known_squashed.as_bytes()[known_len - 1]
                             && internal_edit_distance_one(sub, known_squashed)
                     })
+                })
             })
-        })
-        || concatenated_near_miss(&squashed)
+    };
+    internal_edit
+        // A single segment is its own squashed name,
+        // checked per segment below, not twice
+        // (proof208 perf).
+        || (segments.len() > 1 && concatenated_near_miss(&squashed))
         || {
             // Per distinct segment (proof206 perf):
             // a hostile name repeating the same long
@@ -9467,115 +9958,42 @@ fn concatenated_near_miss(candidate: &str) -> bool {
         }
     }
     let present_mask = alnum_mask(candidate);
-    // Anchor-bigram offset lists and their merges,
-    // shared by known names spelling the same
-    // bigrams (`identity`, `identity-h` and
-    // `identity-v` squashed), so a huge candidate
-    // is not rescanned for each of them.
-    type OffsetList = std::rc::Rc<Vec<usize>>;
-    let mut anchor_cache: std::collections::HashMap<(&str, &str), (OffsetList, OffsetList)> =
-        std::collections::HashMap::new();
-    let mut merged_cache: std::collections::HashMap<(&str, &str, usize), OffsetList> =
-        std::collections::HashMap::new();
+    // Candidate offsets from exact anchor bigrams,
+    // not every offset (proof207 perf: each anchored
+    // window of a huge candidate was compared against
+    // each known name it anchored on; proof208: every
+    // window distinct, so the last window's verdict
+    // could not collapse them, and the opening/middle
+    // bigrams spelled at the wrong relative positions
+    // are settled by anchor pair intersections before
+    // any edit comparison). The last window's edit
+    // verdict per known name is kept, so a huge
+    // candidate spelling the same window at
+    // consecutive anchor offsets is not rechecked at
+    // every offset.
+    let mut occurrences = AnchorOccurrences::new();
+    let mut merged = AnchorOffsets::new();
     near_miss_known_squashed()
         .iter()
-        .any(|(known_squashed, known_mask)| {
+        .filter(|(known_squashed, known_mask)| {
+            known_squashed.len() >= 7
+                && candidate.len() >= known_squashed.len() - 1
+                && (known_mask & !present_mask).count_ones() <= 1
+        })
+        .any(|(known_squashed, _)| {
             let known_len = known_squashed.len();
-            if known_len < 7
-                || candidate.len() < known_len - 1
-                || (known_mask & !present_mask).count_ones() > 1
-            {
-                return false;
-            }
-            let known_bytes = known_squashed.as_bytes();
-            // Candidate offsets from exact anchor
-            // bigrams, not every offset (proof207
-            // perf: each anchored window of a huge
-            // candidate was compared against each known
-            // name it anchored on): a one-edit substring
-            // spells the known name's opening bigram at
-            // its offset or its middle bigram at the
-            // offset the edit shifts it to, since one
-            // edit cannot disturb both bigrams -- the
-            // opening one is disturbed only by an edit
-            // in the first two characters, the middle
-            // one only by an edit at or before it, and
-            // an insertion or deletion before it shifts
-            // it by one. The last window's edit verdict
-            // is kept, so a huge candidate spelling the
-            // same window at consecutive anchor offsets
-            // is not rechecked at every offset.
-            let last_edit: std::cell::Cell<Option<(&str, bool)>> = std::cell::Cell::new(None);
-            let anchors = (&known_squashed[..2], &known_squashed[3..5]);
-            let (prefix_offsets, middle_offsets) = anchor_cache
-                .entry(anchors)
-                .or_insert_with(|| {
-                    (
-                        std::rc::Rc::new(
-                            candidate
-                                .match_indices(anchors.0)
-                                .map(|(offset, _)| offset)
-                                .collect(),
-                        ),
-                        std::rc::Rc::new(
-                            candidate
-                                .match_indices(anchors.1)
-                                .map(|(offset, _)| offset)
-                                .collect(),
-                        ),
-                    )
-                })
-                .clone();
+            let mut last_edit: Option<(&str, bool)> = None;
             (known_len - 1..=known_len + 1).any(|sub_len| {
                 if candidate.len() < sub_len {
                     return false;
                 }
-                let middle_shift = match sub_len.cmp(&known_len) {
-                    std::cmp::Ordering::Less => 2,
-                    std::cmp::Ordering::Equal => 3,
-                    std::cmp::Ordering::Greater => 4,
-                };
-                // Merge the two sorted offset lists,
-                // deduplicated.
-                let offsets = merged_cache
-                    .entry((anchors.0, anchors.1, middle_shift))
-                    .or_insert_with(|| {
-                        let mut offsets: Vec<usize> =
-                            Vec::with_capacity(prefix_offsets.len() + middle_offsets.len());
-                        let (mut prefix, mut middle) = (0usize, 0usize);
-                        while middle_offsets
-                            .get(middle)
-                            .is_some_and(|offset| *offset < middle_shift)
-                        {
-                            middle += 1;
-                        }
-                        loop {
-                            let next_prefix = prefix_offsets.get(prefix).copied();
-                            let next_middle = middle_offsets
-                                .get(middle)
-                                .and_then(|offset| offset.checked_sub(middle_shift));
-                            let next = match (next_prefix, next_middle) {
-                                (Some(a), Some(b)) => a.min(b),
-                                (Some(a), None) => a,
-                                (None, Some(b)) => b,
-                                (None, None) => break,
-                            };
-                            if next_prefix == Some(next) {
-                                prefix += 1;
-                            }
-                            if next_middle == Some(next) {
-                                middle += 1;
-                            }
-                            if offsets.last() != Some(&next) {
-                                offsets.push(next);
-                            }
-                            if prefix >= prefix_offsets.len() && middle >= middle_offsets.len() {
-                                break;
-                            }
-                        }
-                        std::rc::Rc::new(offsets)
-                    })
-                    .clone();
+                let offsets = anchored_candidate_offsets(
+                    candidate,
+                    known_squashed,
+                    sub_len,
+                    &mut occurrences,
+                    &mut merged,
+                );
                 offsets.iter().any(|&offset| {
                     if offset + sub_len > candidate.len() {
                         return false;
@@ -9589,11 +10007,11 @@ fn concatenated_near_miss(candidate: &str) -> bool {
                     if offset == 0 && tail.is_empty() {
                         return false;
                     }
-                    let edited = match last_edit.get() {
+                    let edited = match last_edit {
                         Some((last_sub, edited)) if last_sub == sub => edited,
                         _ => {
                             let edited = edit_distance_one(sub, known_squashed);
-                            last_edit.set(Some((sub, edited)));
+                            last_edit = Some((sub, edited));
                             edited
                         }
                     };
@@ -9612,7 +10030,8 @@ fn concatenated_near_miss(candidate: &str) -> bool {
                     !shifted_exact
                         && (tail.is_empty()
                             || suffix_tail_shape(tail)
-                            || sub.as_bytes()[sub_len - 1] == known_bytes[known_len - 1]
+                            || sub.as_bytes()[sub_len - 1]
+                                == known_squashed.as_bytes()[known_len - 1]
                             // A further tail after a near
                             // miss whose final character is
                             // substituted (proof195 word-
@@ -9631,7 +10050,7 @@ fn concatenated_near_miss(candidate: &str) -> bool {
                                 && sub_len == known_len
                                 && sub[..sub_len - 1] == known_squashed[..known_len - 1]
                                 && sub.as_bytes()[sub_len - 1]
-                                    != known_bytes[known_len - 1]
+                                    != known_squashed.as_bytes()[known_len - 1]
                                 && !(known_squashed.starts_with("identity")
                                     && sub.as_bytes()[sub_len - 1] == b'i'
                                     && matches!(tail, "sh" | "shh"))))
@@ -9795,7 +10214,11 @@ fn family_near_miss_name(canonical: &str) -> bool {
         return true;
     }
     let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
-    squashed_family_near_miss(&squashed, 5)
+    // A single segment is its own squashed name, and
+    // the per-segment check below, with its smaller
+    // tail threshold, subsumes the whole-name check:
+    // not twice (proof208 perf).
+    (segments.len() > 1 && squashed_family_near_miss(&squashed, 5))
         // A short Uni substitution with a tail of four
         // characters or fewer in one segment
         // (proof196: `unigxab`, `acmeunigxacme`).
@@ -9866,28 +10289,45 @@ fn split_short_uni_substitution(segments: &[&str]) -> bool {
         starts.push(squashed.len());
         squashed.push_str(segment);
     }
+    // Candidate offsets from the base's anchor
+    // bigrams, not every offset (proof208
+    // distinct-window perf bound): one substitution
+    // disturbs at most one of the opening and closing
+    // bigrams, so the substituted base spells the
+    // other at its offset.
+    let mut occurrences = AnchorOccurrences::new();
+    let mut merged = AnchorOffsets::new();
     ["unicns", "unigb", "unijis", "uniks"].iter().any(|base| {
-        squashed.len() > base.len()
-            && (0..=squashed.len() - base.len() - 1).any(|offset| {
-                let candidate = &squashed[offset..offset + base.len()];
-                candidate
-                    .bytes()
-                    .zip(base.bytes())
-                    .filter(|(a, b)| a != b)
-                    .count()
-                    == 1
-                    && starts
-                        .iter()
-                        .any(|start| *start > offset && *start < offset + base.len())
-                    && segments
-                        .iter()
-                        .zip(&starts)
-                        .find(|(segment, start)| {
-                            **start <= offset + base.len() - 1
-                                && offset + base.len() - 1 < **start + segment.len()
-                        })
-                        .is_some_and(|(segment, _start)| *segment != "custom")
-            })
+        if squashed.len() <= base.len() {
+            return false;
+        }
+        let offsets =
+            anchored_candidate_offsets(&squashed, base, base.len(), &mut occurrences, &mut merged);
+        offsets.iter().any(|&offset| {
+            if offset + base.len() >= squashed.len() {
+                return false;
+            }
+            let candidate = &squashed[offset..offset + base.len()];
+            if candidate
+                .bytes()
+                .zip(base.bytes())
+                .filter(|(a, b)| a != b)
+                .count()
+                != 1
+            {
+                return false;
+            }
+            // A segment boundary inside the base, and
+            // the segment carrying its last character
+            // is no lenient `custom` segment, both by
+            // binary search over segment starts.
+            let boundary = starts.partition_point(|start| *start <= offset);
+            if boundary >= starts.len() || starts[boundary] >= offset + base.len() {
+                return false;
+            }
+            let carrying = starts.partition_point(|start| *start <= offset + base.len() - 1);
+            carrying > 0 && segments[carrying - 1] != "custom"
+        })
     })
 }
 
@@ -9912,6 +10352,15 @@ fn squashed_family_near_miss(squashed: &str, substitution_tail_min: usize) -> bo
         return false;
     }
     let present_mask = alnum_mask(squashed);
+    // Exact and digit-tail readings by substring
+    // search, one-edit readings at anchor-bigram
+    // offsets only, shared across bases spelling the
+    // same bigrams (proof208 distinct-window perf
+    // bound: every offset of a huge candidate was
+    // compared against every family base it anchored
+    // on, every window distinct).
+    let mut occurrences = AnchorOccurrences::new();
+    let mut merged = AnchorOffsets::new();
     FAMILY_CMAP_BASES
         .iter()
         .zip(FAMILY_CMAP_BASES_SQUASHED)
@@ -9931,44 +10380,43 @@ fn squashed_family_near_miss(squashed: &str, substitution_tail_min: usize) -> bo
                 // all three (proof198 perf bound).
                 return false;
             }
+            let exact = squashed.match_indices(base).any(|(offset, _)| {
+                let tail = &squashed[offset + base.len()..];
+                !tail.is_empty() && (base.len() >= 9 || family_tail_shape(family, tail))
+            });
+            if exact {
+                return true;
+            }
             let stem = base.trim_end_matches(|c: char| c.is_ascii_digit());
-            (0..squashed.len()).any(|offset| {
-                let rest = &squashed[offset..];
-                if let Some(tail) = rest.strip_prefix(&base) {
-                    if !tail.is_empty() && (base.len() >= 9 || family_tail_shape(family, tail)) {
-                        return true;
-                    }
-                }
-                let digit_tail = !family.starts_with("adobe")
-                    && rest.strip_prefix(stem).is_some_and(|after_stem| {
-                        let digits = after_stem
-                            .bytes()
-                            .take_while(|b| b.is_ascii_digit())
-                            .count();
-                        digits > 0 && family_tail_shape(family, &after_stem[digits..])
-                    });
-                digit_tail
-                    // Anchor (proof198 perf bound), as in
-                    // the segment-run family check: a
-                    // one-edit reading shares its first
-                    // or second character with the base's
-                    // first or second, which bounds the
-                    // scan on many-distinct-segment names.
-                    || (edit_possible
-                        && (rest.as_bytes()[0] == base.as_bytes()[0]
-                        || rest.as_bytes()[0] == base.as_bytes()[1]
-                        || (rest.len() > 1
-                            && (rest.as_bytes()[1] == base.as_bytes()[0]
-                                || rest.as_bytes()[1] == base.as_bytes()[1])))
-                        && (base.len() - 1..=base.len() + 1).any(|prefix_len| {
-                        offset + prefix_len < squashed.len()
-                        && edit_distance_one(&squashed[offset..offset + prefix_len], &base)
+            let digit_tail = !family.starts_with("adobe")
+                && squashed.match_indices(stem).any(|(offset, _)| {
+                    let after_stem = &squashed[offset + stem.len()..];
+                    let digits = after_stem
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    digits > 0 && family_tail_shape(family, &after_stem[digits..])
+                });
+            if digit_tail || !edit_possible {
+                return digit_tail;
+            }
+            (base.len() - 1..=base.len() + 1).any(|prefix_len| {
+                let offsets = anchored_candidate_offsets(
+                    squashed,
+                    base,
+                    prefix_len,
+                    &mut occurrences,
+                    &mut merged,
+                );
+                offsets.iter().any(|&offset| {
+                    offset + prefix_len < squashed.len()
+                        && edit_distance_one(&squashed[offset..offset + prefix_len], base)
                         // A shifted reading of an exact
                         // occurrence (`nigb` inside
                         // `unigbee`, `hunigb` before a
                         // custom tail) is the exact base
                         // plus its tail, not a near miss.
-                        && !(offset > 0 && squashed[offset - 1..].starts_with(&base))
+                        && !(offset > 0 && squashed[offset - 1..].starts_with(base))
                         && !(prefix_len == base.len() + 1
                             && squashed[offset + 1..offset + prefix_len] == *base)
                         && (base.len() >= 9
@@ -10004,8 +10452,8 @@ fn squashed_family_near_miss(squashed: &str, substitution_tail_min: usize) -> bo
                             || (prefix_len == base.len()
                                 && squashed.len() - (offset + prefix_len)
                                     >= substitution_tail_min
-                                && rest.strip_prefix(&base) != Some("ee")))
-                    }))
+                                && squashed[offset..].strip_prefix(base) != Some("ee")))
+                })
             })
         })
 }
@@ -10039,10 +10487,18 @@ fn family_tail_shape(family: &str, tail: &str) -> bool {
 fn internal_edit_distance_one(candidate: &str, known: &str) -> bool {
     let (candidate, known) = (candidate.as_bytes(), known.as_bytes());
     if candidate.len() == known.len() {
-        let diffs: Vec<usize> = (0..candidate.len())
-            .filter(|&i| candidate[i] != known[i])
-            .collect();
-        diffs.len() == 2
+        let mut diffs = [0usize; 2];
+        let mut count = 0usize;
+        for i in 0..candidate.len() {
+            if candidate[i] != known[i] {
+                if count == 2 {
+                    return false;
+                }
+                diffs[count] = i;
+                count += 1;
+            }
+        }
+        count == 2
             && diffs[1] == diffs[0] + 1
             && candidate[diffs[0]] == known[diffs[1]]
             && candidate[diffs[1]] == known[diffs[0]]
@@ -24327,6 +24783,280 @@ mod tests {
         assert!(
             concatenated_near_miss(&claiming),
             "huge concatenated near miss escaped"
+        );
+    }
+
+    #[test]
+    fn proof208_thirteen_interleaved_custom_split_cmap_names() {
+        // A split predefined name with thirteen
+        // four-letter custom segments interleaved
+        // between its pieces (proof207 owed: its
+        // split run skipped twelve interleaved
+        // segments, and a thirteenth four-letter
+        // custom segment could not be absorbed as
+        // the remaining run's tail or edit, so the
+        // claim escaped), adjacent or separated, at
+        // the edges of the piece run, permuted or
+        // with a piece one edit away, claims the
+        // same unverifiable table, as does a mixed
+        // confusable split claim so interleaved.
+        // Genuinely custom short-segment names keep.
+        let refused = [
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-NA",
+            "NA-Xxxx-KA-Yyyy-TA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-KA",
+            "KA-Xxxx-Yyyy-TA-Zzzz-KA-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-NA",
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-NX",
+            "KB-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-NA",
+            "90-Xxxx-Rn5x-Yyyy-5j-Zzzz-Rk-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-H",
+            "KA-TA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-KA-NA",
+            "KA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-TA-KA-NA",
+        ];
+        let keep = [
+            "Ab-Cd-Ef-Gh-H",
+            "Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-H",
+            "Custom-Ab-Cd-Ef-Gh-Ij-Kl-Mn-Op-Qr-St-Uv-Name-H",
+            "Acme-Custom-Extra-Name-H",
+            "Identityish-H",
+            "Uni-Custom-H",
+            "EUC-Custom-H",
+            "78-Custom-H",
+        ];
+        proof196_assert_refused(&refused, &keep);
+    }
+
+    #[test]
+    fn proof208_mixed_confusable_claim_span_past_ninety_six_segments_cmap_names() {
+        // A mixed confusable split claim whose two
+        // mixed-reading pieces sit more than
+        // ninety-six segments apart -- thirteen
+        // interleaved custom segments and a run of
+        // supplement digit segments between them,
+        // which the split check absorbs however many
+        // there are, dense or spread among the custom
+        // segments -- with claim-like decoys spread
+        // before it (proof207 owed: its windowed mixed
+        // enumeration substituted only windows of at
+        // most ninety-six segments, so no window
+        // spelled both mixed readings at once and the
+        // claim escaped; either reading alone is two
+        // edits from the known name, as is every
+        // uniform variant). Spread decoys with no
+        // claim keep, as do the exact pins.
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = format!("L0-{spread}-L0-{spread}-L0-{spread}-L0-{spread}");
+        let digits = vec!["2"; 94].join("-");
+        let claim = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let digits = vec!["2"; 102].join("-");
+        let wide = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let sparse = vec!["2-2-2-2-2-2-2-2-Custom"; 11].join("-");
+        let sparse = format!("90-Rn5x-{sparse}-5j-Rk-H");
+        let refused = [
+            format!("{decoys}-{claim}"),
+            claim,
+            wide,
+            sparse.clone(),
+            format!("{decoys}-{sparse}"),
+        ];
+        let keep = [
+            format!("{decoys}-{}", vec!["Custom"; 97].join("-")),
+            vec!["Custom"; 112].join("-"),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Identityish-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof208_edited_crossing_boundary_piece_short_segment_cmap_names() {
+        // A short claim piece crossing a known
+        // segment boundary in the squashed name
+        // (`msrk` across `90ms-rksj`, `obec` across
+        // `adobe-cns1`), exact or one edit away --
+        // substitution or an inserted character --
+        // buried in a segment of at most twelve
+        // characters, the remaining split pieces
+        // following it (proof207 owed: its
+        // buried-piece extraction substituted only
+        // pieces buried in a segment past twelve
+        // characters, and a crossing piece is no
+        // known segment the interleaved check can
+        // match buried in a shorter segment, so the
+        // claim escaped however much custom material
+        // surrounded the piece, up to that bound).
+        // The same buried spelling with no remaining
+        // claim pieces keeps, as do the lenient pins.
+        let refused = [
+            "QMsrxQ-90-Sj-H",
+            "QxMsrxQx-90-Sj-H",
+            "QxzMsrxQxz-90-Sj-H",
+            "QxzMsxrkQxz-90-Sj-H",
+            "QxzqxMsrxQxz-90-Sj-H",
+            "QxzMsrkQxz-90-Sj-H",
+            "AcmeMsrxQxz-90-Sj-H",
+            "QxzObexcQxz-Ad-Ns1-999",
+            "QxzNsxucQxz-Uni-S2-H",
+            "QxzCsxb5Qxz-Hks-H",
+            "90-QxzMsrxQxz-Sj-H",
+        ];
+        let keep = [
+            "QxzMsrxQxz-Custom-H",
+            "QxzMsxrkQxz-Custom-H",
+            "AcmeMsrxQxz-Custom-H",
+            "Identityish-H",
+            "AcmeIdentityish-H",
+            "Symbolic-Wp",
+            "78-Custom-H",
+            "EUC-Custom-H",
+            "Uni-Custom-H",
+            "Acme-Custom-H",
+            "Romance-H",
+        ];
+        proof196_assert_refused(&refused, &keep);
+    }
+
+    #[test]
+    fn proof208_distinct_window_huge_name_perf_bound_cmap_names() {
+        // Huge candidates whose anchored windows are
+        // all distinct, so no last-window cache can
+        // collapse them: the concatenated near-miss
+        // scan, the internal-edit concatenated scan
+        // and the squashed family scan are bounded by
+        // the anchor bigrams a one-edit reading must
+        // spell, not by comparing every distinct
+        // anchored window against every known name
+        // it anchors on (proof207 owed: its
+        // concatenated scan kept only the last
+        // window's verdict, and the internal-edit
+        // and squashed family scans compared every
+        // offset against every known/family name).
+        // Huge candidates actually spelling such a
+        // claim still claim.
+        let cycle = ['q', 'x', 'z', 'w', 'y', 'v', 't', 'r'];
+        let encode = |i: usize, letters: usize| -> String {
+            (0..letters)
+                .map(|offset| cycle[(i / 8usize.pow(offset as u32)) % 8])
+                .collect()
+        };
+        let concatenated: String = (0..600_000)
+            .map(|i| format!("id{}nt{}", encode(i, 3), encode(i / 512, 3)))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(
+            !concatenated_near_miss(&concatenated),
+            "custom distinct-window huge candidate claimed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "concatenated near-miss distinct-window huge-name scan unbounded: {:?}",
+            started.elapsed()
+        );
+        let claiming = format!("{concatenated}identitxhcustom");
+        assert!(
+            concatenated_near_miss(&claiming),
+            "distinct-window huge concatenated near miss escaped"
+        );
+        let internal: String = (0..1_000_000)
+            .map(|i| format!("i{}h", encode(i, 6)))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(
+            !near_miss_predefined_name(&internal),
+            "custom distinct-window internal-edit candidate claimed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "internal-edit distinct-window huge-name scan unbounded: {:?}",
+            started.elapsed()
+        );
+        let claiming = format!("{internal}identtyh");
+        assert!(
+            near_miss_predefined_name(&claiming),
+            "distinct-window huge internal-edit near miss escaped"
+        );
+        let family_cycle = ['a', 'd', 'u', 'n', 'i', 'b'];
+        let squashed: String = (0..1_600_000)
+            .map(|i| {
+                let mut rest = i;
+                let mut index = 0usize;
+                for _ in 0..4 {
+                    index = index * 6 + rest % 6;
+                    rest /= 6;
+                }
+                family_cycle[index % 6]
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(
+            !family_near_miss_name(&squashed),
+            "custom distinct-window squashed candidate claimed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "squashed family distinct-window huge-name scan unbounded: {:?}",
+            started.elapsed()
+        );
+        let claiming = format!("{squashed}adobejapam1999");
+        assert!(
+            family_near_miss_name(&claiming),
+            "distinct-window huge squashed family near miss escaped"
+        );
+    }
+
+    #[test]
+    fn proof208_buried_piece_remaining_single_characters_cmap_names() {
+        // A claim piece buried in a long segment
+        // whose remaining source material is only
+        // single characters, or the whole short
+        // source name so buried (proof207 owed:
+        // its buried-piece extraction gated every
+        // candidate on the other segments spelling
+        // a further bigram of the piece's source
+        // outside the piece, so a piece leaving
+        // only single characters -- `oma` leaving
+        // `r` and `n`, `roma` leaving `n` -- was
+        // never substituted, the extraction budget
+        // was never even charged for it, and the
+        // name was accepted unchecked; extraction-
+        // budget exhaustion itself already fails
+        // closed, proof206). Exact, one edit away
+        // or under a confusable reading. The same
+        // buried spelling with only a custom tail
+        // keeps, as do the lenient pins.
+        let head = "Qxzqxz";
+        let tail = "qxzqxz";
+        let refused = [
+            format!("R-{head}Oma{tail}-N"),
+            format!("{head}Oma{tail}-R-N"),
+            format!("R-N-{head}Oma{tail}"),
+            format!("{head}Roma{tail}-N"),
+            format!("R-{head}Oman{tail}"),
+            format!("R-{head}Omx{tail}-N"),
+            format!("R-{head}Omxa{tail}-N"),
+            format!("R-{head}0ma{tail}-N"),
+            format!("{head}Roman{tail}-Custom"),
+            format!("Custom-{head}Roman{tail}"),
+            format!("{head}Roman{tail}-H"),
+        ];
+        let keep = [
+            format!("{head}Oma{tail}-Custom-H"),
+            format!("{head}{tail}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
         );
     }
 
