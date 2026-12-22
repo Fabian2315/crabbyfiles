@@ -4001,6 +4001,11 @@ fn stumpff(z: f64) -> Option<(f64, f64)> {
 /// Lambert's problem by universal variables (single
 /// revolution): given position vectors `r1`, `r2`, time of
 /// flight and direction (`long_way` selects the transfer
+/// angle past 180 degrees). Lengths are scaled by a power
+/// of two to O(1) first (mu and time rescaled with them):
+/// r1_mag * r2_mag and the raw dot product overflowed at
+/// 1e200-scale positions although the transfer velocities
+/// are ordinary.
 pub fn lambert_solve(
     mu: f64,
     r1: [f64; 3],
@@ -4014,6 +4019,55 @@ pub fn lambert_solve(
     if !fin(time_of_flight) || time_of_flight <= 0.0 {
         return None;
     }
+    // Dimensionless form: r' = r / 2^e, mu' = 1,
+    // tof' = tof * sqrt(mu) / 2^(3e/2), v = v' * sqrt(mu)
+    // / 2^(e/2). Scale factors in scaled arithmetic so the
+    // rescaling itself cannot overflow.
+    use crate::numeric::ScaledFloat;
+    let max_mag = vec3_norm(r1).max(vec3_norm(r2));
+    if max_mag == 0.0 || !fin(max_mag) {
+        return None;
+    }
+    let e = ScaledFloat::from_f64(max_mag).exponent();
+    let scale_r =
+        |r: [f64; 3]| r.map(|v| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0));
+    let sqrt_mu = mu.sqrt();
+    let tof_scaled = ScaledFloat::from_f64(time_of_flight)
+        .mul_f64(sqrt_mu)
+        .shifted(-(3 * e).div_euclid(2))
+        .mul_f64(if (3 * e).rem_euclid(2) == 1 {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        })
+        .to_f64()?;
+    let (v1, v2) = lambert_solve_unit(scale_r(r1), scale_r(r2), tof_scaled, long_way)?;
+    let unscale_v = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let mut out = [0.0; 3];
+        for (o, x) in out.iter_mut().zip(v) {
+            *o = ScaledFloat::from_f64(x)
+                .mul_f64(sqrt_mu)
+                .shifted(-e.div_euclid(2))
+                .mul_f64(if e.rem_euclid(2) == 1 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                })
+                .to_f64()?;
+        }
+        Some(out)
+    };
+    Some((unscale_v(v1)?, unscale_v(v2)?))
+}
+
+/// Lambert core at mu = 1 with O(1) position magnitudes.
+fn lambert_solve_unit(
+    r1: [f64; 3],
+    r2: [f64; 3],
+    time_of_flight: f64,
+    long_way: bool,
+) -> Option<([f64; 3], [f64; 3])> {
+    let mu: f64 = 1.0;
     let (r1_mag, r2_mag) = (vec3_norm(r1), vec3_norm(r2));
     if r1_mag == 0.0 || r2_mag == 0.0 {
         return None;

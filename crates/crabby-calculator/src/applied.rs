@@ -809,15 +809,47 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         // ~1/(sqrt(2 pi shape) scale)). With z = x/(shape
         // scale): ln f = -ln scale - ln z - (1/2) ln(2 pi
         // shape) + shape (ln z - z + 1) - 1/(12 shape).
-        let ln_z = x.ln() - shape.ln() - scale.ln();
+        // z = x / (shape * scale) in scaled arithmetic, and
+        // d = z - 1 formed exactly from mantissa integers
+        // when z is near 1: ln z as a difference of logs
+        // (~55 each at shape = 1e24) lost a 1e-12 offset
+        // from the mean, shifting shape * bracket by 0.2%.
+        use crate::numeric::ScaledFloat;
+        let z_sf = ScaledFloat::from_f64(x)
+            .div(ScaledFloat::from_f64(shape).mul(ScaledFloat::from_f64(scale)));
+        let ln_z = z_sf.ln_abs();
         if ln_z > 700.0 {
             return Some(0.0);
         }
-        let z = ln_z.exp();
+        let d = {
+            let (xs, ss, cs) = (
+                ScaledFloat::from_f64(x),
+                ScaledFloat::from_f64(shape),
+                ScaledFloat::from_f64(scale),
+            );
+            let exp_diff = xs.exponent() - ss.exponent() - cs.exponent();
+            if exp_diff.abs() <= 2 {
+                // x = xi 2^(xe-53), shape*scale = si*ci
+                // 2^(se+ce-106) with si*ci exact in i128;
+                // align and form (x - shape*scale) /
+                // (shape*scale) without rounding either side.
+                let xi = xs.mantissa_int();
+                let pi = ss.mantissa_int() * cs.mantissa_int();
+                let x_shift = xs.exponent() - 53;
+                let p_shift = ss.exponent() + cs.exponent() - 106;
+                let q = x_shift.min(p_shift);
+                let num = (xi << (x_shift - q)) - (pi << (p_shift - q));
+                let den = pi << (p_shift - q);
+                num as f64 / den as f64
+            } else {
+                z_sf.sub(ScaledFloat::from_f64(1.0))
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY)
+            }
+        };
         // ln z - z + 1 bracket, series near z = 1.
-        let d = z - 1.0;
         let bracket = if d.abs() < 0.01 {
-            -d * d * (0.5 - d / 3.0 + d * d / 4.0)
+            -d * d * (0.5 + d * (-1.0 / 3.0 + d * (0.25 + d * (-0.2 + d * (1.0 / 6.0 - d / 7.0)))))
         } else {
             ln_z - d
         };
@@ -945,10 +977,104 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
             0.0
         });
     }
-    let ln = 0.5 * d1 * (d1 * x).ln() + 0.5 * d2 * d2.ln()
-        - 0.5 * (d1 + d2) * (d1 * x + d2).ln()
-        - x.ln()
-        - (lgamma(d1 / 2.0).ok()? + lgamma(d2 / 2.0).ok()? - lgamma((d1 + d2) / 2.0).ok()?);
+    let (a, b) = (d1 / 2.0, d2 / 2.0);
+    if a == 0.0 || b == 0.0 {
+        // Subnormal df: the density at any fixed x > 0
+        // underflows to 0 (ln f ~ ln a as a -> 0).
+        return Some(0.0);
+    }
+    // With y = d1 x / (d1 x + d2) ~ Beta(a, b) and
+    // logit y = logit(a/(a+b)) + ln x:
+    //   ln f = -ln B(a,b) + a ln y + b ln(1-y) - ln x.
+    // The raw lgamma form overflowed at d = 1e308 and its
+    // cancelling terms (~d ln d) destroyed the log density
+    // already at d = 1e16.
+    let ln_x = if (x - 1.0).abs() < 0.5 {
+        (x - 1.0).ln_1p()
+    } else {
+        x.ln()
+    };
+    let ln = if a >= 32.0 && b >= 32.0 {
+        // Stirling combined: ln f = -(a+b) KL(q || y)
+        //   + (1/2) ln(ab/(a+b)) - (1/2) ln(2 pi) - ln x
+        //   - Stirling corrections, q = a/(a+b), with
+        // KL(q || y) = ln(1-q+q e^t) - q t, t = ln x.
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let q = as_ / ss;
+        let t = ln_x;
+        let kl = if t.abs() < 0.5 {
+            // Cumulant series KL = sum_{n>=2} kappa_n t^n/n!
+            // for Bernoulli(q), kappa_2 = u = q(1-q),
+            // kappa_{n+1} = u d kappa_n/dq. Track kappa_n
+            // as a polynomial in (u, w), w = 1-2q, via
+            // d/dq = w d/du - 2 d/dw, so q near 0/1 (u
+            // formed without cancellation) stays accurate.
+            let u = as_ * bs / (ss * ss);
+            let w = (as_ - bs) / ss;
+            // coeff[i][j] for u^i w^j.
+            let mut poly = vec![vec![0.0f64; 34]; 34];
+            poly[1][0] = 1.0; // kappa_2 = u
+            let mut sum = 0.0;
+            let mut t_pow = t * t;
+            let mut fact = 2.0;
+            for n in 2..=32usize {
+                if n > 2 {
+                    t_pow *= t;
+                    fact *= n as f64;
+                }
+                let mut kappa = 0.0;
+                for (i, row) in poly.iter().enumerate() {
+                    for (j, coeff) in row.iter().enumerate() {
+                        if *coeff != 0.0 {
+                            kappa += coeff * u.powi(i as i32) * w.powi(j as i32);
+                        }
+                    }
+                }
+                sum += kappa * t_pow / fact;
+                // kappa_{n+1} = u (w d/du - 2 d/dw) kappa_n
+                let mut next = vec![vec![0.0f64; 34]; 34];
+                for (i, row) in poly.iter().enumerate() {
+                    for (j, coeff) in row.iter().enumerate() {
+                        if *coeff == 0.0 {
+                            continue;
+                        }
+                        if i > 0 {
+                            next[i][j + 1] += coeff * i as f64;
+                        }
+                        if j > 0 {
+                            next[i + 1][j - 1] -= coeff * 2.0 * j as f64;
+                        }
+                    }
+                }
+                poly = next;
+            }
+            sum
+        } else if t > 0.0 {
+            (q + (1.0 - q) * (-t).exp()).ln() + (1.0 - q) * t
+        } else {
+            (1.0 - q + q * t.exp()).ln() - q * t
+        };
+        let shape_term = (m * kl) * ss;
+        -shape_term + 0.5 * (a.ln() + b.ln() - m.ln() - ss.ln() - (2.0 * std::f64::consts::PI).ln())
+            - ln_x
+            - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+    } else {
+        // One shape small: -ln B via ln_beta's expansions,
+        // a ln y + b ln(1-y) = -a sp(r) - b sp(-r) with
+        // r = ln(d2/(d1 x)), sp = softplus.
+        let sp = |z: f64| {
+            if z > 0.0 {
+                z + (-z).exp().ln_1p()
+            } else {
+                z.exp().ln_1p()
+            }
+        };
+        let r = d2.ln() - d1.ln() - ln_x;
+        -ln_beta(a, b)? - a * sp(r) - b * sp(-r) - ln_x
+    };
     fin(ln.exp())
 }
 

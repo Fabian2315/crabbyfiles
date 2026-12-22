@@ -299,7 +299,7 @@ impl ScaledFloat {
     /// Signed 53-bit mantissa integer: `self = int *
     /// 2^(exponent - 53)`, with `|int|` in `[2^52, 2^53)`
     /// for nonzero values.
-    fn mantissa_int(self) -> i128 {
+    pub(crate) fn mantissa_int(self) -> i128 {
         if self.mantissa == 0.0 {
             return 0;
         }
@@ -2444,11 +2444,15 @@ impl Matrix {
         if self.rows != self.cols {
             return false;
         }
-        let scale = self.data.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        let tol = scale * 1e-10;
+        // Per-pair relative tolerance: a global scale waved
+        // through [[1e308, 1], [0, 1]], and Cholesky/eigen
+        // then read a symmetrised matrix the caller did not
+        // supply.
         (0..self.rows).all(|r| {
-            (r + 1..self.cols)
-                .all(|c| (self.data[r * self.cols + c] - self.data[c * self.cols + r]).abs() <= tol)
+            (r + 1..self.cols).all(|c| {
+                let (x, y) = (self.data[r * self.cols + c], self.data[c * self.cols + r]);
+                (x - y).abs() <= 1e-10 * x.abs().max(y.abs())
+            })
         })
     }
 
@@ -2461,15 +2465,32 @@ impl Matrix {
             return None;
         }
         let n = self.rows;
-        let scale = self.data.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        if scale == 0.0 {
-            return None; // zero matrix is semidefinite, not PD
+        // Diagonal equilibration B = D A D with D a power of
+        // two per row so B_ii = O(1): a global pivot
+        // tolerance called diag(1e308, 1) semidefinite
+        // (second pivot 1 << scale * eps). L = D^-1 L_B.
+        let mut row_exp = vec![0i64; n];
+        for i in 0..n {
+            let d = self.data[i * n + i];
+            if !(d > 0.0) {
+                return None; // PD requires positive diagonal
+            }
+            row_exp[i] = -(frexp(d).1.div_euclid(2));
         }
+        let mut b = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                b[i * n + j] = ScaledFloat::from_f64(self.data[i * n + j])
+                    .shifted(row_exp[i] + row_exp[j])
+                    .to_f64()?;
+            }
+        }
+        let scale = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let tol = scale * f64::EPSILON * n as f64 * 4.0;
         let mut l = vec![0.0; n * n];
         for i in 0..n {
             for j in 0..=i {
-                let mut sum = self.data[i * n + j];
+                let mut sum = b[i * n + j];
                 for k in 0..j {
                     sum -= l[i * n + k] * l[j * n + k];
                 }
@@ -2484,6 +2505,13 @@ impl Matrix {
                         return None;
                     }
                 }
+            }
+        }
+        for i in 0..n {
+            for j in 0..=i {
+                l[i * n + j] = ScaledFloat::from_f64(l[i * n + j])
+                    .shifted(-row_exp[i])
+                    .to_f64()?;
             }
         }
         Some(Matrix {
@@ -2539,18 +2567,29 @@ impl Matrix {
         if m < n {
             return None;
         }
-        // Prescale by a power of two so the largest entry is
-        // O(1): unscaled, a column norm can overflow to inf,
-        // the reflector was skipped, and qr returned Q = I,
-        // R = A (not triangular) as a decomposition. Q is
-        // scale-invariant; R is scaled back at the end, and
-        // a true R entry past f64 range refuses honestly.
-        let max_abs = self.data.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        let scale_exp = if max_abs > 0.0 { frexp(max_abs).1 } else { 0 };
+        // Equilibrate each column by a power of two so its
+        // largest entry is O(1): unscaled, a column norm can
+        // overflow to inf and the reflector was skipped
+        // (Q = I, R = A returned as a decomposition), while
+        // a single global prescale flushed a 1e-200 column
+        // next to a 1e200 column to zero. Q is invariant
+        // under column scaling; R columns are scaled back
+        // at the end, and a true R entry past f64 range
+        // refuses honestly.
+        let mut col_exp = vec![0i64; n];
+        for c in 0..n {
+            let max_abs = (0..m)
+                .map(|row| self.data[row * n + c].abs())
+                .fold(0.0, f64::max);
+            if max_abs > 0.0 {
+                col_exp[c] = frexp(max_abs).1;
+            }
+        }
         let mut r: Vec<f64> = self
             .data
             .iter()
-            .map(|&x| scale_pow2(x, -scale_exp))
+            .enumerate()
+            .map(|(idx, &x)| scale_pow2(x, -col_exp[idx % n]))
             .collect();
         let mut q = vec![0.0; m * m];
         for i in 0..m {
@@ -2594,8 +2633,8 @@ impl Matrix {
                 r[i * n + k] = 0.0;
             }
         }
-        for x in &mut r {
-            *x = scale_pow2(*x, scale_exp);
+        for (idx, x) in r.iter_mut().enumerate() {
+            *x = scale_pow2(*x, col_exp[idx % n]);
         }
         if r.iter().chain(&q).any(|v| !v.is_finite()) {
             return None;
@@ -2626,32 +2665,43 @@ impl Matrix {
         }
         let (m, n) = (self.rows, self.cols);
         let (q, r) = self.qr()?;
-        let diag_scale = (0..n).map(|i| r.data[i * n + i].abs()).fold(0.0, f64::max);
-        if diag_scale == 0.0 {
-            return None;
+        // Rank tolerance per column, relative to that
+        // column's norm: a global tolerance called
+        // diag(1e200, 1) rank deficient.
+        for i in 0..n {
+            let col_norm = (0..m)
+                .map(|row| self.data[row * n + i])
+                .fold(0.0, f64::hypot);
+            let tol = col_norm * f64::EPSILON * m.max(n) as f64 * 8.0;
+            if r.data[i * n + i].abs() <= tol {
+                return None; // rank deficient
+            }
         }
-        let tol = diag_scale * f64::EPSILON * m.max(n) as f64 * 8.0;
-        if (0..n).any(|i| r.data[i * n + i].abs() <= tol) {
-            return None; // rank deficient
-        }
-        // y = Q^T b, then back-substitute R[0..n] x = y[0..n].
-        let y: Vec<f64> = (0..m)
-            .map(|c| (0..m).map(|row| q.data[row * m + c] * b[row]).sum())
+        // y = Q^T b, then back-substitute R[0..n] x = y[0..n],
+        // in scaled arithmetic so huge b / R entries do not
+        // overflow through intermediate sums.
+        let y: Vec<ScaledFloat> = (0..m)
+            .map(|c| {
+                (0..m).fold(ScaledFloat::zero(), |acc, row| {
+                    acc.add(
+                        ScaledFloat::from_f64(q.data[row * m + c])
+                            .mul(ScaledFloat::from_f64(b[row])),
+                    )
+                })
+            })
             .collect();
-        if y.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let mut x = vec![0.0; n];
+        let mut x_sf = vec![ScaledFloat::zero(); n];
         for i in (0..n).rev() {
             let mut sum = y[i];
             for c in i + 1..n {
-                sum -= r.data[i * n + c] * x[c];
+                sum = sum.sub(ScaledFloat::from_f64(r.data[i * n + c]).mul(x_sf[c]));
             }
-            x[i] = sum / r.data[i * n + i];
-            if !x[i].is_finite() {
-                return None;
-            }
+            x_sf[i] = sum.div_f64(r.data[i * n + i]);
         }
+        let x: Vec<f64> = x_sf
+            .iter()
+            .map(|v| v.to_f64())
+            .collect::<Option<Vec<_>>>()?;
         let fitted = self.mul_vec(&x)?;
         let residual_norm = fitted
             .iter()
@@ -2675,16 +2725,22 @@ impl Matrix {
             return None;
         }
         let n = self.rows;
-        // Symmetrise exactly: is_symmetric allowed a relative
-        // tolerance, and Jacobi assumes exact symmetry.
-        let mut a = self.data.clone();
+        // Jacobi in scaled arithmetic with a relative
+        // (Demmel-Veselic) stopping criterion: a global
+        // prescale flushed diag(1e308, 1e-308)'s small
+        // eigenvalue to 0, and a global off-diagonal
+        // tolerance stopped [[1e200, 1], [1, 0]] before the
+        // rotation that produces its -1e-200 eigenvalue.
+        // Symmetrise exactly first (is_symmetric allows a
+        // relative tolerance; Jacobi assumes exact symmetry).
+        let mut a: Vec<ScaledFloat> = self
+            .data
+            .iter()
+            .map(|x| ScaledFloat::from_f64(*x))
+            .collect();
         for r in 0..n {
             for c in r + 1..n {
-                // Halve before adding: (x + y) / 2 overflowed
-                // to inf for equal huge entries, which then
-                // made scale/tolerance inf and Jacobi
-                // "converged" on the diagonal.
-                let avg = a[r * n + c] / 2.0 + a[c * n + r] / 2.0;
+                let avg = a[r * n + c].add(a[c * n + r]).mul_f64(0.5);
                 a[r * n + c] = avg;
                 a[c * n + r] = avg;
             }
@@ -2693,90 +2749,94 @@ impl Matrix {
         for i in 0..n {
             v[i * n + i] = 1.0;
         }
-        let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        if scale == 0.0 {
-            return Some(EigenDecomposition {
-                values: vec![0.0; n],
-                vectors: Matrix {
-                    rows: n,
-                    cols: n,
-                    data: v,
-                },
-            });
-        }
-        // Prescale by a power of two (exact): Jacobi's tau
-        // divides differences of diagonal entries, which
-        // overflow at extreme scale even though the
-        // eigenvalues are representable. Eigenvectors are
-        // unchanged; values are scaled back below.
-        let scale_exp = frexp(scale).1;
-        for x in &mut a {
-            *x = scale_pow2(*x, -scale_exp);
-        }
-        let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        let tol = scale * 1e-15;
+        // Pair (p, q) needs rotation unless |a_pq| is
+        // negligible against sqrt(|a_pp * a_qq|).
+        let needs_rotation = |a: &[ScaledFloat], p: usize, q: usize, tol: f64| -> bool {
+            let apq = a[p * n + q].abs();
+            if apq.is_zero() {
+                return false;
+            }
+            let bound = a[p * n + p]
+                .abs()
+                .mul(a[q * n + q].abs())
+                .sqrt()
+                .mul_f64(tol);
+            apq.cmp_abs(bound) == std::cmp::Ordering::Greater
+        };
         let mut converged = false;
         for _sweep in 0..100 {
-            let off: f64 = (0..n)
-                .flat_map(|r| (r + 1..n).map(move |c| (r, c)))
-                .map(|(r, c)| a[r * n + c])
-                .fold(0.0, f64::hypot);
-            if off <= tol {
+            if (0..n).all(|p| (p + 1..n).all(|q| !needs_rotation(&a, p, q, 1e-15))) {
                 converged = true;
                 break;
             }
             for p in 0..n {
                 for q in p + 1..n {
-                    let apq = a[p * n + q];
-                    if apq.abs() <= tol * 0.01 {
+                    if !needs_rotation(&a, p, q, 1e-17) {
                         continue;
                     }
-                    // Stable Jacobi rotation (Golub & Van Loan).
-                    let tau = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-                    let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
-                    let c = 1.0 / (1.0 + t * t).sqrt();
-                    let s = t * c;
+                    let apq = a[p * n + q];
+                    // Stable Jacobi rotation (Golub & Van Loan):
+                    // tau = (a_qq - a_pp) / (2 a_pq),
+                    // t = sign(tau) / (|tau| + sqrt(1 + tau^2)).
+                    let tau = a[q * n + q].sub(a[p * n + p]).div(apq.mul_f64(2.0));
+                    let sign = if tau.is_negative() { -1.0 } else { 1.0 };
+                    let t = ScaledFloat::from_f64(sign).div(
+                        tau.abs()
+                            .add(ScaledFloat::from_f64(1.0).add(tau.mul(tau)).sqrt()),
+                    );
+                    let c = ScaledFloat::from_f64(1.0)
+                        .div(ScaledFloat::from_f64(1.0).add(t.mul(t)).sqrt());
+                    let s_rot = t.mul(c);
+                    // Diagonal updates in the t form preserve
+                    // small eigenvalues: a_qq += t * a_pq.
+                    let app = a[p * n + p].sub(t.mul(apq));
+                    let aqq = a[q * n + q].add(t.mul(apq));
                     for k in 0..n {
-                        let (akp, akq) = (a[k * n + p], a[k * n + q]);
-                        a[k * n + p] = c * akp - s * akq;
-                        a[k * n + q] = s * akp + c * akq;
+                        if k == p || k == q {
+                            continue;
+                        }
+                        let akp = a[k * n + p];
+                        let akq = a[k * n + q];
+                        let new_kp = c.mul(akp).sub(s_rot.mul(akq));
+                        let new_kq = s_rot.mul(akp).add(c.mul(akq));
+                        a[k * n + p] = new_kp;
+                        a[p * n + k] = new_kp;
+                        a[k * n + q] = new_kq;
+                        a[q * n + k] = new_kq;
                     }
-                    for k in 0..n {
-                        let (apk, aqk) = (a[p * n + k], a[q * n + k]);
-                        a[p * n + k] = c * apk - s * aqk;
-                        a[q * n + k] = s * apk + c * aqk;
-                    }
+                    a[p * n + p] = app;
+                    a[q * n + q] = aqq;
+                    a[p * n + q] = ScaledFloat::zero();
+                    a[q * n + p] = ScaledFloat::zero();
+                    let (cf, sf) = (c.to_f64().unwrap_or(1.0), s_rot.to_f64().unwrap_or(0.0));
                     for k in 0..n {
                         let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-                        v[k * n + p] = c * vkp - s * vkq;
-                        v[k * n + q] = s * vkp + c * vkq;
+                        v[k * n + p] = cf * vkp - sf * vkq;
+                        v[k * n + q] = sf * vkp + cf * vkq;
                     }
                 }
             }
-            if a.iter().chain(&v).any(|x| !x.is_finite()) {
+            if v.iter().any(|x| !x.is_finite()) {
                 return None;
             }
         }
-        if !converged {
-            // One last check: the final sweep may have landed it.
-            let off: f64 = (0..n)
-                .flat_map(|r| (r + 1..n).map(move |c| (r, c)))
-                .map(|(r, c)| a[r * n + c])
-                .fold(0.0, f64::hypot);
-            if off > scale * 1e-12 {
-                return None;
-            }
+        if !converged && (0..n).any(|p| (p + 1..n).any(|q| needs_rotation(&a, p, q, 1e-12))) {
+            return None;
         }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&i, &j| {
-            a[j * n + j]
-                .partial_cmp(&a[i * n + i])
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let (x, y) = (a[i * n + i], a[j * n + j]);
+            match (x.is_negative(), y.is_negative()) {
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => y.cmp_abs(x),
+                (true, true) => x.cmp_abs(y),
+            }
         });
         let values: Vec<f64> = order
             .iter()
-            .map(|&i| scale_pow2(a[i * n + i], scale_exp))
-            .collect();
+            .map(|&i| a[i * n + i].to_f64())
+            .collect::<Option<Vec<_>>>()?;
         let mut vectors = vec![0.0; n * n];
         for (new_col, &old_col) in order.iter().enumerate() {
             // Sign-normalise: largest component positive.
@@ -2797,17 +2857,14 @@ impl Matrix {
                 vectors[r * n + new_col] = sign * v[r * n + old_col];
             }
         }
-        values
-            .iter()
-            .all(|x| x.is_finite())
-            .then_some(EigenDecomposition {
-                values,
-                vectors: Matrix {
-                    rows: n,
-                    cols: n,
-                    data: vectors,
-                },
-            })
+        Some(EigenDecomposition {
+            values,
+            vectors: Matrix {
+                rows: n,
+                cols: n,
+                data: vectors,
+            },
+        })
     }
 }
 

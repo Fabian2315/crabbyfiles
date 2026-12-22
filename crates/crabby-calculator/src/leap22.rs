@@ -84,6 +84,27 @@ fn ok(x: f64) -> Option<f64> {
     fin(x).then_some(x)
 }
 
+/// `exp(log_value)` as a scaled float, so products like
+/// discount * forward mean stay representable when each
+/// factor separately over/underflows (rate = 1000: disc
+/// underflows, forward mean overflows, price is ~spot).
+fn exp_sf(log_value: f64) -> Option<crate::numeric::ScaledFloat> {
+    if log_value.is_nan() {
+        return None;
+    }
+    if log_value < -1e6 {
+        // Underflows past every compensating factor the
+        // callers multiply by (spot/strike/CDF terms).
+        return Some(crate::numeric::ScaledFloat::zero());
+    }
+    if log_value > 1e6 {
+        return Some(crate::numeric::ScaledFloat::from_f64(1.0).shifted(2_000_000));
+    }
+    let k = (log_value / std::f64::consts::LN_2).floor();
+    let mantissa = (log_value - k * std::f64::consts::LN_2).exp();
+    Some(crate::numeric::ScaledFloat::from_f64(mantissa).shifted(k as i64))
+}
+
 fn all_finite(xs: &[f64]) -> bool {
     xs.iter().all(|v| v.is_finite())
 }
@@ -1856,6 +1877,13 @@ pub fn black76(
 
 /// Annuity `sum accrual_i * discount_i` of a swap schedule.
 pub fn swap_annuity(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
+    swap_annuity_scaled(accruals, discounts)?.to_f64()
+}
+
+/// Annuity in scaled arithmetic (validation shared with
+/// the par-rate / PV ratios, whose answers can be ordinary
+/// when the annuity itself overflows f64).
+fn swap_annuity_scaled(accruals: &[f64], discounts: &[f64]) -> Option<crate::numeric::ScaledFloat> {
     if accruals.is_empty()
         || accruals.len() > MAX_FINANCE_PERIODS
         || accruals.len() != discounts.len()
@@ -1864,14 +1892,32 @@ pub fn swap_annuity(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
     {
         return None;
     }
-    ok(accruals.iter().zip(discounts).map(|(a, d)| a * d).sum())
+    use crate::numeric::ScaledFloat;
+    Some(
+        accruals
+            .iter()
+            .zip(discounts)
+            .fold(ScaledFloat::zero(), |acc, (a, d)| {
+                acc.add(ScaledFloat::from_f64(*a).mul(ScaledFloat::from_f64(*d)))
+            }),
+    )
 }
 
 /// Par swap rate for a spot-starting single-curve swap:
 /// `(1 - DF_last) / annuity`.
 pub fn par_swap_rate(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
-    let annuity = swap_annuity(accruals, discounts)?;
-    ok((1.0 - discounts[discounts.len() - 1]) / annuity)
+    // Scaled annuity: accrual * discount overflowed
+    // although the par rate ratio is ordinary.
+    let annuity = swap_annuity_scaled(accruals, discounts)?;
+    if annuity.is_zero() {
+        return None;
+    }
+    crate::numeric::ScaledFloat::from_f64(1.0)
+        .sub(crate::numeric::ScaledFloat::from_f64(
+            discounts[discounts.len() - 1],
+        ))
+        .div(annuity)
+        .to_f64()
 }
 
 /// Present value to the fixed-rate payer of a spot-starting
@@ -1885,8 +1931,14 @@ pub fn swap_pv_payer(
     if !fin(notional) || notional <= 0.0 || !fin(fixed_rate) {
         return None;
     }
-    let annuity = swap_annuity(accruals, discounts)?;
-    ok(notional * ((1.0 - discounts[discounts.len() - 1]) - fixed_rate * annuity))
+    // Scaled arithmetic: K * annuity overflowed although a
+    // tiny notional brings the PV back into range.
+    use crate::numeric::ScaledFloat;
+    let annuity = swap_annuity_scaled(accruals, discounts)?;
+    let bracket = ScaledFloat::from_f64(1.0)
+        .sub(ScaledFloat::from_f64(discounts[discounts.len() - 1]))
+        .sub(ScaledFloat::from_f64(fixed_rate).mul(annuity));
+    ScaledFloat::from_f64(notional).mul(bracket).to_f64()
 }
 
 /// Black swaption price: payer (call on the swap rate) or
@@ -1946,14 +1998,13 @@ pub fn geometric_asian_option(
             // the term -inf and the mean 0, which is the limit.
             spot.ln() + (rate - div_yield) * years * a + vol * vol * years * c
         };
-        let disc = (-rate * years).exp();
-        let forward_mean = log_mean.exp();
-        if !fin(disc) || !fin(forward_mean) {
-            return None;
-        }
+        // disc * forward_mean / disc * strike in log form:
+        // each factor separately over/underflows at extreme
+        // rates although the products are ordinary.
+        let disc_forward = exp_sf(log_mean - rate * years)?;
         let (price, delta) = match kind {
-            ExoticKind::Call => (disc * forward_mean, disc * forward_mean / spot),
-            ExoticKind::Put => (disc * strike, 0.0),
+            ExoticKind::Call => (disc_forward.to_f64()?, disc_forward.div_f64(spot).to_f64()?),
+            ExoticKind::Put => (exp_sf(strike.ln() - rate * years)?.to_f64()?, 0.0),
         };
         return if fin(price) && fin(delta) {
             Some(ExoticQuote {
@@ -1997,18 +2048,23 @@ fn lognormal_payoff(
     if !fin(mean_log) || !fin(var_log) || var_log < 0.0 {
         return None;
     }
-    let disc = (-rate * years).exp();
-    let forward_mean = (mean_log + 0.5 * var_log).exp();
-    if !fin(disc) || !fin(forward_mean) {
-        return None;
-    }
+    // Discounted forward/strike in log form (exp_sf): disc
+    // and forward_mean separately over/underflow at extreme
+    // rates although every price term is ordinary.
+    let disc_forward = exp_sf(mean_log + 0.5 * var_log - rate * years)?;
+    let disc_strike = exp_sf(strike.ln() - rate * years)?;
     if var_log == 0.0 {
         let intrinsic = match kind {
-            ExoticKind::Call => (forward_mean - strike).max(0.0),
-            ExoticKind::Put => (strike - forward_mean).max(0.0),
+            ExoticKind::Call => disc_forward.sub(disc_strike),
+            ExoticKind::Put => disc_strike.sub(disc_forward),
         };
-        let delta = if intrinsic > 0.0 {
-            disc * forward_mean / spot
+        let price = if intrinsic.is_negative() {
+            0.0
+        } else {
+            intrinsic.to_f64()?
+        };
+        let delta = if price > 0.0 {
+            disc_forward.div_f64(spot).to_f64()?
                 * match kind {
                     ExoticKind::Call => 1.0,
                     ExoticKind::Put => -1.0,
@@ -2017,7 +2073,7 @@ fn lognormal_payoff(
             0.0
         };
         return Some(ExoticQuote {
-            price: disc * intrinsic,
+            price,
             delta,
             vega: 0.0,
         });
@@ -2027,12 +2083,18 @@ fn lognormal_payoff(
     let d2 = d1 - sd;
     let (price, delta) = match kind {
         ExoticKind::Call => (
-            disc * (forward_mean * normal_cdf(d1) - strike * normal_cdf(d2)),
-            disc * forward_mean / spot * normal_cdf(d1),
+            disc_forward
+                .mul_f64(normal_cdf(d1))
+                .sub(disc_strike.mul_f64(normal_cdf(d2)))
+                .to_f64()?,
+            disc_forward.mul_f64(normal_cdf(d1) / spot).to_f64()?,
         ),
         ExoticKind::Put => (
-            disc * (strike * normal_cdf(-d2) - forward_mean * normal_cdf(-d1)),
-            -disc * forward_mean / spot * normal_cdf(-d1),
+            disc_strike
+                .mul_f64(normal_cdf(-d2))
+                .sub(disc_forward.mul_f64(normal_cdf(-d1)))
+                .to_f64()?,
+            -disc_forward.mul_f64(normal_cdf(-d1) / spot).to_f64()?,
         ),
     };
     // Chain rule through mean_log(vol) and var_log(vol):
@@ -2040,13 +2102,15 @@ fn lognormal_payoff(
     //   +/- N(+/-d1) * vol * years * (b - a)] with the sign
     // and CDF argument by kind. (Per-unit-sd vega, the old
     // value, overstates a one-fixing Asian by 1/sqrt(years).)
-    let vega = disc
-        * forward_mean
-        * (norm_pdf(d1) * (years * b).sqrt()
-            + match kind {
-                ExoticKind::Call => normal_cdf(d1) * vol * years * (b - a),
-                ExoticKind::Put => normal_cdf(-d1) * vol * years * (a - b),
-            });
+    let vega = disc_forward
+        .mul_f64(
+            norm_pdf(d1) * (years * b).sqrt()
+                + match kind {
+                    ExoticKind::Call => normal_cdf(d1) * vol * years * (b - a),
+                    ExoticKind::Put => normal_cdf(-d1) * vol * years * (a - b),
+                },
+        )
+        .to_f64()?;
     if fin(price) && fin(delta) && fin(vega) {
         Some(ExoticQuote { price, delta, vega })
     } else {
@@ -2519,21 +2583,48 @@ pub fn cds_legs(
     {
         return None;
     }
-    let (mut annuity, mut protection, mut survival) = (0.0, 0.0, 1.0);
+    let (annuity, protection) = cds_legs_scaled(accruals, discounts, hazards, recovery)?;
+    Some((annuity.to_f64()?, protection.to_f64()?))
+}
+
+/// CDS legs in scaled arithmetic: the premium annuity can
+/// overflow f64 while the par spread ratio is ordinary.
+fn cds_legs_scaled(
+    accruals: &[f64],
+    discounts: &[f64],
+    hazards: &[f64],
+    recovery: f64,
+) -> Option<(crate::numeric::ScaledFloat, crate::numeric::ScaledFloat)> {
+    use crate::numeric::ScaledFloat;
+    if accruals.is_empty()
+        || accruals.len() > MAX_FINANCE_PERIODS
+        || accruals.len() != discounts.len()
+        || accruals.len() != hazards.len()
+        || accruals.iter().any(|v| !fin(*v) || *v <= 0.0)
+        || discounts.iter().any(|v| !fin(*v) || *v <= 0.0)
+        || hazards.iter().any(|v| !fin(*v) || *v < 0.0)
+        || !fin(recovery)
+        || !(0.0..=1.0).contains(&recovery)
+    {
+        return None;
+    }
+    let (mut annuity, mut protection, mut survival) =
+        (ScaledFloat::zero(), ScaledFloat::zero(), 1.0);
     for i in 0..accruals.len() {
         // expm1: exp(-1e-20) rounded to 1, zeroing the
         // protection leg for tiny hazards.
         let default_prob = survival * -(-hazards[i] * accruals[i]).exp_m1();
         let next_survival = survival - default_prob;
-        annuity += accruals[i] * discounts[i] * next_survival;
-        protection += (1.0 - recovery) * discounts[i] * default_prob;
+        annuity = annuity.add(
+            ScaledFloat::from_f64(accruals[i])
+                .mul(ScaledFloat::from_f64(discounts[i]))
+                .mul_f64(next_survival),
+        );
+        protection = protection
+            .add(ScaledFloat::from_f64(discounts[i]).mul_f64((1.0 - recovery) * default_prob));
         survival = next_survival;
     }
-    if fin(annuity) && fin(protection) {
-        Some((annuity, protection))
-    } else {
-        None
-    }
+    Some((annuity, protection))
 }
 
 /// CDS par spread (decimal) equating premium and protection.
@@ -2543,11 +2634,11 @@ pub fn cds_par_spread(
     hazards: &[f64],
     recovery: f64,
 ) -> Option<f64> {
-    let (annuity, protection) = cds_legs(accruals, discounts, hazards, recovery)?;
-    if !(annuity > 0.0) {
+    let (annuity, protection) = cds_legs_scaled(accruals, discounts, hazards, recovery)?;
+    if annuity.is_zero() || annuity.is_negative() {
         return None;
     }
-    ok(protection / annuity)
+    protection.div(annuity).to_f64()
 }
 
 /// Merton structural credit result.
@@ -2576,33 +2667,63 @@ pub fn merton_credit(
     years: f64,
 ) -> Option<MertonCredit> {
     check_option_inputs(asset_value, debt_face, asset_vol, years)?;
-    if !fin(rate) || asset_vol == 0.0 {
+    if !fin(rate) || asset_vol == 0.0 || years == 0.0 {
         // Zero asset vol makes distance-to-default infinite;
         // refuse rather than report it inside a result.
         return None;
     }
-    let quote = black76(
-        ExoticKind::Call,
-        asset_value * (rate * years).exp(),
-        debt_face,
-        asset_vol,
-        years,
-        (-rate * years).exp(),
-    )?;
-    let equity = quote.price;
-    let debt = asset_value - equity;
-    if !(debt > 0.0) || years == 0.0 {
+    // Equity/debt from d1/d2 in scaled arithmetic, never
+    // through forward = asset * exp(rate*years) (overflowed
+    // at rate*years ~ 710) and never debt = asset - equity
+    // (cancelled to 0 when equity rounds to the asset value,
+    // although the debt is exactly the discounted face).
+    // debt = A*N(-d1) + disc_face*N(d2) is a sum of
+    // positives; equity = A*N(d1) - disc_face*N(d2).
+    use crate::numeric::ScaledFloat;
+    let sqrt_years = years.sqrt();
+    let s = ScaledFloat::from_f64(asset_vol).mul_f64(sqrt_years);
+    let d2_sf = ScaledFloat::from_f64(asset_value.ln() - debt_face.ln())
+        .div(s)
+        .add(
+            ScaledFloat::from_f64(rate)
+                .div_f64(asset_vol)
+                .mul_f64(sqrt_years),
+        )
+        .sub(s.mul_f64(0.5));
+    let d2 = d2_sf.to_f64()?;
+    let d1 = d2_sf.add(s).to_f64().unwrap_or(f64::INFINITY);
+    // CDFs saturate far inside +-40 in f64.
+    let (d1c, d2c) = (d1.clamp(-40.0, 40.0), d2.clamp(-40.0, 40.0));
+    let disc_face = exp_sf(debt_face.ln() - rate * years)?;
+    let asset = ScaledFloat::from_f64(asset_value);
+    let debt_sf = asset
+        .mul_f64(normal_cdf(-d1c))
+        .add(disc_face.mul_f64(normal_cdf(d2c)));
+    let equity_sf = asset
+        .mul_f64(normal_cdf(d1c))
+        .sub(disc_face.mul_f64(normal_cdf(d2c)));
+    let debt = debt_sf.to_f64()?;
+    if !(debt > 0.0) {
         return None;
     }
-    let yield_to_maturity = (debt_face / debt).ln() / years;
-    let d2 = ((asset_value / debt_face).ln() + (rate - 0.5 * asset_vol * asset_vol) * years)
-        / (asset_vol * years.sqrt());
-    let default_probability = normal_cdf(-d2);
+    let equity = if equity_sf.is_negative() {
+        // Rounding dust when equity is negligible next to
+        // both terms; a materially negative equity refuses.
+        if equity_sf.abs().cmp_abs(asset.mul_f64(1e-12)) == std::cmp::Ordering::Greater {
+            return None;
+        }
+        0.0
+    } else {
+        equity_sf.to_f64()?
+    };
+    // spread = -(ln debt - ln disc_face) / years, formed
+    // from scaled logs so it does not cancel against rate.
+    let credit_spread = -(debt_sf.ln_abs() - disc_face.ln_abs()) / years;
     let result = MertonCredit {
         equity,
         debt,
-        credit_spread: yield_to_maturity - rate,
-        default_probability,
+        credit_spread,
+        default_probability: normal_cdf(-d2c),
         distance_to_default: d2,
     };
     if fin(result.credit_spread)

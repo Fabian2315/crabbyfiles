@@ -113,6 +113,26 @@ fn finite_vec(v: &[f64]) -> bool {
     v.iter().all(|x| x.is_finite() && x.abs() <= MAX_ENTRY)
 }
 
+/// Finite entries without the magnitude cap, for GMM
+/// prediction: a 1e200 covariance has an ordinary log
+/// density, and the scaled quadratic form handles it.
+fn finite_vec_unbounded(v: &[f64]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
+
+fn matrix_shape_unbounded(m: &[Vec<f64>]) -> Option<(usize, usize)> {
+    let cols = m.first()?.len();
+    if cols == 0 {
+        return None;
+    }
+    for row in m {
+        if row.len() != cols || !finite_vec_unbounded(row) {
+            return None;
+        }
+    }
+    Some((m.len(), cols))
+}
+
 /// Shape `(rows, cols)` of a rectangular finite matrix with
 /// at least one row and column, else `None`.
 fn matrix_shape(m: &[Vec<f64>]) -> Option<(usize, usize)> {
@@ -235,7 +255,11 @@ fn is_symmetric(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-9 * scale.max(1.0);
+    // Purely relative: an absolute floor of 1e-9 waved
+    // through a covariance asymmetric by 9e10x its own
+    // diagonal at 1e-20 scale (symmetrisation indefinite),
+    // and Cholesky then read only the lower triangle.
+    let tol = 1e-9 * scale;
     (0..n).all(|i| (0..n).all(|j| (m[i][j] - m[j][i]).abs() <= tol))
 }
 
@@ -245,7 +269,8 @@ fn is_symmetric(m: &[Vec<f64>]) -> bool {
 /// refuses: callers that accept semidefinite input use
 /// [`is_psd`] instead and never divide by such a pivot.
 fn cholesky(m: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, f64)> {
-    let (n, cols) = matrix_shape(m)?;
+    use crate::numeric::ScaledFloat;
+    let (n, cols) = matrix_shape_unbounded(m)?;
     if n != cols || !is_symmetric(m) {
         return None;
     }
@@ -253,24 +278,20 @@ fn cholesky(m: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, f64)> {
     let mut log_det = 0.0;
     for i in 0..n {
         for j in 0..=i {
-            let mut s = m[i][j];
+            // Scaled pivot sum: l_ik * l_jk overflowed for
+            // 1e308-scale covariances.
+            let mut s = ScaledFloat::from_f64(m[i][j]);
             for k in 0..j {
-                s -= l[i][k] * l[j][k];
-                if !s.is_finite() {
-                    return None;
-                }
+                s = s.sub(ScaledFloat::from_f64(l[i][k]).mul(ScaledFloat::from_f64(l[j][k])));
             }
             if i == j {
-                if !(s > 0.0) || !s.is_finite() {
+                if s.is_zero() || s.is_negative() {
                     return None;
                 }
-                l[i][j] = s.sqrt();
-                log_det += s.ln();
+                l[i][j] = s.sqrt().to_f64()?;
+                log_det += s.ln_abs();
             } else {
-                l[i][j] = s / l[j][j];
-                if !l[i][j].is_finite() {
-                    return None;
-                }
+                l[i][j] = s.div_f64(l[j][j]).to_f64()?;
             }
         }
     }
@@ -438,17 +459,42 @@ impl SplitMix64 {
     }
 }
 
-fn log_sum_exp(xs: &[f64]) -> Option<f64> {
-    let max = xs.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
-    if !max.is_finite() {
+/// Ordering for scaled floats (sign, then magnitude).
+fn scaled_cmp(
+    a: crate::numeric::ScaledFloat,
+    b: crate::numeric::ScaledFloat,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_negative(), b.is_negative()) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp_abs(b),
+        (true, true) => b.cmp_abs(a),
+    }
+}
+
+/// exp of a scaled log-difference, 0 when it underflows.
+fn scaled_exp_diff(d: crate::numeric::ScaledFloat) -> f64 {
+    match d.to_f64() {
+        Some(v) => v.exp(),
+        None => {
+            if d.is_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        }
+    }
+}
+
+fn log_sum_exp_scaled(xs: &[crate::numeric::ScaledFloat]) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    let max = xs.iter().copied().max_by(|a, b| scaled_cmp(*a, *b))?;
+    let s: f64 = xs.iter().map(|x| scaled_exp_diff(x.sub(max))).sum();
+    if !(s > 0.0) || !s.is_finite() {
         return None;
     }
-    let mut s = 0.0;
-    for &x in xs {
-        s += (x - max).exp();
-    }
-    let out = max + s.ln();
-    out.is_finite().then_some(out)
+    Some(max.add(ScaledFloat::from_f64(s.ln())))
 }
 
 // ----------------------------------------------------------------
@@ -1206,8 +1252,8 @@ impl GmmModel {
         }
         for c in 0..k {
             if self.means[c].len() != dim
-                || !finite_vec(&self.means[c])
-                || matrix_shape(&self.covariances[c])? != (dim, dim)
+                || !finite_vec_unbounded(&self.means[c])
+                || matrix_shape_unbounded(&self.covariances[c])? != (dim, dim)
             {
                 return None;
             }
@@ -1452,32 +1498,47 @@ pub fn kmeans(
 /// subnormal-scale covariances and far-away points finite
 /// where a density-space computation would underflow to a
 /// spurious zero responsibility for every component.
-fn component_log_pdf(mean: &[f64], cov: &[Vec<f64>], point: &[f64]) -> Option<f64> {
+fn component_log_pdf(
+    mean: &[f64],
+    cov: &[Vec<f64>],
+    point: &[f64],
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
     let dim = mean.len();
     let (l, log_det) = cholesky(cov)?;
-    // Forward-solve L y = (x − μ); quadratic form is ‖y‖².
-    let mut y = vec![0.0; dim];
+    // Forward-solve L y = (x - mu) in scaled arithmetic;
+    // quadratic form is ||y||^2. In f64 the quad overflowed
+    // (y = 1e160 for a 1e-320 covariance) and poisoned the
+    // whole mixture, although that component's contribution
+    // is exactly 0 and the posterior is ordinary.
+    let mut y: Vec<ScaledFloat> = Vec::with_capacity(dim);
     for i in 0..dim {
-        let mut s = point[i] - mean[i];
+        let mut s = ScaledFloat::from_f64(point[i]).sub(ScaledFloat::from_f64(mean[i]));
         for k in 0..i {
-            s -= l[i][k] * y[k];
+            s = s.sub(ScaledFloat::from_f64(l[i][k]).mul(y[k]));
         }
-        y[i] = s / l[i][i];
-        if !y[i].is_finite() {
-            return None;
-        }
+        y.push(s.div_f64(l[i][i]));
     }
-    let quad: f64 = y.iter().map(|v| v * v).sum();
-    let out = -0.5 * (dim as f64 * std::f64::consts::TAU.ln() + log_det + quad);
-    out.is_finite().then_some(out)
+    let quad = y
+        .iter()
+        .fold(ScaledFloat::zero(), |acc, v| acc.add(v.mul(*v)));
+    Some(
+        ScaledFloat::from_f64(dim as f64 * std::f64::consts::TAU.ln() + log_det)
+            .add(quad)
+            .mul_f64(-0.5),
+    )
 }
 
-fn weighted_log_pdfs(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
+fn weighted_log_pdfs(model: &GmmModel, point: &[f64]) -> Option<Vec<crate::numeric::ScaledFloat>> {
+    use crate::numeric::ScaledFloat;
     let mut out = Vec::with_capacity(model.weights.len());
     for c in 0..model.weights.len() {
         out.push(
-            model.weights[c].ln()
-                + component_log_pdf(&model.means[c], &model.covariances[c], point)?,
+            ScaledFloat::from_f64(model.weights[c].ln()).add(component_log_pdf(
+                &model.means[c],
+                &model.covariances[c],
+                point,
+            )?),
         );
     }
     Some(out)
@@ -1487,32 +1548,32 @@ fn weighted_log_pdfs(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
 /// model.
 pub fn gmm_log_pdf(model: &GmmModel, point: &[f64]) -> Option<f64> {
     let (_, dim) = model.validate()?;
-    if point.len() != dim || !finite_vec(point) {
+    if point.len() != dim || !finite_vec_unbounded(point) {
         return None;
     }
-    log_sum_exp(&weighted_log_pdfs(model, point)?)
+    // None when the log density itself is past f64 range
+    // (e.g. every component ~-5e319); the posterior below
+    // still answers from the scaled differences.
+    log_sum_exp_scaled(&weighted_log_pdfs(model, point)?)?.to_f64()
 }
 
 /// Posterior component probabilities at a point; sums to 1.
 pub fn gmm_predict_proba(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
     let (_, dim) = model.validate()?;
-    if point.len() != dim || !finite_vec(point) {
+    if point.len() != dim || !finite_vec_unbounded(point) {
         return None;
     }
     let logs = weighted_log_pdfs(model, point)?;
-    // Max-shifted normalisation: log_sum_exp rounded back
-    // to the max at -5e307 scale, reporting every
-    // probability as exp(0) = 1.
-    let m = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return None;
-    }
-    let s: f64 = logs.iter().map(|x| (x - m).exp()).sum();
+    // Max-shifted normalisation on scaled differences:
+    // identical far-away components have log pdfs ~-5e319
+    // (unrepresentable) but posterior exactly [0.5, 0.5].
+    let m = logs.iter().copied().max_by(|a, b| scaled_cmp(*a, *b))?;
+    let exps: Vec<f64> = logs.iter().map(|x| scaled_exp_diff(x.sub(m))).collect();
+    let s: f64 = exps.iter().sum();
     if !(s > 0.0) || !s.is_finite() {
         return None;
     }
-    let log_s = s.ln();
-    let out: Vec<f64> = logs.iter().map(|x| ((x - m) - log_s).exp()).collect();
+    let out: Vec<f64> = exps.iter().map(|e| e / s).collect();
     out.iter().all(|x| x.is_finite()).then_some(out)
 }
 
@@ -1658,13 +1719,13 @@ pub fn gaussian_mixture_em(
         let mut log_likelihood = 0.0;
         for i in 0..n {
             let logs = weighted_log_pdfs(&model, &data[i])?;
-            let total = log_sum_exp(&logs)?;
-            log_likelihood += total;
+            let total = log_sum_exp_scaled(&logs)?;
+            log_likelihood += total.to_f64()?;
             if !log_likelihood.is_finite() {
                 return None;
             }
             for c in 0..components {
-                responsibilities[i][c] = (logs[c] - total).exp();
+                responsibilities[i][c] = scaled_exp_diff(logs[c].sub(total));
             }
         }
         let previous = history.last().copied();
@@ -1740,10 +1801,10 @@ pub fn gaussian_mixture_em(
         let mut total_ll = 0.0;
         for i in 0..n {
             let logs = weighted_log_pdfs(&model, &data[i])?;
-            let total = log_sum_exp(&logs)?;
-            total_ll += total;
+            let total = log_sum_exp_scaled(&logs)?;
+            total_ll += total.to_f64()?;
             for c in 0..components {
-                responsibilities[i][c] = (logs[c] - total).exp();
+                responsibilities[i][c] = scaled_exp_diff(logs[c].sub(total));
             }
         }
         if !total_ll.is_finite() {

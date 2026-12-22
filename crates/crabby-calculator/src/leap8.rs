@@ -56,25 +56,6 @@ fn fin(v: f64) -> bool {
     v.is_finite()
 }
 
-/// Multiply by `2^e` in chunks, so exponents outside the
-/// range of a single `powi` factor (subnormal inputs) still
-/// scale exactly instead of through an infinite/zero factor.
-fn scale_pow2(v: f64, e: i32) -> f64 {
-    let mut v = v;
-    let mut e = e;
-    while e > 0 {
-        let step = e.min(512);
-        v *= 2f64.powi(step);
-        e -= step;
-    }
-    while e < 0 {
-        let step = (-e).min(512);
-        v /= 2f64.powi(step);
-        e += step;
-    }
-    v
-}
-
 // ---------- Option pricing ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -968,42 +949,26 @@ pub fn convex_hull(points: &[Point]) -> Option<Vec<Point>> {
     if pts.len() < 3 {
         return Some(pts);
     }
-    // Orientation sign, computed on power-of-two-scaled
-    // differences: the raw cross product underflowed to 0
-    // for a 1e-200 triangle (vertex popped as collinear) and
-    // overflowed at 1e200. Scaling by a power of two is
-    // exact, so ordinary collinearity decisions are unchanged.
-    let cross = |a: Point, b: Point, p: Point| -> f64 {
-        let u = b.sub(a);
-        let v = p.sub(a);
-        if fin(u.x) && fin(u.y) && fin(v.x) && fin(v.y) {
-            let m = u.x.abs().max(u.y.abs()).max(v.x.abs()).max(v.y.abs());
-            if m == 0.0 {
-                return 0.0;
-            }
-            let e = m.log2().floor() as i32;
-            let us = Point {
-                x: scale_pow2(u.x, -e),
-                y: scale_pow2(u.y, -e),
-            };
-            let vs = Point {
-                x: scale_pow2(v.x, -e),
-                y: scale_pow2(v.y, -e),
-            };
-            us.cross(vs)
+    // Orientation sign in scaled arithmetic: the raw cross
+    // product underflowed to 0 for a 1e-200 triangle (vertex
+    // popped as collinear), overflowed at 1e200, and scaling
+    // the points themselves (the old opposite-extreme
+    // fallback) flushed a 1e-308 apex height next to
+    // +-1e308 base points. ScaledFloat differences/products
+    // keep every component at its own exponent, so only the
+    // sign is ever materialised.
+    let cross = |a: Point, b: Point, p: Point| -> i8 {
+        use crate::numeric::ScaledFloat;
+        let diff = |u: f64, v: f64| ScaledFloat::from_f64(u).sub(ScaledFloat::from_f64(v));
+        let (ux, uy) = (diff(b.x, a.x), diff(b.y, a.y));
+        let (vx, vy) = (diff(p.x, a.x), diff(p.y, a.y));
+        let c = ux.mul(vy).sub(uy.mul(vx));
+        if c.is_zero() {
+            0
+        } else if c.is_negative() {
+            -1
         } else {
-            // A difference overflowed (opposite-extreme
-            // coordinates): scale the points themselves first.
-            let m = [a, b, p]
-                .iter()
-                .fold(0.0f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
-            let e = m.log2().floor() as i32;
-            let scaled = |q: Point| Point {
-                x: scale_pow2(q.x, -e),
-                y: scale_pow2(q.y, -e),
-            };
-            let (a, b, p) = (scaled(a), scaled(b), scaled(p));
-            b.sub(a).cross(p.sub(a))
+            1
         }
     };
     let mut lower: Vec<Point> = Vec::new();
@@ -1011,7 +976,7 @@ pub fn convex_hull(points: &[Point]) -> Option<Vec<Point>> {
         while lower.len() >= 2 {
             let a = lower[lower.len() - 2];
             let b = lower[lower.len() - 1];
-            if cross(a, b, p) <= 0.0 {
+            if cross(a, b, p) <= 0 {
                 lower.pop();
             } else {
                 break;
@@ -1024,7 +989,7 @@ pub fn convex_hull(points: &[Point]) -> Option<Vec<Point>> {
         while upper.len() >= 2 {
             let a = upper[upper.len() - 2];
             let b = upper[upper.len() - 1];
-            if cross(a, b, p) <= 0.0 {
+            if cross(a, b, p) <= 0 {
                 upper.pop();
             } else {
                 break;
