@@ -2468,7 +2468,7 @@ impl Agent {
                     });
                 }
                 let parsed = parse_query(query);
-                if !parsed.content_phrases().is_empty() && !self.policy.allow_content_search {
+                if parsed.has_content_terms() && !self.policy.allow_content_search {
                     return Err(AgentError::PermissionDenied {
                         reason: "content search is not granted".to_string(),
                     });
@@ -5070,6 +5070,7 @@ impl Agent {
     ) -> AgentResult<AgentResponse> {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let negated_phrases = query.negated_content_phrases();
         let mut entries = Vec::new();
         let mut visited = 0usize;
         let mut truncated = false;
@@ -5144,18 +5145,36 @@ impl Agent {
                         .unwrap_or(0),
                     extension: path
                         .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .map(|e| e.to_string_lossy().to_lowercase())
                         .unwrap_or_default(),
                 };
                 if !query.matches(&index_entry) {
                     continue;
                 }
-                if !phrases.is_empty()
-                    && (is_real_dir
-                        || !read_text_file(&path, MAX_CONTENT_BYTES)
-                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
-                {
-                    continue;
+                if !phrases.is_empty() || !negated_phrases.is_empty() {
+                    // Folders fail positive content, pass negated.
+                    if is_real_dir {
+                        if !phrases.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        let text = read_text_file(&path, MAX_CONTENT_BYTES);
+                        if !phrases.is_empty()
+                            && !text
+                                .as_deref()
+                                .is_some_and(|t| text_matches_phrases(t, &phrases))
+                        {
+                            continue;
+                        }
+                        if let Some(t) = text.as_deref() {
+                            if negated_phrases
+                                .iter()
+                                .any(|phrase| text_matches_phrases(t, &[phrase]))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if entries.len() >= limit {
                     truncated = true;
