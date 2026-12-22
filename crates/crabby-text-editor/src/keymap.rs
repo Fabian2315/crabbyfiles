@@ -1819,6 +1819,9 @@ pub struct BindingReport {
     /// same profile+mode: the shorter one can only fire
     /// after a timeout, so the longer is shadowed.
     pub prefix_shadowed: Vec<(String, String)>,
+    /// Input exceeded [`MAX_BINDINGS`]; only the first
+    /// [`MAX_BINDINGS`] rows were analysed.
+    pub truncated: bool,
 }
 
 impl BindingReport {
@@ -1909,10 +1912,19 @@ pub fn parse_bindings(text: &str) -> Result<Vec<Binding>, String> {
 
 /// Find duplicate and prefix-shadowed bindings within each
 /// profile+mode group. O(n²) over at most [`MAX_BINDINGS`]
-/// rows — bounded by construction.
+/// rows: the cap is enforced here, not just in
+/// `parse_bindings`, since `Binding` fields are public and a
+/// forged slice otherwise makes the pair loop (and its
+/// formatted report) quadratic-unbounded. Over-cap input
+/// analyses the first [`MAX_BINDINGS`] rows and says so via
+/// [`BindingReport::truncated`].
 pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
+    let truncated = bindings.len() > MAX_BINDINGS;
+    let total = bindings.len();
+    let bindings = &bindings[..bindings.len().min(MAX_BINDINGS)];
     let mut report = BindingReport {
-        total: bindings.len(),
+        total,
+        truncated,
         ..BindingReport::default()
     };
     for (i, a) in bindings.iter().enumerate() {
@@ -2356,5 +2368,21 @@ default global Ctrl+Shift+P = command-palette
         let plan = plan_vim("3dw", VimMode::Normal).unwrap();
         assert_eq!(plan.actions[0].describe(), "delete word-forward ×3");
         assert_eq!(plan.actions[0].name(), "operate");
+    }
+    #[test]
+    fn proof7_analyze_bindings_over_cap_truncated() {
+        let seq = parse_sequence("g").unwrap();
+        let bindings: Vec<Binding> = (0..5_000)
+            .map(|i| Binding {
+                profile: KeymapProfile::Vim,
+                mode: "normal".into(),
+                sequence: seq.clone(),
+                command: format!("cmd{i}"),
+            })
+            .collect();
+        let report = analyze_bindings(&bindings);
+        assert!(report.truncated);
+        assert_eq!(report.total, 5_000);
+        assert!(report.duplicates.len() <= MAX_BINDINGS * MAX_BINDINGS);
     }
 }

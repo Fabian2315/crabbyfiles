@@ -163,15 +163,17 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        let actual = actual.max(Slider::Brightness.floor());
-        if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
-            entries.push(DriftKind::Brightness {
-                model: state.brightness,
-                actual,
-            });
+        // Clamp both sides: an out-of-range probe value adopted
+        // as-is would drift forever against the clamped model.
+        let actual = actual.clamp(Slider::Brightness.floor(), 100);
+        let model = state.slider(Slider::Brightness);
+        if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
+            entries.push(DriftKind::Brightness { model, actual });
         }
     }
-    if let Some(minute) = minute_of_day {
+    // An out-of-range minute is a broken clock reading, not
+    // a time to wrap into the day and flip schedules on.
+    if let Some(minute) = minute_of_day.filter(|m| *m < 24 * 60) {
         if let Some(sched) = &state.night_schedule.filter(|s| !s.is_empty()) {
             let should_be = sched.is_active(minute);
             if state.night_light != should_be {
@@ -193,7 +195,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
     }
     // Battery guard: advice, never a change.
     if let Some(b) = &probe.battery {
-        if b.percent <= LOW_BATTERY_PCT
+        if b.percent.min(100) <= LOW_BATTERY_PCT
             && !b.plugged
             && state.power_profile == PowerProfile::Performance
         {
@@ -424,5 +426,95 @@ mod tests {
             .entries
             .iter()
             .any(|e| matches!(e, DriftKind::Suggestion { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    use crate::model::DaySchedule;
+    #[test]
+    fn invalid_minute_of_day_never_flips_schedules() {
+        let mut state = QuickState::default();
+        state.night_schedule = Some(DaySchedule {
+            start_min: 0,
+            end_min: 60,
+        });
+        state.night_light = false;
+        let probe = Probe::default();
+        // 1440 would wrap to 00:00 (active) if taken modulo.
+        let report = detect_drift(&state, &probe, Some(24 * 60));
+        assert!(!report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
+        let report = detect_drift(&state, &probe, Some(30));
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_enforce_model_changes_are_plannable() {
+        let mut state = QuickState::default(); // airplane off, brightness 70
+        let p = Probe {
+            rfkill_blocked: Some(true),
+            brightness_pct: Some(30),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::EnforceModel);
+        assert_eq!(out.changes_to_confirm.len(), 2);
+        // The contract is "plan + confirm these": every returned
+        // change must actually produce a plan, even though it
+        // equals the model value (hardware is what differs).
+        for change in &out.changes_to_confirm {
+            assert!(
+                state.plan_forced(change.clone()).is_some(),
+                "{change:?} unplannable"
+            );
+        }
+    }
+    #[test]
+    fn proof7_forged_brightness_over_100_does_not_drift_forever() {
+        let mut state = QuickState::default();
+        let p = Probe {
+            brightness_pct: Some(255),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert_eq!(state.brightness, 100);
+        let out2 = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert!(
+            out2.report.in_sync(),
+            "perpetual drift: {:?}",
+            out2.report.entries
+        );
+        assert!(!out2.model_updated);
+        let _ = out;
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_out_of_range_probe_brightness_converges() {
+        let mut state = QuickState::default();
+        let probe = Probe {
+            brightness_pct: Some(200),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(out.model_updated);
+        assert_eq!(state.brightness, 100);
+        assert!(
+            detect_drift(&state, &probe, None).in_sync(),
+            "adopted state must converge, not drift forever"
+        );
     }
 }

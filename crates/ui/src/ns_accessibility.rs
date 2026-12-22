@@ -106,30 +106,54 @@ pub fn element_data(node: &A11yNode, parent_origin: (f32, f32)) -> NsElementData
         Role::ToggleButton | Role::CheckBox | Role::RadioButton | Role::Tab => {
             NsValue::Bool(node.state.checked || node.state.selected)
         }
-        Role::TextField => NsValue::Text(node.value.clone().unwrap_or_default()),
+        Role::TextField => NsValue::Text(crate::accessibility::clean_display_text(
+            node.value.as_deref().unwrap_or_default(),
+            true,
+        )),
         Role::ProgressBar | Role::ScrollBar => node
             .range
             .map(|r| NsValue::Number(r.clamped_value()))
             .unwrap_or(NsValue::None),
         Role::ListItem | Role::TreeItem | Role::MenuItem => node
             .value
-            .clone()
-            .map(NsValue::Text)
+            .as_deref()
+            .map(|v| NsValue::Text(crate::accessibility::clean_display_text(v, true)))
             .unwrap_or(NsValue::None),
         _ => NsValue::None,
     };
     NsElementData {
         role: ns_role(node.role),
         subrole: ns_subrole(node.role),
-        label: node.name.clone(),
+        label: crate::accessibility::clean_display_text(&node.name, false),
         value,
-        identifier: node.action_id.clone(),
-        frame_in_parent: (
-            (node.bounds.x() - parent_origin.0) as f64,
-            (node.bounds.y() - parent_origin.1) as f64,
-            node.bounds.width() as f64,
-            node.bounds.height() as f64,
-        ),
+        identifier: node
+            .action_id
+            .as_deref()
+            .filter(|id| crate::accessibility::valid_action_id(id))
+            .map(str::to_string),
+        frame_in_parent: {
+            fn coord(v: f32, origin: f32) -> f64 {
+                let v = v - origin;
+                if v.is_finite() {
+                    v as f64
+                } else {
+                    0.0
+                }
+            }
+            fn size(v: f32) -> f64 {
+                if v.is_finite() {
+                    (v as f64).max(0.0)
+                } else {
+                    0.0
+                }
+            }
+            (
+                coord(node.bounds.x(), parent_origin.0),
+                coord(node.bounds.y(), parent_origin.1),
+                size(node.bounds.width()),
+                size(node.bounds.height()),
+            )
+        },
         enabled: !node.state.disabled,
         focused: node.state.focused,
         selected: node.state.selected,
@@ -757,5 +781,21 @@ mod tests {
         shared.set(A11yNode::new(1, Role::Window, "W", Rect::ZERO));
         bridge.update();
         bridge.update(); // unchanged generation: no-op
+    }
+
+    #[test]
+    fn proof43_element_data_sanitizes_frame_and_label() {
+        let node = A11yNode::new(
+            1,
+            Role::Button,
+            "Safe\u{202e}evil",
+            foundation::Rect::new(f32::INFINITY, f32::NAN, -5.0, 10.0),
+        )
+        .action_id("nav\u{200b}.open");
+        let data = element_data(&node, (f32::NAN, 0.0));
+        assert_eq!(data.label, "Safeevil");
+        assert_eq!(data.identifier, None);
+        assert_eq!(data.frame_in_parent, (0.0, 0.0, 0.0, 10.0));
+        assert!(!data.pressable);
     }
 }

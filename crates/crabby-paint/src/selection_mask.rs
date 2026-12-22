@@ -107,9 +107,18 @@ impl SelectionMask {
     /// pixel (including a hostile canvas whose buffer length
     /// disagrees with its dimensions).
     pub fn matches(&self, canvas: &Canvas) -> bool {
+        // Both buffers must actually hold width*height
+        // entries: a forged 8192x8192 pair with 1 entry
+        // each "matched" and extract_masked allocated a
+        // full canvas from it (proof round 7).
         self.width == canvas.width
             && self.height == canvas.height
-            && self.coverage.len() == canvas.pixels.len()
+            && self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 == self.width as u64 * self.height as u64
+            && canvas.pixels.len() == self.coverage.len()
     }
 
     /// Coverage at a point; 0 outside the mask.
@@ -129,34 +138,58 @@ impl SelectionMask {
     }
 
     /// Number of pixels at least half selected.
+    /// Coverage inside the mask rectangle; a hand-built
+    /// buffer longer than `width * height` has its junk tail
+    /// ignored by every count/area/emptiness report.
+    fn bounded_coverage(&self) -> &[u8] {
+        let area = (self.width as u64).saturating_mul(self.height as u64);
+        let n = (self.coverage.len() as u64).min(area) as usize;
+        &self.coverage[..n]
+    }
+
     pub fn selected_count(&self) -> u64 {
-        self.coverage.iter().filter(|&&c| c >= 128).count() as u64
+        self.bounded_coverage()
+            .iter()
+            .filter(|&&c| c >= 128)
+            .count() as u64
     }
 
     /// Sum of coverage / 255: the effective selected area,
     /// counting feathered edges fractionally.
     pub fn effective_area(&self) -> f64 {
-        self.coverage.iter().map(|&c| c as f64).sum::<f64>() / 255.0
+        self.bounded_coverage()
+            .iter()
+            .map(|&c| c as f64)
+            .sum::<f64>()
+            / 255.0
     }
 
     pub fn is_empty(&self) -> bool {
-        self.coverage.iter().all(|&c| c == 0)
+        self.bounded_coverage().iter().all(|&c| c == 0)
     }
 
     /// Bounding box of pixels with any coverage, or `None`
     /// when nothing is selected. This is the rectangle a
     /// rectangular-selection consumer (crop, copy) can use.
     pub fn bounds(&self) -> Option<Selection> {
+        // Iterate the coverage actually present, deriving
+        // coordinates from the index: declared dimensions
+        // alone drove billions of iterations on a forged
+        // empty mask (and width as i32 goes negative past
+        // i32::MAX).
+        if self.width == 0 || self.width > MAX_CANVAS_DIM || self.height > MAX_CANVAS_DIM {
+            return None;
+        }
         let (mut x0, mut y0) = (i32::MAX, i32::MAX);
         let (mut x1, mut y1) = (i32::MIN, i32::MIN);
-        for y in 0..self.height as i32 {
-            for x in 0..self.width as i32 {
-                if self.coverage_at(x, y) > 0 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
+        for (i, &cov) in self.bounded_coverage().iter().enumerate() {
+            if cov > 0 {
+                let x = (i as u64 % self.width as u64) as i32;
+                let y = (i as u64 / self.width as u64) as i32;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
             }
         }
         if x1 < x0 {
@@ -261,8 +294,13 @@ impl SelectionMask {
             crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             for pair in crossings.chunks_exact(2) {
                 // Pixel centres strictly between the pair.
-                let start = ((pair[0] - 0.5).floor() as i32 + 1).max(x_lo);
-                let end = ((pair[1] - 0.5).ceil() as i32 - 1).min(x_hi);
+                // Clamp in f64 first: crossings can lie far
+                // outside i32 range for extreme vertices, and
+                // `as i32 + 1` overflowed there.
+                let start =
+                    ((pair[0] - 0.5).floor() + 1.0).clamp(x_lo as f64, x_hi as f64 + 1.0) as i32;
+                let end =
+                    ((pair[1] - 0.5).ceil() - 1.0).clamp(x_lo as f64 - 1.0, x_hi as f64) as i32;
                 for x in start..=end {
                     let idx = (y as u32 * mask.width + x as u32) as usize;
                     mask.coverage[idx] = 255;
@@ -288,7 +326,12 @@ impl SelectionMask {
         let Some(seed) = canvas.get(x, y) else {
             return mask;
         };
+        // Alpha-0 stored RGB is invisible: canonicalise both
+        // sides so transparent pixels match each other.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -546,10 +589,15 @@ impl Canvas {
     /// replacement identical to a matched pixel still counts
     /// as matched only when it actually differs.
     pub fn replace_color_global(&mut self, target: u32, replacement: u32, tolerance: u8) -> usize {
+        // Alpha-0 stored RGB is invisible on both sides, and a
+        // transparent replacement writes canonical transparent.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let (target, replacement) = (canon(target), canon(replacement));
         let mut changed = 0;
         for px in &mut self.pixels {
+            let cur = canon(*px);
             let close = [24u32, 16, 8, 0].iter().all(|shift| {
-                let a = ((*px >> shift) & 0xff) as i32;
+                let a = ((cur >> shift) & 0xff) as i32;
                 let b = ((target >> shift) & 0xff) as i32;
                 (a - b).abs() <= tolerance as i32
             });
@@ -568,6 +616,12 @@ impl Canvas {
     /// of one stray pixel. `None` when the point is outside
     /// the canvas or the neighbourhood is fully transparent.
     pub fn sample_average(&self, x: i32, y: i32, radius: u32) -> Option<u32> {
+        // Pub fields: a truncated pixel buffer made the
+        // neighbourhood index panic even though get(x, y)
+        // succeeded (proof round 7).
+        if !self.is_consistent() {
+            return None;
+        }
         self.get(x, y)?;
         let radius = radius.min(32) as i32;
         let (w, h) = (self.width as i32, self.height as i32);

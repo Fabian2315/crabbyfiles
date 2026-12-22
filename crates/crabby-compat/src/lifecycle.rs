@@ -25,7 +25,7 @@
 //! gate the *plans* in [`crate::prefix`] and [`crate::launch`].
 
 use crate::prefix::{inspect_prefix, PrefixHealth, PrefixInspection, PrefixRegistry};
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc_strict};
 
 /// Where a managed prefix is in its life, as recorded by Crabby.
 /// Distinct from [`PrefixHealth`], which is what one inspection of
@@ -402,9 +402,13 @@ impl LifecycleLedger {
             }
             let f: Vec<&str> = line.split('\t').collect();
             let parsed = match f.as_slice() {
-                ["L", id, state, at] => match (LifecycleState::parse(state), at.parse::<i64>()) {
-                    (Some(state), Ok(updated_unix)) => Some(PrefixLifecycle {
-                        prefix_id: unesc(id),
+                ["L", id, state, at] => match (
+                    unesc_strict(id),
+                    LifecycleState::parse(state),
+                    at.parse::<i64>(),
+                ) {
+                    (Some(prefix_id), Some(state), Ok(updated_unix)) => Some(PrefixLifecycle {
+                        prefix_id,
                         state,
                         updated_unix,
                     }),
@@ -630,6 +634,8 @@ mod tests {
         std::fs::write(pfx.join("system.reg"), "WINE REGISTRY\n").unwrap();
         std::fs::write(pfx.join("user.reg"), "WINE REGISTRY\n").unwrap();
         std::fs::create_dir_all(pfx.join("dosdevices")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../drive_c", pfx.join("dosdevices/c:")).unwrap();
         let mut registry = PrefixRegistry::new();
         registry
             .add(ManagedPrefix {
@@ -712,5 +718,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof31_unknown_escape_skips_not_rewrites_prefix_id() {
+        let (ledger, skipped) =
+            LifecycleLedger::parse("L\tpfx\\q1\tready\t7\nL\tpfx-1\tready\t7\n");
+        assert_eq!(skipped, 1);
+        assert!(ledger.get("pfxq1").is_none());
+        assert!(ledger.get("pfx-1").is_some());
     }
 }

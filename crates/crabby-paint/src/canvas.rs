@@ -1013,12 +1013,24 @@ impl Canvas {
 
     pub fn invert(&mut self) {
         for px in &mut self.pixels {
-            *px = (*px & 0xff00_0000) | (!*px & 0x00ff_ffff);
+            // Fully transparent pixels stay canonical
+            // transparent black: stored RGB is invisible and
+            // must not be inverted into a visible-looking
+            // stored colour (proof round 5).
+            *px = if *px >> 24 == 0 {
+                0
+            } else {
+                (*px & 0xff00_0000) | (!*px & 0x00ff_ffff)
+            };
         }
     }
 
     pub fn grayscale(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1621,6 +1633,10 @@ impl Canvas {
         let brightness = brightness.clamp(-1.0, 1.0);
         let contrast = contrast.clamp(0.0, 3.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1638,6 +1654,10 @@ impl Canvas {
         }
         let scale = scale.clamp(0.0, 4.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1651,6 +1671,10 @@ impl Canvas {
 
     pub fn sepia(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1713,6 +1737,10 @@ impl Canvas {
         }
         let (black, white) = sanitize_levels(black, white);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1732,6 +1760,10 @@ impl Canvas {
         }
         let inv = 1.0 / sanitize_gamma(gamma);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1748,6 +1780,10 @@ impl Canvas {
         let levels = sanitize_posterize_levels(levels);
         let step = 255.0 / (levels - 1) as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32;
@@ -1762,6 +1798,10 @@ impl Canvas {
     pub fn threshold(&mut self, level: u32) {
         let level = level.min(255) as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -4088,11 +4128,20 @@ mod tests {
                 assert_eq!(before >> 24, after >> 24, "alpha changed");
             }
         }
-        // Invert is an involution; grayscale is idempotent.
+        // Invert is an involution on visible pixels; fully
+        // transparent pixels canonicalise to transparent
+        // black on the first pass (proof round 5), so the
+        // round trip lands on the canonicalised base.
+        // Grayscale is idempotent.
         let mut c = base.clone();
         c.invert();
         c.invert();
-        assert_eq!(c.pixels, base.pixels);
+        let canonical: Vec<u32> = base
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect();
+        assert_eq!(c.pixels, canonical);
         let mut c = base.clone();
         c.grayscale();
         let once = c.pixels.clone();

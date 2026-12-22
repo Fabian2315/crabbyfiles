@@ -1976,7 +1976,7 @@ impl AgentApi {
             true,
             "content was disclosed to the caller; nothing changed",
         );
-        Ok(serialize_bundle(&bundle))
+        serialize_bundle(&bundle)
     }
 
     /// Validate a transformation recipe spec without running
@@ -5263,17 +5263,20 @@ mod proof_tests {
         // and Semver carried the range text itself, so a
         // "content-free" summary leaked entry content into
         // logs/CLI output.
+        // (Not a stated credential: `hunter2x is the
+        // passphrase …` is sensitive by detection now, so
+        // the content-free check uses plain repeated prose.)
         let e = entry(
             1,
-            "hunter2x is the passphrase hunter2x is the passphrase",
+            "correct horse battery staple correct horse battery staple",
             false,
         );
         let lines = inventory_entry_summary(&e, InventoryKind::Ngram).unwrap();
         assert!(
-            lines.iter().all(|l| !l.contains("hunter2x")),
+            lines.iter().all(|l| !l.contains("correct")),
             "ngram summary leaked content: {lines:?}"
         );
-        assert!(lines.iter().all(|l| !l.contains("passphrase")));
+        assert!(lines.iter().all(|l| !l.contains("battery")));
         let e = entry(2, "^1.2.3 || ~2.0.0", false);
         let lines = inventory_entry_summary(&e, InventoryKind::Semver).unwrap();
         assert!(

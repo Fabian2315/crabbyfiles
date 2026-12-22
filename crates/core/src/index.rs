@@ -817,7 +817,85 @@ pub struct FileIndex {
     truncated: bool,
 }
 
+/// Path-free management snapshot of a [`FileIndex`]: everything
+/// the index/cache dialog and the agent `files.index_status`
+/// verb report, without exposing root paths to callers that
+/// only need counts. `roots` is carried for the local UI,
+/// which already knows them; agent reporting uses `root_count`
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStatus {
+    pub roots: Vec<PathBuf>,
+    /// Number of roots covered. Kept separate from `roots` so
+    /// path-free reporting (agent verb) can strip the paths and
+    /// still report the count.
+    pub root_count: usize,
+    pub entries: usize,
+    pub files: usize,
+    pub folders: usize,
+    pub symlinks: usize,
+    pub hidden: usize,
+    pub total_bytes: u64,
+    pub content_docs: usize,
+    pub content_terms: usize,
+    pub built_unix: i64,
+    pub truncated: bool,
+    pub estimated_memory_bytes: usize,
+}
+
+impl IndexStatus {
+    pub fn root_count(&self) -> usize {
+        self.root_count
+    }
+    /// Age of the stored crawl in seconds at `now_unix`
+    /// (never negative: a clock step backwards reads as fresh).
+    pub fn age_secs(&self, now_unix: i64) -> i64 {
+        (now_unix - self.built_unix).max(0)
+    }
+    /// True when the crawl is older than the app's daily
+    /// full-refresh threshold.
+    pub fn is_stale(&self, now_unix: i64) -> bool {
+        self.age_secs(now_unix) > 86_400
+    }
+}
+
 impl FileIndex {
+    /// Management snapshot (see [`IndexStatus`]).
+    pub fn status(&self) -> IndexStatus {
+        let mut files = 0usize;
+        let mut folders = 0usize;
+        let mut symlinks = 0usize;
+        let mut hidden = 0usize;
+        for entry in &self.entries {
+            if entry.is_dir() {
+                folders += 1;
+            } else {
+                files += 1;
+            }
+            if entry.is_symlink() {
+                symlinks += 1;
+            }
+            if entry.is_hidden() {
+                hidden += 1;
+            }
+        }
+        IndexStatus {
+            root_count: self.roots.len(),
+            roots: self.roots.clone(),
+            entries: self.entries.len(),
+            files,
+            folders,
+            symlinks,
+            hidden,
+            total_bytes: self.total_bytes(),
+            content_docs: self.content_doc_count(),
+            content_terms: self.content_term_count(),
+            built_unix: self.built_unix,
+            truncated: self.truncated,
+            estimated_memory_bytes: self.estimated_memory_bytes(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -2839,5 +2917,23 @@ mod tests {
         assert_eq!(total, DEFAULT_MAX_CONTENT_DOCS - 1);
         assert_eq!(index.search("content:term0").len(), 1);
         assert!(index.search("content:term599").is_empty());
+    }
+
+    #[test]
+    fn status_snapshot_counts_and_staleness() {
+        let dir = sample();
+        let (index, stats) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let status = index.status();
+        assert_eq!(status.root_count(), 1);
+        assert_eq!(status.entries, stats.entries);
+        assert_eq!(status.files, stats.files);
+        assert_eq!(status.folders, stats.dirs);
+        assert_eq!(status.total_bytes, stats.total_bytes);
+        assert_eq!(status.hidden, 1);
+        assert!(!status.truncated);
+        assert!(status.estimated_memory_bytes > 0);
+        assert_eq!(status.age_secs(status.built_unix - 10), 0);
+        assert!(!status.is_stale(status.built_unix + 86_400));
+        assert!(status.is_stale(status.built_unix + 86_401));
     }
 }

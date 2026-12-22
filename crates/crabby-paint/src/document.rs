@@ -401,6 +401,12 @@ impl Adjustment {
     /// flattens to the same pixels the destructive button
     /// would have produced.
     pub fn apply_pixel(self, px: u32) -> u32 {
+        // Fully transparent stays canonical transparent
+        // black, matching the destructive Canvas ops
+        // (proof round 5).
+        if px >> 24 == 0 {
+            return 0;
+        }
         let alpha = px & 0xff00_0000;
         let (r, g, b) = (
             ((px >> 16) & 0xff) as f32,
@@ -999,8 +1005,8 @@ impl Layer {
             }
             let (rx, ry) = (obj.x - clipped.x as f32, obj.y - clipped.y as f32);
             let (orx, ory) = (
-                obj.raster_origin_x - clipped.x,
-                obj.raster_origin_y - clipped.y,
+                obj.raster_origin_x.saturating_sub(clipped.x),
+                obj.raster_origin_y.saturating_sub(clipped.y),
             );
             let (sw, sh) = (clipped.width as f32, clipped.height as f32);
             let (rw, rh) = (obj.raster.width as i32, obj.raster.height as i32);
@@ -1008,28 +1014,44 @@ impl Layer {
                 SelectionTransform::Move(dx, dy) => {
                     obj.x += dx as f32;
                     obj.y += dy as f32;
-                    obj.raster_origin_x += dx;
-                    obj.raster_origin_y += dy;
+                    obj.raster_origin_x = obj.raster_origin_x.saturating_add(dx);
+                    obj.raster_origin_y = obj.raster_origin_y.saturating_add(dy);
                 }
                 SelectionTransform::FlipHorizontal => {
                     obj.x = clipped.x as f32 + (sw - rx - obj.width);
-                    obj.raster_origin_x = clipped.x + (clipped.width as i32 - orx - rw);
+                    obj.raster_origin_x = clipped.x.saturating_add(
+                        (clipped.width as i32)
+                            .saturating_sub(orx)
+                            .saturating_sub(rw),
+                    );
                 }
                 SelectionTransform::FlipVertical => {
                     obj.y = clipped.y as f32 + (sh - ry - obj.height);
-                    obj.raster_origin_y = clipped.y + (clipped.height as i32 - ory - rh);
+                    obj.raster_origin_y = clipped.y.saturating_add(
+                        (clipped.height as i32)
+                            .saturating_sub(ory)
+                            .saturating_sub(rh),
+                    );
                 }
                 SelectionTransform::Rotate90Cw => {
                     obj.x = dest.x as f32 + (sh - ry - obj.height);
                     obj.y = dest.y as f32 + rx;
-                    obj.raster_origin_x = dest.x + (clipped.height as i32 - ory - rh);
-                    obj.raster_origin_y = dest.y + orx;
+                    obj.raster_origin_x = dest.x.saturating_add(
+                        (clipped.height as i32)
+                            .saturating_sub(ory)
+                            .saturating_sub(rh),
+                    );
+                    obj.raster_origin_y = dest.y.saturating_add(orx);
                 }
                 SelectionTransform::Rotate90Ccw => {
                     obj.x = dest.x as f32 + ry;
                     obj.y = dest.y as f32 + (sw - rx - obj.width);
-                    obj.raster_origin_x = dest.x + ory;
-                    obj.raster_origin_y = dest.y + (clipped.width as i32 - orx - rw);
+                    obj.raster_origin_x = dest.x.saturating_add(ory);
+                    obj.raster_origin_y = dest.y.saturating_add(
+                        (clipped.width as i32)
+                            .saturating_sub(orx)
+                            .saturating_sub(rw),
+                    );
                 }
                 SelectionTransform::Rotate(degrees) => {
                     // The object's centre orbits the selection
@@ -1560,6 +1582,14 @@ impl SelectionHandle {
 
 pub const MAX_LAYERS: usize = 24;
 
+/// Total layer-pixel budget shared by every growth path
+/// (resize, resize_canvas, add/duplicate layer), matching
+/// the project format's save cap: a document that cannot
+/// be saved must not be buildable into an OOM either
+/// (proof round 7 — `resize`/`add_layer` used to bypass
+/// the budget `resize_canvas` enforced).
+pub const MAX_TOTAL_LAYER_PIXELS: u64 = 256_000_000;
+
 /// Retained text objects per layer, matching the project
 /// format's decode cap so a document built through the model
 /// always round-trips through save/reopen.
@@ -1655,10 +1685,35 @@ impl Document {
         true
     }
 
+    /// Would `layers` layers at the document size stay
+    /// within the total-pixel budget?
+    fn within_pixel_budget(&self, layers: usize, width: u32, height: u32) -> bool {
+        width as u64 * height as u64 * layers.max(1) as u64 <= MAX_TOTAL_LAYER_PIXELS
+    }
+
     pub fn active_layer(&self) -> &Layer {
+        // An empty layer list is only reachable through
+        // the pub fields; `layers.len() - 1` underflowed
+        // and panicked. Return a shared empty layer
+        // instead (the &mut accessor materialises a real
+        // one). Callers that must distinguish check
+        // `layers.is_empty()` first.
+        static EMPTY: std::sync::OnceLock<Layer> = std::sync::OnceLock::new();
+        if self.layers.is_empty() {
+            return EMPTY.get_or_init(|| Layer::new("", Canvas::new(1, 1, 0)));
+        }
         &self.layers[self.active.min(self.layers.len() - 1)]
     }
     pub fn active_layer_mut(&mut self) -> &mut Layer {
+        if self.layers.is_empty() {
+            // Materialise the background layer, as
+            // add_layer does for an empty document.
+            self.layers.push(Layer::new(
+                "Background",
+                Canvas::new(self.width, self.height, 0),
+            ));
+            self.active = 0;
+        }
         let i = self.active.min(self.layers.len() - 1);
         &mut self.layers[i]
     }
@@ -1672,7 +1727,9 @@ impl Document {
     /// Add a transparent layer above the active one and select it.
     /// Returns false at the layer cap.
     pub fn add_layer(&mut self) -> bool {
-        if self.layers.len() >= MAX_LAYERS {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+        {
             return false;
         }
         let n = self.layers.len() + 1;
@@ -1697,7 +1754,9 @@ impl Document {
     /// and can be hidden, masked, reordered or deleted without
     /// touching the layers below. False at the layer cap.
     pub fn add_adjustment_layer(&mut self, adjustment: Adjustment) -> bool {
-        if self.layers.len() >= MAX_LAYERS {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+        {
             return false;
         }
         let layer = Layer::adjustment_layer(self.width, self.height, adjustment);
@@ -1733,7 +1792,10 @@ impl Document {
     }
 
     pub fn duplicate_active(&mut self) -> bool {
-        if self.layers.len() >= MAX_LAYERS || !self.normalize_active() {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+            || !self.normalize_active()
+        {
             return false;
         }
         let mut copy = self.active_layer().clone();
@@ -2127,6 +2189,12 @@ impl Document {
         // allocation size and desynced every layer).
         let width = width.clamp(1, 8192);
         let height = height.clamp(1, 8192);
+        // Same total-pixel budget resize_canvas enforces:
+        // past it, resizing is a no-op rather than a
+        // multi-gigabyte allocation (proof round 7).
+        if !self.within_pixel_budget(self.layers.len(), width, height) {
+            return;
+        }
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let fill = if i == 0 { background } else { 0 };
             if layer.has_mask() {
@@ -2153,8 +2221,9 @@ impl Document {
         for layer in &mut self.layers {
             for obj in &mut layer.text_objects {
                 obj.x = w - obj.x - obj.width;
-                obj.raster_origin_x =
-                    self.width as i32 - obj.raster_origin_x - obj.raster.width as i32;
+                obj.raster_origin_x = (self.width as i32)
+                    .saturating_sub(obj.raster_origin_x)
+                    .saturating_sub(obj.raster.width as i32);
             }
             layer.canvas.flip_horizontal();
             if layer.has_mask() {
@@ -2170,8 +2239,9 @@ impl Document {
         for layer in &mut self.layers {
             for obj in &mut layer.text_objects {
                 obj.y = h - obj.y - obj.height;
-                obj.raster_origin_y =
-                    self.height as i32 - obj.raster_origin_y - obj.raster.height as i32;
+                obj.raster_origin_y = (self.height as i32)
+                    .saturating_sub(obj.raster_origin_y)
+                    .saturating_sub(obj.raster.height as i32);
             }
             layer.canvas.flip_vertical();
             if layer.has_mask() {
@@ -2192,7 +2262,9 @@ impl Document {
                 obj.x = old_h as f32 - y - obj.height;
                 obj.y = x;
                 let (ox, oy) = (obj.raster_origin_x, obj.raster_origin_y);
-                obj.raster_origin_x = old_h as i32 - oy - obj.raster.height as i32;
+                obj.raster_origin_x = (old_h as i32)
+                    .saturating_sub(oy)
+                    .saturating_sub(obj.raster.height as i32);
                 obj.raster_origin_y = ox;
             }
             if layer.has_mask() {
@@ -2247,8 +2319,8 @@ impl Document {
             for obj in &mut layer.text_objects {
                 obj.x -= clipped.x as f32;
                 obj.y -= clipped.y as f32;
-                obj.raster_origin_x -= clipped.x;
-                obj.raster_origin_y -= clipped.y;
+                obj.raster_origin_x = obj.raster_origin_x.saturating_sub(clipped.x);
+                obj.raster_origin_y = obj.raster_origin_y.saturating_sub(clipped.y);
             }
         }
         self.width = clipped.width;
@@ -2276,8 +2348,7 @@ impl Document {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return false;
         }
-        let total = width as u64 * height as u64 * self.layers.len().max(1) as u64;
-        if total > 256_000_000 {
+        if !self.within_pixel_budget(self.layers.len(), width, height) {
             return false;
         }
         if width == self.width && height == self.height && offset_x == 0 && offset_y == 0 {

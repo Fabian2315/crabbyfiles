@@ -238,6 +238,23 @@ pub fn render_atlas(
     {
         return None;
     }
+    // Hand-built plans: overlapping or duplicate placements
+    // would silently overwrite sprites; zero-size placements
+    // and duplicate source names are likewise ambiguous.
+    for (i, p) in plan.placements.iter().enumerate() {
+        if p.width == 0 || p.height == 0 {
+            return None;
+        }
+        for q in &plan.placements[i + 1..] {
+            let overlap = p.x < q.x.saturating_add(q.width)
+                && q.x < p.x.saturating_add(p.width)
+                && p.y < q.y.saturating_add(q.height)
+                && q.y < p.y.saturating_add(p.height);
+            if overlap || p.name == q.name {
+                return None;
+            }
+        }
+    }
     let mut sheet = Canvas::new(plan.width, plan.height, background);
     for p in &plan.placements {
         let (_, src) = sprites
@@ -271,9 +288,16 @@ pub fn manifest_text(plan: &AtlasPlan) -> String {
         plan.width, plan.height, plan.padding
     );
     for p in &plan.placements {
+        // Sanitise like every other name path: a hand-built
+        // placement name with spaces/newlines must not
+        // inject extra manifest lines.
         out.push_str(&format!(
             "{} {} {} {} {}\n",
-            p.name, p.x, p.y, p.width, p.height
+            sanitize_sprite_name(&p.name),
+            p.x,
+            p.y,
+            p.width,
+            p.height
         ));
     }
     out
@@ -297,6 +321,9 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     let (width, height, padding) = (parse_u32(w)?, parse_u32(h)?, parse_u32(padding_part)?);
     if width == 0 || height == 0 || width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
         return Err("manifest sheet size out of range".into());
+    }
+    if padding > 256 {
+        return Err("manifest padding out of range".into());
     }
     let mut placements: Vec<PlacedSprite> = Vec::new();
     for (i, line) in lines.enumerate() {
@@ -328,6 +355,17 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
         {
             return Err(format!("manifest line {}: placement out of sheet", i + 2));
         }
+        // Overlapping placements corrupt each other's
+        // sprites on render; a manifest claiming them is
+        // not a valid packing.
+        if placements.iter().any(|p: &PlacedSprite| {
+            x < p.x + p.width && p.x < x + pw && y < p.y + p.height && p.y < y + ph
+        }) {
+            return Err(format!(
+                "manifest line {}: placement overlaps another",
+                i + 2
+            ));
+        }
         placements.push(PlacedSprite {
             name,
             x,
@@ -342,7 +380,7 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     Ok(AtlasPlan {
         width,
         height,
-        padding: padding.min(256),
+        padding,
         placements,
     })
 }

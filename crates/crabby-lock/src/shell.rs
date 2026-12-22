@@ -57,13 +57,19 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // joiner, Mongolian vowel separator, variation
                     // selectors, tag characters, object replacement
                     // and Hangul fillers: all invisible spoofing kit.
-                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180E}'
+                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180B}'..='\u{180F}'
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+                    | '\u{E0000}'..='\u{E007F}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
                     | '\u{3164}' | '\u{FFA0}'
+                    // Invisible operators, deprecated format
+                    // controls, braille blank, interlinear
+                    // annotation anchors.
+                    | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
+                    | '\u{2800}' | '\u{FFF9}'..='\u{FFFB}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -635,6 +641,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         }
     }
 
@@ -816,5 +823,39 @@ mod tests {
             1_000,
         );
         assert!(diags.iter().any(|d| d.code == "no-users"));
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_sanitize_invisible_operators() {
+        assert_eq!(
+            sanitize_display_text("a\u{2061}b\u{2064}c\u{2800}d\u{fff9}e\u{206a}f", 80),
+            "abcdef"
+        );
+        assert!(!is_clean_label("a\u{2800}b", 80));
+    }
+    #[test]
+    fn proof93_sanitize_extended_format_set() {
+        assert_eq!(
+            sanitize_display_text("a\u{180b}b\u{1bca0}c\u{1d173}d\u{e0000}e", 80),
+            "abcde"
+        );
+        assert!(!is_clean_label("a\u{180c}b", 80));
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_invisible_operators_are_stripped() {
+        assert_eq!(
+            sanitize_display_text("Ros\u{2061}han\u{206a}\u{2064}", 64),
+            "Roshan"
+        );
+        assert!(!is_clean_label("Ros\u{2061}han", 64));
     }
 }

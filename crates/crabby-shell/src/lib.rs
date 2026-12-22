@@ -16,6 +16,15 @@ pub mod family_session;
 pub mod family_usage;
 pub mod foreground_app;
 pub mod foreground_producer;
+pub mod host_deep;
+pub mod host_exec;
+pub mod host_next;
+pub mod host_next2;
+pub mod host_next3;
+pub mod host_next4;
+pub mod host_next5;
+pub mod host_next6;
+pub mod host_next7;
 pub mod idle_actuators;
 pub mod idle_watcher;
 pub mod layer_taskbar;
@@ -83,6 +92,8 @@ pub mod settings_storage_spaces;
 pub mod settings_system_update;
 pub mod settings_time_language;
 pub mod settings_troubleshoot;
+pub mod shell_panels;
+pub mod shell_surfaces;
 pub mod start_menu_model;
 pub mod start_search_federation;
 pub mod suite;
@@ -1905,17 +1916,75 @@ impl NotificationCenter {
 /// Write via temp file + rename in the same directory; 0600 on Unix
 /// (clipboard/notification contents are private by default).
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => Path::new(".").to_path_buf(),
+    };
+    std::fs::create_dir_all(&dir)?;
+    // Unpredictable temp name + create_new: a pre-planted
+    // predictable temp (e.g. `state.tmp` symlinked at a
+    // victim file) is never followed, truncated, chmodded,
+    // or deleted by us, and concurrent writers never share
+    // one temp. Only a temp we created is removed, and only
+    // on our own failure. Renaming onto the target replaces
+    // a symlinked target itself rather than writing through
+    // it.
+    let mut last_err = None;
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".{}.tmp-{}-{nonce}-{n}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        return match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
+    }))
 }
 
 #[cfg(test)]

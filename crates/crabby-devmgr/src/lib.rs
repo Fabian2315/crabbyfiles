@@ -270,6 +270,10 @@ fn sort_devices(devices: &mut [Device]) {
 pub fn parse_hex_u32(s: &str) -> Option<u32> {
     let s = s.trim();
     let s = s.strip_prefix("0x").unwrap_or(s);
+    // from_str_radix accepts a leading '+'; hex ids never carry a sign.
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(s, 16).ok()
 }
 
@@ -390,18 +394,27 @@ pub fn pci_class_info(class: u32) -> (Category, &'static str) {
 
 /// "0000:00:03.0" -> "PCI bus 0, device 3, function 0"
 pub fn pci_location(address: &str) -> String {
+    // Canonical sysfs form only: DDDD:BB:DD.F, hex, device <= 31,
+    // function <= 7. Junk fields must not mint a clean-looking
+    // "bus 0, device 0" location; they fall back to the raw text.
     let parts: Vec<&str> = address.split(|c| c == ':' || c == '.').collect();
+    let field = |s: &str, width: usize| -> Option<u32> {
+        if s.len() != width || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(s, 16).ok()
+    };
     if parts.len() == 4 {
-        let n = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0);
-        format!(
-            "PCI bus {}, device {}, function {}",
-            n(parts[1]),
-            n(parts[2]),
-            n(parts[3])
-        )
-    } else {
-        format!("PCI {address}")
+        if let (Some(_domain), Some(bus), Some(device), Some(function)) = (
+            field(parts[0], 4),
+            field(parts[1], 2),
+            field(parts[2], 2).filter(|d| *d <= 31),
+            field(parts[3], 1).filter(|f| *f <= 7),
+        ) {
+            return format!("PCI bus {bus}, device {device}, function {function}");
+        }
     }
+    format!("PCI {address}")
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -416,39 +429,106 @@ pub struct CpuInfo {
     pub flags: usize,
 }
 
+fn canonical_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
-    let mut cpus = Vec::new();
+    let mut cpus: Vec<CpuInfo> = Vec::new();
     let mut cur: Option<CpuInfo> = None;
-    for line in text.lines().chain(std::iter::once("")) {
-        let line = line.trim();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut index_ok = true;
+    for line in text.lines().take(262_144).chain(std::iter::once("")) {
+        let line = line.trim_matches(|c| c == ' ' || c == '\t');
         if line.is_empty() {
             if let Some(c) = cur.take() {
-                if !c.model.is_empty() {
+                // A block whose processor index was non-canonical,
+                // or a duplicate index, is not a second CPU that
+                // silently shares cpu:0's identity.
+                if index_ok
+                    && !c.model.is_empty()
+                    && cpus.len() < 8192
+                    && !cpus.iter().any(|x: &CpuInfo| x.index == c.index)
+                {
                     cpus.push(c);
                 }
             }
+            seen.clear();
+            index_ok = true;
             continue;
         }
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        let (k, v) = (k.trim(), v.trim());
+        let (k, v) = (
+            k.trim_matches(|c| c == ' ' || c == '\t'),
+            v.trim_matches(|c| c == ' ' || c == '\t'),
+        );
+        // First occurrence of each key wins; a repeated key later
+        // in the block cannot rewrite the model/index already read.
+        if seen.contains(&k) {
+            continue;
+        }
+        seen.push(k);
         let c = cur.get_or_insert_with(CpuInfo::default);
         match k {
-            "processor" => c.index = v.parse().unwrap_or(0),
-            "model name" | "Model" | "Hardware" => c.model = v.to_string(),
-            "vendor_id" => {
-                c.vendor = match v {
-                    "AuthenticAMD" => "AMD".into(),
-                    "GenuineIntel" => "Intel".into(),
-                    other => other.to_string(),
+            "processor" => match canonical_u32(v) {
+                Some(i) => c.index = i,
+                None => index_ok = false,
+            },
+            "model name" | "Model" | "Hardware" => {
+                if c.model.is_empty() {
+                    c.model = sanitize_untrusted(v, 256);
                 }
             }
-            "cpu MHz" => c.mhz = v.parse().ok(),
-            "cache size" => c.cache = v.to_string(),
-            "cpu cores" => c.cores = v.parse().ok(),
-            "microcode" => c.microcode = v.to_string(),
-            "flags" | "Features" => c.flags = v.split_whitespace().count(),
+            "vendor_id" => {
+                c.vendor = sanitize_untrusted(
+                    match v {
+                        "AuthenticAMD" => "AMD",
+                        "GenuineIntel" => "Intel",
+                        other => other,
+                    },
+                    256,
+                )
+            }
+            "cpu MHz" => {
+                // Plain decimal only: inf/NaN/signs/exponents are
+                // not a clock speed, and absurd values are junk.
+                let shape_ok = {
+                    let (i, f) = match v.split_once('.') {
+                        Some((i, f)) => (i, Some(f)),
+                        None => (v, None),
+                    };
+                    !i.is_empty()
+                        && i.bytes().all(|b| b.is_ascii_digit())
+                        && !(i.len() > 1 && i.starts_with('0'))
+                        && f.is_none_or(|f| {
+                            !f.is_empty() && f.len() <= 6 && f.bytes().all(|b| b.is_ascii_digit())
+                        })
+                };
+                c.mhz = shape_ok
+                    .then(|| v.parse::<f64>().ok())
+                    .flatten()
+                    .filter(|m| m.is_finite() && *m > 0.0 && *m <= 20_000.0);
+            }
+            "cache size" => c.cache = sanitize_untrusted(v, 256),
+            "cpu cores" => {
+                c.cores = canonical_u32(v).filter(|n| (1..=65_536).contains(n));
+            }
+            "microcode" => c.microcode = sanitize_untrusted(v, 256),
+            "flags" | "Features" => {
+                let mut uniq: Vec<&str> = Vec::new();
+                for f in v.split_ascii_whitespace().take(4096) {
+                    if !uniq.contains(&f) {
+                        uniq.push(f);
+                    }
+                }
+                c.flags = uniq.len();
+            }
             _ => {}
         }
     }
@@ -458,24 +538,32 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
 /// ALSA `/proc/asound/cards` first lines:
 /// ` 0 [PCH            ]: HDA-Intel - HDA Intel PCH`
 pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end();
-        // Card header lines start with a number; detail lines are indented
-        // deeper and contain " at 0x".
-        let t = line.trim_start();
+    let mut out: Vec<(u32, String, String)> = Vec::new();
+    for line in text.lines().take(8192) {
+        let t = line.trim_start_matches(|c| c == ' ' || c == '\t');
         let Some((num, rest)) = t.split_once(' ') else {
             continue;
         };
-        let Ok(idx) = num.parse::<u32>() else {
+        // Canonical card index only (`+0`/`00` are not ALSA's
+        // spelling), and a duplicate index never shadows the first.
+        let Some(idx) = canonical_u32(num) else {
             continue;
         };
-        if rest.trim_start().starts_with('[') {
+        if out.iter().any(|(i, _, _)| *i == idx) || out.len() >= 1024 {
+            continue;
+        }
+        if rest
+            .trim_start_matches(|c| c == ' ' || c == '\t')
+            .starts_with('[')
+        {
             if let Some((_, after)) = rest.split_once("]:") {
-                let after = after.trim();
+                let after = after.trim_matches(|c| c == ' ' || c == '\t');
                 let (driver, name) = match after.split_once(" - ") {
-                    Some((d, n)) => (d.trim().to_string(), n.trim().to_string()),
-                    None => (String::new(), after.to_string()),
+                    Some((d, n)) => (
+                        sanitize_untrusted(d.trim_matches(|c| c == ' ' || c == '\t'), 256),
+                        sanitize_untrusted(n.trim_matches(|c| c == ' ' || c == '\t'), 256),
+                    ),
+                    None => (String::new(), sanitize_untrusted(after, 256)),
                 };
                 if !name.is_empty() {
                     out.push((idx, name, driver));
@@ -649,8 +737,7 @@ fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
             name: sanitize_untrusted(&cpu.model, 256),
             category: Category::Processors,
             status: Status::Working,
-            manufacturer: (!cpu.vendor.is_empty())
-                .then(|| sanitize_untrusted(&cpu.vendor, 256)),
+            manufacturer: (!cpu.vendor.is_empty()).then(|| sanitize_untrusted(&cpu.vendor, 256)),
             driver: None,
             bus: "cpu".into(),
             location: format!("Processor {}", cpu.index),
@@ -1717,7 +1804,6 @@ pub enum ThemeChoice {
     Glass,
 }
 
-
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
@@ -1801,10 +1887,17 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|c| {
             !c.is_control()
+                && (*c as u32 & 0xffff) < 0xfffe
                 && !matches!(
                     c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         })
         .take(max_chars)
@@ -1872,7 +1965,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2003,12 +2103,8 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2048,8 +2144,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -2100,12 +2195,18 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--once=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="], vec!["--help","-h"]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--once=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+            vec!["--help", "-h"],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -2136,7 +2237,6 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -2192,10 +2292,22 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--json" => { no_value(&inline, "--json")?; a.json = true; }
-            "--problems" => { no_value(&inline, "--problems")?; a.problems_only = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
+            "--problems" => {
+                no_value(&inline, "--problems")?;
+                a.problems_only = true;
+            }
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
                 a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
@@ -2412,6 +2524,28 @@ mod tests {
         );
         assert_eq!(parse_hex_u32("0x8086"), Some(0x8086));
         assert_eq!(parse_hex_u32("zz"), None);
+    }
+
+    #[test]
+    fn proof116_pci_location_refuses_junk() {
+        // Junk fields must not mint a clean-looking bus/device 0.
+        for bad in [
+            "0000:00:zz.0",
+            "0000:00:20.0", // device 32 > 31
+            "0000:00:03.8", // function 8 > 7
+            "0:0:3.0",      // non-canonical widths
+            "+000:00:03.0",
+            "0000:000:03.0",
+            "0000:00:03.00",
+            "0000:00:03",
+            "0000:00:03.0.1",
+        ] {
+            assert_eq!(pci_location(bad), format!("PCI {bad}"), "{bad}");
+        }
+        assert_eq!(
+            pci_location("0000:ff:1f.7"),
+            "PCI bus 255, device 31, function 7"
+        );
     }
 
     #[test]
@@ -2726,14 +2860,24 @@ mod chunk3_audit_tests {
         let mut mgr = DeviceManager::with_devices(vec![], Box::new(SystemExecutor));
         let long = "x".repeat(5000);
         for _ in 0..(AUDIT_CAP + 7) {
-            mgr.record(&long, Permission::Operator, Action::Rescan, None, &Ok(long.clone()));
+            mgr.record(
+                &long,
+                Permission::Operator,
+                Action::Rescan,
+                None,
+                &Ok(long.clone()),
+            );
         }
         assert_eq!(mgr.audit_log().len(), AUDIT_CAP);
         assert_eq!(mgr.audit_dropped(), 7);
         assert_eq!(mgr.audit_log()[0].seq, 8);
         assert!(mgr.audit_log()[0].actor.chars().count() <= AUDIT_FIELD_CAP);
         for _ in 0..(AUDIT_CAP + 3) {
-            mgr.push_undo(UndoRecord { device_id: None, inverse: Action::Rescan, description: long.clone() });
+            mgr.push_undo(UndoRecord {
+                device_id: None,
+                inverse: Action::Rescan,
+                description: long.clone(),
+            });
         }
         assert_eq!(mgr.undo_stack.len(), AUDIT_CAP);
         assert_eq!(mgr.undo_dropped(), 3);
@@ -2746,7 +2890,8 @@ mod chunk3_defect_tests {
     #[cfg(unix)]
     #[test]
     fn usb_dmi_strings_sanitized_and_reads_capped() {
-        let root = std::env::temp_dir().join(format!("crabby-devmgr-sanitize-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("crabby-devmgr-sanitize-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let usb = root.join("sys/bus/usb/devices/1-1");
         let dmi = root.join("sys/class/dmi/id");
@@ -2755,15 +2900,159 @@ mod chunk3_defect_tests {
         std::fs::create_dir_all(root.join("proc")).unwrap();
         std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
         std::fs::write(usb.join("idProduct"), "5678\n").unwrap();
-        std::fs::write(usb.join("product"), format!("Evil\u{1b}[31m\u{202e}Name{}", "x".repeat(5000))).unwrap();
+        std::fs::write(
+            usb.join("product"),
+            format!("Evil\u{1b}[31m\u{202e}Name{}", "x".repeat(5000)),
+        )
+        .unwrap();
         std::fs::write(dmi.join("sys_vendor"), "Vend\u{7}or\u{2066}\n").unwrap();
         std::fs::write(dmi.join("product_name"), "Box\u{202e}evil\n").unwrap();
         let devices = enumerate_from(&root.join("sys"), &root.join("proc"));
         let _ = std::fs::remove_dir_all(&root);
         let u = devices.iter().find(|d| d.id == "usb:1-1").unwrap();
-        assert!(!u.name.chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", u.name);
+        assert!(
+            !u.name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{:?}",
+            u.name
+        );
         assert!(u.name.chars().count() <= 512);
         let d = devices.iter().find(|d| d.id == "system:dmi").unwrap();
-        assert!(!d.name.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')), "{:?}", d.name);
+        assert!(
+            !d.name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')),
+            "{:?}",
+            d.name
+        );
+    }
+    #[test]
+    fn proof38_hex_and_sanitize_format_chars() {
+        assert_eq!(super::parse_hex_u32("+8086"), None);
+        assert_eq!(super::parse_hex_u32("0x+86"), None);
+        assert_eq!(super::parse_hex_u32(""), None);
+        assert_eq!(super::parse_hex_u32("0x"), None);
+        assert_eq!(
+            super::sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d\u{061c}e", 99),
+            "abcde"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof90_tests {
+    use super::*;
+    fn dev_with_code(v: &str) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Fake".into(),
+            category: Category::Other,
+            status: Status::NoDriver,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: String::new(),
+            sysfs_path: None,
+            properties: vec![("Problem code".into(), v.into())],
+        }
+    }
+    #[test]
+    fn proof90_sanitize_extended_format_set() {
+        assert_eq!(
+            sanitize_untrusted(
+                "a\u{034f}b\u{17b4}c\u{2061}d\u{2800}e\u{fe0f}f\u{e0100}g\u{115f}h\u{ffa0}i",
+                99
+            ),
+            "abcdefghi"
+        );
+    }
+    #[test]
+    fn proof90_cpuinfo_and_asound_hostile() {
+        let text = "processor\t: 0\nmodel name\t: Real CPU\nmodel name\t: Evil CPU\ncpu MHz\t\t: inf\ncpu cores\t: +4\n\nprocessor\t: 0\nmodel name\t: Duplicate CPU\n\nprocessor\t: +2\nmodel name\t: Plus CPU\n\n";
+        let cpus = parse_cpuinfo(text);
+        assert_eq!(cpus.len(), 1, "{cpus:?}");
+        assert_eq!(cpus[0].model, "Real CPU");
+        assert_eq!(cpus[0].mhz, None);
+        assert_eq!(cpus[0].cores, None);
+        let cards = parse_asound_cards(
+            "+0 [PCH]: drv - Plus\n0 [PCH]: drv - Real\n0 [X]: drv - Dup\n1 [Y]: drv\u{202e} - Evil\u{034f}Name\n",
+        );
+        assert_eq!(
+            cards,
+            vec![
+                (0, "Real".to_string(), "drv".to_string()),
+                (1, "EvilName".to_string(), "drv".to_string())
+            ]
+        );
+    }
+    #[test]
+    fn proof90_problem_code_and_version_strict() {
+        for bad in [
+            "0x+1c",
+            "0x 1c",
+            "28 (unclosed",
+            "028",
+            "Code  28",
+            "\u{a0}28",
+            "28\u{034f}",
+        ] {
+            assert_eq!(
+                problem::reported_problem_code(&dev_with_code(bad)),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            problem::reported_problem_code(&dev_with_code("Code 28")),
+            Some(28)
+        );
+        assert_eq!(
+            problem::reported_problem_code(&dev_with_code("0x1c")),
+            Some(28)
+        );
+        assert_eq!(
+            problem::reported_problem_code(&dev_with_code("28 (drivers not installed)")),
+            Some(28)
+        );
+        assert!(problem::DriverVersion::parse(&format!("1.2.3{}", "a".repeat(100))).is_none());
+        assert!(problem::DriverVersion::parse(&format!("1.2+{}", "b".repeat(200))).is_none());
+        assert!(!problem::DriverVersion::parse("0.0a").unwrap().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_sanitize_untrusted_interlinear_anchors() {
+        for c in ['\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+            assert_eq!(
+                sanitize_untrusted(&format!("a{c}b"), 64),
+                "ab",
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(sanitize_untrusted(&format!("a{c}b"), 80), "ab", "{c:?}");
+        }
     }
 }

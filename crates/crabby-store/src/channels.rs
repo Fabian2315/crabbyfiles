@@ -48,7 +48,12 @@ pub enum Channel {
 
 impl Channel {
     pub fn parse(name: &str) -> Channel {
-        match name.trim().to_ascii_lowercase().as_str() {
+        // Exact spellings only: a folded/padded/spoofed name
+        // (`STABLE`, ` stable`, `beta\u{200b}`) is a custom
+        // channel with its spelling preserved, never the
+        // built-in a device on that channel would accept.
+        // Distinct custom spellings stay distinct.
+        match name {
             "stable" => Channel::Stable,
             "beta" => Channel::Beta,
             "nightly" => Channel::Nightly,
@@ -389,10 +394,20 @@ impl VersionHistory {
             }
             let version = Version::parse(parts[0])
                 .ok_or_else(|| format!("history line {}: bad version", i + 1))?;
+            // Canonical spelling only, like every other
+            // persisted version field: "v1.2.3" and padded
+            // forms are second spellings of one rollback
+            // target the writer never emits.
+            if version.raw != parts[0] {
+                return Err(format!("history line {}: version is not canonical", i + 1));
+            }
             let installed_at_unix: i64 = parts[1]
                 .parse()
                 .map_err(|_| format!("history line {}: bad timestamp", i + 1))?;
-            if installed_at_unix < 0 || installed_at_unix.to_string() != parts[1] {
+            if installed_at_unix < 0
+                || installed_at_unix > crate::state::MAX_STATE_EPOCH
+                || installed_at_unix.to_string() != parts[1]
+            {
                 return Err(format!("history line {}: bad timestamp", i + 1));
             }
             let known_good = match parts[2] {
@@ -584,6 +599,24 @@ mod tests {
             security_floor: None,
             installed_revocation: None,
         }
+    }
+
+    #[test]
+    fn chief0025_store_history_decode_canonical_version_and_epoch() {
+        // Every other persisted version field requires the
+        // canonical spelling the writer emits; history accepted
+        // "v1.2.3" and padded forms, a second spelling of one
+        // rollback target. Timestamps past the last expressible
+        // manifest stamp are likewise not writer output.
+        for bad in [
+            "v1.2.3|100|1\n",
+            " 1.2.3|100|1\n",
+            "1.2.3 |100|1\n",
+            "1.2.3|253402300800|1\n",
+        ] {
+            assert!(VersionHistory::decode(bad).is_err(), "{bad:?}");
+        }
+        assert!(VersionHistory::decode("1.2.3|100|1\n").is_ok());
     }
 
     #[test]

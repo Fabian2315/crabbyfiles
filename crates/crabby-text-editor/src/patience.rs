@@ -89,6 +89,10 @@ pub struct PDiff {
     /// Anchors the algorithm committed to (unique lines for
     /// patience, rare-line anchors for histogram, 0 for LCS).
     pub anchors: usize,
+    /// Trailing-newline state per side: `a` vs `a\n` is a
+    /// real difference the line ops alone cannot show.
+    pub old_trailing_newline: bool,
+    pub new_trailing_newline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -510,6 +514,8 @@ fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
         new_lines,
         coarse,
         anchors,
+        old_trailing_newline: old.ends_with('\n'),
+        new_trailing_newline: new.ends_with('\n'),
     }
 }
 
@@ -542,6 +548,12 @@ pub fn choose_algorithm(old: &str, new: &str) -> (DiffAlgorithm, String) {
     let best = &diffs[0];
     let stats = best.stats();
     if stats.deleted == 0 && stats.inserted == 0 {
+        if best.old_trailing_newline != best.new_trailing_newline {
+            return (
+                DiffAlgorithm::Patience,
+                "texts differ only in trailing newline".into(),
+            );
+        }
         return (
             DiffAlgorithm::Patience,
             "texts are identical; any algorithm agrees".into(),
@@ -572,6 +584,10 @@ pub enum COp {
 pub struct CharDiff {
     pub ops: Vec<COp>,
     pub coarse: bool,
+    /// Past [`MAX_CHAR_DIFF_CHARS`] the coarse ops cover only
+    /// the capped prefix of each side; they do not
+    /// reconstruct the full texts.
+    pub truncated: bool,
 }
 
 impl CharDiff {
@@ -626,7 +642,11 @@ pub fn char_diff(old: &str, new: &str) -> CharDiff {
         for j in 0..new.chars().count().min(MAX_CHAR_DIFF_CHARS) {
             ops.push(COp::Insert { new: j });
         }
-        return CharDiff { ops, coarse: true };
+        return CharDiff {
+            ops,
+            coarse: true,
+            truncated: true,
+        };
     }
     let (ol, nl) = (a.len(), b.len());
     let mut dp = vec![vec![0u32; nl + 1]; ol + 1];
@@ -662,7 +682,11 @@ pub fn char_diff(old: &str, new: &str) -> CharDiff {
         ops.push(COp::Insert { new: j });
         j += 1;
     }
-    CharDiff { ops, coarse: false }
+    CharDiff {
+        ops,
+        coarse: false,
+        truncated: false,
+    }
 }
 
 /// Similarity ratio 0..=100: equal lines over the larger side.
@@ -833,5 +857,15 @@ mod tests {
         assert_eq!(lis_indices(&[3, 1, 2]), vec![1, 2]);
         assert_eq!(lis_indices(&[1, 2, 3]), vec![0, 1, 2]);
         assert_eq!(lis_indices(&[3, 2, 1]).len(), 1);
+    }
+    #[test]
+    fn proof7_patience_trailing_newline_and_char_truncation() {
+        let d = patience_diff("a", "a\n");
+        assert!(!d.old_trailing_newline && d.new_trailing_newline);
+        let (_, reason) = choose_algorithm("a", "a\n");
+        assert!(!reason.contains("identical"), "{reason}");
+        let old = "x".repeat(MAX_CHAR_DIFF_CHARS + 500);
+        let cd = char_diff(&old, "y");
+        assert!(cd.coarse && cd.truncated);
     }
 }

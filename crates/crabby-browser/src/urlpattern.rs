@@ -1,64 +1,88 @@
-//! URL Pattern API (WHATWG URLPattern) subset, pure Rust.
+//! URL Pattern API (WHATWG URLPattern), pure Rust.
 //!
 //! Real here: string patterns (`https://*.example.com/:id`),
 //! init dictionaries (per-component patterns), `test`/`exec`
-//! with named groups (`:name`), custom-regex groups
-//! (`:id(\\d+)`), unnamed wildcards (`*`, captured as `"0"`,
-//! `"1"`, ...), brace groups (`{/edit}?`) and the `?`/`+`/`*`
-//! modifiers on named/wildcard/brace groups, base-URL
-//! resolution for relative string patterns and relative
-//! `test`/`exec` inputs, and the component getters
-//! (protocol/username/password/hostname/port/pathname/search/
-//! hash) returning the pattern text (`*` when unconstrained).
+//! with named groups (`:name`, `$`/unicode identifier names),
+//! custom-regex groups (`:id(\d+)`, unnamed `(\d+)`), unnamed
+//! wildcards (`*`, captured as `"0"`, `"1"`, ... per
+//! component), brace groups (`{/edit}?`), and the `?`/`+`/`*`
+//! modifiers with spec prefix semantics: an optional or
+//! repeated group also makes its preceding pathname `/` (or
+//! hostname `.`) optional/repeated, and a repeated capture
+//! joins its repetitions with that delimiter (`/p/:id+`
+//! captures `a/b/c`). Also: `ignoreCase`, base-URL inheritance
+//! (components more specific than the least specific one
+//! supplied may inherit from the base; username/password
+//! never inherit), relative string patterns and relative
+//! `test`/`exec` inputs, default-port and dot-segment
+//! canonicalization, percent-encoding canonicalization of
+//! literal text, and the component getters returning the
+//! canonical pattern text (`*` when unconstrained, `""` for
+//! a default port / explicitly empty search or hash).
 //!
 //! Honest limits: no IDNA/punycode (hosts compare as typed,
-//! lowercased, matching [`crate::url`]); a component pattern is
-//! compiled with the own [`crate::regex`] engine, so a custom
-//! group regex outside that subset is a constructor error, not
-//! a silent mismatch; percent-encoding is preserved as typed
-//! rather than canonicalized per component.
+//! lowercased, matching [`crate::url`]); a component pattern
+//! is compiled with the own [`crate::regex`] engine, so a
+//! custom group regex outside that subset is a constructor
+//! error, not a silent mismatch; a pathname-only string
+//! pattern without a base is accepted here where the spec
+//! constructor throws; an IPv6 literal in a constructor
+//! string is accepted here where the spec requires escaping
+//! or the init form. Matching is bounded by the regex
+//! engine's step budget: a pathological pattern/input pair
+//! that exhausts it reports no match instead of hanging.
 
 use crate::regex::Regex;
-use crate::url::parse_absolute;
 
 /// One URL component's pattern + compiled matcher.
 #[derive(Clone, Debug)]
 pub struct Component {
-    /// Pattern text as supplied (`*` = unconstrained).
+    /// Canonical pattern text (`*` = unconstrained).
     pub pattern: String,
     regex: Regex,
-    /// Capture names in group order (named groups keep their
-    /// name; wildcards are `"0"`, `"1"`, ... per component).
-    names: Vec<String>,
+    /// Capture names with their capture-group ordinal (named
+    /// groups keep their name; wildcards are `"0"`, `"1"`, ...
+    /// per component). The ordinal accounts for named groups
+    /// nested inside a custom regex.
+    names: Vec<(String, usize)>,
 }
 
 impl Component {
-    fn compile(component: &str, pattern: &str) -> Result<Component, String> {
-        let mut names = Vec::new();
-        let mut wildcard = 0usize;
-        let source = translate(component, pattern, &mut names, &mut wildcard, 0)?;
-        let regex = Regex::compile(&format!("^(?:{source})$"), "")
+    fn compile(
+        component: &str,
+        pattern: &str,
+        ignore_case: bool,
+    ) -> Result<(Component, bool), String> {
+        let mut state = ParseState::default();
+        let tokens = parse_tokens(component, pattern, &mut state, 0)?;
+        let mut emitter = Emitter::default();
+        let mut source = String::new();
+        emitter.emit_tokens(component, &tokens, &mut source);
+        let flags = if ignore_case { "i" } else { "" };
+        let regex = Regex::compile(&format!("^(?:{source})$"), flags)
             .map_err(|e| format!("URLPattern: invalid {component} pattern '{pattern}': {e}"))?;
-        Ok(Component {
-            pattern: pattern.to_string(),
-            regex,
-            names,
-        })
+        Ok((
+            Component {
+                pattern: pattern.to_string(),
+                regex,
+                names: emitter.names,
+            },
+            state.has_regexp,
+        ))
     }
 
     fn exec(&self, input: &str) -> Option<ComponentMatch> {
+        // A step-budget error is a bounded no-match, never a hang.
         let m = self.regex.find_from(input, 0).ok()??;
         if m.start != 0 || m.end != input.chars().count() {
             return None;
         }
+        let chars: Vec<char> = input.chars().collect();
         let mut groups = Vec::new();
-        for (index, name) in self.names.iter().enumerate() {
-            // `groups` holds captures 1..=n in order.
-            let value = m.groups.get(index).cloned().flatten().map(|(s, e)| {
-                input
-                    .chars()
-                    .skip(s)
-                    .take(e.saturating_sub(s))
+        for (name, ordinal) in &self.names {
+            let value = m.groups.get(*ordinal).cloned().flatten().map(|(s, e)| {
+                chars[s.min(chars.len())..e.min(chars.len())]
+                    .iter()
                     .collect::<String>()
             });
             groups.push((name.clone(), value));
@@ -83,6 +107,10 @@ pub const COMPONENTS: [&str; 8] = [
     "protocol", "username", "password", "hostname", "port", "pathname", "search", "hash",
 ];
 
+/// Structural components in inheritance order (username and
+/// password are never inherited from a base URL).
+const STRUCTURAL: [&str; 6] = ["protocol", "hostname", "port", "pathname", "search", "hash"];
+
 /// A compiled URL pattern.
 #[derive(Clone, Debug)]
 pub struct UrlPattern {
@@ -90,6 +118,7 @@ pub struct UrlPattern {
     /// Whether the pattern has a non-wildcard regexp group
     /// (spec `hasRegExpGroups`).
     pub has_regexp_groups: bool,
+    pub ignore_case: bool,
 }
 
 /// A successful `exec`: one match per component.
@@ -109,8 +138,7 @@ impl UrlPatternMatch {
 }
 
 /// Init-dictionary form: every field optional (`None` =
-/// unconstrained `*`, except pathname/search/hash default
-/// rules handled by the caller supplying a base).
+/// unconstrained `*`, subject to base-URL inheritance).
 #[derive(Clone, Debug, Default)]
 pub struct UrlPatternInit {
     pub protocol: Option<String>,
@@ -122,6 +150,7 @@ pub struct UrlPatternInit {
     pub search: Option<String>,
     pub hash: Option<String>,
     pub base_url: Option<String>,
+    pub ignore_case: bool,
 }
 
 impl UrlPatternInit {
@@ -153,82 +182,21 @@ impl UrlPatternInit {
     }
 }
 
-/// Split a URL (or pattern URL) into component strings.
-/// Returns `None` when there is no `scheme:` and no base to
-/// resolve against. Username/password are extracted from the
-/// authority when present.
-pub fn split_url(input: &str, base: Option<&str>) -> Option<Vec<String>> {
-    let resolved;
-    let text: &str = if has_scheme(input) {
-        input
-    } else if let Some(base) = base {
-        resolved = resolve_relative(input, base)?;
-        // Leak-free trick: re-split via recursion on owned text.
-        return split_url(&resolved, None);
-    } else {
-        return None;
-    };
-    let (scheme, rest) = text.split_once(':')?;
-    let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let (authority, tail) = match rest.find(['/', '?', '#']) {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((ui, hp)) => (ui, hp),
-        None => ("", authority),
-    };
-    let (username, password) = match userinfo.split_once(':') {
-        Some((u, p)) => (u, p),
-        None => (userinfo, ""),
-    };
-    let (hostname, port) = split_host_port(hostport);
-    let (before_hash, hash) = match tail.split_once('#') {
-        Some((b, h)) => (b, h),
-        None => (tail, ""),
-    };
-    let (pathname, search) = match before_hash.split_once('?') {
-        Some((p, s)) => (p, s),
-        None => (before_hash, ""),
-    };
-    let pathname = if pathname.is_empty() && !authority.is_empty() {
-        "/"
-    } else {
-        pathname
-    };
-    Some(vec![
-        scheme.trim_end_matches(':').to_ascii_lowercase(),
-        username.to_string(),
-        password.to_string(),
-        hostname.to_ascii_lowercase(),
-        port.to_string(),
-        pathname.to_string(),
-        search.to_string(),
-        hash.to_string(),
-    ])
+fn component_index(name: &str) -> usize {
+    COMPONENTS.iter().position(|c| *c == name).unwrap_or(0)
 }
 
-fn split_host_port(hostport: &str) -> (&str, &str) {
-    if let Some(rest) = hostport.strip_prefix('[') {
-        // IPv6 literal: [::1]:8080
-        if let Some(end) = rest.find(']') {
-            let host = &hostport[..end + 2];
-            let port = hostport[end + 2..].strip_prefix(':').unwrap_or("");
-            // A `:name`/`:*` port pattern keeps its colon form
-            // only when it is a real port; pattern ports are
-            // handled by the caller splitting pattern text.
-            return (host, port);
-        }
-        return (hostport, "");
+fn default_port(protocol: &str) -> Option<&'static str> {
+    match protocol {
+        "http" | "ws" => Some("80"),
+        "https" | "wss" => Some("443"),
+        "ftp" => Some("21"),
+        _ => None,
     }
-    // Pattern text may carry `:name` / `:*` as the port; a
-    // plain split on the last colon covers both URL ports and
-    // pattern ports, but a hostname pattern like
-    // `:sub.example.com` starts with a colon group, not a port.
-    match hostport.rfind(':') {
-        Some(at) if at > 0 => (&hostport[..at], &hostport[at + 1..]),
-        _ => (hostport, ""),
-    }
+}
+
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
 }
 
 fn has_scheme(input: &str) -> bool {
@@ -248,38 +216,367 @@ fn has_scheme(input: &str) -> bool {
     false
 }
 
+/// Percent-encode one concrete component value the way URL
+/// parsing would: non-ASCII, space, controls and the
+/// component's forbidden delimiters become `%XX` (UTF-8).
+fn encode_concrete(value: &str, extra_forbidden: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        if c.is_ascii()
+            && !c.is_ascii_control()
+            && c != ' '
+            && c != '"'
+            && c != '<'
+            && c != '>'
+            && c != '`'
+            && !extra_forbidden.contains(c)
+        {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    matches!(seg, "." | "%2e" | "%2E")
+}
+fn is_dot_dot_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        ".." | ".%2e" | ".%2E" | "%2e." | "%2E." | "%2e%2e" | "%2E%2E"
+    )
+}
+
+/// RFC 3986 dot-segment removal over `/`-separated segments.
+/// Segments containing pattern syntax are left alone (only
+/// exact `.`/`..` spellings are special).
+fn remove_dot_segments(path: &str) -> String {
+    if !path.contains('.') {
+        return path.to_string();
+    }
+    let absolute = path.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    for (i, seg) in path.split('/').enumerate() {
+        if i == 0 && seg.is_empty() && absolute {
+            continue;
+        }
+        if is_dot_segment(seg) {
+            trailing_slash = true;
+        } else if is_dot_dot_segment(seg) {
+            out.pop();
+            trailing_slash = true;
+        } else if seg.is_empty() {
+            // Interior or trailing empty segment (// or final /).
+            if i + 1 == path.split('/').count() {
+                trailing_slash = true;
+            } else {
+                out.push(seg);
+                trailing_slash = false;
+            }
+        } else {
+            out.push(seg);
+            trailing_slash = false;
+        }
+    }
+    let mut result = String::new();
+    if absolute {
+        result.push('/');
+    }
+    result.push_str(&out.join("/"));
+    if trailing_slash && !result.ends_with('/') {
+        result.push('/');
+    }
+    if result.is_empty() && absolute {
+        result.push('/');
+    }
+    result
+}
+
+/// Escape a concrete value so it can be embedded as fixed
+/// pattern text (base-URL inheritance).
+/// Dot-segment removal for a pathname *pattern*: a `..`
+/// segment is dropped without popping a preceding group
+/// segment (`/a/:id/../b` canonicalizes to `/a/:id/b`).
+fn remove_dot_segments_pattern(path: &str) -> String {
+    if !path.contains('.') {
+        return path.to_string();
+    }
+    let absolute = path.starts_with('/');
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    for (i, seg) in segments.iter().enumerate() {
+        if i == 0 && seg.is_empty() && absolute {
+            continue;
+        }
+        if is_dot_segment(seg) {
+            trailing_slash = true;
+        } else if is_dot_dot_segment(seg) {
+            if let Some(last) = out.last() {
+                if !last.contains([':', '*', '{', '}', '(', ')']) {
+                    out.pop();
+                }
+            }
+            trailing_slash = true;
+        } else if seg.is_empty() {
+            if i + 1 == segments.len() {
+                trailing_slash = true;
+            } else {
+                out.push(seg);
+                trailing_slash = false;
+            }
+        } else {
+            out.push(seg);
+            trailing_slash = false;
+        }
+    }
+    let mut result = String::new();
+    if absolute {
+        result.push('/');
+    }
+    result.push_str(&out.join("/"));
+    if trailing_slash && !result.ends_with('/') {
+        result.push('/');
+    }
+    if result.is_empty() && absolute {
+        result.push('/');
+    }
+    result
+}
+
+fn escape_fixed(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        if matches!(
+            c,
+            ':' | '*' | '{' | '}' | '(' | ')' | '+' | '?' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Split a concrete URL into canonical component strings.
+/// With a base, relative references resolve against it.
+/// Without a base, a relative reference resolves against an
+/// empty authority (spec `test`/`exec` behaviour: `foo`
+/// becomes pathname `/foo` with empty protocol/hostname),
+/// while `""`, `?query` and `#hash` alone have no match
+/// target and return `None`.
+pub fn split_url(input: &str, base: Option<&str>) -> Option<Vec<String>> {
+    if has_scheme(input) {
+        return split_url_absolute(input);
+    }
+    if let Some(base) = base {
+        let resolved = resolve_relative(input, base)?;
+        return split_url_absolute(&resolved);
+    }
+    if input.is_empty() || input.starts_with('?') || input.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = input.strip_prefix("//") {
+        return split_url_absolute(&format!("crabby-relative://{rest}")).map(|mut parts| {
+            parts[0] = String::new();
+            parts
+        });
+    }
+    let (before_hash, hash) = match input.split_once('#') {
+        Some((b, h)) => (b, h),
+        None => (input, ""),
+    };
+    let (path, search) = match before_hash.split_once('?') {
+        Some((p, s)) => (p, s),
+        None => (before_hash, ""),
+    };
+    let pathname = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    Some(vec![
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        encode_concrete(&remove_dot_segments(&pathname), "^|{}"),
+        encode_concrete(search, ""),
+        encode_concrete(hash, ""),
+    ])
+}
+
+/// Split an absolute URL into canonical components, or
+/// `None` when it is not a usable absolute URL (bad scheme,
+/// whitespace in the host, non-numeric or out-of-range port).
+pub fn split_url_absolute(input: &str) -> Option<Vec<String>> {
+    if !has_scheme(input) {
+        return None;
+    }
+    let (scheme_raw, rest_raw) = input.split_once(':')?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    // Special schemes treat backslash as slash.
+    let rest_owned;
+    let rest: &str = if is_special_scheme(&scheme) {
+        rest_owned = rest_raw.replace('\\', "/");
+        &rest_owned
+    } else {
+        rest_raw
+    };
+    let (authority, tail): (Option<&str>, &str) = if let Some(after) = rest.strip_prefix("//") {
+        match after.find(['/', '?', '#']) {
+            Some(at) => (Some(&after[..at]), &after[at..]),
+            None => (Some(after), ""),
+        }
+    } else if is_special_scheme(&scheme) && scheme != "file" {
+        // https:example.com/foo parses with an authority.
+        let after = rest.trim_start_matches('/');
+        match after.find(['/', '?', '#']) {
+            Some(at) => (Some(&after[..at]), &after[at..]),
+            None => (Some(after), ""),
+        }
+    } else {
+        (None, rest)
+    };
+    let (username, password, hostname, port) = match authority {
+        Some(authority) => {
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((ui, hp)) => (ui, hp),
+                None => ("", authority),
+            };
+            let (username, password) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, p),
+                None => (userinfo, ""),
+            };
+            let (hostname, port) = split_pattern_host_port(hostport);
+            if hostname
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            let port = canonical_concrete_port(port, &scheme)?;
+            (
+                encode_concrete(username, "/:;=@[\\]^|"),
+                encode_concrete(password, "/:;=@[\\]^|"),
+                hostname.to_ascii_lowercase(),
+                port,
+            )
+        }
+        None => (String::new(), String::new(), String::new(), String::new()),
+    };
+    let (before_hash, hash) = match tail.split_once('#') {
+        Some((b, h)) => (b, h),
+        None => (tail, ""),
+    };
+    let (pathname, search) = match before_hash.split_once('?') {
+        Some((p, s)) => (p, s),
+        None => (before_hash, ""),
+    };
+    let pathname = if pathname.is_empty() && authority.is_some() {
+        "/".to_string()
+    } else if authority.is_some() || scheme == "file" {
+        remove_dot_segments(pathname)
+    } else {
+        pathname.to_string()
+    };
+    Some(vec![
+        scheme,
+        username,
+        password,
+        hostname,
+        port,
+        encode_concrete(&pathname, "^|{}"),
+        encode_concrete(search, ""),
+        encode_concrete(hash, ""),
+    ])
+}
+
+fn canonical_concrete_port(port: &str, scheme: &str) -> Option<String> {
+    if port.is_empty() {
+        return Some(String::new());
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u32 = port.trim_start_matches('0').parse().unwrap_or(0);
+    if value > 65535 {
+        return None;
+    }
+    let text = value.to_string();
+    if default_port(scheme) == Some(text.as_str()) {
+        return Some(String::new());
+    }
+    Some(text)
+}
+
+fn split_host_port(hostport: &str) -> (&str, &str) {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &hostport[..end + 2];
+            let port = hostport[end + 2..].strip_prefix(':').unwrap_or("");
+            return (host, port);
+        }
+        return (hostport, "");
+    }
+    match hostport.rfind(':') {
+        Some(at) if at > 0 => (&hostport[..at], &hostport[at + 1..]),
+        _ => (hostport, ""),
+    }
+}
+
 /// Resolve a relative reference against a base URL string
 /// (RFC 3986 merge + dot-segment removal for the path).
 pub fn resolve_relative(input: &str, base: &str) -> Option<String> {
     if has_scheme(input) {
         return Some(input.to_string());
     }
-    let base_parts = split_url(&base, None)?;
-    let (protocol, hostname, port) = (&base_parts[0], &base_parts[3], &base_parts[4]);
-    let authority = if port.is_empty() {
-        hostname.clone()
+    let base_parts = split_url_absolute(base)?;
+    let protocol = &base_parts[0];
+    let userinfo = if base_parts[1].is_empty() && base_parts[2].is_empty() {
+        String::new()
+    } else if base_parts[2].is_empty() {
+        format!("{}@", base_parts[1])
     } else {
-        format!("{hostname}:{port}")
+        format!("{}:{}@", base_parts[1], base_parts[2])
+    };
+    let authority = if base_parts[4].is_empty() {
+        format!("{userinfo}{}", base_parts[3])
+    } else {
+        format!("{userinfo}{}:{}", base_parts[3], base_parts[4])
+    };
+    let has_authority = !base_parts[3].is_empty() || is_special_scheme(protocol);
+    let prefix = if has_authority {
+        format!("{protocol}://{authority}")
+    } else {
+        format!("{protocol}:")
     };
     if let Some(rest) = input.strip_prefix("//") {
         return Some(format!("{protocol}://{rest}"));
     }
     if input.starts_with('/') {
-        return Some(format!("{protocol}://{authority}{input}"));
+        return Some(format!("{prefix}{}", remove_dot_segments(input)));
     }
-    if input.starts_with('?') || input.starts_with('#') {
-        let path = &base_parts[5];
-        let search = if input.starts_with('?') {
-            String::new()
-        } else if base_parts[6].is_empty() {
+    if input.is_empty() {
+        return Some(base.to_string());
+    }
+    if input.starts_with('?') {
+        return Some(format!("{prefix}{}{input}", base_parts[5]));
+    }
+    if input.starts_with('#') {
+        let search = if base_parts[6].is_empty() {
             String::new()
         } else {
             format!("?{}", base_parts[6])
         };
-        return Some(format!("{protocol}://{authority}{path}{search}{input}"));
-    }
-    if input.is_empty() {
-        return Some(base.to_string());
+        return Some(format!("{prefix}{}{search}{input}", base_parts[5]));
     }
     let base_path = &base_parts[5];
     let dir = match base_path.rfind('/') {
@@ -291,284 +588,348 @@ pub fn resolve_relative(input: &str, base: &str) -> Option<String> {
         None => (input, ""),
     };
     let merged = remove_dot_segments(&format!("{dir}{path_part}"));
-    Some(format!("{protocol}://{authority}{merged}{suffix}"))
+    Some(format!("{prefix}{merged}{suffix}"))
 }
 
-fn remove_dot_segments(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    let mut result = format!("/{}", out.join("/"));
-    if (path.ends_with('/') || path.ends_with("/.") || path.ends_with("/.."))
-        && !result.ends_with('/')
-    {
-        result.push('/');
-    }
-    result
-}
-
-impl UrlPattern {
-    /// Compile from an init dictionary, filling unconstrained
-    /// components from `base_url` when one is supplied (spec:
-    /// a relative pathname in the init inherits the base's
-    /// protocol/hostname/port; omitted components are `*`).
-    pub fn from_init(init: &UrlPatternInit) -> Result<UrlPattern, String> {
-        let mut init = init.clone();
-        if let Some(base) = init.base_url.clone() {
-            let base_parts = split_url(&base, None)
-                .ok_or_else(|| format!("URLPattern: invalid base URL '{base}'"))?;
-            // Inherit origin components the init left open when
-            // it looks relative (no protocol of its own).
-            if init.protocol.is_none() {
-                for (index, name) in COMPONENTS.iter().enumerate().take(5) {
-                    if init.get(name).is_none() && !base_parts[index].is_empty() {
-                        let value = base_parts[index].clone();
-                        init.set(name, value);
-                    }
-                }
-                if let Some(path) = &init.pathname {
-                    if !path.starts_with('/') && !path.starts_with('*') {
-                        if let Some(resolved) = resolve_relative(path, &base) {
-                            if let Some(parts) = split_url(&resolved, None) {
-                                init.pathname = Some(parts[5].clone());
-                            }
-                        }
-                    }
-                }
+/// Resolve an init-dictionary `test`/`exec` input to concrete
+/// component strings. Missing structural components inherit
+/// from `base_url` under the same rule as pattern
+/// construction; the rest are empty strings (an omitted
+/// pathname stays `""`, it does not become `"/"`).
+pub fn split_init_input(init: &UrlPatternInit) -> Option<Vec<String>> {
+    let base_parts = match &init.base_url {
+        Some(base) => Some(split_url_absolute(base)?),
+        None => None,
+    };
+    let mut parts: Vec<String> = vec![String::new(); 8];
+    let first_specified = STRUCTURAL.iter().position(|name| init.get(name).is_some());
+    for (pos, name) in STRUCTURAL.iter().enumerate() {
+        let index = component_index(name);
+        if let Some(value) = init.get(name) {
+            parts[index] = value.to_string();
+        } else if first_specified.map(|first| pos < first).unwrap_or(true) {
+            if let Some(base) = &base_parts {
+                parts[index] = base[index].clone();
             }
         }
-        let mut components = Vec::new();
-        let mut has_regexp_groups = false;
-        for name in COMPONENTS {
-            let pattern = init.get(name).unwrap_or("*").to_string();
-            if pattern.contains('(') {
-                has_regexp_groups = true;
+    }
+    parts[1] = init.username.clone().unwrap_or_default();
+    parts[2] = init.password.clone().unwrap_or_default();
+    // Relative pathname resolves against the base directory.
+    if init.pathname.is_some() {
+        if let Some(base) = &base_parts {
+            let path = parts[5].clone();
+            if !path.starts_with('/') && !path.is_empty() {
+                let dir = match base[5].rfind('/') {
+                    Some(at) => &base[5][..at + 1],
+                    None => "/",
+                };
+                parts[5] = format!("{dir}{path}");
             }
-            components.push(Component::compile(name, &pattern)?);
         }
-        Ok(UrlPattern {
-            components,
-            has_regexp_groups,
-        })
     }
-
-    /// Compile from a pattern string, optionally against a
-    /// base URL for relative patterns.
-    pub fn from_string(pattern: &str, base: Option<&str>) -> Result<UrlPattern, String> {
-        let text;
-        let pattern = if has_scheme(pattern) {
-            pattern
-        } else if let Some(base) = base {
-            text = resolve_relative(pattern, base)
-                .ok_or_else(|| format!("URLPattern: cannot resolve '{pattern}' against base"))?;
-            &text
-        } else if pattern.starts_with('/') {
-            // Pathname-only pattern: everything else wild.
-            return UrlPattern::from_init(&UrlPatternInit {
-                pathname: Some(pattern.to_string()),
-                ..Default::default()
-            });
-        } else {
-            return Err(format!(
-                "URLPattern: '{pattern}' is not an absolute URL pattern and no base URL was given"
-            ));
-        };
-        let parts = split_pattern(pattern)
-            .ok_or_else(|| format!("URLPattern: invalid pattern '{pattern}'"))?;
-        let mut init = UrlPatternInit::default();
-        for (index, name) in COMPONENTS.iter().enumerate() {
-            // Empty search/hash in a string pattern mean "must
-            // be empty" only when the delimiter was written;
-            // split_pattern encodes that distinction.
-            init.set(name, parts[index].clone());
-        }
-        UrlPattern::from_init(&init)
-    }
-
-    pub fn component_pattern(&self, name: &str) -> &str {
-        COMPONENTS
-            .iter()
-            .position(|c| *c == name)
-            .and_then(|i| self.components.get(i))
-            .map(|c| c.pattern.as_str())
-            .unwrap_or("*")
-    }
-
-    /// `test(input[, base])`: input is a URL string or an
-    /// init-shaped component list (already split by caller).
-    pub fn test_url(&self, input: &str, base: Option<&str>) -> bool {
-        self.exec_url(input, base).is_some()
-    }
-
-    pub fn exec_url(&self, input: &str, base: Option<&str>) -> Option<UrlPatternMatch> {
-        let parts = split_url(input, base)?;
-        // Validate it is a real absolute URL when it claims a
-        // scheme the address parser understands; opaque
-        // schemes (data:, mailto:) still match component-wise.
-        let _ = parse_absolute(input);
-        self.exec_parts(parts, vec![input.to_string()])
-    }
-
-    pub fn exec_parts(&self, parts: Vec<String>, inputs: Vec<String>) -> Option<UrlPatternMatch> {
-        let mut matched = Vec::new();
-        for (component, value) in self.components.iter().zip(parts.iter()) {
-            matched.push(component.exec(value)?);
-        }
-        Some(UrlPatternMatch {
-            inputs,
-            components: matched,
-        })
-    }
+    parts[0] = parts[0].trim_end_matches(':').to_ascii_lowercase();
+    parts[3] = parts[3].to_ascii_lowercase();
+    parts[4] = canonical_concrete_port(&parts[4].clone(), &parts[0].clone())?;
+    parts[5] = encode_concrete(&remove_dot_segments(&parts[5].clone()), "^|{}");
+    parts[6] = encode_concrete(
+        parts[6]
+            .strip_prefix('?')
+            .unwrap_or(&parts[6])
+            .to_string()
+            .as_str(),
+        "",
+    );
+    parts[7] = encode_concrete(
+        parts[7]
+            .strip_prefix('#')
+            .unwrap_or(&parts[7])
+            .to_string()
+            .as_str(),
+        "",
+    );
+    parts[1] = encode_concrete(&parts[1].clone(), "/:;=@[\\]^|");
+    parts[2] = encode_concrete(&parts[2].clone(), "/:;=@[\\]^|");
+    Some(parts)
 }
 
-/// Split pattern text into components. Unlike `split_url`, an
-/// absent `?`/`#` yields `*` (unconstrained) while a present
-/// but empty one yields `` (must be empty), per spec.
-fn split_pattern(pattern: &str) -> Option<Vec<String>> {
-    let (scheme, rest) = pattern.split_once(':')?;
-    let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let (authority, tail) = match rest.find(['/', '?', '#']) {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((ui, hp)) => (ui, hp),
-        None => ("", authority),
-    };
-    let (username, password) = match userinfo.split_once(':') {
-        Some((u, p)) => (u, p),
-        None => (userinfo, "*"),
-    };
-    let username = if userinfo.is_empty() { "*" } else { username };
-    let (hostname, port) = split_host_port(hostport);
-    let port = if port.is_empty() && !hostport.contains(':') {
-        "*"
-    } else {
-        port
-    };
-    let (before_hash, hash) = match tail.split_once('#') {
-        Some((b, h)) => (b, h.to_string()),
-        None => (tail, "*".to_string()),
-    };
-    let (pathname, search) = match before_hash.split_once('?') {
-        Some((p, s)) => (p.to_string(), s.to_string()),
-        None => (before_hash.to_string(), "*".to_string()),
-    };
-    let pathname = if pathname.is_empty() {
-        if authority.is_empty() {
-            "*".to_string()
-        } else {
-            "/".to_string()
-        }
-    } else {
-        pathname
-    };
-    Some(vec![
-        scheme.to_ascii_lowercase(),
-        username.to_string(),
-        password.to_string(),
-        hostname.to_ascii_lowercase(),
-        port.to_string(),
-        pathname,
-        search,
-        hash,
-    ])
+#[derive(Clone, Debug)]
+enum Token {
+    /// Fixed text, escapes retained as written.
+    Fixed(String),
+    Group {
+        name: String,
+        /// Custom regex source; `None` = component default
+        /// (or `.*` for a wildcard, flagged by `wildcard`).
+        regex: Option<String>,
+        wildcard: bool,
+        modifier: Option<char>,
+    },
+    Brace {
+        inner: Vec<Token>,
+        modifier: Option<char>,
+    },
 }
 
-/// Translate one component pattern to regex source.
-fn translate(
+#[derive(Default)]
+struct ParseState {
+    wildcard: usize,
+    names: Vec<String>,
+    has_regexp: bool,
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '$'
+}
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Parse one component pattern into tokens, validating group
+/// names (identifier, no duplicates within the component),
+/// modifiers (only directly after a group, never doubled),
+/// braces, escapes and custom-regex groups.
+fn parse_tokens(
     component: &str,
     pattern: &str,
-    names: &mut Vec<String>,
-    wildcard: &mut usize,
+    state: &mut ParseState,
     depth: usize,
-) -> Result<String, String> {
+) -> Result<Vec<Token>, String> {
     if depth > 16 {
         return Err("URLPattern: pattern nested too deeply".into());
     }
+    if component == "hostname"
+        && pattern.starts_with('[')
+        && pattern.ends_with(']')
+        && pattern.len() > 2
+    {
+        return Ok(vec![Token::Fixed(pattern.to_string())]);
+    }
     let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::new();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut fixed = String::new();
     let mut i = 0;
+    let flush = |fixed: &mut String, tokens: &mut Vec<Token>| {
+        if !fixed.is_empty() {
+            tokens.push(Token::Fixed(std::mem::take(fixed)));
+        }
+    };
     while i < chars.len() {
         match chars[i] {
             '\\' => {
-                // Escaped literal character.
-                if i + 1 < chars.len() {
-                    push_escaped(&mut out, chars[i + 1]);
-                    i += 2;
-                } else {
+                if i + 1 >= chars.len() {
                     return Err("URLPattern: trailing backslash in pattern".into());
                 }
+                fixed.push('\\');
+                fixed.push(chars[i + 1]);
+                i += 2;
             }
             ':' => {
-                // Named group :name or :name(regex).
                 let start = i + 1;
-                let mut j = start;
-                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                    j += 1;
-                }
-                if j == start {
+                if start >= chars.len() || !is_name_start(chars[start]) {
                     return Err(format!(
                         "URLPattern: ':' must be followed by a group name in '{pattern}'"
                     ));
                 }
+                let mut j = start;
+                while j < chars.len() && is_name_char(chars[j]) {
+                    j += 1;
+                }
                 let name: String = chars[start..j].iter().collect();
-                let (inner, next) = if j < chars.len() && chars[j] == '(' {
-                    let (regex_text, after) = read_balanced(&chars, j)?;
-                    (regex_text, after)
+                if state.names.contains(&name) {
+                    return Err(format!(
+                        "URLPattern: duplicate group name '{name}' in {component} pattern"
+                    ));
+                }
+                state.names.push(name.clone());
+                let (regex, next) = if j < chars.len() && chars[j] == '(' {
+                    let (text, after) = read_balanced(&chars, j)?;
+                    validate_custom_regex(&text)?;
+                    state.has_regexp = true;
+                    (Some(text), after)
                 } else {
-                    (default_group_regex(component).to_string(), j)
+                    (None, j)
                 };
-                names.push(name.clone());
-                out.push_str(&format!("(?<{name}>{inner})"));
-                i = apply_modifier(&chars, next, &mut out);
+                flush(&mut fixed, &mut tokens);
+                let (modifier, after) = read_modifier(&chars, next, pattern)?;
+                tokens.push(Token::Group {
+                    name,
+                    regex,
+                    wildcard: false,
+                    modifier,
+                });
+                i = after;
             }
             '*' => {
-                let name = wildcard.to_string();
-                *wildcard += 1;
-                names.push(name.clone());
-                out.push_str(&format!("(?<__crabby_w{name}>.*)"));
-                i = apply_modifier(&chars, i + 1, &mut out);
+                let name = state.wildcard.to_string();
+                state.wildcard += 1;
+                flush(&mut fixed, &mut tokens);
+                let (modifier, after) = read_modifier(&chars, i + 1, pattern)?;
+                tokens.push(Token::Group {
+                    name,
+                    regex: None,
+                    wildcard: true,
+                    modifier,
+                });
+                i = after;
             }
             '(' => {
-                // Unnamed custom-regex group.
-                let (regex_text, after) = read_balanced(&chars, i)?;
-                let name = wildcard.to_string();
-                *wildcard += 1;
-                names.push(name.clone());
-                out.push_str(&format!("(?<__crabby_w{name}>{regex_text})"));
-                i = apply_modifier(&chars, after, &mut out);
+                let (text, after) = read_balanced(&chars, i)?;
+                validate_custom_regex(&text)?;
+                state.has_regexp = true;
+                let name = state.wildcard.to_string();
+                state.wildcard += 1;
+                flush(&mut fixed, &mut tokens);
+                let (modifier, after) = read_modifier(&chars, after, pattern)?;
+                tokens.push(Token::Group {
+                    name,
+                    regex: Some(text),
+                    wildcard: false,
+                    modifier,
+                });
+                i = after;
             }
             '{' => {
-                // Brace group, usually with a modifier: {/edit}?
                 let (inner_text, after) = read_brace_group(&chars, i)?;
-                let inner = translate(component, &inner_text, names, wildcard, depth + 1)?;
-                out.push_str(&format!("(?:{inner})"));
-                i = apply_modifier(&chars, after, &mut out);
+                let inner = parse_tokens(component, &inner_text, state, depth + 1)?;
+                flush(&mut fixed, &mut tokens);
+                let (modifier, after) = read_modifier(&chars, after, pattern)?;
+                tokens.push(Token::Brace { inner, modifier });
+                i = after;
+            }
+            '}' => {
+                return Err(format!("URLPattern: unmatched '}}' in '{pattern}'"));
+            }
+            '?' | '+' => {
+                return Err(format!(
+                    "URLPattern: modifier '{}' must follow a group in '{pattern}'",
+                    chars[i]
+                ));
             }
             c => {
-                push_escaped(&mut out, c);
+                fixed.push(c);
                 i += 1;
             }
         }
     }
-    Ok(out)
+    flush(&mut fixed, &mut tokens);
+    Ok(tokens)
 }
 
-fn apply_modifier(chars: &[char], at: usize, out: &mut String) -> usize {
+fn read_modifier(
+    chars: &[char],
+    at: usize,
+    pattern: &str,
+) -> Result<(Option<char>, usize), String> {
     if at < chars.len() && matches!(chars[at], '?' | '+' | '*') {
-        out.push(chars[at]);
-        at + 1
+        // `*` after a group is the repeat modifier only when
+        // it is not itself starting a wildcard capture with
+        // following fixed text glued on; the spec grammar
+        // always reads it as the modifier here.
+        if at + 1 < chars.len() && matches!(chars[at + 1], '?' | '+') {
+            return Err(format!("URLPattern: doubled modifier in '{pattern}'"));
+        }
+        Ok((Some(chars[at]), at + 1))
     } else {
-        at
+        Ok((None, at))
     }
+}
+
+/// A custom regex group must be non-empty ASCII, contain no
+/// unnamed capturing group and no numeric backreference
+/// (named groups, non-capturing groups and lookaround are
+/// allowed, per spec).
+fn validate_custom_regex(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("URLPattern: empty custom regex group".into());
+    }
+    if !text.is_ascii() {
+        return Err("URLPattern: custom regex group must be ASCII".into());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() && chars[i + 1] != '0' {
+                    return Err("URLPattern: numeric backreference in custom regex group".into());
+                }
+                i += 2;
+            }
+            '(' => {
+                let ok = i + 1 < chars.len()
+                    && chars[i + 1] == '?'
+                    && i + 2 < chars.len()
+                    && (matches!(chars[i + 2], ':' | '=' | '!')
+                        || (chars[i + 2] == '<'
+                            && i + 3 < chars.len()
+                            && (matches!(chars[i + 3], '=' | '!') || is_name_start(chars[i + 3]))));
+                if !ok {
+                    return Err("URLPattern: unnamed capturing group in custom regex group".into());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Count named capturing groups inside a custom regex (they
+/// occupy capture ordinals in the compiled matcher).
+fn inner_capture_count(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i + 3 < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '('
+            && chars[i + 1] == '?'
+            && chars[i + 2] == '<'
+            && is_name_start(chars[i + 3])
+        {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Rewrite named groups in a repeated copy of a custom regex
+/// to non-capturing groups (the regex engine rejects
+/// duplicate names; `\k<name>` still refers to the first).
+fn dename_regex(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            out.push(chars[i]);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '('
+            && i + 3 < chars.len()
+            && chars[i + 1] == '?'
+            && chars[i + 2] == '<'
+            && is_name_start(chars[i + 3])
+        {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j] != '>' {
+                j += 1;
+            }
+            out.push_str("(?:");
+            i = j + 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn default_group_regex(component: &str) -> &'static str {
@@ -581,11 +942,240 @@ fn default_group_regex(component: &str) -> &'static str {
     }
 }
 
+fn prefix_char(component: &str) -> Option<char> {
+    match component {
+        "pathname" => Some('/'),
+        "hostname" => Some('.'),
+        _ => None,
+    }
+}
+
 fn push_escaped(out: &mut String, c: char) {
-    if ".+*?()|[]{}^$#&-~".contains(c) {
+    if ".+*?()|[]{}^$#&-~\\".contains(c) {
         out.push('\\');
     }
     out.push(c);
+}
+
+/// Emit fixed pattern text as regex source.
+fn emit_fixed(text: &str, out: &mut String) {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                push_escaped(out, next);
+            }
+        } else {
+            push_escaped(out, c);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Emitter {
+    ordinal: usize,
+    names: Vec<(String, usize)>,
+}
+
+impl Emitter {
+    fn capture_name(&mut self, display: &str, regex: Option<&str>) -> String {
+        let synthetic = format!("__crabby_g{}", self.ordinal);
+        self.names.push((display.to_string(), self.ordinal));
+        self.ordinal += 1 + regex.map(inner_capture_count).unwrap_or(0);
+        synthetic
+    }
+
+    fn emit_tokens(&mut self, component: &str, tokens: &[Token], out: &mut String) {
+        let mut index = 0;
+        while index < tokens.len() {
+            match &tokens[index] {
+                Token::Fixed(text) => {
+                    // A following modified group may claim the
+                    // trailing prefix character (`/` or `.`).
+                    let mut text = text.as_str();
+                    let mut prefix = String::new();
+                    if let Some(Token::Group {
+                        modifier: Some(_), ..
+                    }) = tokens.get(index + 1)
+                    {
+                        if let Some(pc) = prefix_char(component) {
+                            if text.ends_with(pc) && !text.ends_with(&format!("\\{pc}")) {
+                                prefix = pc.to_string();
+                                text = &text[..text.len() - pc.len_utf8()];
+                            }
+                        }
+                    }
+                    emit_fixed(text, out);
+                    if !prefix.is_empty() {
+                        if let Token::Group {
+                            name,
+                            regex,
+                            wildcard,
+                            modifier,
+                        } = &tokens[index + 1]
+                        {
+                            self.emit_group(
+                                component,
+                                name,
+                                regex.as_deref(),
+                                *wildcard,
+                                *modifier,
+                                &prefix,
+                                out,
+                            );
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    index += 1;
+                }
+                Token::Group {
+                    name,
+                    regex,
+                    wildcard,
+                    modifier,
+                } => {
+                    self.emit_group(
+                        component,
+                        name,
+                        regex.as_deref(),
+                        *wildcard,
+                        *modifier,
+                        "",
+                        out,
+                    );
+                    index += 1;
+                }
+                Token::Brace { inner, modifier } => {
+                    self.emit_brace(component, inner, *modifier, out);
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    fn group_value(&self, component: &str, regex: Option<&str>, wildcard: bool) -> String {
+        if wildcard {
+            ".*".to_string()
+        } else if let Some(text) = regex {
+            text.to_string()
+        } else {
+            default_group_regex(component).to_string()
+        }
+    }
+
+    fn emit_group(
+        &mut self,
+        component: &str,
+        name: &str,
+        regex: Option<&str>,
+        wildcard: bool,
+        modifier: Option<char>,
+        prefix: &str,
+        out: &mut String,
+    ) {
+        let value = self.group_value(component, regex, wildcard);
+        let synthetic = self.capture_name(name, regex);
+        let mut prefix_re = String::new();
+        for c in prefix.chars() {
+            push_escaped(&mut prefix_re, c);
+        }
+        match modifier {
+            None => {
+                out.push_str(&format!("(?<{synthetic}>{value})"));
+            }
+            Some('?') => {
+                if prefix.is_empty() {
+                    out.push_str(&format!("(?<{synthetic}>{value})?"));
+                } else {
+                    out.push_str(&format!("(?:{prefix_re}(?<{synthetic}>{value}))?"));
+                }
+            }
+            Some(modifier @ ('+' | '*')) => {
+                // Repeated capture joins repetitions with the
+                // prefix delimiter: `:id+` captures `a/b/c`.
+                let repeat_value = dename_regex(&value);
+                let joined = if prefix.is_empty() {
+                    format!("(?:{value})(?:(?:{repeat_value}))*")
+                } else {
+                    format!("(?:{value})(?:{prefix_re}(?:{repeat_value}))*")
+                };
+                if modifier == '+' {
+                    out.push_str(&format!("{prefix_re}(?<{synthetic}>{joined})"));
+                } else if prefix.is_empty() {
+                    out.push_str(&format!("(?<{synthetic}>{joined})?"));
+                } else {
+                    out.push_str(&format!("(?:{prefix_re}(?<{synthetic}>{joined}))?"));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_brace(
+        &mut self,
+        component: &str,
+        inner: &[Token],
+        modifier: Option<char>,
+        out: &mut String,
+    ) {
+        // A repeated brace holding one group plus fixed
+        // prefix/suffix captures the joined repetitions:
+        // `{/:id}+` captures `a/b`, `{:sub.}+` captures `a.b`.
+        if matches!(modifier, Some('+' | '*')) {
+            let mut prefix = String::new();
+            let mut suffix = String::new();
+            let mut group: Option<(&str, Option<&str>, bool)> = None;
+            let mut simple = true;
+            for token in inner {
+                match token {
+                    Token::Fixed(text) => {
+                        if group.is_none() {
+                            prefix.push_str(text);
+                        } else {
+                            suffix.push_str(text);
+                        }
+                    }
+                    Token::Group {
+                        name,
+                        regex,
+                        wildcard,
+                        modifier: None,
+                    } if group.is_none() => {
+                        group = Some((name, regex.as_deref(), *wildcard));
+                    }
+                    _ => simple = false,
+                }
+            }
+            if simple {
+                if let Some((name, regex, wildcard)) = group {
+                    let value = self.group_value(component, regex, wildcard);
+                    let synthetic = self.capture_name(name, regex);
+                    let mut prefix_re = String::new();
+                    emit_fixed(&prefix, &mut prefix_re);
+                    let mut suffix_re = String::new();
+                    emit_fixed(&suffix, &mut suffix_re);
+                    let repeat_value = dename_regex(&value);
+                    let joined =
+                        format!("(?:{value})(?:{suffix_re}{prefix_re}(?:{repeat_value}))*");
+                    if modifier == Some('+') {
+                        out.push_str(&format!("{prefix_re}(?<{synthetic}>{joined}){suffix_re}"));
+                    } else {
+                        out.push_str(&format!(
+                            "(?:{prefix_re}(?<{synthetic}>{joined}){suffix_re})?"
+                        ));
+                    }
+                    return;
+                }
+            }
+        }
+        let mut inner_re = String::new();
+        self.emit_tokens(component, inner, &mut inner_re);
+        match modifier {
+            None => out.push_str(&format!("(?:{inner_re})")),
+            Some(m) => out.push_str(&format!("(?:{inner_re}){m}")),
+        }
+    }
 }
 
 /// Read `(...)` starting at `at`, honouring escapes and
@@ -606,8 +1196,18 @@ fn read_balanced(chars: &[char], at: usize) -> Result<(String, usize), String> {
             continue;
         }
         match c {
-            '[' => in_class = true,
-            ']' => in_class = false,
+            '[' => {
+                in_class = true;
+                if depth >= 1 {
+                    inner.push(c);
+                }
+            }
+            ']' => {
+                in_class = false;
+                if depth >= 1 {
+                    inner.push(c);
+                }
+            }
             '(' if !in_class => {
                 depth += 1;
                 if depth > 1 {
@@ -632,28 +1232,50 @@ fn read_balanced(chars: &[char], at: usize) -> Result<(String, usize), String> {
     Err("URLPattern: unbalanced '(' in pattern".into())
 }
 
+/// Read `{...}` starting at `at`. Braces inside a custom
+/// regex group (e.g. `\d{2}`) do not nest.
 fn read_brace_group(chars: &[char], at: usize) -> Result<(String, usize), String> {
     let mut depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut in_class = false;
     let mut inner = String::new();
     let mut i = at;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            if depth >= 1 {
+                inner.push(c);
+                inner.push(chars[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
         match c {
-            '\\' if i + 1 < chars.len() => {
+            '[' if paren_depth > 0 => {
+                in_class = true;
+                inner.push(c);
+            }
+            ']' if paren_depth > 0 => {
+                in_class = false;
+                inner.push(c);
+            }
+            '(' if !in_class => {
+                paren_depth += 1;
                 if depth >= 1 {
                     inner.push(c);
-                    inner.push(chars[i + 1]);
                 }
-                i += 2;
-                continue;
             }
-            '{' => {
+            ')' if !in_class && paren_depth > 0 => {
+                paren_depth -= 1;
+                inner.push(c);
+            }
+            '{' if paren_depth == 0 => {
                 depth += 1;
                 if depth > 1 {
                     inner.push(c);
                 }
             }
-            '}' => {
+            '}' if paren_depth == 0 => {
                 depth -= 1;
                 if depth == 0 {
                     return Ok((inner, i + 1));
@@ -671,6 +1293,619 @@ fn read_brace_group(chars: &[char], at: usize) -> Result<(String, usize), String
     Err("URLPattern: unbalanced '{' in pattern".into())
 }
 
+/// Canonical pattern text for one component: strip a leading
+/// delimiter the init form tolerates (`https:`, `?q`, `#h`),
+/// lowercase protocol/hostname fixed text (group names keep
+/// their case), percent-encode literal text the way URL
+/// parsing would, remove dot segments from the pathname,
+/// and normalize a literal port (default port becomes `""`
+/// when the protocol is a literal with that default).
+fn canonicalize_pattern(
+    component: &str,
+    raw: &str,
+    literal_protocol: Option<&str>,
+) -> Result<String, String> {
+    let mut text = raw.to_string();
+    match component {
+        "protocol" => {
+            if let Some(stripped) = text.strip_suffix(':') {
+                if !stripped.ends_with('\\') {
+                    text = stripped.to_string();
+                }
+            }
+        }
+        "search" => {
+            if let Some(stripped) = text.strip_prefix('?') {
+                text = stripped.to_string();
+            }
+        }
+        "hash" => {
+            if let Some(stripped) = text.strip_prefix('#') {
+                text = stripped.to_string();
+            }
+        }
+        _ => {}
+    }
+    if component == "port" && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(protocol) = literal_protocol {
+            if default_port(protocol) == Some(text.as_str()) {
+                return Ok(String::new());
+            }
+        }
+        let stripped = text.trim_start_matches('0');
+        return Ok(if stripped.is_empty() {
+            "0".to_string()
+        } else {
+            stripped.to_string()
+        });
+    }
+    // Validate + rebuild fixed text canonically. Group,
+    // wildcard, brace and modifier syntax is preserved.
+    let mut state = ParseState::default();
+    let tokens = parse_tokens(component, &text, &mut state, 0)?;
+    let mut out = String::new();
+    write_canonical_tokens(component, &tokens, &mut out);
+    if component == "pathname" && !out.contains('(') && !out.contains('{') {
+        out = remove_dot_segments_pattern(&out);
+    }
+    Ok(out)
+}
+
+fn write_canonical_tokens(component: &str, tokens: &[Token], out: &mut String) {
+    for token in tokens {
+        match token {
+            Token::Fixed(text) => {
+                let mut chars = text.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some(next)
+                                if matches!(
+                                    next,
+                                    ':' | '*' | '{' | '}' | '(' | ')' | '+' | '?' | '|' | '\\'
+                                ) =>
+                            {
+                                out.push('\\');
+                                out.push(next);
+                            }
+                            Some(next) => {
+                                out.push_str(&encode_concrete(&next.to_string(), "^|{}"));
+                            }
+                            None => {}
+                        }
+                    } else if matches!(component, "protocol" | "hostname") {
+                        out.push_str(&encode_concrete(
+                            &c.to_ascii_lowercase().to_string(),
+                            "^|{}",
+                        ));
+                    } else {
+                        out.push_str(&encode_concrete(&c.to_string(), "^|{}"));
+                    }
+                }
+            }
+            Token::Group {
+                name,
+                regex,
+                wildcard,
+                modifier,
+            } => {
+                if *wildcard {
+                    out.push('*');
+                } else if regex.is_some() && name.bytes().all(|b| b.is_ascii_digit()) {
+                    out.push_str(&format!("({})", regex.as_deref().unwrap_or("")));
+                } else {
+                    out.push(':');
+                    out.push_str(name);
+                    if let Some(regex) = regex {
+                        out.push_str(&format!("({regex})"));
+                    }
+                }
+                if let Some(m) = modifier {
+                    out.push(*m);
+                }
+            }
+            Token::Brace { inner, modifier } => {
+                out.push('{');
+                write_canonical_tokens(component, inner, out);
+                out.push('}');
+                if let Some(m) = modifier {
+                    out.push(*m);
+                }
+            }
+        }
+    }
+}
+
+/// The literal protocol value when the protocol pattern is
+/// plain fixed text (for default-port canonicalization).
+fn literal_protocol(pattern: &str) -> Option<String> {
+    let text = pattern.strip_suffix(':').unwrap_or(pattern);
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && !text.is_empty()
+    {
+        Some(text.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+impl UrlPattern {
+    /// Compile from an init dictionary. Components left open
+    /// inherit from `base_url` when they are more specific
+    /// than the least specific component supplied (username
+    /// and password never inherit); the rest are `*`. A
+    /// relative pathname resolves against the base directory.
+    pub fn from_init(init: &UrlPatternInit) -> Result<UrlPattern, String> {
+        let mut init = init.clone();
+        if let Some(base) = init.base_url.clone() {
+            let base_parts = split_url_absolute(&base)
+                .ok_or_else(|| format!("URLPattern: invalid base URL '{base}'"))?;
+            // Relative pathname resolution (before inheritance
+            // bookkeeping: pathname counts as supplied).
+            if let Some(path) = init.pathname.clone() {
+                if !path.is_empty()
+                    && !path.starts_with('/')
+                    && !path.starts_with(['*', ':', '{', '('])
+                {
+                    let dir = match base_parts[5].rfind('/') {
+                        Some(at) => &base_parts[5][..at + 1],
+                        None => "/",
+                    };
+                    init.pathname = Some(format!("{dir}{path}"));
+                }
+            }
+            let first_specified = STRUCTURAL.iter().position(|name| init.get(name).is_some());
+            for (pos, name) in STRUCTURAL.iter().enumerate() {
+                if init.get(name).is_none()
+                    && first_specified.map(|first| pos < first).unwrap_or(true)
+                {
+                    let value = escape_fixed(&base_parts[component_index(name)]);
+                    init.set(name, value);
+                }
+            }
+        }
+        let protocol_literal = init.protocol.as_deref().and_then(literal_protocol);
+        let mut components = Vec::new();
+        let mut has_regexp_groups = false;
+        for name in COMPONENTS {
+            let raw = init.get(name).unwrap_or("*");
+            let pattern = canonicalize_pattern(name, raw, protocol_literal.as_deref())?;
+            let (component, has_regexp) = Component::compile(name, &pattern, init.ignore_case)?;
+            has_regexp_groups |= has_regexp;
+            components.push(component);
+        }
+        Ok(UrlPattern {
+            components,
+            has_regexp_groups,
+            ignore_case: init.ignore_case,
+        })
+    }
+
+    /// Compile from a pattern string, optionally against a
+    /// base URL for relative patterns.
+    pub fn from_string(pattern: &str, base: Option<&str>) -> Result<UrlPattern, String> {
+        Self::from_string_with_options(pattern, base, false)
+    }
+
+    pub fn from_string_with_options(
+        pattern: &str,
+        base: Option<&str>,
+        ignore_case: bool,
+    ) -> Result<UrlPattern, String> {
+        // Escaped protocol colon: `about\:blank`.
+        if let Some(at) = find_escaped_colon(pattern) {
+            let (protocol, rest) = (&pattern[..at], &pattern[at + 2..]);
+            if !protocol.contains(['/', '?', '#']) {
+                return Self::from_opaque(protocol, rest, ignore_case);
+            }
+        }
+        if let Some(colon) = find_protocol_colon(pattern) {
+            let protocol = &pattern[..colon];
+            let rest = &pattern[colon + 1..];
+            if rest.starts_with("//") {
+                let parts = split_pattern(pattern)
+                    .ok_or_else(|| format!("URLPattern: invalid pattern '{pattern}'"))?;
+                return Self::from_parts(parts, ignore_case);
+            }
+            let plain_special = literal_protocol(protocol)
+                .map(|p| is_special_scheme(&p))
+                .unwrap_or(false);
+            if plain_special && base.is_some() {
+                // `https:foo` against a base is a relative
+                // pathname pattern, not an absolute one.
+                return Self::from_relative(pattern, base.unwrap(), ignore_case);
+            }
+            if rest.starts_with([':', '{', '*', '(']) && !plain_special {
+                return Self::from_opaque(protocol, rest, ignore_case);
+            }
+            return Err(format!(
+                "URLPattern: '{pattern}' is not an absolute URL pattern \
+                 (escape the protocol colon, e.g. 'about\\:blank', \
+                 or supply a base URL)"
+            ));
+        }
+        if let Some(base) = base {
+            return Self::from_relative(pattern, base, ignore_case);
+        }
+        if pattern.starts_with('/') {
+            // Pathname-only pattern: everything else wild.
+            // (The spec constructor throws here; accepting is
+            // a documented, more permissive divergence.)
+            let (pathname, search, hash) = split_tail(pattern);
+            return UrlPattern::from_init(&UrlPatternInit {
+                pathname: Some(pathname),
+                search: Some(search),
+                hash: Some(hash),
+                ignore_case,
+                ..Default::default()
+            });
+        }
+        Err(format!(
+            "URLPattern: '{pattern}' is not an absolute URL pattern and no base URL was given"
+        ))
+    }
+
+    fn from_parts(parts: Vec<String>, ignore_case: bool) -> Result<UrlPattern, String> {
+        let mut init = UrlPatternInit {
+            ignore_case,
+            ..Default::default()
+        };
+        for (index, name) in COMPONENTS.iter().enumerate() {
+            init.set(name, parts[index].clone());
+        }
+        UrlPattern::from_init(&init)
+    }
+
+    fn from_opaque(protocol: &str, rest: &str, ignore_case: bool) -> Result<UrlPattern, String> {
+        let (pathname, search, hash) = split_tail(rest);
+        Self::from_parts(
+            vec![
+                protocol.to_string(),
+                "*".to_string(),
+                "*".to_string(),
+                String::new(),
+                String::new(),
+                pathname,
+                search,
+                hash,
+            ],
+            ignore_case,
+        )
+    }
+
+    /// Relative pattern string against a base URL: `foo`,
+    /// `../admin/*`, `/foo`, `//other/foo` (a pathname),
+    /// `?q=1`, `#frag`, and `""` (the base directory).
+    fn from_relative(pattern: &str, base: &str, ignore_case: bool) -> Result<UrlPattern, String> {
+        let base_parts = split_url_absolute(base)
+            .ok_or_else(|| format!("URLPattern: invalid base URL '{base}'"))?;
+        let mut init = UrlPatternInit {
+            base_url: Some(base.to_string()),
+            ignore_case,
+            ..Default::default()
+        };
+        if pattern.is_empty() {
+            let dir = match base_parts[5].rfind('/') {
+                Some(at) => &base_parts[5][..at + 1],
+                None => "/",
+            };
+            init.pathname = Some(escape_fixed(dir));
+            return UrlPattern::from_init(&init);
+        }
+        if let Some(search) = pattern.strip_prefix('?') {
+            let (search, hash) = match search.split_once('#') {
+                Some((s, h)) => (s.to_string(), Some(h.to_string())),
+                None => (search.to_string(), None),
+            };
+            init.search = Some(search);
+            init.hash = hash;
+            return UrlPattern::from_init(&init);
+        }
+        if let Some(hash) = pattern.strip_prefix('#') {
+            init.hash = Some(hash.to_string());
+            return UrlPattern::from_init(&init);
+        }
+        let (pathname, search, hash) = split_tail(pattern);
+        init.pathname = Some(pathname);
+        // In a constructor string an absent `?`/`#` means
+        // unconstrained, but a present `#` with no `?` pins
+        // the search to empty.
+        if search != "*" || hash != "*" {
+            init.search = Some(search);
+        }
+        if hash != "*" {
+            init.hash = Some(hash);
+        }
+        UrlPattern::from_init(&init)
+    }
+
+    pub fn component_pattern(&self, name: &str) -> &str {
+        COMPONENTS
+            .iter()
+            .position(|c| *c == name)
+            .and_then(|i| self.components.get(i))
+            .map(|c| c.pattern.as_str())
+            .unwrap_or("*")
+    }
+
+    /// `test(input[, base])` for a URL-string input.
+    pub fn test_url(&self, input: &str, base: Option<&str>) -> bool {
+        self.exec_url(input, base).is_some()
+    }
+
+    pub fn exec_url(&self, input: &str, base: Option<&str>) -> Option<UrlPatternMatch> {
+        let parts = split_url(input, base)?;
+        self.exec_parts(parts, vec![input.to_string()])
+    }
+
+    pub fn exec_parts(&self, parts: Vec<String>, inputs: Vec<String>) -> Option<UrlPatternMatch> {
+        let mut matched = Vec::new();
+        for (component, value) in self.components.iter().zip(parts.iter()) {
+            matched.push(component.exec(value)?);
+        }
+        Some(UrlPatternMatch {
+            inputs,
+            components: matched,
+        })
+    }
+}
+
+/// Index of the first `\:` that appears before any `/`, `?`
+/// or `#` (an escaped protocol colon).
+fn find_escaped_colon(pattern: &str) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'/' | b'?' | b'#' => return None,
+            b'\\' if bytes[i + 1] == b':' => return Some(i),
+            b'\\' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Index of the protocol colon: the first unescaped `:`
+/// before any unescaped `/`, `?` or `#`, outside braces.
+/// A leading `:name` group is a protocol group, so its colon
+/// (at index 0) is not the separator; the separator is the
+/// colon after the group name.
+fn find_protocol_colon(pattern: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = pattern.char_indices().collect();
+    let mut brace_depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        match c {
+            '\\' => i += 1,
+            '{' => brace_depth += 1,
+            '}' => brace_depth -= 1,
+            // A `?` directly after a brace group is its
+            // modifier (`http{s}?://...`), not a delimiter.
+            '?' if brace_depth == 0 && i > 0 && chars[i - 1].1 == '}' => {}
+            '/' | '?' | '#' if brace_depth == 0 => return None,
+            ':' if brace_depth == 0 => {
+                if at == 0 {
+                    // `:proto://...`: skip the group name.
+                    i += 1;
+                    while i < chars.len() && is_name_char(chars[i].1) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                return Some(at);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split a pattern tail (path + optional search/hash) into
+/// pathname/search/hash pattern text. An absent `?`/`#`
+/// yields `*`; a present-but-empty one yields `""`; a `#`
+/// with no `?` pins search to `""`. A `?` directly after a
+/// group is its modifier, not the search delimiter.
+fn split_tail(tail: &str) -> (String, String, String) {
+    let (before_hash, hash) = match find_hash_delim(tail) {
+        Some(at) => (&tail[..at], tail[at + 1..].to_string()),
+        None => (tail, "*".to_string()),
+    };
+    let (pathname, search) = match find_search_delim(before_hash) {
+        Some(at) => (
+            before_hash[..at].to_string(),
+            before_hash[at + 1..].to_string(),
+        ),
+        None => {
+            let search = if hash == "*" { "*" } else { "" };
+            (before_hash.to_string(), search.to_string())
+        }
+    };
+    (pathname, search, hash)
+}
+
+fn find_hash_delim(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    let mut paren_depth = 0i32;
+    for (at, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth -= 1,
+            '#' if paren_depth == 0 => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_search_delim(text: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut paren_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        match c {
+            '\\' => i += 1,
+            '(' => paren_depth += 1,
+            ')' => paren_depth -= 1,
+            '{' if paren_depth == 0 => brace_depth += 1,
+            '}' if paren_depth == 0 => brace_depth -= 1,
+            '?' if paren_depth == 0 && brace_depth == 0 => {
+                // Modifier when it directly follows a group:
+                // `)`, `}`, `*`, or a `:name`.
+                if i > 0 {
+                    let prev = chars[i - 1].1;
+                    if matches!(prev, ')' | '}' | '*') {
+                        i += 1;
+                        continue;
+                    }
+                    if is_name_char(prev) {
+                        let mut j = i - 1;
+                        while j > 0 && is_name_char(chars[j - 1].1) {
+                            j -= 1;
+                        }
+                        if j > 0 && chars[j - 1].1 == ':' {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+                return Some(at);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split an absolute pattern string into component pattern
+/// text. Absent port with a hostname means the default port
+/// (`""`); absent pathname/search/hash mean `*` (with the
+/// search pinned to `""` when only a hash is present); the
+/// username is the whole userinfo unless an escaped `\:`
+/// separates the password.
+fn split_pattern_host_port(hostport: &str) -> (&str, &str) {
+    if hostport.starts_with('[') {
+        return split_host_port(hostport);
+    }
+    // Port separator: the last colon outside braces/parens
+    // (`{:subdomain.}?shop.example` has none;
+    // `example.com::port` has port `:port`;
+    // `:sub.example.com` is a hostname group, no port).
+    let mut colons = Vec::new();
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for (at, c) in hostport.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' | '(' => depth += 1,
+            '}' | ')' => depth -= 1,
+            ':' if depth == 0 => colons.push(at),
+            _ => {}
+        }
+    }
+    match colons.last() {
+        None => (hostport, ""),
+        Some(&last) if last == 0 => (hostport, ""),
+        Some(&last) if hostport[..last].ends_with(':') => {
+            (&hostport[..last - 1], &hostport[last..])
+        }
+        Some(&last) => (&hostport[..last], &hostport[last + 1..]),
+    }
+}
+
+/// End of the authority in a pattern string: the first
+/// `/`, `?` or `#` outside braces/parens, where a `?`
+/// directly after a group is its modifier
+/// (`{:subdomain.}?shop.example/...`).
+fn find_authority_end(rest: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = rest.char_indices().collect();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        match c {
+            '\\' => i += 1,
+            '{' | '(' => depth += 1,
+            '}' | ')' => depth -= 1,
+            '/' | '#' if depth == 0 => return Some(at),
+            '?' if depth == 0 => {
+                let prev = if i > 0 { chars[i - 1].1 } else { ' ' };
+                if !matches!(prev, '}' | ')' | '*') {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_pattern(pattern: &str) -> Option<Vec<String>> {
+    let colon = find_protocol_colon(pattern)?;
+    let scheme = &pattern[..colon];
+    let rest = pattern[colon + 1..].strip_prefix("//")?;
+    let (authority, tail) = match find_authority_end(rest) {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((ui, hp)) => (ui, hp),
+        None => ("", authority),
+    };
+    let (username, password) = if userinfo.is_empty() {
+        ("*".to_string(), "*".to_string())
+    } else if let Some(at) = userinfo.find("\\:") {
+        (userinfo[..at].to_string(), userinfo[at + 2..].to_string())
+    } else {
+        (userinfo.to_string(), "*".to_string())
+    };
+    let (hostname, port) = split_pattern_host_port(hostport);
+    let port = if hostname.is_empty() && port.is_empty() {
+        String::new()
+    } else {
+        port.to_string()
+    };
+    let (pathname, search, hash) = if tail.is_empty() {
+        ("*".to_string(), "*".to_string(), "*".to_string())
+    } else {
+        let (pathname, search, hash) = split_tail(tail);
+        let pathname = if pathname.is_empty() {
+            "/".to_string()
+        } else {
+            pathname
+        };
+        (pathname, search, hash)
+    };
+    Some(vec![
+        scheme.to_string(),
+        username,
+        password,
+        hostname.to_string(),
+        port,
+        pathname,
+        search,
+        hash,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,68 +1918,646 @@ mod tests {
             .and_then(|(_, v)| v.clone())
     }
 
+    fn components(p: &UrlPattern) -> Vec<&str> {
+        COMPONENTS.iter().map(|c| p.component_pattern(c)).collect()
+    }
+
+    /// Spec-vector table (WHATWG URLPattern standard,
+    /// introduction + constructor-string / component-pattern
+    /// sections; expected values cross-checked against a
+    /// spec-conformant implementation). Each row:
+    /// (pattern string, base, input, expected test result).
     #[test]
-    fn string_pattern_named_and_wildcard() {
-        let p = UrlPattern::from_string("https://*.example.com/users/:id", None).unwrap();
-        let m = p
-            .exec_url("https://api.example.com/users/42", None)
-            .expect("match");
-        assert_eq!(group(&m, "hostname", "0").as_deref(), Some("api"));
-        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("42"));
-        assert!(p.test_url("https://api.example.com/users/42/edit", None) == false);
-        assert!(!p.test_url("http://api.example.com/users/42", None));
-        assert_eq!(p.component_pattern("protocol"), "https");
-        assert_eq!(p.component_pattern("search"), "*");
+    fn spec_vectors_string_patterns() {
+        let vectors: &[(&str, Option<&str>, &str, bool)] = &[
+            // Introduction examples.
+            (
+                "https://example.com/:category/*",
+                None,
+                "https://example.com/products/",
+                true,
+            ),
+            (
+                "https://example.com/:category/*",
+                None,
+                "https://example.com/blog/our-greatest-product-ever",
+                true,
+            ),
+            (
+                "https://example.com/:category/*",
+                None,
+                "https://example.com/",
+                false,
+            ),
+            (
+                "https://example.com/:category/*",
+                None,
+                "http://example.com/products/",
+                false,
+            ),
+            (
+                "https://example.com/:category/*",
+                None,
+                "https://example.com:8443/blog/x",
+                false,
+            ),
+            (
+                "http{s}?://{:subdomain.}?shop.example/products/:id([0-9]+)#reviews",
+                None,
+                "https://shop.example/products/74205#reviews",
+                true,
+            ),
+            (
+                "http{s}?://{:subdomain.}?shop.example/products/:id([0-9]+)#reviews",
+                None,
+                "https://kathryn@voyager.shop.example/products/74656#reviews",
+                true,
+            ),
+            (
+                "http{s}?://{:subdomain.}?shop.example/products/:id([0-9]+)#reviews",
+                None,
+                "http://insecure.shop.example/products/1701#reviews",
+                true,
+            ),
+            (
+                "http{s}?://{:subdomain.}?shop.example/products/:id([0-9]+)#reviews",
+                None,
+                "https://shop.example/products/",
+                false,
+            ),
+            (
+                "http{s}?://{:subdomain.}?shop.example/products/:id([0-9]+)#reviews",
+                None,
+                "http://shop.example:8080/products/0#reviews",
+                false,
+            ),
+            (
+                "../admin/*",
+                Some("https://discussion.example/forum/?page=2"),
+                "https://discussion.example/admin/",
+                true,
+            ),
+            (
+                "../admin/*",
+                Some("https://discussion.example/forum/?page=2"),
+                "https://edd:librarian@discussion.example/admin/update?id=1",
+                true,
+            ),
+            // Wildcards and named groups.
+            (
+                "https://*.example.com/users/:id",
+                None,
+                "https://api.example.com/users/42",
+                true,
+            ),
+            (
+                "https://*.example.com/users/:id",
+                None,
+                "https://example.com/users/42",
+                false,
+            ),
+            (
+                "https://*.example.com/users/:id",
+                None,
+                "https://a.b.example.com/users/42",
+                true,
+            ),
+            (
+                "https://*.example.com/users/:id",
+                None,
+                "https://api.example.com/users/42/edit",
+                false,
+            ),
+            ("*://example.com/", None, "https://example.com/", true),
+            (":proto://example.com/", None, "https://example.com/", true),
+            (
+                "https://example.com/*",
+                None,
+                "https://example.com/a/b/c",
+                true,
+            ),
+            ("https://example.com/*", None, "https://example.com/", true),
+            // Default port / absent components.
+            (
+                "https://example.com/",
+                None,
+                "https://example.com:443/",
+                true,
+            ),
+            (
+                "https://example.com:443/",
+                None,
+                "https://example.com/",
+                true,
+            ),
+            (
+                "https://example.com/",
+                None,
+                "https://example.com:8443/",
+                false,
+            ),
+            (
+                "https://example.com:*/*",
+                None,
+                "https://example.com:8443/x",
+                true,
+            ),
+            (
+                "https://example.com",
+                None,
+                "https://example.com/any/path?q=1#h",
+                true,
+            ),
+            (
+                "https://example.com/p",
+                None,
+                "https://example.com/p?x=1#h",
+                true,
+            ),
+            (
+                "https://example.com/p?",
+                None,
+                "https://example.com/p",
+                true,
+            ),
+            (
+                "https://example.com/p?",
+                None,
+                "https://example.com/p?x=1",
+                false,
+            ),
+            (
+                "https://example.com/p#",
+                None,
+                "https://example.com/p",
+                true,
+            ),
+            (
+                "https://example.com/p#",
+                None,
+                "https://example.com/p?x=1",
+                false,
+            ),
+            (
+                "https://example.com/p#frag",
+                None,
+                "https://example.com/p#frag",
+                true,
+            ),
+            (
+                "https://example.com/p#frag",
+                None,
+                "https://example.com/p?x=1#frag",
+                false,
+            ),
+            (
+                "https://example.com:8080/p?q=:q#frag",
+                None,
+                "https://example.com:8080/p?q=hi#frag",
+                true,
+            ),
+            (
+                "https://example.com::port/",
+                None,
+                "https://example.com:8080/",
+                true,
+            ),
+            (
+                "https://example.com::port/",
+                None,
+                "https://example.com/",
+                false,
+            ),
+            // Canonicalization of input and pattern.
+            ("https://EXAMPLE.com/B", None, "https://example.com/B", true),
+            (
+                "https://example.com/b",
+                None,
+                "https://EXAMPLE.com:443/a/../b",
+                true,
+            ),
+            (
+                "https://example.com/a/../b",
+                None,
+                "https://example.com/b",
+                true,
+            ),
+            (
+                "https://example.com/foo",
+                None,
+                "https://example.com\\foo",
+                true,
+            ),
+            // Userinfo: plain `:` starts a group, `\:` separates
+            // username from password.
+            (
+                "https://user\\:pass@example.com/",
+                None,
+                "https://user:pass@example.com/",
+                true,
+            ),
+            (
+                "https://user:pass@example.com/",
+                None,
+                "https://user:pass@example.com/",
+                false,
+            ),
+            (
+                "https://:user@example.com/",
+                None,
+                "https://bob@example.com/",
+                true,
+            ),
+            // Opaque schemes.
+            ("about\\:blank", None, "about:blank", true),
+            ("mailto::address", None, "mailto:someone@example.com", true),
+            // Relative patterns against a base.
+            (
+                "docs/:page",
+                Some("https://example.com/a/b"),
+                "https://example.com/a/docs/intro",
+                true,
+            ),
+            (
+                "/docs/:page",
+                Some("https://example.com/a/b"),
+                "https://example.com/docs/intro",
+                true,
+            ),
+            (
+                "?q=1",
+                Some("https://example.com/a/b"),
+                "https://example.com/a/b?q=1",
+                true,
+            ),
+            (
+                "#frag",
+                Some("https://example.com/a/b?q=1"),
+                "https://example.com/a/b?q=1#frag",
+                true,
+            ),
+            (
+                "",
+                Some("https://example.com/a/b?q=1#h"),
+                "https://example.com/a/",
+                true,
+            ),
+            (
+                "//other.com/foo",
+                Some("https://example.com/a"),
+                "https://example.com//other.com/foo",
+                true,
+            ),
+            // Relative test inputs.
+            ("https://example.com/docs/:page", None, "/docs/intro", false),
+        ];
+        assert!(vectors.len() >= 50, "vector count {}", vectors.len());
+        for (pattern, base, input, expected) in vectors {
+            let compiled = UrlPattern::from_string(pattern, *base)
+                .unwrap_or_else(|e| panic!("pattern {pattern:?} base {base:?}: {e}"));
+            assert_eq!(
+                compiled.test_url(input, None),
+                *expected,
+                "pattern {pattern:?} base {base:?} input {input:?}"
+            );
+        }
+        // Relative input with an explicit base at test time.
+        let p = UrlPattern::from_string("https://example.com/docs/:page", None).unwrap();
+        assert!(p.test_url("/docs/intro", Some("https://example.com/")));
     }
 
     #[test]
-    fn custom_regex_and_optional_brace_group() {
-        let p = UrlPattern::from_string("/items/:id(\\d+){/edit}?", None).unwrap();
-        assert!(p.has_regexp_groups);
-        let m = p.exec_url("https://x.test/items/7", None).unwrap();
-        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("7"));
-        assert!(p.test_url("https://x.test/items/7/edit", None));
-        assert!(!p.test_url("https://x.test/items/abc", None));
-    }
-
-    #[test]
-    fn init_dict_and_base_resolution() {
+    fn spec_vectors_init_patterns_and_groups() {
+        // Optional group swallows its preceding slash.
         let p = UrlPattern::from_init(&UrlPatternInit {
-            pathname: Some("/docs/:page".into()),
-            base_url: Some("https://example.com/start".into()),
+            pathname: Some("/p/:id?".into()),
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(p.component_pattern("hostname"), "example.com");
-        assert!(p.test_url("https://example.com/docs/intro", None));
-        assert!(!p.test_url("https://other.com/docs/intro", None));
-        // Relative test input against an explicit base.
-        assert!(p.test_url("/docs/intro", Some("https://example.com/")));
-        let rel = UrlPattern::from_string("docs/:page", Some("https://example.com/a/b")).unwrap();
-        assert!(rel.test_url("https://example.com/a/docs/intro", None));
+        assert!(p.test_url("https://x/p", None));
+        assert!(!p.test_url("https://x/p/", None));
+        assert!(p.test_url("https://x/p/42", None));
+        let m = p.exec_url("https://x/p", None).unwrap();
+        assert_eq!(group(&m, "pathname", "id"), None);
+        // Braces keep the slash mandatory.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/p/{:id}?".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!p.test_url("https://x/p", None));
+        assert!(p.test_url("https://x/p/", None));
+        // Repeated groups join captures with the delimiter.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/p/:id+".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!p.test_url("https://x/p", None));
+        let m = p.exec_url("https://x/p/a/b/c", None).unwrap();
+        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("a/b/c"));
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/p/:id*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(p.test_url("https://x/p", None));
+        assert!(!p.test_url("https://x/p/", None));
+        let m = p.exec_url("https://x/p/a/b", None).unwrap();
+        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("a/b"));
+        // Repeated brace groups.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("{/:id}+".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("https://x/a/b", None).unwrap();
+        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("a/b"));
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            hostname: Some("{:sub.}+example.com".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("https://a.b.example.com/", None).unwrap();
+        assert_eq!(group(&m, "hostname", "sub").as_deref(), Some("a.b"));
+        // Hostname group stops at the dot; repeat without a
+        // prefix delimiter cannot cross it.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            hostname: Some(":sub+.example.com".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(p.test_url("https://a.example.com/", None));
+        assert!(!p.test_url("https://a.b.example.com/", None));
+        // Custom regex, unnamed groups numbered in order.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/(\\d+)/:x/*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(p.has_regexp_groups);
+        let m = p.exec_url("https://x/12/a/b/c", None).unwrap();
+        assert_eq!(group(&m, "pathname", "0").as_deref(), Some("12"));
+        assert_eq!(group(&m, "pathname", "x").as_deref(), Some("a"));
+        assert_eq!(group(&m, "pathname", "1").as_deref(), Some("b/c"));
+        // Named group nested in a custom regex does not shift
+        // the outer capture mapping.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:id((?<a>\\d+)-\\d+)/:rest".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("https://x/12-34/tail", None).unwrap();
+        assert_eq!(group(&m, "pathname", "id").as_deref(), Some("12-34"));
+        assert_eq!(group(&m, "pathname", "rest").as_deref(), Some("tail"));
+        // Identifier group names: `$` and unicode allowed.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:$id".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("https://x/v", None).unwrap();
+        assert_eq!(group(&m, "pathname", "$id").as_deref(), Some("v"));
+        // Percent-encoding canonicalization.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/café".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(p.component_pattern("pathname"), "/caf%C3%A9");
+        assert!(p.test_url("https://x/caf%C3%A9", None));
+        assert!(p.test_url("https://x/café", None));
+        // Init delimiters are stripped, host/protocol lowered.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            protocol: Some("HTTPS:".into()),
+            hostname: Some("EXAMPLE.com".into()),
+            search: Some("?q=1".into()),
+            hash: Some("#frag".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            components(&p),
+            vec!["https", "*", "*", "example.com", "*", "*", "q=1", "frag"]
+        );
+        // ignoreCase.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/Foo".into()),
+            ignore_case: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(p.test_url("https://x/foo", None));
+        assert!(p.test_url("https://x/FOO", None));
     }
 
     #[test]
-    fn search_hash_and_port_components() {
-        let p = UrlPattern::from_string("https://example.com:8080/p?q=:q#frag", None).unwrap();
-        assert!(p.test_url("https://example.com:8080/p?q=hi#frag", None));
-        assert!(!p.test_url("https://example.com/p?q=hi#frag", None));
-        let m = p
-            .exec_url("https://example.com:8080/p?q=hi#frag", None)
-            .unwrap();
-        assert_eq!(group(&m, "search", "q").as_deref(), Some("hi"));
-        // No '?' in pattern = any search; '?' with empty = none.
-        let any = UrlPattern::from_string("https://example.com/p", None).unwrap();
-        assert!(any.test_url("https://example.com/p?x=1", None));
-        let none = UrlPattern::from_string("https://example.com/p?", None).unwrap();
-        assert!(none.test_url("https://example.com/p", None));
-        assert!(!none.test_url("https://example.com/p?x=1", None));
+    fn base_inheritance_matrix() {
+        let base = Some("https://user:pass@example.com:8080/a/b?q=1#h".to_string());
+        let with = |init: UrlPatternInit| {
+            UrlPattern::from_init(&UrlPatternInit {
+                base_url: base.clone(),
+                ..init
+            })
+            .unwrap()
+        };
+        // Pathname supplied: protocol/hostname/port inherit,
+        // username/password/search/hash do not.
+        let p = with(UrlPatternInit {
+            pathname: Some("/x".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            components(&p),
+            vec!["https", "*", "*", "example.com", "8080", "/x", "*", "*"]
+        );
+        // Hostname supplied: only protocol inherits.
+        let p = with(UrlPatternInit {
+            hostname: Some("other.com".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            components(&p),
+            vec!["https", "*", "*", "other.com", "*", "*", "*", "*"]
+        );
+        // Search supplied: pathname and origin inherit.
+        let p = with(UrlPatternInit {
+            search: Some("q=2".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            components(&p),
+            vec!["https", "*", "*", "example.com", "8080", "/a/b", "q=2", "*"]
+        );
+        // Nothing supplied: every structural component
+        // inherits; credentials never do.
+        let p = with(UrlPatternInit::default());
+        assert_eq!(
+            components(&p),
+            vec!["https", "*", "*", "example.com", "8080", "/a/b", "q=1", "h"]
+        );
+        // Relative pathname resolves against the base directory.
+        let p = with(UrlPatternInit {
+            pathname: Some("docs/:page".into()),
+            ..Default::default()
+        });
+        assert_eq!(p.component_pattern("pathname"), "/a/docs/:page");
+        // Invalid base is a constructor error.
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/x".into()),
+            base_url: Some("not a url".into()),
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]
-    fn invalid_patterns_error() {
-        assert!(UrlPattern::from_string("not a url", None).is_err());
-        assert!(UrlPattern::from_string("https://example.com/:", None).is_err());
-        assert!(UrlPattern::from_string("https://example.com/:id(\\d+", None).is_err());
+    fn component_getters_canonical() {
+        let p = UrlPattern::from_string("https://example.com/:category/*", None).unwrap();
+        assert_eq!(
+            components(&p),
+            vec![
+                "https",
+                "*",
+                "*",
+                "example.com",
+                "",
+                "/:category/*",
+                "*",
+                "*"
+            ]
+        );
+        assert!(!p.has_regexp_groups);
+        let p = UrlPattern::from_string("https://example.com", None).unwrap();
+        assert_eq!(p.component_pattern("pathname"), "*");
+        let p = UrlPattern::from_string("https://example.com/", None).unwrap();
+        assert_eq!(p.component_pattern("pathname"), "/");
+        let p = UrlPattern::from_string("https://example.com:0443/", None).unwrap();
+        assert_eq!(p.component_pattern("port"), "443");
+        let p = UrlPattern::from_string("https://user:pass@example.com/", None).unwrap();
+        assert_eq!(p.component_pattern("username"), "user:pass");
+        assert_eq!(p.component_pattern("password"), "*");
+    }
+
+    #[test]
+    fn invalid_patterns_error_never_panic() {
+        let invalid_strings = [
+            "not a url",
+            "about:blank",
+            "data:text/plain,hi",
+            "https:foo",
+            "https://example.com/:",
+            "https://example.com/:1abc",
+            "https://example.com/:id(\\d+",
+            "https://example.com/{/foo",
+            "https://example.com/foo}",
+            "https://example.com/foo\\",
+        ];
+        for pattern in invalid_strings {
+            assert!(
+                UrlPattern::from_string(pattern, None).is_err(),
+                "expected error for {pattern:?}"
+            );
+        }
+        let invalid_pathnames = [
+            "/:id/:id",     // duplicate group name
+            "/:id()",       // empty custom regex
+            "/:id((\\d+))", // unnamed capturing group inside
+            "/:id(café)",   // non-ASCII custom regex
+            "/foo?",        // modifier after fixed text
+            "/a+b",         // modifier after fixed text
+            "/:id??",       // doubled modifier
+            "/{/foo",       // unbalanced brace
+            "/foo}",        // stray brace
+            "/foo\\",       // trailing backslash
+        ];
+        for pathname in invalid_pathnames {
+            assert!(
+                UrlPattern::from_init(&UrlPatternInit {
+                    pathname: Some(pathname.into()),
+                    ..Default::default()
+                })
+                .is_err(),
+                "expected error for pathname {pathname:?}"
+            );
+        }
+        // Hostile length / group counts are bounded errors.
+        let long = format!("/{}", "a".repeat(8192));
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some(long),
+            ..Default::default()
+        })
+        .is_err());
+        let many_groups = (0..200)
+            .map(|i| format!(":g{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some(format!("/{many_groups}")),
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn pathological_patterns_are_bounded() {
+        // The regex engine's step budget (MAX_REGEX_STEPS)
+        // bounds backtracking structurally: these complete
+        // with a match/no-match answer instead of hanging.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/*/*/*/*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let input = format!("https://x/{}", "a/".repeat(200));
+        let _ = p.test_url(&input, None);
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:id((?:a|aa)+)".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let input = format!("https://x/{}b", "a".repeat(60));
+        assert!(!p.test_url(&input, None));
+    }
+
+    #[test]
+    fn relative_and_init_inputs() {
+        // Relative string input without a base: empty
+        // protocol/hostname, pathname rooted.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("foo?x=1#h", None).unwrap();
+        assert_eq!(m.component("pathname").unwrap().input, "/foo");
+        assert_eq!(m.component("protocol").unwrap().input, "");
+        assert_eq!(group(&m, "pathname", "0").as_deref(), Some("foo"));
+        assert!(!p.test_url("?x=1", None));
+        assert!(!p.test_url("", None));
+        // Init-dictionary input: omitted components are empty,
+        // baseURL fills structural components.
+        let parts = split_init_input(&UrlPatternInit {
+            pathname: Some("/42".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(parts[5], "/42");
+        assert_eq!(parts[0], "");
+        let parts = split_init_input(&UrlPatternInit {
+            pathname: Some("1".into()),
+            base_url: Some("https://example.com/a/b".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(parts[0], "https");
+        assert_eq!(parts[3], "example.com");
+        assert_eq!(parts[5], "/a/1");
+        assert!(split_init_input(&UrlPatternInit {
+            pathname: Some("/x".into()),
+            base_url: Some("::".into()),
+            ..Default::default()
+        })
+        .is_none());
     }
 }

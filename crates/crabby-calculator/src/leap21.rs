@@ -806,21 +806,33 @@ pub fn gf2_poly_gcd(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn gf2_poly_mod_mul(a: &[u8], b: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
-    let product = gf2_poly_mul(a, b)?;
-    Some(gf2_poly_divmod(&product, modulus)?.1)
-}
-
-fn gf2_poly_mod_pow(base: &[u8], mut exp: u64, modulus: &[u8]) -> Option<Vec<u8>> {
-    let mut acc = vec![1u8];
-    let mut cur = gf2_poly_divmod(base, modulus)?.1;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = gf2_poly_mod_mul(&acc, &cur, modulus)?;
-        }
-        cur = gf2_poly_mod_mul(&cur, &cur, modulus)?;
-        exp >>= 1;
+    // Raw multiply/reduce without the public 512-coefficient
+    // input cap: reduced operands have degree < deg(modulus)
+    // <= 511, so the product legitimately reaches 1021
+    // coefficients and the capped public helpers refused it.
+    if modulus.is_empty() || a.len() > 1024 || b.len() > 1024 {
+        return None;
     }
-    Some(acc)
+    if a.is_empty() || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rem = vec![0u8; a.len() + b.len() - 1];
+    for (i, &ca) in a.iter().enumerate() {
+        if ca == 1 {
+            for (j, &cb) in b.iter().enumerate() {
+                rem[i + j] ^= cb;
+            }
+        }
+    }
+    let mut rem = gf2_trim(rem);
+    while rem.len() >= modulus.len() && !rem.is_empty() {
+        let shift = rem.len() - modulus.len();
+        for (j, &cb) in modulus.iter().enumerate() {
+            rem[shift + j] ^= cb;
+        }
+        rem = gf2_trim(rem);
+    }
+    Some(rem)
 }
 
 /// Rabin's irreducibility test over GF(2).
@@ -834,9 +846,18 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         return Some(true);
     }
     let x = vec![0u8, 1];
+    // x^(2^k) (mod p) by k repeated squarings: forming the
+    // exponent 1u64 << m overflowed for degree m >= 64,
+    // well inside the accepted input cap.
+    let x_pow_2 = |k: usize| -> Option<Vec<u8>> {
+        let mut cur = x.clone();
+        for _ in 0..k {
+            cur = gf2_poly_mod_mul(&cur, &cur, &p)?;
+        }
+        Some(cur)
+    };
     // x^(2^m) == x (mod p)
-    let x_pow = gf2_poly_mod_pow(&x, 1u64 << m, &p)?;
-    if x_pow != x {
+    if x_pow_2(m)? != x {
         return Some(false);
     }
     // For each prime divisor q of m: gcd(p, x^(2^(m/q)) - x) == 1.
@@ -844,7 +865,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
     let mut q = 2usize;
     while q * q <= rest {
         if rest % q == 0 {
-            let h = gf2_poly_mod_pow(&x, 1u64 << (m / q), &p)?;
+            let h = x_pow_2(m / q)?;
             let diff = gf2_poly_add(&h, &x)?;
             if gf2_poly_gcd(&p, &diff)? != vec![1] {
                 return Some(false);
@@ -856,7 +877,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         q += 1;
     }
     if rest > 1 {
-        let h = gf2_poly_mod_pow(&x, 1u64 << (m / rest), &p)?;
+        let h = x_pow_2(m / rest)?;
         let diff = gf2_poly_add(&h, &x)?;
         if gf2_poly_gcd(&p, &diff)? != vec![1] {
             return Some(false);
@@ -2778,6 +2799,49 @@ impl PermGroup {
         Some(())
     }
 
+    /// A small generating set that provably generates
+    /// exactly `elements`, or `None` for a forged non-group.
+    /// `checked()` verifies only shape (distinct elements,
+    /// identity present); a forged element list that is not
+    /// closed was accepted and conjugacy/derived answers
+    /// described a non-group. The stored generators are
+    /// used when they reproduce the element list; otherwise
+    /// (e.g. stabiliser subgroups carry none) a generating
+    /// set is built greedily — each added generator at
+    /// least doubles the subgroup order, so at most ~13 are
+    /// needed at the order cap — and the closure must match
+    /// the element list exactly.
+    fn validated_generators(&self) -> Option<Vec<Vec<usize>>> {
+        self.checked()?;
+        let element_set: HashSet<&Vec<usize>> = self.elements.iter().collect();
+        let matches = |group: &PermGroup| {
+            group.elements.len() == self.elements.len()
+                && group.elements.iter().all(|e| element_set.contains(e))
+        };
+        if !self.generators.is_empty() {
+            if let Some(group) = PermGroup::generated(self.degree, &self.generators) {
+                if matches(&group) {
+                    return Some(self.generators.clone());
+                }
+            }
+        }
+        let mut gens: Vec<Vec<usize>> = Vec::new();
+        let mut current = PermGroup::generated(self.degree, &gens)?;
+        for element in &self.elements {
+            if !current.elements.contains(element) {
+                gens.push(element.clone());
+                if gens.len() > MAX_PERM_GENERATORS {
+                    return None;
+                }
+                current = PermGroup::generated(self.degree, &gens)?;
+                if current.elements.len() > self.elements.len() {
+                    return None;
+                }
+            }
+        }
+        matches(&current).then_some(gens)
+    }
+
     pub fn order(&self) -> Option<usize> {
         self.checked()?;
         Some(self.elements.len())
@@ -2792,9 +2856,12 @@ impl PermGroup {
     }
 
     pub fn is_abelian(&self) -> Option<bool> {
-        self.checked()?;
-        for a in &self.elements {
-            for b in &self.elements {
+        // Generators pairwise commuting is enough, and
+        // validates the group: the element-pair loop was
+        // order^2 compositions (25M at the cap).
+        let gens = self.validated_generators()?;
+        for a in &gens {
+            for b in &gens {
                 if perm_compose(a, b)? != perm_compose(b, a)? {
                     return Some(false);
                 }
@@ -2845,10 +2912,11 @@ impl PermGroup {
 
     /// Centre: elements commuting with every group element.
     pub fn center(&self) -> Option<Vec<Vec<usize>>> {
-        self.checked()?;
+        // Commuting with every generator is enough.
+        let gens = self.validated_generators()?;
         let mut out = Vec::new();
         'outer: for a in &self.elements {
-            for b in &self.elements {
+            for b in &gens {
                 if perm_compose(a, b)? != perm_compose(b, a)? {
                     continue 'outer;
                 }
@@ -2858,42 +2926,54 @@ impl PermGroup {
         Some(out)
     }
 
-    /// Derived (commutator) subgroup, generated by all
-    /// commutators of element pairs.
+    /// Derived (commutator) subgroup. Computed as the
+    /// normal closure of the generator commutators: with
+    /// G = <S>, G' is generated by the conjugates of
+    /// {[s, t] : s, t in S} (the quotient by that normal
+    /// closure is abelian, and it lies inside G'). The
+    /// element-pair double loop was order^2 commutators,
+    /// and its verification path re-hashed the whole group
+    /// per pair through `contains` — effectively
+    /// non-terminating for S7.
     pub fn derived_subgroup(&self) -> Option<PermGroup> {
-        self.checked()?;
-        let mut gens: Vec<Vec<usize>> = Vec::new();
+        let gens = self.validated_generators()?;
+        let mut conjugates: Vec<Vec<usize>> = Vec::new();
         let mut seen: HashSet<Vec<usize>> = HashSet::new();
-        for a in &self.elements {
-            for b in &self.elements {
-                let c = perm_commutator(a, b)?;
-                if seen.insert(c.clone()) {
-                    gens.push(c);
-                    if gens.len() > MAX_PERM_GENERATORS {
-                        // Keep the first generators and verify the
-                        // closure contains every commutator; if not,
-                        // refuse rather than under-report.
-                        let group =
-                            PermGroup::generated(self.degree, &gens[..MAX_PERM_GENERATORS])?;
-                        for a2 in &self.elements {
-                            for b2 in &self.elements {
-                                if !group.contains(&perm_commutator(a2, b2)?)? {
-                                    return None;
-                                }
-                            }
-                        }
-                        return Some(group);
+        for a in &gens {
+            for b in &gens {
+                let commutator = perm_commutator(a, b)?;
+                for g in &self.elements {
+                    let conjugate = perm_conjugate(g, &commutator)?;
+                    if seen.insert(conjugate.clone()) {
+                        conjugates.push(conjugate);
                     }
                 }
             }
         }
-        PermGroup::generated(self.degree, &gens)
+        // Incremental generating set: each selected conjugate
+        // lies outside the subgroup so far, at least doubling
+        // its order, so few are selected.
+        let mut selected: Vec<Vec<usize>> = Vec::new();
+        let mut subgroup = PermGroup::generated(self.degree, &selected)?;
+        for conjugate in &conjugates {
+            if !subgroup.elements.contains(conjugate) {
+                selected.push(conjugate.clone());
+                subgroup = PermGroup::generated(self.degree, &selected)?;
+            }
+        }
+        Some(subgroup)
     }
 
     /// Conjugacy classes within the group (each sorted, classes
-    /// ordered by size then first element).
+    /// ordered by size then first element). Each class is the
+    /// orbit under conjugation by the generators (and their
+    /// inverses), not an element-pair double loop.
     pub fn conjugacy_classes(&self) -> Option<Vec<Vec<Vec<usize>>>> {
-        self.checked()?;
+        let gens = self.validated_generators()?;
+        let mut steps: Vec<Vec<usize>> = gens.clone();
+        for g in &gens {
+            steps.push(perm_inverse(g)?);
+        }
         let mut assigned: HashSet<Vec<usize>> = HashSet::new();
         let mut classes = Vec::new();
         for a in &self.elements {
@@ -2901,8 +2981,15 @@ impl PermGroup {
                 continue;
             }
             let mut class: BTreeSet<Vec<usize>> = BTreeSet::new();
-            for g in &self.elements {
-                class.insert(perm_conjugate(g, a)?);
+            let mut queue: VecDeque<Vec<usize>> = VecDeque::from([a.clone()]);
+            class.insert(a.clone());
+            while let Some(current) = queue.pop_front() {
+                for step in &steps {
+                    let conjugate = perm_conjugate(step, &current)?;
+                    if class.insert(conjugate.clone()) {
+                        queue.push_back(conjugate);
+                    }
+                }
             }
             for member in &class {
                 assigned.insert(member.clone());
@@ -2975,9 +3062,13 @@ impl PermGroup {
         if !subgroup.is_subgroup_of(self)? {
             return None;
         }
+        // Conjugating subgroup generators by group generators
+        // is enough (both sides validated as genuine groups).
+        let gens = self.validated_generators()?;
+        let sub_gens = subgroup.validated_generators()?;
         let set: HashSet<&Vec<usize>> = subgroup.elements.iter().collect();
-        for g in &self.elements {
-            for h in &subgroup.elements {
+        for g in &gens {
+            for h in &sub_gens {
                 if !set.contains(&perm_conjugate(g, h)?) {
                     return Some(false);
                 }

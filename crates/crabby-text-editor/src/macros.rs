@@ -610,8 +610,13 @@ pub fn expand_macro(
         macros_used: Vec::new(),
     };
     let mut stack: Vec<String> = Vec::new();
+    // Work budget shared across the whole expansion. The step
+    // cap alone never charged empty macros, so nested invokes
+    // of an empty macro multiplied unchecked (1000^depth
+    // expansions pushing zero steps, never erroring).
+    let mut budget = MAX_PLAYBACK_STEPS;
     for _ in 0..repeat {
-        expand_into(library, entry, &mut stack, &mut plan)?;
+        expand_into(library, entry, &mut stack, &mut plan, &mut budget)?;
     }
     Ok(plan)
 }
@@ -621,7 +626,15 @@ fn expand_into(
     name: &str,
     stack: &mut Vec<String>,
     plan: &mut PlaybackPlan,
+    budget: &mut usize,
 ) -> Result<(), String> {
+    // Every macro entry costs budget, empty or not.
+    if *budget == 0 {
+        return Err(format!(
+            "macro expansion exceeds {MAX_PLAYBACK_STEPS} invocations/steps"
+        ));
+    }
+    *budget -= 1;
     if stack.iter().any(|n| n == name) {
         let mut cycle = stack.clone();
         cycle.push(name.to_string());
@@ -643,8 +656,16 @@ fn expand_into(
                 name: inner,
                 repeat,
             } => {
+                // Validate here too: programmatic macros bypass
+                // the recorder/text-parser repeat checks, and
+                // repeat=usize::MAX on an empty macro looped
+                // forever.
+                if *repeat == 0 || *repeat > MAX_REPEAT {
+                    stack.pop();
+                    return Err(format!("invoke repeat must be 1..={MAX_REPEAT}"));
+                }
                 for _ in 0..*repeat {
-                    expand_into(library, inner, stack, plan)?;
+                    expand_into(library, inner, stack, plan, budget)?;
                 }
             }
             other => {
@@ -1295,5 +1316,39 @@ mod tests {
         assert_eq!(last.repeat_plan().unwrap().len(), 1);
         last.record(vec![]);
         assert_eq!(last.repeat_plan().unwrap().len(), 1);
+    }
+    #[test]
+    fn proof3_empty_macro_invoke_bomb_refused() {
+        // Empty macros push no steps, so the step cap never
+        // charged nested invokes: 1000^5 expansions of nothing.
+        let mut text = String::from("crabby-macro 1\n");
+        for i in 0..5 {
+            text.push_str(&format!("macro m{i}\ninvoke m{} 1000\nend\n", i + 1));
+        }
+        text.push_str("macro m5\nend\n");
+        let library = library_with(&text);
+        assert!(expand_macro(&library, "m0", 1).is_err());
+        // A modest empty-invoke chain still expands fine.
+        let library = library_with("crabby-macro 1\nmacro a\ninvoke b 3\nend\nmacro b\nend\n");
+        assert_eq!(expand_macro(&library, "a", 1).unwrap().steps.len(), 0);
+        // Programmatic invoke repeats are validated at expansion,
+        // not only by the recorder / text parser.
+        let mut library = MacroLibrary::new();
+        library
+            .insert(Macro {
+                name: "a".into(),
+                events: vec![MacroEvent::Invoke {
+                    name: "b".into(),
+                    repeat: usize::MAX,
+                }],
+            })
+            .unwrap();
+        library
+            .insert(Macro {
+                name: "b".into(),
+                events: vec![],
+            })
+            .unwrap();
+        assert!(expand_macro(&library, "a", 1).is_err());
     }
 }

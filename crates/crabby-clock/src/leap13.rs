@@ -873,8 +873,11 @@ pub struct SimReport {
     pub total_lateness_secs: i64,
     /// Seconds with at least one alarm ringing.
     pub speaker_busy_secs: i64,
-    /// True when the timeline hit [`MAX_SIM_EVENTS`] and was
-    /// truncated (totals still cover the whole run).
+    /// True when the timeline hit [`MAX_SIM_EVENTS`] or the
+    /// processed-event cap and was truncated. Totals then
+    /// cover only the processed prefix of the run, not the
+    /// whole horizon (proof round 3: the doc claimed
+    /// otherwise while the cap broke out mid-run).
     pub truncated: bool,
 }
 
@@ -1460,35 +1463,61 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
     let mut rm_schedulable = true;
     for (rank, &i) in order.iter().enumerate() {
         let higher = &order[..rank];
-        let mut r: i128 = tasks[i].wcet_ms as i128;
+        // Arbitrary-deadline analysis over the level-i busy
+        // period: check every job q released before the
+        // busy period ends, not just the first. With
+        // deadline > period and cumulative utilization over
+        // 1, the first job can meet a generous deadline
+        // while backlog grows without bound and later jobs
+        // miss it — the single-job test called that
+        // schedulable.
+        let mut worst: i128 = 0;
         let mut ok = true;
-        let mut converged = false;
-        for _ in 0..10_000 {
-            let mut next: i128 = tasks[i].wcet_ms as i128;
-            for &j in higher {
-                let tj = tasks[j].period_ms as i128;
-                next += ((r + tj - 1) / tj) * tasks[j].wcet_ms as i128;
-            }
-            if next > tasks[i].deadline_ms as i128 {
+        let mut q: i128 = 0;
+        loop {
+            if q > 100_000 {
                 ok = false;
                 break;
             }
-            if next == r {
-                converged = true;
+            let mut w: i128 = (q + 1) * tasks[i].wcet_ms as i128;
+            let mut converged = false;
+            for _ in 0..10_000 {
+                let mut next: i128 = (q + 1) * tasks[i].wcet_ms as i128;
+                for &j in higher {
+                    let tj = tasks[j].period_ms as i128;
+                    next += ((w + tj - 1) / tj) * tasks[j].wcet_ms as i128;
+                }
+                if next == w {
+                    converged = true;
+                    break;
+                }
+                if next < w {
+                    break;
+                }
+                w = next;
+                // Response of job q already past deadline;
+                // further growth only worsens it.
+                if w - q * tasks[i].period_ms as i128 > tasks[i].deadline_ms as i128 {
+                    break;
+                }
+            }
+            if !converged {
+                ok = false;
                 break;
             }
-            if next < r {
+            let r_q = w - q * tasks[i].period_ms as i128;
+            if r_q > tasks[i].deadline_ms as i128 {
+                ok = false;
                 break;
             }
-            r = next;
+            worst = worst.max(r_q);
+            if w <= (q + 1) * tasks[i].period_ms as i128 {
+                break; // busy period ends with job q
+            }
+            q += 1;
         }
-        // Exhausting the iteration cap without a fixed
-        // point is divergence, not schedulability: the
-        // response time is still growing past every bound
-        // tried, so report it unschedulable with no
-        // response time.
-        if ok && converged && r <= tasks[i].deadline_ms as i128 {
-            response[i] = Some(r as i64);
+        if ok {
+            response[i] = Some(worst as i64);
         } else {
             rm_schedulable = false;
         }
@@ -3393,7 +3422,7 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
     if !(-9999..=9999).contains(&year) {
         return None;
     }
-    let holidays = holiday_day_set(defs, year - 1, year + 1)?;
+    let holidays = holiday_day_set(defs, year - 2, year + 2)?;
     let is_off = |day: i64| {
         let wd = crate::time::weekday_from_days(day);
         wd == 0 || wd == 6 || holidays.binary_search(&day).is_ok()
@@ -3404,16 +3433,23 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
     let mut day = start;
     while day <= end {
         if !is_off(day) && is_off(day - 1) && is_off(day + 1) {
+            // Count the whole break, not a silently clamped
+            // 31: a holiday-dense calendar can sandwich a
+            // bridge day in a two-month break. Refuse if the
+            // run reaches the edge of the known holiday set.
             let mut length = 1u32;
             let mut d = day - 1;
-            while is_off(d) && length < 31 {
+            while is_off(d) && length < 1_000 {
                 length += 1;
                 d -= 1;
             }
             let mut d = day + 1;
-            while is_off(d) && length < 31 {
+            while is_off(d) && length < 1_000 {
                 length += 1;
                 d += 1;
+            }
+            if length >= 1_000 {
+                return None;
             }
             if let Some(date) = CivilDate::from_days(day) {
                 out.push(BridgeDay {

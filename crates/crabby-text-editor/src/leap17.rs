@@ -202,15 +202,15 @@ impl std::error::Error for JsonError {}
 /// tolerated but counted), string sizes. Iterative, so depth
 /// itself cannot overflow the stack. Returns the node count.
 pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
-    let mut nodes: usize = 0;
+    // Nodes are charged when pushed, not when popped: a
+    // forged root array with tens of millions of children
+    // otherwise materialised the whole stack before the
+    // node cap ever tripped.
+    let mut nodes: usize = 1;
     let mut stack: Vec<(&JsonValue, usize)> = vec![(value, 1)];
     while let Some((v, depth)) = stack.pop() {
         if depth > MAX_JSON_DEPTH {
             return Err(JsonError::plain("JSON nesting too deep"));
-        }
-        nodes = nodes.saturating_add(1);
-        if nodes > MAX_JSON_NODES {
-            return Err(JsonError::plain("JSON node count exceeds cap"));
         }
         match v {
             JsonValue::Number(raw) => {
@@ -224,18 +224,23 @@ pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
                 }
             }
             JsonValue::Array(items) => {
+                nodes = nodes.saturating_add(items.len());
+                if nodes > MAX_JSON_NODES {
+                    return Err(JsonError::plain("JSON node count exceeds cap"));
+                }
                 for item in items {
                     stack.push((item, depth + 1));
                 }
             }
             JsonValue::Object(members) => {
+                // Member values plus one node per key.
+                nodes = nodes.saturating_add(members.len().saturating_mul(2));
+                if nodes > MAX_JSON_NODES {
+                    return Err(JsonError::plain("JSON node count exceeds cap"));
+                }
                 for (k, member) in members {
                     if k.len() > MAX_LEAP17_BYTES {
                         return Err(JsonError::plain("JSON key exceeds cap"));
-                    }
-                    nodes = nodes.saturating_add(1);
-                    if nodes > MAX_JSON_NODES {
-                        return Err(JsonError::plain("JSON node count exceeds cap"));
                     }
                     stack.push((member, depth + 1));
                 }
@@ -578,10 +583,38 @@ fn write_json(out: &mut String, value: &JsonValue, pretty: bool, depth: usize) {
     }
 }
 
+/// Total scalar (string/key/number) bytes in a validated
+/// value, saturating. Serializers check this *before*
+/// writing: per-string and node caps alone let a forged
+/// value expand to nodes x string-cap bytes of output
+/// before a post-write cap check could refuse it.
+pub fn json_scalar_bytes(value: &JsonValue) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&JsonValue> = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            JsonValue::Number(raw) => total = total.saturating_add(raw.len()),
+            JsonValue::String(s) => total = total.saturating_add(s.len()),
+            JsonValue::Array(items) => stack.extend(items.iter()),
+            JsonValue::Object(members) => {
+                for (k, member) in members {
+                    total = total.saturating_add(k.len());
+                    stack.push(member);
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) => {}
+        }
+    }
+    total
+}
+
 /// Serialize a value (validating forged values first). Output is
 /// capped; pretty uses two-space indent.
 pub fn serialize_json(value: &JsonValue, pretty: bool) -> Result<String, JsonError> {
     validate_json_value(value)?;
+    if json_scalar_bytes(value) > MAX_LEAP17_BYTES.saturating_mul(4) {
+        return Err(JsonError::plain("serialized JSON exceeds cap"));
+    }
     let mut out = String::new();
     write_json(&mut out, value, pretty, 0);
     if out.len() > MAX_LEAP17_BYTES.saturating_mul(4) {
@@ -4534,5 +4567,20 @@ mod tests {
         assert_eq!(invalid.candidates.len(), 1);
         assert!(!invalid.candidates[0].valid);
         assert!(scan_identifiers(&"é".repeat(600_000)).truncated);
+    }
+
+    #[test]
+    fn proof6_serialize_aggregate_scalar_cap() {
+        // Per-string (1 MiB) and node (100k) caps alone let a
+        // forged value write ~100 GB before the post-write
+        // output cap refused it.
+        let value = JsonValue::Array(vec![JsonValue::String("x".repeat(100_000)); 100]);
+        assert!(validate_json_value(&value).is_ok());
+        assert_eq!(json_scalar_bytes(&value), 10_000_000);
+        assert!(serialize_json(&value, false).is_err());
+        // Wide forged arrays are refused by node count
+        // without materialising an unbounded stack.
+        let wide = JsonValue::Array(vec![JsonValue::Null; MAX_JSON_NODES + 1]);
+        assert!(validate_json_value(&wide).is_err());
     }
 }

@@ -128,6 +128,32 @@ const MAX_INLINE_DEPTH: usize = 32;
 /// otherwise force every body row to be padded to that width.
 const MAX_TABLE_COLUMNS: usize = 64;
 
+/// Index of the `)` closing a link destination that starts at
+/// `start` (just after `](`). Angle-bracket destinations
+/// (`<attachments/map (2).png>`) may contain spaces and parens;
+/// plain destinations may contain balanced parens (and, for
+/// bodies written by older imports, spaces). The first
+/// unbalanced `)` closes.
+fn find_link_dest_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) == Some(&'<') {
+        let gt = (start + 1..chars.len()).find(|&i| chars[i] == '>')?;
+        return (chars.get(gt + 1) == Some(&')')).then_some(gt + 1);
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars.get(i + 1).is_some_and(|c| c.is_ascii_punctuation()) => i += 1,
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parse inline markup into spans. Delimiters without a closing
 /// partner stay literal.
 pub fn parse_inline(src: &str) -> Vec<Span> {
@@ -187,7 +213,7 @@ fn parse_inline_depth(src: &str, depth: usize) -> Vec<Span> {
         if c == '!' && chars.get(i + 1) == Some(&'[') {
             if let Some(close) = find(i + 2, &[']']) {
                 if chars.get(close + 1) == Some(&'(') {
-                    if let Some(end) = find(close + 2, &[')']) {
+                    if let Some(end) = find_link_dest_end(&chars, close + 2) {
                         let (src, _title) = split_link_target(&slice(close + 2, end));
                         flush(&mut spans, &mut buf);
                         spans.push(Span {
@@ -356,7 +382,7 @@ fn parse_inline_depth(src: &str, depth: usize) -> Vec<Span> {
         if c == '[' {
             if let Some(close) = find(i + 1, &[']']) {
                 if chars.get(close + 1) == Some(&'(') {
-                    if let Some(end) = find(close + 2, &[')']) {
+                    if let Some(end) = find_link_dest_end(&chars, close + 2) {
                         flush(&mut spans, &mut buf);
                         let (href, _title) = split_link_target(&slice(close + 2, end));
                         spans.push(Span {
@@ -381,19 +407,27 @@ fn parse_inline_depth(src: &str, depth: usize) -> Vec<Span> {
 }
 
 /// Split a link target `url "title"` / `url 'title'` / `<url>`.
+/// Only a quoted tail is a title: an unquoted tail is part of
+/// the destination (attachment paths with spaces, written by
+/// older imports as `attachments/map (2).png`, stay whole).
 pub fn split_link_target(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim();
+    let quoted_title = |tail: &str| -> Option<String> {
+        let tail = tail.trim();
+        let quote = tail.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let title = tail.strip_prefix(quote)?.strip_suffix(quote)?.to_string();
+        (!title.is_empty()).then_some(title)
+    };
     if let Some(rest) = raw.strip_prefix('<') {
         if let Some((url, tail)) = rest.split_once('>') {
-            let title = tail.trim().trim_matches(['"', '\'']).to_string();
-            return (url.to_string(), (!title.is_empty()).then_some(title));
+            return (url.to_string(), quoted_title(tail));
         }
     }
     match raw.split_once(char::is_whitespace) {
-        Some((url, tail)) => {
-            let title = tail.trim().trim_matches(['"', '\'']).to_string();
-            (url.to_string(), (!title.is_empty()).then_some(title))
-        }
+        Some((url, tail)) => match quoted_title(tail) {
+            Some(title) => (url.to_string(), Some(title)),
+            None => (raw.to_string(), None),
+        },
         None => (raw.to_string(), None),
     }
 }
@@ -925,6 +959,30 @@ mod tests {
             }
             other => panic!("expected table, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn link_destinations_angle_balanced_and_legacy_spaced() {
+        // Angle-bracket destination: spaces/parens are part of the path.
+        let blocks = parse_markdown("![map](<attachments/map (2).png>)");
+        match &blocks[0] {
+            Block::Image { src, .. } => assert_eq!(src, "attachments/map (2).png"),
+            other => panic!("expected image, got {other:?}"),
+        }
+        // Legacy plain destination written by older imports.
+        let blocks = parse_markdown("![map](attachments/map (2).png)");
+        match &blocks[0] {
+            Block::Image { src, .. } => assert_eq!(src, "attachments/map (2).png"),
+            other => panic!("expected image, got {other:?}"),
+        }
+        // Balanced parens in a URL, and a quoted title still splits.
+        let spans =
+            parse_inline("[x](https://example.com/a_(b)) and [y](https://example.com \"T\")");
+        let links: Vec<&str> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(
+            links,
+            vec!["https://example.com/a_(b)", "https://example.com"]
+        );
     }
 
     #[test]

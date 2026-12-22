@@ -480,22 +480,24 @@ fn corpus_create_preflight_against_brute_force() {
             })
             .collect();
         let pf = preflight_create(&items);
-        // Brute-force file-is-parent set.
-        let files: Vec<&str> = items
+        // Brute-force file-is-parent set, on the destination
+        // fold preflight judges by: `A` file + `a/b/c` is
+        // file-is-parent on case-insensitive filesystems.
+        let files: Vec<String> = items
             .iter()
             .filter(|i| !i.is_dir)
-            .map(|i| i.archive_name.trim_end_matches('/'))
+            .map(|i| crate::analysis::destination_fold(&i.archive_name))
             .collect();
         let mut want: Vec<String> = Vec::new();
         for item in &items {
-            let key = item.archive_name.trim_end_matches('/');
+            let key = crate::analysis::destination_fold(&item.archive_name);
             for file in &files {
                 if key.len() > file.len()
-                    && key.starts_with(file)
+                    && key.starts_with(file.as_str())
                     && key[file.len()..].starts_with('/')
-                    && !want.contains(&file.to_string())
+                    && !want.contains(file)
                 {
-                    want.push(file.to_string());
+                    want.push(file.clone());
                 }
             }
         }

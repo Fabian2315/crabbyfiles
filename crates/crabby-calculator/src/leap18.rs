@@ -2003,18 +2003,38 @@ impl Copula {
                 bivariate_normal_cdf(h, k, rho)?
             }
             Copula::Clayton { theta } => {
-                let s = u.powf(-theta) + v.powf(-theta) - 1.0;
-                s.powf(-1.0 / theta)
+                // Log-space: u^-theta overflows for large
+                // theta (C read 0, not the comonotonic limit),
+                // and s - 1 cancels for tiny theta (C read 1,
+                // not independence). With a = -theta ln u,
+                // b = -theta ln v: C = exp(-logsumexp(a,b,
+                // log(1 - e^-max)) / theta) via expm1.
+                let a = -theta * u.ln();
+                let b = -theta * v.ln();
+                let m = a.max(b);
+                if m > 40.0 {
+                    let s = (a - m).exp() + (b - m).exp() - (-m).exp();
+                    (-(m + s.ln()) / theta).exp()
+                } else {
+                    // expm1/ln_1p keeps the tiny-theta limit.
+                    (-(a.exp_m1() + b.exp_m1()).ln_1p() / theta).exp()
+                }
             }
             Copula::Gumbel { theta } => {
+                // Scale by max(x, y): x^theta overflows for
+                // large theta (C read 1, not min(u, v)).
                 let x = -u.ln();
                 let y = -v.ln();
-                (-(x.powf(theta) + y.powf(theta)).powf(1.0 / theta)).exp()
+                let m = x.max(y);
+                let inner = m * ((x / m).powf(theta) + (y / m).powf(theta)).powf(1.0 / theta);
+                (-inner).exp()
             }
             Copula::Frank { theta } => {
-                let num = ((-theta * u).exp() - 1.0) * ((-theta * v).exp() - 1.0);
-                let den = (-theta).exp() - 1.0;
-                -(1.0 + num / den).ln() / theta
+                // expm1/ln_1p: the naive form cancels to -0
+                // for tiny theta instead of independence.
+                let num = (-theta * u).exp_m1() * (-theta * v).exp_m1();
+                let den = (-theta).exp_m1();
+                -(num / den).ln_1p() / theta
             }
         };
         // Guard against rounding dust just outside [0, 1],
@@ -2395,7 +2415,12 @@ pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Option<f64> {
     let s = (1.0 - rho * rho).sqrt();
     let integrand = |x: f64| {
         let phi = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
-        phi * normal_cdf_approx((k - rho * x) / s).unwrap_or(0.0)
+        // Clamp before the CDF: (k - rho*x)/s overflows to
+        // inf for rho near 1 and huge k, the CDF refused
+        // inf, and unwrap_or(0.0) turned a saturated 1 into
+        // 0. Beyond +-40 the CDF is 0/1 to f64 precision.
+        let z = ((k - rho * x) / s).clamp(-40.0, 40.0);
+        phi * normal_cdf_approx(z).unwrap_or(if z > 0.0 { 1.0 } else { 0.0 })
     };
     let hi = h.min(10.0);
     let val = adaptive_simpson(&integrand, -10.0, hi, 1e-11, 24)?;
@@ -2585,7 +2610,21 @@ impl GevParams {
             // Euler–Mascheroni.
             return fin(self.mu + self.sigma * 0.577_215_664_901_532_9);
         }
-        fin(self.mu + self.sigma * (gamma_fn(1.0 - self.xi)? - 1.0) / self.xi)
+        // (Gamma(1-xi) - 1)/xi cancels for tiny xi (and
+        // 1 - xi rounds to 1 below 1e-16, erasing the
+        // Euler-Mascheroni term). Series for small |xi|:
+        // ln Gamma(1-xi) = gamma*xi + sum zeta(n) xi^n / n.
+        if self.xi.abs() <= 0.01 {
+            let x = self.xi;
+            let lg = x
+                * (0.577_215_664_901_532_9
+                    + x * (std::f64::consts::PI.powi(2) / 12.0
+                        + x * (1.202_056_903_159_594_2 / 3.0
+                            + x * std::f64::consts::PI.powi(4) / 360.0)));
+            return fin(self.mu + self.sigma * lg.exp_m1() / x);
+        }
+        let lg = crate::engine::lgamma(1.0 - self.xi).ok()?;
+        fin(self.mu + self.sigma * lg.exp_m1() / self.xi)
     }
 
     /// Variance — `None` for `xi >= 1/2`, where it does not
@@ -2597,9 +2636,30 @@ impl GevParams {
         if self.xi == 0.0 {
             return fin(self.sigma * self.sigma * std::f64::consts::PI.powi(2) / 6.0);
         }
-        let g1 = gamma_fn(1.0 - self.xi)?;
-        let g2 = gamma_fn(1.0 - 2.0 * self.xi)?;
-        fin(self.sigma * self.sigma * (g2 - g1 * g1) / (self.xi * self.xi))
+        // Gamma(1-2xi) - Gamma(1-xi)^2 cancels catastrophically
+        // for tiny xi (variance read negative at xi = 1e-8),
+        // and lgamma differences are not accurate enough at
+        // that scale either. Series for small |xi| from
+        // ln Gamma(1+t) = -gamma t + sum (-1)^n zeta(n) t^n/n:
+        // bracket/xi^2 = exp(2 gamma xi + B) * expm1(D)/xi^2
+        // with B = 2 sum zeta(n) xi^n/n and
+        // D = sum zeta(n) (2^n - 2) xi^n/n.
+        if self.xi.abs() <= 0.01 {
+            let x = self.xi;
+            let z2 = std::f64::consts::PI.powi(2) / 6.0;
+            let z3 = 1.202_056_903_159_594_2;
+            let z4 = std::f64::consts::PI.powi(4) / 90.0;
+            let b = x * x * (z2 + x * (2.0 * z3 / 3.0 + x * z4 / 2.0));
+            let d = x
+                * x
+                * (z2 + x * (7.0 * z3 / 3.0 + x * (3.5 * z4 + x * 6.0 * 1.036_927_755_143_37)));
+            let f = (2.0 * 0.577_215_664_901_532_9 * x + b).exp() * d.exp_m1() / (x * x);
+            return fin(self.sigma * self.sigma * f);
+        }
+        let lg1 = crate::engine::lgamma(1.0 - self.xi).ok()?;
+        let lg2 = crate::engine::lgamma(1.0 - 2.0 * self.xi).ok()?;
+        let bracket = (2.0 * lg1).exp() * (lg2 - 2.0 * lg1).exp_m1();
+        fin(self.sigma * self.sigma * bracket / (self.xi * self.xi))
     }
 
     /// Return level for return period `period > 1` (in blocks):
