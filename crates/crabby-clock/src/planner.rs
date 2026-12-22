@@ -19,7 +19,7 @@
 //! `dst`.
 
 use crate::dst::{
-    analytics_coverage_start, effective_offset, resolve_local, rule_for_city, transitions_between,
+    analytics_coverage_start, effective_offset, rule_for_city, transitions_between,
     valid_std_offset, LocalResolution,
 };
 use crate::model::{Alarm, CountdownTimer, Stopwatch, TimerState, WorldCity};
@@ -910,7 +910,12 @@ fn when_unix(date: CivilDate, time: (u32, u32, u32), offset_min: i32) -> Option<
         + time.0 as i128 * 3600
         + time.1 as i128 * 60
         + time.2 as i128;
-    i64::try_from(local - offset_min as i128 * 60).ok()
+    // Supported instant range (year 0..=9999), as in
+    // analytics: a parsed year-10000 instant is not an
+    // answer (proof 16).
+    i64::try_from(local - offset_min as i128 * 60)
+        .ok()
+        .filter(|unix| (-62_167_219_200..=253_402_300_799).contains(unix))
 }
 
 fn time_label(time: (u32, u32, u32)) -> String {
@@ -966,6 +971,7 @@ pub fn parse_time_expression(
         let secs = parse_relative_secs(rest)?;
         let unix = now_unix
             .checked_add(secs)
+            .filter(|unix| (-62_167_219_200..=253_402_300_799).contains(unix))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         return Ok(ParsedWhen {
             unix,
@@ -1230,6 +1236,9 @@ pub fn bedtimes_for_wake(
     count: u32,
 ) -> Result<Vec<SleepOption>, String> {
     validate_sleep_inputs(cycle_min, fall_asleep_min, count)?;
+    if !(-62_167_219_200..=253_402_300_799).contains(&wake_unix) {
+        return Err("that instant is out of range".into());
+    }
     let mut out = Vec::new();
     for cycles in 1..=count {
         let sleep_minutes = cycle_min * cycles as i64;
@@ -1257,6 +1266,9 @@ pub fn wake_times_for_bedtime(
     count: u32,
 ) -> Result<Vec<SleepOption>, String> {
     validate_sleep_inputs(cycle_min, fall_asleep_min, count)?;
+    if !(-62_167_219_200..=253_402_300_799).contains(&bedtime_unix) {
+        return Err("that instant is out of range".into());
+    }
     let mut out = Vec::new();
     for cycles in 1..=count {
         let sleep_minutes = cycle_min * cycles as i64;
@@ -1725,7 +1737,11 @@ pub struct AlarmDstDay {
 }
 
 fn alarm_dst_day(city: &WorldCity, hour: u32, minute: u32, date: CivilDate) -> Option<AlarmDstDay> {
-    let resolution = resolve_local(city, date.year, date.month, date.day, hour, minute, 0)?;
+    // Checked resolver: a wall time in the fold/gap at a
+    // coverage boundary (Apia 2021-04-04) resolved Unique
+    // under the fixed-offset model (proof 16).
+    let resolution =
+        crate::dst::resolve_local_checked(city, date.year, date.month, date.day, hour, minute, 0)?;
     Some(match resolution {
         LocalResolution::Unique(unix) => AlarmDstDay {
             date,
@@ -1855,8 +1871,7 @@ pub struct TimerFinish {
 /// across all timers, soonest first (ties by timer id, then
 /// cycle) — the "what rings next, and after that" view the
 /// single next-timer read cannot give. `horizon_ms` is
-/// clamped to 30 days, at most [`MAX_TIMELINE_TIMERS`] timers
-/// are considered and at most
+/// clamped to 30 days, every timer is considered and at most
 /// [`MAX_TIMER_TIMELINE_ENTRIES`] finishes returned. Finished
 /// timers contribute nothing; a zero-duration timer finishes
 /// once at `now_ms`.
@@ -1867,8 +1882,15 @@ pub fn timer_finish_timeline(
 ) -> Vec<TimerFinish> {
     let horizon_end = now_ms as i128 + horizon_ms.clamp(0, 30 * 86_400_000) as i128;
     let mut out = Vec::new();
-    for timer in timers.iter().take(MAX_TIMELINE_TIMERS) {
-        if timer.state == TimerState::Finished || timer.cycles_done >= timer.cycles_total.max(1) {
+    // Scan every timer: taking the first MAX_TIMELINE_TIMERS
+    // dropped a sooner finish from a later timer, breaking
+    // soonest-first (proof 16). Output stays capped.
+    for timer in timers.iter() {
+        if timer.state == TimerState::Finished
+            || timer.cycles_done >= timer.cycles_total.max(1)
+            // Forged Running with no end has no known finish.
+            || (timer.state == TimerState::Running && timer.ends_at_ms().is_none())
+        {
             // Exhausted timers emit no further cycles, even
             // when a forged state is not Finished.
             continue;

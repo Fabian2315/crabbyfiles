@@ -1107,12 +1107,19 @@ pub fn geo_units_at_ma20(
     if !finite_in20(age_ma, 0.0, MAX_AGE_MA20) {
         return None;
     }
-    Some((
+    let units = (
         geo_unit_at_ma20(GeoRank20::Eon, age_ma),
         geo_unit_at_ma20(GeoRank20::Era, age_ma),
         geo_unit_at_ma20(GeoRank20::Period, age_ma),
         geo_unit_at_ma20(GeoRank20::Epoch, age_ma),
-    ))
+    );
+    // Ages past the oldest unit matched nothing at any
+    // rank: an all-None tuple is a refusal, not an answer
+    // (proof 16).
+    if units.0.is_none() && units.1.is_none() && units.2.is_none() && units.3.is_none() {
+        return None;
+    }
+    Some(units)
 }
 
 /// Look a unit up by name (case-insensitive) across all
@@ -1185,7 +1192,9 @@ pub fn earth_history_calendar20(age_ma: f64) -> Option<(u32, u32, f64)> {
         }
         remaining -= days as f64;
     }
-    Some((12, 31, 24.0))
+    // End of the compressed year: Dec 31 at the last
+    // representable hour fraction, never hour 24 (proof 16).
+    Some((12, 31, 24.0f64.next_down()))
 }
 
 /// Format an age in Ma with the conventional unit scaling:
@@ -2434,10 +2443,7 @@ impl EraSystem20 {
     /// applies once the era new year has passed, one less
     /// before it.
     pub fn era_year20(self, year: i64, month: u32, day: u32) -> Option<i64> {
-        if !(-100_000..=100_000).contains(&year)
-            || !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-        {
+        if !(-100_000..=100_000).contains(&year) || !crate::time::is_valid_date(year, month, day) {
             return None;
         }
         let (new_month, new_day) = self.new_year20();

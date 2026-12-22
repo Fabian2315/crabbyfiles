@@ -102,6 +102,15 @@ impl<'a> Participant<'a> {
                 crate::dst::rule_for_city(self.city),
                 self.city.offset_min,
             )
+            // Real offsets are quarter-hour multiples and
+            // coordinates must be on Earth: a forged
+            // "London" at +00:07, lat 91 produced plausible
+            // slots (proof 16).
+            || self.city.offset_min % 15 != 0
+            || !self.city.lat_deg.is_finite()
+            || !(-90.0..=90.0).contains(&self.city.lat_deg)
+            || !self.city.lon_deg.is_finite()
+            || !(-180.0..=180.0).contains(&self.city.lon_deg)
         {
             return Err("participant city is not a real catalogue city".into());
         }
@@ -233,7 +242,9 @@ pub fn plan_meetings(
     {
         return Err("start instant is before a participant city's modelled DST era".into());
     }
-    let limit = limit.clamp(1, 200);
+    if !(1..=200).contains(&limit) {
+        return Err("limit must be 1..=200".into());
+    }
     let step_secs = step_min as i64 * 60;
     // Slots may not end past the supported instant range,
     // even when the requested horizon crosses it.
@@ -363,6 +374,18 @@ pub fn fairest_slot<'a>(slots: &'a [MeetingSlot], history_pain: &[u32]) -> Optio
         .iter()
         .any(|slot| slot.locals.len() != history_pain.len())
     {
+        return None;
+    }
+    // Forged slots whose totals contradict their locals
+    // must not win on locals alone (proof 16).
+    if slots.iter().any(|slot| {
+        let total = slot
+            .locals
+            .iter()
+            .fold(0u32, |acc, l| acc.saturating_add(l.pain));
+        let max = slot.locals.iter().map(|l| l.pain).max().unwrap_or(0);
+        slot.total_pain != total || slot.max_pain != max
+    }) {
         return None;
     }
     slots.iter().min_by_key(|slot| {
@@ -767,6 +790,13 @@ pub fn moon_phase(unix: i64) -> Option<MoonPhase> {
     } else {
         (1.5 - fraction) * secs_per_cycle
     };
+    // Next events past the supported range would hand
+    // back year-10000 instants as fact (proof 16).
+    if next_new.round() > MAX_ANALYTICS_UNIX as f64
+        || (unix as f64 + to_full).round() > MAX_ANALYTICS_UNIX as f64
+    {
+        return None;
+    }
     Some(MoonPhase {
         age_days: age,
         phase_fraction: fraction,

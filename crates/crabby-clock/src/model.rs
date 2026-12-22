@@ -85,9 +85,17 @@ impl Stopwatch {
         Some(lap)
     }
     pub fn fastest_lap(&self) -> Option<Lap> {
+        // Forged laps (hand-set pub field) must not read as
+        // fact through the simple readers either (proof 16).
+        if !self.laps_consistent() {
+            return None;
+        }
         self.laps.iter().min_by_key(|l| l.lap_ms).copied()
     }
     pub fn slowest_lap(&self) -> Option<Lap> {
+        if !self.laps_consistent() {
+            return None;
+        }
         self.laps.iter().max_by_key(|l| l.lap_ms).copied()
     }
     /// Accumulated time before the current run segment, ms
@@ -109,6 +117,9 @@ impl Stopwatch {
     /// with no laps, so the shape is stable.
     pub fn laps_csv(&self) -> String {
         let mut out = String::from("lap,lap_ms,total_ms\n");
+        if !self.laps_consistent() {
+            return out;
+        }
         for lap in &self.laps {
             out.push_str(&format!("{},{},{}\n", lap.index, lap.lap_ms, lap.total_ms));
         }
@@ -119,6 +130,9 @@ impl Stopwatch {
     /// 0:12.340)`), fastest/slowest marked when there are at
     /// least two laps. Empty string when there are no laps.
     pub fn laps_text(&self) -> String {
+        if !self.laps_consistent() {
+            return String::new();
+        }
         let fastest = self.fastest_lap().map(|l| l.index);
         let slowest = self.slowest_lap().map(|l| l.index);
         let mut lines = Vec::new();
@@ -149,7 +163,7 @@ impl Stopwatch {
         }
     }
     pub fn average_lap_ms(&self) -> Option<i64> {
-        if self.laps.is_empty() {
+        if self.laps.is_empty() || !self.laps_consistent() {
             None
         } else {
             Some(
@@ -192,7 +206,11 @@ impl CountdownTimer {
         Self {
             id,
             label: label.into(),
-            duration_ms: duration_ms.max(0),
+            // Preserve a non-positive duration as invalid
+            // (like Alarm::new preserves an invalid time):
+            // clamping to 0 made start+poll fabricate a
+            // finished cycle that never ran (proof 16).
+            duration_ms,
             state: TimerState::Idle,
             cycles_total: 1,
             cycles_done: 0,
@@ -223,6 +241,9 @@ impl CountdownTimer {
         // stopwatch), not a silent restart that also clears
         // cycles_done.
         if self.state == TimerState::Running {
+            return;
+        }
+        if self.state != TimerState::Paused && self.duration_ms <= 0 {
             return;
         }
         if self.state == TimerState::Finished || self.state == TimerState::Idle {
@@ -278,7 +299,10 @@ impl CountdownTimer {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
                     t.state = TimerState::Running;
-                    t.ends_at_ms = Some(end);
+                    // Clamp like focus restore: a far-future
+                    // end must not restore remaining time
+                    // beyond the duration (proof 16).
+                    t.ends_at_ms = Some(end.min(now_ms.saturating_add(t.duration_ms.max(0))));
                 }
                 _ => t.state = TimerState::Finished,
             },
@@ -299,7 +323,12 @@ impl CountdownTimer {
     /// reported as one finish with `cycles_done` advanced);
     /// on the final cycle the state becomes Finished.
     pub fn poll(&mut self, now_ms: i64) -> bool {
-        if self.state != TimerState::Running || self.remaining_ms(now_ms) > 0 {
+        // Running with no end instant is forged state (pub
+        // state field), not a finished cycle (proof 16).
+        if self.state != TimerState::Running
+            || self.ends_at_ms.is_none()
+            || self.remaining_ms(now_ms) > 0
+        {
             return false;
         }
         let end = self.ends_at_ms.unwrap_or(now_ms);
@@ -373,8 +402,12 @@ impl Alarm {
         Self {
             id,
             label: label.into(),
-            hour: hour.min(23),
-            minute: minute.min(59),
+            // Preserve an invalid time as invalid: clamping
+            // 24:60 to an enabled 23:59 fabricated an alarm
+            // nobody set (proof 16). Trigger computations
+            // refuse invalid times via is_valid_time.
+            hour,
+            minute,
             days: [false; 7],
             enabled: true,
             snooze_until_unix: None,
@@ -1379,6 +1412,14 @@ impl CountdownTimer {
     /// left alone. Returns the new remaining ms.
     pub fn extend(&mut self, now_ms: i64, extra_ms: i64) -> i64 {
         let extra = extra_ms.max(0);
+        // An extend past the persistable duration cap would
+        // report success while making the timer unsavable;
+        // leave it unchanged instead (proof 16).
+        if self.state != TimerState::Finished
+            && self.duration_ms.saturating_add(extra) > crate::persist::MAX_TIMER_DURATION_MS
+        {
+            return self.remaining_ms(now_ms);
+        }
         match self.state {
             TimerState::Running => {
                 if let Some(end) = self.ends_at_ms {
@@ -1832,7 +1873,10 @@ impl FocusSession {
     /// Poll with the caller's local day number, so daily
     /// totals roll over at local midnight, not UTC midnight.
     pub fn poll_on_day(&mut self, now_ms: i64, local_day: i64) -> Option<FocusPhase> {
-        if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
+        if self.state == TimerState::Running
+            && self.ends_at_ms.is_some()
+            && self.remaining_ms(now_ms) <= 0
+        {
             let finished = self.phase;
             self.advance(finished, true, local_day);
             return Some(finished);
@@ -1883,7 +1927,14 @@ impl FocusSession {
                             .clamp(0, 7 * 24 * 60)
                             .saturating_mul(60_000)
                     };
-                    self.focused_ms_total = self.focused_ms_total.saturating_add(focus_ms);
+                    // Cap at the persistable lifetime total:
+                    // advancing a session already at the cap
+                    // made the just-loaded store unsavable
+                    // (proof 16).
+                    self.focused_ms_total = self
+                        .focused_ms_total
+                        .saturating_add(focus_ms)
+                        .min(crate::persist::MAX_FOCUSED_MS);
                     self.focused_ms_today = self.focused_ms_today.saturating_add(focus_ms);
                     self.completed_today = self.completed_today.saturating_add(1);
                     // Only a counted completion mints a
@@ -2023,6 +2074,7 @@ impl FocusSession {
         let (mut focus, mut short, mut long) =
             (focus.clamp(1, 240), short.clamp(1, 120), long.clamp(1, 180));
         let paused_remaining_before = self.remaining_when_paused_ms;
+        let old_phase_duration = self.phase_duration_ms();
         if matches!(self.state, TimerState::Running | TimerState::Paused) {
             match self.phase {
                 FocusPhase::Focus => focus = focus.min(self.focus_minutes.max(1)),
@@ -2042,7 +2094,26 @@ impl FocusSession {
             self.completed_in_set = self.cycles_before_long - 1;
         }
         match self.state {
-            TimerState::Running => {}
+            TimerState::Running => {
+                // Shrinking the running phase moves its end
+                // in by the shrink amount (the phase now
+                // ends that much sooner after its start), or
+                // remaining would exceed the new phase
+                // length and the writer's store would be
+                // loader-refused (proof 16). Credit shrinks
+                // by the same amount, floored at the new
+                // phase length.
+                let shrink = old_phase_duration.saturating_sub(self.phase_duration_ms());
+                if shrink > 0 {
+                    if let Some(end) = self.ends_at_ms {
+                        self.ends_at_ms = Some(end.saturating_sub(shrink));
+                    }
+                    self.phase_credit_ms = self
+                        .phase_credit_ms
+                        .saturating_sub(shrink)
+                        .max(self.phase_duration_ms());
+                }
+            }
             TimerState::Paused => {
                 self.remaining_when_paused_ms = self
                     .remaining_when_paused_ms

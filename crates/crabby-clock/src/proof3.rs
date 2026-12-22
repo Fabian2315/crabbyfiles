@@ -128,8 +128,8 @@ mod tests {
             start_unix: start,
             end_unix: start + 3600,
             score: 0,
-            total_pain: 0,
-            max_pain: 0,
+            total_pain: pains.iter().sum(),
+            max_pain: pains.iter().copied().max().unwrap_or(0),
             locals: pains.iter().map(|p| local(*p)).collect(),
         };
         let slots = vec![slot(100, &[100, 100]), slot(200, &[0])];
@@ -424,10 +424,15 @@ mod tests {
             timers: vec![timer],
             ..Store::default()
         };
+        // Proof 16: restore clamps the far-future end to
+        // now + duration, so the state is honest and saves
+        // and reloads instead of poisoning the store.
+        assert!(store.timers[0].remaining_ms(now_ms) <= 60_000);
         let path = std::env::temp_dir().join("crabby-clock-proof3-poison.store");
         let _ = std::fs::remove_file(&path);
-        assert!(save_store_full(&store, now_ms, &path).is_err());
-        assert!(!path.exists(), "refused save must not create the store");
+        assert!(save_store_full(&store, now_ms, &path).is_ok());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::persist::backup_path(&path));
     }
 
     // ---- batch 2: leap parsers, calendars, agent consistency ----
