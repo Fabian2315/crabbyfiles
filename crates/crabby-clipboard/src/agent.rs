@@ -350,7 +350,7 @@ pub struct ActionInfo {
 /// the masked preview for sensitive entries regardless of
 /// permissions; only an audited `get` returns full sensitive
 /// content.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EntryView {
     pub id: u64,
     pub kind: String,
@@ -358,6 +358,22 @@ pub struct EntryView {
     pub sensitive: bool,
     pub created_unix: i64,
     pub text: String,
+}
+
+/// Hand-written `Debug`: view text is clipboard content
+/// (an audited `get` carries the full secret) and must
+/// not ride a `{:?}` into logs.
+impl std::fmt::Debug for EntryView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("pinned", &self.pinned)
+            .field("sensitive", &self.sensitive)
+            .field("created_unix", &self.created_unix)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// Counts/posture only; see `AgentApi::health`. Deliberately

@@ -40,13 +40,20 @@
 //! is bounded (entry count, normalised length, token count)
 //! and every bound that bites is reported, never silent.
 
-use crate::model::{looks_sensitive, Entry, EntryKind, History, RetentionPolicy, Source};
+use crate::model::{
+    looks_sensitive, Entry, EntryKind, History, RetentionPolicy, Source, MAX_ENTRY_BYTES,
+};
 use crate::rich::{extract_html_links, plain_text_to_rtf, rtf_to_plain_text, sanitize_html};
 use std::collections::{HashMap, HashSet};
 
 /// Most entries compared pairwise by [`near_duplicates`].
 /// Newest entries win; the rest are counted as unexamined.
 pub const MAX_ANALYSIS_ENTRIES: usize = 2_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one near-duplicate run (flag-set
+/// sensitive entries are O(1) and charged nothing;
+/// over-cap entries are unexamined from length alone).
+pub const MAX_ANALYSIS_SCAN_BYTES: usize = 4 << 20;
 /// Normalised text longer than this is truncated (on a char
 /// boundary) before similarity scoring.
 pub const MAX_NORMALISED_CHARS: usize = 8_192;
@@ -332,7 +339,19 @@ pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport
     };
     let mut report = NearDuplicateReport::default();
     let mut candidates: Vec<&Entry> = Vec::new();
-    for entry in &history.entries {
+    let mut charged = 0usize;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            report.sensitive_excluded += 1;
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_ANALYSIS_SCAN_BYTES
+        {
+            report.unexamined += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             report.sensitive_excluded += 1;
         } else if candidates.len() < MAX_ANALYSIS_ENTRIES {

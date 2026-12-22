@@ -105,7 +105,9 @@ pub struct VaultSpan {
 
 impl VaultSpan {
     pub fn byte_len(&self) -> usize {
-        self.end - self.start
+        // Forged spans (end < start) report 0, never panic
+        // in debug or wrap in release.
+        self.end.saturating_sub(self.start)
     }
 }
 
@@ -156,11 +158,23 @@ pub struct VaultEntry {
 
 /// Tokenised text plus its vault. The text is verified
 /// non-sensitive-looking before this is returned.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenizedText {
     pub text: String,
     pub vault: Vec<VaultEntry>,
     pub plan: RedactionPlan,
+}
+
+/// Hand-written `Debug`: tokenised text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for TokenizedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenizedText")
+            .field("text_bytes", &self.text.len())
+            .field("vault_entries", &self.vault.len())
+            .field("plan", &self.plan)
+            .finish()
+    }
 }
 
 fn fingerprint(value: &str) -> (u64, u32) {
@@ -489,20 +503,21 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Extract the `alg` value from a JWT header segment.
-/// Returns a static label for known algorithms.
+/// Returns a static label for known algorithms. The
+/// decoded header must be exactly one JSON object with
+/// no duplicate keys and a string `alg` member: a
+/// substring search labelled malformed headers
+/// (`{"alg":"HS256" garbage`), duplicate-`alg` headers,
+/// and `alg` text inside another member's string value
+/// as validated, which is a false-ready label.
 pub fn jwt_alg_label(header_segment: &str) -> Option<&'static str> {
-    let decoded = base64url_decode(header_segment)?;
-    let text = String::from_utf8(decoded).ok()?;
-    if !text.trim_start().starts_with('{') {
+    if header_segment.len() > 4096 {
         return None;
     }
-    let alg_at = text.find("\"alg\"")?;
-    let rest = &text[alg_at + 5..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(match &rest[..end] {
+    let decoded = base64url_decode(header_segment)?;
+    let text = String::from_utf8(decoded).ok()?;
+    let alg = parse_jwt_header_alg(&text)?;
+    Some(match alg.as_str() {
         "HS256" => "HS256",
         "HS384" => "HS384",
         "HS512" => "HS512",
@@ -517,6 +532,180 @@ pub fn jwt_alg_label(header_segment: &str) -> Option<&'static str> {
         "none" => "none",
         _ => "other-alg",
     })
+}
+
+/// Strict-enough JSON object scan for a JWT header:
+/// string keys (no duplicates), any JSON value (nested
+/// values skipped structurally), nothing after the
+/// closing brace. Returns the `alg` string value.
+fn parse_jwt_header_alg(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            *pos += 1;
+        }
+    }
+    fn parse_string(text: &str, pos: &mut usize) -> Option<String> {
+        let bytes = text.as_bytes();
+        if bytes.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        *pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = *bytes.get(*pos)?;
+            *pos += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *bytes.get(*pos)?;
+                    *pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = text.get(*pos..*pos + 4)?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                            *pos += 4;
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1f => return None,
+                _ => {
+                    // Copy the whole UTF-8 char.
+                    let rest = &text[*pos - 1..];
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    *pos += ch.len_utf8() - 1;
+                }
+            }
+        }
+    }
+    fn skip_value(text: &str, pos: &mut usize, depth: usize) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        skip_ws(bytes, pos);
+        match bytes.get(*pos)? {
+            b'"' => parse_string(text, pos).map(|_| ()),
+            b'{' => {
+                *pos += 1;
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Some(());
+                }
+                loop {
+                    skip_ws(bytes, pos);
+                    parse_string(text, pos)?;
+                    skip_ws(bytes, pos);
+                    if bytes.get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    skip_value(text, pos, depth + 1)?;
+                    skip_ws(bytes, pos);
+                    match bytes.get(*pos)? {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                *pos += 1;
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(());
+                }
+                loop {
+                    skip_value(text, pos, depth + 1)?;
+                    skip_ws(bytes, pos);
+                    match bytes.get(*pos)? {
+                        b',' => *pos += 1,
+                        b']' => {
+                            *pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => text[*pos..].starts_with("true").then(|| *pos += 4),
+            b'f' => text[*pos..].starts_with("false").then(|| *pos += 5),
+            b'n' => text[*pos..].starts_with("null").then(|| *pos += 4),
+            b'-' | b'0'..=b'9' => {
+                let start = *pos;
+                while matches!(
+                    bytes.get(*pos),
+                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                ) {
+                    *pos += 1;
+                }
+                (*pos > start).then_some(())
+            }
+            _ => None,
+        }
+    }
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut seen: Vec<String> = Vec::new();
+    let mut alg: Option<String> = None;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+    } else {
+        loop {
+            skip_ws(bytes, &mut pos);
+            let key = parse_string(text, &mut pos)?;
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key.clone());
+            skip_ws(bytes, &mut pos);
+            if bytes.get(pos) != Some(&b':') {
+                return None;
+            }
+            pos += 1;
+            skip_ws(bytes, &mut pos);
+            if key == "alg" {
+                alg = Some(parse_string(text, &mut pos)?);
+            } else {
+                skip_value(text, &mut pos, 0)?;
+            }
+            skip_ws(bytes, &mut pos);
+            match bytes.get(pos)? {
+                b',' => pos += 1,
+                b'}' => {
+                    pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return None;
+    }
+    alg
 }
 
 const IBAN_LENGTHS: &[(&str, usize)] = &[
@@ -1205,10 +1394,17 @@ pub fn tokenize_text(text: &str) -> Result<TokenizedText, String> {
     // placeholders (`{{vault:private-key-header:1}}`) are
     // secret-shaped labels and must not trip the check,
     // but anything sensitive left outside the spans must.
-    let mut remainder = out.clone();
-    for entry in &vault {
-        remainder = remainder.replacen(&entry.token, " ", 1);
+    // Linear: the remainder is the non-span segments
+    // joined by spaces (what removing each token from the
+    // output produced), not a rescan/realloc per span.
+    let mut remainder = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for span in &plan.spans {
+        remainder.push_str(&text[cursor..span.start]);
+        remainder.push(' ');
+        cursor = span.end;
     }
+    remainder.push_str(&text[cursor..]);
     if looks_sensitive(&remainder) {
         return Err(
             "refused: sensitive-looking material remains outside the detected spans; \

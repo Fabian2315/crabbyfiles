@@ -28,7 +28,7 @@
 //! all bounded; parsing never slices at non-char boundaries
 //! and never trusts a declared length over the actual input.
 
-use crate::model::{looks_sensitive, Entry, EntryKind};
+use crate::model::{classify, looks_sensitive, Entry, EntryKind};
 use crate::transform::{parse_pipeline, Transform};
 use std::collections::{HashMap, HashSet};
 
@@ -370,6 +370,87 @@ fn kind_from_token(token: &str) -> Option<EntryKind> {
     EntryKind::ALL.into_iter().find(|k| kind_token(*k) == token)
 }
 
+/// Do an entry's representations agree with each other
+/// (and its kind with the plain payload)? `pack_bundle`
+/// renders Html as the escaped plain text and Markdown
+/// as its fenced form; a hand-built/forged bundle whose
+/// Html payload is raw markup or whose Markdown payload
+/// is a link is not a rendering of the plain payload,
+/// however correct its checksums are, and a receiver
+/// rendering that representation would get attacker
+/// content from a bundle that verified `ok`. Without a
+/// plain payload the render *shape* is checked: escaped
+/// HTML (no raw markup but `<br>`) and fenced Markdown.
+fn representations_agree(entry: &BundleEntry) -> bool {
+    let plain = entry
+        .payloads
+        .iter()
+        .find(|p| p.representation == Representation::Plain)
+        .map(|p| p.text.as_str());
+    if let Some(plain) = plain {
+        if entry.kind != classify(plain) {
+            return false;
+        }
+    }
+    entry
+        .payloads
+        .iter()
+        .all(|payload| match payload.representation {
+            Representation::Plain => true,
+            Representation::Html => match plain {
+                Some(plain) => payload.text == html_escape(plain),
+                None => html_render_shaped(&payload.text),
+            },
+            Representation::Markdown => match plain {
+                Some(plain) => payload.text == markdown_quote(plain),
+                None => markdown_render_shaped(&payload.text),
+            },
+        })
+}
+
+fn html_render_shaped(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if !text[i..].starts_with("<br>") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'>' | b'"' | b'\'' => return false,
+            b'&' => {
+                let rest = &text[i..];
+                let entity = ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;"]
+                    .iter()
+                    .find(|e| rest.starts_with(**e));
+                match entity {
+                    Some(entity) => i += entity.len(),
+                    None => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+fn markdown_render_shaped(text: &str) -> bool {
+    let Some((fence, rest)) = text.split_once('\n') else {
+        return false;
+    };
+    if fence.len() < 3 || !fence.bytes().all(|b| b == b'`') {
+        return false;
+    }
+    let Some(body) = rest.strip_suffix(fence).and_then(|r| r.strip_suffix('\n')) else {
+        return false;
+    };
+    // The fence is longer than any backtick run in the
+    // body, so the body cannot break out of it.
+    body.split(|c| c != '`').all(|run| run.len() < fence.len())
+}
+
 /// Serialise to the line-oriented bundle format. Payloads are
 /// length-prefixed in bytes and followed by exactly one
 /// newline, so payloads may contain any text (including
@@ -439,6 +520,12 @@ pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
             if looks_sensitive(&payload.text) {
                 return Err("sensitive payload is refused".into());
             }
+        }
+        if !representations_agree(entry) {
+            return Err(format!(
+                "entry {} representations do not agree with each other",
+                entry.id
+            ));
         }
     }
     let mut out = String::new();
@@ -704,7 +791,8 @@ pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
             || entry
                 .payloads
                 .iter()
-                .any(|p| p.text.len() > MAX_BUNDLE_PAYLOAD_BYTES);
+                .any(|p| p.text.len() > MAX_BUNDLE_PAYLOAD_BYTES)
+            || !representations_agree(entry);
         if structural {
             corrupted.push(entry.id);
             continue;
@@ -729,7 +817,7 @@ pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
 /// One unpacked candidate: the plain payload when present,
 /// else the first payload, with its source metadata. Feed
 /// these to the import planner; unpacking imports nothing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BundleCandidate {
     pub source_id: u64,
     pub kind: EntryKind,
@@ -737,6 +825,21 @@ pub struct BundleCandidate {
     pub pinned: bool,
     pub text: String,
     pub representation: Representation,
+}
+
+/// Hand-written `Debug`: candidate text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for BundleCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleCandidate")
+            .field("source_id", &self.source_id)
+            .field("kind", &self.kind)
+            .field("created_unix", &self.created_unix)
+            .field("pinned", &self.pinned)
+            .field("text_bytes", &self.text.len())
+            .field("representation", &self.representation)
+            .finish()
+    }
 }
 
 /// Verify, then unpack. A corrupted or sensitive-looking
@@ -826,11 +929,20 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
                 // never "unchanged", and skipping the
                 // any-any scan keeps diff linear in the
                 // entry count.
-                let same = prev.payloads.len() == entry.payloads.len()
+                // Text and metadata, not the checksum
+                // field: a forged bundle can keep the old
+                // checksum over new text, and a kind/pin/
+                // timestamp change is a change.
+                let same = prev.kind == entry.kind
+                    && prev.pinned == entry.pinned
+                    && prev.created_unix == entry.created_unix
+                    && prev.payloads.len() == entry.payloads.len()
                     && entry.payloads.len() <= MAX_BUNDLE_REPRESENTATIONS
                     && entry.payloads.iter().all(|p| {
                         prev.payloads.iter().any(|q| {
-                            q.representation == p.representation && q.checksum == p.checksum
+                            q.representation == p.representation
+                                && q.text == p.text
+                                && q.checksum == p.checksum
                         })
                     });
                 if same {

@@ -43,7 +43,7 @@
 //! are refused with reasons, never panics.
 
 use crate::bundle::fnv1a64;
-use crate::model::History;
+use crate::model::{History, MAX_ENTRY_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Entries in one manifest.
@@ -122,14 +122,21 @@ impl VectorClock {
             ));
         }
         let mut clock = VectorClock::new();
+        let mut seen = HashSet::new();
         for (device, count) in pairs {
             validate_device_id(device)?;
+            // A duplicate is a duplicate even when one copy
+            // is zero: pruning the zero first let
+            // `a:0,a:5` (and `a:5,a:0`) through, so two
+            // spellings of a forged clock disagreed about
+            // whether it was well-formed at all.
+            if !seen.insert(*device) {
+                return Err(format!("duplicate device {device} in vector clock"));
+            }
             if *count == 0 {
                 continue;
             }
-            if clock.counters.insert(device.to_string(), *count).is_some() {
-                return Err(format!("duplicate device {device} in vector clock"));
-            }
+            clock.counters.insert(device.to_string(), *count);
         }
         Ok(clock)
     }
@@ -343,6 +350,28 @@ pub fn manifest_from_history(
     now_unix: i64,
 ) -> Result<Manifest, String> {
     validate_device_id(device)?;
+    // Forged-history invariants first, from lengths and
+    // ids alone: an entry past the model cap must be
+    // refused whole rather than sensitivity-scanned and
+    // hashed unbounded, and duplicate ids would mint
+    // duplicate manifest keys (`e<id>`) whose last-wins
+    // reading could shadow a sensitive copy.
+    let mut seen_ids = HashSet::new();
+    for entry in &history.entries {
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "entry {} is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap; refusing the manifest whole",
+                entry.id,
+                entry.text.len()
+            ));
+        }
+        if !seen_ids.insert(entry.id) {
+            return Err(format!(
+                "duplicate entry id {} in history; refusing the manifest whole",
+                entry.id
+            ));
+        }
+    }
     // Refuse rather than truncate: a truncated manifest
     // makes the missing tail look deleted remotely, so
     // the delta planner would plan pull-deletes for
@@ -846,6 +875,29 @@ pub fn plan_conflict_resolutions(
     // Forged manifests past the manifest cap get no
     // resolutions at all rather than unbounded maps.
     if local.entries.len() > MAX_MANIFEST_ENTRIES || remote.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Vec::new();
+    }
+    // Sanity-ceiling before hashing/cloning any key: a
+    // manifest or plan step carrying a key orders of
+    // magnitude past the sync-key cap is forged input,
+    // and planning resolutions over megabyte keys is the
+    // unbounded work the caps exist to prevent. No
+    // resolutions is the safe answer, as with the cap
+    // above. (A key merely past the cap still resolves:
+    // the keep-both rename truncates it to the cap, the
+    // round-5 contract.)
+    const MAX_RESOLUTION_KEY_BYTES: usize = MAX_SYNC_KEY_BYTES * 8;
+    let forged_key = |key: &str| {
+        key.len() > MAX_RESOLUTION_KEY_BYTES || key.bytes().any(|b| b.is_ascii_control())
+    };
+    if local.entries.iter().any(|e| forged_key(&e.key))
+        || remote.entries.iter().any(|e| forged_key(&e.key))
+        || plan
+            .steps
+            .iter()
+            .take(MAX_MANIFEST_ENTRIES * 2)
+            .any(|step| forged_key(&step.key))
+    {
         return Vec::new();
     }
     let dups = dup_keys(local)

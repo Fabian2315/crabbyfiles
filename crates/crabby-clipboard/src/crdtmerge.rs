@@ -27,7 +27,7 @@
 //! tombstones — they never sync, and their absence is
 //! not counted in the report. Reports are counts only.
 
-use crate::model::{classify, looks_sensitive, Entry, History, Source};
+use crate::model::{classify, looks_sensitive, Entry, History, Source, MAX_ENTRY_BYTES};
 use crate::syncproto::{ClockOrder, VectorClock};
 use std::collections::HashMap;
 
@@ -242,6 +242,22 @@ fn tombstone_kills(tomb: &Tombstone, entry_clock: &VectorClock) -> bool {
 /// Clock-merge failure is an error, not a silent
 /// one-sided fallback.
 pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<MergeOutcome, String> {
+    // Forged replica entries past the model cap refuse
+    // the merge whole, from lengths alone, instead of
+    // being sensitivity-scanned, hashed and cloned
+    // unbounded. Only the entries the merge would
+    // consider (per-side cap) are checked.
+    for state in [left, right] {
+        for entry in state.entries.iter().take(MAX_MERGE_ENTRIES) {
+            if entry.text.len() > MAX_ENTRY_BYTES {
+                return Err(format!(
+                    "replica entry {} is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap; refusing the merge whole",
+                    entry.id,
+                    entry.text.len()
+                ));
+            }
+        }
+    }
     // Index entries by content key, remembering each
     // side's clock as the copy's causal stamp.
     let mut by_key: HashMap<String, (Entry, bool, bool)> = HashMap::new();
