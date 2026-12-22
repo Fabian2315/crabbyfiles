@@ -115,6 +115,36 @@ version (currently 0.2.0, pre-release; packaging prep on
   `COM.MICROSOFT.MODE.MULT` is unverified headless, as with
   the rest of the 2010 family; no real Excel/Word proof.
   AI-assisted (Muse) under Roshan's direction.
+### Notifications: silenced-notification digest queue (2026-12-22)
+- **What DND silenced now gets summarized.** Notifications
+  delivered silently (focus / do-not-disturb / quiet hours /
+  per-app banners-off) queue into a bounded, title-only
+  digest in `crates/crabby-notifications/src/digest.rs`:
+  policy interval (default 1h), early-flush threshold (20),
+  max age (7d, stale entries drop instead of summarizing),
+  500-entry / 100-per-app caps with oldest-non-critical
+  eviction (a flooding app evicts its own entries first),
+  replacement updates in place without deferring the flush,
+  and grouped summary rendering (critical-bearing groups
+  first, newest distinct titles with repeat counts, "+N
+  more" overflow, 1000-char body cap, bodies never copied
+  into the digest). Handling the live item (read, dismiss,
+  action, clear, expiry, cap eviction) removes its digest
+  entry; transient items never queue; a banners-off critical
+  is queued and flagged. Queue + policy persist in the
+  shared store (`digestcfg`/`digest` lines; first valid
+  policy row wins, duplicate/orphan/bad-urgency rows skipped,
+  older binaries skip the unknown lines) and three-way merge
+  with deletion winning and policy conflicts resolving
+  restrictively. Hostile-input tests cover oversized/bidi
+  fields, extreme timestamps/policy values, flooding, and
+  crafted store rows.
+- Honest limits: model only — the GUI does not yet call
+  `take_due_digest` on a timer or banner the summary, the
+  policy is global (no per-app opt-out), no agent verb
+  exposes it, and it is not unified with the shell crate's
+  scheduled-digest planner. No hardware proof claimed.
+  (AI-assisted, Roshan-directed.)
 
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
