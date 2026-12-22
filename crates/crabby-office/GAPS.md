@@ -816,9 +816,14 @@ What does **not** exist — no compatibility is claimed:
   through paragraph-less wrapper items that LibreOffice
   shows as empty bullets; heading/title runs export at the
   paragraph style's size/boldness, as the Writer surface
-  renders them. XLSX formula text is written as typed, so
-  Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
-  (ODS formulas are converted to OpenFormula instead); cells
+  renders them. XLSX formula text is translated to Excel's
+  file spellings (Crabby-only `AVG` becomes `AVERAGE`;
+  post-2007 functions including `MODE.MULT`/`UNICHAR`/
+  `UNICODE` carry `_xlfn.`, and the importer strips it back
+  to a live formula; ODS uses OpenFormula with
+  `COM.MICROSOFT.` for the 2010 family incl. `MODE.MULT`);
+  other Crabby-only spellings, if added, would still show
+  `#NAME?` in Excel until mapped. Cells
   past the grid are dropped and XML-1.0-illegal characters
   stripped. The OOXML packages open and recalculate in
   LibreOffice (headless conversion checked 2026-12-16) and
