@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: Sieve no-silent-drops depth (#820, 2026-12-22)
+- **Vacation tags retained**: RFC 5230 `:from`/`:handle`/
+  `:addresses`/`:mime` were parsed and silently dropped; they
+  now live in the AST, are described, encoded-character
+  decoded, and validated (`:from`/`:addresses` must be valid
+  emails, `:handle` non-empty). RFC 6131 `:seconds` is refused
+  by name.
+- **`ereject` kept distinct from `reject`** (RFC 5429): each
+  needs its own `require` capability; previously either
+  capability satisfied both and the action was downgraded.
+- **Body transform retained** (RFC 5173): `:raw`/`:text` is in
+  the AST (default `:text`); `:content` is refused by name;
+  `:raw` local preview states in diagnostics that it searches
+  extracted text, not raw body octets.
+- **Grammar/name strictness**: a bracketed string-list where
+  one bare string belongs (`fileinto ["Folder"]`) is an error,
+  envelope parts other than `from`/`to` (RFC 5228 5.4) and
+  invalid header field names are validation errors instead of
+  silent never-matches, the variables two-string flag form is
+  refused by name, and a single leading BOM is accepted.
+- Corpus/hostile: pinned AST shapes for the above plus
+  every-prefix truncation and seeded mutation sweeps through
+  parse+validate+evaluate. Honest limits: still no real
+  ManageSieve server proof; vacation execution/sending remains
+  a host/server concern (mock/local preview only).
+
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus

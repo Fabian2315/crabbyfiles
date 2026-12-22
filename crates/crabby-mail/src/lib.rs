@@ -136,11 +136,11 @@ pub use sieve::{
     managesieve_setactive_command, managesieve_starttls_command, parse_managesieve_capabilities,
     parse_managesieve_listscripts, parse_managesieve_response, parse_sieve, plan_vacation_reply,
     rules_to_sieve, run_vacation_trigger, sieve_matches, vacation_reply_draft,
-    validate_script_name, validate_sieve, AddressPart, Comparator, GeneratedSieve, ManageSieveCaps,
-    ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo, ManageSieveSession,
-    ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext, SieveDiagnostic,
-    SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest, VacationConfig,
-    VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
+    validate_script_name, validate_sieve, AddressPart, BodyTransform, Comparator, GeneratedSieve,
+    ManageSieveCaps, ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo,
+    ManageSieveSession, ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext,
+    SieveDiagnostic, SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest,
+    VacationConfig, VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod thread_view;
