@@ -674,12 +674,19 @@ never guessed, and zoneless preview without a local offset
 uses UTC and says so. Date tests on headers other than
 `Date` (e.g. `Received`) are named false in preview because
 raw headers are not retained. The sibling `index` extension
-(`:index`/`:last`) is refused by name at parse and named
-unsupported in validation. Honest limits: no real
-ManageSieve server proof, no local-timezone database, local
-rule date conditions still generate no Sieve (exact-instant
-before/after needs the relational extension, not yet
-implemented).
+(`:index`/`:last`) and the relational/variables/subaddress/
+duplicate/editheader/ihave/mailbox/special-use/mime/
+foreverypart/spamtest/virustest/include family are
+implemented in `src/sieve_ext.rs` and wired through the
+parser, validator, and local preview evaluator (2026-12-22,
+chief lane 3): tests/actions parse, validate against
+`require`, and preview-evaluate from caller-supplied context
+facts (scores, mailbox lists, duplicate ledgers, included
+scripts), never guessed; all inputs bounded, hostile input
+refused by name or a named non-match. Honest limits: no real
+ManageSieve server proof, no local-timezone database,
+server-side execution/storage remains host/server concern,
+local rule date conditions still generate no Sieve.
 
 ## IMAP shared folders: NAMESPACE, ACL, METADATA (2026-12-22)
 `src/imap_shared.rs`: the shared-folder protocol surface

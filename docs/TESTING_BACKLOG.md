@@ -6210,3 +6210,21 @@ app, the testing still owed before the app can be called done.
       installed by this bundle), sleep/resume catch-up on
       real hardware, Windows/macOS lock-reclaim behaviour
       (non-Linux stale lock is refused for manual removal).
+
+## Mail Sieve extensions (2026-12-22, chief lane 3)
+- [x] Offline targeted tests `-j2`, isolated target dir,
+      `CARGO_INCREMENTAL=0`, debuginfo=0:
+      `cargo test --offline -p crabby-mail --lib sieve`
+      (result recorded in lane completion report; includes
+      bounded hostile-input tests: numeric overflow,
+      variable caps, glob star-bomb, duplicate/editheader/
+      include/foreverypart caps, CRLF injection refusal).
+- [ ] Real ManageSieve server proof owed: upload/checkscript
+      and server-side execution of the extension family
+      against a real server (Dovecot Pigeonhole or similar);
+      duplicate-ledger persistence, included-script storage,
+      and mailbox creation are host/server concerns not yet
+      exercised end to end.
+- [ ] GUI surface unchanged in this bundle; any future Sieve
+      extension editor UI owes Light/Dark/Glass screenshots.
+      Mail real-Windows launch retest still owed.
