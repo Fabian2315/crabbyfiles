@@ -67,6 +67,10 @@ pub const MAX_MOTION_PATH_POINTS: usize = 65_536;
 pub const MAX_FORENSIC_BLOCK: u32 = 256;
 /// Most copy-move pairs returned.
 pub const MAX_COPY_MOVE_PAIRS: usize = 4_096;
+/// Most sliding windows copy-move detection will
+/// materialise into signature buckets (proof round 15:
+/// ~1M windows were bucketed before any cap applied).
+pub const MAX_COPY_MOVE_WINDOWS: usize = 262_144;
 /// Most vertices / faces in a mesh.
 pub const MAX_MESH_VERTICES: usize = 262_144;
 /// Most faces in a mesh.
@@ -1106,11 +1110,15 @@ pub fn copy_move_detect(
     }
     let cols = (w - b) / s + 1;
     let rows = (h - b) / s + 1;
-    if !work_ok(&[cols, rows, b, b]) {
+    if cols
+        .checked_mul(rows)
+        .is_none_or(|n| n > MAX_COPY_MOVE_WINDOWS)
+        || !work_ok(&[cols, rows, b, b])
+    {
         return None;
     }
     let field = luma_field(canvas);
-    let signature = |x0: usize, y0: usize| -> Option<Vec<i32>> {
+    let signature = |x0: usize, y0: usize| -> Option<[i32; 16]> {
         // 4x4 sub-block means, mean-normalised and quantised to
         // steps of 4 luma units.
         let sub = b / 4;
@@ -1134,14 +1142,13 @@ pub fn copy_move_detect(
         if spread < 6.0 {
             return None; // flat block: no forensic value
         }
-        Some(
-            means
-                .iter()
-                .map(|m| ((m - mean) / 4.0).round() as i32)
-                .collect(),
-        )
+        let mut sig = [0i32; 16];
+        for (slot, m) in sig.iter_mut().zip(means.iter()) {
+            *slot = ((m - mean) / 4.0).round() as i32;
+        }
+        Some(sig)
     };
-    let mut buckets: HashMap<Vec<i32>, Vec<(usize, usize)>> = HashMap::new();
+    let mut buckets: HashMap<[i32; 16], Vec<(usize, usize)>> = HashMap::new();
     for gy in 0..rows {
         for gx in 0..cols {
             let (x, y) = (gx * s, gy * s);
@@ -1160,7 +1167,7 @@ pub fn copy_move_detect(
         return None;
     }
     let mut out: Vec<CopyMovePair> = Vec::new();
-    let mut keys: Vec<&Vec<i32>> = buckets.keys().collect();
+    let mut keys: Vec<&[i32; 16]> = buckets.keys().collect();
     keys.sort();
     for key in keys {
         let members = &buckets[key];

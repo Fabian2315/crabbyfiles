@@ -466,11 +466,17 @@ mod tests {
         };
         let inv = diag.inverse().unwrap();
         assert_eq!(inv.apply(1.0, 1.0), Some((1.0e10, 1.0e10)));
-        // Adjugate overflow must not return inf entries.
+        // Corrected seeded expectation: the true inverse
+        // diag(1e-308, 1e-308, 1e308) is representable, so
+        // equilibrated inversion returns it (finite)
+        // rather than refusing on adjugate overflow.
         let extreme = HomographyMatrix {
             m: [1e308, 0.0, 0.0, 0.0, 1e308, 0.0, 0.0, 0.0, 1e-308],
         };
-        assert!(extreme.inverse().is_none());
+        let inv = extreme.inverse().unwrap();
+        assert!(inv.m.iter().all(|v| v.is_finite()), "{:?}", inv.m);
+        assert!((inv.m[0] / 1e-308 - 1.0).abs() < 1e-12, "{}", inv.m[0]);
+        assert!((inv.m[8] / 1e308 - 1.0).abs() < 1e-12, "{}", inv.m[8]);
         // Estimation is scale-invariant too.
         let s = 1e-13;
         let pairs = [

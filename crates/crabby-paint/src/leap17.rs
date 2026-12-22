@@ -831,6 +831,14 @@ pub fn describe_keypoints(
             *v = v.min(0.2);
         }
         normalise(&mut values);
+        // A flat patch yields the all-zero descriptor
+        // descriptor_ok refuses to match: the producer
+        // must not emit what its own validator rejects
+        // (proof round 15). Refuse the whole call, as
+        // with forged keypoints.
+        if values.iter().all(|&v| v == 0.0) {
+            return None;
+        }
         out.push(KeypointDescriptor {
             keypoint: *kp,
             values,
@@ -1317,9 +1325,23 @@ fn hog_ok(h: &HogDescriptor) -> bool {
         Some(dim) if dim == h.values.len() => {}
         _ => return false,
     }
-    h.values
+    if !h
+        .values
         .iter()
         .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        return false;
+    }
+    // Producer blocks are L2-Hys normalised: each block
+    // is either exactly zero (flat cells) or near unit
+    // norm. Per-entry bounds alone accepted all-ones /
+    // all-0.2 forged blocks with norm 6 / 1.2
+    // (proof round 15).
+    let block_len = h.block_cells * h.block_cells * h.bins;
+    h.values.chunks(block_len).all(|block| {
+        let norm2: f64 = block.iter().map(|&v| v as f64 * v as f64).sum();
+        norm2 <= 1.0e-12 || (0.25..=1.02).contains(&norm2)
+    })
 }
 
 /// Raw per-cell orientation histograms, row-major cells,
@@ -1432,6 +1454,12 @@ pub fn hog_descriptor(canvas: &Canvas, spec: HogSpec) -> Option<HogDescriptor> {
 /// geometry/spec; forged descriptors are refused.
 pub fn hog_distance(a: &HogDescriptor, b: &HogDescriptor) -> Option<f64> {
     if !hog_ok(a) || !hog_ok(b) {
+        return None;
+    }
+    // All-zero descriptors (flat canvases) are no
+    // evidence, not a perfect match (proof round 15,
+    // mirroring the keypoint-descriptor rule).
+    if a.values.iter().all(|&v| v == 0.0) || b.values.iter().all(|&v| v == 0.0) {
         return None;
     }
     if (

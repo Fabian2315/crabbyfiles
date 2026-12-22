@@ -588,7 +588,7 @@ impl StructureTensor {
             return 0.0;
         };
         match (self.jxx.get(i), self.jxy.get(i), self.jyy.get(i)) {
-            (Some(&a), Some(&b), Some(&c)) => 0.5 * (2.0 * b).atan2(a - c),
+            (Some(&a), Some(&b), Some(&c)) if tensor_ok(a, b, c) => 0.5 * (2.0 * b).atan2(a - c),
             _ => 0.0,
         }
     }
@@ -619,13 +619,33 @@ impl StructureTensor {
     }
 }
 
+/// A structure tensor is positive semidefinite by
+/// construction (smoothed outer products): finite,
+/// non-negative diagonal, det >= 0. Forged entries that
+/// violate this read as flat (0, 0) instead of having
+/// their negative eigenvalue clamped into fabricated
+/// coherence (proof round 15). Computed in f64 so
+/// extreme finite entries stay finite.
+fn tensor_ok(jxx: f32, jxy: f32, jyy: f32) -> bool {
+    jxx.is_finite()
+        && jxy.is_finite()
+        && jyy.is_finite()
+        && jxx >= 0.0
+        && jyy >= 0.0
+        && (jxx as f64) * (jyy as f64) >= (jxy as f64) * (jxy as f64)
+}
+
 fn eigen(jxx: f32, jxy: f32, jyy: f32) -> (f32, f32) {
+    if !tensor_ok(jxx, jxy, jyy) {
+        return (0.0, 0.0);
+    }
+    let (jxx, jxy, jyy) = (jxx as f64, jxy as f64, jyy as f64);
     let trace = jxx + jyy;
     let diff = jxx - jyy;
-    let disc = (diff * diff + 4.0 * jxy * jxy).max(0.0).sqrt();
+    let disc = (diff * diff + 4.0 * jxy * jxy).sqrt();
     (
-        ((trace + disc) * 0.5).max(0.0),
-        ((trace - disc) * 0.5).max(0.0),
+        (((trace + disc) * 0.5).max(0.0)) as f32,
+        (((trace - disc) * 0.5).max(0.0)) as f32,
     )
 }
 
@@ -1210,22 +1230,38 @@ pub fn distance_report(canvas: &Canvas, level: f32) -> Option<DistanceReport> {
     let (w, h) = dims(canvas);
     let field = exact_distance_transform(&mask, w, h, DistanceSide::ForegroundToBackground)?;
     let fg = mask.iter().filter(|&&m| m).count();
+    // Inside distances are defined over foreground pixels
+    // only: averaging in background zeros diluted the
+    // mean, and an all-foreground canvas (no background
+    // to measure to) reported max/mean 0 at fraction 1
+    // instead of refusing (proof round 15).
+    if fg > 0 && fg == mask.len() {
+        return None;
+    }
     let mut deepest = None;
     let mut best = 0.0f32;
+    let mut sum = 0.0f64;
     for y in 0..h {
         for x in 0..w {
             let d = field.distances[y * w + x];
-            if mask[y * w + x] && d.is_finite() && d > best {
-                best = d;
-                deepest = Some((x, y));
+            if mask[y * w + x] && d.is_finite() {
+                sum += d as f64;
+                if d > best {
+                    best = d;
+                    deepest = Some((x, y));
+                }
             }
         }
     }
     let medial = medial_axis(&mask, w, h).map(|v| v.len()).unwrap_or(0);
     Some(DistanceReport {
         foreground_fraction: fg as f32 / mask.len().max(1) as f32,
-        max_inside_distance: field.max_finite(),
-        mean_inside_distance: field.mean_finite(),
+        max_inside_distance: best,
+        mean_inside_distance: if fg > 0 {
+            (sum / fg as f64) as f32
+        } else {
+            0.0
+        },
         deepest,
         medial_points: medial,
     })
@@ -2253,14 +2289,18 @@ impl Default for ChanVeseSpec {
 }
 
 impl ChanVeseSpec {
-    fn sanitised(self) -> Self {
-        ChanVeseSpec {
-            mu: sane(self.mu, 0.0, 10.0, 0.2),
-            lambda_in: sane(self.lambda_in, 0.0, 100.0, 1.0),
-            lambda_out: sane(self.lambda_out, 0.0, 100.0, 1.0),
-            iterations: self.iterations.clamp(1, MAX_CONTOUR_ITERATIONS),
-            dt: sane(self.dt, 0.01, 1.0, 0.5),
-        }
+    /// Spec fields must already be in range (proof round
+    /// 15): silently clamping/defaulting them ran a
+    /// different segmentation than requested, and zero
+    /// fidelity weights on both sides leave the initial
+    /// circle as a fabricated result.
+    fn valid(self) -> bool {
+        (0.0..=10.0).contains(&self.mu)
+            && (0.0..=100.0).contains(&self.lambda_in)
+            && (0.0..=100.0).contains(&self.lambda_out)
+            && self.lambda_in + self.lambda_out > 0.0
+            && (1..=MAX_CONTOUR_ITERATIONS).contains(&self.iterations)
+            && (0.01..=1.0).contains(&self.dt)
     }
 }
 
@@ -2296,15 +2336,30 @@ impl ChanVeseResult {
 /// signed distance (via the exact EDT) so it stays well-behaved
 /// for hundreds of iterations. Work-capped at 1024×1024.
 pub fn chan_vese_segment(canvas: &Canvas, spec: ChanVeseSpec) -> Option<ChanVeseResult> {
-    if !canvas_ok(canvas) || canvas.pixels.len() > 1024 * 1024 {
+    if !canvas_ok(canvas) || canvas.pixels.len() > 1024 * 1024 || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
+    // Charge pixels x iterations (plus periodic EDT
+    // renormalisation) as one product.
+    if canvas
+        .pixels
+        .len()
+        .checked_mul(spec.iterations as usize)
+        .is_none_or(|work| work > 268_435_456)
+    {
+        return None;
+    }
     let (w, h) = dims(canvas);
     if w < 4 || h < 4 {
         return None;
     }
     let field = luma_field(canvas);
+    // A flat field has no two-phase evidence; the
+    // initial circle would be reported as a
+    // segmentation fabricated from nothing.
+    if field.iter().all(|&v| v == field[0]) {
+        return None;
+    }
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
     let radius = (w.min(h) as f32) / 4.0;
     let mut phi: Vec<f32> = (0..h)
