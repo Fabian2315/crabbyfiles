@@ -50,6 +50,18 @@ nothing here claims real-Windows/Mac proof.
   coefficient printing, Excel/LibreOffice recalculation
   unverified, no GUI function-picker entry, no real-hardware
   proof.
+## Shell tray IconPixmap (2026-12-22, chief lane 5)
+- Closed: SNI `IconPixmap` was fetched then discarded
+  (shell README: "IconPixmap decoding is not done");
+  pixmap-only apps showed a generic glyph / initial tile.
+  Icon/Attention/Overlay pixmaps now decode bounded
+  (`a(iiay)` ARGB32, best-size, stored <=64px), composite,
+  and render in Quick Settings + shell taskbar/overflow;
+  agent reads get dimensions only. VM tests only.
+- Still open: ToolTip pixmap not rendered; themed
+  IconName has no icon-theme lookup (glyph family only);
+  no live session-bus proof with a real pixmap-only app
+  (e.g. libappindicator) on Linux, none on Windows/macOS.
 
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 

@@ -23,11 +23,16 @@
 //! ContextMenu / Scroll and dbusmenu `clicked` events are sent
 //! for real and their errors reported, never simulated.
 //!
-//! Honest limits: `IconPixmap` rendering is not decoded (the
-//! themed `IconName` drives the glyph; an item with only a
-//! pixmap shows the generic glyph and its title/tooltip), and
-//! dbusmenu submenus are flattened with indentation rather than
-//! nested flyouts. XEmbed legacy tray icons are out of scope.
+//! `IconPixmap` / `AttentionIconPixmap` / `OverlayIconPixmap`
+//! (`a(iiay)`, ARGB32 network byte order) are decoded with
+//! hostile-input caps and rendered for real; the themed
+//! `IconName` glyph and initial tile are fallbacks only when
+//! no usable pixmap arrives.
+//!
+//! Honest limits: dbusmenu submenus are flattened with
+//! indentation rather than nested flyouts, the ToolTip
+//! pixmap is not rendered, and XEmbed legacy tray icons are
+//! out of scope.
 
 use std::time::Duration;
 
@@ -38,8 +43,8 @@ use platform::dbus::{Message, MessageType};
 use platform::dbus_client::{session_bus_addresses, Connection};
 
 use crate::tray::{
-    TrayCategory, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
-    MAX_MENU_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    TrayCategory, TrayIcon, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
+    MAX_ICON_BYTES, MAX_MENU_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
 };
 
 #[cfg(unix)]
@@ -217,6 +222,107 @@ fn bounded_clone(v: &Value, depth: u8) -> Value {
     }
 }
 
+/// Pixmap property keys decoded in `prop_pairs` instead of
+/// cloned: a real `a(iiay)` would be truncated by the generic
+/// 64-item clone cap, and cloning every candidate verbatim
+/// would let a hostile item park megabytes in the registry
+/// path. Only the chosen candidate survives, downscaled to
+/// at most 64px (tray tiles render ~24-48px).
+const PIXMAP_KEYS: &[&str] = &["IconPixmap", "AttentionIconPixmap", "OverlayIconPixmap"];
+const MAX_PIXMAP_CANDIDATES: usize = 16;
+const MAX_STORED_ICON_DIM: u32 = 64;
+
+fn byte_array(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Array { element, items } if element == "y" && items.len() <= MAX_ICON_BYTES => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Byte(b) => out.push(*b),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn downscale_stored(icon: TrayIcon) -> TrayIcon {
+    let dim = icon.width.max(icon.height);
+    if dim <= MAX_STORED_ICON_DIM {
+        return icon;
+    }
+    let tw = (icon.width * MAX_STORED_ICON_DIM / dim).max(1);
+    let th = (icon.height * MAX_STORED_ICON_DIM / dim).max(1);
+    icon.scaled(tw, th).unwrap_or(icon)
+}
+
+/// Decode an SNI pixmap property: wire `a(iiay)` of ARGB32
+/// candidates, or the pre-decoded `(i i ay)` RGBA form
+/// `prop_pairs` substitutes. Malformed candidates are
+/// skipped; no usable candidate is `None`, never a guess.
+pub fn decode_icon_value(v: &Value) -> Option<TrayIcon> {
+    let mut cur = v;
+    for _ in 0..2 {
+        match cur {
+            Value::Variant { value, .. } => cur = value,
+            _ => break,
+        }
+    }
+    match cur {
+        // Pre-decoded form from prop_pairs: (width, height, RGBA).
+        Value::Struct(fields) if fields.len() == 3 => {
+            let (Value::Int32(w), Value::Int32(h)) = (&fields[0], &fields[1]) else {
+                return None;
+            };
+            if *w < 1 || *h < 1 {
+                return None;
+            }
+            let icon = TrayIcon {
+                width: *w as u32,
+                height: *h as u32,
+                rgba: byte_array(&fields[2])?,
+            };
+            icon.is_valid().then(|| downscale_stored(icon))
+        }
+        Value::Array { items, .. } => {
+            let mut candidates = Vec::new();
+            for item in items.iter().take(MAX_PIXMAP_CANDIDATES) {
+                let Value::Struct(fields) = item else {
+                    continue;
+                };
+                if fields.len() != 3 {
+                    continue;
+                }
+                let (Value::Int32(w), Value::Int32(h)) = (&fields[0], &fields[1]) else {
+                    continue;
+                };
+                // Reject oversized candidates before touching
+                // their byte array at all.
+                if *w < 1 || *h < 1 || *w > 256 || *h > 256 {
+                    continue;
+                }
+                if let Some(bytes) = byte_array(&fields[2]) {
+                    if let Some(icon) = TrayIcon::from_argb32(*w, *h, &bytes) {
+                        candidates.push(icon);
+                    }
+                }
+            }
+            TrayIcon::choose(candidates).map(downscale_stored)
+        }
+        _ => None,
+    }
+}
+
+fn encode_decoded_icon(icon: &TrayIcon) -> Value {
+    Value::Struct(vec![
+        Value::Int32(icon.width as i32),
+        Value::Int32(icon.height as i32),
+        Value::array("y", icon.rgba.iter().map(|b| Value::Byte(*b)).collect()),
+    ])
+}
+
 /// Flatten an `a{sv}` property dict into (key, value) pairs.
 pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
     let mut cur = v;
@@ -282,9 +388,21 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
                     if key.len() > 128 || poisoned.iter().any(|k| k == key) {
                         continue;
                     }
-                    let inner = match &**val {
-                        Value::Variant { value, .. } => bounded_clone(value, 0),
-                        other => bounded_clone(other, 0),
+                    let inner = if PIXMAP_KEYS.contains(&key) {
+                        // Decode from the original, keep only the
+                        // chosen candidate; an unusable pixmap
+                        // becomes Bool(false) like other oversized
+                        // leaves. Differing duplicates still
+                        // poison via the comparison below.
+                        match decode_icon_value(val) {
+                            Some(icon) => encode_decoded_icon(&icon),
+                            None => Value::Bool(false),
+                        }
+                    } else {
+                        match &**val {
+                            Value::Variant { value, .. } => bounded_clone(value, 0),
+                            other => bounded_clone(other, 0),
+                        }
                     };
                     match out.iter().position(|(k, _)| k == key) {
                         Some(i) if out[i].1 == inner => {}
@@ -387,6 +505,11 @@ pub fn item_from_props(service: &str, path: &str, props: &[(String, Value)]) -> 
         // Unknown/missing status is not evidence of activity.
         status: TrayStatus::from_sni_value(&get("Status")).unwrap_or(TrayStatus::Passive),
         icon_name: get("IconName"),
+        icon: prop(props, "IconPixmap").and_then(decode_icon_value),
+        attention_icon_name: get("AttentionIconName"),
+        attention_icon: prop(props, "AttentionIconPixmap").and_then(decode_icon_value),
+        overlay_icon_name: get("OverlayIconName"),
+        overlay_icon: prop(props, "OverlayIconPixmap").and_then(decode_icon_value),
         tooltip,
         menu_path,
         menu_entries: Vec::new(),
@@ -2404,5 +2527,122 @@ mod proof9_tests {
         assert!(parse_menu_layout(&[Value::String("1".into()), root.clone()]).is_empty());
         assert!(parse_menu_layout(&[Value::UInt32(1), root.clone(), Value::UInt32(2)]).is_empty());
         assert!(parse_menu_layout(&[Value::UInt32(1)]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod icon_decode_tests {
+    use super::*;
+
+    fn candidate(dim: i32, argb: [u8; 4]) -> Value {
+        Value::Struct(vec![
+            Value::Int32(dim),
+            Value::Int32(dim),
+            Value::array(
+                "y",
+                argb.repeat((dim * dim) as usize)
+                    .into_iter()
+                    .map(Value::Byte)
+                    .collect(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn decode_icon_value_wire_shape_and_hostile_candidates() {
+        let wire = Value::array(
+            "(iiay)",
+            vec![
+                candidate(16, [255, 1, 2, 3]),
+                candidate(48, [255, 10, 20, 30]),
+                candidate(256, [255, 99, 99, 99]),
+            ],
+        );
+        let icon = decode_icon_value(&wire).unwrap();
+        assert_eq!((icon.width, icon.height), (48, 48));
+        assert_eq!(&icon.rgba[..4], &[10, 20, 30, 255]);
+        // Only a huge candidate: stored downscaled to 64.
+        let big = Value::array("(iiay)", vec![candidate(256, [255, 7, 7, 7])]);
+        assert_eq!(decode_icon_value(&big).unwrap().width, 64);
+        // Hostile shapes decode to nothing, never panic/clamp.
+        for bad in [
+            Value::Bool(true),
+            Value::array("y", vec![Value::Byte(1); 100_000]),
+            Value::array("(iiay)", vec![Value::Struct(vec![Value::Int32(-1)])]),
+            Value::array(
+                "(iiay)",
+                vec![Value::Struct(vec![
+                    Value::Int32(9999),
+                    Value::Int32(9999),
+                    Value::array("y", vec![Value::Byte(255); 64]),
+                ])],
+            ),
+            Value::array(
+                "(iiay)",
+                vec![Value::Struct(vec![
+                    Value::Int32(2),
+                    Value::Int32(2),
+                    Value::array("s", vec![Value::String("x".into())]),
+                ])],
+            ),
+        ] {
+            assert!(decode_icon_value(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn prop_pairs_decodes_pixmap_and_item_carries_it() {
+        let props = Value::dict(
+            "s",
+            "v",
+            vec![
+                (
+                    Value::String("Id".into()),
+                    Value::variant(Value::String("app".into())).unwrap(),
+                ),
+                (
+                    Value::String("IconPixmap".into()),
+                    Value::variant(Value::array(
+                        "(iiay)",
+                        vec![candidate(24, [255, 200, 100, 50])],
+                    ))
+                    .unwrap(),
+                ),
+                (
+                    Value::String("AttentionIconPixmap".into()),
+                    Value::variant(Value::array(
+                        "(iiay)",
+                        vec![candidate(24, [255, 0, 0, 255])],
+                    ))
+                    .unwrap(),
+                ),
+            ],
+        );
+        let pairs = prop_pairs(&props);
+        let item = item_from_props(":1.42", "/StatusNotifierItem", &pairs);
+        assert_eq!(&item.icon.as_ref().unwrap().rgba[..4], &[200, 100, 50, 255]);
+        assert_eq!(
+            &item.attention_icon.as_ref().unwrap().rgba[..4],
+            &[0, 0, 255, 255]
+        );
+        // Differing duplicate pixmaps poison the property.
+        let dup = Value::dict(
+            "s",
+            "v",
+            vec![
+                (
+                    Value::String("IconPixmap".into()),
+                    Value::variant(Value::array("(iiay)", vec![candidate(24, [255, 1, 1, 1])]))
+                        .unwrap(),
+                ),
+                (
+                    Value::String("IconPixmap".into()),
+                    Value::variant(Value::array("(iiay)", vec![candidate(24, [255, 2, 2, 2])]))
+                        .unwrap(),
+                ),
+            ],
+        );
+        let item = item_from_props(":1.42", "/StatusNotifierItem", &prop_pairs(&dup));
+        assert!(item.icon.is_none());
     }
 }

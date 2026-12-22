@@ -46,6 +46,18 @@ app, the testing still owed before the app can be called done.
       honest lower bounds marked `60+` when capped) if a
       counted-search API lands in the engine.
 
+## Shell tray IconPixmap (2026-12-22, chief lane 5)
+- [ ] Live session-bus proof: a real pixmap-only SNI app
+  (libappindicator/Qt) registers, icon renders on shell
+  taskbar + Quick Settings, NewIcon/NewAttentionIcon
+  refresh swaps it, NeedsAttention shows attention pixmap.
+- [ ] Premultiplied-alpha producers: verify straight-alpha
+  assumption against Qt/KDE tray icons; un-premultiply if
+  a producer is found to send premultiplied ARGB32.
+- [x] VM: crabby-quicksettings 155 lib + 4 bin tests
+  (decode/choose/scale/overlay/hostile/agent-redaction);
+  demo Light/Dark/Glass renders inspected.
+
 ## Search clipboard store refresh owed (2026-12-22 08:41 EST, chief/0841-lane5)
 - [ ] Real-host proof: run the overlay with
       `--clipboard-store` against a store the Crabby

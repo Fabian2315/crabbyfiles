@@ -571,6 +571,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   (they differ at 0x80..=0xA0). Honest limits: decode-only,
   ISO-8859-8 visual order decoded as written, no
   real-provider mailbox proof yet.
+### Shell/Quick Settings: SNI tray IconPixmap decoding (2026-12-22)
+- **Tray icons render their real pixmaps** (AI-assisted,
+  "IconPixmap decoding is not done" gap. `IconPixmap`,
+  `AttentionIconPixmap` and `OverlayIconPixmap` (`a(iiay)`,
+  ARGB32 network byte order) decode in
+  `crabby-quicksettings` with hostile-input caps (16
+  candidates, 256px dimension cap, exact byte length,
+  fully-transparent refused, differing duplicates poison);
+  the best candidate for a 48px target is kept, stored at
+  most 64px, and the generic property-clone cap no longer
+  truncates pixmaps because only the chosen candidate is
+  retained. Attention pixmap shows while NeedsAttention,
+  overlay composites alpha-over, downscale is alpha-weighted
+  box average. Quick Settings tray and the shell
+  taskbar/overflow render the decoded icon; themed glyph /
+  initial tile remain fallbacks only. Agent tray reads keep
+  icon dimensions but never pixel bytes. Honest limits:
+  ToolTip pixmap not rendered, straight-alpha assumed,
+  XEmbed out of scope, no live-bus/real-app proof yet (VM
+  tests + demo renders).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

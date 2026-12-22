@@ -63,11 +63,14 @@ pub use persist::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
-    demo_registry, TrayCategory, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
-    MAX_ID_CHARS, MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS,
-    MAX_TRAY_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    demo_registry, TrayCategory, TrayIcon, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus,
+    ICON_TARGET_DIM, ITEM_INTERFACE, MAX_ICON_BYTES, MAX_ICON_DIM, MAX_ID_CHARS, MAX_MENU_ITEMS,
+    MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MAX_TRAY_ITEMS, MENU_INTERFACE,
+    WATCHER_PATH, WATCHER_SERVICE,
 };
-pub use tray_dbus::{item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole};
+pub use tray_dbus::{
+    decode_icon_value, item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole,
+};
 
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
