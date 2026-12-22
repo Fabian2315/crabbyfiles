@@ -5862,3 +5862,22 @@ app, the testing still owed before the app can be called done.
       transport for the sync area, and Roshan's
       real-Windows Browser TLS ROOT-store retest (not
       claimed by this bundle).
+## Backup encrypted-export CLI (2026-12-22, chief/1111-lane4, Leap-49)
+- [x] Offline full suite: `CARGO_TARGET_DIR=~/workspace/chief-1111-lane4-target
+      cargo test -p crabby-backup --offline -j2` exit 0 -- 463 lib
+      (4 new `envelope_cli` tests: seal/open/verify/rotate/
+      recovery-add-remove/reseal-keep round trip with wrong-
+      password and refuse-overwrite refusals; v1 open/verify/
+      migrate incl. wrong-password leaves-v1-untouched and
+      already-v2 refusal; snapshot seal/open with require-signed
+      refusal; credential-file hygiene) + 34 bin. Parse-matrix
+      assertions added to `args_and_png`. Pre-existing warnings
+      only (foundation TLS roots, backup `create_temp_file`).
+- [ ] GUI envelope dialog (seal/open/rotate/recovery with
+      Light/Dark/Glass screenshots) and `backup.envelope_inspect`
+      bus registration (facade verb landed unwired, same as
+      catalog_search_all before integration wiring).
+- [ ] Real Windows/macOS proof: env/file credential sources,
+      in-place migrate rename, recovery-key print-once flow on
+      Roshan's machines; interactive password prompt (no-echo
+      TTY) not implemented -- env/file only by design.

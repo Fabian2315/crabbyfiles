@@ -10451,6 +10451,24 @@ fn main() {
         }
         return;
     }
+    if envelope_command_requested(&args) {
+        // Leap-49 encrypted exports: credentials come from
+        // the named environment variables or files only,
+        // never argv; report lines may carry a generated
+        // recovery key exactly once.
+        match run_envelope_cli(&args, &|name| std::env::var(name).ok()) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.exclude_check {
         // Pattern check only: no jobs file, no disk access.
         // Exit 1 when a checked path is excluded or a pattern

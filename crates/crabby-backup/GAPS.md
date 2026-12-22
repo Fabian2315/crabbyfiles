@@ -306,12 +306,31 @@ Honest limits / not yet:
   v2 envelope format (`src/envelope.rs`) adds a per-envelope
   data key, password + optional recovery-key slots, re-wrap
   password rotation, DEK reseal, and authenticated snapshot
-  metadata cross-checked on bundle import — but it is a
-  library API only so far: no GUI/CLI/agent wiring, no
-  migration prompt for existing v1 exports, metadata is
-  authenticated but readable without a credential, and
-  stripping the recovery slot is possible for anyone who can
-  rewrite the file (availability damage only).
+  metadata cross-checked on bundle import. Leap-49 wires the
+  whole user surface (`src/envelope_cli.rs`): CLI
+  `--envelope-seal` / `--envelope-seal-snapshot` /
+  `--envelope-open` (v2 by password or recovery key, v1 by
+  password) / `--envelope-open-snapshot` (bundle trust flags
+  honoured, metadata cross-checked before import) /
+  `--envelope-inspect` (v1+v2 header only) /
+  `--envelope-verify` / `--envelope-rotate-password` /
+  `--envelope-recovery-add` / `--envelope-recovery-remove` /
+  `--envelope-reseal` (keep or regenerate the recovery key)
+  / `--envelope-migrate` (v1 to v2, in place or to a new
+  file, optional new password and recovery slot; a wrong
+  password leaves the v1 file untouched). Credentials come
+  only from `--password-env`/`--password-file` (and
+  `--new-password-*` / `--recovery-key-*`) — never argv, so
+  they stay out of process lists and shell history — and are
+  never printed or logged; a generated recovery key prints
+  exactly once with its fingerprint. Outputs refuse to
+  overwrite. The agent facade gains the credential-free
+  read `envelope_inspect` (bus registration and a GUI
+  envelope dialog remain owed; no credential ever passes
+  through the facade). Metadata is authenticated but
+  readable without a credential, and stripping the recovery
+  slot is possible for anyone who can rewrite the file
+  (availability damage only).
 - **Cross-job shared store (Leap-20).** Dedup was per job;
   `src/shared_store.rs` now also executes the migration its
   planner describes: CLI `--shared-store-plan <dir>

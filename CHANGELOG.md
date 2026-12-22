@@ -290,6 +290,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   transport), item size counts UTF-8 bytes where Chrome
   counts UTF-16 code units (conservative for non-ASCII),
   and the sync write-rate budget resets on restart.
+### Backup: encrypted-export (.crabenc) CLI + agent inspect (2026-12-22)
+- **The v2 envelope format is reachable by users**
+  (AI-assisted, Roshan-directed; chief lane 4, Leap-49). It was
+  library-only — neither v1 nor v2 seal/open had any CLI/agent
+  caller. New `crates/crabby-backup/src/envelope_cli.rs` wires
+  the whole surface: `--envelope-seal` / `-seal-snapshot` /
+  `-open` (v2 by password or recovery key, v1 by password) /
+  `-open-snapshot` (bundle trust flags, authenticated metadata
+  cross-checked before import) / `-inspect` (v1+v2 header) /
+  `-verify` / `-rotate-password` / `-recovery-add` /
+  `-recovery-remove` / `-reseal` (keep or regenerate recovery
+  key) / `-migrate` (v1 to v2, in place or new file; wrong
+  password leaves v1 untouched). Credentials only from
+  `--password-env`/`--password-file` (and `--new-password-*` /
+  `--recovery-key-*`), never argv, never logged; generated
+  recovery keys print exactly once with fingerprint; outputs
+  refuse to overwrite. Agent facade gains credential-free
+  `envelope_inspect`. Honest limits: GUI envelope dialog and
+  bus registration owed, metadata readable without a
+  credential (authenticated on open), PBKDF2 not memory-hard,
+  no real Windows/macOS proof yet.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

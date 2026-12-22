@@ -174,9 +174,20 @@ temp directories:
   binds a sealed snapshot bundle to its snapshot id, job id and
   manifest SHA-256, cross-checked before import on open.
   Snapshot folders and the chunk store themselves stay plain;
-  encryption is the export layer, and v2 has no GUI/CLI wiring yet
-  (library API only). PBKDF2 is not memory-hard (Argon2 needs the
-  ADR 0002 dependency process first).
+  encryption is the export layer. Leap-49 wires it for users:
+  `--envelope-seal` / `--envelope-seal-snapshot` /
+  `--envelope-open` / `--envelope-open-snapshot` /
+  `--envelope-inspect` / `--envelope-verify` /
+  `--envelope-rotate-password` / `--envelope-recovery-add` /
+  `--envelope-recovery-remove` / `--envelope-reseal` /
+  `--envelope-migrate` (v1 to v2), credentials only from
+  `--password-env`/`--password-file` (and `--new-password-*` /
+  `--recovery-key-*`), never argv; generated recovery keys
+  print exactly once; outputs refuse to overwrite. The agent
+  facade reads headers via `envelope_inspect` (no credential
+  through the facade); a GUI envelope dialog and bus
+  registration remain owed. PBKDF2 is not memory-hard (Argon2
+  needs the ADR 0002 dependency process first).
 - **Diff detail + restore dry run** (`src/diffplan.rs`, Leap-9) —
   moved-file detection over the compare diff (deleted/added
   paired by exact SHA-256 + size, deterministic path-order
@@ -369,8 +380,8 @@ See `GAPS.md` for the honest-limits list.
   verified on inspect/import (Leap-24, `--require-trusted`).
   Snapshot folders are plain, encryption is the `.crabenc`
   export layer (v1 password-only; v2 envelope with recovery-key
-  slot and re-wrap rotation, library API only so far). See
-  `GAPS.md`.
+  slot and re-wrap rotation, CLI-wired in Leap-49; GUI dialog
+  owed). See `GAPS.md`.
 - Deduplication is per job: two jobs backing up the same content
   each keep their own chunk store.
 - Directory mode/mtime is recorded and restored (see above),
