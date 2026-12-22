@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: URLPattern host canonicalization depth (#828)
+- Hostnames canonicalize the way URL parsing does, in both
+  patterns and concrete inputs: complete labels are
+  percent-decoded, Unicode-lowercased and punycode-encoded
+  (`münchen.de` = `xn--mnchen-3ya.de` = `m%C3%BCnchen.de`),
+  ideographic dots map to `.`, WHATWG IPv4 forms
+  canonicalize (`127.1`, `0x7f.1`, `2130706433` ->
+  `127.0.0.1`; a numeric-ending host that is not valid
+  IPv4 is rejected), and IPv6 literals canonicalize
+  (`[0:0::1]` -> `[::1]`, IPv4 tail to hex pieces).
+  Forbidden host code points in a hostname pattern are a
+  constructor error.
+- Per-component percent-encode sets now align between
+  literal patterns and concrete URLs: pathname keeps `|`,
+  search/hash keep `^|`, username/password fixed text
+  encodes the userinfo set (`a@b` -> `a%40b`).
+  Combining-mark (decomposed) group names parse as one
+  identifier.
+- Known gaps: IDNA is lowercase + dot mapping + punycode
+  only (no full UTS #46 mapping/validation); a non-ASCII
+  partial label glued to a group percent-encodes instead
+  of punycoding; pathname-only string pattern without a
+  base and IPv6 literals in constructor strings are still
+  accepted where the spec throws.
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
