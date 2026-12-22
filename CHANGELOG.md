@@ -7,6 +7,12 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Contributor docs: app-table drift check (2026-12-21)
+- Removed 18 closed seed-issue links from
+  `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
+  README/manifest checker to reject duplicate or renamed
+  app-table rows with specific errors. Thanks to
+  Affan0786isOP (PR #857, LLM-only contribution as disclosed).
 ### Explorer search: query language, ranking, index freshness depth (2026-12-21)
 - Negation now applies to every term kind (`!ext:pdf`, `!*.tmp`,
   `!content:x`, `!(a|b)`; `!a|b` negates one alternative), quoted
