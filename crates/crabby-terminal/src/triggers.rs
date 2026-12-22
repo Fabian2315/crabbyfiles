@@ -48,6 +48,12 @@ pub const MAX_FIRINGS_PER_BATCH: usize = 256;
 pub const DEFAULT_COOLDOWN_MS: u64 = 5_000;
 /// Longest cooldown a rule may carry.
 pub const MAX_COOLDOWN_MS: u64 = 3_600_000;
+/// Aggregate examine budget: rule-line pairs per batch
+/// (proof 17: lines x rules x chars caps multiplied to
+/// billions of cell examinations with no budget).
+pub const MAX_EXAMINED_RULE_LINES: usize = 16_384;
+/// Aggregate examine budget: rule-cells per batch.
+pub const MAX_EXAMINED_CELLS: usize = 4_194_304;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TriggerAction {
@@ -114,12 +120,16 @@ pub struct TriggerRule {
 
 impl std::fmt::Debug for TriggerRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Name/pattern are user text and pub fields can be
+        // forged huge: lengths only, bounded counting
+        // (proof 17; pattern length-only was proof 16).
         f.debug_struct("TriggerRule")
-            .field("name", &self.name)
-            // Pattern text can carry a secret literal the
-            // rule watches for; length only (proof 16).
-            .field("pattern_chars", &self.pattern.chars().count())
-            .field("actions", &self.actions)
+            .field("name_len", &self.name.len())
+            .field(
+                "pattern_chars",
+                &self.pattern.chars().take(MAX_PATTERN_CHARS + 1).count(),
+            )
+            .field("actions", &self.actions.len().min(8))
             .field("enabled", &self.enabled)
             .finish_non_exhaustive()
     }
@@ -224,9 +234,17 @@ impl TriggerRule {
         self.color = Some(color.to_string());
         Ok(self)
     }
-    pub fn with_cooldown(mut self, cooldown_ms: u64) -> Self {
-        self.cooldown_ms = cooldown_ms.min(MAX_COOLDOWN_MS);
-        self
+    /// Set the cooldown, refusing over-cap values instead
+    /// of silently clamping them (proof 17: `add` and
+    /// `from_text` already refused; a caller asking for
+    /// "effectively never again" got hourly refires and
+    /// `to_text` persisted the clamped value as chosen).
+    pub fn with_cooldown(mut self, cooldown_ms: u64) -> Result<Self, String> {
+        if cooldown_ms > MAX_COOLDOWN_MS {
+            return Err("trigger cooldown exceeds the cap".to_string());
+        }
+        self.cooldown_ms = cooldown_ms;
+        Ok(self)
     }
     pub fn once(mut self) -> Self {
         self.once = true;
@@ -248,8 +266,16 @@ impl TriggerRule {
     /// (the `examine` cap), and a rule whose pub fields no
     /// longer match its compiled pattern does not fire.
     pub fn match_line(&self, line: &[char]) -> Option<(usize, usize)> {
-        if self.compiled_for.as_ref() != Some(&(self.pattern.clone(), self.insensitive)) {
-            return None;
+        // Compare by reference: cloning the pattern on every
+        // rule-line pair was half a million allocations per
+        // hostile batch (proof 17). Length check first so a
+        // forged huge pattern compares in O(1).
+        match &self.compiled_for {
+            Some((pattern, insensitive))
+                if *insensitive == self.insensitive
+                    && pattern.len() == self.pattern.len()
+                    && pattern == &self.pattern => {}
+            _ => return None,
         }
         let compiled = self.compiled.as_ref()?;
         let line = &line[..line.len().min(MAX_LINE_CHARS)];
@@ -262,7 +288,7 @@ impl TriggerRule {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Firing {
     pub rule_name: String,
     pub actions: Vec<TriggerAction>,
@@ -277,7 +303,7 @@ pub struct Firing {
     pub line_truncated: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BatchReport {
     pub firings: Vec<Firing>,
     pub lines_examined: usize,
@@ -286,6 +312,42 @@ pub struct BatchReport {
     pub lines_dropped: usize,
     /// Firings suppressed by cooldown / once / batch cap.
     pub suppressed: usize,
+    /// Examined lines longer than [`MAX_LINE_CHARS`]: a
+    /// match past the cap is invisible, and a batch with no
+    /// firing must still say so (proof 17).
+    pub lines_truncated: usize,
+    /// The aggregate examine budget ran out; remaining
+    /// lines were not examined and count in
+    /// `lines_dropped` (proof 17).
+    pub work_truncated: bool,
+}
+
+// Debug carries counts/lengths only: matched text and rule
+// names are output/user content (proof 17).
+impl std::fmt::Debug for Firing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Firing")
+            .field("rule_name_len", &self.rule_name.len())
+            .field("actions", &self.actions.len())
+            .field("line_no", &self.line_no)
+            .field("span", &self.span)
+            .field("matched_len", &self.matched_text.len())
+            .field("line_truncated", &self.line_truncated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for BatchReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchReport")
+            .field("firings", &self.firings.len())
+            .field("lines_examined", &self.lines_examined)
+            .field("lines_dropped", &self.lines_dropped)
+            .field("lines_truncated", &self.lines_truncated)
+            .field("work_truncated", &self.work_truncated)
+            .field("suppressed", &self.suppressed)
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -336,7 +398,7 @@ impl TriggerSet {
         if let Some(color) = &rule.color {
             clean = clean.with_color(color)?;
         }
-        clean = clean.with_cooldown(rule.cooldown_ms);
+        clean = clean.with_cooldown(rule.cooldown_ms)?;
         clean.once = rule.once;
         clean.enabled = rule.enabled;
         clean.last_fired_ms = rule.last_fired_ms;
@@ -384,13 +446,36 @@ impl TriggerSet {
             lines_dropped: lines.len().saturating_sub(MAX_BATCH_LINES),
             ..BatchReport::default()
         };
-        for (line_no, text) in lines.iter().take(MAX_BATCH_LINES) {
+        let enabled_rules = self.rules.iter().filter(|r| r.enabled).count();
+        let mut examined_pairs = 0usize;
+        let mut examined_cells = 0usize;
+        let batch = lines.len().min(MAX_BATCH_LINES);
+        for (index, (line_no, text)) in lines.iter().take(MAX_BATCH_LINES).enumerate() {
+            // Aggregate budget (proof 17): the per-line,
+            // per-batch and per-rule caps multiplied. Lines
+            // past the budget are dropped and counted, never
+            // silently skipped.
+            let line_cells = text.chars().take(MAX_LINE_CHARS).count();
+            let pair_cost = enabled_rules;
+            let cell_cost = enabled_rules.saturating_mul(line_cells);
+            if examined_pairs.saturating_add(pair_cost) > MAX_EXAMINED_RULE_LINES
+                || examined_cells.saturating_add(cell_cost) > MAX_EXAMINED_CELLS
+            {
+                report.work_truncated = true;
+                report.lines_dropped += batch - index;
+                break;
+            }
+            examined_pairs += pair_cost;
+            examined_cells += cell_cost;
             report.lines_examined += 1;
             // Bounded truncation check: counting every char
             // of a hostile line first defeated the cap
             // (proof 16).
             let mut chars: Vec<char> = text.chars().take(MAX_LINE_CHARS + 1).collect();
             let truncated = chars.len() > MAX_LINE_CHARS;
+            if truncated {
+                report.lines_truncated += 1;
+            }
             chars.truncate(MAX_LINE_CHARS);
             for rule in &mut self.rules {
                 if !rule.enabled {
@@ -611,7 +696,7 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
                     .flatten()
                     .filter(|ms| *ms <= MAX_COOLDOWN_MS)
                     .ok_or_else(|| "bad cooldown_ms".to_string())?;
-                rule = rule.with_cooldown(ms);
+                rule = rule.with_cooldown(ms)?;
             }
             "once" => match v.as_str() {
                 "1" => rule = rule.once(),
@@ -660,7 +745,7 @@ mod tests {
     #[test]
     fn cooldown_suppresses_and_counts() {
         let mut set = TriggerSet::new();
-        set.add(build_rule().with_cooldown(5_000)).unwrap();
+        set.add(build_rule().with_cooldown(5_000).unwrap()).unwrap();
         let lines = [(0, "BUILD FAILED"), (1, "BUILD FAILED")];
         let first = set.examine(&lines, 1_000);
         assert_eq!(first.firings.len(), 1);
@@ -675,7 +760,8 @@ mod tests {
     #[test]
     fn once_rule_rearms() {
         let mut set = TriggerSet::new();
-        set.add(build_rule().once().with_cooldown(0)).unwrap();
+        set.add(build_rule().once().with_cooldown(0).unwrap())
+            .unwrap();
         assert_eq!(set.examine(&[(0, "BUILD FAILED")], 0).firings.len(), 1);
         assert_eq!(set.examine(&[(1, "BUILD FAILED")], 10_000).firings.len(), 0);
         set.rearm_all();
@@ -715,6 +801,7 @@ mod tests {
             .with_color("red")
             .unwrap()
             .with_cooldown(1_000)
+            .unwrap()
             .once(),
         )
         .unwrap();
@@ -740,7 +827,8 @@ mod tests {
         set.add(
             TriggerRule::new("e", "error", false, vec![TriggerAction::Highlight])
                 .unwrap()
-                .with_cooldown(0),
+                .with_cooldown(0)
+                .unwrap(),
         )
         .unwrap();
         let long = format!("{}error", "x".repeat(MAX_LINE_CHARS + 100));

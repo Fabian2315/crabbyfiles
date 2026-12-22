@@ -385,6 +385,17 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
                 }
                 x = x.saturating_add(repeat);
                 data_columns = data_columns.saturating_add(repeat);
+                // Overdraw amplification: `!8192~$` repeated
+                // passes width checks (x resets) while
+                // data_columns grows ~1000x past the canvas
+                // (proof 17).
+                if data_columns > MAX_IMAGE_PIXELS {
+                    return Err(GraphicsError::TooLarge {
+                        what: "sixel data columns",
+                        limit: MAX_IMAGE_PIXELS,
+                        got: data_columns,
+                    });
+                }
                 if x > MAX_IMAGE_DIM as u64 {
                     return Err(GraphicsError::TooLarge {
                         what: "sixel width",
@@ -416,6 +427,13 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
             b'?'..=b'~' => {
                 x = x.saturating_add(1);
                 data_columns = data_columns.saturating_add(1);
+                if data_columns > MAX_IMAGE_PIXELS {
+                    return Err(GraphicsError::TooLarge {
+                        what: "sixel data columns",
+                        limit: MAX_IMAGE_PIXELS,
+                        got: data_columns,
+                    });
+                }
                 if x > MAX_IMAGE_DIM as u64 {
                     return Err(GraphicsError::TooLarge {
                         what: "sixel width",
@@ -861,6 +879,7 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
     // ~200k distinct unknown keys, and a linear duplicate
     // check per pair is quadratic CPU on hostile input.
     let mut seen_keys: std::collections::HashSet<char> = std::collections::HashSet::new();
+    let mut declared_data_size: Option<u32> = None;
     if !control.is_empty() {
         for pair in control.split(',') {
             let mut chars = pair.chars();
@@ -962,7 +981,10 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                         'q' => KittyDelete::ByCell,
                         'r' => KittyDelete::ByRect,
                         'f' => KittyDelete::ByAnimation,
-                        other => KittyDelete::Other(other),
+                        // Unknown specs are refused, not
+                        // carried as ready commands the store
+                        // silently no-ops (proof 17).
+                        _ => return Err(GraphicsError::Malformed("unknown kitty delete spec")),
                     });
                     if spec.eq_ignore_ascii_case(&'a') && cmd.delete_frees {
                         cmd.delete = Some(KittyDelete::AllFree);
@@ -971,7 +993,8 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 // Recognised-but-not-modelled numeric keys:
                 // S (data size), O (offset), N (frame number),
                 // w/h (source rect), U (unicode placeholder).
-                'S' | 'O' | 'N' | 'w' | 'h' | 'U' | 'P' | 'Q' | 'H' | 'V' => {
+                'S' => declared_data_size = Some(num(u32::MAX / 2)?),
+                'O' | 'N' | 'w' | 'h' | 'U' | 'P' | 'Q' | 'H' | 'V' => {
                     let _ = num(u32::MAX / 2)?;
                 }
                 other => {
@@ -1024,8 +1047,110 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
     if cmd.action == KittyAction::Delete && cmd.delete.is_none() {
         cmd.delete = Some(KittyDelete::AtCursor);
     }
+    // A delete spec on a non-delete action, missing delete
+    // operands, a payload on a non-transmission action,
+    // zero ids, and a lying S= all parsed as ready
+    // commands (proof 17).
+    validate_kitty_operands(&cmd, &seen_keys)?;
+    if let Some(declared) = declared_data_size {
+        if !cmd.more_chunks && !cmd.continuation && declared as usize != cmd.payload_decoded_len {
+            return Err(GraphicsError::Malformed(
+                "kitty S= data size does not match payload",
+            ));
+        }
+    }
     cmd.payload_b64 = b64.to_string();
     Ok(cmd)
+}
+
+/// Action/operand consistency shared by the parser and
+/// forged-chunk revalidation. `seen_keys` is empty for
+/// forged chunks, where presence of x/y/z operands cannot
+/// be distinguished from their zero defaults; id/number/
+/// placement operands are Options and check exactly.
+fn validate_kitty_operands(
+    cmd: &KittyCommand,
+    seen_keys: &std::collections::HashSet<char>,
+) -> Result<(), GraphicsError> {
+    if cmd.continuation {
+        return Ok(());
+    }
+    if cmd.delete.is_some() && cmd.action != KittyAction::Delete {
+        return Err(GraphicsError::Malformed(
+            "kitty delete spec on a non-delete action",
+        ));
+    }
+    for id in [cmd.image_id, cmd.image_number, cmd.placement_id] {
+        if id == Some(0) {
+            return Err(GraphicsError::Malformed("kitty id 0 is reserved"));
+        }
+    }
+    // Payload only where the spec carries one.
+    let payload_allowed = matches!(
+        cmd.action,
+        KittyAction::Transmit
+            | KittyAction::TransmitDisplay
+            | KittyAction::Query
+            | KittyAction::Frame
+    );
+    if !payload_allowed && cmd.payload_decoded_len > 0 {
+        return Err(GraphicsError::Malformed(
+            "kitty payload on a non-transmission action",
+        ));
+    }
+    // Actions that name an existing image must name one.
+    if matches!(
+        cmd.action,
+        KittyAction::Put | KittyAction::Frame | KittyAction::Animate | KittyAction::Compose
+    ) && cmd.image_id.is_none()
+        && cmd.image_number.is_none()
+    {
+        return Err(GraphicsError::Malformed("kitty action without an image id"));
+    }
+    if cmd.action == KittyAction::Delete {
+        let parsed = !seen_keys.is_empty();
+        let need = |present: bool, what: &'static str| -> Result<(), GraphicsError> {
+            if present {
+                Ok(())
+            } else {
+                Err(GraphicsError::Malformed(what))
+            }
+        };
+        match cmd.delete {
+            Some(KittyDelete::ById) => {
+                need(cmd.image_id.is_some(), "kitty delete by id without i=")?
+            }
+            Some(KittyDelete::ByNumber) => need(
+                cmd.image_number.is_some(),
+                "kitty delete by number without I=",
+            )?,
+            Some(KittyDelete::ByPlacement) => need(
+                cmd.image_id.is_some() && cmd.placement_id.is_some(),
+                "kitty delete by placement without i=/p=",
+            )?,
+            Some(KittyDelete::ByColumn) => need(
+                !parsed || seen_keys.contains(&'x'),
+                "kitty delete by column without x=",
+            )?,
+            Some(KittyDelete::ByRow) => need(
+                !parsed || seen_keys.contains(&'y'),
+                "kitty delete by row without y=",
+            )?,
+            Some(KittyDelete::ByCell) | Some(KittyDelete::ByRect) => need(
+                !parsed || (seen_keys.contains(&'x') && seen_keys.contains(&'y')),
+                "kitty delete by cell/rect without x=/y=",
+            )?,
+            Some(KittyDelete::ByAnimation) => need(
+                cmd.image_id.is_some(),
+                "kitty delete by animation without i=",
+            )?,
+            Some(KittyDelete::Other(_)) => {
+                return Err(GraphicsError::Malformed("unknown kitty delete spec"))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Reply owed to a kitty client: `APC G i=<id>;OK ST` or an
@@ -1125,6 +1250,7 @@ fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
             }
         }
     }
+    validate_kitty_operands(cmd, &std::collections::HashSet::new())?;
     Ok(())
 }
 
@@ -1413,6 +1539,11 @@ impl ImageStore {
     /// rect) remove nothing and say so via `0` — the window,
     /// which knows placement positions, resolves those.
     pub fn delete(&mut self, cmd: &KittyCommand) -> usize {
+        // A delete spec riding a transmit/query/put command
+        // must not clear the store (proof 17).
+        if cmd.action != KittyAction::Delete {
+            return 0;
+        }
         let before = self.images.len();
         match cmd.delete {
             Some(KittyDelete::All) | Some(KittyDelete::AllFree) => self.images.clear(),

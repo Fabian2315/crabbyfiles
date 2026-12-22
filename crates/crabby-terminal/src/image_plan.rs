@@ -31,6 +31,10 @@ pub const MAX_OSC1337_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Filename characters retained after sanitising.
 pub const MAX_FILENAME_CHARS: usize = 128;
+/// Most OSC 1337 arguments accepted (proof 17: unknown keys
+/// were ignored without a count cap, so a flood of distinct
+/// keys was quadratic duplicate-scan work).
+pub const MAX_ITERM2_ARGS: usize = 32;
 /// Kitty chunk payload size (base64 chars) per APC.
 pub const KITTY_CHUNK_CHARS: usize = 4096;
 /// Viewport cell cap per axis for planning.
@@ -110,24 +114,34 @@ impl Dimension {
             return Ok(Dimension::Auto);
         }
         if let Some(px) = text.strip_suffix("px") {
-            let n =
-                parse_canonical_u32(px).ok_or_else(|| format!("bad pixel dimension {text:?}"))?;
+            let n = parse_canonical_u32(px)
+                .ok_or_else(|| format!("bad pixel dimension ({} bytes)", text.len()))?;
             if n == 0 || n > MAX_IMAGE_DIM {
-                return Err(format!("pixel dimension out of range: {text:?}"));
+                return Err(format!(
+                    "pixel dimension out of range ({} bytes)",
+                    text.len()
+                ));
             }
             return Ok(Dimension::Pixels(n));
         }
         if let Some(pct) = text.strip_suffix('%') {
             let n = parse_canonical_u32(pct)
-                .ok_or_else(|| format!("bad percent dimension {text:?}"))?;
+                .ok_or_else(|| format!("bad percent dimension ({} bytes)", text.len()))?;
             if n == 0 || n > 100 {
-                return Err(format!("percent dimension out of range: {text:?}"));
+                return Err(format!(
+                    "percent dimension out of range ({} bytes)",
+                    text.len()
+                ));
             }
             return Ok(Dimension::Percent(n));
         }
-        let n = parse_canonical_u32(text).ok_or_else(|| format!("bad cell dimension {text:?}"))?;
+        let n = parse_canonical_u32(text)
+            .ok_or_else(|| format!("bad cell dimension ({} bytes)", text.len()))?;
         if n == 0 || n > MAX_VIEWPORT_CELLS {
-            return Err(format!("cell dimension out of range: {text:?}"));
+            return Err(format!(
+                "cell dimension out of range ({} bytes)",
+                text.len()
+            ));
         }
         Ok(Dimension::Cells(n))
     }
@@ -237,14 +251,25 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
     };
     let mut seen: Vec<&str> = Vec::new();
     for pair in args.split(';') {
+        if seen.len() >= MAX_ITERM2_ARGS {
+            return Err(format!(
+                "too many OSC 1337 arguments (cap {MAX_ITERM2_ARGS})"
+            ));
+        }
         if pair.is_empty() {
             return Err("empty OSC 1337 argument".into());
         }
+        // Errors carry lengths, never the hostile pair/key/
+        // value whole (proof 17: a multi-megabyte value was
+        // copied into the error string).
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| format!("bad OSC 1337 argument {pair:?}"))?;
-        if key.is_empty() || seen.contains(&key) {
-            return Err(format!("duplicate/empty OSC 1337 argument {key:?}"));
+            .ok_or_else(|| format!("bad OSC 1337 argument ({} bytes)", pair.len()))?;
+        if key.is_empty() || key.len() > 64 || seen.contains(&key) {
+            return Err(format!(
+                "duplicate/empty/overlong OSC 1337 argument ({} bytes)",
+                key.len()
+            ));
         }
         seen.push(key);
         match key {
@@ -267,12 +292,12 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
                     && value.bytes().all(|b| b.is_ascii_digit())
                     && (value.len() == 1 || !value.starts_with('0'));
                 if !canonical {
-                    return Err(format!("bad size {value:?}"));
+                    return Err(format!("bad size ({} bytes)", value.len()));
                 }
                 image.declared_size = Some(
                     value
                         .parse::<u64>()
-                        .map_err(|_| format!("bad size {value:?}"))?,
+                        .map_err(|_| format!("bad size ({} bytes)", value.len()))?,
                 );
             }
             "width" => {
@@ -329,7 +354,10 @@ fn parse_bool01(value: &str, key: &str) -> Result<bool, String> {
     match value {
         "0" => Ok(false),
         "1" => Ok(true),
-        _ => Err(format!("bad OSC 1337 boolean {key}={value:?}")),
+        _ => Err(format!(
+            "bad OSC 1337 boolean {key} ({} bytes)",
+            value.len()
+        )),
     }
 }
 
@@ -520,7 +548,10 @@ fn resolve_axis(want: Dimension, intrinsic_px: u32, cell_px: u32, viewport_cells
         Dimension::Cells(n) => n.saturating_mul(cell_px),
         Dimension::Pixels(n) => n,
         Dimension::Percent(n) => {
-            (u64::from(viewport_cells) * u64::from(cell_px) * u64::from(n) / 100) as u32
+            // Percent of a 1-cell viewport floored to 0px
+            // and planned Ok (proof 17); a requested axis
+            // is at least one pixel.
+            ((u64::from(viewport_cells) * u64::from(cell_px) * u64::from(n) / 100) as u32).max(1)
         }
     }
 }
@@ -602,12 +633,15 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
                 w = ((u64::from(h) * iw).div_ceil(ih)).max(1) as u32;
             }
             _ => {
-                // Fit: scale by the tighter axis.
-                let scale_w = u64::from(w) * 1000 / iw;
-                let scale_h = u64::from(h) * 1000 / ih;
-                let scale = scale_w.min(scale_h).max(1);
-                w = ((iw * scale) / 1000).max(1) as u32;
-                h = ((ih * scale) / 1000).max(1) as u32;
+                // Fit inside the box with exact rational
+                // arithmetic: the permille scale floored to
+                // 1 and yielded 8x8 for a requested 1x1 box
+                // (proof 17).
+                if u64::from(w) * ih <= u64::from(h) * iw {
+                    h = ((ih * u64::from(w)) / iw).max(1) as u32;
+                } else {
+                    w = ((iw * u64::from(h)) / ih).max(1) as u32;
+                }
             }
         }
     }
@@ -716,9 +750,10 @@ pub fn summary(plan: &ImagePlan) -> String {
         plan.wire_bytes,
         plan.chunks
     );
-    for warning in &plan.warnings {
-        out.push_str("; warning: ");
-        out.push_str(warning);
+    // Forged warnings are not echoed: count only, like
+    // every other summary surface (proof 17).
+    if !plan.warnings.is_empty() {
+        out.push_str(&format!("; {} warning(s)", plan.warnings.len().min(99)));
     }
     out
 }

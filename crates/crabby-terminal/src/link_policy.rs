@@ -162,7 +162,7 @@ impl Risk {
 }
 
 /// Parsed URI components (bounded, lowercased scheme/host).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedUri {
     pub scheme: String,
     /// Authority host without port/credentials; empty for
@@ -195,7 +195,7 @@ impl Verdict {
 
 /// A link-open plan: verdict, risks, and the display host the
 /// confirmation UI should show (the *real* host, sanitised).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkPlan {
     pub verdict: Verdict,
     pub risks: Vec<Risk>,
@@ -204,10 +204,75 @@ pub struct LinkPlan {
     pub display_host: String,
 }
 
+// Debug carries lengths/codes only: host and path can
+// carry addresses and token-bearing segments (proof 17).
+impl std::fmt::Debug for ParsedUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedUri")
+            .field("scheme_len", &self.scheme.len())
+            .field("host_len", &self.host.len())
+            .field("port", &self.port)
+            .field("has_credentials", &self.has_credentials)
+            .field("path_len", &self.path.len())
+            .field("has_query", &self.has_query)
+            .field("has_fragment", &self.has_fragment)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for LinkPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkPlan")
+            .field("verdict", &self.verdict)
+            .field("risks", &self.risks.len())
+            .field("has_parsed", &self.parsed.is_some())
+            .field("display_host_len", &self.display_host.len())
+            .finish()
+    }
+}
+
 impl LinkPlan {
+    /// The verdict the risks and parsed scheme actually
+    /// imply, recomputed: pub fields let a forged plan
+    /// claim Open alongside a refusing risk or a dangerous
+    /// scheme (proof 17).
+    pub fn effective_verdict(&self) -> Verdict {
+        let risks = self.deduped_risks();
+        let scheme_refuses = self.parsed.as_ref().is_some_and(|parsed| {
+            !OPENABLE_SCHEMES.contains(&parsed.scheme.to_ascii_lowercase().as_str())
+        });
+        if scheme_refuses || risks.iter().any(|r| r.is_refusing()) {
+            Verdict::Refuse
+        } else if risks.is_empty() && self.verdict == Verdict::Open {
+            Verdict::Open
+        } else if risks.is_empty() {
+            // Stored verdict with no risks: honour a refusal/
+            // confirm, never upgrade to Open.
+            self.verdict
+        } else {
+            Verdict::ConfirmFirst
+        }
+    }
+
+    /// Risks deduplicated, examined bounded (16 variants
+    /// exist; a forged vec must not make summaries or
+    /// confirm dialogs unbounded).
+    fn deduped_risks(&self) -> Vec<Risk> {
+        let mut out: Vec<Risk> = Vec::new();
+        for risk in self.risks.iter().take(1024) {
+            if !out.contains(risk) {
+                out.push(*risk);
+            }
+        }
+        out
+    }
+
     /// Confirmation-dialog lines (one per risk), empty for Open.
     pub fn confirm_reasons(&self) -> Vec<&'static str> {
-        self.risks.iter().map(|r| r.describe()).collect()
+        if self.effective_verdict() == Verdict::Open {
+            return Vec::new();
+        }
+        self.deduped_risks().iter().map(|r| r.describe()).collect()
     }
 }
 
@@ -560,13 +625,86 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-const EXECUTABLE_EXTS: [&str; 28] = [
-    "exe", "msi", "bat", "cmd", "ps1", "sh", "com", "scr", "jar", "app", "dmg", "deb",
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe",
+    "msi",
+    "bat",
+    "cmd",
+    "ps1",
+    "sh",
+    "com",
+    "scr",
+    "jar",
+    "app",
+    "dmg",
+    "deb",
     // Shortcuts, script hosts and installer/config payloads
     // an OS opener executes or honours (proof 12).
-    "lnk", "hta", "js", "jse", "vbs", "vbe", "wsf", "wsh", "url", "psm1", "psc1", "msc", "cpl",
-    "inf", "reg", "desktop",
+    "lnk",
+    "hta",
+    "js",
+    "jse",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "url",
+    "psm1",
+    "psc1",
+    "msc",
+    "cpl",
+    "inf",
+    "reg",
+    "desktop",
+    // Installer packages, disk images and active-content
+    // documents (proof 17): opening one installs, mounts,
+    // or runs script in a local-file context.
+    "msix",
+    "appx",
+    "msixbundle",
+    "appxbundle",
+    "rpm",
+    "pkg",
+    "iso",
+    "img",
+    "pif",
+    "scf",
+    "jnlp",
+    "application",
+    "chm",
+    "html",
+    "htm",
+    "xhtml",
+    "svg",
 ];
+
+/// Bounded percent-decoding: `%XX` hex pairs decode,
+/// malformed `%` stays literal. Input is already capped
+/// by MAX_URI_CHARS at parse time.
+fn percent_decode_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                _ => b - b'A' + 10,
+            };
+            out.push(hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 fn token_like(query_or_frag: &str) -> bool {
     let lower = query_or_frag.to_ascii_lowercase();
@@ -697,16 +835,12 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         // is a UNC path), %2e/%5c decode, Windows strips
         // trailing dots and treats `name.exe:stream` as the
         // .exe (proof round 6).
-        let normalised = parsed
-            .path
-            .to_ascii_lowercase()
-            .replace("\\", "/")
-            .replace("%5c", "/")
-            .replace("%2e", ".")
-            // Windows strips trailing spaces/tabs/dots from a
-            // path component: `evil.exe%20` is the .exe.
-            .replace("%20", " ")
-            .replace("%09", "\t");
+        // Percent-decode the path once, fully: decoding only
+        // %2e/%5c/%20/%09 let `setup.e%78e` plan Open while
+        // the opener decodes it to .exe (proof 17).
+        // Double-encoded input decodes to a still-encoded
+        // name, which is what the opener sees too.
+        let normalised = percent_decode_once(&parsed.path.to_ascii_lowercase()).replace("\\", "/");
         let last_segment = normalised.rsplit('/').next().unwrap_or("");
         let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
         let stem = last_segment.split(':').next().unwrap_or(last_segment);
@@ -769,10 +903,10 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
 
 /// Content-free summary: verdict + risk codes, never the URI.
 pub fn summary(plan: &LinkPlan) -> String {
-    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code()).collect();
+    let codes: Vec<&str> = plan.deduped_risks().iter().map(|r| r.code()).collect();
     format!(
         "link policy: verdict={}, {} risk(s) [{}]",
-        plan.verdict.name(),
+        plan.effective_verdict().name(),
         codes.len(),
         codes.join(", ")
     )

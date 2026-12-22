@@ -37,6 +37,11 @@ pub const MAX_EXTRACT_COLS: usize = 16_384;
 pub const MAX_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
 /// Longest token [`word_range`] will expand to.
 pub const MAX_WORD_CHARS: usize = 8_192;
+/// Aggregate examined-chars budget per extract (proof 17:
+/// rows of spaces collect+trim 16k chars each and the byte
+/// cap only saw the post-trim row, so examined work was
+/// unbounded and truncation stayed false).
+pub const MAX_EXTRACT_EXAMINED_CHARS: usize = 16 * 1024 * 1024;
 
 /// One cell position: absolute line + cell column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,6 +245,12 @@ impl Selection {
     /// every line in the rectangle, clipped to the line; a line
     /// shorter than the rectangle's left edge selects nothing.
     pub fn cols_on_line(&self, line: usize, line_len: usize) -> Option<(usize, usize)> {
+        // A click selects nothing (see is_empty): it must
+        // not highlight or extract the cell under it
+        // (proof 17).
+        if self.is_empty() {
+            return None;
+        }
         if self.is_block() {
             let (first_line, last_line, first_col, last_col) = self.block_rect();
             if line < first_line || line > last_line || first_col >= line_len {
@@ -293,6 +304,9 @@ impl Selection {
     /// [`Selection::extract`] plus whether a cap truncated the
     /// result. Truncation keeps the first rows/columns/bytes.
     pub fn extract_capped(&self, lines: &[String]) -> (String, bool) {
+        if self.is_empty() {
+            return (String::new(), false);
+        }
         let (first_line, last_line) = if self.is_block() {
             let (first, last, _, _) = self.block_rect();
             (first, last)
@@ -304,10 +318,19 @@ impl Selection {
         let rows = span.min(MAX_EXTRACT_LINES);
         let mut truncated = span > rows;
         let mut out = String::new();
+        let mut examined = 0usize;
         for offset in 0..rows {
             // offset < span, so this cannot overflow.
             let line_idx = first_line + offset;
-            let row = self.extract_row(lines.get(line_idx), line_idx, &mut truncated);
+            let (row, row_examined) =
+                self.extract_row(lines.get(line_idx), line_idx, &mut truncated);
+            examined = examined.saturating_add(row_examined);
+            if examined > MAX_EXTRACT_EXAMINED_CHARS {
+                truncated = true;
+                // Keep what was already extracted; the row
+                // that crossed the budget is not appended.
+                break;
+            }
             let sep = usize::from(offset > 0);
             if out.len() + sep + row.len() > MAX_EXTRACT_BYTES {
                 if offset > 0 && out.len() < MAX_EXTRACT_BYTES {
@@ -330,9 +353,18 @@ impl Selection {
         (out, truncated)
     }
 
-    fn extract_row(&self, line: Option<&String>, line_idx: usize, truncated: &mut bool) -> String {
+    /// Returns the row text and how many chars were
+    /// examined to produce it (bounded counting: a huge
+    /// line with a small selection was counted whole,
+    /// proof 17).
+    fn extract_row(
+        &self,
+        line: Option<&String>,
+        line_idx: usize,
+        truncated: &mut bool,
+    ) -> (String, usize) {
         let Some(line) = line else {
-            return String::new();
+            return (String::new(), 0);
         };
         if self.is_block() {
             let (_, _, first_col, last_col) = self.block_rect();
@@ -340,39 +372,38 @@ impl Selection {
             if width > MAX_EXTRACT_COLS {
                 *truncated = true;
             }
-            // Cells past the line's end would be spaces, which
-            // the trailing-blank trim removes anyway, so only
-            // the intersection with the line is materialised.
-            let row: String = line
-                .chars()
-                .skip(first_col)
-                .take(width.min(MAX_EXTRACT_COLS))
-                .collect();
-            return row.trim_end().to_string();
+            let take = width.min(MAX_EXTRACT_COLS);
+            // Skip is bounded by the line itself; examined
+            // counts the skipped prefix up to the extract
+            // cap so a far-right block over huge lines
+            // still trips the aggregate budget.
+            let examined = first_col.min(MAX_EXTRACT_COLS) + take;
+            let row: String = line.chars().skip(first_col).take(take).collect();
+            return (row.trim_end().to_string(), examined);
         }
         let (start, end) = self.range();
-        let char_len = line.chars().count();
-        let from = if line_idx == start.line {
-            start.col.min(char_len)
+        let from_want = if line_idx == start.line { start.col } else { 0 };
+        let to_want = if line_idx == end.line {
+            end.col.saturating_add(1)
         } else {
-            0
+            usize::MAX
         };
-        let to = if line_idx == end.line {
-            end.col.saturating_add(1).min(char_len)
-        } else {
-            char_len
-        };
-        // The column cap binds linear rows too, not just
-        // block rows (proof round 10).
-        if to.saturating_sub(from) > MAX_EXTRACT_COLS {
+        // Only count as far as the answer can depend on:
+        // from + cap + 1 (to judge truncation), or the
+        // selection end, whichever is smaller.
+        let count_cap = from_want
+            .saturating_add(MAX_EXTRACT_COLS)
+            .saturating_add(1)
+            .min(to_want.max(from_want));
+        let char_len = line.chars().take(count_cap).count();
+        let from = from_want.min(char_len);
+        let to = to_want.min(char_len);
+        if char_len.saturating_sub(from) > MAX_EXTRACT_COLS {
             *truncated = true;
         }
-        let row: String = line
-            .chars()
-            .skip(from)
-            .take(to.saturating_sub(from).min(MAX_EXTRACT_COLS))
-            .collect();
-        row.trim_end().to_string()
+        let take = to.saturating_sub(from).min(MAX_EXTRACT_COLS);
+        let row: String = line.chars().skip(from).take(take).collect();
+        (row.trim_end().to_string(), char_len)
     }
 }
 

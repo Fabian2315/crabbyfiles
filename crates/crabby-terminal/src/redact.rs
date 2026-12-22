@@ -154,6 +154,13 @@ const SECRET_KEYWORDS: &[&str] = &[
     "passcode",
     "cookie",
     "database_url",
+    // No-underscore spellings and signed-URL names (proof
+    // 17): `PrivateKey=`/`AccountKey=` contain neither a
+    // keyword above nor an `_key` suffix, and a signature
+    // query parameter is a bearer credential.
+    "privatekey",
+    "accountkey",
+    "signature",
 ];
 
 fn is_secret_name(name: &str) -> bool {
@@ -168,9 +175,12 @@ fn is_secret_name(name: &str) -> bool {
     // `auth=`/`session=`/`dsn=` redact but `author=` and
     // `session_count=`-style neighbours are judged by
     // their other segments (proof 14).
-    lower
-        .split(['_', '-'])
-        .any(|segment| matches!(segment, "auth" | "session" | "dsn" | "passwd"))
+    lower.split(['_', '-']).any(|segment| {
+        matches!(
+            segment,
+            "auth" | "session" | "dsn" | "passwd" | "pwd" | "pass" | "sig"
+        )
+    })
 }
 
 /// A candidate span found by a detector: char range + kind.
@@ -445,24 +455,73 @@ fn detect_jwt(chars: &[char], out: &mut Vec<Candidate>) {
     }
 }
 
-/// `Authorization: Bearer <v>` / `Basic <v>`, and bare
-/// `Bearer <v>` (common in curl -v output).
+/// `Authorization: Bearer <v>` / `Basic <v>`, bare
+/// `Bearer <v>` (common in curl -v output), and whole
+/// credential headers. Proof 17: a cookie header's later
+/// pairs, a non-Bearer/Basic scheme (`Token <v>`), a tab or
+/// doubled space after the scheme, and a quoted bearer
+/// value all leaked, so header values redact to end of
+/// line and scheme whitespace/quotes are flexible.
 fn detect_authorization(chars: &[char], out: &mut Vec<Candidate>) {
     let mut i = 0;
     while i < chars.len() {
-        for scheme in ["Bearer ", "Basic "] {
-            if starts_with_ci_at(chars, i, scheme) && word_boundary_before(chars, i) {
-                let value_start = i + scheme.len();
-                let end = take_token(chars, value_start);
-                if end - value_start >= 8 {
-                    out.push(Candidate {
-                        start: value_start,
-                        end,
-                        kind: SecretKind::Authorization,
-                    });
-                    i = end;
+        if word_boundary_before(chars, i) {
+            for header in [
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "set-cookie",
+            ] {
+                if starts_with_ci_at(chars, i, header) {
+                    let mut j = i + header.len();
+                    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == ':' {
+                        j += 1;
+                        while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                            j += 1;
+                        }
+                        let mut end = j;
+                        while end < chars.len() && chars[end] != '\n' && chars[end] != '\r' {
+                            end += 1;
+                        }
+                        if end - j >= MIN_SECRET_CHARS {
+                            out.push(Candidate {
+                                start: j,
+                                end,
+                                kind: SecretKind::Authorization,
+                            });
+                            i = end;
+                        }
+                    }
+                    break;
                 }
-                break;
+            }
+            for scheme in ["Bearer", "Basic"] {
+                if starts_with_ci_at(chars, i, scheme) {
+                    let mut value_start = i + scheme.len();
+                    let mut spaces = 0usize;
+                    while value_start < chars.len()
+                        && (chars[value_start] == ' ' || chars[value_start] == '\t')
+                    {
+                        value_start += 1;
+                        spaces += 1;
+                    }
+                    if spaces > 0 {
+                        if let Some((start, end)) = value_span_quoted(chars, value_start) {
+                            if end - start >= 8 {
+                                out.push(Candidate {
+                                    start,
+                                    end,
+                                    kind: SecretKind::Authorization,
+                                });
+                                i = end;
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
         i += 1;
@@ -564,16 +623,22 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 j
             };
             if is_secret_name(&name) && j < chars.len() {
+                // `NAME = value`, `NAME= value` and compact
+                // `name:value` leaked whole (proof 17): the
+                // name is already judged secret-y, so
+                // whitespace around the separator and a
+                // colon with no following space still count.
+                let mut sep = j;
+                while sep < chars.len() && (chars[sep] == ' ' || chars[sep] == '\t') {
+                    sep += 1;
+                }
                 let mut value_start = None;
-                if chars[j] == '=' {
-                    value_start = Some(j + 1);
-                } else if chars[j] == ':' {
-                    let mut k = j + 1;
+                if sep < chars.len() && (chars[sep] == '=' || chars[sep] == ':') {
+                    let mut k = sep + 1;
                     while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
                         k += 1;
                     }
-                    // `password: hunter2` yes; `password:` alone no.
-                    if k > j + 1 || (k < chars.len() && chars[k] == '"') {
+                    if k < chars.len() {
                         value_start = Some(k);
                     }
                 }

@@ -47,6 +47,10 @@ pub const MAX_CHAPTERS: usize = 1024;
 /// Largest single event payload planned; larger events
 /// are dropped and reported via `truncated` (proof 13).
 pub const MAX_EVENT_DATA_BYTES: usize = 1024 * 1024;
+/// Aggregate retained event bytes (proof 17: 200k events
+/// x 1 MiB each were all cloned and VT-scanned, ~195 GiB
+/// of retained payload with `truncated` still false).
+pub const MAX_TOTAL_EVENT_BYTES: usize = 32 * 1024 * 1024;
 /// Geometry bounds for resize events.
 pub const MAX_COLS: u32 = 1024;
 pub const MAX_ROWS: u32 = 1024;
@@ -106,13 +110,25 @@ impl PlaybackPolicy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Chapter {
     pub event_index: usize,
     pub time_ms: u64,
     /// Marker label, sanitised + capped (labels are shown in UI;
     /// controls stripped so a cast cannot spoof the player).
     pub label: String,
+}
+
+// Debug carries lengths only: marker labels are cast
+// content (proof 17).
+impl std::fmt::Debug for Chapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter")
+            .field("event_index", &self.event_index)
+            .field("time_ms", &self.time_ms)
+            .field("label_len", &self.label.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +139,11 @@ pub struct SafetyAudit {
     pub bad_resizes: usize,
     pub out_of_order: usize,
     pub over_duration: usize,
+    /// Events dropped by the per-event/aggregate caps
+    /// (still audited above where countable) (proof 17).
+    pub dropped_events: usize,
+    /// Markers past the chapter cap (proof 17).
+    pub chapters_dropped: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +181,10 @@ pub struct Frame {
 
 pub struct PlaybackPlan {
     events: Vec<CastEvent>,
+    /// Per-event replayable verdict cached at build:
+    /// seek/frames rescanned every event's bytes through
+    /// the VT classifier on every call (proof 17).
+    replayable: Vec<bool>,
     /// Playback time per event (parallel to events).
     playback_times: Vec<u64>,
     keyframes: Vec<usize>,
@@ -217,6 +242,20 @@ fn count_osc52(data: &str) -> usize {
     .count()
 }
 
+fn replayable_event(e: &CastEvent, replay_input: bool) -> bool {
+    match e.kind {
+        EventKind::Input => replay_input,
+        EventKind::Resize => parse_resize(&e.data).is_some(),
+        EventKind::Output => {
+            let report = crate::vt::scan(e.data.as_bytes());
+            // A truncated scan has not seen the tail:
+            // refuse rather than guess it is clean.
+            !report.truncated_input && report.max_risk() < crate::vt::Risk::Sensitive
+        }
+        EventKind::Marker => true,
+    }
+}
+
 impl PlaybackPlan {
     pub fn build(events: &[CastEvent], policy: PlaybackPolicy) -> Self {
         let policy = policy.clamped();
@@ -224,30 +263,30 @@ impl PlaybackPlan {
         let mut truncated = events.len() > MAX_EVENTS;
         let mut kept: Vec<CastEvent> = Vec::with_capacity(events.len().min(MAX_EVENTS));
         let mut last_time = 0u64;
+        let mut retained_bytes = 0usize;
         for event in events.iter().take(MAX_EVENTS) {
-            if event.data.len() > MAX_EVENT_DATA_BYTES {
-                // Never clone/scan an unbounded payload into
-                // the plan; the drop is reported (proof 13).
-                truncated = true;
-                continue;
-            }
             if event.time_ms < last_time {
                 audit.out_of_order += 1;
             }
-            if event.time_ms > MAX_DURATION_MS {
-                audit.over_duration += 1;
-                continue;
-            }
-            last_time = last_time.max(event.time_ms);
+            // Audit before any drop (proof 17): oversized
+            // and over-duration events are exactly the
+            // hostile ones, and they were undercounted.
+            // OSC52 counting is capped at the per-event
+            // bound so a huge payload is not scanned whole.
             match event.kind {
                 EventKind::Input => {
                     audit.input_events += 1;
                     audit.input_bytes = audit.input_bytes.saturating_add(event.data.len());
                 }
                 EventKind::Output => {
+                    let scan_len = event.data.len().min(MAX_EVENT_DATA_BYTES);
+                    let mut end = scan_len;
+                    while end > 0 && !event.data.is_char_boundary(end) {
+                        end -= 1;
+                    }
                     audit.osc52_payloads = audit
                         .osc52_payloads
-                        .saturating_add(count_osc52(&event.data));
+                        .saturating_add(count_osc52(&event.data[..end]));
                 }
                 EventKind::Resize => {
                     if parse_resize(&event.data).is_none() {
@@ -256,7 +295,29 @@ impl PlaybackPlan {
                 }
                 EventKind::Marker => {}
             }
+            if event.data.len() > MAX_EVENT_DATA_BYTES {
+                // Never clone an unbounded payload into the
+                // plan; the drop is reported (proof 13).
+                truncated = true;
+                audit.dropped_events += 1;
+                continue;
+            }
+            if event.time_ms > MAX_DURATION_MS {
+                audit.over_duration += 1;
+                audit.dropped_events += 1;
+                continue;
+            }
+            if retained_bytes.saturating_add(event.data.len()) > MAX_TOTAL_EVENT_BYTES {
+                truncated = true;
+                audit.dropped_events += 1;
+                continue;
+            }
+            retained_bytes += event.data.len();
+            last_time = last_time.max(event.time_ms);
             kept.push(event.clone());
+        }
+        if events.len() > MAX_EVENTS {
+            audit.dropped_events += events.len() - MAX_EVENTS;
         }
         // Stable sort by time: players require monotonic time;
         // out-of-order input is counted above, not trusted.
@@ -289,6 +350,11 @@ impl PlaybackPlan {
 
         let mut chapters = Vec::new();
         for (i, e) in kept.iter().enumerate() {
+            if e.kind == EventKind::Marker && chapters.len() >= MAX_CHAPTERS {
+                // Chapter cap was silent (proof 17).
+                audit.chapters_dropped += 1;
+                truncated = true;
+            }
             if e.kind == EventKind::Marker && chapters.len() < MAX_CHAPTERS {
                 chapters.push(Chapter {
                     event_index: i,
@@ -305,8 +371,13 @@ impl PlaybackPlan {
 
         let duration_ms = kept.last().map(|e| e.time_ms).unwrap_or(0);
         let playback_duration_ms = playback_times.last().copied().unwrap_or(0);
+        let replayable: Vec<bool> = kept
+            .iter()
+            .map(|e| replayable_event(e, policy.replay_input))
+            .collect();
         Self {
             events: kept,
+            replayable,
             playback_times,
             keyframes,
             chapters,
@@ -341,20 +412,7 @@ impl PlaybackPlan {
     /// choice via `vt::sanitize_for_replay`, not a silent
     /// default here (proof round 4).
     pub fn replayable(&self, index: usize) -> bool {
-        match self.events.get(index) {
-            Some(e) => match e.kind {
-                EventKind::Input => self.policy.replay_input,
-                EventKind::Resize => parse_resize(&e.data).is_some(),
-                EventKind::Output => {
-                    let report = crate::vt::scan(e.data.as_bytes());
-                    // A truncated scan has not seen the tail:
-                    // refuse rather than guess it is clean.
-                    !report.truncated_input && report.max_risk() < crate::vt::Risk::Sensitive
-                }
-                EventKind::Marker => true,
-            },
-            None => false,
-        }
+        self.replayable.get(index).copied().unwrap_or(false)
     }
 
     /// Recording time -> playback time (interpolated by event).
@@ -487,21 +545,47 @@ impl PlaybackPlan {
     }
 }
 
-/// Counts-only summary. No event data, labels, or input content.
+/// Counts-only summary. No event data, labels, or input
+/// content. Durations and the input/OSC52/bad-resize
+/// counts are recomputed from the retained events: the
+/// pub audit/duration fields are forgeable and were
+/// trusted here (proof 17). Dropped-event counts cannot
+/// be recomputed from what was retained, so those come
+/// from the audit, capped at the event cap.
 pub fn summary(plan: &PlaybackPlan) -> String {
+    let mut input_events = 0usize;
+    let mut osc52 = 0usize;
+    let mut bad_resizes = 0usize;
+    for e in plan.events() {
+        match e.kind {
+            EventKind::Input => input_events += 1,
+            EventKind::Output => osc52 = osc52.saturating_add(count_osc52(&e.data)),
+            EventKind::Resize => {
+                if parse_resize(&e.data).is_none() {
+                    bad_resizes += 1;
+                }
+            }
+            EventKind::Marker => {}
+        }
+    }
+    // Retained-event counts only: audit totals include
+    // dropped events and cannot be distinguished from a
+    // forged audit, so they are not echoed here; the
+    // dropped count itself is capped at the event cap.
     format!(
-        "cast playback: {} event(s), duration={}ms playback={}ms, {} keyframe(s), {} chapter(s), input_events={} osc52={} bad_resizes={} out_of_order={} over_duration={} truncated={}",
+        "cast playback: {} event(s), duration={}ms playback={}ms, {} keyframe(s), {} chapter(s), input_events={} osc52={} bad_resizes={} out_of_order={} over_duration={} dropped={} truncated={}",
         plan.events().len(),
-        plan.duration_ms,
-        plan.playback_duration_ms,
+        plan.events().last().map(|e| e.time_ms).unwrap_or(0),
+        plan.playback_times.last().copied().unwrap_or(0),
         plan.keyframe_count(),
         plan.chapters().len(),
-        plan.audit.input_events,
-        plan.audit.osc52_payloads,
-        plan.audit.bad_resizes,
-        plan.audit.out_of_order,
-        plan.audit.over_duration,
-        plan.truncated
+        input_events,
+        osc52,
+        bad_resizes,
+        plan.audit.out_of_order.min(MAX_EVENTS),
+        plan.audit.over_duration.min(MAX_EVENTS),
+        plan.audit.dropped_events.min(MAX_EVENTS),
+        plan.truncated || plan.audit.dropped_events > 0
     )
 }
 

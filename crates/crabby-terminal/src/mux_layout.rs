@@ -81,7 +81,7 @@ pub enum Dir {
     Vertical,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Leaf {
         id: u32,
@@ -92,6 +92,19 @@ pub enum Node {
         rect: Rect,
         children: Vec<Node>,
     },
+}
+
+// Debug is counts/geometry only and iterative: derived
+// Debug recursed on a forged deep tree (proof 17).
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rect = self.rect();
+        f.debug_struct("Node")
+            .field("panes", &self.leaf_count())
+            .field("w", &rect.w)
+            .field("h", &rect.h)
+            .finish()
+    }
 }
 
 impl Node {
@@ -138,9 +151,15 @@ impl Node {
     /// over-cap sentinel. Iterative, so forged nesting
     /// cannot overflow the stack (proof 16).
     pub fn leaf_count(&self) -> usize {
+        // Depth-bounded as well as count-bounded: a deep
+        // single-child chain was traversed whole (twice per
+        // summary) despite the depth cap (proof 17).
         let mut count = 0usize;
-        let mut stack: Vec<&Node> = vec![self];
-        while let Some(node) = stack.pop() {
+        let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                return MAX_PANES + 1;
+            }
             match node {
                 Node::Leaf { .. } => {
                     count += 1;
@@ -152,7 +171,7 @@ impl Node {
                     if children.len() > MAX_PANES {
                         return MAX_PANES + 1;
                     }
-                    stack.extend(children.iter());
+                    stack.extend(children.iter().map(|c| (c, depth + 1)));
                 }
             }
         }
@@ -1228,7 +1247,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Window {
     pub name: String,
     pub layout: Node,
@@ -1236,11 +1255,34 @@ pub struct Window {
     pub zoomed_pane: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     pub name: String,
     pub windows: Vec<Window>,
     pub active_window: usize,
+}
+
+// Debug carries counts only: names are user text and a
+// forged windows vec is unbounded (proof 17).
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Window")
+            .field("name_chars", &self.name.chars().take(65).count())
+            .field("panes", &self.layout.leaf_count())
+            .field("active_pane", &self.active_pane)
+            .field("zoomed", &self.zoomed_pane.is_some())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("name_chars", &self.name.chars().take(65).count())
+            .field("windows", &self.windows.len().min(MAX_WINDOWS + 1))
+            .field("active_window", &self.active_window)
+            .finish()
+    }
 }
 
 fn valid_area(area: Rect) -> Result<(), String> {
@@ -1275,6 +1317,12 @@ impl Session {
     pub fn new_window(&mut self, name: &str, area: Rect) -> Result<usize, String> {
         valid_name(name)?;
         valid_area(area)?;
+        // Cap first: validating tiling across a forged
+        // million-window vec before the cap check was
+        // unbounded work (proof 17).
+        if self.windows.len() >= MAX_WINDOWS {
+            return Err(format!("window cap ({MAX_WINDOWS}) reached"));
+        }
         // A forged over-cap/non-tiling layout makes the
         // id scan below unreliable (leaf_ids refuses it);
         // refuse instead of minting a duplicate id.
@@ -1284,9 +1332,6 @@ impl Session {
             .any(|w| validate_tiling(&w.layout).is_err())
         {
             return Err("existing window layout is invalid".into());
-        }
-        if self.windows.len() >= MAX_WINDOWS {
-            return Err(format!("window cap ({MAX_WINDOWS}) reached"));
         }
         // A forged layout already holding u32::MAX leaves
         // no id space: refuse instead of overflowing /
@@ -1362,6 +1407,12 @@ impl Session {
     /// renderer draws the zoomed pane full-area.
     pub fn toggle_zoom(&mut self) {
         if let Some(window) = self.windows.get_mut(self.active_window) {
+            // A forged active pane that is not in the layout
+            // must not become a zoom target (proof 17).
+            if window.layout.find(window.active_pane).is_none() {
+                window.zoomed_pane = None;
+                return;
+            }
             window.zoomed_pane = match window.zoomed_pane {
                 Some(id) if id == window.active_pane => None,
                 _ => Some(window.active_pane),
@@ -1380,6 +1431,23 @@ impl Session {
 
     /// Counts-and-names summary; no pane content exists at
     /// this layer to leak.
+    /// Whether this session could have been built through
+    /// the validated constructors: 1..=MAX_WINDOWS windows,
+    /// active window in range, every layout tiling with its
+    /// active/zoomed panes present (proof 17).
+    fn is_valid(&self) -> bool {
+        !self.windows.is_empty()
+            && self.windows.len() <= MAX_WINDOWS
+            && self.active_window < self.windows.len()
+            && valid_name(&self.name).is_ok()
+            && self.windows.iter().all(|w| {
+                valid_name(&w.name).is_ok()
+                    && validate_tiling(&w.layout).is_ok()
+                    && w.layout.find(w.active_pane).is_some()
+                    && w.zoomed_pane.is_none_or(|id| w.layout.find(id).is_some())
+            })
+    }
+
     pub fn summary(&self) -> String {
         // Forged names/windows are sanitised and bounded
         // (proof15): the summary is an agent/UI surface,
@@ -1407,7 +1475,8 @@ impl Session {
             })
             .collect();
         format!(
-            "session {}: {}{} window(s), {} pane(s) [{}{}]",
+            "session {}{}: {}{} window(s), {} pane(s) [{}{}]",
+            if self.is_valid() { "" } else { "invalid " },
             crate::host_osc::sanitize_host_text(&self.name, MAX_NAME_CHARS),
             self.windows.len().min(MAX_SUMMARY_WINDOWS),
             if self.windows.len() > MAX_SUMMARY_WINDOWS {

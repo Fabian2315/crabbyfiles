@@ -904,18 +904,14 @@ mod tests {
     fn proof17_triggers_with_cooldown_refuses_over_cap() {
         use crate::triggers::{TriggerAction, TriggerRule, MAX_COOLDOWN_MS};
         let rule = TriggerRule::new("demo", "needle", false, vec![TriggerAction::Bell]).unwrap();
-        // Seeded checkpoint: with_cooldown still returns Self
-        // here, so assert the over-cap value is not silently
-        // clamped to the cap. The fix changes the signature
-        // to Result and this assertion is rewritten to
-        // expect Err (documented in the fix commit).
-        assert_eq!(
-            rule.with_cooldown(MAX_COOLDOWN_MS + 1).cooldown_ms,
-            MAX_COOLDOWN_MS + 1
-        );
+        // Seeded assertion rewritten with the fix: the
+        // checkpoint asserted the over-cap value was not
+        // silently clamped (with_cooldown returned Self
+        // then); it now refuses with Err.
+        assert!(rule.with_cooldown(MAX_COOLDOWN_MS + 1).is_err());
         let rule = TriggerRule::new("demo", "needle", false, vec![TriggerAction::Bell]).unwrap();
         assert_eq!(
-            rule.with_cooldown(MAX_COOLDOWN_MS).cooldown_ms,
+            rule.with_cooldown(MAX_COOLDOWN_MS).unwrap().cooldown_ms,
             MAX_COOLDOWN_MS
         );
     }
@@ -936,7 +932,8 @@ mod tests {
                     vec![TriggerAction::Bell],
                 )
                 .unwrap()
-                .with_cooldown(0),
+                .with_cooldown(0)
+                .unwrap(),
             )
             .unwrap();
         }
@@ -949,21 +946,22 @@ mod tests {
             report.lines_examined
         );
         assert!(report.lines_dropped > 0);
+        assert!(report.work_truncated);
         // A match past the per-line cap with no firing
-        // reported a clean batch. Seeded checkpoint: the
-        // lines_truncated field does not exist yet; this
-        // placeholder assertion is rewritten with the fix.
+        // reported a clean batch. (Seeded placeholder
+        // assertion rewritten to the new field with the fix.)
         let mut set = TriggerSet::new();
         set.add(
             TriggerRule::new("demo", "needle", false, vec![TriggerAction::Bell])
                 .unwrap()
-                .with_cooldown(0),
+                .with_cooldown(0)
+                .unwrap(),
         )
         .unwrap();
         let long = format!("{}needle", "x".repeat(5000));
         let report = set.examine(&[(0, long.as_str())], 0);
         assert!(report.firings.is_empty());
-        assert_eq!(report.lines_dropped, 1, "truncated line not signalled");
+        assert_eq!(report.lines_truncated, 1, "truncated line not signalled");
     }
 
     #[test]
@@ -1142,13 +1140,13 @@ mod tests {
 
     #[test]
     fn proof17_search_examined_budget_and_truncation() {
-        use crate::search::find_matches;
+        use crate::search::{find_matches, find_matches_reported, SearchOptions};
         // Caps multiplied (200k lines x 100k chars) with no
         // aggregate examined budget, and every truncation
         // (match cap, line cap, query cap) was silent.
-        // Seeded checkpoint: the report API does not exist
-        // yet; assert the aggregate bound through the legacy
-        // API and rewrite with the fix to assert the flags.
+        // (Seeded assertion rewritten with the fix to use
+        // the report API; the checkpoint asserted the
+        // aggregate bound through the legacy API.)
         let mut lines: Vec<String> = (0..200).map(|_| "x".repeat(100_000)).collect();
         lines.push(format!("{}needle", "x".repeat(99_994)));
         let matches = find_matches(&lines, "needle");
@@ -1156,6 +1154,28 @@ mod tests {
             matches.is_empty(),
             "search examined past the aggregate budget: {matches:?}"
         );
+        let report = find_matches_reported(&lines, "needle", SearchOptions::default()).unwrap();
+        assert!(report.truncated && report.examined_truncated);
+        assert!(report.lines_dropped > 0);
+        // Match cap, line cap and query cap each signal.
+        let report =
+            find_matches_reported(&["a".repeat(100_001)], "a", SearchOptions::default()).unwrap();
+        assert!(report.match_cap_hit && report.truncated);
+        let report = find_matches_reported(
+            &[format!("{}needle", "x".repeat(100_000))],
+            "needle",
+            SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.lines_truncated, 1);
+        assert!(report.truncated);
+        let report = find_matches_reported(
+            &["hello".to_string()],
+            &"q".repeat(4097),
+            SearchOptions::default(),
+        )
+        .unwrap();
+        assert!(report.query_too_long && report.truncated);
     }
 
     #[test]

@@ -119,7 +119,7 @@ impl AbortReason {
 }
 
 /// One completed unit from the stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     /// Printable text bytes (may contain multi-byte UTF-8; split
     /// characters are held back until complete or proven invalid,
@@ -174,6 +174,85 @@ pub enum StreamEvent {
     },
 }
 
+// Debug carries kinds/lengths only: text and string
+// payloads are pane output / clipboard content (proof 17).
+impl std::fmt::Debug for StreamEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamEvent::Text(bytes) => f.debug_struct("Text").field("len", &bytes.len()).finish(),
+            StreamEvent::Control(b) => f.debug_tuple("Control").field(b).finish(),
+            StreamEvent::InvalidBytes(n) => f.debug_tuple("InvalidBytes").field(n).finish(),
+            StreamEvent::Csi {
+                kind,
+                params,
+                intermediates,
+                final_byte,
+                truncated,
+                ..
+            } => f
+                .debug_struct("Csi")
+                .field("kind", kind)
+                .field("params_len", &params.len())
+                .field("intermediates_len", &intermediates.len())
+                .field("final_byte", final_byte)
+                .field("truncated", truncated)
+                .finish(),
+            StreamEvent::Str {
+                kind,
+                string_kind,
+                osc_command,
+                payload,
+                dropped,
+            } => f
+                .debug_struct("Str")
+                .field("kind", kind)
+                .field("string_kind", string_kind)
+                .field("osc_command", osc_command)
+                .field("payload_len", &payload.len())
+                .field("dropped", dropped)
+                .finish(),
+            StreamEvent::Escape {
+                kind,
+                intermediates,
+                final_byte,
+                truncated,
+            } => f
+                .debug_struct("Escape")
+                .field("kind", kind)
+                .field("intermediates_len", &intermediates.len())
+                .field("final_byte", final_byte)
+                .field("truncated", truncated)
+                .finish(),
+            StreamEvent::Oversized { what, cap } => f
+                .debug_struct("Oversized")
+                .field("what", what)
+                .field("cap", cap)
+                .finish(),
+            StreamEvent::Aborted {
+                what,
+                reason,
+                buffered,
+            } => f
+                .debug_struct("Aborted")
+                .field("what", what)
+                .field("reason", reason)
+                .field("buffered", buffered)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FeedReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedReport")
+            .field("events", &self.events.len())
+            .field("events_dropped", &self.events_dropped)
+            .field("dropped_chunk_bytes", &self.dropped_chunk_bytes)
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
 impl StreamEvent {
     /// Recomputed from the event's own fields: the stored
     /// `kind` is public data and a forged event must not be
@@ -182,12 +261,17 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(bytes) => {
+                // Char-wise, not byte-wise: legit multibyte
+                // text has UTF-8 continuation bytes in
+                // 0x80..=0x9F and classified Malformed
+                // (proof 17). Real C1 chars stay malformed.
                 if !bytes.is_empty()
                     && bytes.len() <= MAX_TEXT_PENDING + 4
-                    && std::str::from_utf8(bytes).is_ok()
-                    && bytes
-                        .iter()
-                        .all(|&b| b >= 0x20 && b != 0x7F && !(0x80..=0x9F).contains(&b))
+                    && std::str::from_utf8(bytes).is_ok_and(|text| {
+                        text.chars().all(|c| {
+                            c >= ' ' && c != '\u{7f}' && !('\u{80}'..='\u{9f}').contains(&c)
+                        })
+                    })
                 {
                     SequenceKind::Text
                 } else {
@@ -341,7 +425,7 @@ impl StreamStats {
 }
 
 /// Result of one [`VtStream::feed`] call.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct FeedReport {
     pub events: Vec<StreamEvent>,
     /// Completed units past [`MAX_EVENTS_PER_FEED`] (counted in

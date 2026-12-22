@@ -275,7 +275,8 @@ mod tests {
         set.add(
             TriggerRule::new("err", "error", false, vec![TriggerAction::Bell])
                 .unwrap()
-                .with_cooldown(0),
+                .with_cooldown(0)
+                .unwrap(),
         )
         .unwrap();
         let lines: Vec<(usize, &str)> = (0..MAX_BATCH_LINES + 1).map(|i| (i, "ok")).collect();
@@ -294,7 +295,8 @@ mod tests {
         set2.add(
             TriggerRule::new("err", "error", false, vec![TriggerAction::Bell])
                 .unwrap()
-                .with_cooldown(0),
+                .with_cooldown(0)
+                .unwrap(),
         )
         .unwrap();
         let r = set2.examine(&[(0, exact.as_str()), (1, over.as_str())], 0);
