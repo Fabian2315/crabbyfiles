@@ -368,6 +368,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   constants are labeled subset choices, not Chrome-exact.
   Real-Windows Browser proof (including the TLS ROOT-store
   retest) remains owed and is not claimed.
+### Disk Management: GUI chrome localisation en/fr/de/es (2026-12-22)
+- **The persisted `--locale` now drives the GUI** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "i18n label model only (GUI wiring owed)" gap. The 5-key
+  label model in `crates/crabby-diskmgr/src/table.rs` grows to
+  a 109-key catalog (`LABEL_KEYS`/`LOCALES`/`normalize_locale`/
+  `next_locale`/`label_filled`, completeness-tested: every key
+  non-empty in every locale with matching `{slot}` sets, data
+  values inserted verbatim and never re-expanded). Header
+  title/subtitle/Refresh, cards, disk list, detail badges,
+  partition/volume headers, footer actions, the confirmation
+  dialog (title, explanation, risk/permission, typed-confirmation
+  prompt, Cancel/disabled confirm) and status messages render
+  in the chosen locale; a header EN/FR/DE/ES button cycles it
+  live and persists it. Device names, filesystem labels and
+  mount points are data and are never translated; typed
+  confirmation still requires the exact target id in every
+  locale and destructive actions stay disabled. CLI
+  `--once`/`--json`, agent verbs and most library denial
+  reasons stay English (documented in the crate README).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -1284,7 +1284,10 @@ app, the testing still owed before the app can be called done.
 - [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
 - [ ] SMART/NVMe health attributes (not implemented)
 - [ ] Real Windows/macOS volume enumeration proof
-- [ ] Screen-reader pass; wire i18n label model into GUI chrome
+- [ ] Screen-reader pass (incl. localised chrome announcement)
+- [ ] Real-host locale cycle + relaunch persistence on
+      Linux/Windows/macOS (VM unit + headless render only);
+      native-speaker review of fr/de/es chrome strings
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
 - [x] Validator/generator drift check wired into the
