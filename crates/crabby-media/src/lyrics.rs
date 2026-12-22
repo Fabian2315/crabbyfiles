@@ -470,9 +470,10 @@ fn id3_skip_description(encoding: u8, body: &[u8], start: usize) -> Option<usize
 }
 
 fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
-    // Shared guard: v2.2/unknown majors, unsynchronisation
-    // or extended-header layouts, reserved header flags,
-    // and non-syncsafe sizes are not extracted rather than
+    // Shared normalization: unsynchronisation and
+    // extended headers are decoded/stripped exactly;
+    // v2.2/unknown majors, reserved header flags, and
+    // non-syncsafe sizes are not extracted rather than
     // extracted wrong (see track::id3_tag_frames).
     let (version, tag) = crate::track::id3_tag_frames(head)?;
     let mut unsynced: Option<Lyrics> = None;
@@ -560,6 +561,10 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
             && crate::track::id3_frame_body_plain(tag[at + 9])
         {
             let encoding = body[0];
+            if encoding > 3 {
+                at += 10 + size;
+                continue;
+            }
             if let Some(start) = id3_skip_description(encoding, body, 4) {
                 let (text, capped) = id3_text(encoding, &body[start..]);
                 let mut lyrics = parse_lrc(&text);
@@ -1232,5 +1237,67 @@ mod proof218b_tests {
                 "v{version} header {header_flags:#04x} format {format:#04x}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof221b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn proof221b_id3_unsync_extended_lyrics() {
+        // v2.3 unsynchronised USLT: Latin-1 text carrying
+        // FF E0 is stored FF 00 E0 and must decode exactly.
+        let mut body = vec![0u8];
+        body.extend_from_slice(b"eng\0");
+        body.extend_from_slice(b"a\xff\x00\xe0b");
+        // Frame size states the decoded size, one less than
+        // the encoded body above.
+        let decoded_len = body.len() - 1;
+        let mut raw = b"USLT".to_vec();
+        raw.extend_from_slice(&(decoded_len as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&body);
+        let lyrics = embedded_from_bytes(&tag(3, 0x80, &raw)).expect("unsync USLT");
+        assert_eq!(lyrics.lines[0].text, "a\u{ff}\u{e0}b");
+        // v2.4 extended header before USLT.
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"eng\0hello lyric");
+        let mut body = vec![0, 0, 0, 6, 1, 0];
+        body.extend_from_slice(&frame(4, b"USLT", &uslt));
+        let lyrics = embedded_from_bytes(&tag(4, 0x40, &body)).expect("ext USLT");
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // Unknown USLT text encoding is not Latin-1 by
+        // default (SYLT already refuses it).
+        let mut uslt = vec![9u8];
+        uslt.extend_from_slice(b"eng\0hello lyric");
+        assert!(embedded_from_bytes(&tag(3, 0, &frame(3, b"USLT", &uslt))).is_none());
     }
 }
