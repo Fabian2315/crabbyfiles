@@ -149,7 +149,7 @@ fn within_anim_budget(frames: usize, width: u32, height: u32) -> bool {
 /// (the budget check after decoding bounded retention, not
 /// the allocation itself). `None` = cannot preflight;
 /// fall through to the decoder's own verdict.
-fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
+fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32, Option<u16>)> {
     if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return None;
     }
@@ -158,9 +158,13 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     if w == 0 || h == 0 {
         // A zero logical screen with frames inside it is a
         // forged container, not an animation.
-        return Some((MAX_ANIM_FRAMES + 1, w, h));
+        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
     }
     let packed = data[10];
+    if packed & 0x08 != 0 && packed & 0x80 == 0 {
+        // Sort flag describing a GCT that does not exist.
+        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
+    }
     // Background index must name a GCT entry (audit
     // errors; the decoder ignored it and played).
     let gct_entries = if packed & 0x80 != 0 {
@@ -171,7 +175,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     if (gct_entries == 0 && data[11] != 0)
         || data[11] as usize >= gct_entries.max(1) && gct_entries > 0
     {
-        return Some((MAX_ANIM_FRAMES + 1, w, h));
+        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
     }
     let mut pos = 13usize;
     if packed & 0x80 != 0 {
@@ -197,7 +201,8 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     let mut trailer = false;
     // Duplicate NETSCAPE2.0 loop blocks / GCEs are ambiguous
     // (decoder resolves last-wins); refuse the animation.
-    let mut seen_netscape = false;
+    let mut seen_loop_ext = false;
+    let mut animexts_loop: Option<u16> = None;
     let mut gce_pending = false;
     let mut pending_trans: Option<usize> = None;
     while pos < data.len() {
@@ -209,13 +214,45 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 if pos + 1 != data.len() || gce_pending {
                     // A dangling GCE before the trailer
                     // controls no frame.
-                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
                 trailer = true;
                 break;
             }
             0x21 => {
                 let label = *data.get(pos + 1)?;
+                if data.starts_with(b"GIF87a") {
+                    // Extensions are a GIF89a feature.
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
+                }
+                if label == 0x01 && data.get(pos + 2) == Some(&12) {
+                    let le = |at: usize| -> u32 {
+                        u16::from_le_bytes([
+                            data.get(at).copied().unwrap_or(0),
+                            data.get(at + 1).copied().unwrap_or(0),
+                        ]) as u32
+                    };
+                    let (gl, gt, gw, gh) = (le(pos + 3), le(pos + 5), le(pos + 7), le(pos + 9));
+                    let (cw, ch) = (
+                        data.get(pos + 11).copied().unwrap_or(0),
+                        data.get(pos + 12).copied().unwrap_or(0),
+                    );
+                    let (fg, bg) = (
+                        data.get(pos + 13).copied().unwrap_or(0) as usize,
+                        data.get(pos + 14).copied().unwrap_or(0) as usize,
+                    );
+                    if gw == 0
+                        || gh == 0
+                        || gl + gw > w
+                        || gt + gh > h
+                        || cw == 0
+                        || ch == 0
+                        || fg >= gct_entries
+                        || bg >= gct_entries
+                    {
+                        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
+                    }
+                }
                 // Extension shapes at parity with audit:
                 // app = 11-byte id, plain text = 12-byte
                 // header, unknown labels undefined.
@@ -226,16 +263,28 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     _ => false,
                 };
                 if !shape_ok {
-                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
                 if label == 0xFF
                     && data.get(pos + 2) == Some(&11)
-                    && data.get(pos + 3..pos + 14) == Some(b"NETSCAPE2.0".as_slice())
+                    && data
+                        .get(pos + 3..pos + 14)
+                        .is_some_and(|id| id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0")
                 {
-                    if seen_netscape {
-                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    if seen_loop_ext {
+                        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                     }
-                    seen_netscape = true;
+                    seen_loop_ext = true;
+                    if data.get(pos + 3..pos + 14) == Some(b"ANIMEXTS1.0".as_slice())
+                        && data.get(pos + 14) == Some(&3)
+                        && data.get(pos + 15) == Some(&1)
+                        && data.get(pos + 18) == Some(&0)
+                    {
+                        // The render decoder only reads
+                        // NETSCAPE2.0; ANIMEXTS1.0 is the
+                        // same loop claim in other dress.
+                        animexts_loop = Some(u16::from_le_bytes([data[pos + 16], data[pos + 17]]));
+                    }
                     // Loop sub-block is exactly 03 01 lo hi
                     // 00 before the first frame; id 9
                     // silently became a loop count of 1.
@@ -244,7 +293,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                         || data.get(pos + 15) != Some(&1)
                         || data.get(pos + 18) != Some(&0)
                     {
-                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                     }
                 }
                 if label == 0xF9 {
@@ -258,7 +307,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                         || (packed_gce >> 2) & 0x07 > 3
                         || packed_gce & 0xE0 != 0
                     {
-                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                     }
                     if packed_gce & 1 != 0 {
                         pending_trans = data.get(pos + 6).map(|&b| b as usize);
@@ -271,7 +320,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 gce_pending = false;
                 frames += 1;
                 if frames > MAX_ANIM_FRAMES {
-                    return Some((frames, w, h));
+                    return Some((frames, w, h, None));
                 }
                 // Frame rect must lie inside the logical
                 // screen (the audit errors on this; the
@@ -286,7 +335,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     le16(pos + 7)?,
                 );
                 if iw == 0 || ih == 0 || left + iw > w || top + ih > h {
-                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
                 let ipacked = *data.get(pos + 9)?;
                 // Descriptor reserved bits, a colour table
@@ -298,10 +347,11 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     gct_entries
                 };
                 if ipacked & 0x18 != 0
+                    || (ipacked & 0x20 != 0 && ipacked & 0x80 == 0)
                     || table_entries == 0
                     || pending_trans.take().is_some_and(|i| i >= table_entries)
                 {
-                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
                 pos += 10;
                 if ipacked & 0x80 != 0 {
@@ -314,10 +364,10 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 // image data, as audit requires.
                 match data.get(pos) {
                     Some(&min_code) if (2..=8).contains(&min_code) => {}
-                    _ => return Some((MAX_ANIM_FRAMES + 1, w, h)),
+                    _ => return Some((MAX_ANIM_FRAMES + 1, w, h, None)),
                 }
                 if data.get(pos + 1) == Some(&0) {
-                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
                 pos = sub_blocks(pos + 1)?;
             }
@@ -327,9 +377,9 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     if !trailer {
         // Truncated container: the frames present are not a
         // complete animation.
-        return Some((MAX_ANIM_FRAMES + 1, w, h));
+        return Some((MAX_ANIM_FRAMES + 1, w, h, None));
     }
-    Some((frames, w, h))
+    Some((frames, w, h, animexts_loop))
 }
 
 /// Count WebP ANMF frames + VP8X canvas without decoding,
@@ -504,7 +554,7 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         // Fail closed: a GIF the preflight cannot walk is
         // not handed to the decoder to allocate frames the
         // budget never counted.
-        let Some((frames, w, h)) = gif_preflight(data) else {
+        let Some((frames, w, h, animexts_loop)) = gif_preflight(data) else {
             return None;
         };
         if frames >= 2 && !within_anim_budget(frames, w, h) {
@@ -527,7 +577,7 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
                 })
                 .collect(),
             // No NETSCAPE2.0 extension: play once. Count 0: forever.
-            loop_count: match gif.loop_count {
+            loop_count: match gif.loop_count.or(animexts_loop) {
                 None => Some(1),
                 Some(0) => None,
                 Some(n) => Some(n as u32),

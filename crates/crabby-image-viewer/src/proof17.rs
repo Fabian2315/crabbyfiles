@@ -775,7 +775,7 @@ mod tests {
         let guard = matrix_profile(icc_desc("Wide"), xyz(prim[0]), curv(563));
         assert_eq!(
             conversion(&guard),
-            Some(crate::Conversion::ConvertedToSrgb),
+            Some(crate::Conversion::SrgbPassthrough),
             "matrix guard"
         );
         let mut desc = icc_desc("Wide");

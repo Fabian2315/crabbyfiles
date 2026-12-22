@@ -150,9 +150,20 @@ mod tests {
         assert_jpeg_bad(&data, "RST1 first");
         let data = baseline(&[0x11, 0xFF, 0xD0, 0x22, 0xFF, 0xD2, 0x33], vec![dri()]);
         assert_jpeg_bad(&data, "RST0 then RST2");
-        // Guard: RST0, RST1 in order with DRI set.
-        let data = baseline(&[0x11, 0xFF, 0xD0, 0x22, 0xFF, 0xD1, 0x33], vec![dri()]);
-        assert_jpeg_good(&data, "RST0 RST1 with DRI");
+        // Guard: RST0, RST1 in order with DRI set (24x8 is
+        // three MCUs, so exactly two restart markers;
+        // proof17 made the count exact).
+        let mut parts = tables();
+        parts.push(dri());
+        parts.push(seg(0xC0, &[8, 0, 8, 0, 24, 1, 1, 0x11, 0]));
+        parts.push(scan(
+            &[(1, 0)],
+            0,
+            63,
+            0,
+            &[0x11, 0xFF, 0xD0, 0x22, 0xFF, 0xD1, 0x33],
+        ));
+        assert_jpeg_good(&jpeg(parts), "RST0 RST1 with DRI");
         // Guard: no restart markers at all (interval larger
         // than the scan) is fine.
         let data = baseline(&[0x11, 0x22], vec![dri()]);

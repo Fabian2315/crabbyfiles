@@ -634,6 +634,10 @@ fn curve_len(t: &[u8]) -> Option<usize> {
             12 + n * 2
         }
         b"para" => {
+            // Reserved pad after the function type.
+            if t.get(10..12).is_none_or(|r| r.iter().any(|&b| b != 0)) {
+                return None;
+            }
             let kind = u16::from_be_bytes(t.get(8..10)?.try_into().ok()?);
             let nparams = [1usize, 3, 4, 5, 7].get(kind as usize).copied()?;
             if t.len() != 12 + 4 * nparams {
@@ -666,7 +670,13 @@ fn parse_curves(t: &[u8], offset: usize) -> Option<(Option<[Trc; 3]>, usize)> {
 }
 
 fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
-    if t.get(..4)? != b"mAB " || t.len() < 32 || t[8] != 3 || t[9] != 3 {
+    parse_mab_sig(t, pcs_lab, b"mAB ")
+}
+
+/// mAB (A2B) / mBA (B2A) share the stage structure; the
+/// signature names the direction and must match the tag.
+fn parse_mab_sig(t: &[u8], pcs_lab: bool, sig: &[u8; 4]) -> Option<Mab> {
+    if t.get(..4)? != sig || t.len() < 32 || t[8] != 3 || t[9] != 3 {
         return None;
     }
     // Reserved bytes (4..8 and the pad after channel
@@ -926,12 +936,22 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         }
         None
     };
-    let name = tag(b"desc")
-        .and_then(parse_desc)
-        .unwrap_or_else(|| "ICC profile".into());
+    let desc_parsed = tag(b"desc").and_then(parse_desc);
+    // A desc tag that does not parse exactly (reserved
+    // bytes, mluc gap payload, duplicate records) is a
+    // profile not describing itself honestly.
+    let desc_present = (0..count).any(|i| {
+        p.get(132 + i * 12..136 + i * 12)
+            .is_some_and(|sig| sig == b"desc")
+    });
+    let desc_valid = !desc_present || desc_parsed.is_some();
+    let name = desc_parsed.unwrap_or_else(|| "ICC profile".into());
     let xyz = |sig: &[u8; 4]| -> Option<[f64; 3]> {
         let t = tag(sig)?;
-        if t.len() != 20 || t.get(..4) != Some(b"XYZ ".as_slice()) {
+        if t.len() != 20
+            || t.get(..4) != Some(b"XYZ ".as_slice())
+            || t[4..8].iter().any(|&b| b != 0)
+        {
             return None;
         }
         Some([s15(&t[8..])?, s15(&t[12..])?, s15(&t[16..])?])
@@ -1008,7 +1028,29 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
     // tail) is not the profile it claims. All-zero is the
     // unspecified form minimal writers emit.
     let illuminant = [s15(&p[68..]), s15(&p[72..]), s15(&p[76..])];
-    let header_sane = p[100..128].iter().all(|&b| b == 0)
+    // Every A2B*/B2A* transform tag body must parse
+    // exactly (proof16 checked A2B0 only): a garbage
+    // B2A0 beside a valid A2B0 converted anyway.
+    let transform_tags_valid = [
+        (b"A2B0", b"mAB "),
+        (b"A2B1", b"mAB "),
+        (b"A2B2", b"mAB "),
+        (b"B2A0", b"mBA "),
+        (b"B2A1", b"mBA "),
+        (b"B2A2", b"mBA "),
+    ]
+    .iter()
+    .all(|(sig, mab_sig)| {
+        let present =
+            (0..count).any(|i| p.get(132 + i * 12..136 + i * 12).is_some_and(|s| s == *sig));
+        !present
+            || tag(sig).is_some_and(|t| {
+                parse_lut(t, pcs_lab).is_some() || parse_mab_sig(t, pcs_lab, mab_sig).is_some()
+            })
+    });
+    let header_sane = desc_valid
+        && transform_tags_valid
+        && p[100..128].iter().all(|&b| b == 0)
         && match illuminant {
             [Some(x), Some(y), Some(z)] => {
                 (x == 0.0 && y == 0.0 && z == 0.0)
@@ -1055,6 +1097,10 @@ fn sanitize_profile_name(raw: &str) -> String {
 }
 
 fn parse_desc(t: &[u8]) -> Option<String> {
+    // Reserved field is defined zero in both forms.
+    if t.get(4..8).is_none_or(|r| r.iter().any(|&b| b != 0)) {
+        return None;
+    }
     match t.get(..4)? {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
@@ -1093,6 +1139,19 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             } else if !tail.is_empty() {
                 return None;
             }
+            // Past the Unicode field sits the ScriptCode
+            // field (code, count, 67 bytes); anything past
+            // it but zero alignment padding is payload.
+            if tail.len() > 8 {
+                let unicode_len = u32::from_be_bytes(tail[4..8].try_into().ok()?) as usize;
+                let script_at = 8usize.checked_add(unicode_len.checked_mul(2)?)?;
+                if tail.len() > script_at {
+                    let script = &tail[script_at..];
+                    if script.len() < 70 || script[70..].iter().any(|&b| b != 0) {
+                        return None;
+                    }
+                }
+            }
             Some(s)
         }
         b"mluc" => {
@@ -1106,6 +1165,8 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             // xxYY "sRGB" hide enUS "Display P3").
             let mut english: Vec<String> = Vec::new();
             let mut first: Option<String> = None;
+            let mut seen_records: Vec<([u8; 2], [u8; 2])> = Vec::new();
+            let mut string_extents: Vec<(usize, usize)> = Vec::new();
             for i in 0..records as usize {
                 let at = 16 + i * 12;
                 let lang = t.get(at..at + 2)?;
@@ -1117,6 +1178,12 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                 {
                     return None;
                 }
+                let key = ([lang[0], lang[1]], [t[at + 2], t[at + 3]]);
+                if seen_records.contains(&key) {
+                    return None;
+                }
+                seen_records.push(key);
+                string_extents.push((off, off + len));
                 let raw = t.get(off..off + len.min(4096))?;
                 let units: Vec<u16> = raw
                     .chunks_exact(2)
@@ -1133,6 +1200,18 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                     english.push(name);
                 }
             }
+            // Every byte past the record table is string
+            // data or zero padding: gap payload named the
+            // profile while riding along unaccounted.
+            let table_end = 16 + records as usize * 12;
+            if t[table_end..].iter().enumerate().any(|(i, &b)| {
+                b != 0
+                    && !string_extents
+                        .iter()
+                        .any(|&(start, end)| table_end + i >= start && table_end + i < end)
+            }) {
+                return None;
+            }
             match english.len() {
                 1 => english.into_iter().next(),
                 0 => first,
@@ -1144,6 +1223,9 @@ fn parse_desc(t: &[u8]) -> Option<String> {
 }
 
 fn parse_trc(t: &[u8]) -> Option<Trc> {
+    if t.get(4..8).is_none_or(|r| r.iter().any(|&b| b != 0)) {
+        return None;
+    }
     match t.get(..4)? {
         b"curv" => {
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
@@ -1199,6 +1281,10 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
             }
         }
         b"para" => {
+            // Reserved pad after the function type.
+            if t.get(10..12).is_none_or(|r| r.iter().any(|&b| b != 0)) {
+                return None;
+            }
             let kind = u16::from_be_bytes(t.get(8..10)?.try_into().ok()?);
             let nparams = [1usize, 3, 4, 5, 7].get(kind as usize).copied()?;
             let mut params = Vec::new();
@@ -1713,7 +1799,7 @@ mod tests {
         // Profile: desc + A2B0 only (no primaries/TRC).
         let mut desc = b"desc".to_vec();
         desc.extend([0; 4]);
-        desc.extend(10u32.to_be_bytes());
+        desc.extend(9u32.to_be_bytes());
         desc.extend(b"LUT Test\0");
         let tags: [(&[u8; 4], Vec<u8>); 2] = [(b"desc", desc), (b"A2B0", lut)];
         let mut prof = vec![0u8; 128 + 4 + tags.len() * 12];
@@ -1843,7 +1929,7 @@ mod tests {
             // Profile: desc + A2B0(mAB).
             let mut desc = b"desc".to_vec();
             desc.extend([0; 4]);
-            desc.extend(10u32.to_be_bytes());
+            desc.extend(9u32.to_be_bytes());
             desc.extend(b"mAB Test\0");
             let tags: [(&[u8; 4], Vec<u8>); 2] = [(b"desc", desc), (b"A2B0", mab)];
             let mut prof = vec![0u8; 128 + 4 + tags.len() * 12];
