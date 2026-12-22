@@ -738,7 +738,10 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
         payload_b64: String::new(),
         unknown_keys: Vec::new(),
     };
-    let mut seen_keys: Vec<char> = Vec::new();
+    // Hash set, not a Vec scan: a 1 MiB chunk can carry
+    // ~200k distinct unknown keys, and a linear duplicate
+    // check per pair is quadratic CPU on hostile input.
+    let mut seen_keys: std::collections::HashSet<char> = std::collections::HashSet::new();
     if !control.is_empty() {
         for pair in control.split(',') {
             let mut chars = pair.chars();
@@ -749,10 +752,9 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 return Err(GraphicsError::Malformed("kitty control pair without '='"));
             }
             let value: &str = &pair[key.len_utf8() + 1..];
-            if seen_keys.contains(&key) {
+            if !seen_keys.insert(key) {
                 return Err(GraphicsError::Malformed("duplicate kitty control key"));
             }
-            seen_keys.push(key);
             let num = |cap: u32| -> Result<u32, GraphicsError> {
                 if value.is_empty() || value.len() > 10 {
                     return Err(GraphicsError::Malformed("kitty numeric value"));

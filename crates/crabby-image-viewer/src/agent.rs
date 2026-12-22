@@ -406,7 +406,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<(usize, std::path::PathBuf, String), String> {
         let index = index.unwrap_or(self.gallery.index);
-        if !self.permissions.can_read_exif {
+        // Grants nest: EXIF alone (no can_read) yielded
+        // name/format/fields/analysis/audit.
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 action,
@@ -600,7 +602,7 @@ impl AgentApi {
     /// file name and field count, never values.
     pub fn read_exif(&mut self, index: Option<usize>, now: i64) -> Result<ExifReport, String> {
         let index = index.unwrap_or(self.gallery.index);
-        if !self.permissions.can_read_exif {
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 "read_exif",
@@ -736,7 +738,7 @@ impl AgentApi {
         max_distance: Option<u32>,
         now: i64,
     ) -> Result<DuplicateScan, String> {
-        if !self.permissions.can_read_exif {
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 "find_duplicates",
@@ -1064,6 +1066,18 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<StripOutcome, String> {
+        // Destroying metadata the agent may not even read
+        // needs the EXIF grant, not just read+control.
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "strip_metadata_copy",
+                "refused: no EXIF permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: metadata verbs need the EXIF grant".into());
+        }
         self.always_confirm_gate("strip_metadata_copy", confirmed, now)?;
         let index = index.unwrap_or(self.gallery.index);
         let Some(path) = self.gallery.paths.get(index).cloned() else {
@@ -1182,6 +1196,16 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<EmbedOutcome, String> {
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "write_metadata_copy",
+                "refused: no EXIF permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: metadata verbs need the EXIF grant".into());
+        }
         self.always_confirm_gate("write_metadata_copy", confirmed, now)?;
         let index = index.unwrap_or(self.gallery.index);
         let Some(path) = self.gallery.paths.get(index).cloned() else {
@@ -1326,7 +1350,7 @@ impl AgentApi {
             info(
                 "read_exif",
                 "Read EXIF fields (audited; GPS needs location grant)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
@@ -1354,21 +1378,21 @@ impl AgentApi {
             info(
                 "read_metadata",
                 "Read XMP title/keywords/rating (audited; needs EXIF grant)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
             info(
                 "analyze_image",
                 "Aggregate palette/sharpness/hash analysis (audited; needs EXIF grant, never pixels)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
             info(
                 "audit_image",
                 "Strict structural audit findings for one image (audited; needs EXIF grant, never pixels)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
@@ -1437,7 +1461,7 @@ impl AgentApi {
             info(
                 "find_duplicates",
                 "Scan gallery for exact/near-duplicate groups with keeper recommendation (audited; needs EXIF grant, never pixels, deletes nothing)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
@@ -1470,10 +1494,12 @@ impl AgentApi {
             info(
                 "strip_metadata_copy",
                 "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
-                p.can_control && p.can_read,
+                p.can_control && p.can_read && p.can_read_exif,
                 true,
-                if p.can_control && p.can_read {
+                if p.can_control && p.can_read && p.can_read_exif {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control && p.can_read {
+                    "permission denied: metadata verbs need the EXIF grant".into()
                 } else if p.can_control {
                     "permission denied: file verbs need the read grant".into()
                 } else {
@@ -1483,10 +1509,12 @@ impl AgentApi {
             info(
                 "write_metadata_copy",
                 "Write a copy of one photo with XMP title/description/keywords/rating embedded to crabby-export; new file only, original untouched",
-                p.can_control && p.can_read,
+                p.can_control && p.can_read && p.can_read_exif,
                 true,
-                if p.can_control && p.can_read {
+                if p.can_control && p.can_read && p.can_read_exif {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control && p.can_read {
+                    "permission denied: metadata verbs need the EXIF grant".into()
                 } else if p.can_control {
                     "permission denied: file verbs need the read grant".into()
                 } else {
@@ -2761,6 +2789,7 @@ mod tests {
         let original = crate::jpeg_encode::encode_jpeg(&crate::synthetic_photo(1, 16, 12), 90);
         std::fs::write(&photo, &original).unwrap();
         let perms = AgentPermissions {
+            can_read_exif: true,
             can_control: true,
             require_confirmation: false,
             ..Default::default()

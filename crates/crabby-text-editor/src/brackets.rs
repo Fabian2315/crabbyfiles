@@ -734,28 +734,40 @@ fn plan_from_events(
     }
 }
 
-/// Apply a repair plan. Edits apply right-to-left so offsets
-/// stay valid; out-of-range/non-boundary edits are skipped
-/// (counted in the returned skipped total) rather than
-/// panicking on a stale plan.
+/// Apply a repair plan in one left-to-right rebuild.
+/// Out-of-range/non-boundary edits are skipped (counted in
+/// the returned skipped total) rather than panicking on a
+/// stale plan; edits overlapping an earlier applied edit
+/// are likewise skipped (generated plans never overlap).
+/// The previous right-to-left in-place application shifted
+/// the whole tail per edit — quadratic on a stray-closer
+/// flood before a large document.
 pub fn apply_repair(text: &str, plan: &RepairPlan) -> (String, usize) {
-    let mut out = text.to_string();
-    let mut skipped = 0usize;
     let mut edits: Vec<&RepairEdit> = plan.edits.iter().collect();
-    edits.sort_by_key(|e| std::cmp::Reverse(e.offset()));
+    edits.sort_by_key(|e| e.offset());
+    let mut out = String::with_capacity(text.len());
+    let mut skipped = 0usize;
+    let mut cursor = 0usize;
     for edit in edits {
         match edit {
             RepairEdit::Insert { offset, text: ins } => {
-                if *offset <= out.len() && out.is_char_boundary(*offset) {
-                    out.insert_str(*offset, ins);
+                if *offset >= cursor && *offset <= text.len() && text.is_char_boundary(*offset) {
+                    out.push_str(&text[cursor..*offset]);
+                    out.push_str(ins);
+                    cursor = *offset;
                 } else {
                     skipped += 1;
                 }
             }
             RepairEdit::Delete { offset, len } => {
                 let end = offset.saturating_add(*len);
-                if end <= out.len() && out.is_char_boundary(*offset) && out.is_char_boundary(end) {
-                    out.drain(*offset..end);
+                if *offset >= cursor
+                    && end <= text.len()
+                    && text.is_char_boundary(*offset)
+                    && text.is_char_boundary(end)
+                {
+                    out.push_str(&text[cursor..*offset]);
+                    cursor = end;
                 } else {
                     skipped += 1;
                 }
@@ -766,14 +778,21 @@ pub fn apply_repair(text: &str, plan: &RepairPlan) -> (String, usize) {
                 text: rep,
             } => {
                 let end = offset.saturating_add(*len);
-                if end <= out.len() && out.is_char_boundary(*offset) && out.is_char_boundary(end) {
-                    out.replace_range(*offset..end, rep);
+                if *offset >= cursor
+                    && end <= text.len()
+                    && text.is_char_boundary(*offset)
+                    && text.is_char_boundary(end)
+                {
+                    out.push_str(&text[cursor..*offset]);
+                    out.push_str(rep);
+                    cursor = end;
                 } else {
                     skipped += 1;
                 }
             }
         }
     }
+    out.push_str(&text[cursor..]);
     (out, skipped)
 }
 
@@ -799,15 +818,13 @@ pub fn depth_profile(text: &str, opts: &DiagnoseOptions) -> Vec<usize> {
 /// sorted by depth.
 pub fn depth_histogram(text: &str, opts: &DiagnoseOptions) -> Vec<(usize, usize)> {
     let profile = depth_profile(text, opts);
-    let mut counts: Vec<(usize, usize)> = Vec::new();
+    // BTreeMap counting: linear search over distinct depths
+    // per line was quadratic on depth-varying files.
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for d in profile {
-        match counts.iter_mut().find(|(depth, _)| *depth == d) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((d, 1)),
-        }
+        *counts.entry(d).or_insert(0) += 1;
     }
-    counts.sort_by_key(|(d, _)| *d);
-    counts
+    counts.into_iter().collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -856,13 +873,17 @@ pub fn pair_at(text: &str, offset: usize, opts: &DiagnoseOptions) -> Option<usiz
         }
     }
     // Nearest bracket at-or-after offset before end of line.
+    // Line end computed once: testing each candidate with
+    // `text[offset..bracket].contains('\n')` rescanned the
+    // prefix per pair — quadratic on a one-line pair flood.
+    let line_end = text[offset..]
+        .find('\n')
+        .map(|o| offset + o)
+        .unwrap_or(text.len());
     let mut best: Option<(usize, usize)> = None; // (bracket, partner)
     for (open, close, _, _) in &pairs {
         for (bracket, partner) in [(*open, *close), (*close, *open)] {
-            if bracket >= offset
-                && !text[offset..bracket].contains('\n')
-                && best.is_none_or(|(b, _)| bracket < b)
-            {
+            if bracket >= offset && bracket < line_end && best.is_none_or(|(b, _)| bracket < b) {
                 best = Some((bracket, partner));
             }
         }
@@ -1099,5 +1120,22 @@ mod tests {
         let d = diagnose(&flood, &opts);
         assert!(d.truncated);
         assert_eq!(d.issues.len(), MAX_ISSUES);
+    }
+    #[test]
+    fn proof8_pair_at_and_apply_repair_not_quadratic() {
+        // pair_at rescanned offset..bracket for a newline for
+        // every pair, before the best-so-far prune.
+        let text = format!("x{}", "()".repeat(200_000));
+        assert_eq!(pair_at(&text, 0, &opts()), Some(2));
+        // depth_histogram linear-searched distinct depths.
+        let text: String = (0..20_000).map(|_| "(\n").collect();
+        let hist = depth_histogram(&text, &opts());
+        assert_eq!(hist.iter().map(|&(_, n)| n).sum::<usize>(), 20_001);
+        // apply_repair drained/inserted per edit, shifting the
+        // tail each time (1000 deletes x ~2MiB tail).
+        let text = ")".repeat(1_000) + &"a".repeat(2_000_000);
+        let (fixed, plan) = repair(&text, &opts(), RepairStrategy::DeleteStrays);
+        assert_eq!(fixed.len(), 2_000_000);
+        assert!(!plan.truncated);
     }
 }

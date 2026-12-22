@@ -1197,7 +1197,16 @@ pub fn heat_thermal_resistance_cylindrical(
     {
         return None;
     }
-    ok((r_outer / r_inner).ln() / (2.0 * SF_PI * conductivity * length))
+    // ln(r_outer) - ln(r_inner): the ratio itself overflows
+    // for radii at opposite ends of the accepted domain;
+    // ln_1p keeps precision when the radii are close.
+    let ratio_minus_one = (r_outer - r_inner) / r_inner;
+    let log_ratio = if ratio_minus_one < 0.5 {
+        ratio_minus_one.ln_1p()
+    } else {
+        r_outer.ln() - r_inner.ln()
+    };
+    ok(log_ratio / (2.0 * SF_PI * conductivity * length))
 }
 
 /// Fin parameter `m = sqrt(h P / (k A_c))` (1/m) for a straight fin of uniform cross-section: perimeter `perimeter` (m), cross-sectional
@@ -2712,12 +2721,13 @@ fn ml23_uniform(rng: &mut SplitMix64) -> f64 {
 }
 /// Euclidean distance; `None` if the squared sum overflows to non-finite.
 fn ml23_distance(a: &[f64], b: &[f64]) -> Option<f64> {
-    let mut s = 0.0;
+    // hypot accumulation: d*d overflows at |d| ~ 1e200
+    // though the distance itself is representable.
+    let mut dist = 0.0f64;
     for i in 0..a.len() {
-        let d = a[i] - b[i];
-        s += d * d;
+        dist = dist.hypot(a[i] - b[i]);
     }
-    ok(s.sqrt())
+    ok(dist)
 }
 /// Feature standardiser: per-column mean / population standard deviation.
 /// Zero-variance columns get scale 1 (so they map to 0 after centring).
@@ -3977,13 +3987,23 @@ pub fn idw_interpolate(
     }
     let (n, d) = interp23_check_scattered(points, values, MAX_INTERP23_POINTS)?;
     ml23_check_row(query, d)?;
-    let (mut num, mut den) = (0.0, 0.0);
+    // Scale weights by the nearest distance: raw d^-power
+    // overflows for a very close point and underflows to
+    // all-zero for very far ones, though the weighted
+    // average is representable either way.
+    let mut dists = Vec::with_capacity(n);
+    let mut d_min = f64::INFINITY;
     for i in 0..n {
         let dist = ml23_distance(&points[i], query)?;
         if dist == 0.0 {
             return ok(values[i]);
         }
-        let w = dist.powf(-power);
+        d_min = d_min.min(dist);
+        dists.push(dist);
+    }
+    let (mut num, mut den) = (0.0, 0.0);
+    for i in 0..n {
+        let w = (d_min / dists[i]).powf(power);
         if !fin(w) {
             return None;
         }

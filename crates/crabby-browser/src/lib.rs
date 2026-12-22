@@ -199,7 +199,7 @@ pub use engine::{
     fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
     fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
     fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
-    hsts_upgraded_url, image_url_for, is_blocked_link, layout_document, layout_document_animated,
+    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
     open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
@@ -213,7 +213,7 @@ pub use engine::{
     Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
-    MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use favicon::{
     capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,

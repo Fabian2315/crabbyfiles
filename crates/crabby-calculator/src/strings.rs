@@ -82,7 +82,15 @@ impl Lang {
         ] {
             if let Some(v) = get(var) {
                 let v = v.trim();
-                if !v.is_empty() && v != "C" && v != "POSIX" {
+                // Neutral locales in any spelling (C, C.UTF-8,
+                // POSIX.utf8, ...) carry no language choice:
+                // keep searching instead of shadowing LANG.
+                let language = v
+                    .split(['-', '_', '@', '.'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !v.is_empty() && language != "c" && language != "posix" {
                     return Lang::from_tag(v);
                 }
             }

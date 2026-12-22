@@ -395,8 +395,8 @@ impl SelectionMask {
     /// element, radius capped at [`MAX_MASK_RADIUS`]):
     /// every pixel within Chebyshev distance `radius` of a
     /// selected pixel takes the strongest nearby coverage.
-    /// Separable max-filter, so cost is O(pixels * radius),
-    /// not O(pixels * radius^2).
+    /// Separable sliding-window max-filter, O(pixels)
+    /// regardless of radius.
     pub fn grow(&mut self, radius: u32) {
         self.morph(radius, true);
     }
@@ -419,37 +419,88 @@ impl SelectionMask {
         if w <= 0 || h <= 0 || self.coverage.len() as u64 != w as u64 * h as u64 {
             return;
         }
-        // Horizontal pass, then vertical (separable for a
-        // square structuring element).
+        // Separable sliding-window extremum (proof round
+        // 8): the naive per-pixel window scan was
+        // O(pixels * radius) -- an 8192x8192 mask at
+        // radius 64 ran ~17B neighbour visits. A monotonic
+        // deque makes each pass O(pixels). Outside the
+        // mask counts as 0, as before.
         let mut tmp = vec![0u8; self.coverage.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let mut best = if dilate { 0u8 } else { 255u8 };
-                for dx in -radius..=radius {
-                    let sx = x + dx;
-                    let v = if sx < 0 || sx >= w {
-                        0
-                    } else {
-                        self.coverage[(y * w + sx) as usize]
-                    };
-                    best = if dilate { best.max(v) } else { best.min(v) };
-                }
-                tmp[(y * w + x) as usize] = best;
+        // Rows: line = y, i = x, index = y*w + x.
+        slide_rows(&self.coverage, &mut tmp, w, h, radius, dilate);
+        slide_cols(&tmp, &mut self.coverage, w, h, radius, dilate);
+        fn slide_rows(src: &[u8], dst: &mut [u8], w: i32, h: i32, radius: i32, dilate: bool) {
+            for y in 0..h {
+                let row = &src[(y * w) as usize..((y + 1) * w) as usize];
+                let out = &mut dst[(y * w) as usize..((y + 1) * w) as usize];
+                slide_line(row, out, radius, dilate);
             }
         }
-        for y in 0..h {
-            for x in 0..w {
-                let mut best = if dilate { 0u8 } else { 255u8 };
-                for dy in -radius..=radius {
-                    let sy = y + dy;
-                    let v = if sy < 0 || sy >= h {
-                        0
-                    } else {
-                        tmp[(sy * w + x) as usize]
-                    };
-                    best = if dilate { best.max(v) } else { best.min(v) };
+        fn slide_cols(src: &[u8], dst: &mut [u8], w: i32, h: i32, radius: i32, dilate: bool) {
+            use std::collections::VecDeque;
+            let value = |x: i32, y: i32| -> u8 {
+                if y < 0 || y >= h {
+                    0
+                } else {
+                    src[(y * w + x) as usize]
                 }
-                self.coverage[(y * w + x) as usize] = best;
+            };
+            let better = |a: u8, b: u8| if dilate { a >= b } else { a <= b };
+            for x in 0..w {
+                let mut deque: VecDeque<i32> = VecDeque::new();
+                for i in -radius..=radius {
+                    while deque
+                        .back()
+                        .is_some_and(|&b| better(value(x, i), value(x, b)))
+                    {
+                        deque.pop_back();
+                    }
+                    deque.push_back(i);
+                }
+                for y in 0..h {
+                    while deque.front().is_some_and(|&f| f < y - radius) {
+                        deque.pop_front();
+                    }
+                    dst[(y * w + x) as usize] = deque.front().map_or(0, |&f| value(x, f));
+                    let i = y + radius + 1;
+                    while deque
+                        .back()
+                        .is_some_and(|&b| better(value(x, i), value(x, b)))
+                    {
+                        deque.pop_back();
+                    }
+                    deque.push_back(i);
+                }
+            }
+        }
+        fn slide_line(src: &[u8], dst: &mut [u8], radius: i32, dilate: bool) {
+            use std::collections::VecDeque;
+            let len = src.len() as i32;
+            let value = |i: i32| -> u8 {
+                if i < 0 || i >= len {
+                    0
+                } else {
+                    src[i as usize]
+                }
+            };
+            let better = |a: u8, b: u8| if dilate { a >= b } else { a <= b };
+            let mut deque: VecDeque<i32> = VecDeque::new();
+            for i in -radius..=radius {
+                while deque.back().is_some_and(|&b| better(value(i), value(b))) {
+                    deque.pop_back();
+                }
+                deque.push_back(i);
+            }
+            for x in 0..len {
+                while deque.front().is_some_and(|&f| f < x - radius) {
+                    deque.pop_front();
+                }
+                dst[x as usize] = deque.front().map_or(0, |&f| value(f));
+                let i = x + radius + 1;
+                while deque.back().is_some_and(|&b| better(value(i), value(b))) {
+                    deque.pop_back();
+                }
+                deque.push_back(i);
             }
         }
     }

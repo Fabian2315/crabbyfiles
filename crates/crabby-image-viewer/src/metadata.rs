@@ -38,6 +38,27 @@ pub struct XmpMetadata {
     pub create_date: Option<String>,
 }
 
+/// One info-panel row value from a possibly forged struct:
+/// control characters stripped and length capped, matching
+/// what the parsers would ever produce. Forged title/headline
+/// text reached the panel/agent report verbatim.
+fn field_row(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
+}
+
+fn keyword_row(keywords: &[String]) -> String {
+    keywords
+        .iter()
+        .take(64)
+        .map(|k| field_row(k))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl XmpMetadata {
     pub fn is_empty(&self) -> bool {
         *self == XmpMetadata::default()
@@ -49,15 +70,15 @@ impl XmpMetadata {
         for (label, value) in [("Title", &self.title), ("Description", &self.description)] {
             if let Some(v) = value {
                 if !v.is_empty() {
-                    out.push((label.to_string(), v.clone()));
+                    out.push((label.to_string(), field_row(v)));
                 }
             }
         }
         if !self.keywords.is_empty() {
-            out.push(("Keywords".into(), self.keywords.join(", ")));
+            out.push(("Keywords".into(), keyword_row(&self.keywords)));
         }
         if let Some(v) = &self.creator {
-            out.push(("Creator".into(), v.clone()));
+            out.push(("Creator".into(), field_row(v)));
         }
         if let Some(rating) = self.rating {
             out.push((
@@ -65,7 +86,7 @@ impl XmpMetadata {
                 if rating < 0 {
                     "Rejected".to_string()
                 } else {
-                    format!("{rating} / 5")
+                    format!("{} / 5", rating.min(5))
                 },
             ));
         }
@@ -76,7 +97,7 @@ impl XmpMetadata {
         ] {
             if let Some(v) = value {
                 if !v.is_empty() {
-                    out.push((label.to_string(), v.clone()));
+                    out.push((label.to_string(), field_row(v)));
                 }
             }
         }
@@ -547,34 +568,77 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     }
     let xml = normalize_xml(&xml[..cap]);
     let xml = &xml;
+    // A rebound prefix is not Dublin Core / XMP: markup in
+    // xmlns:dc="urn:evil" fabricated a title.
+    let dc_ok = namespace_ok(xml, "dc", "http://purl.org/dc/elements/1.1/");
+    let xmp_ok = namespace_ok(xml, "xmp", "http://ns.adobe.com/xap/1.0/");
+    let dc = |tag: &str| if dc_ok { field_value(xml, tag) } else { None };
     XmpMetadata {
-        title: field_value(xml, "dc:title"),
-        description: field_value(xml, "dc:description"),
-        creator: field_value(xml, "dc:creator"),
-        rights: field_value(xml, "dc:rights"),
-        keywords: all_li(xml, "dc:subject"),
-        rating: unique_value(
-            attr_values(xml, "xmp:Rating")
-                .into_iter()
-                .chain(element_texts(xml, "xmp:Rating"))
-                .collect(),
-        )
-        .and_then(|v| v.trim().parse::<i8>().ok())
-        .filter(|r| (-1..=5).contains(r)),
-        label: unique_value(
-            attr_values(xml, "xmp:Label")
-                .into_iter()
-                .chain(element_texts(xml, "xmp:Label"))
-                .collect(),
-        ),
-        create_date: unique_value(
-            attr_values(xml, "xmp:CreateDate")
-                .into_iter()
-                .chain(element_texts(xml, "xmp:CreateDate"))
-                .collect(),
-        )
-        .filter(|d| valid_xmp_date(d)),
+        title: dc("dc:title"),
+        description: dc("dc:description"),
+        creator: dc("dc:creator"),
+        rights: dc("dc:rights"),
+        keywords: if dc_ok {
+            all_li(xml, "dc:subject")
+        } else {
+            Vec::new()
+        },
+        rating: if !xmp_ok {
+            None
+        } else {
+            unique_value(
+                attr_values(xml, "xmp:Rating")
+                    .into_iter()
+                    .chain(element_texts(xml, "xmp:Rating"))
+                    .collect(),
+            )
+            .and_then(|v| v.trim().parse::<i8>().ok())
+            .filter(|r| (-1..=5).contains(r))
+        },
+        label: if !xmp_ok {
+            None
+        } else {
+            unique_value(
+                attr_values(xml, "xmp:Label")
+                    .into_iter()
+                    .chain(element_texts(xml, "xmp:Label"))
+                    .collect(),
+            )
+        },
+        create_date: if !xmp_ok {
+            None
+        } else {
+            unique_value(
+                attr_values(xml, "xmp:CreateDate")
+                    .into_iter()
+                    .chain(element_texts(xml, "xmp:CreateDate"))
+                    .collect(),
+            )
+            .filter(|d| valid_xmp_date(d))
+        },
     }
+}
+
+/// False when `xmlns:<prefix>` is declared to a URI other
+/// than the well-known one (undeclared is the tolerant
+/// default real packets rely on).
+fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
+    let decl = format!("xmlns:{prefix}=");
+    let mut rest = xml;
+    while let Some(at) = rest.find(&decl) {
+        let after = &rest[at + decl.len()..];
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            return false;
+        };
+        let Some(end) = after[1..].find(quote) else {
+            return false;
+        };
+        if &after[1..1 + end] != uri {
+            return false;
+        }
+        rest = &after[1 + end..];
+    }
+    true
 }
 
 /// An XMP date is an ISO-8601 calendar date, optionally with
@@ -633,6 +697,11 @@ fn valid_xmp_date(text: &str) -> bool {
     }
     // Zone: +HH:MM or +HHMM, within a day of UTC.
     let zone = rest.strip_prefix(['+', '-']).unwrap_or("");
+    // Multibyte zone text sliced at byte 2 panicked on a
+    // non-char-boundary; a zone is ASCII digits/colon only.
+    if !zone.is_ascii() {
+        return false;
+    }
     let (zh, zm) = if zone.len() == 5 && zone.as_bytes()[2] == b':' {
         (&zone[..2], &zone[3..])
     } else if zone.len() == 4 {
@@ -888,6 +957,32 @@ fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
+/// First occurrence of `needle` not inside a quoted
+/// attribute value of some enclosing tag.
+fn find_outside_quotes(haystack: &str, needle: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match (in_tag, quote, bytes[i]) {
+            (_, Some(q), b) if b == q => quote = None,
+            (_, Some(_), _) => {}
+            (true, None, b'"' | b'\'') => quote = Some(bytes[i]),
+            (true, None, b'>') => in_tag = false,
+            (false, None, b'<') => {
+                if haystack[i..].starts_with(needle) {
+                    return Some(i);
+                }
+                in_tag = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -895,8 +990,9 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)>
     loop {
         // A lookalike (`<dc:titlex>`) before the real element
         // must not veto the search, and a self-closing real
-        // element must not hide a later valued one.
-        let start = rest.find(&open)? + open.len();
+        // element must not hide a later valued one. Markup
+        // inside a quoted attribute value is not an element.
+        let start = find_outside_quotes(rest, &open)? + open.len();
         let after = &rest[start..];
         // Next char must end the tag name (space, '>' or '/').
         match after.chars().next() {
@@ -1107,12 +1203,12 @@ impl IptcMetadata {
         for (label, value) in [("Headline", &self.headline), ("Caption", &self.caption)] {
             if let Some(v) = value {
                 if !v.is_empty() {
-                    out.push((label.to_string(), v.clone()));
+                    out.push((label.to_string(), field_row(v)));
                 }
             }
         }
         if !self.keywords.is_empty() {
-            out.push(("IPTC keywords".into(), self.keywords.join(", ")));
+            out.push(("IPTC keywords".into(), keyword_row(&self.keywords)));
         }
         for (label, value) in [
             ("Byline", &self.byline),
@@ -1124,7 +1220,7 @@ impl IptcMetadata {
         ] {
             if let Some(v) = value {
                 if !v.is_empty() {
-                    out.push((label.to_string(), v.clone()));
+                    out.push((label.to_string(), field_row(v)));
                 }
             }
         }
@@ -1512,6 +1608,11 @@ fn validate_png_zlib(stream: &[u8], expected: usize, what: &str) -> Result<(), S
             out.len()
         ));
     }
+    if zlib_exact_len(stream) != Some(stream.len()) {
+        return Err(format!(
+            "{what}: PNG image data has unaccounted bytes inside its zlib stream"
+        ));
+    }
     let tail = u32::from_be_bytes(stream[stream.len() - 4..].try_into().unwrap());
     if tail != adler32(&out) {
         return Err(format!(
@@ -1519,6 +1620,189 @@ fn validate_png_zlib(stream: &[u8], expected: usize, what: &str) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Exact byte length of a zlib stream (2-byte header +
+/// deflate blocks + Adler-32), found by walking the deflate
+/// bit stream. `inflate_zlib_limited` ignores everything
+/// past the final block, so tail-Adler comparison alone
+/// certified payload inserted before a relocated Adler.
+pub(crate) fn zlib_exact_len(stream: &[u8]) -> Option<usize> {
+    if stream.len() < 6 {
+        return None;
+    }
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize, // bit position
+    }
+    impl Bits<'_> {
+        fn take(&mut self, n: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for i in 0..n {
+                let byte = *self.data.get((self.pos + i) / 8)?;
+                let bit = (byte >> ((self.pos + i) % 8)) & 1;
+                v |= (bit as u32) << i;
+            }
+            self.pos += n;
+            Some(v)
+        }
+        fn align_byte(&mut self) {
+            self.pos = self.pos.div_ceil(8) * 8;
+        }
+    }
+    // Canonical Huffman table, built once per block (a
+    // per-symbol rebuild would be quadratic in stream size).
+    struct Table {
+        map: std::collections::HashMap<(usize, u32), u16>,
+        max: usize,
+    }
+    fn build_table(lengths: &[u8]) -> Option<Table> {
+        let max = *lengths.iter().max()? as usize;
+        if max == 0 || max > 15 {
+            return None;
+        }
+        let mut counts = [0u32; 16];
+        for &l in lengths {
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut left = 1i32;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return None;
+            }
+        }
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for len in 1..16 {
+            code = (code + counts[len - 1]) << 1;
+            next[len] = code;
+        }
+        let mut map = std::collections::HashMap::new();
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                map.insert((l as usize, next[l as usize]), sym as u16);
+                next[l as usize] += 1;
+            }
+        }
+        Some(Table { map, max })
+    }
+    fn decode(bits: &mut Bits, table: &Table) -> Option<u16> {
+        let mut cur = 0u32;
+        for len in 1..=table.max {
+            cur = (cur << 1) | bits.take(1)?;
+            if let Some(&sym) = table.map.get(&(len, cur)) {
+                return Some(sym);
+            }
+        }
+        None
+    }
+    const LENGTH_BASE: [u32; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [usize; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_EXTRA: [usize; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let mut bits = Bits {
+        data: stream,
+        pos: 16, // zlib header
+    };
+    loop {
+        let bfinal = bits.take(1)?;
+        match bits.take(2)? {
+            0 => {
+                bits.align_byte();
+                let at = bits.pos / 8;
+                let len = u16::from_le_bytes(stream.get(at..at + 2)?.try_into().ok()?) as usize;
+                let nlen =
+                    u16::from_le_bytes(stream.get(at + 2..at + 4)?.try_into().ok()?) as usize;
+                if len != (!nlen & 0xFFFF) {
+                    return None;
+                }
+                bits.pos += 32 + len * 8;
+                if bits.pos / 8 > stream.len() {
+                    return None;
+                }
+            }
+            kind @ (1 | 2) => {
+                let (lit_lengths, dist_lengths): (Vec<u8>, Vec<u8>) = if kind == 1 {
+                    let mut lit = vec![8u8; 288];
+                    lit[144..256].fill(9);
+                    lit[256..280].fill(7);
+                    (lit, vec![5u8; 30])
+                } else {
+                    let hlit = bits.take(5)? as usize + 257;
+                    let hdist = bits.take(5)? as usize + 1;
+                    let hclen = bits.take(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for &idx in ORDER.iter().take(hclen) {
+                        code_lengths[idx] = bits.take(3)? as u8;
+                    }
+                    let mut lengths = Vec::with_capacity(hlit + hdist);
+                    let code_table = build_table(&code_lengths)?;
+                    while lengths.len() < hlit + hdist {
+                        match decode(&mut bits, &code_table)? {
+                            sym @ 0..=15 => lengths.push(sym as u8),
+                            16 => {
+                                let prev = *lengths.last()?;
+                                let rep = bits.take(2)? as usize + 3;
+                                lengths.extend(std::iter::repeat_n(prev, rep));
+                            }
+                            17 => {
+                                let rep = bits.take(3)? as usize + 3;
+                                lengths.extend(std::iter::repeat_n(0, rep));
+                            }
+                            18 => {
+                                let rep = bits.take(7)? as usize + 11;
+                                lengths.extend(std::iter::repeat_n(0, rep));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if lengths.len() != hlit + hdist {
+                        return None;
+                    }
+                    let dist = lengths.split_off(hlit);
+                    (lengths, dist)
+                };
+                let lit_table = build_table(&lit_lengths)?;
+                let dist_table = build_table(&dist_lengths)?;
+                loop {
+                    match decode(&mut bits, &lit_table)? {
+                        0..=255 => {}
+                        256 => break,
+                        sym @ 257..=285 => {
+                            let i = (sym - 257) as usize;
+                            let _len = LENGTH_BASE[i] + bits.take(LENGTH_EXTRA[i])?;
+                            let dist_sym = decode(&mut bits, &dist_table)? as usize;
+                            if dist_sym >= 30 {
+                                return None;
+                            }
+                            bits.take(DIST_EXTRA[dist_sym])?;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    bits.align_byte();
+    let end = bits.pos / 8 + 4; // Adler-32
+    (end <= stream.len()).then_some(end)
 }
 
 /// Raw scanline bytes for a PNG image/frame.
@@ -1726,10 +2010,22 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             0xE1 if seg.starts_with(b"http://ns.adobe.com/xap/1.0/") => Some("XMP"),
             0xE1 => Some("APP1"),
             0xE2 if seg.starts_with(b"ICC_PROFILE\0") => {
+                // Kept ICC must be a real profile chunk:
+                // seq/total sane and the payload an exact
+                // profile (single-chunk) — "ICC_PROFILE\0"
+                // plus a secret was carried through verbatim
+                // while the reader rejected it.
+                let body = &seg[12..];
+                let exact = body.len() >= 2
+                    && body[0] >= 1
+                    && body[0] <= body[1]
+                    && (body[1] > 1 || profile_exact(&body[2..]));
                 if strip_icc {
                     Some("ICC profile")
-                } else {
+                } else if exact {
                     None
+                } else {
+                    Some("malformed ICC profile")
                 }
             }
             // Non-ICC APP2 (MP Extension, FlashPix) carries
@@ -1743,6 +2039,8 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             0xEE if seg.len() == 12 && seg.starts_with(b"Adobe") => None,
             0xEE => Some("APP14 metadata"),
             0xFE => Some("comment"),
+            0xEA => Some("APP10 metadata"),
+            0xEF => Some("APP15 metadata"),
             0xE3..=0xEF => Some("APPn metadata"),
             // Coding segments the decoder needs.
             0xC0..=0xCF | 0xDB | 0xDC | 0xDD => None,
@@ -1809,6 +2107,8 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut seen_ihdr = false;
     let mut seen_iccp = false;
     let mut seen_srgb = false;
+    let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
     // IHDR facts the fixed-size ancillary chunks are checked
     // against, and the palette size hIST/tRNS must agree with.
@@ -1837,6 +2137,35 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             return Err("strip metadata: PNG chunk CRC mismatch".into());
         }
         let body = &data[pos + 8..end - 4];
+        // Duplicate singleton chunks and split IDAT runs
+        // were certified clean; the output was an ambiguous
+        // or invalid PNG.
+        if matches!(
+            kind,
+            b"gAMA"
+                | b"cHRM"
+                | b"sRGB"
+                | b"pHYs"
+                | b"bKGD"
+                | b"hIST"
+                | b"tRNS"
+                | b"sBIT"
+                | b"PLTE"
+                | b"acTL"
+        ) {
+            let key: [u8; 4] = kind.try_into().unwrap();
+            if seen_singletons.contains(&key) {
+                return Err(format!(
+                    "strip metadata: PNG has duplicate {} chunk",
+                    String::from_utf8_lossy(kind)
+                ));
+            }
+            seen_singletons.push(key);
+        }
+        if kind == b"IDAT" && seen_idat && !prev_was_idat {
+            return Err("strip metadata: PNG IDAT chunks are not consecutive".into());
+        }
+        prev_was_idat = kind == b"IDAT";
         // Kept chunks have defined shapes: a gAMA longer than
         // 4 bytes (etc.) is payload smuggled inside a chunk
         // the strip carries through verbatim. Malformed
@@ -1859,6 +2188,12 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                     return Err("strip metadata: PNG has duplicate IHDR".into());
                 }
                 seen_ihdr = true;
+                if body[10] != 0 || body[11] != 0 || body[12] > 1 {
+                    return Err(
+                        "strip metadata: PNG IHDR compression/filter/interlace method is invalid"
+                            .into(),
+                    );
+                }
                 bit_depth = body[8];
                 color_type = body[9];
                 stream_check.ihdr = Some((
@@ -1965,7 +2300,8 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         } else {
             match kind {
                 b"eXIf" => Some("EXIF".into()),
-                b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP".into()),
+                b"iTXt" => Some("iTXt text/XMP".into()),
+                b"tEXt" | b"zTXt" => Some("text/XMP".into()),
                 b"tIME" => Some("timestamp".into()),
                 b"iCCP" if strip_icc => Some("ICC profile".into()),
                 // Rendering/animation chunks are kept; every
@@ -2089,6 +2425,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     let mut pos = 12usize;
     let mut seen_image = false;
     let mut seen_vp8x = false;
+    let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -2118,6 +2455,19 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
+        }
+        // Duplicate singleton/image chunks: a second VP8
+        // carrying a secret was certified clean (audit
+        // already flags webp-duplicate-chunk).
+        if matches!(kind, b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ICCP") {
+            let key: [u8; 4] = kind.try_into().unwrap();
+            if seen_singletons.contains(&key) {
+                return Err(format!(
+                    "strip metadata: WebP has duplicate {} chunk",
+                    String::from_utf8_lossy(kind)
+                ));
+            }
+            seen_singletons.push(key);
         }
         let label = match kind {
             b"EXIF" => Some("EXIF"),
@@ -2389,7 +2739,10 @@ fn filter_irb_xmp(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
     let mut removed = false;
     while !data.is_empty() {
         if data.len() < 7 || &data[0..4] != b"8BIM" {
-            return None;
+            // Unparseable tail after an XMP resource was
+            // seen: dropping the whole IRB (Some(None))
+            // beats keeping the old packet verbatim.
+            return removed.then_some(None);
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
         let name_len = data[6] as usize;
@@ -2400,14 +2753,16 @@ fn filter_irb_xmp(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
         };
         let size_at = 6 + name_field;
         if data.len() < size_at + 4 {
-            return None;
+            return removed.then_some(None);
         }
         let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().ok()?) as usize;
         let advance = size_at
             .checked_add(4)?
             .checked_add(size)?
             .checked_add(size & 1)?;
-        let block = data.get(..advance)?;
+        let Some(block) = data.get(..advance) else {
+            return removed.then_some(None);
+        };
         if id == 0x0424 {
             removed = true;
         } else {

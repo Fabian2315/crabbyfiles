@@ -538,6 +538,14 @@ fn list_marker(line: &str) -> Option<(usize, usize)> {
 /// continuation lines. A word longer than the available
 /// width gets its own line unsplit.
 fn wrap_words(words: &[&str], width: usize, first_prefix: &str, rest_prefix: &str) -> Vec<String> {
+    // Bound the repeated prefix: copying a huge first-line
+    // indent/quote prefix onto every wrapped line amplified
+    // ~120KB of input into ~1GB of output. Ordinary indents
+    // are far below this bound.
+    const MAX_REWRAP_PREFIX_CHARS: usize = 256;
+    let first_bounded: String = first_prefix.chars().take(MAX_REWRAP_PREFIX_CHARS).collect();
+    let rest_bounded: String = rest_prefix.chars().take(MAX_REWRAP_PREFIX_CHARS).collect();
+    let (first_prefix, rest_prefix) = (first_bounded.as_str(), rest_bounded.as_str());
     let mut lines = Vec::new();
     let mut prefix = first_prefix;
     let mut line = String::from(prefix);
@@ -1942,5 +1950,20 @@ mod tests {
         // Abbreviation check rescanned to text start per dot.
         let stats = analyze_text(&"a.".repeat(200_000));
         assert_eq!(stats.sentences, 1);
+    }
+    #[test]
+    fn proof8_rewrap_prefix_amplification_bounded() {
+        // First-line indent copied onto every wrapped line:
+        // ~120KB in, ~1GB out at width 8.
+        let text = format!("{}a\n{}", " ".repeat(100_000), "a\n".repeat(10_000));
+        let out = rewrap_text(&text, 8);
+        assert!(
+            out.len() < 4_000_000,
+            "rewrap prefix amplification: {} bytes",
+            out.len()
+        );
+        // Ordinary indented paragraphs still keep their indent.
+        let out = rewrap_text("    hello brave new world of ours", 12);
+        assert!(out.lines().all(|l| l.starts_with("    ")), "{out:?}");
     }
 }

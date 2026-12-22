@@ -198,8 +198,14 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         return Vec::new();
     }
     let mut rows: Vec<(u32, UserAccount)> = Vec::new();
-    // Identity signatures (excluding GECOS) parallel to rows,
-    // plus poisoned names/uids (proof171, login parity).
+    // First row for a name claims it, even when filtered
+    // (nologin/system uid): NSS resolves the first row, so
+    // a later same-name login row is a different identity
+    // than the credential check would use. Identity
+    // signatures (excluding GECOS) plus poisoned names/uids
+    // (proof171, login parity) additionally remove both rows
+    // when a differing duplicate reaches validation.
+    let mut claimed_names: HashSet<String> = HashSet::new();
     type Sig = (String, String, u32, String, String, String);
     let mut sig_by_name: HashMap<String, Sig> = HashMap::new();
     let mut sig_by_uid: HashMap<u32, Sig> = HashMap::new();
@@ -222,6 +228,13 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         if f.len() != 7 {
             continue;
         }
+        // Claim the name before any filtering (proof8): a
+        // locked/nologin/system first row still shadows a
+        // later same-name login row. A duplicate is only
+        // carried through validation so a differing
+        // duplicate can poison both rows (main); it is
+        // never itself added below.
+        let duplicate_name = !claimed_names.insert(f[0].to_string());
         // Login parity: locked/passwordless rows and a non-clean
         // home are not sign-in targets, even for the current uid.
         if f[1].is_empty()
@@ -278,6 +291,12 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             poisoned_uids.insert(prior.2);
             poisoned_names.insert(username.to_string());
             poisoned_uids.insert(uid);
+            continue;
+        }
+        if duplicate_name {
+            // First row claimed this name but was filtered
+            // (no signature): the later login row is a
+            // different identity than NSS resolves.
             continue;
         }
         sig_by_name.insert(username.to_string(), signature.clone());
@@ -509,7 +528,11 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
     // informative: a peripheral (scope=Device) battery or a
     // first entry with unreadable capacity/state must not
     // shadow a real, readable system battery.
-    let mut best: Option<(u8, BatteryStatus, String)> = None;
+    let mut best: Option<(
+        (bool, bool, bool, bool, bool, std::cmp::Reverse<i64>),
+        BatteryStatus,
+        String,
+    )> = None;
     for dir in dirs {
         let kind = read_bounded(&dir.join("type"), 4096).unwrap_or_default();
         if sysfs_exact(&kind) != Some("Battery") {
@@ -571,24 +594,22 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             state,
             minutes_remaining: minutes,
         };
-        let score = (explicit_system as u8) * 4
-            + (capacity.is_some() as u8) * 2
-            + (state != BatteryState::Unknown) as u8;
-        // Equal-score conflict: keep the lower credible percent
-        // rather than whichever directory sorted first, so a
-        // full battery cannot hide a nearly-empty twin.
-        let replace = match &best {
-            None => true,
-            Some((b, prev, _)) => {
-                score > *b
-                    || (score == *b
-                        && matches!(
-                            (status.percent, prev.percent),
-                            (Some(new), Some(old)) if new < old
-                        ))
-            }
-        };
-        if replace {
+        // Explicit system scope outranks missing scope
+        // (main); within a scope class a low discharging
+        // battery outranks a full one (proof8): it is the
+        // one draining toward shutdown. Then prefer
+        // discharging, informative, known state, and finally
+        // lowest charge, so a full battery cannot hide a
+        // nearly-empty twin.
+        let score = (
+            explicit_system,
+            status.is_low(),
+            state == BatteryState::Discharging,
+            capacity.is_some(),
+            state != BatteryState::Unknown,
+            std::cmp::Reverse(capacity.unwrap_or(101)),
+        );
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, status, format!("/sys/class/power_supply/{name}")));
         }
     }
@@ -1060,7 +1081,21 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 11 {
+        // A read row claims its id before any other
+        // validation (length, urgency, timestamp): a
+        // malformed read twin must not resurrect the unread
+        // row on the lock screen.
+        if f.len() >= 4 && f[3] == "1" {
+            if let Ok(id) = f[0].parse::<u64>() {
+                if f[0].bytes().all(|b| b.is_ascii_digit())
+                    && !(f[0].len() > 1 && f[0].starts_with('0'))
+                {
+                    seen_ids.insert(id);
+                    read_ids.insert(id);
+                }
+            }
+        }
+        if line.len() > 16384 || f.len() != 11 {
             continue;
         }
         // Strict flag fields: urgency 0..=2, read/resident
@@ -1767,6 +1802,59 @@ pub fn request_system_lock() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_filtered_passwd_row_shadows_later_identity() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1001:1001:Alice:/home/alice:/bin/bash\n";
+        assert!(parse_passwd_users(content, Some(1001)).is_empty());
+        assert_eq!(username_for_uid(content, 1001), None);
+    }
+
+    #[test]
+    fn proof8_malformed_read_row_still_suppresses_unread_twin() {
+        let now = 1_700_000_000;
+        let unread = format!("1\t{}\t1\t0\t0\tMail\tHello\tbody\t\t\t", now - 60);
+        // Read twin with a future timestamp / bad urgency /
+        // overlong line: each must still claim id 1.
+        for read in [
+            format!("1\t{}\t1\t1\t0\tMail\tHello\tbody\t\t\t", now + 10_000),
+            format!("1\t{}\t9\t1\t0\tMail\tHello\tbody\t\t\t", now - 30),
+            format!(
+                "1\t{}\t1\t1\t0\tMail\t{}\tbody\t\t\t",
+                now - 30,
+                "x".repeat(20_000)
+            ),
+        ] {
+            let content = format!("crabby-shell-notifications 1\n{unread}\n{read}\n");
+            assert!(
+                parse_notifications_at(&content, now).is_empty(),
+                "{read:.60}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof8_low_discharging_battery_not_hidden_by_full_one() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-batt8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, status, cap) in [("BAT0", "Full", "100"), ("BAT1", "Discharging", "5")] {
+            let bat = root.join(dir);
+            std::fs::create_dir_all(&bat).unwrap();
+            for (name, value) in [
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", status),
+                ("capacity", cap),
+            ] {
+                std::fs::write(bat.join(name), value).unwrap();
+            }
+        }
+        let (status, _label) = read_battery_from(&root);
+        assert!(status.is_low(), "{status:?}");
+        assert_eq!(status.percent, Some(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
     use crate::model::CredentialKind;
 

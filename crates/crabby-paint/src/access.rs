@@ -45,6 +45,15 @@ use crate::imaging::{argb_to_lab, contrast_ratio, delta_e_2000, is_consistent_ca
 pub const MAX_AUDIT_COLORS: usize = 256;
 /// Most pairs retained in a report (worst first).
 pub const MAX_REPORT_PAIRS: usize = 512;
+/// Most pixels one canvas simulation/daltonize pass
+/// processes. A consistent canvas can be 8192x8192
+/// (67M px); without this cap each call allocated a
+/// 256 MiB copy, where sibling modules cap at 16.7M px.
+pub const MAX_ACCESS_PIXELS: usize = 16_777_216;
+
+fn canvas_ok(canvas: &Canvas) -> bool {
+    is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_ACCESS_PIXELS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionDeficiency {
@@ -205,7 +214,7 @@ pub fn simulate_canvas(
     deficiency: VisionDeficiency,
     severity: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) {
         return None;
     }
     let pixels = canvas
@@ -278,7 +287,7 @@ pub fn daltonize_canvas(
     deficiency: VisionDeficiency,
     strength: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) {
         return None;
     }
     let pixels = canvas

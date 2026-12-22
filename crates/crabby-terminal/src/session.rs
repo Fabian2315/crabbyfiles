@@ -1066,14 +1066,29 @@ impl TabSession {
 
     /// Send `count` wheel-as-cursor-key presses (bounded by
     /// the caller). Honours DECCKM application cursor mode.
-    pub fn send_wheel_keys(&mut self, down: bool, count: usize) {
+    /// True only when every press was queued for a live
+    /// PTY: a dead tab (or a full write queue) must not
+    /// swallow the wheel event as handled, or the caller
+    /// never falls back to scrolling scrollback (proof
+    /// round 8; the other senders learned this in rounds
+    /// 5/6, this one and `send_text` were missed).
+    pub fn send_wheel_keys(&mut self, down: bool, count: usize) -> bool {
+        if count == 0 || !self.can_send() {
+            return false;
+        }
         let key = if down { Key::Down } else { Key::Up };
+        let mut all_queued = true;
         for _ in 0..count.min(64) {
             if let Some(bytes) = encode_key(key, Modifiers::default(), &self.input_modes) {
-                self.queue_write(&bytes);
+                if self.queue_write(&bytes) != bytes.len() {
+                    all_queued = false;
+                }
+            } else {
+                all_queued = false;
             }
         }
         self.flush_write_queue();
+        all_queued
     }
 
     /// Settings-panel notification switch: when off, queued
@@ -1165,10 +1180,20 @@ impl TabSession {
         }
     }
 
-    /// True when every byte was queued for the PTY; false
-    /// when the write queue was full and some/all of the
-    /// text was dropped.
+    /// True when every byte was queued for a live PTY;
+    /// false when there is no live PTY to send to (missing
+    /// profile / exited child — the queue would only be
+    /// discarded by the flush) or the write queue was full
+    /// and some/all of the text was dropped. Empty text is
+    /// vacuously sent. A refused send does not snap the
+    /// viewport to the live screen either.
     pub fn send_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        if !self.can_send() {
+            return false;
+        }
         self.scroll_offset = 0;
         let queued = self.queue_write(text.as_bytes());
         self.flush_write_queue();
@@ -1207,9 +1232,12 @@ impl TabSession {
         }
         if let Some(bytes) = self.encode_negotiated_key(key, mods) {
             self.scroll_offset = 0;
-            self.queue_write(&bytes);
+            // The negotiated path must check the queue cap
+            // like the legacy path below: a full queue
+            // dropping the report is not a sent key.
+            let queued = self.queue_write(&bytes);
             self.flush_write_queue();
-            return true;
+            return queued == bytes.len();
         }
         let Some(bytes) = encode_key(key, mods, &self.input_modes) else {
             return false;
@@ -1383,22 +1411,33 @@ impl BellScanner {
                     _ => BellState::Ground,
                 },
                 BellState::Esc => Self::after_esc(b),
+                // Mirror the grid (proof rounds 6/8): ESC
+                // and CAN/SUB inside a CSI are parameter
+                // bytes there, so `CSI … ESC ] … BEL` ends
+                // the CSI at `]` and the BEL is standalone;
+                // CAN/SUB *do* abort OSC/DCS/APC/PM/SOS
+                // strings, so a BEL after the abort is a
+                // bell, not a terminator/payload. The old
+                // scanner had both backwards and could
+                // swallow every later bell inside a string
+                // the grid had already abandoned.
                 BellState::Csi => match b {
                     0x07 => {
                         bell = true;
                         BellState::Csi
                     }
-                    0x1b => BellState::Esc,
                     0x40..=0x7e => BellState::Ground,
                     _ => BellState::Csi,
                 },
                 BellState::Osc => match b {
                     0x07 => BellState::Ground,
                     0x1b => BellState::EscInOsc,
+                    0x18 | 0x1a => BellState::Ground,
                     _ => BellState::Osc,
                 },
                 BellState::Str => match b {
                     0x1b => BellState::EscInStr,
+                    0x18 | 0x1a => BellState::Ground,
                     _ => BellState::Str,
                 },
                 BellState::EscInOsc | BellState::EscInStr => {
@@ -1410,13 +1449,10 @@ impl BellScanner {
                         Self::after_esc(b)
                     }
                 }
-                BellState::Charset => {
-                    if b == 0x1b {
-                        BellState::Esc
-                    } else {
-                        BellState::Ground
-                    }
-                }
+                // The grid consumes the charset final byte
+                // even when it is ESC: `ESC ( ESC ] … BEL`
+                // is ground text and a bell, not an OSC.
+                BellState::Charset => BellState::Ground,
             };
         }
         bell
@@ -1428,7 +1464,9 @@ impl BellScanner {
             b']' => BellState::Osc,
             b'P' | b'X' | b'^' | b'_' => BellState::Str,
             b'(' | b')' | b'*' | b'+' | b'#' => BellState::Charset,
-            0x1b => BellState::Esc,
+            // ESC ESC is a dead escape in the grid (the
+            // second ESC is the escape's final byte), so
+            // what follows is ground text.
             _ => BellState::Ground,
         }
     }
@@ -1724,6 +1762,15 @@ fn scan_osc(
         if i + 1 >= buf.len() {
             *carry = buf[i..].to_vec();
             return;
+        }
+        // ESC ESC is a dead escape in the grid: both bytes
+        // are consumed and what follows is ground text, so
+        // `ESC ESC ]7;…` must not dispatch a cwd the grid
+        // merely printed (proof round 8; the CSI/charset
+        // spellings were round 6).
+        if buf[i + 1] == 0x1b {
+            i += 2;
+            continue;
         }
         let payload_start = match buf[i + 1] {
             b']' => i + 2,
@@ -3137,6 +3184,84 @@ mod tests {
         let (chunks, eof) = take_poll_chunks(&rx);
         assert_eq!(chunks.len(), 1);
         assert!(eof);
+    }
+
+    #[test]
+    fn bell_scanner_mirrors_grid_aborts() {
+        // CAN/SUB abort OSC/DCS strings in the grid: the
+        // BEL after the abort is a bell, not a terminator
+        // or payload. An OSC spelled inside a CSI, after a
+        // charset designation, or after a double-ESC is
+        // ground text in the grid, so its BEL is a bell.
+        // A BEL that really terminates an OSC, or sits in
+        // a DCS payload, is not.
+        for (stream, bell) in [
+            (&b"\x07"[..], true),
+            (b"\x1b]0;title\x07", false),
+            (b"\x1b]0;title\x18\x07", true),
+            (b"\x1b]0;title\x1a\x07", true),
+            (b"\x1bPqdata\x07more\x1b\\", false),
+            (b"\x1bPqdata\x18\x07", true),
+            (b"\x1b_Gdata\x18\x07", true),
+            (b"\x1b[31\x1b]0;title\x07", true),
+            (b"\x1b(\x1b]0;title\x07", true),
+            (b"\x1b\x1b]0;title\x07", true),
+            (b"\x1b(B\x07", true),
+            // Split across chunks at every seam that matters.
+            (b"\x1b]0;title\x18", false),
+        ] {
+            let mut scanner = BellScanner::default();
+            assert_eq!(scanner.scan(stream), bell, "{stream:?}");
+            if !bell && stream.ends_with(b"\x18") {
+                assert!(scanner.scan(b"\x07"), "bell after split CAN abort");
+            }
+        }
+        // Chunk-split OSC terminator stays a terminator.
+        let mut scanner = BellScanner::default();
+        assert!(!scanner.scan(b"\x1b]0;ti"));
+        assert!(!scanner.scan(b"tle\x07"));
+        assert!(scanner.scan(b"\x07"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn negotiated_key_reports_full_write_queue() {
+        // Kitty-negotiated encoding path: a full write
+        // queue dropping the report must report false,
+        // like the legacy path (proof round 8).
+        let mut tab = TabSession::spawn(
+            ProfileKind::Bash,
+            Some(ResolvedProfile {
+                kind: ProfileKind::Bash,
+                program: "/bin/sh".into(),
+                args: vec![],
+            }),
+            Path::new("/tmp"),
+            80,
+            24,
+        );
+        assert!(!tab.exited);
+        tab.feed_output(b"\x1b[>1u");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(tab.send_key(Key::Char('a'), ctrl));
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(
+            !tab.send_key(Key::Char('a'), ctrl),
+            "negotiated key reported sent into a full queue"
+        );
+        // Each refused send still flushes, and the PTY may
+        // accept some queued bytes, so refill to the cap
+        // before each following sender.
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(!tab.send_text("x"), "text reported sent into a full queue");
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(!tab.send_wheel_keys(true, 1));
     }
 
     #[test]

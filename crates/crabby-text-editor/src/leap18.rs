@@ -879,6 +879,8 @@ struct YamlParser {
     pos: usize,
     anchors: HashMap<String, JsonValue>,
     nodes: usize,
+    /// Aggregate scalar bytes copied by alias expansion.
+    alias_scalar_bytes: usize,
 }
 fn strip_yaml_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
@@ -994,6 +996,7 @@ fn parse_yaml_one(text: &str) -> Res<JsonValue> {
         pos: 0,
         anchors: HashMap::new(),
         nodes: 0,
+        alias_scalar_bytes: 0,
     };
     let value = p.parse_block(0, 0)?;
     p.skip_blank();
@@ -1292,15 +1295,27 @@ impl YamlParser {
             if !valid_anchor_name(name) {
                 return Err(err("bad alias"));
             }
-            let target = self
-                .anchors
+            let (scalar_bytes, nodes) = {
+                let target = self
+                    .anchors
+                    .get(name)
+                    .ok_or_else(|| err(format!("unknown alias *{name}")))?;
+                (json_scalar_bytes(target), count_nodes(target))
+            };
+            // Alias expansion is charged per node copied, so
+            // exponential anchor bombs hit the cap — and per
+            // scalar byte copied, checked *before* cloning:
+            // node count alone let a 400KB anchored scalar be
+            // aliased 50k times (~20GB) inside the input cap.
+            if self.alias_scalar_bytes.saturating_add(scalar_bytes) > MAX_LEAP18_BYTES {
+                return Err(err("alias expansion exceeds scalar byte cap"));
+            }
+            self.charge(nodes)?;
+            self.alias_scalar_bytes += scalar_bytes;
+            self.anchors
                 .get(name)
                 .cloned()
-                .ok_or_else(|| err(format!("unknown alias *{name}")))?;
-            // Alias expansion is charged per node copied, so
-            // exponential anchor bombs hit the cap.
-            self.charge(count_nodes(&target))?;
-            target
+                .ok_or_else(|| err(format!("unknown alias *{name}")))?
         } else if body.starts_with('[') {
             if !body.ends_with(']') {
                 return Err(err("unterminated flow sequence"));
@@ -4184,5 +4199,20 @@ mod tests {
         };
         assert!(bad_date.add_days(1).is_none());
         assert!(parse_duration("P999999999999999999Y").is_none());
+    }
+    #[test]
+    fn proof8_yaml_alias_charges_scalar_bytes() {
+        // Alias expansion charged node count only: a 400KB
+        // anchored scalar aliased 50k times cloned ~20GB
+        // inside the 1MiB input cap.
+        let yaml = format!(
+            "a: &a \"{}\"\nb: [{}]\n",
+            "x".repeat(400_000),
+            vec!["*a"; 50_000].join(",")
+        );
+        assert!(parse_yaml(&yaml).is_err());
+        // Ordinary aliases still work.
+        let v = parse_yaml("a: &a hello\nb: *a\n").unwrap();
+        assert_eq!(v.get("b").and_then(|v| v.as_str()), Some("hello"));
     }
 }

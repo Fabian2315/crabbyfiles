@@ -1436,10 +1436,49 @@ impl LiveWireMap {
             Some(n) if n <= MAX_LEAP19_PIXELS => n,
             _ => return false,
         };
-        self.cost.len() == n
-            && self.parent.len() == n
-            && self.cost.iter().all(|c| !c.is_nan() && *c >= 0.0)
-            && self.parent.iter().all(|&p| (p as usize) < n)
+        if self.cost.len() != n || self.parent.len() != n {
+            return false;
+        }
+        // Structural consistency (proof round 8): shape
+        // checks alone let a forged map teleport across
+        // the grid at zero cost. The seed costs 0 and is
+        // its own parent; every other reached pixel has
+        // an adjacent parent with strictly lower cost
+        // (step costs are floored above zero), which
+        // also proves the chain terminates at the seed;
+        // unreached pixels are their own parent.
+        let seed_idx = self.seed.1 as usize * w + self.seed.0 as usize;
+        if self.cost[seed_idx] != 0.0 || self.parent[seed_idx] as usize != seed_idx {
+            return false;
+        }
+        for idx in 0..n {
+            let c = self.cost[idx];
+            if c.is_nan() || c < 0.0 {
+                return false;
+            }
+            let parent = self.parent[idx] as usize;
+            if parent >= n {
+                return false;
+            }
+            if idx == seed_idx {
+                continue;
+            }
+            if !c.is_finite() {
+                if parent != idx {
+                    return false;
+                }
+                continue;
+            }
+            if parent == idx || !self.cost[parent].is_finite() || self.cost[parent] >= c {
+                return false;
+            }
+            let (x, y) = ((idx % w) as i64, (idx / w) as i64);
+            let (px, py) = ((parent % w) as i64, (parent / w) as i64);
+            if (x - px).abs() > 1 || (y - py).abs() > 1 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Least-cost path from the seed to `(x, y)` inclusive,
@@ -2295,9 +2334,19 @@ pub fn wls_smooth(canvas: &Canvas, spec: &WlsSpec) -> Option<WlsReport> {
     let mut change = 0f64;
     for i in 0..w * h {
         let src = canvas.pixels[i];
+        let alpha = src >> 24;
+        if alpha == 0 {
+            // Canonical transparent black; premultiplied
+            // solving must not resurrect stored RGB.
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for (c, shift) in [16u32, 8, 0].iter().enumerate() {
-            let v = solved[c][i];
+            // Solved values are premultiplied; unpremultiply
+            // on write-back (proof round 8 -- semi-transparent
+            // pixels used to darken by their alpha factor).
+            let v = solved[c][i] * 255.0 / alpha as f64;
             let q = if v.is_finite() {
                 v.clamp(0.0, 255.0).round() as u32
             } else {
@@ -2327,6 +2376,10 @@ pub fn wls_detail_enhance(canvas: &Canvas, spec: &WlsSpec, gain: f64) -> Option<
     let mut pixels = Vec::with_capacity(w * h);
     for i in 0..w * h {
         let (src, bas) = (canvas.pixels[i], base.pixels[i]);
+        if src >> 24 == 0 {
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for shift in [16u32, 8, 0] {
             let s = ((src >> shift) & 0xff) as f64;
@@ -2439,12 +2492,16 @@ pub fn domain_transform_smooth(
     let ratio = spec.sigma_s / spec.sigma_r;
     let mut ct_h = vec![0f64; w * h];
     let mut ct_v = vec![0f64; w * h];
+    // Premultiplied colour distance: stored RGB under
+    // alpha 0 is invisible and must not create guide
+    // edges (proof round 8).
     let colour_dist = |p: u32, q: u32| -> f64 {
-        let (_, pr, pg, pb) = channels(p);
-        let (_, qr, qg, qb) = channels(q);
-        (pr as f64 - qr as f64).abs()
-            + (pg as f64 - qg as f64).abs()
-            + (pb as f64 - qb as f64).abs()
+        let (pa, pr, pg, pb) = channels(p);
+        let (qa, qr, qg, qb) = channels(q);
+        let premul = |a: u8, c: u8| c as f64 * a as f64 / 255.0;
+        (premul(pa, pr) - premul(qa, qr)).abs()
+            + (premul(pa, pg) - premul(qa, qg)).abs()
+            + (premul(pa, pb) - premul(qa, qb)).abs()
     };
     for y in 0..h {
         for x in 0..w {
@@ -2485,9 +2542,15 @@ pub fn domain_transform_smooth(
     let mut pixels = Vec::with_capacity(w * h);
     for i in 0..w * h {
         let src = canvas.pixels[i];
+        let alpha = src >> 24;
+        if alpha == 0 {
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for (c, shift) in [16u32, 8, 0].iter().enumerate() {
-            let v = solved[c][i];
+            // Unpremultiply on write-back (proof round 8).
+            let v = solved[c][i] * 255.0 / alpha as f64;
             let q = if v.is_finite() {
                 v.clamp(0.0, 255.0).round() as u32
             } else {

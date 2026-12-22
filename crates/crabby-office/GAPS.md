@@ -65,7 +65,12 @@ external dependencies, no telemetry):
   XLOOKUP; Leap-25 adds whole-row/column spill return),
   TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
   ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
-  SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
+  SUBSTITUTE/REPLACE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/
+  UNICHAR/UNICODE/VALUE (VALUE also reads currency, date and
+  time text; string indexing counts Unicode scalar values,
+  so LEN of an astral character is 1 where Excel's UTF-16
+  count is 2 — deliberate, a scalar never splits a surrogate
+  pair; combining marks count separately in both),
   COUNTBLANK/ISBLANK/ISNUMBER/ISTEXT/ISERROR/ISNA/ISLOGICAL
   and DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials
   (overflow normalisation, fictitious 1900-02-29 = serial 60;
@@ -73,8 +78,17 @@ external dependencies, no telemetry):
   clamping), DAYS, NETWORKDAYS/WORKDAY and their .INTL forms
   (weekend codes and 7-char masks, holiday ranges, negative
   ranges), WEEKNUM (types 1/2/21), ISOWEEKNUM, DATEDIF
-  (Y/M/D/YM/YD/MD), DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY,
-  Mon DD YYYY) and TIMEVALUE (HH:MM[:SS], AM/PM) (Leap-4;
+  (Y/M/D/YM/YD/MD, month-end clamping like EDATE),
+  DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY, Mon DD YYYY;
+  strict calendar validation, two-digit years in the
+  1930-2029 window, trailing time ignored, locale pinned
+  month-first) and TIMEVALUE (HH:MM[:SS[.fraction]], AM/PM,
+  leading date ignored) (Leap-4; TEXT format codes cover
+  sections, conditionals, colour codes ignored, scientific,
+  trailing-comma scaling, weekday/month names, elapsed
+  [h]/[m]/[s] — fraction formats, `?`/`_` digit-pad codes
+  and the fourth text section are refused as #VALUE!
+  rather than rendered wrong; issue #848 corpus pins this),
   ISOWEEKNUM/DAYS/.INTL forms carry the `_xlfn.` prefix in
   .xlsx; no NOW/TODAY — the model has no clock, and ODS
   writing passes the new names through unconverted, so

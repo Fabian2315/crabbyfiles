@@ -513,14 +513,15 @@ impl GreeterPrefs {
     /// session backend after real authentication; the preview
     /// never calls this on its own).
     pub fn record_sign_in(&mut self, user: &str, session: &str, picker: LocalePicker) {
-        // Only plausible identifiers are remembered; a bogus
-        // value leaves the previous choice untouched.
-        if let Some(user) = clean_value(&esc(user)) {
-            self.last_user = Some(user);
-        }
-        if let Some(session) = clean_value(&esc(session)) {
-            self.last_session = Some(session);
-        }
+        // Atomic: validate both identifiers before mutating
+        // anything, so a bogus user cannot leave the old
+        // user paired with a new session/locale.
+        let (Some(user), Some(session)) = (clean_value(&esc(user)), clean_value(&esc(session)))
+        else {
+            return;
+        };
+        self.last_user = Some(user);
+        self.last_session = Some(session);
         self.locale_code = Some(picker.locale().code.to_string());
         self.keyboard_code = Some(picker.keyboard().code.to_string());
     }
@@ -528,6 +529,22 @@ impl GreeterPrefs {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_record_sign_in_is_atomic_and_clean_value_spoof() {
+        let mut prefs = GreeterPrefs {
+            last_user: Some("alice".into()),
+            last_session: Some("old".into()),
+            ..GreeterPrefs::default()
+        };
+        let before = prefs.clone();
+        prefs.record_sign_in("bad\u{202e}", "new-session", LocalePicker::default());
+        assert_eq!(prefs, before);
+        assert_eq!(
+            GreeterPrefs::deserialize("crabby-greeter\t1\nuser\talice\u{206a}\n").last_user,
+            None
+        );
+    }
     use super::*;
     use crate::model::{sample_sessions, sample_users};
 

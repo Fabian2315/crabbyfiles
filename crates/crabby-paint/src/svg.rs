@@ -939,7 +939,14 @@ fn presentation_suppresses(attrs: &[(String, String)]) -> bool {
         || attr(attrs, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
         || attr(attrs, "visibility").is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"))
         || attr(attrs, "style").is_some_and(|st| {
-            let st = st.replace([' ', '\t'], "").to_ascii_lowercase();
+            // CSS whitespace is space/tab/newline/CR/FF:
+            // stripping only space/tab let
+            // "display:\nnone" draw hidden art.
+            let st: String = st
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}'))
+                .collect::<String>()
+                .to_ascii_lowercase();
             st.contains("display:none") || st.contains("visibility:hidden")
         })
 }
@@ -1233,7 +1240,11 @@ pub fn rasterize_svg(
     // allowed height x total_points fill (~8.6e9 crossing
     // tests at the caps) and per-segment stroke stamps
     // whose area was uncharged. Charge fill scanlines x
-    // points and stroke steps x stamp area.
+    // points and stroke steps x stamp area. Proof round
+    // 8: the filled span area itself was still uncharged
+    // (4,096 full-canvas rects blend ~68B pixels while
+    // scanlines x points charges only 67M), so charge
+    // each filled shape's canvas-clipped bbox area too.
     const MAX_RASTER_WORK: u64 = 512_000_000;
     let sx0 = width as f32 / vw;
     let sy0 = height as f32 / vh;
@@ -1241,6 +1252,24 @@ pub fn rasterize_svg(
     for shape in &doc.shapes {
         if shape.fill.is_some() && shape.closed {
             work = work.saturating_add(height as u64 * shape.point_count() as u64);
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &(px, py) in shape.contours.iter().flatten() {
+                let (mx, my) = ((px - vx) * sx0, (py - vy) * sy0);
+                min_x = min_x.min(mx);
+                max_x = max_x.max(mx);
+                min_y = min_y.min(my);
+                max_y = max_y.max(my);
+            }
+            if min_x.is_finite() {
+                let x0 = (min_x.floor() as i64).max(0);
+                let x1 = (max_x.ceil() as i64).min(width as i64);
+                let y0 = (min_y.floor() as i64).max(0);
+                let y1 = (max_y.ceil() as i64).min(height as i64);
+                if x1 > x0 && y1 > y0 {
+                    work = work.saturating_add(((x1 - x0) as u64).saturating_mul((y1 - y0) as u64));
+                }
+            }
         }
         if shape.stroke.is_some() && shape.stroke_width > 0.0 {
             let sw = if shape.stroke_width.is_finite() {

@@ -7,6 +7,130 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: reserved names with compound extensions (2026-12-20, #754)
+- **Safe-name suggestions check the first-dot stem**: `CON.a.b`
+  now becomes `CON_.a.b`, matching the filename audit's reserved
+  device rule. Keep last-dot extension handling for truncation;
+  cover the mismatch with a named regression test.
+- **Truncation cannot expose a reserved first segment**: recheck
+  the trimmed result, protecting a newly exposed device name
+  within the byte and UTF-16 component budgets.
+- **Deterministic adversarial name-audit tests** cover device
+  spellings, Unicode and length boundaries, empty names and case
+  collisions. All 512 seeded inputs now pass audit, including
+  long extensions whose fallback stem must fit the component budget.
+### Terminal: document shipped shortcuts (2026-12-20, #776)
+- **Terminal README keybindings audited against code**: document
+  the default bindings and override format, including
+  fresh-shell reopen/duplicate behavior, active-tab find and
+  secondary-pane closing. State the Windows punctuation-event
+  limitation and the X11 bookmark-key layout verification gap.
+### Files: folder-compare renames + duplicate byte-confirmation (2026-12-21)
+- Folder compare now reports probable rename/move candidates:
+  one-sided files with equal size and SHA-256 pair up
+  deterministically (hashing one-sided files only when an
+  opposite one-sided file shares their size), ambiguous
+  buckets and case-only spellings are flagged, zero-byte and
+  rename-plus-edit pairs are never claimed, and hash mode
+  `Never` reports none. Sync planning is unchanged.
+- A scan failure (unreadable folder, vanished entry) now marks
+  the comparison truncated/partial instead of complete, so an
+  unseen subtree never reads as identical and mirror deletes
+  are refused from such a scan; `max_depth: 0` scans nothing
+  and reports truncation honestly.
+- The duplicate finder byte-compares full-hash groups before
+  reporting them (streaming, stability-checked), so different
+  content can never group even under a hash collision;
+  unreadable/changed members are skipped, not grouped.
+
+### Browser: URLPattern host canonicalization depth (#828)
+- Hostnames canonicalize the way URL parsing does, in both
+  patterns and concrete inputs: complete labels are
+  percent-decoded, Unicode-lowercased and punycode-encoded
+  (`münchen.de` = `xn--mnchen-3ya.de` = `m%C3%BCnchen.de`),
+  ideographic dots map to `.`, WHATWG IPv4 forms
+  canonicalize (`127.1`, `0x7f.1`, `2130706433` ->
+  `127.0.0.1`; a numeric-ending host that is not valid
+  IPv4 is rejected), and IPv6 literals canonicalize
+  (`[0:0::1]` -> `[::1]`, IPv4 tail to hex pieces).
+  Forbidden host code points in a hostname pattern are a
+  constructor error.
+- Per-component percent-encode sets now align between
+  literal patterns and concrete URLs: pathname keeps `|`,
+  search/hash keep `^|`, username/password fixed text
+  encodes the userinfo set (`a@b` -> `a%40b`).
+  Combining-mark (decomposed) group names parse as one
+  identifier.
+- Known gaps: IDNA is lowercase + dot mapping + punycode
+  only (no full UTS #46 mapping/validation); a non-ASCII
+  partial label glued to a group percent-encodes instead
+  of punycoding; pathname-only string pattern without a
+  base and IPv6 literals in constructor strings are still
+  accepted where the spec throws.
+### Mail: sync reconciliation depth (2026-12-21)
+- UIDVALIDITY change now strips stale sync labels from copies
+  filed into other local folders too (pending offline moves),
+  clears their old-epoch modseq, and re-matches them by
+  Message-ID under the new validity, so the move push proceeds
+  against the new UID instead of failing forever while the
+  import guard blocked the server copy. The folder modseq is
+  never carried across a validity epoch, and never regresses
+  within one validity.
+- Flag records are modseq-ordered everywhere (QRESYNC,
+  CHANGEDSINCE, header FETCH, IDLE events, conditional STORE
+  adoption): stale/duplicate/out-of-order records no longer
+  roll flags or the stored modseq backwards.
+- Duplicate local copies of one UID all reconcile on
+  expunge/VANISHED and flag refresh, instead of one copy
+  resurrecting deleted mail. IDLE flag/VANISHED events only
+  act on labels naming that folder under its synced validity,
+  never on a bare UID shared with another mailbox.
+- A previously synced mailbox missing from LIST is reported
+  (`SyncReport::vanished_folders`) with local mail and sync
+  state kept; duplicate LIST entries sync once; UID 0 in
+  SEARCH is ignored; UID reuse inside one validity is
+  detected by Message-ID on header-FETCH cycles and the old
+  copy replaced. Mock-server tests only; real-server interop
+  still owed (see `crates/crabby-mail/GAPS.md`).
+### Office: text/date formula corpus and fixes (2026-12-21)
+- Issue #848 corpus: 120+ pinned cases across
+  LEFT/RIGHT/MID/LEN/UPPER/LOWER/PROPER/TRIM/SUBSTITUTE/
+  REPLACE/REPT/FIND/SEARCH/VALUE/CHAR/CODE/UNICHAR/UNICODE,
+  DATEVALUE/TIMEVALUE/EDATE/EOMONTH/DATEDIF and TEXT format
+  codes, with exact error values and Unicode scalar
+  length/index semantics documented (LEN of an astral
+  character is 1, where Excel's UTF-16 count is 2).
+- Fixes the corpus exposed: REPLACE and UNICHAR/UNICODE
+  were missing; TRIM now collapses internal ASCII spaces
+  only; LEFT/RIGHT/MID/FIND/SEARCH negative or past-the-end
+  positions are #VALUE!; SEARCH wildcards match Unicode
+  case-insensitively with an iterative matcher (hostile
+  patterns cannot backtrack exponentially); SUBSTITUTE
+  refuses over-cap expansions before allocating; VALUE
+  reads currency/date/time text; DATEVALUE validates the
+  calendar (no silent normalisation), uses the 1930-2029
+  two-digit-year window and ignores a trailing time;
+  TIMEVALUE accepts fractional seconds and a leading date;
+  EDATE/EOMONTH before 1900 are #NUM! and Feb 1900 ends at
+  serial 60; TEXT gains weekday/month names, minute-before-
+  seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
+  trailing-comma scaling, conditional sections and General.
+### Notes: Markdown round-trip + hostile link/escaping (2026-12-21)
+- Canonical `blocks_to_markdown` serializer for the notes
+  Markdown subset: parse -> serialize -> parse is stable and
+  serialize is idempotent, pinned by a 40-case corpus plus a
+  seeded fragment corpus and a truncation sweep (issue #849).
+- Dangerous link/image schemes (`javascript:`, `data:`,
+  `vbscript:`, `file:`, entity/control-obfuscated spellings)
+  are neutralised to inert label text in inline, reference,
+  autolink, inline-image and standalone-image forms; raw HTML
+  stays literal. Reference links (`[a][ref]`, `[a][]`, `[a]`)
+  resolve against capped definition lines; code spans and
+  fences are run-length aware; escaped/nested link labels,
+  huge titles, deep nesting and table-escaped pipes are
+  bounded and round-trip. AI disclosure: LLM-only agent work
+  (Chief lane 5).
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
@@ -169,7 +293,156 @@ version (currently 0.2.0, pre-release; packaging prep on
   bounded scan, first occurrence fixes order, and prune
   canonicalizes installed ids. AI-assisted (Muse, chief
   lane 5). Real compositor/hardware proof still owed.
+### Explorer: session/tab restore + navigation history depth (2026-12-21)
+- One shared history model (core `history_navigate`/
+  `history_step`) for live tabs and restore: branch truncation
+  after Back, same-folder dedupe, 50-entry cap (the live
+  history previously grew unbounded), end-clamping steps.
+  Normalize remaps the cursor over collapsed duplicates and
+  dropped empty/oversized entries (previously the cursor could
+  land on the wrong folder) and trims a window around the
+  cursor.
+- Session format v2: locked tabs (refuse single/bulk close,
+  navigation away opens a new tab; duplicates do not inherit
+  the lock) and per-tab view state (sort spec, group-by,
+  collapsed groups, view mode, show-hidden, scroll offset,
+  selection) persist and restore. v1 files still parse; v1
+  readers ignore the new keys; newer versions parse
+  best-effort by known keys (`Session::declared_version`).
+- Hostile/corrupt recovery: BOM/CRLF files, truncated tail
+  (only the incomplete section lost), duplicate keys
+  last-wins, empty-path tabs dropped (duplicate tabs on one
+  folder kept), scattered pinned tabs stable-partitioned with
+  the active index remapped, title control/bidi stripping,
+  parse-time collection bounds, non-UTF8 preserved as
+  `.corrupt-backup`. Dead folders are pruned from restored
+  and reopened-closed-tab history with cursor remap instead
+  of substituting home or stranding the user.
+- Honest limits: no lock/unlock toggle in the tab UI yet
+  (locked state arrives via session restore; close refusal
+  explains itself in the status bar), sort/group remain
+  per-folder live (per-tab copies restore the arrangement),
+  multi-window session save is last-writer-wins, and
+  real-Windows restore proof is still owed. AI-assisted
+  (Muse, chief lane 1).
+### Browser: redirect chains, cookie jar, HTTP cache depth (2026-12-21)
+- Redirects: hop cap 5 -> 20 (fetch spec; SSO chains), method
+  rewriting per spec (303 non-HEAD -> GET, 301/302 only POST ->
+  GET so PUT/PATCH/DELETE keep method+body, 307/308 preserve),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards as network hops.
+- HTTP cache: cacheable statuses beyond 200 (203/204/300/301/
+  308/404/405/410/414/501; permanent redirects retained
+  heuristically, capped 24h), repeated Cache-Control/Vary lines
+  combined (a second `no-store` line now counts), quoted/
+  field-name directive forms, Age/Date corrected-age freshness,
+  invalid Expires already-expired, heuristic freshness capped
+  24h, fragment/default-port/host-case cache-key normalization,
+  304 merge strips hop-by-hop headers and honors no-store.
+  Fixed: authorized GETs were cached (store always passed
+  no-authorization) -- they are now neither served from nor
+  stored in cache. Unsafe-method invalidation now also covers
+  redirect responses and same-origin Location/Content-Location
+  (POST -> 303 -> /home refetches /home).
+- Cookies: replacement keeps creation order, insecure origins
+  cannot shadow/delete a Secure cookie under another path,
+  token-only cookie names, strict Max-Age grammar, trailing-dot
+  Domain, impossible Expires dates rejected (31 Feb) with
+  two-digit years in every HTTP-date shape, crafted profile
+  cookie files revalidated on load.
+- Honest limits: no multi-variant Vary keys, no stale-while-
+  revalidate/stale-if-error or fetch() cache modes, no
+  schemeful same-site or Lax POST grace, real-Windows network
+  proof still owed. AI-assisted (Muse, chief lane 2).
+### Calendar: recurrence/timezone hostile depth (2026-12-21)
+- `RECURRENCE-ID;RANGE=THISANDFUTURE` is implemented end to end
+  (previously imported as a single-occurrence override with a
+  warning, so later occurrences kept the old series fields): the
+  tail component replaces the named occurrence and every later
+  one, may carry its own RRULE, round-trips through ICS export
+  and the local store, and a cancelled tail cancels the rest of
+  the series. `THISANDPRIOR`/unknown RANGE values still warn and
+  import as single overrides. Store-level occurrence expansion
+  now suppresses master occurrences replaced by any override
+  component (single, cancelled, or future tail) even when no
+  synthetic EXDATE exists — separate CalDAV resources / iTIP
+  components no longer double-show — and suppressed occurrences
+  do not fire reminders. Detach/cancel/split refuse (fail
+  closed) on occurrences a future tail already covers.
+- Timezone fixes: `GMT`/`Etc/GMT` no longer alias
+  Europe/London (GMT never observes DST; summer times were an
+  hour off); the whole `Etc/GMT±n` family resolves as fixed
+  offsets with IANA's inverted sign, range-bounded. Windows
+  TZIDs (`Eastern Standard Time`, `GMT Standard Time`, ...)
+  resolve through the embedded DST table on ICS import and in
+  Microsoft Graph parsing instead of staying unresolved/floating.
+- Reference-checked hostile corpus (python-dateutil/zoneinfo):
+  Feb 29 / Jan 31 / BYYEARDAY ±366 / 5th-and-53rd weekday rules
+  skip never clamp, BYSETPOS past a short period, COUNT with
+  EXDATE/RDATE interplay, UNTIL inclusive to the second,
+  all-day UNTIL/EXDATE boundaries, and DST gap/overlap in
+  Lord Howe (30-minute), Chatham (+12:45), Sydney, Auckland,
+  and St John's. Invalid dates (Feb 30) are rejected, not
+  clamped. The corpus also caught and fixed: Chatham's
+  transition clock (02:45/03:45, not mainland 02:00/03:00) and
+  YEARLY `BYDAY`/`BYMONTHDAY` without `BYMONTH` expanding only
+  over DTSTART's month instead of the whole year (ordinal
+  `BYDAY=53MO` produced nothing after DTSTART). AI-assisted
+  (Muse, chief lane 3).
+### Backup: encrypted snapshot envelopes v2 (2026-12-21)
+- New `.crabenc` v2 envelope format (`crates/crabby-backup/src/envelope.rs`):
+  random per-envelope data key wrapped into a password slot
+  (PBKDF2-HMAC-SHA256 + HKDF) and an optional recovery-key slot
+  (256-bit key, checksummed base32, shown once, never stored;
+  fingerprint safe for a recovery kit). Payload stays chunked
+  ChaCha20-Poly1305 with the immutable core header as AAD.
+- Password rotation and recovery-slot add/replace/remove are
+  header rewrites (payload bytes verbatim, recovery slot preserved
+  byte-for-byte, wrong old credential leaves the file identical);
+  `reseal_envelope` rotates the data key itself after suspected
+  compromise. Authenticated metadata binds snapshot id, job id and
+  manifest SHA-256; sealed snapshot bundles cross-check the
+  manifest against that metadata before import.
+- Hostile coverage: tamper in every header/slot/chunk region, KDF
+  downgrade, truncation at every boundary, trailing data, chunk
+  reorder, cross-envelope splice (same password), recovery-slot
+  stripping, attacker slot replacement, wrong password/recovery
+  key, metadata canonical strictness, v1/v2 cross-refusal, and
+  real snapshot seal/open fidelity with verify-healthy import.
+- Honest limits: library API only (no GUI/CLI/agent wiring yet),
+  snapshot folders/chunk store stay plain, metadata is
+  authenticated but readable without a credential, PBKDF2 is not
+  memory-hard. v1 exports remain readable. AI-assisted (Muse,
+  chief lane 4).
 
+### Settings: display scaling + accessibility propagation depth (2026-12-21)
+- Display scale model completed: named presets 100/125/150/175/200%
+  (slider steps no longer carry a 0 sentinel), exact integer
+  edge-based logical/physical conversion (half away from zero;
+  adjacent windows share physical edges at fractional scales),
+  DPI per preset, hostile stored percents clamped for geometry
+  while validation still reports them, 175% recommendation tier.
+- Mixed-DPI window placement: monitor ownership by largest
+  overlap (primary tie-break, nearest-centre rescue for stranded
+  windows), move-between-monitors preserving logical size and
+  relative position, clamp-inside with title-bar pinning for
+  oversized windows, physical/logical rect conversion and
+  scale-change suggested rects. Display config parse hardened:
+  duplicate keys first-wins, BOM, canonical monitor ids, monitor
+  cap, position clamp + validation bound, NaN gamma refused.
+- Accessibility: high-contrast palettes now replace every theme
+  token (pressed/accent states, focus ring, divider, disabled
+  text, shadow previously leaked from the base theme); reduced
+  transparency opaque-ifies pressed/divider; host-side flips
+  (OS high contrast / reduce motion / text scale) propagate via
+  a resolved-settings diff instead of reporting "no change";
+  high contrast forces an always-visible >=2px focus ring;
+  host text-scale 0 means "no report"; follow-system config is
+  line-order independent. AI-assisted (Muse, chief lane 5).
+  Honest limits: model-level only — real Windows per-monitor-v2
+  and Wayland fractional-scale hardware proof still owed.
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both

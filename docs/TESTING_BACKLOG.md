@@ -29,6 +29,16 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+
+## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
+- [ ] Real-host proof: rename detection and unreadable-folder
+      partial-scan refusal on Windows/macOS (case-insensitive
+      volumes, ACL-denied folders), sparse-file duplicate scan
+      on NTFS/APFS, and large-tree rename-candidate hashing
+      cost on real hardware. Offline chief2341 tests cover the
+      model; permission fixtures self-skip under privileged
+      runners.
+
 ## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
 
 - [ ] Explorer search query/ranking/freshness depth (negation of
@@ -124,6 +134,21 @@ app, the testing still owed before the app can be called done.
       trash payload-size entry bound on a 100k-entry tree
       (latency + memory), prune revalidation against a trash
       mutated between plan and apply
+
+## Explorer session/tab restore + history (2026-12-21, chief lane1)
+- [ ] Real-Windows proof: session v2 restore (locked tabs,
+      per-tab scroll/selection/sort/group) after clean exit and
+      after kill, dead-folder history pruning with mapped/
+      unmapped drives, Notepad BOM/CRLF hand-edited session,
+      non-UTF8 session preserved as .corrupt-backup (unit
+      evidence only so far)
+- [ ] Live-UI proof: locked tab close refusal status and
+      navigate-away-opens-new-tab, restored scroll position
+      clamping in a huge folder, Light/Dark/Glass tab strip
+      with pinned+locked tabs (no lock toggle UI yet — locked
+      state currently arrives via session restore only)
+- [ ] Multi-window proof: two Explorer windows saving sessions
+      concurrently (atomic rename, last writer wins by design)
 
 ## Explorer operation journal/recovery (2026-12-19, chief lane next12)
 - [ ] Real-crash proof: kill/power-loss mid batch-rename and

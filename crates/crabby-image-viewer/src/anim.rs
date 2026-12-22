@@ -176,6 +176,10 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     };
     let mut frames = 0usize;
     let mut trailer = false;
+    // Duplicate NETSCAPE2.0 loop blocks / GCEs are ambiguous
+    // (decoder resolves last-wins); refuse the animation.
+    let mut seen_netscape = false;
+    let mut gce_pending = false;
     while pos < data.len() {
         match data[pos] {
             0x3B => {
@@ -189,9 +193,26 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 break;
             }
             0x21 => {
+                let label = *data.get(pos + 1)?;
+                if label == 0xFF
+                    && data.get(pos + 2) == Some(&11)
+                    && data.get(pos + 3..pos + 14) == Some(b"NETSCAPE2.0".as_slice())
+                {
+                    if seen_netscape {
+                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    }
+                    seen_netscape = true;
+                }
+                if label == 0xF9 {
+                    if gce_pending {
+                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    }
+                    gce_pending = true;
+                }
                 pos = sub_blocks(pos + 2)?;
             }
             0x2C => {
+                gce_pending = false;
                 frames += 1;
                 if frames > MAX_ANIM_FRAMES {
                     return Some((frames, w, h));
@@ -475,6 +496,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     let mut seen_fdat = false;
     let mut idat_ended = false;
     let mut default_is_first_frame = false;
+    // Excluded default image data, validated after the walk:
+    // garbage IDAT played as a valid animation.
+    let mut default_data: Vec<u8> = Vec::new();
     let mut seen_iend = false;
     let mut seen_plte = false;
     let mut prev_kind: [u8; 4] = [0; 4];
@@ -617,9 +641,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 seen_idat = true;
                 if default_is_first_frame && specs.len() == 1 {
                     specs[0].data.extend_from_slice(chunk);
+                } else {
+                    default_data.extend_from_slice(chunk);
                 }
-                // Otherwise this is a default image that is not
-                // part of the animation: skip its data.
             }
             b"fdAT" => {
                 if !seen_actl || len < 4 || !fdat_open {
@@ -676,8 +700,26 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     if canvas_pixels.checked_mul(specs.len() as u64)? > APNG_MAX_COMPOSITED_PIXELS {
         return None;
     }
-    if specs.iter().any(|f| f.data.is_empty()) {
+    if specs.iter().any(|f| f.data.is_empty()) || !seen_idat {
         return None;
+    }
+    if !default_is_first_frame {
+        // The excluded default image must still be a
+        // decodable still at canvas size.
+        let spec = ApngFrameSpec {
+            width: canvas.0,
+            height: canvas.1,
+            x: 0,
+            y: 0,
+            delay_ms: 0,
+            dispose: 0,
+            blend: 0,
+            data: default_data,
+        };
+        let img = decode_apng_frame(ihdr, &header_chunks, &spec)?;
+        if img.width != canvas.0 || img.height != canvas.1 {
+            return None;
+        }
     }
     // Header chunks are copied into every rebuilt frame
     // PNG and re-parsed/CRC-checked there: 1 MiB of header

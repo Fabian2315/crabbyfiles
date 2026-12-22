@@ -198,8 +198,8 @@ pub fn unsafe_entry_name(name: &str) -> bool {
         c.is_control()
             || matches!(c,
                 '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
                 | '\u{feff}')
     }) {
         return true;
@@ -244,6 +244,17 @@ pub fn unsafe_entry_name(name: &str) -> bool {
 /// Windows-hostile), not silently folded here. The root
 /// spellings (`.`, `./`) key to the empty string.
 pub(crate) fn destination_key(name: &str) -> String {
+    // Fast path: no spelling noise to remove.
+    let trimmed = name.trim_end_matches('/');
+    if !trimmed.contains('\\')
+        && !trimmed.contains("//")
+        && !trimmed.contains("/./")
+        && !trimmed.starts_with("./")
+        && !trimmed.ends_with("/.")
+        && trimmed != "."
+    {
+        return trimmed.to_string();
+    }
     name.split(['/', '\\'])
         .filter(|c| !c.is_empty() && *c != ".")
         .collect::<Vec<_>>()
@@ -447,6 +458,112 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{0179}' | '\u{017a}' => ('z', '\u{0301}'),
         '\u{017b}' | '\u{017c}' => ('z', '\u{0307}'),
         '\u{017d}' | '\u{017e}' => ('z', '\u{030c}'),
+        // Latin Extended-B / Additional and Greek Extended
+        // precomposed letters APFS also unifies.
+        '\u{01a0}' | '\u{01a1}' => ('o', '\u{031b}'),
+        '\u{01af}' | '\u{01b0}' => ('u', '\u{031b}'),
+        '\u{01cd}' | '\u{01ce}' => ('a', '\u{030c}'),
+        '\u{01cf}' | '\u{01d0}' => ('i', '\u{030c}'),
+        '\u{01d1}' | '\u{01d2}' => ('o', '\u{030c}'),
+        '\u{01d3}' | '\u{01d4}' => ('u', '\u{030c}'),
+        '\u{0200}' | '\u{0201}' => ('a', '\u{030f}'),
+        '\u{0202}' | '\u{0203}' => ('a', '\u{0311}'),
+        '\u{0204}' | '\u{0205}' => ('e', '\u{030f}'),
+        '\u{0206}' | '\u{0207}' => ('e', '\u{0311}'),
+        '\u{0208}' | '\u{0209}' => ('i', '\u{030f}'),
+        '\u{020a}' | '\u{020b}' => ('i', '\u{0311}'),
+        '\u{020c}' | '\u{020d}' => ('o', '\u{030f}'),
+        '\u{020e}' | '\u{020f}' => ('o', '\u{0311}'),
+        '\u{0210}' | '\u{0211}' => ('r', '\u{030f}'),
+        '\u{0212}' | '\u{0213}' => ('r', '\u{0311}'),
+        '\u{0214}' | '\u{0215}' => ('u', '\u{030f}'),
+        '\u{0216}' | '\u{0217}' => ('u', '\u{0311}'),
+        '\u{0218}' | '\u{0219}' => ('s', '\u{0326}'),
+        '\u{021a}' | '\u{021b}' => ('t', '\u{0326}'),
+        '\u{021e}' | '\u{021f}' => ('h', '\u{030c}'),
+        '\u{0226}' | '\u{0227}' => ('a', '\u{0307}'),
+        '\u{0228}' | '\u{0229}' => ('e', '\u{0327}'),
+        '\u{022e}' | '\u{022f}' => ('o', '\u{0307}'),
+        '\u{0232}' | '\u{0233}' => ('y', '\u{0304}'),
+        '\u{1e00}' | '\u{1e01}' => ('a', '\u{0325}'),
+        '\u{1e02}' | '\u{1e03}' => ('b', '\u{0307}'),
+        '\u{1e04}' | '\u{1e05}' => ('b', '\u{0323}'),
+        '\u{1e06}' | '\u{1e07}' => ('b', '\u{0331}'),
+        '\u{1e08}' | '\u{1e09}' => ('c', '\u{0327}'),
+        '\u{1e0a}' | '\u{1e0b}' => ('d', '\u{0307}'),
+        '\u{1e0c}' | '\u{1e0d}' => ('d', '\u{0323}'),
+        '\u{1e0e}' | '\u{1e0f}' => ('d', '\u{0331}'),
+        '\u{1e10}' | '\u{1e11}' => ('d', '\u{0327}'),
+        '\u{1e12}' | '\u{1e13}' => ('d', '\u{032d}'),
+        '\u{1e14}' | '\u{1e15}' => ('e', '\u{0304}'),
+        '\u{1e16}' | '\u{1e17}' => ('e', '\u{0300}'),
+        '\u{1e18}' | '\u{1e19}' => ('e', '\u{032d}'),
+        '\u{1e1a}' | '\u{1e1b}' => ('e', '\u{0330}'),
+        '\u{1e1c}' | '\u{1e1d}' => ('e', '\u{0327}'),
+        '\u{1e1e}' | '\u{1e1f}' => ('f', '\u{0307}'),
+        '\u{1e20}' | '\u{1e21}' => ('g', '\u{0304}'),
+        '\u{1e22}' | '\u{1e23}' => ('h', '\u{0307}'),
+        '\u{1e24}' | '\u{1e25}' => ('h', '\u{0323}'),
+        '\u{1e26}' | '\u{1e27}' => ('h', '\u{0308}'),
+        '\u{1e28}' | '\u{1e29}' => ('h', '\u{0327}'),
+        '\u{1e2a}' | '\u{1e2b}' => ('h', '\u{032e}'),
+        '\u{1e2c}' | '\u{1e2d}' => ('i', '\u{0330}'),
+        '\u{1e2e}' | '\u{1e2f}' => ('i', '\u{0308}'),
+        '\u{1e30}' | '\u{1e31}' => ('k', '\u{0301}'),
+        '\u{1e32}' | '\u{1e33}' => ('k', '\u{0323}'),
+        '\u{1e34}' | '\u{1e35}' => ('k', '\u{0331}'),
+        '\u{1e36}' | '\u{1e37}' => ('l', '\u{0323}'),
+        '\u{1e38}' | '\u{1e39}' => ('l', '\u{0304}'),
+        '\u{1e3a}' | '\u{1e3b}' => ('l', '\u{0331}'),
+        '\u{1e3c}' | '\u{1e3d}' => ('l', '\u{032d}'),
+        '\u{1e3e}' | '\u{1e3f}' => ('m', '\u{0301}'),
+        '\u{1e40}' | '\u{1e41}' => ('m', '\u{0307}'),
+        '\u{1e42}' | '\u{1e43}' => ('m', '\u{0323}'),
+        '\u{1e44}' | '\u{1e45}' => ('n', '\u{0307}'),
+        '\u{1e46}' | '\u{1e47}' => ('n', '\u{0323}'),
+        '\u{1e48}' | '\u{1e49}' => ('n', '\u{0331}'),
+        '\u{1e4a}' | '\u{1e4b}' => ('n', '\u{032d}'),
+        '\u{1e4c}' | '\u{1e4d}' => ('o', '\u{0303}'),
+        '\u{1e4e}' | '\u{1e4f}' => ('o', '\u{0308}'),
+        '\u{1e50}' | '\u{1e51}' => ('o', '\u{0304}'),
+        '\u{1e52}' | '\u{1e53}' => ('o', '\u{0300}'),
+        '\u{1e54}' | '\u{1e55}' => ('p', '\u{0301}'),
+        '\u{1e56}' | '\u{1e57}' => ('p', '\u{0307}'),
+        '\u{1e58}' | '\u{1e59}' => ('r', '\u{0307}'),
+        '\u{1e5a}' | '\u{1e5b}' => ('r', '\u{0323}'),
+        '\u{1e5c}' | '\u{1e5d}' => ('r', '\u{0304}'),
+        '\u{1e5e}' | '\u{1e5f}' => ('r', '\u{0331}'),
+        '\u{1e60}' | '\u{1e61}' => ('s', '\u{0307}'),
+        '\u{1e62}' | '\u{1e63}' => ('s', '\u{0323}'),
+        '\u{1e64}' | '\u{1e65}' => ('s', '\u{0301}'),
+        '\u{1e66}' | '\u{1e67}' => ('s', '\u{030c}'),
+        '\u{1e68}' | '\u{1e69}' => ('s', '\u{0323}'),
+        '\u{1e6a}' | '\u{1e6b}' => ('t', '\u{0307}'),
+        '\u{1e6c}' | '\u{1e6d}' => ('t', '\u{0323}'),
+        '\u{1e6e}' | '\u{1e6f}' => ('t', '\u{0331}'),
+        '\u{1e70}' | '\u{1e71}' => ('t', '\u{032d}'),
+        '\u{1e72}' | '\u{1e73}' => ('u', '\u{0324}'),
+        '\u{1e74}' | '\u{1e75}' => ('u', '\u{0330}'),
+        '\u{1e76}' | '\u{1e77}' => ('u', '\u{032d}'),
+        '\u{1e78}' | '\u{1e79}' => ('u', '\u{0303}'),
+        '\u{1e7a}' | '\u{1e7b}' => ('u', '\u{0304}'),
+        '\u{1e7c}' | '\u{1e7d}' => ('v', '\u{0303}'),
+        '\u{1e7e}' | '\u{1e7f}' => ('v', '\u{0323}'),
+        '\u{1e80}' | '\u{1e81}' => ('w', '\u{0300}'),
+        '\u{1e82}' | '\u{1e83}' => ('w', '\u{0301}'),
+        '\u{1e84}' | '\u{1e85}' => ('w', '\u{0308}'),
+        '\u{1e86}' | '\u{1e87}' => ('w', '\u{0307}'),
+        '\u{1e88}' | '\u{1e89}' => ('w', '\u{0323}'),
+        '\u{1e8a}' | '\u{1e8b}' => ('x', '\u{0307}'),
+        '\u{1e8c}' | '\u{1e8d}' => ('x', '\u{0308}'),
+        '\u{1e8e}' | '\u{1e8f}' => ('y', '\u{0307}'),
+        '\u{1e90}' | '\u{1e91}' => ('z', '\u{0302}'),
+        '\u{1e92}' | '\u{1e93}' => ('z', '\u{0323}'),
+        '\u{1e94}' | '\u{1e95}' => ('z', '\u{0331}'),
+        '\u{1e96}' => ('h', '\u{0331}'),
+        '\u{1e97}' => ('t', '\u{0308}'),
+        '\u{1e98}' => ('w', '\u{030a}'),
+        '\u{1e99}' => ('y', '\u{030a}'),
         _ => {
             out.push(c);
             return;
@@ -468,6 +585,26 @@ fn decompose_latin(c: char, out: &mut String) {
 /// uses this one key instead of each surface inventing a
 /// weaker fold the others do not share.
 pub(crate) fn destination_fold(name: &str) -> String {
+    // Whole-name ASCII fast path: no component needs
+    // trailing dot/space stripping or dropping, so the
+    // fold is one lowercase pass. Per-component work on
+    // a 2000-component name, repeated across surfaces,
+    // was the deep-name quadratic.
+    if name.is_ascii() {
+        let trimmed = name.trim_end_matches('/');
+        if !trimmed.contains('\\')
+            && !trimmed.contains("//")
+            && !trimmed.contains("/.")
+            && !trimmed.contains("./")
+            && !trimmed.contains(". /")
+            && !trimmed.contains(" /")
+            && !trimmed.starts_with('.')
+            && !trimmed.starts_with(' ')
+            && !trimmed.ends_with(['.', ' '])
+        {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
     let mut out = String::new();
     for comp in name.split(['/', '\\']) {
         let comp = comp.trim_end_matches(['.', ' ']);
@@ -551,7 +688,10 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
     let dir = comps(dir_name);
     let entry = comps(name);
     if dir.is_empty() {
-        return (!entry.is_empty()).then(|| entry.join("/"));
+        // The payload-root placeholder (`./`) owns no
+        // subtree: deleting/renaming it must not delete or
+        // re-root every entry in the archive.
+        return None;
     }
     if entry.len() <= dir.len() {
         return None;
@@ -577,9 +717,13 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
 
 pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut h = ListingHealth::default();
-    let mut exact: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut exact: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut folded_seen: HashSet<(String, String)> = HashSet::new();
+    let mut folded_seen: HashSet<&str> = HashSet::new();
+    // Per-name verdict cache: repeating a 4 KB deep name
+    // must not re-fold/re-classify it per entry.
+    let mut verdicts: std::collections::HashMap<&str, (bool, bool, bool, bool)> =
+        std::collections::HashMap::new();
     let mut known_unpacked: u64 = 0;
     for e in entries {
         let key = e.name.trim_end_matches('/');
@@ -592,21 +736,41 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         // duplicates. HashSet membership, not a linear scan
         // of the group: an archive of case-variants of one
         // name (a/A combos) must not make analysis quadratic.
-        let canonical = destination_key(&e.name);
-        let fold = destination_fold(&e.name);
-        if folded_seen.insert((fold.clone(), key.to_string())) {
+        if folded_seen.insert(key) {
+            let fold = destination_fold(&e.name);
             folded.entry(fold).or_default().push(key.to_string());
         }
+        let (canonical_empty, unsafe_name, windows_hostile, nested) =
+            *verdicts.entry(e.name.as_str()).or_insert_with(|| {
+                let canonical = destination_key(&e.name);
+                (
+                    canonical.is_empty(),
+                    e.name.contains('\\') || unsafe_entry_name(&e.name),
+                    windows_hostile_name(&canonical),
+                    looks_like_nested_archive(&canonical),
+                )
+            });
         // A root directory entry (`./`, the payload root in
         // real RPM/DEB packages) is benign; a file keying to
         // the root is not a name at all.
-        let root_dir = e.is_dir && canonical.is_empty();
-        if !root_dir && (canonical.is_empty() || unsafe_entry_name(&e.name)) {
+        let root_dir = e.is_dir && canonical_empty;
+        // A file named like a folder (`a.txt/.`, `a.txt/`)
+        // is refused by create preflight; health must not
+        // call it clean either.
+        let folder_shaped_file = !e.is_dir
+            && (e.name.ends_with(['/', '\\'])
+                || e.name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|last| last == "."));
+        if folder_shaped_file {
             h.unsafe_names.push(e.name.clone());
-        } else if !root_dir && windows_hostile_name(&canonical) {
+        } else if !root_dir && (canonical_empty || unsafe_name) {
+            h.unsafe_names.push(e.name.clone());
+        } else if !root_dir && windows_hostile {
             h.windows_hostile.push(e.name.clone());
         }
-        if !e.is_dir && looks_like_nested_archive(&e.name) {
+        if !e.is_dir && nested {
             h.nested_archives.push(e.name.clone());
         }
         if !e.is_dir && ratio_budget_refuses(e.size, e.packed_size) {
@@ -632,7 +796,7 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         }
         if e.is_dir {
             h.directories += 1;
-            if e.size > 0 {
+            if e.dir_carries_payload() {
                 h.dirs_with_data.push(e.name.clone());
             }
             continue;
@@ -669,6 +833,7 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         .filter(|(_, n)| *n > 1)
         .map(|(name, _)| name.to_string())
         .collect();
+    h.duplicate_names.sort();
     h.case_collisions = folded.into_values().filter(|g| g.len() > 1).collect();
     // File-is-parent on the destination fold, so `Docs` file
     // + `docs/a.txt` (one destination tree on Windows/macOS)
@@ -677,14 +842,19 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         let file_folds: HashSet<String> = entries
             .iter()
             .filter(|e| !e.is_dir)
-            .map(|e| destination_fold(&e.name))
+            .map(|e| e.name.as_str())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(destination_fold)
             .collect();
         let mut reported: HashSet<String> = HashSet::new();
         for e in entries {
             // Over-long names are already unsafe-flagged;
             // hashing every ancestor prefix was quadratic.
-            if e.name.len() > 4096 {
-                continue;
+            if e.name.len() > 4096
+                || e.name.bytes().filter(|&b| b == b'/' || b == b'\\').count() > 64
+            {
+                continue; // depth alone is already unsafe
             }
             let fold = destination_fold(&e.name);
             let mut ancestor = fold.as_str();
@@ -877,7 +1047,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
             // Windows also strips trailing dots/spaces before the
             // reserved-name check ("CON .txt", "CON. ").
             let stem = stem.trim_end_matches(['.', ' ']);
-            RESERVED.contains(&stem.to_ascii_uppercase().as_str())
+            (stem.len() <= 8 && RESERVED.contains(&stem.to_ascii_uppercase().as_str()))
                 || comp.len() > 255
                 || comp.ends_with('.')
                 || comp.ends_with(' ')
@@ -990,6 +1160,9 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         // Folded ancestors: `Docs` file + `docs/child` is
         // file-is-parent on case-insensitive filesystems,
         // and NFC/NFD spellings are one tree on APFS.
+        if key.matches('/').count() > 64 {
+            continue; // depth alone is already a problem
+        }
         let mut ancestor = key.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
             if file_set.contains(parent) && reported_parents.insert(parent.to_string()) {

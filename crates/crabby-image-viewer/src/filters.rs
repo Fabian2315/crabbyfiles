@@ -625,8 +625,14 @@ pub fn render_export_with_quality(
     } else {
         filtered
     };
-    let (w, h) = (resized.width, resized.height);
-    (format.encode_with_quality(&resized, jpeg_quality), w, h)
+    let bytes = format.encode_with_quality(&resized, jpeg_quality);
+    // An encoder refusal (e.g. JPEG width > 65535) yields
+    // empty bytes; reporting the real dims beside them let
+    // callers false-report a successful export.
+    if bytes.is_empty() {
+        return (bytes, 0, 0);
+    }
+    (bytes, resized.width, resized.height)
 }
 
 #[cfg(test)]

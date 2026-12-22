@@ -57,7 +57,9 @@ pub use links::{
     rewrite_inbound_links, rewrite_link_target, Backlink, RelatedNote, RenameReport, RenameSkip,
     Resolution, ResolvedLink, RestoreReport, WikiLink,
 };
-pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
+pub use markdown::{
+    blocks_to_markdown, is_safe_link_target, parse_inline, parse_markdown, Align, Block, Span,
+};
 pub use model::{
     demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
     NoteTemplate, Notebook, Reminder, ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff,

@@ -354,6 +354,9 @@ impl Kwic {
 /// capped at `limit` lines. Matching is whole-token and
 /// case-folded; stopwords are never filtered here.
 pub fn kwic(text: &str, query: &str, context_words: usize, limit: usize) -> Vec<Kwic> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let context_words = context_words.min(MAX_KWIC_CONTEXT);
     let query_tokens = tokenize(query, true);
     let needle: Vec<String> = query_tokens.tokens.iter().map(|t| t.word.clone()).collect();
@@ -711,5 +714,11 @@ mod tests {
         // Unicode case folding: Éclair tokenised lowercase, query upper.
         assert_eq!(dispersion("Éclair éclair", "ÉCLAIR", 2), vec![1, 1]);
         assert!(!collocates("Éclair sweet éclair sweet", "ÉCLAIR", 2, 10).is_empty());
+    }
+    #[test]
+    fn proof8_kwic_zero_limit_returns_none() {
+        // Limit check ran after the push: limit 0 returned 1.
+        assert!(kwic("the cat sat", "cat", 2, 0).is_empty());
+        assert_eq!(kwic("the cat sat", "cat", 2, 1).len(), 1);
     }
 }

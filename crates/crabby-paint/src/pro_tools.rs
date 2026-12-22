@@ -66,6 +66,14 @@ pub const MAX_PATH_OUTPUT: usize = 200_000;
 pub const MAX_PATH_GLYPHS: usize = 10_000;
 /// Most frames one animation will hold.
 pub const MAX_ANIM_FRAMES: usize = 512;
+/// Most frame-pixels (frames x pixels per frame) one
+/// animation may retain. Capping frames (512) and frame
+/// size (16.7M px) separately still allowed 34 GiB of
+/// retained canvases via `duplicate_frame` alone; this
+/// aggregate cap (128 MiB of pixels) is the binding one
+/// for large frames, while small frames still reach the
+/// 512-frame cap.
+pub const MAX_ANIM_TOTAL_PIXELS: u64 = 33_554_432;
 /// Per-frame duration bounds in milliseconds.
 pub const MIN_FRAME_MS: u32 = 1;
 pub const MAX_FRAME_MS: u32 = 60_000;
@@ -429,8 +437,23 @@ pub fn simplify_path(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
     keep[0] = true;
     keep[pts.len() - 1] = true;
     let mut stack = vec![(0usize, pts.len() - 1)];
+    // RDP is quadratic in the worst case (a 100k zigzag at
+    // epsilon 0 splits next to an endpoint repeatedly:
+    // ~5B distance evals). Charge evals; when the budget
+    // runs out, keep every point in the unsplit segment
+    // instead of hanging or falsely simplifying it away
+    // (proof round 8).
+    let mut evals = 0u64;
+    const MAX_SIMPLIFY_EVALS: u64 = 33_554_432;
     while let Some((lo, hi)) = stack.pop() {
         if hi <= lo + 1 {
+            continue;
+        }
+        evals = evals.saturating_add((hi - lo - 1) as u64);
+        if evals > MAX_SIMPLIFY_EVALS {
+            for k in &mut keep[lo..=hi] {
+                *k = true;
+            }
             continue;
         }
         let (mut worst, mut worst_d) = (lo, -1f32);
@@ -1297,11 +1320,21 @@ impl Animation {
             && consistent(&frame.canvas)
     }
 
+    /// True when one more frame stays within the aggregate
+    /// retained-pixel budget.
+    fn has_room_for_frame(&self) -> bool {
+        let frame_pixels = self.width as u64 * self.height as u64;
+        (self.frames.len() as u64 + 1).saturating_mul(frame_pixels) <= MAX_ANIM_TOTAL_PIXELS
+    }
+
     /// Append a frame; false when full, mis-sized or
     /// inconsistent. Duration is clamped on the way in.
     pub fn add_frame(&mut self, canvas: Canvas, duration_ms: u32) -> bool {
         let frame = AnimFrame::new(canvas, duration_ms);
-        if self.frames.len() >= MAX_ANIM_FRAMES || !self.frame_fits(&frame) {
+        if self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         self.frames.push(frame);
@@ -1313,6 +1346,7 @@ impl Animation {
         if index > self.frames.len()
             || self.frames.len() >= MAX_ANIM_FRAMES
             || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
         {
             return false;
         }
@@ -1331,7 +1365,10 @@ impl Animation {
     /// Duplicate a frame in place (inserted right after it),
     /// the standard "hold this pose" edit.
     pub fn duplicate_frame(&mut self, index: usize) -> bool {
-        if index >= self.frames.len() || self.frames.len() >= MAX_ANIM_FRAMES {
+        if index >= self.frames.len()
+            || self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         let copy = self.frames[index].clone();

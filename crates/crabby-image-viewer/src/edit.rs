@@ -648,8 +648,11 @@ impl EditHistory {
         if next == self.current && filter == self.current_filter {
             return false;
         }
-        self.past
-            .push((label.into(), self.current, self.current_filter));
+        self.past.push((
+            label.into().chars().take(256).collect(),
+            self.current,
+            self.current_filter,
+        ));
         // Cap history so a long session cannot grow unbounded.
         if self.past.len() > 100 {
             self.past.remove(0);
@@ -705,8 +708,11 @@ impl EditHistory {
         if self.current == start.clamped() {
             return false;
         }
-        self.past
-            .push((label.into(), start.clamped(), self.current_filter));
+        self.past.push((
+            label.into().chars().take(256).collect(),
+            start.clamped(),
+            self.current_filter,
+        ));
         if self.past.len() > 100 {
             self.past.remove(0);
         }
@@ -943,7 +949,9 @@ impl Histogram {
         // Forged bins (public fields) could sum past
         // `total` and report >100% clipped.
         let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
-        let total = self.total.max(bin_total);
+        // Forged total past the bin sum reported ~0% clipped
+        // for an all-black histogram; bins are the truth.
+        let total = bin_total;
         if total == 0 {
             return (0.0, 0.0);
         }
@@ -958,7 +966,7 @@ impl Histogram {
     /// Luma value at a percentile (0..=1), for auto-enhance.
     pub fn luma_percentile(&self, p: f32) -> u8 {
         let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
-        let total = self.total.max(bin_total);
+        let total = bin_total;
         if total == 0 || !p.is_finite() {
             return 0;
         }
@@ -1036,7 +1044,7 @@ impl Histogram {
             // Denominator at least the bin sum, so forged
             // bins cannot report a mean past 255.
             let bin_total: u64 = bins.iter().map(|&n| n as u64).sum();
-            let total = self.total.max(bin_total).max(1) as f64;
+            let total = bin_total.max(1) as f64;
             (bins
                 .iter()
                 .enumerate()
@@ -1051,6 +1059,14 @@ impl Histogram {
 /// saturation suggestion. Returns neutral adjustments for empty or
 /// already well-exposed images rather than inventing a change.
 pub fn auto_enhance(img: &Image) -> Adjustments {
+    // A dims/pixels mismatch invented adjustments where
+    // analyze() reports "empty".
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Adjustments::default();
+    }
     let hist = Histogram::compute(img);
     if hist.total == 0 {
         return Adjustments::default();

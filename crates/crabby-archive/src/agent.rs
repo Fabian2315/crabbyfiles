@@ -258,11 +258,15 @@ impl AgentApi {
         let prepared = crate::PreparedQuery::new(query);
         let mut entries = Vec::new();
         let mut total_matched = 0usize;
-        for entry in &self.doc.entries {
+        for (pos, entry) in self.doc.entries.iter().enumerate() {
             if prepared.matches(entry) {
                 total_matched += 1;
                 if entries.len() < MAX_AGENT_LIST_ENTRIES {
-                    entries.push(entry.clone());
+                    // Re-stamp: index is doc position, never
+                    // a forged/stale public field.
+                    let mut entry = entry.clone();
+                    entry.index = pos;
+                    entries.push(entry);
                 }
             }
         }
@@ -311,6 +315,16 @@ impl AgentApi {
 
     /// Read one entry's contents (capped, audited).
     pub fn read_entry(&mut self, index: usize, now: i64) -> Result<Vec<u8>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "read_entry",
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_read_content {
             self.log(
                 now,
@@ -398,6 +412,16 @@ impl AgentApi {
         max_bytes: usize,
         now: i64,
     ) -> Result<EntryPreview, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "preview",
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_read_content {
             self.log(
                 now,
@@ -489,6 +513,13 @@ impl AgentApi {
             "allowed inside allowed_root".to_string()
         };
         let control_allowed = self.permissions.can_control && self.allowed_root.is_some();
+        // Encrypted empty directories carry no data and do
+        // not block convert (model rule).
+        let convert_blocked = self.doc.entries.iter().any(|e| {
+            !e.is_dir
+                && (e.encryption.is_encrypted()
+                    || matches!(e.encryption, crate::Encryption::Unknown(_)))
+        });
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -535,9 +566,11 @@ impl AgentApi {
             mk(
                 "read_entry",
                 "Read entry contents (capped, audited)",
-                self.permissions.can_read_content,
+                self.permissions.can_read && self.permissions.can_read_content,
                 false,
-                if self.permissions.can_read_content {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if self.permissions.can_read_content {
                     "allowed, audited".into()
                 } else {
                     "permission denied: needs can_read_content".into()
@@ -546,9 +579,11 @@ impl AgentApi {
             mk(
                 "preview",
                 "Preview entry contents (bounded head, audited)",
-                self.permissions.can_read_content,
+                self.permissions.can_read && self.permissions.can_read_content,
                 false,
-                if self.permissions.can_read_content {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if self.permissions.can_read_content {
                     "allowed, audited".into()
                 } else {
                     "permission denied: needs can_read_content".into()
@@ -593,11 +628,9 @@ impl AgentApi {
                 // (it holds no password and must not strip
                 // protection), so the catalog must not call
                 // convert allowed on an encrypted archive.
-                control_allowed
-                    && !self.doc.has_encrypted()
-                    && !self.doc.has_unknown_encryption(),
+                control_allowed && !convert_blocked,
                 self.permissions.require_confirmation,
-                if self.doc.has_encrypted() || self.doc.has_unknown_encryption() {
+                if convert_blocked {
                     "permission denied: encrypted or unknown-encryption entries refuse agent convert (never strips encryption)"
                         .to_string()
                 } else {
@@ -1142,7 +1175,7 @@ impl AgentApi {
                 .doc
                 .entries
                 .get(*idx)
-                .map(|e| (e.name.clone(), e.encryption.is_encrypted()))
+                .map(|e| (e.name.clone(), e.encryption.is_encrypted() && !e.is_dir))
             {
                 let rel = PathBuf::from(entry_name.replace('\\', "/"));
                 if let Some(name) = sensitive_component(&rel) {
@@ -1256,9 +1289,9 @@ impl AgentApi {
                         // `Docs/` both own `docs/a.txt`), so
                         // the kept-entry refusals judge the
                         // same set.
-                        for other in &self.doc.entries {
+                        for (other_pos, other) in self.doc.entries.iter().enumerate() {
                             if crate::analysis::subtree_suffix(&entry.name, &other.name).is_some() {
-                                deleted.insert(other.index);
+                                deleted.insert(other_pos);
                             }
                         }
                     }
@@ -1271,18 +1304,22 @@ impl AgentApi {
             .doc
             .entries
             .iter()
-            .filter(|e| !deleted.contains(&e.index))
-            .map(|e| {
+            .enumerate()
+            .filter(|(pos, _)| !deleted.contains(pos))
+            .map(|(pos, e)| {
                 (
-                    e.index,
+                    pos,
                     e.name.clone(),
-                    e.encryption.is_encrypted(),
-                    matches!(e.encryption, crate::Encryption::Unknown(_)),
+                    e.encryption.is_encrypted() && !e.is_dir,
+                    matches!(e.encryption, crate::Encryption::Unknown(_)) && !e.is_dir,
                 )
             })
             .collect();
         for (entry_index, entry_name, entry_encrypted, entry_unknown) in &kept {
-            if *entry_unknown {
+            let replaced_early = ops
+                .iter()
+                .any(|op| matches!(op, AgentEditOp::Replace { index, .. } if index == entry_index));
+            if *entry_unknown && !replaced_early {
                 self.log(
                     now,
                     "edit",

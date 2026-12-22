@@ -301,8 +301,17 @@ Honest limits / not yet:
   pre-Leap-24 reader fails closed on the unknown record kind.
   Bundle GUI wired in Leap-25 (above).
   Snapshot folders are plain; encryption is the `.crabenc`
-  export layer only (PBKDF2-HMAC-SHA256, not memory-hard;
-  no recovery key).
+  export layer only (PBKDF2-HMAC-SHA256, not memory-hard).
+  v1 is password-only with no recovery key or rotation; the
+  v2 envelope format (`src/envelope.rs`) adds a per-envelope
+  data key, password + optional recovery-key slots, re-wrap
+  password rotation, DEK reseal, and authenticated snapshot
+  metadata cross-checked on bundle import — but it is a
+  library API only so far: no GUI/CLI/agent wiring, no
+  migration prompt for existing v1 exports, metadata is
+  authenticated but readable without a credential, and
+  stripping the recovery slot is possible for anyone who can
+  rewrite the file (availability damage only).
 - **Cross-job shared store (Leap-20).** Dedup was per job;
   `src/shared_store.rs` now also executes the migration its
   planner describes: CLI `--shared-store-plan <dir>
@@ -473,8 +482,10 @@ Honest limits / not yet:
   verification facts with findings, score and a
   remediation plan. No key material is accepted or
   stored, no target is probed and nothing is
-  re-encrypted or rotated; enforcement and real
-  rotation remain owed daemon/service work.
+  re-encrypted or rotated by the audit itself; envelope
+  re-wrap rotation/reseal now exist as library calls
+  (`src/envelope.rs`), but audit-driven enforcement and
+  daemon/service rotation remain owed.
 
 - Leap-42 restore-point tagging/pinning and job
   priority/queue are recorded books (0600 beside one

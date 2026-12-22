@@ -158,6 +158,24 @@ fn clean_label(label: &str) -> Result<String, String> {
     if label.chars().any(|c| c.is_control()) {
         return Err("label must not contain control characters".into());
     }
+    // Mirror the persist sanitiser's dropped set exactly:
+    // it strips bidi/zero-width format characters on save
+    // and load, so accepting one here would silently change
+    // the label across a roundtrip (and spoof audit/ICS
+    // renderings meanwhile).
+    if label.chars().any(|c| {
+        matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+    }) {
+        return Err("label must not contain bidi or zero-width format characters".into());
+    }
     if label.chars().count() > MAX_LABEL_CHARS {
         return Err(format!("label too long (cap {MAX_LABEL_CHARS} chars)"));
     }
@@ -1849,6 +1867,86 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Validate `now` for verbs that derive a stored instant
+    /// or remaining/elapsed time from it, returning `now` in
+    /// ms. Outside 0..=MAX_UNIX_SECS the derived end/start
+    /// instant is unpersistable (or saturates into a lie);
+    /// audit-only verbs keep accepting any `now` (proof round
+    /// 3: `skip_focus` at i64::MAX must not panic or refuse).
+    /// Runs after `gate`, so a refused caller still cannot
+    /// probe ids, and before any lookup/mutation.
+    fn check_now(&mut self, action: &str, now: i64) -> Result<i64, String> {
+        if !(0..=crate::persist::MAX_UNIX_SECS).contains(&now) {
+            return self.refuse(
+                now,
+                action,
+                "now is outside the representable instant range".into(),
+            );
+        }
+        Ok(now * 1000)
+    }
+
+    /// Refuse a start whose end instant would pass the
+    /// persistable range (or whose segment is itself
+    /// impossible), before mutating. `segment_ms` is the
+    /// remaining time the start would run for.
+    fn check_start_end(
+        &mut self,
+        action: &str,
+        now: i64,
+        now_ms: i64,
+        segment_ms: i64,
+        max_segment_ms: i64,
+    ) -> Result<(), String> {
+        // A zero segment is a paused-at-expiry resume: it
+        // ends immediately, as before, rather than refusing.
+        if segment_ms < 0
+            || segment_ms > max_segment_ms
+            || now_ms
+                .checked_add(segment_ms)
+                .is_none_or(|end| end > crate::persist::MAX_UNIX_MS)
+        {
+            return self.refuse(
+                now,
+                action,
+                "start would end outside the representable instant range".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse a stopwatch pause/lap at an instant before the
+    /// current segment started (the model would clamp the
+    /// negative segment to zero and silently bank/lap the
+    /// accumulated time) or beyond the persistable elapsed
+    /// cap. Caller has checked the stopwatch is running.
+    fn check_stopwatch_instant(
+        &mut self,
+        action: &str,
+        now: i64,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if self
+            .stopwatch
+            .started_at_ms()
+            .is_some_and(|started| now_ms < started)
+        {
+            return self.refuse(
+                now,
+                action,
+                "stopwatch cannot be read before it started".into(),
+            );
+        }
+        if self.stopwatch.elapsed_ms(now_ms) > crate::persist::MAX_STOPWATCH_MS {
+            return self.refuse(
+                now,
+                action,
+                "stopwatch elapsed time is outside the representable range".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn validate_alarm_fields(
         &mut self,
         action: &str,
@@ -2118,16 +2216,26 @@ impl AgentApi {
 
     pub fn start_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("start_timer", confirmed, now)?;
-        let now_ms = now.saturating_mul(1000);
+        let now_ms = self.check_now("start_timer", now)?;
         // Check state before mutating so the refusal is audited
         // without holding a borrow across the log call.
-        match self.timers.iter().find(|t| t.id == id) {
+        let (segment_ms, max_segment_ms) = match self.timers.iter().find(|t| t.id == id) {
             None => return self.refuse(now, "start_timer", format!("no timer with id {id}")),
             Some(t) if t.state == TimerState::Running => {
                 return self.refuse(now, "start_timer", format!("timer {id} is already running"));
             }
-            Some(_) => {}
-        }
+            // The model runs a paused timer for its banked
+            // remaining, any other state for the full duration
+            // (a finished timer's remaining reads 0). A banked
+            // remaining beyond the duration is impossible
+            // state the loader/save would refuse.
+            Some(t) if t.state == TimerState::Paused => (
+                t.remaining_ms(now_ms),
+                t.duration_ms.min(crate::persist::MAX_TIMER_DURATION_MS),
+            ),
+            Some(t) => (t.duration_ms, crate::persist::MAX_TIMER_DURATION_MS),
+        };
+        self.check_start_end("start_timer", now, now_ms, segment_ms, max_segment_ms)?;
         let timer = self.timer_mut("start_timer", id, now)?;
         let before = timer.state;
         timer.start(now_ms);
@@ -2144,7 +2252,7 @@ impl AgentApi {
 
     pub fn pause_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("pause_timer", confirmed, now)?;
-        let now_ms = now.saturating_mul(1000);
+        let now_ms = self.check_now("pause_timer", now)?;
         match self.timers.iter().find(|t| t.id == id) {
             None => return self.refuse(now, "pause_timer", format!("no timer with id {id}")),
             Some(t) if t.state != TimerState::Running => {
@@ -2153,6 +2261,17 @@ impl AgentApi {
                     now,
                     "pause_timer",
                     format!("timer {id} is not running ({state:?})"),
+                );
+            }
+            // Remaining beyond the duration means `now` is
+            // before the segment could have started (a
+            // backwards clock): banking it would fabricate
+            // time and make the timer unsavable.
+            Some(t) if t.remaining_ms(now_ms) > t.duration_ms => {
+                return self.refuse(
+                    now,
+                    "pause_timer",
+                    format!("timer {id} cannot be paused before it started"),
                 );
             }
             Some(_) => {}
@@ -2213,11 +2332,26 @@ impl AgentApi {
 
     pub fn start_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("start_focus", confirmed, now)?;
+        let now_ms = self.check_now("start_focus", now)?;
         if self.focus.state == TimerState::Running {
             return self.refuse(now, "start_focus", "focus phase is already running".into());
         }
+        // Paused resumes its banked remaining; any other
+        // state runs the full phase (as in the model).
+        let segment_ms = if self.focus.state == TimerState::Paused {
+            self.focus.remaining_ms(now_ms)
+        } else {
+            self.focus.phase_duration_ms()
+        };
+        self.check_start_end(
+            "start_focus",
+            now,
+            now_ms,
+            segment_ms,
+            self.focus.phase_duration_ms(),
+        )?;
         let before = self.focus.state;
-        self.focus.start(now.saturating_mul(1000));
+        self.focus.start(now_ms);
         self.log(
             now,
             "start_focus",
@@ -2230,6 +2364,7 @@ impl AgentApi {
 
     pub fn pause_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("pause_focus", confirmed, now)?;
+        let now_ms = self.check_now("pause_focus", now)?;
         if self.focus.state != TimerState::Running {
             let state = self.focus.state;
             return self.refuse(
@@ -2238,7 +2373,15 @@ impl AgentApi {
                 format!("focus phase is not running ({state:?})"),
             );
         }
-        let now_ms = now.saturating_mul(1000);
+        // As pause_timer: remaining beyond the phase length
+        // is a backwards `now` fabricating time.
+        if self.focus.remaining_ms(now_ms) > self.focus.phase_duration_ms() {
+            return self.refuse(
+                now,
+                "pause_focus",
+                "focus phase cannot be paused before it started".into(),
+            );
+        }
         self.focus.pause(now_ms);
         let remaining = self.focus.remaining_ms(now_ms);
         self.log(
@@ -2283,6 +2426,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<i64, String> {
         self.gate("extend_timer", confirmed, now)?;
+        let now_ms = self.check_now("extend_timer", now)?;
         if !(1..=MAX_TIMER_MS).contains(&extra_ms) {
             return self.refuse(now, "extend_timer", "extension must be 1ms..=7d".into());
         }
@@ -2302,9 +2446,25 @@ impl AgentApi {
                     format!("timer {id} would exceed the 7-day duration cap"),
                 );
             }
+            // Backwards `now` (remaining beyond duration)
+            // stays impossible after extending both, and a
+            // running end pushed past the persistable range
+            // would make the timer unsavable.
+            Some(t)
+                if t.remaining_ms(now_ms) > t.duration_ms
+                    || t.ends_at_ms().is_some_and(|end| {
+                        end.checked_add(extra_ms)
+                            .is_none_or(|end| end > crate::persist::MAX_UNIX_MS)
+                    }) =>
+            {
+                return self.refuse(
+                    now,
+                    "extend_timer",
+                    format!("timer {id} cannot be extended at this instant"),
+                );
+            }
             Some(_) => {}
         }
-        let now_ms = now.saturating_mul(1000);
         let timer = self.timer_mut("extend_timer", id, now)?;
         let remaining = timer.extend(now_ms, extra_ms);
         self.log(
@@ -2431,6 +2591,7 @@ impl AgentApi {
 
     pub fn start_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("start_stopwatch", confirmed, now)?;
+        let now_ms = self.check_now("start_stopwatch", now)?;
         if self.stopwatch.is_running() {
             return self.refuse(
                 now,
@@ -2438,7 +2599,7 @@ impl AgentApi {
                 "stopwatch is already running".into(),
             );
         }
-        self.stopwatch.start(now.saturating_mul(1000));
+        self.stopwatch.start(now_ms);
         self.log(
             now,
             "start_stopwatch",
@@ -2451,10 +2612,11 @@ impl AgentApi {
 
     pub fn pause_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("pause_stopwatch", confirmed, now)?;
+        let now_ms = self.check_now("pause_stopwatch", now)?;
         if !self.stopwatch.is_running() {
             return self.refuse(now, "pause_stopwatch", "stopwatch is not running".into());
         }
-        let now_ms = now.saturating_mul(1000);
+        self.check_stopwatch_instant("pause_stopwatch", now, now_ms)?;
         self.stopwatch.pause(now_ms);
         let elapsed = self.stopwatch.elapsed_ms(now_ms);
         self.log(
@@ -2469,13 +2631,15 @@ impl AgentApi {
 
     pub fn lap_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
         self.gate("lap_stopwatch", confirmed, now)?;
+        let now_ms = self.check_now("lap_stopwatch", now)?;
         if !self.stopwatch.is_running() {
             return self.refuse(now, "lap_stopwatch", "stopwatch is not running".into());
         }
+        self.check_stopwatch_instant("lap_stopwatch", now, now_ms)?;
         if self.stopwatch.laps.len() >= 10_000 {
             return self.refuse(now, "lap_stopwatch", "lap limit reached (10000)".into());
         }
-        match self.stopwatch.lap(now.saturating_mul(1000)) {
+        match self.stopwatch.lap(now_ms) {
             Some(lap) => {
                 self.log(
                     now,

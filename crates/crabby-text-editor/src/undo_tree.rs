@@ -673,13 +673,17 @@ impl UndoTree {
 
     /// Serialise: header line with escaped root text, one line per
     /// node, current id last. Fields are tab-separated with `\t`,
-    /// `\n`, `\\` escaping inside text fields.
+    /// `\n`, `\\` escaping inside text fields. The ninth node
+    /// field is the preferred child (-1 for none): dropping it
+    /// made redo after a round-trip take the last-created
+    /// branch instead of the preferred one. The reader still
+    /// accepts legacy eight-field node lines.
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-undo-tree/1\n");
         out.push_str(&format!("root\t{}\n", escape(&self.root_text)));
         for n in &self.nodes {
             out.push_str(&format!(
-                "node\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "node\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 n.id,
                 n.parent.map(|p| p as i64).unwrap_or(-1),
                 n.timestamp,
@@ -687,6 +691,7 @@ impl UndoTree {
                 escape(&n.label),
                 escape(&n.removed),
                 escape(&n.inserted),
+                n.preferred_child.map(|p| p as i64).unwrap_or(-1),
             ));
         }
         out.push_str(&format!("current\t{}\n", self.current));
@@ -703,6 +708,9 @@ impl UndoTree {
         }
         let mut root_text: Option<String> = None;
         let mut raw_nodes: Vec<HistoryNode> = Vec::new();
+        // Explicit preferred child per node from the ninth
+        // field; outer None = legacy line without the field.
+        let mut explicit_preferred: Vec<Option<Option<NodeId>>> = Vec::new();
         let mut current: Option<NodeId> = None;
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -717,7 +725,7 @@ impl UndoTree {
                     }
                     root_text = Some(text);
                 }
-                Some("node") if fields.len() == 8 => {
+                Some("node") if fields.len() == 8 || fields.len() == 9 => {
                     if raw_nodes.len() >= MAX_NODES {
                         return Err("too many nodes".to_string());
                     }
@@ -757,6 +765,21 @@ impl UndoTree {
                     {
                         return Err("history node exceeds caps".to_string());
                     }
+                    let preferred = if fields.len() == 9 {
+                        let raw: i64 = fields[8]
+                            .parse()
+                            .map_err(|_| "bad preferred child".to_string())?;
+                        if raw == -1 {
+                            Some(None)
+                        } else if raw < 0 {
+                            return Err("bad preferred child".to_string());
+                        } else {
+                            Some(Some(raw as usize))
+                        }
+                    } else {
+                        None
+                    };
+                    explicit_preferred.push(preferred);
                     raw_nodes.push(HistoryNode {
                         id,
                         parent,
@@ -814,6 +837,43 @@ impl UndoTree {
                 raw_nodes[p].preferred_child = Some(i);
                 raw_nodes[i].depth = raw_nodes[p].depth + 1;
             }
+        }
+        // Explicit preferred children override the legacy
+        // last-created default, and must name a real child.
+        for (i, preferred) in explicit_preferred.iter().enumerate() {
+            if let Some(preferred) = preferred {
+                if let Some(child) = preferred {
+                    if raw_nodes[*child.min(&raw_nodes.len().saturating_sub(1))].parent != Some(i)
+                        || *child >= raw_nodes.len()
+                    {
+                        return Err("preferred child is not a child of its node".to_string());
+                    }
+                }
+                raw_nodes[i].preferred_child = *preferred;
+            }
+        }
+        // Validate every branch's delta against its parent's
+        // text length (parents precede children, so lengths
+        // derive in one pass). Only the path to `current`
+        // was validated before, so a forged side branch with
+        // an inapplicable delta was accepted and exploded
+        // later on goto/redo_to. Removed-content matching on
+        // side branches is not checked (that needs replaying
+        // every branch); length/position honesty is.
+        let mut text_lens: Vec<usize> = vec![0; raw_nodes.len()];
+        text_lens[ROOT] = root_text.len();
+        for i in 1..raw_nodes.len() {
+            let parent = raw_nodes[i].parent.unwrap_or(ROOT);
+            let parent_len = text_lens[parent];
+            let node = &raw_nodes[i];
+            if node.pos > parent_len || node.pos.saturating_add(node.removed.len()) > parent_len {
+                return Err("history node delta does not fit its parent text".to_string());
+            }
+            let len = parent_len - node.removed.len() + node.inserted.len();
+            if len > MAX_TEXT_BYTES {
+                return Err("history node text exceeds cap".to_string());
+            }
+            text_lens[i] = len;
         }
         let current = current.ok_or("missing current id")?;
         if current >= raw_nodes.len() {
@@ -1263,5 +1323,30 @@ mod tests {
         let data = t.serialize();
         assert!(data.len() <= MAX_SERIALIZED_BYTES, "{}", data.len());
         assert!(UndoTree::deserialize(&data).is_ok());
+    }
+    #[test]
+    fn proof8_preferred_child_survives_round_trip() {
+        // Serialize dropped preferred_child; deserialize made
+        // the last-created child preferred, so redo after a
+        // round-trip took the wrong branch.
+        let mut t = UndoTree::new("hello", 0).unwrap();
+        let a = t.commit(5, "", " A", "a", 1).unwrap();
+        t.undo().unwrap();
+        t.commit(5, "", " B", "b", 2).unwrap();
+        t.undo().unwrap();
+        t.redo_to(a).unwrap();
+        t.undo().unwrap();
+        let mut r = UndoTree::deserialize(&t.serialize()).unwrap();
+        r.redo().unwrap();
+        assert_eq!(r.text(), "hello A");
+        // A forged side branch whose delta cannot apply to its
+        // parent text (pos past parent end) was accepted; only
+        // the path to current was validated.
+        let forged = "crabby-undo-tree/1\nroot\thello\n\
+            node\t0\t-1\t0\t0\t\t\t\n\
+            node\t1\t0\t1\t5\tok\t\t A\n\
+            node\t2\t0\t2\t999\tbad\t\t B\n\
+            current\t1\n";
+        assert!(UndoTree::deserialize(forged).is_err());
     }
 }

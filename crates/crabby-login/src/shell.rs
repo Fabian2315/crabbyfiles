@@ -64,6 +64,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // selectors, tag characters, object replacement
                     // and Hangul fillers: all invisible spoofing kit.
                     | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180B}'..='\u{180F}'
+                    | '\u{1D17B}'..='\u{1D182}' | '\u{13430}'..='\u{1343F}'
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
@@ -626,6 +627,13 @@ pub fn is_healthy(diagnostics: &[Diagnostic]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_spoof_blocks_not_clean_labels() {
+        for c in ['\u{180b}', '\u{fff9}', '\u{1bca0}', '\u{1d173}', '\u{206a}'] {
+            assert!(!is_clean_label(&format!("a{c}b"), 80), "{c:?}");
+        }
+    }
     use super::*;
     use crate::model::{sample_sessions, sample_users, PowerAction};
 

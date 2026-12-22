@@ -882,6 +882,33 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_resolve_program_refuses_env() {
+        let dir = std::env::temp_dir().join(format!("crabby-login-env8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join("env");
+        std::fs::write(&env, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let argv = vec![
+            "env".to_string(),
+            "LD_PRELOAD=/tmp/x.so".to_string(),
+            "prog".to_string(),
+        ];
+        assert!(resolve_program_in(&argv, &[&dir]).is_err());
+        let argv = vec![
+            env.to_string_lossy().into_owned(),
+            "LD_PRELOAD=/tmp/x.so".to_string(),
+            "prog".to_string(),
+        ];
+        assert!(resolve_program_in(&argv, &[&dir]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
     #[cfg(unix)]
     use crate::model::CredentialKind;

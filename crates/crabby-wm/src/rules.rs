@@ -123,6 +123,11 @@ pub struct Pattern {
     pub kind: MatchKind,
     pub text: String,
     pub case_sensitive: bool,
+    /// The constructor input exceeded the pattern cap and
+    /// `text` is a prefix of it. A truncated Exact/Suffix
+    /// pattern must never match: it would fire for a
+    /// different app/title sharing the prefix.
+    pub truncated: bool,
 }
 
 impl Pattern {
@@ -130,7 +135,11 @@ impl Pattern {
         // Over-cap patterns are refused whole (empty = never
         // matches, flagged by validation), never truncated into
         // a different pattern that matches its own prefix.
-        let text = if text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS {
+        // Union: main refuses over-cap patterns whole
+        // (empty text), proof8 flags the truncation so
+        // Exact/Suffix can never prefix-match.
+        let truncated = text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS;
+        let text = if truncated {
             String::new()
         } else {
             text.to_string()
@@ -139,6 +148,7 @@ impl Pattern {
             kind,
             text,
             case_sensitive: false,
+            truncated,
         }
     }
     pub fn exact(text: &str) -> Pattern {
@@ -166,6 +176,16 @@ impl Pattern {
         if self.text.is_empty()
             || self.text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS
             || has_hostile_text(&self.text)
+        {
+            return false;
+        }
+        // Exact/Suffix compare whole strings: a truncated
+        // pattern or an over-cap subject would compare
+        // prefixes and false-match a different window.
+        if matches!(self.kind, MatchKind::Exact | MatchKind::Suffix)
+            && (self.truncated
+                || self.text.chars().count() > MAX_PATTERN_CHARS
+                || subject.chars().count() > MAX_SUBJECT_CHARS)
         {
             return false;
         }
@@ -716,7 +736,8 @@ pub fn apply_to_window(
         ..Default::default()
     };
     if wm.window(window_id).is_none() {
-        return report;
+        // Nothing applied: no focus/follow wants either.
+        return ApplyReport::default();
     }
     // Monitor first, so a workspace-current target reads the
     // right monitor and rect clamping uses the right area.
@@ -777,8 +798,15 @@ pub fn apply_to_window(
         }
         let _ = wm.set_state(window_id, state);
     }
-    // Clamp an explicit rect into the final monitor work area.
-    if resolved.rect.is_some() {
+    // Clamp an explicit rect into the final monitor work
+    // area, unless a fullscreen/maximized state owns the
+    // geometry (clamping would shrink it back).
+    if resolved.rect.is_some()
+        && !matches!(
+            resolved.initial_state,
+            Some(WindowState::Fullscreen) | Some(WindowState::Maximized)
+        )
+    {
         if let Some(mid) = monitor_id {
             if let Some(area) = wm.monitor(mid).map(|m| m.work_area) {
                 if let Some(w) = wm.window_mut(window_id) {
@@ -798,6 +826,39 @@ pub fn window_matches(rule: &WindowRule, window: &Window) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_exact_pattern_truncation_never_false_matches() {
+        assert!(!Pattern::exact(&"a".repeat(MAX_PATTERN_CHARS + 1))
+            .matches(&"a".repeat(MAX_PATTERN_CHARS)));
+        assert!(!Pattern::exact(&"a".repeat(MAX_SUBJECT_CHARS))
+            .matches(&"a".repeat(MAX_SUBJECT_CHARS + 1)));
+        assert!(!Pattern::new(MatchKind::Suffix, "end")
+            .matches(&format!("{}endx", "a".repeat(MAX_SUBJECT_CHARS))));
+        assert!(Pattern::exact("firefox").matches("Firefox"));
+    }
+
+    #[test]
+    fn proof8_apply_fullscreen_rect_not_clamped_and_missing_window_no_wants() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon_rect = wm.monitor(wm.window(id).unwrap().monitor).unwrap().rect;
+        let resolved = ResolvedPlacement {
+            rect: Some(Geo::new(10, 10, 400, 300)),
+            initial_state: Some(WindowState::Fullscreen),
+            ..Default::default()
+        };
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(wm.window(id).unwrap().state, WindowState::Fullscreen);
+        assert_eq!(wm.window(id).unwrap().rect, mon_rect);
+        let resolved = ResolvedPlacement {
+            focus_on_open: Some(true),
+            follow_on_open: Some(true),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, 999_999, &resolved, None);
+        assert!(!report.want_focus && !report.want_follow);
+    }
     use super::*;
     use crate::model::demo_wm;
 
@@ -1056,6 +1117,7 @@ mod proof80_tests {
             kind: MatchKind::Exact,
             text: long.clone(),
             case_sensitive: false,
+            truncated: false,
         };
         assert!(!p.matches(&long), "over-cap direct pattern must not match");
         assert!(
@@ -1066,6 +1128,7 @@ mod proof80_tests {
             kind: MatchKind::Contains,
             text: "ch\u{202e}at".into(),
             case_sensitive: false,
+            truncated: false,
         };
         assert!(!spoof.matches("ch\u{202e}at"));
         assert!(!Pattern::contains("chat").matches("ch\u{202e}at"));

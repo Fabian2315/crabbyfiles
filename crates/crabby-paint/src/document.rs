@@ -710,24 +710,47 @@ impl TextObject {
         // raster/canvas whose pixel buffer does not match its
         // declared size instead of panicking on the index.
         let (ox, oy) = (self.raster_origin_x as i64, self.raster_origin_y as i64);
+        // Bound iteration by the buffers that actually
+        // exist, not just declared dims: forged
+        // u32::MAX x u32::MAX dims over empty buffers
+        // otherwise iterate ~1e19 empty cells.
+        let eff_rows = |c: &Canvas| -> i64 {
+            if c.width == 0 {
+                0
+            } else {
+                (c.pixels.len() as i64 + c.width as i64 - 1) / c.width as i64
+            }
+        };
         let rx0 = (-ox).max(0);
         let ry0 = (-oy).max(0);
         let rx1 = (canvas.width as i64 - ox).min(self.raster.width as i64);
-        let ry1 = (canvas.height as i64 - oy).min(self.raster.height as i64);
+        let ry1 = (canvas.height as i64 - oy)
+            .min(self.raster.height as i64)
+            .min(eff_rows(&self.raster))
+            .min(eff_rows(canvas) - oy);
         let mut touched = 0;
         for ry in ry0..ry1 {
             for rx in rx0..rx1 {
-                let Some(&px) = self
-                    .raster
-                    .pixels
-                    .get((ry * self.raster.width as i64 + rx) as usize)
+                let Some(&px) = ry
+                    .checked_mul(self.raster.width as i64)
+                    .and_then(|i| i.checked_add(rx))
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| self.raster.pixels.get(i))
                 else {
                     continue;
                 };
                 if (px >> 24) == 0 {
                     continue;
                 }
-                let idx = ((oy + ry) * canvas.width as i64 + (ox + rx)) as usize;
+                // Checked: forged canvas dims (u32::MAX x
+                // u32::MAX) overflowed this i64 product.
+                let Some(idx) = (oy + ry)
+                    .checked_mul(canvas.width as i64)
+                    .and_then(|i| i.checked_add(ox + rx))
+                    .and_then(|i| usize::try_from(i).ok())
+                else {
+                    continue;
+                };
                 if let Some(dst) = canvas.pixels.get_mut(idx) {
                     *dst = blend_over(*dst, px);
                     touched += 1;
@@ -1835,6 +1858,15 @@ impl Document {
         for _ in 0..count {
             while used.contains(&candidate) {
                 candidate = candidate.checked_add(1)?;
+            }
+            // The last assignable id is u64::MAX - 2: the
+            // counter left behind (id + 1) must stay savable
+            // (project encode/decode refuse a counter of
+            // u64::MAX and ids >= u64::MAX - 1). Assigning
+            // MAX - 1 succeeded into a document that could
+            // never save or reopen.
+            if candidate >= u64::MAX - 1 {
+                return None;
             }
             ids.push(candidate);
             used.push(candidate);

@@ -38,6 +38,13 @@ pub const MAX_PALETTE_NAME_CHARS: usize = 128;
 /// Most pixels sampled for palette extraction; larger
 /// canvases are stride-sampled deterministically.
 const MAX_EXTRACT_SAMPLES: usize = 262_144;
+/// Work budget for one quantize pass: pixels x palette
+/// colours actually compared. Each factor was capped
+/// separately (canvas dims, palette colours in `new`), but
+/// a forged palette bypasses `new` and even a legal
+/// 1024-colour palette on a 16M-pixel canvas is 16B
+/// distance evaluations.
+pub const MAX_QUANTIZE_WORK: u64 = 536_870_912;
 
 /// A palette swatch is opaque RGB. A fully transparent
 /// input has no colour to keep (its stored RGB is not a
@@ -61,8 +68,14 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(name: impl Into<String>, colors: Vec<u32>) -> Self {
-        let mut colors: Vec<u32> = colors.into_iter().map(opaque_swatch).collect();
-        colors.truncate(MAX_PALETTE_COLORS);
+        // Take before mapping: collecting a hostile
+        // multi-million-colour vec only to truncate it
+        // allocated the whole thing again.
+        let colors: Vec<u32> = colors
+            .into_iter()
+            .take(MAX_PALETTE_COLORS)
+            .map(opaque_swatch)
+            .collect();
         Self {
             name: sanitize_palette_name(&name.into()),
             colors,
@@ -75,6 +88,7 @@ impl Palette {
         let probe = opaque_swatch(color);
         self.colors
             .iter()
+            .take(MAX_PALETTE_COLORS)
             .map(|&c| opaque_swatch(c))
             .min_by_key(|&c| color_distance(probe, c))
     }
@@ -225,6 +239,11 @@ pub fn sanitize_palette_name(name: &str) -> String {
 /// Redmean colour distance (a cheap perceptual approximation
 /// of Lab distance), alpha ignored. 0 = identical RGB.
 pub fn color_distance(a: u32, b: u32) -> u32 {
+    // Alpha-0 stored RGB is invisible: it must not make
+    // two transparent pixels "far apart" or a transparent
+    // pixel match its hidden colour. Canonicalise like
+    // `opaque_swatch` (transparent = black swatch).
+    let (a, b) = (opaque_swatch(a), opaque_swatch(b));
     let (ar, ag, ab) = (
         ((a >> 16) & 0xff) as i32,
         ((a >> 8) & 0xff) as i32,
@@ -255,7 +274,11 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
             Some(0xff00_0000 | (r * 17 << 16) | (g * 17 << 8) | (b * 17))
         }
         6 => Some(0xff00_0000 | u32::from_str_radix(t, 16).ok()?),
-        8 => u32::from_str_radix(t, 16).ok(),
+        // An alpha-0 colour canonicalises: its RGB is
+        // invisible and must not round-trip as a colour.
+        8 => u32::from_str_radix(t, 16)
+            .ok()
+            .map(|c| if c >> 24 == 0 { 0 } else { c }),
         _ => None,
     }
 }
@@ -263,11 +286,18 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
 /// Format as `#RRGGBB` (alpha dropped; use
 /// [`format_hex_color_argb`] to keep it).
 pub fn format_hex_color(color: u32) -> String {
-    format!("#{:06X}", color & 0x00ff_ffff)
+    // Alpha-0: the stored RGB is not a colour to name.
+    let rgb = if color >> 24 == 0 {
+        0
+    } else {
+        color & 0x00ff_ffff
+    };
+    format!("#{rgb:06X}")
 }
 
 /// Format as `#AARRGGBB`.
 pub fn format_hex_color_argb(color: u32) -> String {
+    let color = if color >> 24 == 0 { 0 } else { color };
     format!("#{color:08X}")
 }
 
@@ -332,6 +362,12 @@ pub fn hsl_to_argb(hue: f32, sat: f32, lightness: f32) -> u32 {
 /// A canvas with no such pixels yields an empty palette.
 pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
     let max_colors = max_colors.clamp(1, 256);
+    if !canvas.buffer_matches() {
+        // Declared geometry disagrees with the buffer:
+        // sampling the orphan pixels would invent a
+        // palette for a canvas that does not exist.
+        return Palette::new("Extracted", Vec::new());
+    }
     let total = canvas.pixels.len();
     let stride = (total / MAX_EXTRACT_SAMPLES).max(1);
     let mut samples: Vec<[u8; 3]> = Vec::new();
@@ -413,8 +449,21 @@ impl Canvas {
         if self.pixels.len() as u64 != w as u64 * h as u64 {
             return 0;
         }
-        // Per-pixel RGB error carried from neighbours.
-        let mut err = vec![[0f32; 3]; self.pixels.len()];
+        // Work budget (proof round 8): pixels x colours
+        // compared (nearest caps at MAX_PALETTE_COLORS).
+        // Refuse whole and unmutated past the budget.
+        let compared = palette.colors.len().min(MAX_PALETTE_COLORS) as u64;
+        if (self.pixels.len() as u64).saturating_mul(compared) > MAX_QUANTIZE_WORK {
+            return 0;
+        }
+        // Per-pixel RGB error carried from neighbours;
+        // only allocated when dithering actually uses it
+        // (it was 12 bytes/pixel even for a plain pass).
+        let mut err: Vec<[f32; 3]> = if dither {
+            vec![[0f32; 3]; self.pixels.len()]
+        } else {
+            Vec::new()
+        };
         let mut changed = 0;
         for y in 0..h {
             for x in 0..w {

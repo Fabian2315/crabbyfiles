@@ -141,10 +141,12 @@ impl RefreshScheduler {
     /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
         let old = std::mem::take(&mut self.entries);
-        // A hand-built board with a duplicated id must not
-        // double-due (proof176): identical duplicate collapses
-        // to one entry, differing kind under one id is
-        // ambiguous and neither copy is tracked.
+        // Forged boards bypass Board::add (proof8: cap so
+        // sync stays linear-ish and due() never returns an
+        // id twice); a duplicated id must not double-due
+        // (proof176): identical duplicate collapses to one
+        // entry, differing kind under one id is ambiguous
+        // and neither copy is tracked.
         let mut entries: Vec<Entry> = Vec::new();
         let mut poisoned: Vec<u64> = Vec::new();
         for w in &board.widgets {
@@ -156,6 +158,9 @@ impl RefreshScheduler {
                     entries.remove(i);
                     poisoned.push(w.id);
                 }
+                continue;
+            }
+            if entries.len() >= crate::model::MAX_WIDGETS {
                 continue;
             }
             entries.push(
@@ -339,6 +344,21 @@ impl RefreshScheduler {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_sync_board_caps_and_dedupes_forged_board() {
+        let board = Board {
+            widgets: (0..100)
+                .map(|_| crate::model::WidgetInstance::new(1, WidgetKind::Weather))
+                .collect(),
+            next_id: 2,
+        };
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let due = sched.due(1_700_000_000);
+        assert_eq!(due.iter().filter(|id| **id == 1).count(), 1, "{due:?}");
+        assert!(sched.entries.len() <= crate::model::MAX_WIDGETS);
+    }
     use super::*;
     use crate::model::Board;
 

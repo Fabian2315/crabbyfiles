@@ -96,7 +96,10 @@ impl ControlGate {
 
     fn allows(&self, req: &ControlRequest) -> bool {
         match req {
-            ControlRequest::Activate { .. } | ControlRequest::Minimize { .. } => self.focus,
+            ControlRequest::Activate { .. } => self.focus,
+            // Minimize is a window-state change, not focus
+            // (the Wayland side already gates it as state).
+            ControlRequest::Minimize { .. } => self.state,
             ControlRequest::MoveResize { .. } => self.move_resize,
             ControlRequest::SetState { .. } => self.state,
             ControlRequest::MoveToDesktop { .. } | ControlRequest::SwitchDesktop { .. } => {
@@ -108,7 +111,8 @@ impl ControlGate {
 
     fn capability_name(req: &ControlRequest) -> &'static str {
         match req {
-            ControlRequest::Activate { .. } | ControlRequest::Minimize { .. } => "focus",
+            ControlRequest::Activate { .. } => "focus",
+            ControlRequest::Minimize { .. } => "state",
             ControlRequest::MoveResize { .. } => "move",
             ControlRequest::SetState { .. } => "state",
             ControlRequest::MoveToDesktop { .. } | ControlRequest::SwitchDesktop { .. } => {
@@ -696,6 +700,25 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_minimize_is_state_not_focus() {
+        let req = ControlRequest::Minimize { window: 0x200 };
+        assert!(plan(
+            &req,
+            &ControlGate::parse("focus").unwrap(),
+            false,
+            Some(&snap())
+        )
+        .is_err());
+        assert!(plan(
+            &req,
+            &ControlGate::parse("state").unwrap(),
+            false,
+            Some(&snap())
+        )
+        .is_ok());
+    }
     use super::*;
     use crate::ewmh::EwmhWindow;
 

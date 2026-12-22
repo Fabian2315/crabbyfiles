@@ -62,7 +62,13 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
 }
 
 fn clamp01(v: f32) -> f32 {
-    finite_or(v, 0.0).clamp(0.0, 1.0)
+    // Infinities clamp to the near bound (strength=inf is
+    // full, not zero); only NaN falls back to 0.
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
 }
 
 /// A 3D RGB look-up table. Entry `(r, g, b)` lives at
@@ -190,7 +196,11 @@ impl Lut3d {
             let hi = self.domain_max[ch];
             let span = hi - lo;
             let t = if span.is_finite() && span > 0.0 {
-                (finite_or(rgb[ch], lo) - lo) / span
+                // NaN falls back to the domain low edge;
+                // infinities flow through and clamp01 pins
+                // them to the near edge.
+                let v = if rgb[ch].is_nan() { lo } else { rgb[ch] };
+                (v - lo) / span
             } else {
                 0.0
             };
@@ -563,8 +573,8 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
             // A combined 1D+3D file (or 1D-only) must not be
             // silently read as 3D-only: the 1D stage changes
             // every colour and we do not implement it.
-            "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" => {
-                return Err("1D LUT stages are not supported".into());
+            "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                return Err("1D/input-range LUT stages are not supported".into());
             }
             // LUT_1D_SIZE and vendor keywords: a 1D-only file
             // has no 3D size and is refused below; anything

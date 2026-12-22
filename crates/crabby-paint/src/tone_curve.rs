@@ -106,14 +106,14 @@ impl ToneCurve {
             .collect();
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         if points.len() > MAX_CURVE_POINTS {
-            // Keep x-coverage: stride-sample, always
-            // keeping the endpoints.
-            let stride = points.len().div_ceil(MAX_CURVE_POINTS);
-            let last = *points.last().unwrap();
-            points = points.iter().step_by(stride).copied().collect();
-            if points.last() != Some(&last) {
-                points.push(last);
-            }
+            // Keep x-coverage: sample exactly
+            // MAX_CURVE_POINTS points by index, endpoints
+            // included. (Stride sampling plus a pushed
+            // endpoint yielded MAX + 1 for some lengths.)
+            let last = points.len() - 1;
+            points = (0..MAX_CURVE_POINTS)
+                .map(|i| points[i * last / (MAX_CURVE_POINTS - 1)])
+                .collect();
         }
         points.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-4);
         if points.len() < 2 {

@@ -63,12 +63,15 @@ impl AtlasPlan {
         if sheet == 0 {
             return 0.0;
         }
+        // Saturating: forged placements (pub fields) of
+        // u32::MAX x u32::MAX overflowed the u64 sum, and
+        // overlapping placements reported utilization > 1.
         let used: u64 = self
             .placements
             .iter()
             .map(|p| p.width as u64 * p.height as u64)
-            .sum();
-        used as f32 / sheet as f32
+            .fold(0u64, u64::saturating_add);
+        (used as f64 / sheet as f64).min(1.0) as f32
     }
 
     pub fn placement(&self, name: &str) -> Option<&PlacedSprite> {
@@ -255,6 +258,21 @@ pub fn render_atlas(
             }
         }
     }
+    // Duplicate source names after sanitising are
+    // ambiguous: picking the first silently drops a sprite.
+    {
+        let mut seen: Vec<String> = Vec::with_capacity(sprites.len());
+        for (name, _) in sprites {
+            let clean = sanitize_sprite_name(name);
+            if seen.contains(&clean) {
+                return None;
+            }
+            seen.push(clean);
+        }
+    }
+    // Alpha-0 background RGB is invisible, not a colour
+    // to fill the sheet with.
+    let background = if background >> 24 == 0 { 0 } else { background };
     let mut sheet = Canvas::new(plan.width, plan.height, background);
     for p in &plan.placements {
         let (_, src) = sprites
@@ -272,7 +290,8 @@ pub fn render_atlas(
             for x in 0..p.width {
                 let s = (y * src.width + x) as usize;
                 let d = ((p.y + y) * sheet.width + (p.x + x)) as usize;
-                sheet.pixels[d] = src.pixels[s];
+                let px = src.pixels[s];
+                sheet.pixels[d] = if px >> 24 == 0 { 0 } else { px };
             }
         }
     }
@@ -339,6 +358,17 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
             return Err(format!("manifest line {}: expected 5 fields", i + 2));
         }
         let name = sanitize_sprite_name(fields[0]);
+        if name != fields[0] {
+            // Renaming on parse can collide two distinct
+            // sprites into one identity; a manifest name
+            // must already be in sanitised form, as
+            // manifest_text writes it.
+            return Err(format!(
+                "manifest line {}: name {:?} is not sanitised",
+                i + 2,
+                fields[0]
+            ));
+        }
         if placements.iter().any(|p: &PlacedSprite| p.name == name) {
             return Err(format!("duplicate sprite name {name:?}"));
         }

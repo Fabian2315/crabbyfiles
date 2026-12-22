@@ -137,10 +137,35 @@ fn bcd_encode17(bits: &mut [u8], start: usize, weights: &[u32], mut value: u32) 
 
 fn bcd_decode17(bits: &[u8], start: usize, weights: &[u32]) -> Option<u32> {
     let mut total: u32 = 0;
+    // Canonical BCD: the digit at each decimal place
+    // (units, tens, hundreds) must itself be at most 9.
+    // Summing the weights alone would accept e.g. a
+    // minute units digit of 8+4+2+1 = 15 (carrying into
+    // the tens in disguise) or a year tens digit of
+    // 8+2 = 10 (year 2100 from a two-digit field), which
+    // no encoder here can produce and a receiver must
+    // reject rather than reinterpret.
+    let mut digit_by_place = [0u32; 3]; // units, tens, hundreds
     for (i, &w) in weights.iter().enumerate() {
         match bits.get(start + i) {
             Some(0) => {}
-            Some(1) => total = total.checked_add(w)?,
+            Some(1) => {
+                total = total.checked_add(w)?;
+                let (place, digit) = if w % 100 == 0 {
+                    (2, w / 100)
+                } else if w % 10 == 0 {
+                    (1, w / 10)
+                } else {
+                    (0, w)
+                };
+                if digit > 9 {
+                    return None;
+                }
+                digit_by_place[place] += digit;
+                if digit_by_place[place] > 9 {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -292,7 +317,11 @@ pub fn dcf77_decode17(bits: &[u8]) -> Option<RadioTime17> {
     let month = bcd_decode17(bits, 45, &[1, 2, 4, 8, 10])?;
     let year = 2000 + i64::from(bcd_decode17(bits, 50, &[1, 2, 4, 8, 10, 20, 40, 80])?);
     let date = CivilDate::new(year, month, day)?;
-    if hour > 23 || minute > 59 || weekday != weekday_mon1_17(date) {
+    if !(2000..=2099).contains(&year)
+        || hour > 23
+        || minute > 59
+        || weekday != weekday_mon1_17(date)
+    {
         return None;
     }
     Some(RadioTime17 {
@@ -389,7 +418,11 @@ pub fn wwvb_decode17(bits: &[u8]) -> Option<RadioTime17> {
         + i64::from(
             bcd_decode17(bits, 45, &[80, 40, 20, 10])? + bcd_decode17(bits, 50, &[8, 4, 2, 1])?,
         );
-    if hour > 23 || minute > 59 || (bits[55] == 1) != is_leap_year(year) {
+    if !(2000..=2099).contains(&year)
+        || hour > 23
+        || minute > 59
+        || (bits[55] == 1) != is_leap_year(year)
+    {
         return None;
     }
     let (month, day) = date_from_day_of_year17(year, doy)?;
@@ -496,7 +529,7 @@ pub fn jjy_decode17(bits: &[u8]) -> Option<RadioTime17> {
             bcd_decode17(bits, 41, &[80, 40, 20, 10])? + bcd_decode17(bits, 45, &[8, 4, 2, 1])?,
         );
     let weekday_sun0 = bcd_decode17(bits, 50, &[4, 2, 1])?;
-    if hour > 23 || minute > 59 || weekday_sun0 > 6 {
+    if !(2000..=2099).contains(&year) || hour > 23 || minute > 59 || weekday_sun0 > 6 {
         return None;
     }
     let (month, day) = date_from_day_of_year17(year, doy)?;
@@ -521,10 +554,11 @@ pub fn jjy_decode17(bits: &[u8]) -> Option<RadioTime17> {
 
 /// JJY leap-second bits: `Some(true)` insert, `Some(false)`
 /// delete, `None` no announcement (or a malformed frame).
+/// The whole frame must decode first: reading bits 53/54
+/// of an otherwise garbage frame would fabricate an
+/// announcement no transmitter sent.
 pub fn jjy_leap_second_kind17(bits: &[u8]) -> Option<bool> {
-    if bits.len() != 60 {
-        return None;
-    }
+    jjy_decode17(bits)?;
     match (bits[53], bits[54]) {
         (1, 0) => Some(true),
         (1, 1) => Some(false),
@@ -966,7 +1000,18 @@ impl VersionVector17 {
         Some(Self { entries: out })
     }
     pub fn valid(&self) -> bool {
-        VersionVector17::normalised(&self.entries).as_ref() == Some(self)
+        // Exactly the normalised form, checked in O(n)
+        // without cloning/sorting: at most
+        // MAX_CLOCK_NODES17 entries, node ids strictly
+        // increasing (sorted, no duplicates), and no zero
+        // counters (normalisation drops those). Anything
+        // else would change under `normalised`, so this is
+        // equivalent to comparing against it — but cheap
+        // enough to run once per vector in bulk operations
+        // instead of once per pair.
+        self.entries.len() <= MAX_CLOCK_NODES17
+            && self.entries.iter().all(|&(_, counter)| counter > 0)
+            && self.entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
     }
     pub fn get(&self, node: u32) -> u64 {
         self.entries
@@ -996,18 +1041,37 @@ impl VersionVector17 {
         if !self.valid() || !other.valid() {
             return None;
         }
+        // Both entry lists are sorted by node (validity),
+        // so one merge pass replaces a linear `get` scan
+        // per entry: O(n + m), not O(n * m).
         let mut less = false;
         let mut greater = false;
-        for &(node, counter) in &self.entries {
-            let theirs = other.get(node);
-            less |= counter < theirs;
-            greater |= counter > theirs;
-        }
-        for &(node, counter) in &other.entries {
-            if self.get(node) == 0 && counter > 0 {
-                less = true;
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let (node, counter) = self.entries[i];
+            let (other_node, other_counter) = other.entries[j];
+            match node.cmp(&other_node) {
+                std::cmp::Ordering::Less => {
+                    greater = true; // counter > 0 = absent
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    less = true; // absent = 0 < other_counter
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    less |= counter < other_counter;
+                    greater |= counter > other_counter;
+                    i += 1;
+                    j += 1;
+                }
+            }
+            if less && greater {
+                return Some(Causal17::Concurrent);
             }
         }
+        greater |= i < self.entries.len();
+        less |= j < other.entries.len();
         Some(match (less, greater) {
             (false, false) => Causal17::Equal,
             (true, false) => Causal17::Before,
@@ -1038,20 +1102,77 @@ impl VersionVector17 {
         if versions.len() > MAX_CLOCK_NODES17 {
             return None;
         }
-        let mut out = Vec::new();
-        for (i, v) in versions.iter().enumerate() {
-            if !v.valid() {
-                return None;
+        // Validate each vector once, up front. Comparing
+        // every pair through `compare` revalidated (and
+        // previously cloned/sorted) both vectors per pair:
+        // 256 versions of 256 entries was ~65k validations
+        // of 256 entries each.
+        if versions.iter().any(|v| !v.valid()) {
+            return None;
+        }
+        // A dominator must have a strictly larger counter
+        // sum, so process versions in descending-sum
+        // groups: a version can only be dominated by a
+        // maximal version from an earlier (larger-sum)
+        // group — domination is transitive, so checking
+        // the maximals found so far suffices, and versions
+        // within one sum group never dominate each other
+        // (equal sums plus componentwise <= means equal).
+        // The all-equal case therefore needs no pair
+        // comparisons at all.
+        let sums: Vec<u128> = versions
+            .iter()
+            .map(|v| v.entries.iter().map(|&(_, c)| u128::from(c)).sum())
+            .collect();
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(sums[i]));
+        // `v` componentwise <= `other`; with the caller's
+        // strictly larger sum for `other` that is exactly
+        // `v` causally Before `other`. Both lists are
+        // sorted, so this is one merge pass with early
+        // exit on the first counter `other` cannot cover.
+        let dominated_by = |v: &VersionVector17, other: &VersionVector17| {
+            let mut j = 0;
+            for &(node, counter) in &v.entries {
+                while j < other.entries.len() && other.entries[j].0 < node {
+                    j += 1;
+                }
+                match other.entries.get(j) {
+                    Some(&(other_node, other_counter))
+                        if other_node == node && other_counter >= counter => {}
+                    _ => return false,
+                }
             }
-            let dominated = versions
+            true
+        };
+        let mut maximal = vec![false; versions.len()];
+        let mut earlier_maximals: Vec<usize> = Vec::new();
+        let mut start = 0;
+        while start < order.len() {
+            let mut end = start + 1;
+            while end < order.len() && sums[order[end]] == sums[order[start]] {
+                end += 1;
+            }
+            let mut group_maximals = Vec::new();
+            for &i in &order[start..end] {
+                let dominated = earlier_maximals
+                    .iter()
+                    .any(|&j| dominated_by(&versions[i], &versions[j]));
+                if !dominated {
+                    maximal[i] = true;
+                    group_maximals.push(i);
+                }
+            }
+            earlier_maximals.extend(group_maximals);
+            start = end;
+        }
+        Some(
+            maximal
                 .iter()
                 .enumerate()
-                .any(|(j, other)| i != j && v.compare(other) == Some(Causal17::Before));
-            if !dominated {
-                out.push(i);
-            }
-        }
-        Some(out)
+                .filter_map(|(i, &is_maximal)| is_maximal.then_some(i))
+                .collect(),
+        )
     }
 }
 
@@ -1463,25 +1584,38 @@ impl SnowflakeGenerator17 {
         })
     }
     pub fn next_id(&mut self, now_ms: i64) -> Option<u64> {
+        // A forged generator (invalid layout, worker wider
+        // than the layout) is refused before any shift by
+        // its bit widths — and, like every refusal below,
+        // without mutating state.
+        if !self.layout.valid() || self.worker >> self.layout.worker_bits != 0 {
+            return None;
+        }
         if !bounded_unix_ms17(now_ms) || self.minted >= MAX_GENERATED_IDS17 as u64 {
             return None;
         }
-        let effective = if now_ms > self.last_ms {
-            self.sequence = 0;
-            now_ms
+        // Compute the candidate (timestamp, sequence)
+        // without touching `self`, and commit only once
+        // `compose` has accepted it. Mutating first meant
+        // a refused mint (e.g. a timestamp beyond the
+        // layout's range, which reset the sequence to 0)
+        // left the generator able to reissue an id it had
+        // already minted at the previous timestamp.
+        let (effective, sequence) = if now_ms > self.last_ms {
+            (now_ms, 0)
         } else if now_ms == self.last_ms || self.policy == RollbackPolicy17::Borrow {
             // Same ms, or borrowed time under rollback.
-            self.sequence = self.sequence.checked_add(1)?;
-            if self.sequence >> self.layout.sequence_bits != 0 {
-                self.sequence -= 1;
+            let sequence = self.sequence.checked_add(1)?;
+            if sequence >> self.layout.sequence_bits != 0 {
                 return None; // exhausted; caller waits a ms
             }
-            self.last_ms
+            (self.last_ms, sequence)
         } else {
             return None; // rollback under Refuse
         };
-        let id = self.layout.compose(effective, self.worker, self.sequence)?;
+        let id = self.layout.compose(effective, self.worker, sequence)?;
         self.last_ms = effective;
+        self.sequence = sequence;
         self.minted += 1;
         Some(id)
     }

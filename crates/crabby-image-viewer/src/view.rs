@@ -158,8 +158,22 @@ impl ViewTransform {
 
     /// Set an absolute scale (1.0 = 100%), zooming around `anchor`.
     pub fn set_scale_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, scale: f32) {
-        if scale.is_finite() && scale > 0.0 && self.scale.is_finite() && self.scale > 0.0 {
-            self.zoom_at(vp, img_w, img_h, anchor, scale / self.scale);
+        if scale.is_finite() && scale > 0.0 {
+            // Repair forged scale like zoom_at/clamp_pan do:
+            // NaN made this a permanent no-op, and a
+            // subnormal scale overflowed the factor to inf.
+            if !self.scale.is_finite() || self.scale <= 0.0 {
+                self.scale = 1.0;
+            }
+            let factor = scale / self.scale;
+            if factor.is_finite() && factor > 0.0 {
+                self.zoom_at(vp, img_w, img_h, anchor, factor);
+            } else {
+                // Direct set: zoom_at's factor path cannot
+                // represent this ratio.
+                self.scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+                self.clamp_pan(vp, img_w, img_h);
+            }
         }
     }
 
@@ -171,6 +185,10 @@ impl ViewTransform {
             || !self.pan.y.is_finite()
             || !p.x.is_finite()
             || !p.y.is_finite()
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
         {
             return Point::ZERO;
         }
@@ -194,9 +212,12 @@ pub fn fit_scale(vp: Rect, img_w: u32, img_h: u32, rotation: Rotation) -> f32 {
     {
         return 1.0;
     }
+    // Fit means the whole image inside the viewport: the
+    // interactive zoom floor must not clamp fit, or a huge
+    // image "fits" overflowing the window many times over.
     (vp.width() / rw as f32)
         .min(vp.height() / rh as f32)
-        .clamp(MIN_SCALE, MAX_SCALE)
+        .clamp(f32::MIN_POSITIVE, MAX_SCALE)
 }
 
 /// Map rotated-image coordinates back to original-image coordinates.

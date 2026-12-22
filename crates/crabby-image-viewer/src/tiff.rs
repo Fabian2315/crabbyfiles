@@ -1022,7 +1022,7 @@ fn decompress(
                     .checked_sub(4)
                     .and_then(|at| raw.get(at..))
                     .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
-                if tail != Some(adler) {
+                if tail != Some(adler) || crate::metadata::zlib_exact_len(raw) != Some(raw.len()) {
                     return Err(
                         "TIFF Deflate segment does not end with its Adler-32                          (trailing bytes or corrupt stream)"
                             .into(),

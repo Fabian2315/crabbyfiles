@@ -217,6 +217,13 @@ impl ConfigWatcher {
         }
         match self.pending {
             Some((fp, since)) if fp == snap.fingerprint => {
+                if now_ms < since {
+                    // Clock stepped back past the arming time:
+                    // re-arm from now instead of wedging the
+                    // debounce until wall time catches up.
+                    self.pending = Some((fp, now_ms));
+                    return None;
+                }
                 if now_ms.saturating_sub(since) < CONFIG_DEBOUNCE_MS || defer {
                     return None;
                 }
@@ -270,6 +277,23 @@ impl ConfigWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_clock_step_back_does_not_wedge_debounce() {
+        let path = temp_path("clockback");
+        std::fs::write(&path, "[personalization]\ntheme = \"dark\"\n").unwrap();
+        let mut w = ConfigWatcher::new(path.clone());
+        std::fs::write(&path, "[personalization]\ntheme = \"light\"\n").unwrap();
+        // Arm the debounce at a far-future clock reading, then
+        // the loop clock steps back (restart / correction).
+        assert!(w.poll(1_000_000, false).is_none());
+        assert!(w.poll(2_000, false).is_none());
+        match w.poll(2_000 + CONFIG_DEBOUNCE_MS, false) {
+            Some(ConfigReload::Changed(cfg)) => {
+                assert_eq!(cfg.get_string("personalization.theme"), Some("light"));
+            }
+            other => panic!("expected Changed after clock step back, got {other:?}"),
+        }
+    }
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {

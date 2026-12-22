@@ -277,9 +277,10 @@ pub use folder_compare::{
     apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
     sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+    FolderHashMode, FolderRenameCandidate, FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
+    FolderSyncApplyOptions, FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan,
+    FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES,
+    MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
@@ -476,11 +477,13 @@ pub use net::{
 };
 
 pub use library::{
-    compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
-    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, FolderViewState,
-    FolderViewStore, ItemMeta, LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState,
-    Recents, Section, Session, SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState,
-    ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP, SESSION_HISTORY_CAP,
+    compare_trees, history_navigate, history_step, parse_sections, plan_organize, plan_sync, quote,
+    unique_path, unquote, unquote_array, Collection, CompareOptions, DiffEntry, DiffKind,
+    Favorites, FolderViewState, FolderViewStore, ItemMeta, LibraryStore, OrganizeMove,
+    OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session, SyncAction, SyncActionKind,
+    SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP,
+    SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS, SESSION_PATH_MAX_BYTES,
+    SESSION_TAB_SELECTION_CAP,
 };
 
 pub use sftp::{

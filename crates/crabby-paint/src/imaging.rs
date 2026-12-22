@@ -1505,20 +1505,32 @@ pub fn draw_jittered_stroke(
     let radius = clamp_or(radius, 0.5, 256.0, 6.0);
     let hardness = clamp_or(hardness, 0.0, 1.0, 0.85);
     let base_a = ((color >> 24) & 0xff) as f32;
-    let mut laid = 0usize;
+    // Plan and charge stamps x clipped stamp area before
+    // painting (proof round 8): sample count and radius
+    // were capped separately, their product was not.
+    // Over-budget strokes refuse whole and unmutated.
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    let mut plan: Vec<(f32, f32, f32, u32)> = Vec::new();
+    let mut work = 0u64;
     for s in sample_stroke(points, spacing_px, jitter_px, seed, curve) {
         let a = (base_a * s.pressure).round() as u32;
         if a == 0 {
             continue;
         }
-        canvas.stamp(
-            s.x,
-            s.y,
-            (radius * (0.1 + 0.9 * s.pressure)).max(0.4),
-            (color & 0x00ff_ffff) | (a << 24),
-            hardness,
-        );
-        laid += 1;
+        let r = (radius * (0.1 + 0.9 * s.pressure)).max(0.4);
+        let x0 = (s.x as f64 - r as f64).floor().max(0.0);
+        let x1 = (s.x as f64 + r as f64).ceil().min(cw);
+        let y0 = (s.y as f64 - r as f64).floor().max(0.0);
+        let y1 = (s.y as f64 + r as f64).ceil().min(ch);
+        work = work.saturating_add(((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64);
+        if work > crate::paint_ops::MAX_STROKE_WORK {
+            return 0;
+        }
+        plan.push((s.x, s.y, r, (color & 0x00ff_ffff) | (a << 24)));
+    }
+    let laid = plan.len();
+    for (x, y, r, stamp_color) in plan {
+        canvas.stamp(x, y, r, stamp_color, hardness);
     }
     laid
 }

@@ -180,8 +180,14 @@ client (implicit TLS and STARTTLS; no downgrade path):
   QRESYNC/CONDSTORE flag refresh (ENABLE CONDSTORE with
   SELECT (CONDSTORE) fallback; batched header FETCH on
   [NOMODSEQ] or without CONDSTORE),
-  expunge reconciliation, and UIDVALIDITY relabeling, with
-  per-folder state persisted between cycles. After a successful
+  expunge reconciliation, and UIDVALIDITY relabeling (including
+  copies filed elsewhere as pending offline moves, re-matched
+  by Message-ID under the new validity), with per-folder state
+  persisted between cycles. Flag records are modseq-ordered so
+  stale or duplicated deliveries cannot roll flags back,
+  duplicate local copies of one UID reconcile together, IDLE
+  events only act on labels naming that folder/validity, and a
+  mailbox missing from LIST is reported with local mail kept. After a successful
   cycle a persistent IDLE watcher (one login, DONE + re-IDLE
   rounds, exponential-backoff reconnect) triggers resync on new
   mail; a server without IDLE falls back to labeled 5-minute
