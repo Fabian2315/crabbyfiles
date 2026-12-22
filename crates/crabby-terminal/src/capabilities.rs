@@ -206,7 +206,11 @@ impl Support {
     pub fn merge(self, other: Support) -> Support {
         match (self, other) {
             (Support::Confirmed, _) | (_, Support::Confirmed) => Support::Confirmed,
-            (Support::No, Support::Advertised) | (Support::Advertised, Support::No) => Support::No,
+            // A proven `No` beats advertisement *and* absence of
+            // evidence: merging in `Unknown` (e.g. an
+            // unrecognised DECRQM status) must not resurrect a
+            // feature the terminal disowned (proof round 10).
+            (Support::No, _) | (_, Support::No) => Support::No,
             (a, b) => a.max(b),
         }
     }
@@ -218,9 +222,13 @@ impl Support {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     support: Vec<(Feature, Support)>,
-    /// `TERM` value or XTVERSION name, when known. Bounded and
-    /// control-free (sanitised on construction).
+    /// Terminal program name (`TERM_PROGRAM` / XTVERSION),
+    /// when known. Bounded and control-free.
     pub terminal_name: Option<String>,
+    /// The `TERM` value itself, kept separate from
+    /// `terminal_name`: conflating them exported
+    /// `TERM=WezTerm` to children (proof round 4).
+    pub term: Option<String>,
     /// Version string from XTVERSION / `TERM_PROGRAM_VERSION`.
     pub terminal_version: Option<String>,
     /// Colour depth implied by the strongest colour feature:
@@ -236,6 +244,7 @@ impl Default for Capabilities {
                 .map(|&f| (f, Support::Unknown))
                 .collect(),
             terminal_name: None,
+            term: None,
             terminal_version: None,
             color_depth_bits: 0,
         }
@@ -307,7 +316,7 @@ impl Capabilities {
     /// Values are bounded and control-free by construction.
     pub fn child_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
-        let term = match &self.terminal_name {
+        let term = match &self.term {
             Some(name) if is_sane_term(name) => name.clone(),
             _ if self.usable(Feature::Palette256) || self.usable(Feature::TrueColor) => {
                 "xterm-256color".to_string()
@@ -344,7 +353,7 @@ pub fn is_sane_term(value: &str) -> bool {
 pub fn sanitize_terminal_text(value: &str) -> String {
     let mut out: String = value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect();
     out = out.trim().to_string();
@@ -361,7 +370,7 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
     let mut caps = Capabilities::default();
     let term = get("TERM").unwrap_or("");
     if is_sane_term(term) {
-        caps.terminal_name = Some(term.to_string());
+        caps.term = Some(term.to_string());
     }
     if let Some(program) = get("TERM_PROGRAM") {
         let clean = sanitize_terminal_text(program);
@@ -377,7 +386,14 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
     }
 
     let term_lower = term.to_ascii_lowercase();
-    let family = |needle: &str| term_lower.contains(needle);
+    // Family detection is component-wise, never substring:
+    // `notkitty` / `xterm-kittyevil` must not advertise kitty
+    // graphics or OSC 52 clipboard (proof round 10).
+    let family = |needle: &str| {
+        term_lower
+            .split('-')
+            .any(|component| component == needle || (needle == "iterm" && component == "iterm2"))
+    };
 
     if family("256color")
         || family("kitty")
@@ -525,6 +541,11 @@ pub struct SecondaryDa {
 
 pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
     let params = csi_response_params(input, b'c', Some(b'>'))?;
+    if params.len() > 3 {
+        // DA2 is exactly type;version;extra — extra fields are
+        // a different (or hostile) response, not padding.
+        return None;
+    }
     Some(SecondaryDa {
         terminal_type: params.first().copied().flatten(),
         version: params.get(1).copied().flatten(),
@@ -585,8 +606,24 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
     let body = body.strip_suffix("$y")?;
     let body = body.strip_prefix('?').unwrap_or(body);
     let mut parts = body.split(';');
-    let mode: u32 = parts.next()?.parse().ok()?;
-    let status: u32 = parts.next()?.parse().ok()?;
+    // Canonical decimal only, mode in the registry domain:
+    // `+2026`, `02026` and mode 100000 are not DECRQM replies
+    // any terminal sends (proof round 10).
+    let canonical = |raw: &str| -> Option<u32> {
+        if raw.is_empty()
+            || raw.len() > 5
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+            || (raw.len() > 1 && raw.starts_with('0'))
+        {
+            return None;
+        }
+        raw.parse().ok()
+    };
+    let mode: u32 = canonical(parts.next()?)?;
+    if mode > crate::mode_report::MAX_MODE_NUMBER {
+        return None;
+    }
+    let status: u32 = canonical(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -616,14 +653,15 @@ pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
 /// `(name, version)`; either may be empty-string-free `None`.
 pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     let text = String::from_utf8_lossy(input);
+    // The DCS introducer and ST terminator are part of the
+    // response: bare text is not an XTVERSION reply, however
+    // name-shaped it looks (proof round 10).
     let body = text
         .strip_prefix("\x1bP>|")
-        .or_else(|| text.strip_prefix("\x1bP> |"))
-        .unwrap_or(&text);
+        .or_else(|| text.strip_prefix("\x1bP> |"))?;
     let body = body
         .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\u{9c}'))
-        .unwrap_or(body);
+        .or_else(|| body.strip_suffix('\u{9c}'))?;
     let body = sanitize_terminal_text(body);
     if body.is_empty() {
         return None;
@@ -729,9 +767,16 @@ pub fn negotiate(caps: &Capabilities, requirements: &[Requirement]) -> Negotiati
         if caps.usable(requirement.feature) {
             continue;
         }
-        if requirement.fallback.is_empty() {
-            unsupported.push(requirement.feature);
-        } else {
+        // A whitespace-only fallback is no fallback, and a
+        // feature listed twice is still one missing feature.
+        if requirement.fallback.trim().is_empty() {
+            degraded.retain(|(f, _)| *f != requirement.feature);
+            if !unsupported.contains(&requirement.feature) {
+                unsupported.push(requirement.feature);
+            }
+        } else if !unsupported.contains(&requirement.feature)
+            && !degraded.iter().any(|(f, _)| *f == requirement.feature)
+        {
             degraded.push((requirement.feature, requirement.fallback));
         }
     }

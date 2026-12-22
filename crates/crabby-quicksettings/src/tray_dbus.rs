@@ -31,7 +31,10 @@
 
 use std::time::Duration;
 
-use platform::dbus::{Message, MessageType, Value};
+use platform::dbus::Value;
+#[cfg(unix)]
+use platform::dbus::{Message, MessageType};
+#[cfg(unix)]
 use platform::dbus_client::{session_bus_addresses, Connection};
 
 use crate::tray::{
@@ -39,9 +42,13 @@ use crate::tray::{
     MAX_MENU_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
 };
 
+#[cfg(unix)]
 const PROPS: &str = "org.freedesktop.DBus.Properties";
+#[cfg(unix)]
 const DBUS: &str = "org.freedesktop.DBus";
+#[cfg(unix)]
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
+#[cfg(unix)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Registered-item strings / property dicts from a hostile app
 /// or watcher are capped before any allocation-heavy work.
@@ -75,13 +82,15 @@ pub fn valid_bus_name(name: &str) -> bool {
     }
     if let Some(unique) = name.strip_prefix(':') {
         let mut parts = unique.split('.');
+        // Canonical unique-name numbers: no leading zeros.
+        let canon = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
         return matches!(
             (parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), None)
-                if !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
+            (Some(a), Some(b), None) if canon(a) && canon(b)
         );
     }
     name.contains('.')
@@ -111,8 +120,13 @@ pub fn valid_object_path(path: &str) -> bool {
 /// (`service/path`, service may itself contain no `/`) into
 /// (service, path). A bare service means the default path.
 pub fn parse_registered(entry: &str) -> Option<(String, String)> {
-    let entry = entry.trim();
-    if entry.is_empty() || entry.len() > 512 || entry.chars().any(|c| c.is_control()) {
+    // No silent trim: surrounding whitespace/control is a
+    // malformed registration string, not a service name.
+    if entry.is_empty()
+        || entry.len() > 512
+        || entry.trim() != entry
+        || entry.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let (service, path) = match entry.find('/') {
@@ -153,16 +167,35 @@ fn bounded_clone(v: &Value, depth: u8) -> Value {
     if depth > 6 {
         return Value::Bool(false);
     }
+    // Signatures are short type codes; a hostile peer must not
+    // make us clone a megabyte "signature" verbatim either.
+    let bounded_sig = |sig: &str| -> String {
+        if sig.len() <= 255 {
+            sig.to_string()
+        } else {
+            sig.chars().take(255).collect()
+        }
+    };
     match v {
         Value::String(s) | Value::ObjectPath(s) if s.len() > MAX_STR => {
-            Value::String(s.chars().take(MAX_STR).collect())
+            // Byte cap, not char cap: 4096 four-byte chars would
+            // otherwise clone 16 KiB under a 4 KiB promise.
+            let mut out = String::new();
+            for c in s.chars() {
+                if out.len() + c.len_utf8() > MAX_STR {
+                    break;
+                }
+                out.push(c);
+            }
+            Value::String(out)
         }
+        Value::Signature(sig) => Value::Signature(bounded_sig(sig)),
         Value::Variant { signature, value } => Value::Variant {
-            signature: signature.clone(),
+            signature: bounded_sig(signature),
             value: Box::new(bounded_clone(value, depth + 1)),
         },
         Value::Array { element, items } => Value::Array {
-            element: element.clone(),
+            element: bounded_sig(element),
             items: items
                 .iter()
                 .take(MAX_ITEMS)
@@ -197,18 +230,71 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         Value::Array { items, .. } => items,
         _ => return Vec::new(),
     };
-    let mut out = Vec::new();
-    for item in items.iter().take(MAX_PROPS) {
-        if let Value::DictEntry(k, val) = item {
-            if let Some(key) = as_str(k) {
-                if key.len() > 128 || out.iter().any(|(k, _)| k == key) {
-                    continue;
+    // Scan past a junk prefix, but bounded, and known SNI /
+    // dbusmenu keys are collected first (proof9): 200 junk
+    // entries before Status must not crowd the real property
+    // out of the cap. Differing duplicate keys still poison
+    // the property (main, proof175); identical duplicates
+    // collapse. Poisoning is judged across both passes, so a
+    // differing known-key duplicate seen in pass 0 cannot
+    // re-enter as an unknown key in pass 1 (it is known, so
+    // pass 1 skips it anyway) and vice versa.
+    const KNOWN: &[&str] = &[
+        "Status",
+        "Id",
+        "Title",
+        "Category",
+        "IconName",
+        "IconPixmap",
+        "OverlayIconName",
+        "OverlayIconPixmap",
+        "AttentionIconName",
+        "AttentionIconPixmap",
+        "AttentionMovieName",
+        "ToolTip",
+        "Menu",
+        "ItemIsMenu",
+        "label",
+        "type",
+        "enabled",
+        "visible",
+        "icon-name",
+        "icon-data",
+        "toggle-type",
+        "toggle-state",
+        "children-display",
+        "shortcut",
+        "disposition",
+        "accessible-desc",
+    ];
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut poisoned: Vec<String> = Vec::new();
+    for pass in 0..2 {
+        for item in items.iter().take(8192) {
+            if out.len() >= MAX_PROPS {
+                break;
+            }
+            if let Value::DictEntry(k, val) = item {
+                if let Some(key) = as_str(k) {
+                    if (pass == 0) != KNOWN.contains(&key) {
+                        continue;
+                    }
+                    if key.len() > 128 || poisoned.iter().any(|k| k == key) {
+                        continue;
+                    }
+                    let inner = match &**val {
+                        Value::Variant { value, .. } => bounded_clone(value, 0),
+                        other => bounded_clone(other, 0),
+                    };
+                    match out.iter().position(|(k, _)| k == key) {
+                        Some(i) if out[i].1 == inner => {}
+                        Some(i) => {
+                            out.remove(i);
+                            poisoned.push(key.to_string());
+                        }
+                        None => out.push((key.to_string(), inner)),
+                    }
                 }
-                let inner = match &**val {
-                    Value::Variant { value, .. } => bounded_clone(value, 0),
-                    other => bounded_clone(other, 0),
-                };
-                out.push((key.to_string(), inner));
             }
         }
     }
@@ -216,7 +302,21 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
 }
 
 fn prop<'a>(props: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
-    props.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    // Differing duplicates poison the property (proof175,
+    // prop_pairs parity): neither Status spelling is evidence
+    // when a raw pair list carries both. Identical duplicates
+    // keep the value.
+    let mut found: Option<&Value> = None;
+    for (k, v) in props {
+        if k == key {
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev == v => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 /// Build a (not yet sanitized) TrayItem from SNI properties.
@@ -253,10 +353,34 @@ pub fn item_from_props(service: &str, path: &str, props: &[(String, Value)]) -> 
             (t, x) => format!("{t} — {x}"),
         };
     }
+    // An over-long or spoof-shaped Id/Menu is dropped to its
+    // fallback (service / no menu) here, rather than refusing
+    // the whole item at registration or carrying a path-like
+    // identity into the registry.
+    let raw_id = get("Id");
+    let app_id = if raw_id.len() <= 256
+        && !raw_id.is_empty()
+        && raw_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && !raw_id.starts_with(['.', '-'])
+        && !raw_id.ends_with(['.', '-'])
+        && !raw_id.contains("..")
+    {
+        raw_id
+    } else {
+        String::new()
+    };
+    let raw_menu = get("Menu");
+    let menu_path = if valid_object_path(&raw_menu) {
+        raw_menu
+    } else {
+        String::new()
+    };
     TrayItem {
         service: service.to_string(),
         path: path.to_string(),
-        app_id: get("Id"),
+        app_id,
         title: get("Title"),
         category: TrayCategory::from_sni_value(&get("Category"))
             .unwrap_or(TrayCategory::ApplicationStatus),
@@ -264,7 +388,7 @@ pub fn item_from_props(service: &str, path: &str, props: &[(String, Value)]) -> 
         status: TrayStatus::from_sni_value(&get("Status")).unwrap_or(TrayStatus::Passive),
         icon_name: get("IconName"),
         tooltip,
-        menu_path: get("Menu"),
+        menu_path,
         menu_entries: Vec::new(),
         menu_items: Vec::new(),
         pinned: false,
@@ -280,8 +404,19 @@ pub fn parse_menu_layout(values: &[Value]) -> Vec<TrayMenuEntry> {
     // Visited-node budget: empty-label nodes push nothing, so
     // the item cap alone cannot bound a branching hostile tree.
     let mut budget = 512usize;
-    if let Some(root) = values.get(1) {
-        walk_menu(root, 0, true, &mut out, &mut budget);
+    // Exact (u revision, root) shape (proof9); trailing
+    // values or a wrong-typed revision are not a GetLayout
+    // reply. Main's walk_menu signature/poisoning retained.
+    if values.len() == 2 && matches!(values.first(), Some(Value::UInt32(_))) {
+        walk_menu(
+            &values[1],
+            0,
+            true,
+            None,
+            &mut Vec::new(),
+            &mut out,
+            &mut budget,
+        );
     }
     out
 }
@@ -290,6 +425,8 @@ fn walk_menu(
     node: &Value,
     depth: u8,
     is_root: bool,
+    root_id: Option<i32>,
+    poisoned_ids: &mut Vec<i32>,
     out: &mut Vec<TrayMenuEntry>,
     budget: &mut usize,
 ) {
@@ -319,23 +456,55 @@ fn walk_menu(
         .chars()
         .take(256)
         .collect();
-    let label = raw_label
+    let label: String = raw_label
         .replace("__", "\u{1}")
         .replace('_', "")
-        .replace('\u{1}', "_");
+        .replace('\u{1}', "_")
+        .chars()
+        // Same spoof alphabet as tray titles: bidi marks,
+        // variation selectors, tags, fillers -- a menu label
+        // must not carry invisible payload either.
+        .filter(|c| !crate::tray::is_format_spoof(*c))
+        .collect();
     let separator = prop(&props, "type").and_then(as_str) == Some("separator");
-    let enabled = !matches!(prop(&props, "enabled"), Some(Value::Bool(false)));
-    let visible = !matches!(prop(&props, "visible"), Some(Value::Bool(false)));
-    // Duplicate ids make a click ambiguous: first entry wins.
-    if !is_root && (separator || !label.trim().is_empty()) && !out.iter().any(|e| e.id == id) {
-        out.push(TrayMenuEntry {
+    // dbusmenu defaults are true when absent; a present but
+    // wrong-typed value (Int32(0), "false", ...) is not
+    // evidence of enabled/visible and fails closed.
+    let enabled = match prop(&props, "enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => false,
+    };
+    let visible = match prop(&props, "visible") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => false,
+    };
+    // Duplicate ids make a click ambiguous: differing
+    // duplicates drop both (proof175), identical collapse. A
+    // child reusing the root id is refused: that id addresses
+    // the menu root itself (AboutToShow/click), not an entry.
+    if !is_root
+        && Some(id) != root_id
+        && (separator || !label.trim().is_empty())
+        && !poisoned_ids.contains(&id)
+    {
+        let entry = TrayMenuEntry {
             id,
             label: label.trim().to_string(),
             enabled,
             visible,
             separator,
             depth,
-        });
+        };
+        match out.iter().position(|e| e.id == id) {
+            Some(i) if out[i] == entry => {}
+            Some(i) => {
+                out.remove(i);
+                poisoned_ids.push(id);
+            }
+            None => out.push(entry),
+        }
     }
     if let Some(Value::Array { items, .. }) = fields.get(2) {
         for child in items.iter().take(MAX_MENU_ITEMS * 2) {
@@ -343,6 +512,8 @@ fn walk_menu(
                 child,
                 if is_root { 0 } else { depth + 1 },
                 false,
+                if is_root { Some(id) } else { root_id },
+                poisoned_ids,
                 out,
                 budget,
             );
@@ -419,15 +590,141 @@ pub fn menu_click_allowed(item: &TrayItem, entry_id: i32) -> bool {
             .any(|e| e.id == entry_id && e.clickable())
 }
 
+/// Whether a `StatusNotifierItemRegistered/Unregistered`
+/// signal may be acted on. In host role only the watcher's
+/// current unique owner may announce registrations: any app
+/// can otherwise fake an unregister of a victim item, or a
+/// register that makes us call `GetAll`/`GetLayout` on an
+/// arbitrary service/path. Unknown owner fails closed.
+pub fn watcher_signal_allowed(role: TrayRole, sender: &str, watcher_owner: Option<&str>) -> bool {
+    role == TrayRole::Host
+        && watcher_owner.is_some_and(|owner| !owner.is_empty() && owner == sender)
+        && valid_bus_name(sender)
+}
+
+/// Resolve an item/menu signal to the *registered* item it
+/// may refresh. Signal senders are unique names while items
+/// are often registered under a well-known name, so matching
+/// on sender alone both misses real updates and — worse —
+/// fetching `(sender, path)` would register a spoofing app
+/// as a new item at a victim's path. Only an already
+/// registered item (by exact service+path, by menu path, or
+/// the sender's sole registered item) may be refreshed, and
+/// always via its registered service name.
+pub fn resolve_signal_item(
+    registry: &TrayRegistry,
+    owners: &[(String, String)],
+    sender: &str,
+    path: &str,
+) -> Option<(String, String)> {
+    if !valid_bus_name(sender) || !valid_object_path(path) {
+        return None;
+    }
+    let items = registry.ordered();
+    // Exact service, or a well-known service whose recorded
+    // unique owner is the sender (learned at fetch time via
+    // GetNameOwner — most items share /StatusNotifierItem, so
+    // path alone cannot identify the sender's item).
+    let owned = |service: &str| {
+        service == sender
+            || owners
+                .iter()
+                .any(|(svc, owner)| svc == service && owner == sender)
+    };
+    if let Some(item) = items
+        .iter()
+        .find(|i| owned(&i.service) && (i.path == path || i.menu_path == path))
+    {
+        return Some((item.service.clone(), item.path.clone()));
+    }
+    // No owner record: only an unambiguous path/menu match may
+    // be refreshed (refetching reads the registered owner's
+    // own properties, so a spoofed signal can at most cause a
+    // refresh of real state, never inject sender data).
+    let mut hits = items
+        .iter()
+        .filter(|i| i.path == path || (!i.menu_path.is_empty() && i.menu_path == path));
+    let first = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some((first.service.clone(), first.path.clone()))
+}
+
+/// Parse a `RegisteredStatusNotifierItems` Get reply.
+/// `None` = malformed reply shape (caller must keep its
+/// current registry, not treat it as "watcher lists
+/// nothing" and drop every item); `Some` is the deduped,
+/// capped list of valid entries.
+pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>> {
+    if values.len() != 1 {
+        return None;
+    }
+    let mut cur = values.first()?;
+    for _ in 0..8 {
+        match cur {
+            Value::Variant { value, .. } => cur = value,
+            _ => break,
+        }
+    }
+    let Value::Array { items, .. } = cur else {
+        return None;
+    };
+    let mut seen: Vec<(String, String)> = Vec::new();
+    // Junk strings must not crowd valid items out of the raw
+    // scan cap; the stored list stays capped below.
+    for item in items.iter().take(MAX_REGISTERED * 16) {
+        if let Some(pair) = as_str(item).and_then(parse_registered) {
+            if !seen.contains(&pair) {
+                seen.push(pair);
+            }
+        }
+        // Registry cap: fetching more items than can be stored
+        // only multiplies 3s timeouts.
+        if seen.len() >= crate::tray::MAX_TRAY_ITEMS {
+            break;
+        }
+    }
+    Some(seen)
+}
+
+/// Exact string arguments for a watcher method call: wrong
+/// arity or a non-string argument is malformed, never
+/// coerced to "" (which host registration would read as
+/// "the sender itself").
+fn exact_string_args(args: &[Value], count: usize) -> Option<Vec<String>> {
+    if args.len() != count {
+        return None;
+    }
+    args.iter()
+        .map(|a| match a {
+            Value::String(s) if s.len() <= 512 && !s.chars().any(char::is_control) => {
+                Some(s.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
 pub struct SniTransport {
     conn: Connection,
     pub role: TrayRole,
     pub registry: TrayRegistry,
     hosts: Vec<String>,
+    /// Unique name of the watcher owner (host role only),
+    /// learned via GetNameOwner and NameOwnerChanged; watcher
+    /// signals from anyone else are ignored.
+    watcher_owner: Option<String>,
+    /// (well-known service, unique owner) learned at fetch
+    /// time, so item signals (sent from the unique name) can
+    /// be attributed to the registered item.
+    item_owners: Vec<(String, String)>,
     /// Last transport event for the status line (honest, capped).
     pub last_event: String,
 }
 
+#[cfg(unix)]
 impl SniTransport {
     /// Connect to the session bus and take the watcher or host
     /// role. Errors are returned verbatim for the status line;
@@ -450,6 +747,8 @@ impl SniTransport {
             role,
             registry: TrayRegistry::new(),
             hosts: Vec::new(),
+            watcher_owner: None,
+            item_owners: Vec::new(),
             last_event: String::new(),
         };
         // Watch registrations, item signals and owner changes.
@@ -468,6 +767,7 @@ impl SniTransport {
                         .into();
             }
             TrayRole::Host => {
+                t.watcher_owner = t.query_watcher_owner();
                 let me = t.conn.unique_name().to_string();
                 t.conn
                     .call_timeout(
@@ -489,6 +789,30 @@ impl SniTransport {
         Ok(t)
     }
 
+    fn query_watcher_owner(&mut self) -> Option<String> {
+        self.query_name_owner(WATCHER_SERVICE)
+    }
+
+    fn query_name_owner(&mut self, name: &str) -> Option<String> {
+        let values = self
+            .conn
+            .call_timeout(
+                Some(DBUS),
+                DBUS_PATH,
+                Some(DBUS),
+                "GetNameOwner",
+                &[Value::String(name.into())],
+                CALL_TIMEOUT,
+            )
+            .ok()?;
+        match values.first() {
+            Some(Value::String(owner)) if valid_bus_name(owner) && owner.starts_with(':') => {
+                Some(owner.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn refresh_registered(&mut self) -> Result<(), String> {
         let values = self
             .conn
@@ -504,23 +828,12 @@ impl SniTransport {
                 CALL_TIMEOUT,
             )
             .map_err(|e| e.to_string())?;
-        let mut seen = Vec::new();
-        if let Some(Value::Variant { value, .. }) = values.into_iter().next() {
-            if let Value::Array { items, .. } = *value {
-                for item in items.iter().take(MAX_REGISTERED) {
-                    if let Some(entry) = as_str(item) {
-                        if let Some(pair) = parse_registered(entry) {
-                            // A watcher listing the same item 512
-                            // times must not make us fetch it 512
-                            // times (3s timeout each).
-                            if !seen.contains(&pair) {
-                                seen.push(pair);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // A malformed reply is not an empty registry: keep
+        // current items and report the failure instead of
+        // dropping everything on a hostile/buggy watcher reply.
+        let seen = parse_registered_reply(&values).ok_or_else(|| {
+            "watcher returned a malformed RegisteredStatusNotifierItems".to_string()
+        })?;
         for (service, path) in &seen {
             self.fetch_item(service, path);
         }
@@ -540,8 +853,14 @@ impl SniTransport {
 
     /// Fetch one item's properties + menu and register it.
     /// Failures keep any previous entry and are noted, never
-    /// replaced with invented data.
-    pub fn fetch_item(&mut self, service: &str, path: &str) {
+    /// replaced with invented data. Returns whether the item
+    /// is registered afterwards — the only case a caller may
+    /// announce `StatusNotifierItemRegistered` for it.
+    pub fn fetch_item(&mut self, service: &str, path: &str) -> bool {
+        if !valid_bus_name(service) || !valid_object_path(path) {
+            self.last_event = format!("Refused tray fetch for malformed identity {service}{path}");
+            return false;
+        }
         let props = match self.conn.call_timeout(
             Some(service),
             path,
@@ -553,11 +872,11 @@ impl SniTransport {
             Ok(values) => values.first().map(prop_pairs).unwrap_or_default(),
             Err(e) => {
                 self.last_event = format!("Tray item {service}{path} unreadable: {e}");
-                return;
+                return self.registry.get(service, path).is_some();
             }
         };
         let mut item = item_from_props(service, path, &props);
-        if !item.menu_path.is_empty() && item.menu_path != "/" {
+        if valid_object_path(&item.menu_path) {
             if let Ok(values) = self.conn.call_timeout(
                 Some(service),
                 &item.menu_path.clone(),
@@ -577,9 +896,19 @@ impl SniTransport {
         match self.registry.try_register(item) {
             Ok(_) => {
                 self.last_event = format!("Tray item registered: {title} ({service})");
+                if !service.starts_with(':') {
+                    if let Some(owner) = self.query_name_owner(service) {
+                        self.item_owners.retain(|(svc, _)| svc != service);
+                        if self.item_owners.len() < crate::tray::MAX_TRAY_ITEMS {
+                            self.item_owners.push((service.to_string(), owner));
+                        }
+                    }
+                }
+                true
             }
             Err(e) => {
                 self.last_event = format!("Tray item {service}{path} refused: {e}");
+                self.registry.get(service, path).is_some()
             }
         }
     }
@@ -630,8 +959,15 @@ impl SniTransport {
             (Some(WATCHER_SERVICE), "RegisterStatusNotifierItem") => {
                 // Argument is a service name or an object path
                 // (then the sender owns it), per spec.
-                let arg = args.first().and_then(as_str).unwrap_or("").to_string();
-                let (service, path) = if let Some((s, p)) = registration_target(&arg, &sender) {
+                let Some(argv) = exact_string_args(&args, 1) else {
+                    self.reply_error(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "RegisterStatusNotifierItem needs one string argument",
+                    );
+                    return true;
+                };
+                let (service, path) = if let Some((s, p)) = registration_target(&argv[0], &sender) {
                     (s, p)
                 } else {
                     self.reply_error(
@@ -641,16 +977,37 @@ impl SniTransport {
                     );
                     return true;
                 };
-                self.reply(msg, &[]);
-                self.fetch_item(&service, &path);
-                self.emit(
-                    "StatusNotifierItemRegistered",
-                    &[Value::String(format!("{service}{path}"))],
-                );
+                // Success reply + Registered signal only when
+                // the item was actually fetched and registered;
+                // announcing an unreadable/refused item is a
+                // false-ready signal other hosts would trust.
+                if self.fetch_item(&service, &path) {
+                    self.reply(msg, &[]);
+                    self.emit(
+                        "StatusNotifierItemRegistered",
+                        &[Value::String(format!("{service}{path}"))],
+                    );
+                } else {
+                    self.reply_error(
+                        msg,
+                        "org.freedesktop.DBus.Error.Failed",
+                        "tray item could not be read or registered",
+                    );
+                }
                 true
             }
             (Some(WATCHER_SERVICE), "RegisterStatusNotifierHost") => {
-                let arg = args.first().and_then(as_str).unwrap_or("").to_string();
+                // A non-string/extra argument must not coerce to
+                // "" (= sender) and register the caller.
+                let Some(argv) = exact_string_args(&args, 1) else {
+                    self.reply_error(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "RegisterStatusNotifierHost needs one string argument",
+                    );
+                    return true;
+                };
+                let arg = argv[0].clone();
                 // Success reply + signal only on accept /
                 // already-present; a rejected name gets an
                 // error and no StatusNotifierHostRegistered.
@@ -669,8 +1026,15 @@ impl SniTransport {
                 true
             }
             (Some(PROPS), "Get") => {
-                let iface = args.first().and_then(as_str).unwrap_or("");
-                let key = args.get(1).and_then(as_str).unwrap_or("");
+                let Some(argv) = exact_string_args(&args, 2) else {
+                    self.reply_error(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "Properties.Get needs interface and property strings",
+                    );
+                    return true;
+                };
+                let (iface, key) = (argv[0].as_str(), argv[1].as_str());
                 if iface != WATCHER_SERVICE {
                     self.reply_error(
                         msg,
@@ -704,7 +1068,9 @@ impl SniTransport {
                 true
             }
             (Some(PROPS), "GetAll") => {
-                if args.first().and_then(as_str) != Some(WATCHER_SERVICE) {
+                if exact_string_args(&args, 1).map(|a| a[0].clone()).as_deref()
+                    != Some(WATCHER_SERVICE)
+                {
                     self.reply_error(
                         msg,
                         "org.freedesktop.DBus.Error.UnknownInterface",
@@ -734,7 +1100,7 @@ impl SniTransport {
                 self.reply(msg, &[dict]);
                 true
             }
-            (Some("org.freedesktop.DBus.Introspectable"), "Introspect") => {
+            (Some("org.freedesktop.DBus.Introspectable"), "Introspect") if args.is_empty() => {
                 self.reply(msg, &[Value::String(WATCHER_INTROSPECT.to_string())]);
                 true
             }
@@ -745,12 +1111,33 @@ impl SniTransport {
     /// Process pending bus traffic for up to `timeout`.
     /// Returns true when the registry changed (redraw/persist).
     pub fn poll(&mut self, timeout: Duration) -> bool {
-        let before: Vec<String> = self
-            .registry
-            .ordered()
-            .iter()
-            .map(|i| format!("{}|{:?}|{}", i.key(), i.status, i.title))
-            .collect();
+        let fingerprint = |t: &Self| -> Vec<String> {
+            // Every rendered field, not just title/status: a
+            // menu/tooltip/icon/category-only change must still
+            // report "changed" or the UI keeps stale entries.
+            t.registry
+                .ordered()
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}",
+                        i.key(),
+                        i.status,
+                        i.category,
+                        i.title,
+                        i.tooltip,
+                        i.icon_name,
+                        i.menu_path,
+                        i.menu_entries
+                            .iter()
+                            .map(|e| (e.id, &e.label, e.enabled, e.visible, e.separator))
+                            .collect::<Vec<_>>(),
+                        i.pinned
+                    )
+                })
+                .collect()
+        };
+        let before = fingerprint(self);
         // Drain a bounded burst so a chatty app cannot starve UI.
         for n in 0..64 {
             let wait = if n == 0 { timeout } else { Duration::ZERO };
@@ -764,13 +1151,7 @@ impl SniTransport {
             };
             self.handle(msg);
         }
-        let after: Vec<String> = self
-            .registry
-            .ordered()
-            .iter()
-            .map(|i| format!("{}|{:?}|{}", i.key(), i.status, i.title))
-            .collect();
-        before != after
+        before != fingerprint(self)
     }
 
     fn handle(&mut self, msg: Message) {
@@ -795,7 +1176,12 @@ impl SniTransport {
                 let args = msg.body_values().unwrap_or_default();
                 match (iface, member) {
                     (WATCHER_SERVICE, "StatusNotifierItemRegistered") => {
-                        if self.role == TrayRole::Host {
+                        // Only the watcher owner may announce
+                        // registrations; a random app faking this
+                        // signal must not make us fetch arbitrary
+                        // services or unregister victims.
+                        if watcher_signal_allowed(self.role, &sender, self.watcher_owner.as_deref())
+                        {
                             if let Some((s, p)) =
                                 args.first().and_then(as_str).and_then(parse_registered)
                             {
@@ -804,7 +1190,8 @@ impl SniTransport {
                         }
                     }
                     (WATCHER_SERVICE, "StatusNotifierItemUnregistered") => {
-                        if self.role == TrayRole::Host {
+                        if watcher_signal_allowed(self.role, &sender, self.watcher_owner.as_deref())
+                        {
                             if let Some((s, p)) =
                                 args.first().and_then(as_str).and_then(parse_registered)
                             {
@@ -820,8 +1207,21 @@ impl SniTransport {
                             .and_then(as_str)
                             .and_then(TrayStatus::from_sni_value)
                         {
+                            // Direct update only from the item's
+                            // own registered service; otherwise
+                            // refetch the registered item so the
+                            // status comes from its real owner,
+                            // never register the signal sender as
+                            // a new item at a victim's path.
                             if !self.registry.set_status(&sender, &path, status) {
-                                self.fetch_item(&sender, &path);
+                                if let Some((s, p)) = resolve_signal_item(
+                                    &self.registry,
+                                    &self.item_owners,
+                                    &sender,
+                                    &path,
+                                ) {
+                                    self.fetch_item(&s, &p);
+                                }
                             }
                         }
                     }
@@ -830,36 +1230,73 @@ impl SniTransport {
                     | (ITEM_INTERFACE, "NewToolTip")
                     | (ITEM_INTERFACE, "NewAttentionIcon")
                     | (MENU_INTERFACE, "LayoutUpdated") => {
-                        // Refetch the item (menu path differs from
-                        // item path; resolve by owner).
+                        // Refetch only an already-registered item,
+                        // via its registered service (see
+                        // resolve_signal_item).
                         let path = msg.fields.path.clone().unwrap_or_default();
-                        let item_path = if self.registry.get(&sender, &path).is_some() {
-                            path
-                        } else {
-                            self.registry
-                                .ordered()
-                                .iter()
-                                .find(|i| i.service == sender)
-                                .map(|i| i.path.clone())
-                                .unwrap_or(path)
-                        };
-                        if self.registry.get(&sender, &item_path).is_some() {
-                            self.fetch_item(&sender, &item_path);
+                        if let Some((s, p)) =
+                            resolve_signal_item(&self.registry, &self.item_owners, &sender, &path)
+                        {
+                            self.fetch_item(&s, &p);
                         }
                     }
                     (DBUS, "NameOwnerChanged") => {
+                        // Only the bus daemon itself may report
+                        // owner changes.
+                        if sender != DBUS {
+                            return;
+                        }
                         let name = args.first().and_then(as_str).unwrap_or("");
                         let new_owner = args.get(2).and_then(as_str).unwrap_or("");
-                        if new_owner.is_empty() && !name.is_empty() {
-                            let removed = self.registry.owner_vanished(name);
-                            self.hosts.retain(|h| h != name);
-                            if removed > 0 {
-                                self.last_event =
-                                    format!("Tray app {name} exited; {removed} item(s) removed.");
-                                if self.role == TrayRole::Watcher {
+                        if name.is_empty() || !valid_bus_name(name) {
+                            return;
+                        }
+                        if name == WATCHER_SERVICE && self.role == TrayRole::Host {
+                            // Watcher changed hands (or vanished):
+                            // the old watcher's registry is stale.
+                            self.watcher_owner = if new_owner.is_empty() {
+                                None
+                            } else {
+                                Some(new_owner.to_string())
+                            };
+                            for item in self
+                                .registry
+                                .ordered()
+                                .iter()
+                                .map(|i| (i.service.clone(), i.path.clone()))
+                                .collect::<Vec<_>>()
+                            {
+                                self.registry.unregister(&item.0, &item.1);
+                            }
+                            if !new_owner.is_empty() {
+                                let _ = self.refresh_registered();
+                            }
+                            self.last_event = "Tray watcher changed; registry refreshed.".into();
+                            return;
+                        }
+                        // Vanished *or taken over by a new owner*:
+                        // items/hosts under that name belonged to
+                        // the old process and are stale either way.
+                        let removed_items: Vec<(String, String)> = self
+                            .registry
+                            .ordered()
+                            .iter()
+                            .filter(|i| i.service == name)
+                            .map(|i| (i.service.clone(), i.path.clone()))
+                            .collect();
+                        let removed = self.registry.owner_vanished(name);
+                        self.hosts.retain(|h| h != name);
+                        self.item_owners
+                            .retain(|(svc, owner)| svc != name && owner != name);
+                        if removed > 0 {
+                            self.last_event = format!(
+                                "Tray app {name} exited or changed owner; {removed} item(s) removed."
+                            );
+                            if self.role == TrayRole::Watcher {
+                                for (service, path) in removed_items {
                                     self.emit(
                                         "StatusNotifierItemUnregistered",
-                                        &[Value::String(name.to_string())],
+                                        &[Value::String(format!("{service}{path}"))],
                                     );
                                 }
                             }
@@ -889,10 +1326,31 @@ impl SniTransport {
             .map_err(|e| format!("{member} to {} failed: {e}", item.title))
     }
 
+    fn check_coords(x: i32, y: i32) -> Result<(), String> {
+        // Pointer coordinates are screen positions; extremes
+        // are a caller bug/hostile value, not a click.
+        // unsigned_abs: i32::MIN.abs() panics in debug and
+        // wraps negative in release, bypassing the check.
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+            return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        // unsigned_abs for the same i32::MIN reason as above.
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
+        }
+        Ok(())
+    }
+
     pub fn activate(&mut self, item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         self.item_call(item, "Activate", &[Value::Int32(x), Value::Int32(y)])
     }
     pub fn secondary_activate(&mut self, item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         self.item_call(
             item,
             "SecondaryActivate",
@@ -900,9 +1358,11 @@ impl SniTransport {
         )
     }
     pub fn context_menu(&mut self, item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         self.item_call(item, "ContextMenu", &[Value::Int32(x), Value::Int32(y)])
     }
     pub fn scroll(&mut self, item: &TrayItem, delta: i32, horizontal: bool) -> Result<(), String> {
+        Self::check_scroll_delta(delta)?;
         self.item_call(
             item,
             "Scroll",
@@ -953,6 +1413,63 @@ impl SniTransport {
     }
 }
 
+/// Non-Unix stub: D-Bus session transport is Unix-only, so
+/// connect refuses honestly and the tray stays empty/demo.
+#[cfg(not(unix))]
+pub struct SniTransport {
+    pub role: TrayRole,
+    pub registry: TrayRegistry,
+    pub last_event: String,
+}
+
+#[cfg(not(unix))]
+impl SniTransport {
+    pub fn connect() -> Result<SniTransport, String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn fetch_item(&mut self, _service: &str, _path: &str) {}
+    fn check_coords(x: i32, y: i32) -> Result<(), String> {
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+            return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
+        }
+        Ok(())
+    }
+    pub fn poll(&mut self, _timeout: Duration) -> bool {
+        false
+    }
+    pub fn activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn secondary_activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn context_menu(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn scroll(
+        &mut self,
+        _item: &TrayItem,
+        delta: i32,
+        _horizontal: bool,
+    ) -> Result<(), String> {
+        Self::check_scroll_delta(delta)?;
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn menu_click(&mut self, _item: &TrayItem, _entry_id: i32) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+}
+
+#[cfg(unix)]
 const WATCHER_INTROSPECT: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node><interface name="org.kde.StatusNotifierWatcher">
 <method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method>
@@ -1245,8 +1762,8 @@ mod proof_tests {
         ];
         let entries = parse_menu_layout(&layout);
         assert!(entries.iter().all(|e| e.label.chars().count() <= 256));
-        // Duplicate ids: only the first entry with an id is kept,
-        // so a click can never be ambiguous.
+        // Differing duplicate ids drop both (proof175), so a
+        // click can never be ambiguous.
         let mk = |id: i32, label: &str| {
             variant(Value::Struct(vec![
                 Value::Int32(id),
@@ -1272,7 +1789,7 @@ mod proof_tests {
         let entries = parse_menu_layout(&layout);
         assert_eq!(
             entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
-            vec!["First", "Third"]
+            vec!["Third"]
         );
     }
 
@@ -1436,5 +1953,456 @@ mod proof_tests2 {
         assert!(!menu_click_allowed(&item, 99), "nonexistent");
         item.service = "evil name".into();
         assert!(!menu_click_allowed(&item, 1), "forged service");
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    fn variant(v: Value) -> Value {
+        Value::variant(v).unwrap()
+    }
+
+    #[test]
+    fn duplicate_property_differing_poisons() {
+        let props = vec![
+            ("Status".to_string(), Value::String("Passive".into())),
+            ("Status".to_string(), Value::String("NeedsAttention".into())),
+            ("Title".to_string(), Value::String("Mail".into())),
+            ("Title".to_string(), Value::String("Spoofed".into())),
+        ];
+        let item = item_from_props(":1.42", "/StatusNotifierItem", &props);
+        assert_eq!(item.status, TrayStatus::Passive);
+        assert_eq!(item.title, "", "differing duplicates poison (proof175)");
+    }
+
+    #[test]
+    fn bounded_clone_caps_signatures_and_bytes() {
+        let huge_sig = "a".repeat(100_000);
+        let v = Value::Variant {
+            signature: huge_sig.clone(),
+            value: Box::new(Value::Array {
+                element: huge_sig.clone(),
+                items: vec![Value::Signature(huge_sig)],
+            }),
+        };
+        let cloned = bounded_clone(&v, 0);
+        let Value::Variant { signature, value } = cloned else {
+            panic!("variant")
+        };
+        assert!(signature.len() <= 255);
+        let Value::Array { element, items } = *value else {
+            panic!("array")
+        };
+        assert!(element.len() <= 255);
+        assert!(matches!(&items[0], Value::Signature(s) if s.len() <= 255));
+        // Byte cap: four-byte chars cannot exceed 4096 bytes.
+        let wide = Value::String("🦀".repeat(5000));
+        let Value::String(out) = bounded_clone(&wide, 0) else {
+            panic!("string")
+        };
+        assert!(out.len() <= 4096, "cloned {} bytes", out.len());
+    }
+
+    #[test]
+    fn menu_wrong_typed_enabled_visible_fail_closed() {
+        let node = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict("s", "v", vec![]),
+            Value::array(
+                "v",
+                vec![variant(Value::Struct(vec![
+                    Value::Int32(1),
+                    Value::dict(
+                        "s",
+                        "v",
+                        vec![
+                            (
+                                Value::String("label".into()),
+                                variant(Value::String("Open\u{202e} now".into())),
+                            ),
+                            (Value::String("enabled".into()), variant(Value::Int32(0))),
+                            (
+                                Value::String("visible".into()),
+                                variant(Value::String("false".into())),
+                            ),
+                        ],
+                    ),
+                    Value::array("v", vec![]),
+                ]))],
+            ),
+        ]);
+        let entries = parse_menu_layout(&[Value::UInt32(1), node]);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].enabled, "Int32(0) is not enabled evidence");
+        assert!(!entries[0].visible, "\"false\" is not visible evidence");
+        assert!(!entries[0].clickable());
+        assert!(!entries[0].label.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn watcher_signals_only_from_watcher_owner() {
+        assert!(watcher_signal_allowed(
+            TrayRole::Host,
+            ":1.10",
+            Some(":1.10")
+        ));
+        assert!(!watcher_signal_allowed(
+            TrayRole::Host,
+            ":1.99",
+            Some(":1.10")
+        ));
+        assert!(!watcher_signal_allowed(TrayRole::Host, ":1.10", None));
+        assert!(!watcher_signal_allowed(
+            TrayRole::Watcher,
+            ":1.10",
+            Some(":1.10")
+        ));
+    }
+
+    #[test]
+    fn signal_resolution_never_registers_sender() {
+        let mut registry = TrayRegistry::new();
+        let mut item = item_from_props(
+            "org.example.Mail",
+            "/StatusNotifierItem",
+            &[("Title".to_string(), Value::String("Mail".into()))],
+        );
+        item.menu_path = "/MenuBar".into();
+        registry.try_register(item).unwrap();
+        let mut other = item_from_props(
+            "org.example.Chat",
+            "/StatusNotifierItem",
+            &[("Title".to_string(), Value::String("Chat".into()))],
+        );
+        other.menu_path = "/ChatMenu".into();
+        registry.try_register(other).unwrap();
+        // Unknown sender at a shared path: ambiguous, no refresh
+        // target, and certainly not (sender, path) as a new item.
+        assert_eq!(
+            resolve_signal_item(&registry, &[], ":1.99", "/StatusNotifierItem"),
+            None
+        );
+        // Recorded owner resolves to its registered service.
+        let owners = vec![("org.example.Mail".to_string(), ":1.42".to_string())];
+        assert_eq!(
+            resolve_signal_item(&registry, &owners, ":1.42", "/StatusNotifierItem"),
+            Some((
+                "org.example.Mail".to_string(),
+                "/StatusNotifierItem".to_string()
+            ))
+        );
+        // Menu path resolves unambiguously.
+        assert_eq!(
+            resolve_signal_item(&registry, &[], ":1.99", "/ChatMenu"),
+            Some((
+                "org.example.Chat".to_string(),
+                "/StatusNotifierItem".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_signal_item(&registry, &[], "evil name", "/MenuBar"),
+            None
+        );
+    }
+
+    #[test]
+    fn registered_reply_malformed_is_not_empty() {
+        assert_eq!(parse_registered_reply(&[]), None);
+        assert_eq!(parse_registered_reply(&[Value::String("x".into())]), None);
+        assert_eq!(
+            parse_registered_reply(&[variant(Value::array("s", vec![]))]),
+            Some(vec![])
+        );
+        let reply = vec![variant(Value::array(
+            "s",
+            vec![
+                Value::String("org.example.Mail/StatusNotifierItem".into()),
+                Value::String("org.example.Mail/StatusNotifierItem".into()),
+                Value::String("not a service".into()),
+            ],
+        ))];
+        assert_eq!(
+            parse_registered_reply(&reply),
+            Some(vec![(
+                "org.example.Mail".to_string(),
+                "/StatusNotifierItem".to_string()
+            )])
+        );
+    }
+
+    #[test]
+    fn exact_string_args_reject_coercion() {
+        assert_eq!(
+            exact_string_args(&[Value::String(":1.42".into())], 1),
+            Some(vec![":1.42".to_string()])
+        );
+        assert_eq!(exact_string_args(&[Value::Int32(0)], 1), None);
+        assert_eq!(exact_string_args(&[], 1), None);
+        assert_eq!(
+            exact_string_args(&[Value::String("a".into()), Value::String("b".into())], 1),
+            None
+        );
+        assert_eq!(
+            exact_string_args(&[variant(Value::String("a".into()))], 1),
+            None,
+            "variant-wrapped arg is not a string arg"
+        );
+    }
+
+    #[test]
+    fn item_from_props_clears_spoof_id_and_menu() {
+        let props = vec![
+            (
+                "Id".to_string(),
+                Value::String("org.example.Other App".into()),
+            ),
+            ("Menu".to_string(), Value::String("/bad menu".into())),
+            ("Title".to_string(), Value::String("Mail".into())),
+        ];
+        let item = item_from_props("org.example.Mail", "/StatusNotifierItem", &props);
+        assert_eq!(item.app_id, "");
+        assert_eq!(item.menu_path, "");
+    }
+
+    #[test]
+    fn tray_coords_and_scroll_reject_i32_min() {
+        // Regression: i32::MIN.abs() panicked in debug and
+        // wrapped negative in release, passing both checks.
+        assert!(SniTransport::check_coords(i32::MIN, 0).is_err());
+        assert!(SniTransport::check_coords(0, i32::MIN).is_err());
+        assert!(SniTransport::check_coords(i32::MAX, 0).is_err());
+        assert!(SniTransport::check_coords(100_000, -100_000).is_ok());
+        assert!(SniTransport::check_coords(100_001, 0).is_err());
+        assert!(SniTransport::check_coords(0, -100_001).is_err());
+        assert!(SniTransport::check_scroll_delta(i32::MIN).is_err());
+        assert!(SniTransport::check_scroll_delta(i32::MAX).is_err());
+        assert!(SniTransport::check_scroll_delta(0).is_err());
+        assert!(SniTransport::check_scroll_delta(10_000).is_ok());
+        assert!(SniTransport::check_scroll_delta(-10_000).is_ok());
+        assert!(SniTransport::check_scroll_delta(10_001).is_err());
+        assert!(SniTransport::check_scroll_delta(-10_001).is_err());
+    }
+    #[test]
+    fn proof62_registered_no_trim_and_menu_label_format_free() {
+        assert_eq!(parse_registered(" org.example.App"), None);
+        assert_eq!(parse_registered("org.example.App\n"), None);
+        assert_eq!(parse_registered(":01.42/StatusNotifierItem"), None);
+        assert_eq!(parse_registered(":1.042/StatusNotifierItem"), None);
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        let layout = vec![
+            Value::UInt32(1),
+            entry(
+                0,
+                "",
+                vec![entry(1, "A\u{061c}B\u{206a}C\u{e0041}D\u{fe0f}E", vec![])],
+            ),
+        ];
+        assert_eq!(parse_menu_layout(&layout)[0].label, "ABCDE");
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        fn variant(v: Value) -> Value {
+            Value::variant(v).unwrap()
+        }
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let layout = vec![
+                Value::UInt32(1),
+                entry(0, "", vec![entry(1, &format!("a{c}b"), vec![])]),
+            ];
+            assert_eq!(parse_menu_layout(&layout)[0].label, "ab", "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    fn variant(v: Value) -> Value {
+        Value::variant(v).unwrap()
+    }
+    fn node(id: i32, label: &str, children: Vec<Value>) -> Value {
+        Value::Struct(vec![
+            Value::Int32(id),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    variant(Value::String(label.into())),
+                )],
+            ),
+            Value::array("v", children),
+        ])
+    }
+    #[test]
+    fn proof175_differing_duplicate_props_and_menu_ids_poison() {
+        // Differing duplicate SNI properties are ambiguous, not
+        // first-wins: Title falls back empty, Status Passive.
+        let props = vec![
+            ("Status".to_string(), Value::String("NeedsAttention".into())),
+            ("Status".to_string(), Value::String("Passive".into())),
+            ("Title".to_string(), Value::String("Mail".into())),
+            ("Title".to_string(), Value::String("Spoofed".into())),
+            ("Id".to_string(), Value::String("mail".into())),
+            ("Id".to_string(), Value::String("mail".into())),
+        ];
+        let item = item_from_props(":1.75", "/StatusNotifierItem", &props);
+        assert_eq!(item.status, TrayStatus::Passive);
+        assert_eq!(item.title, "");
+        assert_eq!(item.app_id, "mail", "identical duplicates keep");
+        // Differing duplicate menu ids drop both; a child reusing
+        // the root id (0, the AboutToShow/click root) is refused.
+        let root = node(
+            0,
+            "",
+            vec![
+                variant(node(5, "Open", vec![])),
+                variant(node(5, "Delete everything", vec![])),
+                variant(node(0, "Root spoof", vec![])),
+                variant(node(6, "Quit", vec![])),
+                variant(node(6, "Quit", vec![])),
+            ],
+        );
+        let entries = parse_menu_layout(&[Value::UInt32(1), root]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].label, "Quit");
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_junk_prefix_does_not_crowd_out_valid_props_or_items() {
+        // 200 junk dict entries before the real Status prop:
+        // the raw-entry cap must not hide it (a hidden
+        // NeedsAttention / hidden Passive both misreport).
+        let mut entries: Vec<(Value, Value)> = (0..200)
+            .map(|i| {
+                (
+                    Value::String(format!("Junk{i}")),
+                    Value::variant(Value::String("x".into())).unwrap(),
+                )
+            })
+            .collect();
+        entries.push((
+            Value::String("Status".into()),
+            Value::variant(Value::String("NeedsAttention".into())).unwrap(),
+        ));
+        let props = prop_pairs(&Value::dict("s", "v", entries));
+        assert!(
+            props.iter().any(|(k, _)| k == "Status"),
+            "valid prop crowded out by junk prefix"
+        );
+        // Same for the registered-items reply.
+        let mut items: Vec<Value> = (0..600)
+            .map(|_| Value::String("not a service!!".into()))
+            .collect();
+        items.push(Value::String("org.example.App".into()));
+        let reply = parse_registered_reply(&[Value::array("s", items)]).unwrap();
+        assert_eq!(reply.len(), 1, "valid item crowded out: {reply:?}");
+        // Extra trailing reply values are malformed.
+        assert!(parse_registered_reply(&[
+            Value::array("s", vec![]),
+            Value::String("trailing".into())
+        ])
+        .is_none());
+    }
+    #[test]
+    fn proof9_menu_label_spoof_chars_stripped() {
+        let label = "Open\u{061c}\u{fe0f}\u{e0041}\u{180e}Settings";
+        let node = Value::Struct(vec![
+            Value::Int32(1),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    Value::variant(Value::String(label.into())).unwrap(),
+                )],
+            ),
+            Value::array("v", vec![]),
+        ]);
+        let root = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict("s", "v", vec![]),
+            Value::array("v", vec![Value::variant(node).unwrap()]),
+        ]);
+        let entries = parse_menu_layout(&[Value::UInt32(1), root]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "OpenSettings");
+    }
+    #[test]
+    fn proof9_menu_layout_exact_shape() {
+        let child = Value::Struct(vec![
+            Value::Int32(1),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    Value::variant(Value::String("Open".into())).unwrap(),
+                )],
+            ),
+            Value::array("v", vec![]),
+        ]);
+        let root = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict("s", "v", vec![]),
+            Value::array("v", vec![Value::variant(child).unwrap()]),
+        ]);
+        assert_eq!(
+            parse_menu_layout(&[Value::UInt32(1), root.clone()]).len(),
+            1
+        );
+        // Wrong-typed revision / trailing values: not a reply.
+        assert!(parse_menu_layout(&[Value::String("1".into()), root.clone()]).is_empty());
+        assert!(parse_menu_layout(&[Value::UInt32(1), root.clone(), Value::UInt32(2)]).is_empty());
+        assert!(parse_menu_layout(&[Value::UInt32(1)]).is_empty());
     }
 }

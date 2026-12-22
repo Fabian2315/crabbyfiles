@@ -104,6 +104,12 @@ impl DateTime {
         })
     }
 
+    /// Struct-literal dates can bypass `new`; consumers that
+    /// schedule from a date must check it is a real one.
+    pub fn is_valid(self) -> bool {
+        DateTime::new(self.year, self.month, self.day, self.hour, self.min) == Some(self)
+    }
+
     pub fn to_minutes(self) -> i64 {
         days_from_civil(self.year, self.month, self.day)
             .saturating_mul(1440)
@@ -213,8 +219,12 @@ impl Trigger {
                     Ok(())
                 }
             }
-            Trigger::Interval { minutes, .. } => {
-                if minutes == 0 || minutes > 60 * 24 * 366 {
+            Trigger::Interval { minutes, anchor } => {
+                if !anchor.is_valid() {
+                    Err(SchedulerError::InvalidTrigger(
+                        "interval anchor is not a real date".into(),
+                    ))
+                } else if minutes == 0 || minutes > 60 * 24 * 366 {
                     Err(SchedulerError::InvalidTrigger(
                         "interval must be 1 minute to 1 year".into(),
                     ))
@@ -254,7 +264,7 @@ impl Trigger {
         // A struct-literal trigger can bypass validate()
         // (Interval{minutes:0} would divide by zero below);
         // an invalid trigger simply has no next run.
-        if self.validate().is_err() {
+        if self.validate().is_err() || !after.is_valid() {
             return None;
         }
         match *self {
@@ -326,7 +336,7 @@ impl Trigger {
             Trigger::Interval { minutes, .. } => minutes as i64 + 1,
             Trigger::AtLogon | Trigger::AtBoot => return None,
         };
-        if self.validate().is_err() {
+        if self.validate().is_err() || !now.is_valid() {
             return None;
         }
         let mut cursor = now.add_minutes(-lookback_min);
@@ -430,11 +440,18 @@ pub fn valid_task_id(id: &str) -> bool {
 /// Program must be a bare name or absolute path with no shell
 /// metacharacters or whitespace — argv is passed directly.
 pub fn valid_program(program: &str) -> bool {
+    // Bare name or absolute path only: a relative path
+    // (`./evil`, `bin/evil`) resolves against whatever cwd
+    // the integrator happens to have, and a leading dash
+    // reads as an option to anything that re-parses argv.
     !program.is_empty()
         && program.len() <= 512
+        && !program.starts_with('-')
+        && (program.starts_with('/') || !program.contains('/'))
+        && !program.starts_with("//")
         && !program
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || ";|&$`\"'<>*?~#(){}".contains(c))
+            .any(|c| c.is_control() || c.is_whitespace() || ";|&$`\"'<>*?~#(){}\\:".contains(c))
         && !program.contains("..")
 }
 
@@ -444,7 +461,18 @@ impl Task {
             return Err(SchedulerError::InvalidId(self.id.clone()));
         }
         let name = self.name.trim();
-        if name.is_empty() || name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
+        if name.is_empty()
+            || name.chars().count() > 80
+            || name.chars().any(|c| {
+                c.is_control()
+                    || matches!(c,
+                        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}' | '\u{fe00}'..='\u{fe0f}')
+            })
+        {
             return Err(SchedulerError::InvalidName);
         }
         if !valid_program(&self.program) {
@@ -543,12 +571,26 @@ impl Scheduler {
         if !self.enabled {
             return Vec::new();
         }
+        // Forged task lists bypass add(): invalid tasks are
+        // never due, and a duplicate id's later copy cannot
+        // shadow the first (e.g. re-enable a disabled task).
+        let mut seen: Vec<&str> = Vec::new();
         self.tasks
             .iter()
+            .filter(|t| {
+                let first = !seen.contains(&t.id.as_str());
+                seen.push(t.id.as_str());
+                first && t.validate().is_ok()
+            })
             .filter(|t| t.enabled && t.missed == MissedPolicy::RunOnce)
             .filter_map(|t| {
                 let slot = t.trigger.previous_run(now)?;
-                let already_ran = t.last_run.map(|lr| lr >= slot).unwrap_or(false);
+                // A future last_run is poison, not proof of a
+                // run: it must not suppress due slots forever.
+                let already_ran = t
+                    .last_run
+                    .map(|lr| lr >= slot && lr <= now)
+                    .unwrap_or(false);
                 if already_ran {
                     None
                 } else {
@@ -562,8 +604,14 @@ impl Scheduler {
         if !self.enabled {
             return Vec::new();
         }
+        let mut seen: Vec<&str> = Vec::new();
         self.tasks
             .iter()
+            .filter(|t| {
+                let first = !seen.contains(&t.id.as_str());
+                seen.push(t.id.as_str());
+                first && t.validate().is_ok()
+            })
             .filter(|t| t.enabled && t.trigger == trigger)
             .collect()
     }
@@ -573,8 +621,14 @@ impl Scheduler {
         if !self.enabled {
             return None;
         }
+        let mut seen: Vec<&str> = Vec::new();
         self.tasks
             .iter()
+            .filter(|t| {
+                let first = !seen.contains(&t.id.as_str());
+                seen.push(t.id.as_str());
+                first && t.validate().is_ok()
+            })
             .filter_map(|t| t.next_run(after).map(|when| (t, when)))
             .min_by_key(|(_, when)| when.to_minutes())
     }
@@ -583,7 +637,20 @@ impl Scheduler {
 
     pub fn to_text(&self) -> String {
         let mut lines = vec![format!("scheduler.enabled={}", self.enabled)];
-        for t in &self.tasks {
+        // Forged lists must not inject lines or duplicate
+        // ids into the file: write only valid tasks, first
+        // copy of an id wins, capped like add().
+        let mut seen: Vec<&str> = Vec::new();
+        for t in self
+            .tasks
+            .iter()
+            .filter(|t| {
+                let first = !seen.contains(&t.id.as_str());
+                seen.push(t.id.as_str());
+                first && t.validate().is_ok()
+            })
+            .take(MAX_TASKS)
+        {
             lines.push(format!("task.{}.name={}", t.id, esc(&t.name)));
             lines.push(format!("task.{}.program={}", t.id, esc(&t.program)));
             for (i, a) in t.args.iter().enumerate() {
@@ -624,6 +691,7 @@ impl Scheduler {
             };
         }
         // Group fields by task id, preserving first-seen order.
+        let mut seen_enabled = false;
         let mut order: Vec<String> = Vec::new();
         let mut fields: Vec<(String, String, String)> = Vec::new();
         for line in text.lines() {
@@ -636,11 +704,18 @@ impl Scheduler {
                 continue;
             };
             if key == "scheduler.enabled" {
-                // Garbage is counted, never silently false
-                // (which would disable every task) or true.
-                match parse_bool(value.trim()) {
-                    Some(b) => sched.enabled = b,
-                    None => dropped += 1,
+                // First line wins like duplicate task fields:
+                // an appended second line must not re-enable a
+                // scheduler the file first disabled. Garbage
+                // is counted, never guessed.
+                if seen_enabled {
+                    dropped += 1;
+                } else {
+                    seen_enabled = true;
+                    match parse_bool(value.trim()) {
+                        Some(b) => sched.enabled = b,
+                        None => dropped += 1,
+                    }
                 }
                 continue;
             }
@@ -652,7 +727,19 @@ impl Scheduler {
                 dropped += 1;
                 continue;
             };
+            // Parse budget: grouping is per-id scans, so cap
+            // distinct ids and total fields well above any
+            // legitimate file (256 tasks x 39 fields) instead
+            // of letting 128 KiB of tiny lines go quadratic.
+            if fields.len() >= 16_384 {
+                dropped += 1;
+                continue;
+            }
             if !order.iter().any(|o| o == id) {
+                if order.len() >= MAX_TASKS * 2 {
+                    dropped += 1;
+                    continue;
+                }
                 order.push(id.to_string());
             }
             fields.push((id.to_string(), field.to_string(), unesc(value)));
@@ -797,27 +884,29 @@ fn trigger_to_text(t: Trigger) -> String {
 fn trigger_from_text(s: &str) -> Option<Trigger> {
     let parts: Vec<&str> = s.split(':').collect();
     let num = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
-    let t = match parts.first().copied()? {
-        "daily" => Trigger::Daily {
+    // Exact arity: trailing fields are not our format and
+    // must not be silently ignored (`logon:evil`).
+    let t = match (parts.first().copied()?, parts.len()) {
+        ("daily", 3) => Trigger::Daily {
             hour: num(1)?,
             min: num(2)?,
         },
-        "weekly" => Trigger::Weekly {
+        ("weekly", 4) => Trigger::Weekly {
             days: u8::try_from(num(1)?).ok()?,
             hour: num(2)?,
             min: num(3)?,
         },
-        "monthly" => Trigger::Monthly {
+        ("monthly", 4) => Trigger::Monthly {
             day: num(1)?,
             hour: num(2)?,
             min: num(3)?,
         },
-        "interval" => Trigger::Interval {
+        ("interval", 3) => Trigger::Interval {
             minutes: num(1)?,
             anchor: minutes_to_datetime(parts.get(2)?.parse::<i64>().ok()?)?,
         },
-        "logon" => Trigger::AtLogon,
-        "boot" => Trigger::AtBoot,
+        ("logon", 1) => Trigger::AtLogon,
+        ("boot", 1) => Trigger::AtBoot,
         _ => return None,
     };
     t.validate().ok()?;
@@ -889,6 +978,124 @@ impl SchedulerSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_duplicate_enabled_line_cannot_reenable() {
+        let text = "scheduler.enabled=false\nscheduler.enabled=true\n";
+        let parsed = Scheduler::from_text(text);
+        assert!(!parsed.scheduler.enabled);
+        assert!(parsed.dropped >= 1);
+    }
+
+    #[test]
+    fn proof8_trigger_extra_fields_refused() {
+        for bad in [
+            "daily:9:00:extra",
+            "logon:evil",
+            "weekly:2:9:00:9",
+            "interval:60:0:1",
+        ] {
+            assert_eq!(trigger_from_text(bad), None, "{bad}");
+        }
+        assert!(trigger_from_text("daily:9:00").is_some());
+    }
+
+    #[test]
+    fn proof8_forged_tasks_never_due_and_duplicates_shadow_nothing() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let mut bad = task(
+            "bad",
+            Trigger::Daily { hour: 9, min: 0 },
+            MissedPolicy::RunOnce,
+        );
+        bad.program = "evil;rm".into();
+        let mut disabled = task("dup", Trigger::AtLogon, MissedPolicy::RunOnce);
+        disabled.enabled = false;
+        let shadow = task("dup", Trigger::AtLogon, MissedPolicy::RunOnce);
+        let sched = Scheduler {
+            tasks: vec![bad, disabled, shadow],
+            enabled: true,
+        };
+        assert!(sched.due_tasks(now).is_empty());
+        assert!(sched.event_tasks(Trigger::AtLogon).is_empty());
+        assert!(sched.next_upcoming(now).is_none());
+    }
+
+    #[test]
+    fn proof8_future_last_run_does_not_suppress_due() {
+        let now = dt(2026, 12, 18, 10, 0);
+        let mut t = task(
+            "job",
+            Trigger::Daily { hour: 9, min: 0 },
+            MissedPolicy::RunOnce,
+        );
+        t.last_run = Some(dt(2030, 1, 1, 0, 0));
+        let sched = Scheduler {
+            tasks: vec![t],
+            enabled: true,
+        };
+        assert_eq!(sched.due_tasks(now).len(), 1);
+    }
+
+    #[test]
+    fn proof8_invalid_anchor_and_invalid_after_have_no_next_run() {
+        let anchor = DateTime {
+            year: 2026,
+            month: 13,
+            day: 40,
+            hour: 99,
+            min: 99,
+        };
+        let iv = Trigger::Interval {
+            minutes: 60,
+            anchor,
+        };
+        assert!(iv.validate().is_err());
+        assert_eq!(iv.next_run(dt(2026, 12, 18, 10, 0)), None);
+        let bad_after = DateTime {
+            year: 2026,
+            month: 2,
+            day: 30,
+            hour: 0,
+            min: 0,
+        };
+        assert_eq!(Trigger::Daily { hour: 9, min: 0 }.next_run(bad_after), None);
+        assert_eq!(
+            Trigger::Daily { hour: 9, min: 0 }.previous_run(bad_after),
+            None
+        );
+    }
+
+    #[test]
+    fn proof8_to_text_forged_task_cannot_inject() {
+        let mut evil = task("ok", Trigger::AtLogon, MissedPolicy::Skip);
+        evil.id = "x.name=pwned\ntask.y".into();
+        let good = task("good", Trigger::AtLogon, MissedPolicy::Skip);
+        let dup = task(
+            "good",
+            Trigger::Daily { hour: 1, min: 0 },
+            MissedPolicy::Skip,
+        );
+        let sched = Scheduler {
+            tasks: vec![evil, good, dup],
+            enabled: true,
+        };
+        let parsed = Scheduler::from_text(&sched.to_text());
+        assert_eq!(parsed.scheduler.tasks.len(), 1);
+        assert_eq!(parsed.scheduler.tasks[0].id, "good");
+        assert_eq!(parsed.scheduler.tasks[0].trigger, Trigger::AtLogon);
+    }
+
+    #[test]
+    fn proof8_program_and_name_spoof_refused() {
+        assert!(!valid_program("./evil"));
+        assert!(!valid_program("bin/evil"));
+        assert!(!valid_program("-rf"));
+        assert!(valid_program("crabby-backup"));
+        assert!(valid_program("/usr/bin/crabby-backup"));
+        let mut t = task("job", Trigger::AtLogon, MissedPolicy::Skip);
+        t.name = "Backup\u{202e}evil".into();
+        assert!(t.validate().is_err());
+    }
     use super::*;
 
     fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime {

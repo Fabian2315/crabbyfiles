@@ -348,13 +348,17 @@ impl<'a> BitReader<'a> {
     fn flag(&mut self) -> DecodeResult<bool> {
         Ok(self.bit()? == 1)
     }
-    /// Unsigned Exp-Golomb ue(v). Leading-zero runs beyond 31
-    /// cannot occur in a valid stream and are refused.
+    /// Unsigned Exp-Golomb ue(v). Leading-zero runs beyond 24
+    /// cannot occur in a valid stream (every ue field here is
+    /// bounded far below 2^25) and are refused: a 31-zero
+    /// prefix yields values near u32::MAX, and callers'
+    /// `ue()? + const` then overflows (debug panic, release
+    /// wrap past the field caps).
     fn ue(&mut self) -> DecodeResult<u32> {
         let mut zeros = 0u32;
         while self.bit()? == 0 {
             zeros += 1;
-            if zeros > 31 {
+            if zeros > 24 {
                 return Err(invalid("Exp-Golomb prefix too long"));
             }
         }
@@ -559,8 +563,8 @@ impl Sps {
             _ => (1, 2 - self.frame_mbs_only as u32),
         };
         (
-            w.saturating_sub((l + r) * sub_w),
-            h.saturating_sub((t + b) * sub_h),
+            w.saturating_sub(l.saturating_add(r).saturating_mul(sub_w)),
+            h.saturating_sub(t.saturating_add(b).saturating_mul(sub_h)),
         )
     }
     pub fn profile_label(&self) -> &'static str {
@@ -8728,5 +8732,88 @@ mod tests {
             let _ = parse_annex_b_access_units(&mutated);
             mutated[i] ^= 0xff;
         }
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn nal(bits: &[bool]) -> Vec<u8> {
+        let mut out = vec![0x67u8];
+        let mut cur = 0u8;
+        let mut n = 0;
+        for &b in bits {
+            cur = (cur << 1) | b as u8;
+            n += 1;
+            if n == 8 {
+                out.push(cur);
+                cur = 0;
+                n = 0;
+            }
+        }
+        // rbsp stop bit + align
+        cur = (cur << 1) | 1;
+        n += 1;
+        if n == 8 {
+            out.push(cur);
+        } else {
+            out.push(cur << (8 - n));
+        }
+        out
+    }
+    fn push(v: &mut Vec<bool>, val: u32, n: u32) {
+        for i in (0..n).rev() {
+            v.push((val >> i) & 1 == 1);
+        }
+    }
+    fn ue(v: &mut Vec<bool>, val: u32) {
+        let code = val + 1;
+        let zeros = 31 - code.leading_zeros();
+        for _ in 0..zeros {
+            v.push(false);
+        }
+        push(v, code, zeros + 1);
+    }
+    fn ue_huge(v: &mut Vec<bool>) {
+        for _ in 0..31 {
+            v.push(false);
+        }
+        for _ in 0..32 {
+            v.push(true);
+        }
+    }
+    #[test]
+    fn proof34_sps_huge_bit_depth_ue_rejected_not_panic() {
+        let mut b = Vec::new();
+        push(&mut b, 100, 8);
+        push(&mut b, 0, 8);
+        push(&mut b, 40, 8);
+        ue(&mut b, 0);
+        ue(&mut b, 1);
+        ue_huge(&mut b);
+        assert!(parse_sps(&nal(&b)).is_err());
+    }
+    #[test]
+    fn proof34_sps_huge_crop_ue_rejected_not_panic() {
+        let mut b = Vec::new();
+        push(&mut b, 66, 8);
+        push(&mut b, 0, 8);
+        push(&mut b, 40, 8);
+        ue(&mut b, 0);
+        ue(&mut b, 0);
+        ue(&mut b, 2);
+        ue(&mut b, 1);
+        b.push(false);
+        ue(&mut b, 79);
+        ue(&mut b, 44);
+        b.push(true);
+        b.push(true);
+        b.push(true);
+        ue_huge(&mut b);
+        ue_huge(&mut b);
+        ue_huge(&mut b);
+        ue_huge(&mut b);
+        b.push(false);
+        assert!(parse_sps(&nal(&b)).is_err());
     }
 }

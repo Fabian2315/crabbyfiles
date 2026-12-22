@@ -50,17 +50,17 @@ fn mail_verbs_registered_with_honest_gating() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "mail")
         .collect();
-    assert_eq!(mail.len(), 41); // 39 + plan_outbox_drain (Leap-14) + assess_message_safety
+    assert_eq!(mail.len(), 100); // Leap-35 mail depth verbs included
     let mutating: Vec<_> = mail.iter().filter(|(d, _, _)| d.mutates).collect();
-    assert_eq!(mutating.len(), 17); // +filter_rules_apply + schedule/cancel_deferral
+    assert_eq!(mutating.len(), 30); // Leap-35 mail depth mutations included
     assert!(
         mutating.iter().all(|(d, _, _)| d.requires_confirmation),
         "every mail mutation is confirmation-gated"
     );
     assert_eq!(
         mail.iter().filter(|(d, _, _)| d.sensitive).count(),
-        22,
-        "metadata lists, body read, exports, sieve, vacation, sender-authentication, filter-rule, deferral-list, threading-plan, retention-plan, storage-report, outbox-drain-plan and message-safety verbs are sensitive"
+        81,
+        "metadata/body reads and the Leap-35 depth verbs over mailbox content are sensitive, excluded from readonly"
     );
     let unavailable: Vec<&str> = mail
         .iter()

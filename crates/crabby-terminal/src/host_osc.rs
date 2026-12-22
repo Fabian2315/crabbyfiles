@@ -48,6 +48,13 @@ pub const DEFAULT_MAX_PER_WINDOW: usize = 5;
 pub const RATE_WINDOW_MS: u64 = 60_000;
 /// Identical notifications inside this window coalesce.
 pub const COALESCE_WINDOW_MS: u64 = 10_000;
+/// Hard ceiling on the gate's per-window allowance, however
+/// `max_per_window` is configured: the sent-timestamp deque
+/// is only as bounded as the allowance, and a hostile config
+/// value must not turn it into unbounded growth.
+pub const MAX_PER_WINDOW: usize = 1024;
+/// Accepted identities remembered for duplicate coalescing.
+pub const MAX_RECENT_IDENTITIES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotificationSource {
@@ -99,15 +106,7 @@ impl Notification {
 /// Text carrying these does not read the way it renders, so
 /// they never survive sanitising.
 pub fn is_hidden_format(ch: char) -> bool {
-    matches!(ch,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    crate::proof2::is_hidden_format(ch)
 }
 
 /// Strip controls, bidi overrides/isolates and zero-width
@@ -149,7 +148,12 @@ pub fn parse_notification(payload: &str) -> Option<Notification> {
     if payload.len() > 16 * 1024 {
         return None;
     }
-    if let Some(rest) = payload.strip_prefix("777;notify;") {
+    // One command grammar with the classifier (proof2):
+    // leading zeros are the same command, so `09;hi` is a
+    // notification here exactly as vt_stream classifies it.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command == 777 {
+        let rest = rest.strip_prefix("notify;")?;
         let (title, body) = match rest.split_once(';') {
             Some((title, body)) => (title, body),
             None => (rest, ""),
@@ -162,15 +166,26 @@ pub fn parse_notification(payload: &str) -> Option<Notification> {
             None,
         );
     }
-    if let Some(rest) = payload.strip_prefix("99;") {
+    if command == 99 {
         // Single-shot form; chunked assembly is the
         // assembler's job, but a complete one-shot parses here.
         let mut assembler = NotificationAssembler::new();
         return assembler.feed_osc99(rest);
     }
-    if let Some(rest) = payload.strip_prefix("9;") {
-        if rest == "9" || rest.starts_with("9;") || rest == "4" || rest.starts_with("4;") {
+    if command == 9 {
+        // Only the exact ConEmu sub-commands are not
+        // notifications: `9;9[;cwd]` and `9;4[;state;%]`.
+        // `9;99;…` is notification text that starts "99;",
+        // as the classifier already had it.
+        let sub = rest.split(';').next().unwrap_or("");
+        let sub_value = crate::proof2::parse_small_decimal(sub, 99);
+        if matches!(sub_value, Some(9) | Some(4))
+            && (rest.len() == sub.len() || rest.as_bytes().get(sub.len()) == Some(&b';'))
+        {
             return None; // cwd / progress, not a notification
+        }
+        if rest.is_empty() {
+            return None;
         }
         return make_notification("", rest, NotificationSource::Osc9, Urgency::Normal, None);
     }
@@ -219,6 +234,12 @@ struct PartialNotification {
     id: String,
     title: String,
     body: String,
+    /// Char counts of title/body, maintained incrementally:
+    /// recounting `field.chars()` per chunk made a sender
+    /// feeding one char at a time pay O(cap) per char even
+    /// after the field was full.
+    title_chars: usize,
+    body_chars: usize,
     urgency: Urgency,
 }
 
@@ -352,6 +373,8 @@ impl NotificationAssembler {
                     id: id.clone(),
                     title: String::new(),
                     body: String::new(),
+                    title_chars: 0,
+                    body_chars: 0,
                     urgency: urgency.unwrap_or_default(),
                 });
                 self.pending.len() - 1
@@ -365,13 +388,15 @@ impl NotificationAssembler {
             if let Some(urgency) = urgency {
                 partial.urgency = urgency;
             }
-            let field = if kind == "body" {
-                &mut partial.body
+            let (field, count) = if kind == "body" {
+                (&mut partial.body, &mut partial.body_chars)
             } else {
-                &mut partial.title
+                (&mut partial.title, &mut partial.title_chars)
             };
-            let room = MAX_ASSEMBLY_CHARS.saturating_sub(field.chars().count());
-            field.extend(text.chars().take(room));
+            let room = MAX_ASSEMBLY_CHARS.saturating_sub(*count);
+            let taken: String = text.chars().take(room).collect();
+            *count += taken.chars().count();
+            field.push_str(&taken);
         }
         if !done {
             return None;
@@ -420,7 +445,11 @@ pub struct NotificationGate {
     /// Identity of the last accepted notification (title,
     /// body, source, urgency, id) and when — not its summary
     /// string, which different notifications can share.
-    last: Option<(
+    /// Identities of recently accepted notifications, newest
+    /// last, capped. Remembering only the *last* one let an
+    /// alternating A/B/A/B critical flood bypass coalescing
+    /// entirely (critical bypasses the rate limit by design).
+    recent: VecDeque<(
         (String, String, NotificationSource, Urgency, Option<String>),
         u64,
     )>,
@@ -437,7 +466,7 @@ impl Default for NotificationGate {
             unfocused_only: true,
             max_per_window: DEFAULT_MAX_PER_WINDOW,
             sent_ms: VecDeque::new(),
-            last: None,
+            recent: VecDeque::new(),
             high_water_ms: 0,
             refused: 0,
         }
@@ -473,7 +502,7 @@ impl NotificationGate {
         } else if self.is_duplicate(notification, now_ms) {
             Some(NotificationRefusal::Duplicate)
         } else if notification.urgency != Urgency::Critical
-            && self.sent_in_window(now_ms) >= self.max_per_window
+            && self.sent_in_window(now_ms) >= self.max_per_window.min(MAX_PER_WINDOW)
         {
             Some(NotificationRefusal::RateLimited)
         } else {
@@ -488,7 +517,7 @@ impl NotificationGate {
                 if notification.urgency != Urgency::Critical {
                     self.sent_ms.push_back(now_ms);
                 }
-                self.last = Some((
+                self.recent.push_back((
                     (
                         notification.title.clone(),
                         notification.body.clone(),
@@ -498,23 +527,25 @@ impl NotificationGate {
                     ),
                     now_ms,
                 ));
+                while self.recent.len() > MAX_RECENT_IDENTITIES {
+                    self.recent.pop_front();
+                }
                 Ok(())
             }
         }
     }
 
     fn is_duplicate(&self, notification: &Notification, now_ms: u64) -> bool {
-        match &self.last {
-            Some(((title, body, source, urgency, id), at)) => {
+        self.recent
+            .iter()
+            .any(|((title, body, source, urgency, id), at)| {
                 *title == notification.title
                     && *body == notification.body
                     && *source == notification.source
                     && *urgency == notification.urgency
                     && *id == notification.id
                     && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
-            }
-            None => false,
-        }
+            })
     }
 
     fn sent_in_window(&mut self, now_ms: u64) -> usize {
@@ -570,8 +601,17 @@ impl Progress {
 /// non-numeric fields are refused; percent clamps to 100
 /// (programs routinely report 101 during rounding).
 pub fn parse_progress(payload: &str) -> Option<Progress> {
-    let rest = payload.strip_prefix("9;4;")?;
+    // Command number follows the shared grammar (leading
+    // zeros); the sub-command and state spellings are exact,
+    // as pinned: `9;4;01;42` is not progress.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 9 {
+        return None;
+    }
     let mut parts = rest.split(';');
+    if parts.next()? != "4" {
+        return None;
+    }
     let state = match parts.next()? {
         "0" => ProgressState::Remove,
         "1" => ProgressState::Normal,
@@ -583,10 +623,18 @@ pub fn parse_progress(payload: &str) -> Option<Progress> {
     let percent = match parts.next() {
         None => 0,
         Some(raw) => {
-            if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            // Digits only; value clamps to 100 however many
+            // digits (programs report 101+ while rounding),
+            // computed without overflow on a huge field.
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            raw.parse::<u64>().ok()?.min(100) as u8
+            let significant = raw.trim_start_matches('0');
+            if significant.len() > 3 {
+                100
+            } else {
+                significant.parse::<u32>().unwrap_or(0).min(100) as u8
+            }
         }
     };
     if parts.next().is_some() {
@@ -652,13 +700,17 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
     if payload.len() > 16 * 1024 {
         return Vec::new();
     }
-    let (number, rest) = match payload.split_once(';') {
-        Some((n, rest)) => (n, Some(rest)),
-        None => (payload, None),
+    let Some((number, rest)) = crate::proof2::split_osc_command(payload) else {
+        return Vec::new();
+    };
+    let rest = if payload.contains(';') {
+        Some(rest)
+    } else {
+        None
     };
     let mut out = Vec::new();
     match number {
-        "4" => {
+        4 => {
             let Some(rest) = rest else { return out };
             let fields: Vec<&str> = rest.split(';').collect();
             // Pairs of index;spec. A program may set the whole
@@ -678,11 +730,11 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
                 }
             }
         }
-        "10" | "11" | "12" | "17" | "19" => {
+        10 | 11 | 12 | 17 | 19 => {
             // Several specs address successive dynamic colours
             // (OSC 10;fg;bg;cursor;…), xterm-style; specs for
             // slots we do not model are skipped in place.
-            let first: u32 = number.parse().unwrap_or(10);
+            let first: u32 = number;
             let Some(rest) = rest else { return out };
             for (offset, spec) in rest.split(';').take(16).enumerate() {
                 let slot = match first + offset as u32 {
@@ -700,7 +752,7 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
                 }
             }
         }
-        "104" => match rest {
+        104 => match rest {
             None | Some("") => out.push(ColorOsc::Reset { slot: None }),
             Some(indices) => {
                 // Every listed index resets; junk entries are
@@ -716,12 +768,12 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
         },
         // Single-slot resets take no argument; a garbage
         // suffix is not a reset.
-        "110" | "111" | "112" | "117" | "119" if matches!(rest, None | Some("")) => {
+        110 | 111 | 112 | 117 | 119 if matches!(rest, None | Some("")) => {
             let slot = match number {
-                "110" => ColorSlot::Foreground,
-                "111" => ColorSlot::Background,
-                "112" => ColorSlot::Cursor,
-                "117" => ColorSlot::SelectionBackground,
+                110 => ColorSlot::Foreground,
+                111 => ColorSlot::Background,
+                112 => ColorSlot::Cursor,
+                117 => ColorSlot::SelectionBackground,
                 _ => ColorSlot::SelectionForeground,
             };
             out.push(ColorOsc::Reset { slot: Some(slot) });
@@ -734,11 +786,7 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
 /// A palette index as sent on the wire: decimal digits only
 /// (no `+3`, no spaces), value at most 255.
 fn parse_palette_index(raw: &str) -> Option<u8> {
-    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value: u32 = raw.parse().ok()?;
-    (value <= 255).then_some(value as u8)
+    crate::proof2::parse_small_decimal(raw, 255).map(|v| v as u8)
 }
 
 /// Parse an X11 colour specification:
@@ -977,7 +1025,10 @@ pub fn color_response(slot: ColorSlot, color: Rgb) -> Vec<u8> {
 /// `pointer`, `wait`, …) or `?` query. Names are sanitised
 /// to a conservative alphabet; anything else is refused.
 pub fn parse_pointer_shape(payload: &str) -> Option<String> {
-    let rest = payload.strip_prefix("22;")?;
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 22 || !payload.contains(';') {
+        return None;
+    }
     if rest == "?" {
         return Some("?".to_string());
     }
@@ -1494,5 +1545,79 @@ mod tests {
             let _ = parse_color_osc_all(&format!("4;{text}"));
             let _ = parse_progress(&format!("9;4;{text}"));
         }
+    }
+    #[test]
+    fn gate_coalesces_alternating_critical_flood() {
+        // Alternating two critical bodies used to bypass
+        // coalescing (only the last identity was remembered)
+        // and critical bypasses the rate limit: unbounded
+        // desktop spam from two strings.
+        let note = |body: &str| Notification {
+            title: String::new(),
+            body: body.to_string(),
+            source: NotificationSource::Osc99,
+            urgency: Urgency::Critical,
+            id: None,
+        };
+        let mut gate = NotificationGate::new();
+        assert!(gate.evaluate(&note("a"), false, 0).is_ok());
+        assert!(gate.evaluate(&note("b"), false, 1).is_ok());
+        for t in 2..100u64 {
+            let body = if t % 2 == 0 { "a" } else { "b" };
+            assert_eq!(
+                gate.evaluate(&note(body), false, t),
+                Err(NotificationRefusal::Duplicate),
+                "t={t}"
+            );
+        }
+        // After the coalesce window the same body is news again.
+        assert!(gate
+            .evaluate(&note("a"), false, COALESCE_WINDOW_MS + 1)
+            .is_ok());
+        // A hostile allowance cannot unbound the sent deque.
+        let mut gate = NotificationGate::new();
+        gate.max_per_window = usize::MAX;
+        let normal = |i: usize| Notification {
+            title: String::new(),
+            body: format!("n{i}"),
+            source: NotificationSource::Osc9,
+            urgency: Urgency::Normal,
+            id: None,
+        };
+        for i in 0..MAX_PER_WINDOW {
+            assert!(gate.evaluate(&normal(i), false, 0).is_ok());
+        }
+        assert_eq!(
+            gate.evaluate(&normal(MAX_PER_WINDOW), false, 0),
+            Err(NotificationRefusal::RateLimited)
+        );
+        assert!(gate.sent_ms.len() <= MAX_PER_WINDOW);
+    }
+
+    #[test]
+    fn assembler_many_small_chunks_stay_capped() {
+        // One char per chunk past the cap: field stays capped
+        // and completion still works (the per-chunk cost no
+        // longer rescans the field; see title_chars).
+        let mut a = NotificationAssembler::new();
+        for _ in 0..(MAX_ASSEMBLY_CHARS + 500) {
+            assert_eq!(a.feed_osc99("i=x:d=0;\u{e9}"), None);
+        }
+        let done = a.feed_osc99("i=x:d=1;tail").expect("completes");
+        assert!(done.title.chars().count() <= MAX_TITLE_CHARS);
+        assert_eq!(a.pending_count(), 0);
+    }
+
+    #[test]
+    fn osc9_subcommand_precision() {
+        // 9;99;… is text, 9;9;… is cwd, 9;4;… is progress,
+        // with or without leading zeros on the sub-command.
+        assert!(parse_notification("9;99;hello").is_some());
+        assert!(parse_notification("9;9;/tmp").is_none());
+        assert!(parse_notification("9;09;/tmp").is_none());
+        assert!(parse_notification("9;4;1;50").is_none());
+        assert!(parse_notification("9;40;hello").is_some());
+        assert!(parse_notification("9;").is_none());
+        assert!(parse_notification("9").is_none());
     }
 }
