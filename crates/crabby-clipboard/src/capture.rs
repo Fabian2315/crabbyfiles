@@ -381,26 +381,26 @@ pub fn simulate_capture(
             continue;
         }
         if let Some((echo_print, echo_at)) = echo {
-            if print == echo_print && obs.at_ms - echo_at <= config.echo_window_ms {
+            if print == echo_print && obs.at_ms.saturating_sub(echo_at) <= config.echo_window_ms {
                 decide(CaptureDecisionKind::EchoSuppressed, &mut stats);
                 continue;
             }
         }
         if let Some((last_print, last_at)) = last_accepted {
             if print == last_print {
-                if obs.at_ms - last_at <= config.debounce_ms {
+                if obs.at_ms.saturating_sub(last_at) <= config.debounce_ms {
                     decide(CaptureDecisionKind::Debounced, &mut stats);
                 } else {
                     decide(CaptureDecisionKind::Duplicate, &mut stats);
                 }
                 continue;
             }
-            if obs.at_ms - last_at < config.min_interval_ms {
+            if obs.at_ms.saturating_sub(last_at) < config.min_interval_ms {
                 decide(CaptureDecisionKind::TooSoon, &mut stats);
                 continue;
             }
         }
-        accepted_times.retain(|t| obs.at_ms - t < 60_000);
+        accepted_times.retain(|t| obs.at_ms.saturating_sub(*t) < 60_000);
         if accepted_times.len() >= config.max_per_minute {
             decide(CaptureDecisionKind::RateLimited, &mut stats);
             continue;
@@ -419,11 +419,11 @@ pub fn simulate_capture(
     let end_ms = observations.last().map(|o| o.at_ms).unwrap_or(0);
     let idle_ms = stats
         .last_accepted_ms
-        .map(|last| (end_ms - last).max(0))
+        .map(|last| end_ms.saturating_sub(last).max(0))
         .unwrap_or(i64::MAX / 2);
     let recent = accepted_times
         .iter()
-        .filter(|t| end_ms - **t < 60_000)
+        .filter(|t| end_ms.saturating_sub(**t) < 60_000)
         .count();
     Ok(CaptureReport {
         decisions,

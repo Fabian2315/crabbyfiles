@@ -1145,6 +1145,11 @@ impl AgentApi {
                 pinned: pinned_ids.iter().any(|p| p == &s.id),
                 locked: false,
                 verified: None,
+                // list_snapshots only lists snapshots with a
+                // whole, parseable manifest; partial runs are
+                // the retention_integrity discard path, never
+                // listed here.
+                complete: true,
                 parent_id: s.manifest.parent_id.clone(),
             })
             .collect();
@@ -2871,8 +2876,8 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 control_reason.clone(),
             ),
-            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; recorded only, no catalog searched or restored", self.permissions.can_read, false, read_reason.clone()),
-            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step in the job directory; duplicates refuse, nothing searched or restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
+            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
@@ -4181,7 +4186,16 @@ impl AgentApi {
         self.gate("catalog_search_record", confirmed, now)?;
         let job = self.job(job_id)?.clone();
         let mut book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
-        let lines = book.apply_record(entry_spec)?;
+        // `refresh` derives counts from the job's real snapshot
+        // manifests (read-only over manifests; the refreshed
+        // book is the only write). Any other spec records.
+        let refreshed = entry_spec == "refresh";
+        let lines = if refreshed {
+            let timeline = self.timeline(job_id)?;
+            book.refresh_from_timeline(&timeline)?
+        } else {
+            book.apply_record(entry_spec)?
+        };
         crate::save_catalog_search(&job.job_dir(), &book)
             .map_err(|e| format!("could not save catalog search: {e}"))?;
         self.log(
@@ -4189,7 +4203,11 @@ impl AgentApi {
             "catalog_search_record",
             format!("recorded catalog search for job {job_id}"),
             true,
-            "recorded only; nothing searched or restored",
+            if refreshed {
+                "counts refreshed from snapshot manifests; nothing restored"
+            } else {
+                "recorded only; nothing searched or restored"
+            },
         );
         Ok(lines)
     }

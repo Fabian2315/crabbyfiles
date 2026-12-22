@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::proctree;
 use crate::{human_kb, ProcRow, SystemSnapshot};
 
 /// User-tunable alert thresholds. Defaults are deliberately
@@ -173,8 +174,9 @@ impl StateCounts {
 }
 
 pub fn state_counts(rows: &[ProcRow]) -> StateCounts {
+    // Canonical model: one pid counted once, pid 0 never.
     let mut c = StateCounts::default();
-    for r in rows {
+    for r in proctree::canonical_rows(rows) {
         match r.proc.state {
             'R' => c.running += 1,
             'S' => c.sleeping += 1,
@@ -200,8 +202,10 @@ pub struct Rollup {
 }
 
 fn rollup_by(rows: &[ProcRow], key: impl Fn(&ProcRow) -> &str) -> Vec<Rollup> {
+    // Canonical model: a duplicated pid must not double-count
+    // CPU/RSS in the accounting (first row wins, as in tree).
     let mut map: HashMap<String, Rollup> = HashMap::new();
-    for r in rows {
+    for r in proctree::canonical_rows(rows) {
         let bounded_key = crate::bounded::truncate_chars(key(r), crate::bounded::MAX_NAME_CHARS);
         let e = map.entry(bounded_key.clone()).or_insert_with(|| Rollup {
             key: bounded_key,
@@ -263,14 +267,16 @@ pub struct SubtreeSummary {
 }
 
 pub fn subtree_summary(rows: &[ProcRow], pid: u32, pid_cap: usize) -> Option<SubtreeSummary> {
-    let root = rows.iter().find(|r| r.proc.pid == pid)?;
-    let by_pid: HashMap<u32, &ProcRow> = rows.iter().map(|r| (r.proc.pid, r)).collect();
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for r in rows {
-        if r.proc.ppid != r.proc.pid {
-            children.entry(r.proc.ppid).or_default().push(r.proc.pid);
-        }
-    }
+    // Canonical model: root identity and aggregates come from
+    // the same (first) row per pid, and descent follows only
+    // plausible parent links (no reused-pid adoption).
+    let canonical = proctree::canonical_rows(rows);
+    let root = canonical.iter().copied().find(|r| r.proc.pid == pid)?;
+    let by_pid = proctree::index_by_pid(&canonical);
+    let children: HashMap<u32, Vec<u32>> = proctree::children_map(&canonical)
+        .into_iter()
+        .map(|(parent, kids)| (parent, kids.iter().map(|k| k.proc.pid).collect()))
+        .collect();
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack = vec![pid];
     seen.insert(pid);
@@ -341,25 +347,29 @@ pub fn subtree_summary(rows: &[ProcRow], pid: u32, pid_cap: usize) -> Option<Sub
 /// Ancestor chain of `pid`, nearest parent first, cycle-safe
 /// and bounded. Empty when the pid or its parent is absent.
 pub fn ancestor_chain(rows: &[ProcRow], pid: u32, cap: usize) -> Vec<(u32, String)> {
-    let by_pid: HashMap<u32, &ProcRow> = rows.iter().map(|r| (r.proc.pid, r)).collect();
+    let canonical = proctree::canonical_rows(rows);
+    let by_pid = proctree::index_by_pid(&canonical);
     let mut out = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
-    let mut cur = pid;
-    seen.insert(cur);
+    seen.insert(pid);
+    let mut cur = match by_pid.get(&pid) {
+        Some(row) => *row,
+        None => return out,
+    };
     while out.len() < cap {
-        let Some(row) = by_pid.get(&cur) else { break };
-        let ppid = row.proc.ppid;
-        if ppid == 0 || !seen.insert(ppid) {
-            break;
-        }
-        let Some(parent) = by_pid.get(&ppid) else {
+        // Effective parent only: a reused parent pid ends the
+        // chain rather than naming an unrelated process.
+        let Some(parent) = proctree::effective_parent(cur, &by_pid) else {
             break;
         };
+        if !seen.insert(parent.proc.pid) {
+            break;
+        }
         out.push((
-            ppid,
+            parent.proc.pid,
             crate::bounded::truncate_chars(&parent.proc.name, crate::bounded::MAX_NAME_CHARS),
         ));
-        cur = ppid;
+        cur = parent;
     }
     out
 }
@@ -546,9 +556,13 @@ pub fn evaluate_health(
             }
         }
     }
+    // Per-process findings run over canonical rows: a
+    // duplicated pid is one process, reported once.
+    let canonical = proctree::canonical_rows(rows);
     // Per-process hot spots, hottest first.
-    let mut hot: Vec<&ProcRow> = rows
+    let mut hot: Vec<&ProcRow> = canonical
         .iter()
+        .copied()
         .filter(|r| r.cpu_pct.is_finite() && r.cpu_pct >= thresholds.proc_cpu_pct)
         .collect();
     hot.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
@@ -574,8 +588,9 @@ pub fn evaluate_health(
         "process_cpu_high",
     );
     if snap.mem.total_kb > 0 {
-        let mut big: Vec<&ProcRow> = rows
+        let mut big: Vec<&ProcRow> = canonical
             .iter()
+            .copied()
             .filter(|r| {
                 r.proc.rss_kb as f64 / snap.mem.total_kb as f64 * 100.0
                     >= thresholds.proc_mem_pct as f64
@@ -608,14 +623,18 @@ pub fn evaluate_health(
     // Zombies: dead, parent has not reaped. Name the parent so
     // the human knows who to fix; never suggest killing the
     // zombie itself (it is already dead).
-    let by_pid: HashMap<u32, &ProcRow> = rows.iter().map(|r| (r.proc.pid, r)).collect();
+    let by_pid = proctree::index_by_pid(&canonical);
     push_capped(
         &mut findings,
-        rows.iter()
+        canonical
+            .iter()
+            .copied()
             .filter(|r| r.proc.state == 'Z')
             .map(|r| {
-                let parent = by_pid
-                    .get(&r.proc.ppid)
+                // Name the parent only when the link is
+                // plausible; a reused ppid is not the parent
+                // that failed to reap.
+                let parent = proctree::effective_parent(r, &by_pid)
                     .map(|p| {
                         format!(
                             "{} (pid {})",
@@ -666,16 +685,18 @@ pub fn evaluate_health(
     // report a process whose parent is missing from the
     // snapshot entirely (sampler race or another pid namespace)
     // as info, and only in aggregate.
-    let orphans = rows
+    let orphans = canonical
         .iter()
-        .filter(|r| r.proc.pid > 1 && r.proc.ppid > 1 && !by_pid.contains_key(&r.proc.ppid))
+        .filter(|r| {
+            r.proc.pid > 1 && r.proc.ppid > 1 && proctree::effective_parent(r, &by_pid).is_none()
+        })
         .count();
     if orphans > 0 {
         add!(
             Severity::Info,
             "parent_not_in_snapshot",
             format!(
-                "{orphans} process(es) whose parent is not in this snapshot (race or pid namespace)"
+                "{orphans} process(es) with no parent in this snapshot (race, pid reuse, or pid namespace)"
             ),
             None,
             None,

@@ -24,7 +24,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -57,9 +60,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -68,26 +70,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -119,6 +102,15 @@ fn parse_window(text: &str) -> Result<(u64, u64), String> {
         let (h, m) = t
             .split_once(':')
             .ok_or_else(|| format!("update window {text:?} wants HH:MM-HH:MM; refusing"))?;
+        // HH:MM is exactly two digits each: "1:5" or "+01:05"
+        // would persist verbatim as a second spelling.
+        let two_digits = |v: &str| v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit());
+        if !two_digits(h) {
+            return Err(format!("update window {text:?} has a bad hour; refusing"));
+        }
+        if !two_digits(m) {
+            return Err(format!("update window {text:?} has a bad minute; refusing"));
+        }
         let h: u64 = h
             .parse()
             .map_err(|_| format!("update window {text:?} has a bad hour; refusing"))?;
@@ -179,11 +171,11 @@ impl UpdateSchedule {
             ));
         }
         let entry = UpdateSchedule {
-            app: parts[0].trim().into(),
-            window: parts[1].trim().into(),
-            metered: parts[2].trim().into(),
+            app: parts[0].into(),
+            window: parts[1].into(),
+            metered: parts[2].into(),
             battery_pct: num(parts[3], "update battery-pct")?,
-            mode: parts[4].trim().into(),
+            mode: parts[4].into(),
             next_day: num(parts[5], "update next-day")?,
         };
         entry.validate()?;
@@ -271,14 +263,16 @@ impl UpdateSchedulingBook {
         entries: &str,
     ) -> Result<UpdateSchedulingBook, String> {
         let mut book = UpdateSchedulingBook {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "update scheduling as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -286,7 +280,6 @@ impl UpdateSchedulingBook {
     /// Record one schedule, or `reschedule:<app>:<day>`,
     /// `mode:<app>:<mode>`, `window:<app>:<window>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         for (prefix, what) in [
             ("reschedule:", "reschedule"),
             ("mode:", "mode"),
@@ -326,7 +319,7 @@ impl UpdateSchedulingBook {
                         candidate.next_day = day;
                     }
                     "mode" => {
-                        candidate.mode = value.trim().into();
+                        candidate.mode = value.into();
                         if candidate.mode == "manual" {
                             candidate.next_day = 0;
                         }
@@ -334,7 +327,7 @@ impl UpdateSchedulingBook {
                             candidate.next_day = self.as_of_day.max(1);
                         }
                     }
-                    _ => candidate.window = value.trim().into(),
+                    _ => candidate.window = value.into(),
                 }
                 candidate.validate()?;
                 *entry = candidate;

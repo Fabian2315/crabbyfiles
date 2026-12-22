@@ -8,6 +8,38 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/Trash (2026-12-22, chief lane 1)
+
+- Closed: per-volume trash resolution was a stub
+  (`Trash::for_path` always returned home trash). It now
+  resolves mount point + sticky-`.Trash`/`.Trash-<uid>`
+  candidates with planted-symlink refusal; `.trashinfo`
+  parsing is strict (duplicate keys, bad percent/UTF-8,
+  control/`..` injection, symlinked info, orphan info);
+  trash-itself/ancestor refused; `empty()` sweeps orphans
+  and reports failures honestly. VM tests only.
+- Still open: Trash browser + app delete paths are
+  home-trash only (per-volume items not yet listed in UI);
+  Windows/macOS use the OS bin (read-only `$I`/`.Trash`
+  scans only); non-UTF-8 names lossy in `.trashinfo`;
+  `DeletionDate` written in UTC, not local time. No
+  real-hardware (removable volume) proof yet.
+## Closed 2026-12-22 (Store resolver vs brute-force model, #823)
+- 400 seeded generated catalogs check `resolve_install_full`
+  against brute-force enumeration (satisfiable/unsatisfiable
+  agreement, chosen set satisfies every minimum/range,
+  dependencies-first order), now including revoked installed
+  builds, self-dependencies/self-conflicts, and an empty
+  range. Conflict output names the clashing pair even when a
+  required app cannot be included at all; validation of
+  unrelated catalog rows no longer blocks a request; cycle
+  reporting is one named cycle (bounded output asserted on a
+  dense cyclic graph and 600-app chain/ring). Still open:
+  recommended/optional inclusion is hand-tested, not
+  brute-force-modelled; multi-version catalogs do not exist
+  in the manifest shape; real-store/hardware proof remains
+  in TESTING_BACKLOG.
+
 ## Closed 2026-12-19 (Mail/Calendar/Notes Leap-34, chief)
 
 - Mail: focused-inbox explainable triage queue + confirmed
@@ -441,7 +473,7 @@ whole wired surfaces and were NOT rebuilt:
 | Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
-| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate) |
+| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |
 | Backup job cloning | Wired (job_templates.rs Leap-37 clone/instantiate plans) |
 | Backup notification rules | ABSENT (hooks exist, no notification-rule hits) — BUILT |
 | Store wishlists depth | Wired (wishlist.rs Leap-32 collections) |
@@ -2893,6 +2925,24 @@ execution above is claimed.
   Artifact picker, real screen
   reader/Windows/Mac/high-DPI proof still owed.
 
+- Explorer: atomic Replace + exact undo/redo (2026-12-22,
+  chief/0111-lane1). Copy/move Replace stages the replaced
+  item (folder merge: each overwritten child) in a sibling
+  `.crabby-replaced-*` stash before overwriting, in both the
+  sequential and parallel queue paths; incomplete replaces
+  (failed/partial/cancelled/verify-failed) roll the
+  destination back, merge undo removes only added entries
+  and restores overwritten children leaving pre-existing
+  extras untouched, and undo/redo swap the replaced item
+  exactly. Previously replace undo destroyed the replaced
+  original (and, for merges, the whole destination tree).
+  Limits: stash retained while undoable with no GC yet,
+  merge folder mode/mtime not restored, replace/merge
+  actions not journaled (restart = manual stash restore),
+  no per-file prompts inside a merge, Linux-tested only
+  (Windows/macOS case-insensitive and cross-volume proof
+  owed in docs/TESTING_BACKLOG.md).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -3000,7 +3050,10 @@ execution above is claimed.
    sampler, the Windows Startup-folder backend (landed
    whole-app run: user/common Startup folders, user-only
    toggle via `Disabled` subfolder; Run keys and
-   `StartupApproved` not read, `.lnk` targets unresolved)
+   `StartupApproved` not read live — a pure Run-record
+   parser/dedupe model landed for #853, `.lnk` targets
+   unresolved, startup commands parsed for display only and
+   never executed)
    and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers

@@ -120,7 +120,8 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     match value {
         0xFFFF_FFFF => Some(None),
-        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
+        // A zero count fabricates no desktop (proof149).
+        v if count > 0 && (v as usize) < count => Some(Some(v as usize)),
         _ => None,
     }
 }
@@ -139,21 +140,44 @@ pub fn desktop_or_current(
         None => None,
         Some(v) => match desktop_of(v, count) {
             Some(d) => d,
-            None => Some(current.unwrap_or(0).min(count.max(1) - 1)),
+            None if count == 0 => None,
+            None => Some(current.unwrap_or(0).min(count - 1)),
         },
     }
 }
 
 /// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
 /// optional. Invalid UTF-8 is lossy, never a panic.
+fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
+    // Hostile WM/app strings: strip control + format/bidi/tag
+    // characters and cap length before they reach the model.
+    String::from_utf8_lossy(part)
+        .chars()
+        // Canonical extended set (proof105): the narrower list
+        // missed Hangul/Khmer fillers, Mongolian separators,
+        // deprecated formats, braille blank and shorthand/
+        // musical format controls in desktop/WM_CLASS names.
+        .filter(|c| !c.is_control() && !crate::rules::is_format_char(*c))
+        .take(max_chars)
+        .collect()
+}
+
 pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
+    // Bounded count (desktop_count itself clamps to 64) and
+    // bounded per-name length; scan is capped too.
     let mut names: Vec<String> = bytes
+        .iter()
+        .take(64 * 65)
+        .copied()
+        .collect::<Vec<u8>>()
         .split(|b| *b == 0)
-        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .take(65)
+        .map(|part| clean_prop_text(part, 64))
         .collect();
     while names.last().is_some_and(|n| n.is_empty()) {
         names.pop();
     }
+    names.truncate(64);
     names
 }
 
@@ -162,11 +186,11 @@ pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
     let mut parts = bytes.split(|b| *b == 0);
     let instance = parts
         .next()
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .map(|p| clean_prop_text(p, 128))
         .unwrap_or_default();
     let class = parts
         .next()
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .map(|p| clean_prop_text(p, 128))
         .unwrap_or_default();
     (instance, class)
 }
@@ -176,7 +200,16 @@ pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
 pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
     values
         .chunks_exact(4)
-        .map(|q| Geo::new(q[0] as i32, q[1] as i32, q[2] as i32, q[3] as i32))
+        .filter_map(|q| {
+            // Origins are signed cardinals; dims must be a
+            // plausible positive size. A value that would wrap
+            // negative is corrupt, not a workarea.
+            let x = i32::try_from(q[0]).ok()?;
+            let y = i32::try_from(q[1]).ok()?;
+            let w = i32::try_from(q[2]).ok()?;
+            let h = i32::try_from(q[3]).ok()?;
+            (w >= 1 && h >= 1).then(|| Geo::new(x, y, w, h))
+        })
         .collect()
 }
 
@@ -184,7 +217,13 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
 /// returns format-32 data as `c_ulong` array regardless of
 /// the wire size, so callers pass already-widened values.
 pub fn cardinals(values: &[u64]) -> Vec<u32> {
-    values.iter().map(|v| *v as u32).collect()
+    // >u32 is corrupt on a format-32 property: map to 0
+    // (dropped/filtered by every consumer), never truncate
+    // into a different window/atom id.
+    values
+        .iter()
+        .map(|v| u32::try_from(*v).unwrap_or(0))
+        .collect()
 }
 
 // ---------- model sync ----------
@@ -886,6 +925,27 @@ mod tests {
         assert_eq!(snap.display, display);
         assert!(snap.desktop_count >= 1);
     }
+    #[test]
+    fn proof62_cardinals_workareas_names_fail_closed() {
+        // >u32 must not truncate into a different window id.
+        assert_eq!(cardinals(&[0x1_0000_0001, 7]), vec![0, 7]);
+        // Workarea dims/origins beyond i32 must not wrap negative.
+        assert!(parse_workareas(&[0, 0, 0xFFFF_FFFF, 100]).is_empty());
+        assert!(parse_workareas(&[0x8000_0000, 0, 100, 100]).is_empty());
+        assert!(parse_workareas(&[0, 0, 0, 100]).is_empty());
+        // Format/bidi chars stripped; oversized name lists capped.
+        assert_eq!(
+            parse_desktop_names("A\u{202e}B\0".as_bytes()),
+            vec!["AB".to_string()]
+        );
+        assert!(parse_desktop_names(&vec![b'a'; 100_000])
+            .iter()
+            .all(|n| n.chars().count() <= 64));
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0extra\0".as_bytes()),
+            ("ab".into(), "Cd".into())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -899,5 +959,44 @@ mod proof3_tests {
         // Out of range: current desktop, never sticky.
         assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
         assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_clean_prop_text_canonical_set() {
+        // Narrower list missed Hangul/Khmer fillers, Mongolian
+        // separators, deprecated formats, braille blank and
+        // shorthand/musical format controls.
+        let raw =
+            "Wo\u{115f}rk\u{17b4}\u{180b}\u{206a}\u{2800}\u{3164}\u{ffa0}\u{1bca0}\u{1d173}\0";
+        assert_eq!(
+            parse_desktop_names(raw.as_bytes()),
+            vec!["Work".to_string()]
+        );
+        let (inst, class) = parse_wm_class("fi\u{180f}re\0Fire\u{1bca1}fox\0".as_bytes());
+        assert_eq!((inst.as_str(), class.as_str()), ("fire", "Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_desktop_count_zero_fabricates_nothing() {
+        // Pins: sticky and in-range desktops with a real count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
+        assert_eq!(desktop_of(0, 4), Some(Some(0)));
+        // A zero desktop count is corrupt/absent, not a
+        // one-desktop session: desktop 0 must not be minted,
+        // and the current-desktop fallback must not invent it.
+        assert_eq!(desktop_of(0, 0), None);
+        assert_eq!(desktop_or_current(Some(0), 0, None), None);
+        assert_eq!(desktop_or_current(Some(7), 0, Some(0)), None);
+        // Sticky stays sticky even with no count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
     }
 }

@@ -1222,7 +1222,7 @@ impl App {
     fn set_query(&mut self, query: String) {
         self.query = query
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !is_format_char(*c))
             .take(128)
             .collect();
         self.scroll_rows = 0;
@@ -3255,7 +3255,9 @@ impl App {
             "artifact-verify" => self.artifact_verify_action(),
             "artifact-confirm" => self.artifact_confirm_action(),
             _ if id.starts_with("artifact-pick:") => {
-                if let Ok(i) = id["artifact-pick:".len()..].parse::<usize>() {
+                if let Some(i) = parse_canonical_u64(&id["artifact-pick:".len()..])
+                    .and_then(|n| usize::try_from(n).ok())
+                {
                     let (candidates, _) = self.artifact_candidates();
                     if let Some(path) = candidates.get(i) {
                         self.artifact_path = path.clone();
@@ -3862,7 +3864,7 @@ impl App {
                     if action_id == "artifact-path" && self.artifact_dialog {
                         self.artifact_path = text
                             .chars()
-                            .filter(|c| !c.is_control())
+                            .filter(|c| !c.is_control() && !is_format_char(*c))
                             .take(1024)
                             .collect();
                         self.artifact_pending = None;
@@ -7517,7 +7519,7 @@ impl App {
     fn set_batch_field(&mut self, id: &str, value: String) {
         let value: String = value
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !is_format_char(*c))
             .take(1024)
             .collect();
         match id {
@@ -12751,8 +12753,15 @@ fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
             let (id, version) = spec
                 .split_once('=')
                 .ok_or("--installed needs <app-id>=<version>")?;
-            let version =
-                Version::parse(version).ok_or_else(|| format!("bad version in {spec:?}"))?;
+            if id.is_empty()
+                || id.chars().count() > 128
+                || id.chars().any(|c| c.is_control() || is_format_char(c))
+            {
+                return Err(format!("bad app id in {spec:?}"));
+            }
+            let version = Version::parse(version)
+                .filter(|v| v.raw == version)
+                .ok_or_else(|| format!("bad version in {spec:?}"))?;
             installed.retain(|(existing, _)| existing != id);
             installed.push((id.to_string(), version));
             i += 1;
@@ -12794,7 +12803,10 @@ fn cli_manifest_freshness(manifest: &Manifest) -> Result<ManifestFreshness, Stri
 fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> {
     if let Some(name) = arg_value(args, "--channel") {
         let device = Channel::parse(name);
-        if device.name() != name.to_ascii_lowercase() || name.is_empty() {
+        if device.name() != name.to_ascii_lowercase()
+            || name.is_empty()
+            || name.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             return Err(format!("bad --channel {name:?}"));
         }
         if !device.accepts(&Channel::parse(&manifest.channel)) {
@@ -12897,12 +12909,26 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
 
+/// CLI version fields are canonical only: `Version::parse`
+/// leniently trims and strips a leading `v`, which would record
+/// a second spelling of the version (proof107, as --installed
+/// already required).
+fn canonical_version(text: &str) -> Option<Version> {
+    Version::parse(text).filter(|v| v.raw == text)
+}
+
 /// `--pending app:from:to:bytes:security:released[:attempts[:last-attempt]]`
 /// for `--plan-updates`. Versions are semver (no colons), so a
 /// plain split is unambiguous; every field is validated.
 fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
     let parts: Vec<&str> = spec.split(':').collect();
-    if !(6..=8).contains(&parts.len()) || parts[0].is_empty() || parts[0].chars().count() > 128 {
+    if !(6..=8).contains(&parts.len())
+        || parts[0].is_empty()
+        || parts[0].chars().count() > 128
+        || parts[0]
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+    {
         return Err(format!(
             "bad --pending {spec:?} (want app:from:to:bytes:security:released[:attempts[:last-attempt]])"
         ));
@@ -12910,21 +12936,22 @@ fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
     let bad = |what: &str| format!("bad {what} in --pending {spec:?}");
     Ok(PendingUpdate {
         app_id: parts[0].to_string(),
-        from_version: Version::parse(parts[1]).ok_or_else(|| bad("from version"))?,
-        to_version: Version::parse(parts[2]).ok_or_else(|| bad("to version"))?,
-        download_bytes: parts[3].parse().map_err(|_| bad("byte count"))?,
+        from_version: canonical_version(parts[1]).ok_or_else(|| bad("from version"))?,
+        to_version: canonical_version(parts[2]).ok_or_else(|| bad("to version"))?,
+        download_bytes: parse_canonical_u64(parts[3]).ok_or_else(|| bad("byte count"))?,
         security: match parts[4] {
             "1" | "true" | "security" => true,
             "0" | "false" | "normal" => false,
             _ => return Err(bad("security flag (0/1)")),
         },
-        released_unix: parts[5].parse().map_err(|_| bad("released epoch"))?,
+        released_unix: parse_canonical_i64(parts[5]).ok_or_else(|| bad("released epoch"))?,
         attempts: match parts.get(6) {
-            Some(v) => v.parse().map_err(|_| bad("attempts"))?,
+            Some(v) => u32::try_from(parse_canonical_u64(v).ok_or_else(|| bad("attempts"))?)
+                .map_err(|_| bad("attempts"))?,
             None => 0,
         },
         last_attempt_unix: match parts.get(7) {
-            Some(v) => Some(v.parse().map_err(|_| bad("last-attempt epoch"))?),
+            Some(v) => Some(parse_canonical_i64(v).ok_or_else(|| bad("last-attempt epoch"))?),
             None => None,
         },
     })
@@ -12970,7 +12997,9 @@ fn format_queue_plan(policy: &AutoUpdatePolicy, plan: &QueuePlan) -> Vec<String>
 /// own caps at the call site.
 fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
     fn id_ok(id: &str) -> bool {
-        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+        !id.is_empty()
+            && id.chars().count() <= 128
+            && !id.chars().any(|c| c.is_control() || is_format_char(c))
     }
     let mut rows: Vec<AppRelations> = Vec::new();
     let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
@@ -13000,7 +13029,7 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
                     Some((d, m)) => (
                         d,
                         Some(
-                            Version::parse(m)
+                            canonical_version(m)
                                 .ok_or_else(|| format!("bad min version in --depends {spec:?}"))?,
                         ),
                     ),
@@ -13045,7 +13074,9 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
 /// fails before any planning.
 fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalPolicy), String> {
     fn id_ok(id: &str) -> bool {
-        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+        !id.is_empty()
+            && id.chars().count() <= 128
+            && !id.chars().any(|c| c.is_control() || is_format_char(c))
     }
     let mut ranged: Vec<RangedRelation> = Vec::new();
     let mut policy = OptionalPolicy::new();
@@ -13093,8 +13124,8 @@ fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalP
             "--budget-bytes" => {
                 let v = args.get(i + 1).ok_or("--budget-bytes needs a byte count")?;
                 policy.max_download_bytes = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| format!("--budget-bytes needs a byte count, got {v:?}"))?,
+                    parse_canonical_u64(v)
+                        .ok_or_else(|| format!("--budget-bytes needs a byte count, got {v:?}"))?,
                 );
                 i += 1;
             }
@@ -13147,10 +13178,14 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
     if parts.len() != 4
         || parts[0].is_empty()
         || parts[0].chars().count() > 128
-        || parts[0].chars().any(char::is_control)
-        || Version::parse(parts[1]).is_none()
+        || parts[0]
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+        || canonical_version(parts[1]).is_none()
         || parts[3].len() != 64
-        || !parts[3].chars().all(|c| c.is_ascii_hexdigit())
+        || !parts[3]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
         return Err(format!(
             "bad --present {spec:?} (want app:version:bytes:sha256hex)"
@@ -13159,10 +13194,9 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
     Ok(PresentArtifact {
         app_id: parts[0].to_string(),
         version: parts[1].to_string(),
-        size_bytes: parts[2]
-            .parse()
-            .map_err(|_| format!("bad byte count in --present {spec:?}"))?,
-        sha256_hex: parts[3].to_ascii_lowercase(),
+        size_bytes: parse_canonical_u64(parts[2])
+            .ok_or_else(|| format!("bad byte count in --present {spec:?}"))?,
+        sha256_hex: parts[3].to_string(),
     })
 }
 
@@ -13290,7 +13324,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         if id.is_empty()
                             || id.chars().count() > 128
                             || id.starts_with('-')
-                            || id.chars().any(char::is_control)
+                            || id.chars().any(|c| c.is_control() || is_format_char(c))
                         {
                             return Err(format!("bad --request app id {id:?}"));
                         }
@@ -13327,10 +13361,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
             let parse_u64 = |flag: &str| -> Result<Option<u64>, String> {
                 match arg_value(args, flag) {
-                    Some(v) => v
-                        .parse::<u64>()
+                    Some(v) => parse_canonical_u64(v)
                         .map(Some)
-                        .map_err(|_| format!("{flag} needs a byte count, got {v:?}")),
+                        .ok_or_else(|| format!("{flag} needs a byte count, got {v:?}")),
                     None => Ok(None),
                 }
             };
@@ -13338,9 +13371,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
             policy.volume_capacity_bytes = parse_u64("--volume-bytes")?;
             policy.target_free_bytes = parse_u64("--target-free-bytes")?;
             if let Some(days) = arg_value(args, "--max-manifest-age-days") {
-                policy.max_manifest_age_days = days.parse().map_err(|_| {
-                    format!("--max-manifest-age-days needs a day count, got {days:?}")
-                })?;
+                policy.max_manifest_age_days =
+                    u32::try_from(parse_canonical_u64(days).ok_or_else(|| {
+                        format!("--max-manifest-age-days needs a day count, got {days:?}")
+                    })?)
+                    .map_err(|_| {
+                        format!("--max-manifest-age-days needs a day count, got {days:?}")
+                    })?;
             }
             match arg_value(args, "--purpose") {
                 None | Some("fresh") => policy.purpose = BundlePurpose::FreshMachine,
@@ -13350,9 +13387,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
             }
             let now = match arg_value(args, "--now") {
-                Some(v) => v
-                    .parse::<i64>()
-                    .map_err(|_| format!("--now needs epoch seconds, got {v:?}"))?,
+                Some(v) => parse_canonical_i64(v)
+                    .ok_or_else(|| format!("--now needs epoch seconds, got {v:?}"))?,
                 None => now_unix(),
             };
             let generated_unix =
@@ -13406,7 +13442,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
             while i < args.len() {
                 if args[i] == "--request" {
                     let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                    if id.is_empty() || id.chars().count() > 128 {
+                    if id.is_empty()
+                        || id.chars().count() > 128
+                        || id.chars().any(|c| c.is_control() || is_format_char(c))
+                    {
                         return Err(format!("bad --request app id {id:?}"));
                     }
                     requested.push(id.clone());
@@ -13519,7 +13558,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 match args[i].as_str() {
                     "--request" => {
                         let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                        if id.is_empty() || id.chars().count() > 128 {
+                        if id.is_empty()
+                            || id.chars().count() > 128
+                            || id.chars().any(|c| c.is_control() || is_format_char(c))
+                        {
                             return Err(format!("bad --request app id {id:?}"));
                         }
                         requested.push(id.clone());
@@ -13530,7 +13572,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         let (app, path) = spec
                             .split_once('=')
                             .ok_or_else(|| format!("bad --artifact {spec:?} (want app-id=path)"))?;
-                        if app.is_empty() || path.is_empty() {
+                        if app.is_empty()
+                            || app.chars().any(|c| c.is_control() || is_format_char(c))
+                            || path.is_empty()
+                        {
                             return Err(format!("bad --artifact {spec:?} (want app-id=path)"));
                         }
                         artifacts.push((app.to_string(), std::path::PathBuf::from(path)));
@@ -13596,7 +13641,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
             while i < args.len() {
                 if args[i] == "--request" {
                     let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                    if id.is_empty() || id.chars().count() > 128 {
+                    if id.is_empty()
+                        || id.chars().count() > 128
+                        || id.chars().any(|c| c.is_control() || is_format_char(c))
+                    {
                         return Err(format!("bad --request app id {id:?}"));
                     }
                     requested.push(id.clone());
@@ -13653,13 +13701,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|m| m.entries.clone())
                 .unwrap_or_default();
             let installed = installed_set(args)?;
-            let free_disk = match arg_value(args, "--free-disk-bytes") {
-                Some(v) => Some(
-                    v.parse::<u64>()
-                        .map_err(|_| format!("--free-disk-bytes needs a byte count, got {v:?}"))?,
-                ),
-                None => None,
-            };
+            let free_disk =
+                match arg_value(args, "--free-disk-bytes") {
+                    Some(v) => Some(parse_canonical_u64(v).ok_or_else(|| {
+                        format!("--free-disk-bytes needs a byte count, got {v:?}")
+                    })?),
+                    None => None,
+                };
             let full = resolve_install_full(
                 &requested,
                 &relations,
@@ -13746,10 +13794,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             let parse_num = |flag: &str| -> Result<Option<i64>, String> {
                 match arg_value(args, flag) {
-                    Some(v) => v
-                        .parse::<i64>()
+                    Some(v) => parse_canonical_i64(v)
                         .map(Some)
-                        .map_err(|_| format!("{flag} needs an integer, got {v:?}")),
+                        .ok_or_else(|| format!("{flag} needs an integer, got {v:?}")),
                     None => Ok(None),
                 }
             };
@@ -13887,10 +13934,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
                 let author =
                     arg_value(args, "--author").ok_or("--review-submit needs --author <name>")?;
-                let stars: u8 = arg_value(args, "--stars")
-                    .ok_or("--review-submit needs --stars <1-5>")?
-                    .parse()
-                    .map_err(|_| "--stars must be 1-5")?;
+                let stars: u8 = u8::try_from(
+                    parse_canonical_u64(
+                        arg_value(args, "--stars").ok_or("--review-submit needs --stars <1-5>")?,
+                    )
+                    .ok_or("--stars must be 1-5")?,
+                )
+                .map_err(|_| "--stars must be 1-5")?;
                 let title =
                     arg_value(args, "--title").ok_or("--review-submit needs --title <text>")?;
                 let body =
@@ -14124,10 +14174,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if let Some(app_id) = arg_value(args, "--price-record") {
                 let currency =
                     arg_value(args, "--currency").ok_or("--price-record needs --currency <USD>")?;
-                let price_cents: u64 = arg_value(args, "--price-cents")
-                    .ok_or("--price-record needs --price-cents <n>")?
-                    .parse()
-                    .map_err(|_| "--price-cents must be a non-negative integer")?;
+                let price_cents: u64 = parse_canonical_u64(
+                    arg_value(args, "--price-cents")
+                        .ok_or("--price-record needs --price-cents <n>")?,
+                )
+                .ok_or("--price-cents must be a non-negative integer")?;
                 let lines = history.record_observation(PriceObservation {
                     app_id: app_id.to_string(),
                     currency: currency.to_string(),
@@ -14145,10 +14196,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if let Some(app_id) = arg_value(args, "--price-alert") {
                 let currency =
                     arg_value(args, "--currency").ok_or("--price-alert needs --currency <USD>")?;
-                let target_cents: u64 = arg_value(args, "--target-cents")
-                    .ok_or("--price-alert needs --target-cents <n>")?
-                    .parse()
-                    .map_err(|_| "--target-cents must be a non-negative integer")?;
+                let target_cents: u64 = parse_canonical_u64(
+                    arg_value(args, "--target-cents")
+                        .ok_or("--price-alert needs --target-cents <n>")?,
+                )
+                .ok_or("--target-cents must be a non-negative integer")?;
                 for line in history.alert_plan(app_id, currency, target_cents)? {
                     println!("{line}");
                 }
@@ -14187,10 +14239,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let mut detail = load_app_detail(&home)?.unwrap_or_default();
             if let Some(app_id) = arg_value(args, "--detail-media") {
                 let num = |flag: &str| -> Result<u64, String> {
-                    arg_value(args, flag)
-                        .ok_or_else(|| format!("--detail-media needs {flag} <n>"))?
-                        .parse()
-                        .map_err(|_| format!("{flag} must be a non-negative integer"))
+                    parse_canonical_u64(
+                        arg_value(args, flag)
+                            .ok_or_else(|| format!("--detail-media needs {flag} <n>"))?,
+                    )
+                    .ok_or_else(|| format!("{flag} must be a non-negative integer"))
                 };
                 let line = detail.record_media(MediaItem {
                     app_id: app_id.to_string(),
@@ -14598,9 +14651,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 );
             }
             let today_day: u64 = match arg_value(args, "--grants-as-of") {
-                Some(day) => day
-                    .parse()
-                    .map_err(|_| format!("--grants-as-of wants a day number, got {day:?}"))?,
+                Some(day) => parse_canonical_u64(day)
+                    .ok_or_else(|| format!("--grants-as-of wants a day number, got {day:?}"))?,
                 None => 0,
             };
             for line in book.lines_as_of(today_day, 128) {
@@ -15085,9 +15137,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
             let installed_version = match arg_value(args, "--from-version") {
-                Some(raw) => {
-                    Some(Version::parse(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?)
-                }
+                Some(raw) => Some(
+                    canonical_version(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?,
+                ),
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
@@ -15170,7 +15222,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let app_id =
                 arg_value(args, "--install-staged").ok_or("--install-staged needs an app id")?;
             let version = arg_value(args, "--version")
-                .and_then(Version::parse)
+                .and_then(canonical_version)
                 .ok_or("--version <v> is required")?;
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
             let install_dir =
@@ -15939,7 +15991,7 @@ fn main() {
                     app.artifact_path = app
                         .artifact_path
                         .chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !c.is_control() && !is_format_char(*c))
                         .take(1024)
                         .collect();
                     app.artifact_pending = None;
@@ -18553,5 +18605,66 @@ mod gui_wiring_tests {
         assert!(app.status.contains("Blocked:"), "{}", app.status);
         assert!(!parental_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof102_bin_id_checks_and_cli_numerics_are_canonical() {
+        // The bin id_ok helpers checked only is_control, so a
+        // format-spoofed app id ("app<ZWSP>") passed every CLI
+        // spec parser and rendered as the real id; CLI byte /
+        // epoch counts used bare parse(), accepting "+100" and
+        // "0100" as second spellings.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_relation_specs(&args(&["--depends", "app\u{200b}:lib"])).is_err());
+        assert!(parse_relation_specs(&args(&["--conflicts", "app:lib\u{e0100}"])).is_err());
+        assert!(parse_ranged_specs(&args(&[
+            "--range-depends",
+            "app\u{202e}:lib:required:^1.0.0",
+        ]))
+        .is_err());
+        assert!(parse_ranged_specs(&args(&["--opt-in", "themes\u{2065}"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "+1000"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "01000"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "1000"])).is_ok());
+        let hash = "a".repeat(64);
+        assert!(parse_present_spec(&format!("com.example.app\u{fe0f}:2.0.0:1234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:+1234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:01234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
+        assert!(parse_pending_spec("crabby\u{180b}-files:0.1.3:0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:+1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:01000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:+1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000:02").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000").is_ok());
+        // GUI text sanitizers filtered only is_control: format
+        // chars survived into the search query and batch fields.
+        let (mut app, _home) = a11y_app("proof102");
+        app.set_query("files\u{202e}\u{e0100}".into());
+        assert_eq!(app.query, "files");
+        app.set_batch_field("batch-apps", "com.example.app\u{200b}".into());
+        assert_eq!(app.batch_apps, "com.example.app");
+    }
+
+    #[test]
+    fn proof107_cli_version_and_hash_spellings_are_canonical() {
+        // The inline CLI spec parsers canonicalised byte/epoch
+        // counts (proof102) but still accepted Version::parse's
+        // lenient spellings ("v1.0.0", padded) and silently
+        // lowercased an uppercase --present sha256: second
+        // spellings of one recorded version/hash, refused by
+        // --installed and the library marker parser.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_pending_spec("crabby-files:v0.1.3:0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3: v0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000").is_ok());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@v1.0.0"])).is_err());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@1.0.0"])).is_ok());
+        let hash = "a".repeat(64);
+        assert!(parse_present_spec(&format!("com.example.app:v2.0.0:1234:{hash}")).is_err());
+        assert!(
+            parse_present_spec(&format!("com.example.app:2.0.0:1234:{}", "A".repeat(64))).is_err()
+        );
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
     }
 }

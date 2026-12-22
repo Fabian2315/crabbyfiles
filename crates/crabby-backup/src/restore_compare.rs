@@ -26,7 +26,9 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text.chars().any(|c| c.is_control() || c == '|' || c == ';')
+        || crate::has_invisible_format(text)
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -59,9 +61,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -70,26 +70,33 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of restore_compare file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in restore_compare file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -137,8 +144,13 @@ impl RestoreComparePoint {
         if self.tags != "-" {
             valid_text(&self.tags, "restore point tags", 200)?;
             let tags: Vec<&str> = self.tags.split(',').collect();
-            if tags.iter().any(|t| t.trim().is_empty()) || tags.len() > 20 {
+            if tags.len() > 20 {
                 return Err("restore point tags want 1..=20 non-empty tags or -; refusing".into());
+            }
+            // Each tag exact (proof153): a padded inner tag is
+            // a second spelling, not a tag to trim into place.
+            for tag in &tags {
+                valid_text(tag, "restore point tag", 60)?;
             }
             for (i, t) in tags.iter().enumerate() {
                 if tags[..i].contains(t) {
@@ -171,15 +183,15 @@ impl RestoreComparePoint {
             return Err(format!("restore point spec {spec:?} wants point|day|size-mb|files|added|removed|changed|tags|pinned"));
         }
         let entry = RestoreComparePoint {
-            point: parts[0].trim().into(),
+            point: parts[0].into(),
             day: num(parts[1], "restore point day")?,
             size_mb: num(parts[2], "restore point size-mb")?,
             files: num(parts[3], "restore point files")?,
             added: num(parts[4], "restore point added")?,
             removed: num(parts[5], "restore point removed")?,
             changed: num(parts[6], "restore point changed")?,
-            tags: parts[7].trim().into(),
-            pinned: parts[8].trim().into(),
+            tags: parts[7].into(),
+            pinned: parts[8].into(),
         };
         entry.validate()?;
         Ok(entry)
@@ -245,15 +257,15 @@ impl RestoreCompareBook {
                 ));
             }
         }
-        if !self.pair.trim().is_empty() {
+        if !self.pair.is_empty() {
             let (from, to) = self
                 .pair
                 .split_once(',')
                 .ok_or("restore compare pair wants from,to; refusing")?;
-            if from.trim() == to.trim() {
+            if from == to {
                 return Err("restore compare pair names the same point twice; refusing".into());
             }
-            for name in [from.trim(), to.trim()] {
+            for name in [from, to] {
                 if !self.entries.iter().any(|e| e.point == name) {
                     return Err(format!(
                         "restore compare point {name:?} is not recorded; refusing"
@@ -298,12 +310,14 @@ impl RestoreCompareBook {
         entries: &str,
     ) -> Result<RestoreCompareBook, String> {
         let mut book = RestoreCompareBook {
-            job: owner.trim().into(),
-            pair: header.trim().into(),
+            job: owner.into(),
+            pair: header.into(),
             entries: Vec::new(),
         };
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -311,22 +325,16 @@ impl RestoreCompareBook {
     /// Record one point, or `compare:<from>:<to>`,
     /// `pin:<point>:<yes|no>`, `tag:<point>:<tag>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("compare:") {
             let (from, to) = rest
                 .rsplit_once(':')
                 .ok_or("restore compare wants compare:<from>:<to>")?;
             let mut candidate = self.clone();
-            candidate.pair = format!("{},{}", from.trim(), to.trim());
+            candidate.pair = format!("{from},{to}");
             candidate.validate()?;
             *self = candidate;
             return Ok(vec![
-                format!(
-                    "Comparing {} to {} for job {:?}.",
-                    from.trim(),
-                    to.trim(),
-                    self.job
-                ),
+                format!("Comparing {} to {} for job {:?}.", from, to, self.job),
                 "Recorded comparison model only: no snapshot was read, restored or deleted.".into(),
             ]);
         }
@@ -340,7 +348,7 @@ impl RestoreCompareBook {
                 .find(|e| e.point == point)
                 .ok_or_else(|| format!("no restore point {point:?} recorded; refusing"))?;
             let mut candidate = entry.clone();
-            candidate.pinned = value.trim().into();
+            candidate.pinned = value.into();
             candidate.validate()?;
             *entry = candidate;
             let line = entry.line();
@@ -354,7 +362,7 @@ impl RestoreCompareBook {
             let (point, tag) = rest
                 .rsplit_once(':')
                 .ok_or("restore tag wants tag:<point>:<tag>")?;
-            valid_text(tag.trim(), "restore point tag", 60)?;
+            valid_text(tag, "restore point tag", 60)?;
             if tag.contains(',') {
                 return Err("restore point tag holds a comma; refusing".into());
             }
@@ -363,17 +371,16 @@ impl RestoreCompareBook {
                 .iter_mut()
                 .find(|e| e.point == point)
                 .ok_or_else(|| format!("no restore point {point:?} recorded; refusing"))?;
-            if entry.tag_list().contains(&tag.trim()) {
+            if entry.tag_list().contains(&tag) {
                 return Err(format!(
-                    "restore point {point:?} already tagged {:?}; refusing duplicate",
-                    tag.trim()
+                    "restore point {point:?} already tagged {tag:?}; refusing duplicate"
                 ));
             }
             let mut candidate = entry.clone();
             candidate.tags = if candidate.tags == "-" {
-                tag.trim().into()
+                tag.into()
             } else {
-                format!("{},{}", candidate.tags, tag.trim())
+                format!("{},{}", candidate.tags, tag)
             };
             candidate.validate()?;
             *entry = candidate;
@@ -394,8 +401,8 @@ impl RestoreCompareBook {
     fn pair_points(&self) -> Option<(&RestoreComparePoint, &RestoreComparePoint)> {
         let (from, to) = self.pair.split_once(',')?;
         Some((
-            self.entries.iter().find(|e| e.point == from.trim())?,
-            self.entries.iter().find(|e| e.point == to.trim())?,
+            self.entries.iter().find(|e| e.point == from)?,
+            self.entries.iter().find(|e| e.point == to)?,
         ))
     }
     pub fn findings(&self) -> Vec<String> {
@@ -597,7 +604,8 @@ pub fn load_restore_compare(dir: &Path) -> Result<Option<RestoreCompareBook>, St
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -724,5 +732,41 @@ mod tests {
             assert!(save_restore_compare(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_restore_compare_spec_exact_no_trim_repair() {
+        for bad in [
+            " snap-a|21000|4000|12000|0|0|0|weekly|yes",
+            "snap-a| 21000|4000|12000|0|0|0|weekly|yes",
+            "snap-a|21000|4000|12000|0|0|0|weekly, pre|yes",
+            "snap-a|21000|4000|12000|0|0|0|weekly| yes",
+        ] {
+            assert!(
+                RestoreComparePoint::parse_spec(bad).is_err(),
+                "spec {bad:?}"
+            );
+        }
+        assert!(RestoreCompareBook::parse_spec(" Documents", "", "").is_err());
+        assert!(RestoreCompareBook::parse_spec(
+            "Documents",
+            "snap-a, snap-b",
+            "snap-a|21000|4000|12000|0|0|0|weekly|yes;snap-b|21007|1500|11500|40|540|90|-|no"
+        )
+        .is_err());
+        assert!(RestoreCompareBook::parse_spec(
+            "Documents",
+            "",
+            "snap-a|21000|4000|12000|0|0|0|weekly|yes;;snap-b|21007|1500|11500|40|540|90|-|no"
+        )
+        .is_err());
+        let mut book = RestoreCompareBook::demo();
+        assert!(book.apply_record(" compare:snap-a:snap-b").is_err());
+        assert!(book.apply_record("compare: snap-a:snap-b").is_err());
+        assert!(book.apply_record("pin:snap-b: yes").is_err());
+        assert!(book.apply_record("tag:snap-b: weekly").is_err());
+        assert!(
+            RestoreComparePoint::parse_spec("snap-a|21000|4000|12000|0|0|0|weekly|yes").is_ok()
+        );
     }
 }

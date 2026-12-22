@@ -163,15 +163,12 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        // Clamp both ends: a forged probe value over 100 would
-        // otherwise drift forever (adoption clamps to 100, the
-        // next tick still compares against 255).
+        // Clamp both sides: an out-of-range probe value adopted
+        // as-is would drift forever against the clamped model.
         let actual = actual.clamp(Slider::Brightness.floor(), 100);
-        if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
-            entries.push(DriftKind::Brightness {
-                model: state.brightness,
-                actual,
-            });
+        let model = state.slider(Slider::Brightness);
+        if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
+            entries.push(DriftKind::Brightness { model, actual });
         }
     }
     // An out-of-range minute is a broken clock reading, not
@@ -198,7 +195,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
     }
     // Battery guard: advice, never a change.
     if let Some(b) = &probe.battery {
-        if b.percent <= LOW_BATTERY_PCT
+        if b.percent.min(100) <= LOW_BATTERY_PCT
             && !b.plugged
             && state.power_profile == PowerProfile::Performance
         {
@@ -499,5 +496,25 @@ mod proof7_tests {
         );
         assert!(!out2.model_updated);
         let _ = out;
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_out_of_range_probe_brightness_converges() {
+        let mut state = QuickState::default();
+        let probe = Probe {
+            brightness_pct: Some(200),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(out.model_updated);
+        assert_eq!(state.brightness, 100);
+        assert!(
+            detect_drift(&state, &probe, None).in_sync(),
+            "adopted state must converge, not drift forever"
+        );
     }
 }

@@ -13959,6 +13959,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     println!("rendered {path} ({w}x{h})");
 }
 
+/// Whether this loop iteration must paint and present a frame.
+///
+/// The first frame must paint unconditionally: on a fresh launch
+/// (demo mailbox, no configured account) every background poll
+/// returns false, nothing is syncing and no send is pending, so
+/// gating paint on background changes alone left the native
+/// window at its blank white default forever -- clicks, keys and
+/// resizes did not paint either. Any window event must also
+/// repaint, since handlers mutate hover/selection/dialog state
+/// without reporting it through the background polls. Idle
+/// iterations with no event and no background change skip the
+/// repaint. Mirrors Crabby Calendar's `first_frame` loop.
+fn should_paint(first_frame: bool, background_changed: bool, had_event: bool) -> bool {
+    first_frame || background_changed || had_event
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = pgp_cli(&argv) {
@@ -14456,8 +14472,9 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    let mut first_frame = true;
     loop {
-        let mut dirty = app.poll_lookup()
+        let background_changed = app.poll_lookup()
             || app.poll_sync()
             || app.poll_refetch()
             || app.poll_idle()
@@ -14469,7 +14486,10 @@ fn main() {
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
-        match window.next_event(Duration::from_millis(250)) {
+        let event = window.next_event(Duration::from_millis(250));
+        let mut dirty = should_paint(first_frame, background_changed, event.is_some());
+        first_frame = false;
+        match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -14705,7 +14725,10 @@ fn main() {
                 {
                     app.export_selected_eml();
                 }
-                _ => dirty = false,
+                // Unhandled key: keep the paint decision as-is.
+                // Clearing dirty here could cancel a first-frame
+                // or background-change paint.
+                _ => {}
             },
             _ => {}
         }
@@ -14728,7 +14751,10 @@ fn main() {
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            // Present the framebuffer's real size: a zero
+            // width/height here is dropped by the platform layer,
+            // leaving the retained frame (and window) blank.
+            window.present(fb.pixels(), pw.max(1), ph.max(1));
         }
     }
 }
@@ -14743,6 +14769,80 @@ mod tests {
             demo_mailbox(now_unix()),
             false,
         )
+    }
+
+    #[test]
+    fn first_frame_paints_on_fresh_launch_with_no_background_change() {
+        // Regression (v0.2.0 standalone on Windows): the window
+        // opened blank white and never painted. A fresh launch
+        // has no configured account, so every background poll is
+        // false, nothing syncs and no send is pending; paint was
+        // gated on exactly those, and window events never set
+        // dirty either.
+        let mut app = demo_app();
+        let background_changed = app.poll_lookup()
+            || app.poll_sync()
+            || app.poll_refetch()
+            || app.poll_idle()
+            || app.poll_oauth()
+            || app.poll_vacation_refresh()
+            || app.poll_discovery()
+            || app.poll_carddav()
+            || app.poll_contacts_carddav()
+            || app.poll_productivity()
+            || app.is_syncing()
+            || !app.pending_sends.is_empty();
+        assert!(
+            !background_changed,
+            "fresh demo launch must have no background change"
+        );
+        // First frame paints even with no event and no change;
+        // later events (click/key/resize/hover) repaint; a truly
+        // idle iteration does not.
+        assert!(should_paint(true, background_changed, false));
+        assert!(should_paint(false, false, true));
+        assert!(should_paint(false, true, false));
+        assert!(!should_paint(false, false, false));
+    }
+
+    #[test]
+    fn first_frame_scene_is_not_blank() {
+        // The scene the first paint presents is real UI, not a
+        // white frame: header/sidebar/list/reading/footer at the
+        // launch window size, in every theme.
+        for choice in [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::Glass] {
+            let app = App::new(theme_from(choice), demo_mailbox(now_unix()), false);
+            let text = Text::load();
+            let (w, h) = (1240u32, 780u32);
+            let mut fb = Framebuffer::new(w, h);
+            draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+            let pixels = fb.pixels();
+            assert_eq!(pixels.len(), (w * h) as usize);
+            let white = pixels.iter().filter(|&&px| px == 0xffff_ffff).count();
+            let mut colors: Vec<u32> = pixels.to_vec();
+            colors.sort_unstable();
+            colors.dedup();
+            // Neutral OS design: Light content surface is white by
+            // design, so a real frame is majority-white; a blank
+            // frame is ~100% white with one color. Pin well below
+            // blank while allowing the white content surface.
+            assert!(
+                white * 4 < pixels.len() * 3,
+                "{choice:?}: first frame is mostly blank white ({white}/{})",
+                pixels.len()
+            );
+            assert!(
+                colors.len() > 32,
+                "{choice:?}: first frame has only {} colors",
+                colors.len()
+            );
+            // Header band (top rows) is the mica chrome, not white.
+            let header_white = pixels[..(w * 8) as usize]
+                .iter()
+                .filter(|&&px| px == 0xffff_ffff)
+                .count();
+            assert_eq!(header_white, 0, "{choice:?}: header band is blank");
+        }
     }
 
     #[test]

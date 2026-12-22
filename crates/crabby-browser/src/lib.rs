@@ -74,6 +74,15 @@
 //! `referrerpolicy`/`rel="noreferrer"`, fetch() init,
 //! `document.referrer`), and `nosniff` MIME blocking for
 //! script/stylesheet loads; no HSTS preload list ships.
+//! [`websocket`] adds the RFC 6455 client protocol model
+//! (handshake, frame codec, message reassembly, connection
+//! state machine); the JS `WebSocket` constructor and live
+//! socket wiring are still owed (see GAPS.md).
+//! [`extensions`] adds the web-extension manifest model
+//! (MV2/MV3 `manifest.json` parse/validate, Chrome match
+//! patterns, permission-risk/install-consent inventory);
+//! there is no extension runtime, install, or `chrome.*` API
+//! yet (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -117,6 +126,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extensions;
 pub mod favicon;
 pub mod forms;
 pub mod gzip;
@@ -152,6 +162,7 @@ pub mod web_anim;
 pub mod web_security;
 pub mod webapi;
 pub mod webfonts;
+pub mod websocket;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
@@ -199,7 +210,7 @@ pub use engine::{
     fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
     fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
     fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
-    hsts_upgraded_url, image_url_for, is_blocked_link, layout_document, layout_document_animated,
+    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
     open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
@@ -207,13 +218,24 @@ pub use engine::{
     scrollbar_thumb, serialize_computed_style, set_block_third_party_cookies, set_document_cookie,
     status_text_for, validate_download_url, AddressSpace, AlignItems, AttrOp, AttrSelector,
     BorderRadius, Clear, ClipRect, Combinator, ComputedStyle, Containment, ControlHit, ControlKind,
-    CornerRadii, CredentialsMode, CssColor, Declaration, Display, Document, Element, FetchError,
-    Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest, InterceptedResponse,
-    Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node, Offset, Overflow, Paint,
-    Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox,
-    ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet,
-    TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS,
-    SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    CornerRadii, CredentialsMode, CssColor, CssImport, Declaration, Display, Document, Element,
+    FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
+    InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node,
+    Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
+    RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
+    StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
+    MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extensions::{
+    glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
+    parse_match_pattern, Action as ExtensionAction, Background as ExtensionBackground,
+    ContentScript, Diagnostic as ManifestDiagnostic, ExtensionManifest, HostAccess,
+    HostPattern, ManifestReport, MatchPattern, Permission as ExtensionPermission,
+    Risk as PermissionRisk, SchemePattern, Severity as ManifestSeverity,
+    WebAccessibleResource, MAX_CONTENT_SCRIPTS,
+    MAX_DIAGNOSTICS as MAX_MANIFEST_DIAGNOSTICS,
+    MAX_JSON_DEPTH as MAX_MANIFEST_JSON_DEPTH, MAX_MANIFEST_BYTES, MAX_MATCH_PATTERNS,
+    MAX_PERMISSIONS as MAX_EXTENSION_PERMISSIONS,
 };
 pub use favicon::{
     capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
@@ -235,9 +257,10 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
-    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
-    EventDetailValue, PageRuntime, ScriptReport, ScrollRequest,
+    dispatch_page_event, dispatch_page_event_detailed, dispatch_scroll_events,
+    drain_page_animations, run_document_scripts, run_document_scripts_with_runtime,
+    sw_drop_all_worker_realms, DispatchOutcome, ElementScrollMetrics, EventDetailValue,
+    PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
@@ -368,4 +391,17 @@ pub use web_security::{
     check_actual_response, check_preflight_response, filter_exposed_headers, is_cross_origin,
     mixed_content_verdict, needs_preflight, origin_of, verify_integrity, CspPolicy, CspSet,
     MixedVerdict, ResourceKind,
+};
+pub use websocket::{
+    accept_key as websocket_accept_key, close_payload as websocket_close_payload, encode_frame,
+    generate_key as websocket_generate_key, is_valid_subprotocol, is_valid_wire_close_code,
+    validate_close_args, validate_subprotocols, validate_url as validate_websocket_url,
+    ClientHandshake as WebSocketHandshake, CloseInfo as WebSocketCloseInfo,
+    Frame as WebSocketFrame, FrameDecoder as WebSocketFrameDecoder,
+    HandshakeOutcome as WebSocketHandshakeOutcome, Message as WebSocketMessage,
+    MessageAssembler as WebSocketMessageAssembler, Opcode as WebSocketOpcode,
+    ReadyState as WebSocketReadyState, ReceiveOutcome as WebSocketReceiveOutcome,
+    Role as WebSocketRole, WsConnection, WsError, WsEvent, MAX_CLOSE_REASON_BYTES,
+    MAX_HANDSHAKE_HEAD_BYTES, MAX_MESSAGE_BYTES as MAX_WEBSOCKET_MESSAGE_BYTES, MAX_SUBPROTOCOLS,
+    MAX_SUBPROTOCOL_CHARS,
 };

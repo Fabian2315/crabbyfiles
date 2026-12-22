@@ -622,7 +622,10 @@ mod tests {
 
         let status = render_vm_disk_status(&report);
         assert!(status.contains("win-apps"), "{status}");
-        assert!(status.contains(&disk.display().to_string()), "{status}");
+        assert!(
+            status.contains(&disk.display().to_string().replace('\\', "\\\\")),
+            "{status}"
+        );
         assert!(status.contains("state: ready"), "{status}");
         assert!(status.contains("size on disk: 262144 bytes"), "{status}");
         assert!(status.contains("64 GiB"), "{status}");
@@ -631,8 +634,11 @@ mod tests {
 
         let plan = render_vm_disk_plan(&spec, &report);
         assert!(plan.contains("state: ready"), "{plan}");
+        // The raw command shell-quotes and render-escapes the
+        // path, so on Windows it is not the bare display form.
+        assert!(plan.contains("image inspect"), "{plan}");
         assert!(
-            plan.contains(&format!("image inspect {}", disk.display())),
+            plan.contains(&disk.display().to_string().replace('\\', "\\\\")),
             "{plan}"
         );
         assert!(plan.contains("--image-registry"), "{plan}");

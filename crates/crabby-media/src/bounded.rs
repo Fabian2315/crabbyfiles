@@ -30,13 +30,23 @@ pub const MAX_VIDEO_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Whole-file cap for subtitle sidecars (SRT/WebVTT/ASS).
 pub const MAX_SUBTITLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Path for an error message: control characters (a planted
+/// filename can carry newlines) must not forge log lines.
+fn safe_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
 /// The honest over-cap error returned by the capped reads.
 pub fn too_large(path: &Path, len: u64, cap: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
             "{} is too large to load into memory ({len} bytes exceeds {cap} byte cap)",
-            path.display()
+            safe_path(path)
         ),
     )
 }
@@ -46,7 +56,7 @@ fn not_regular(path: &Path) -> io::Error {
         io::ErrorKind::InvalidData,
         format!(
             "{} is not a regular file; refusing to read it",
-            path.display()
+            safe_path(path)
         ),
     )
 }
@@ -232,5 +242,16 @@ mod proof19_tests {
         f.seek(SeekFrom::Start(8)).unwrap();
         assert_eq!(read_open_file_capped(&mut f, &path, 2).unwrap(), b"89");
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_error_path_cannot_forge_log_lines() {
+        let err = too_large(Path::new("/tmp/a\nFORGED ok"), 10, 1);
+        assert!(!err.to_string().contains('\n'), "{err}");
+        assert!(err.to_string().contains("FORGED"));
     }
 }

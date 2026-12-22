@@ -774,10 +774,13 @@ pub mod user_keys {
             is_key_number(self.key) && !self.bytes.is_empty() && self.bytes.len() <= MAX_KEY_BYTES
         }
 
-        /// True if the expansion carries ESC/C0/DEL bytes —
-        /// the input-injection shape.
+        /// True if the expansion carries ESC/C0/DEL or C1 bytes
+        /// (0x80..=0x9F: single-byte CSI/OSC introducers) — the
+        /// input-injection shape.
         pub fn has_controls(&self) -> bool {
-            self.bytes.iter().any(|b| *b < 0x20 || *b == 0x7F)
+            self.bytes
+                .iter()
+                .any(|b| *b < 0x20 || *b == 0x7F || (0x80..=0x9F).contains(b))
         }
     }
 

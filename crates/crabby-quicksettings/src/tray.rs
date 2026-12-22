@@ -58,7 +58,7 @@ impl TrayCategory {
     /// Parse an SNI Category property. Unknown values from a
     /// misbehaving app are `None`, never a panic or a guess.
     pub fn from_sni_value(s: &str) -> Option<TrayCategory> {
-        match s.trim() {
+        match s {
             "ApplicationStatus" => Some(TrayCategory::ApplicationStatus),
             "Communications" => Some(TrayCategory::Communications),
             "SystemServices" => Some(TrayCategory::SystemServices),
@@ -101,7 +101,7 @@ impl TrayStatus {
         }
     }
     pub fn from_sni_value(s: &str) -> Option<TrayStatus> {
-        match s.trim() {
+        match s {
             "Passive" => Some(TrayStatus::Passive),
             "Active" => Some(TrayStatus::Active),
             "NeedsAttention" => Some(TrayStatus::NeedsAttention),
@@ -182,27 +182,19 @@ pub const MAX_ID_CHARS: usize = 256;
 pub const MAX_TRAY_ITEMS: usize = 256;
 
 pub(crate) fn is_format_spoof(c: char) -> bool {
+    // Canonical extended format set (parity with other Crabby parsers).
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
-            // Directional marks/overrides/isolates.
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                // Zero-width space/joiners, word joiner and the
-                // invisible operators, soft hyphen, combining
-                // grapheme joiner, Mongolian vowel separator, BOM.
-                | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
-                | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{feff}'
-                // Interlinear annotation anchors, variation
-                // selectors (incl. supplementary), Unicode tags,
-                // object replacement and Hangul fillers: all
-                // invisible payload that can split or pad a
-                // displayed identity without changing its look.
-                | '\u{fff9}'..='\u{fffb}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{e0100}'..='\u{e01ef}' | '\u{e0001}'
-                | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
-                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
-                | '\u{17b4}' | '\u{17b5}'
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
         )
 }
 
@@ -222,6 +214,8 @@ pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
             (Some(a), Some(b), None)
                 if !a.is_empty()
                     && !b.is_empty()
+                    && (a.len() == 1 || !a.starts_with('0'))
+                    && (b.len() == 1 || !b.starts_with('0'))
                     && a.bytes().all(|c| c.is_ascii_digit())
                     && b.bytes().all(|c| c.is_ascii_digit())
         );
@@ -265,9 +259,12 @@ fn valid_app_id(id: &str) -> bool {
 /// path-like or spaced value is cleared to the generic glyph
 /// rather than carried as a lookup key.
 fn valid_icon_name(name: &str) -> bool {
+    // Starts and ends alphanumeric (proof156): "+icon"/"icon."/
+    // "icon-"/"icon+" are not themed names any writer emits.
     !name.is_empty()
         && name.len() <= MAX_ID_CHARS
-        && !name.starts_with(['.', '-'])
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
         && !name.contains("..")
         && name
             .bytes()
@@ -335,6 +332,12 @@ impl TrayItem {
             // service so the item stays addressable and honest.
             self.app_id = self.service.clone();
         }
+        if self.menu_path.is_empty() {
+            // Clickable entries without a menu identity are
+            // not a menu this item advertised; label-only
+            // menu_items stay as display text.
+            self.menu_entries.clear();
+        }
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS);
         if self.title.is_empty() {
             self.title = self.app_id.clone();
@@ -357,8 +360,13 @@ impl TrayItem {
             self.menu_entries.clear();
         }
         if !self.menu_path.is_empty() {
-            self.menu_path = validate_identity(&self.menu_path, "menu path")?;
-            if !valid_tray_object_path(&self.menu_path) {
+            // A spoof-bearing menu path clears the menu like an
+            // invalid-shaped one (proof156); refusing the whole
+            // addressable item over its menu identity was the
+            // inconsistent half of this rule.
+            if validate_identity(&self.menu_path, "menu path").is_err()
+                || !valid_tray_object_path(&self.menu_path)
+            {
                 // No usable menu, but the item itself is real:
                 // clear the menu identity (and its entries, which
                 // could otherwise be clicked through a path the
@@ -370,34 +378,41 @@ impl TrayItem {
         }
         // Duplicate menu ids make a click ambiguous (the same
         // id could be a benign label and a destructive one):
-        // first entry wins, later duplicates are dropped here
-        // as well as in the dbusmenu parser, so persisted or
-        // directly-constructed items cannot reintroduce them.
-        let mut seen_menu_ids: Vec<i32> = Vec::new();
-        self.menu_entries = self
-            .menu_entries
-            .iter()
-            .take(MAX_MENU_ITEMS * 4)
-            .map(|e| TrayMenuEntry {
+        // differing duplicates drop BOTH (proof175; first-wins
+        // let one shadow the other), identical duplicates
+        // collapse to one. Same rule in the dbusmenu parser, so
+        // persisted or directly-constructed items cannot
+        // reintroduce them.
+        let had_menu_entries = !self.menu_entries.is_empty();
+        let mut kept: Vec<TrayMenuEntry> = Vec::new();
+        let mut poisoned_ids: Vec<i32> = Vec::new();
+        for e in self.menu_entries.iter().take(MAX_MENU_ITEMS * 4) {
+            let entry = TrayMenuEntry {
                 id: e.id,
                 label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
                 enabled: e.enabled,
                 visible: e.visible,
                 separator: e.separator,
                 depth: e.depth.min(8),
-            })
-            .filter(|e| e.separator || !e.label.is_empty())
-            .filter(|e| {
-                if seen_menu_ids.contains(&e.id) {
-                    false
-                } else {
-                    seen_menu_ids.push(e.id);
-                    true
+            };
+            if !entry.separator && entry.label.is_empty() {
+                continue;
+            }
+            if poisoned_ids.contains(&entry.id) {
+                continue;
+            }
+            match kept.iter().position(|k| k.id == entry.id) {
+                Some(i) if kept[i] == entry => {}
+                Some(i) => {
+                    kept.remove(i);
+                    poisoned_ids.push(entry.id);
                 }
-            })
-            .take(MAX_MENU_ITEMS)
-            .collect();
-        if !self.menu_entries.is_empty() {
+                None => kept.push(entry),
+            }
+        }
+        kept.truncate(MAX_MENU_ITEMS);
+        self.menu_entries = kept;
+        if had_menu_entries {
             self.menu_items = self
                 .menu_entries
                 .iter()
@@ -1085,7 +1100,7 @@ mod proof2_tests {
     }
 
     #[test]
-    fn duplicate_menu_ids_first_wins_at_registration() {
+    fn duplicate_menu_ids_differing_drop_both_at_registration() {
         let mut r = TrayRegistry::new();
         let mut item = base(":1.8");
         item.menu_entries = vec![
@@ -1108,9 +1123,214 @@ mod proof2_tests {
         ];
         r.try_register(item).unwrap();
         let stored = r.get(":1.8", "/StatusNotifierItem").unwrap();
-        assert_eq!(stored.menu_entries.len(), 1);
-        assert_eq!(stored.menu_entries[0].label, "Open");
+        assert!(
+            stored.menu_entries.is_empty(),
+            "differing duplicates poison (proof175)"
+        );
+        assert!(stored.menu_items.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    fn base(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof82_canonical_identity_and_display_coherence() {
+        // Unique-name parity with tray_dbus: leading zeros are a
+        // second spelling of an identity the bus never assigns.
+        let mut r = TrayRegistry::new();
+        assert!(r.try_register(base(":01.42")).is_err());
+        assert!(r.try_register(base(":1.042")).is_err());
+        // SNI enum properties are exact; padded attention is not attention.
+        assert_eq!(TrayStatus::from_sni_value(" NeedsAttention "), None);
+        assert_eq!(TrayCategory::from_sni_value(" Hardware"), None);
+        // Menu entries with no menu identity die, like a bad menu path.
+        let mut it = base(":1.42");
+        it.menu_entries = vec![TrayMenuEntry {
+            id: 1,
+            label: "Open".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }];
+        it.menu_items = vec!["Open".into()];
+        r.try_register(it).unwrap();
+        let stored = r.get(":1.42", "/StatusNotifierItem").unwrap();
+        assert!(stored.menu_entries.is_empty());
         assert_eq!(stored.menu_items, vec!["Open".to_string()]);
+        // Display updates get registration's icon validation.
+        assert!(r.update_display(
+            ":1.42",
+            "/StatusNotifierItem",
+            None,
+            None,
+            Some("../../etc/passwd")
+        ));
+        assert_eq!(r.get(":1.42", "/StatusNotifierItem").unwrap().icon_name, "");
+    }
+
+    #[test]
+    fn proof101_tray_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+        ] {
+            assert!(is_format_spoof(c), "U+{:04X}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_icon_name_shape_and_menu_path_clearing() {
+        for bad in ["+icon", "icon.", "icon-", "icon+", ".icon", "-icon"] {
+            assert!(!valid_icon_name(bad), "{bad:?} accepted as icon name");
+        }
+        assert!(valid_icon_name("audio-volume-high"));
+        assert!(valid_icon_name("org.example.App"));
+        // A spoof-bearing menu path clears the menu like an
+        // invalid-shaped one; it must not refuse the whole
+        // otherwise-addressable item (or keep clickable entries).
+        let mut item = TrayItem {
+            service: "org.example.App".into(),
+            path: "/StatusNotifierItem".into(),
+            menu_path: "/Menu\u{202e}evil".into(),
+            menu_entries: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            }],
+            app_id: String::new(),
+            title: String::new(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: String::new(),
+            tooltip: String::new(),
+            menu_items: Vec::new(),
+            pinned: false,
+            seq: 0,
+        };
+        item.validate_and_sanitize()
+            .expect("item survives bad menu path");
+        assert!(item.menu_path.is_empty());
+        assert!(item.menu_entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    fn item(entries: Vec<TrayMenuEntry>) -> TrayItem {
+        TrayItem {
+            service: ":1.75".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: entries,
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    fn entry(id: i32, label: &str) -> TrayMenuEntry {
+        TrayMenuEntry {
+            id,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }
+    }
+    #[test]
+    fn proof175_differing_duplicate_menu_id_drops_both() {
+        // First-wins let a benign "Open" shadow a destructive
+        // same-id entry (or vice versa): the click target is
+        // ambiguous, so neither differing duplicate is clickable.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![
+            entry(5, "Open"),
+            entry(5, "Delete everything"),
+            entry(6, "Quit"),
+        ]))
+        .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
+        assert_eq!(stored.menu_entries[0].label, "Quit");
+        assert_eq!(stored.menu_items, vec!["Quit".to_string()]);
+        // Identical duplicates collapse to one, as before.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![entry(5, "Open"), entry(5, "Open")]))
+            .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
     }
 }
 

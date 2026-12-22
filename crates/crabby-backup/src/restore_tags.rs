@@ -25,7 +25,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("{what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -39,9 +39,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 pub const RESTORE_TAGS_FILE: &str = "restore-tags.txt";
 
@@ -100,28 +98,31 @@ impl RestorePoint {
                 "restore point spec {spec:?} wants point|day|size-mb|tags|pinned|note"
             ));
         }
+        // Exact grammar (proof153): no trim repair; pinned is
+        // the writer/decode 0|1 only and '-' is the only
+        // none spelling for tags/note.
         let point = RestorePoint {
-            point: p[0].trim().into(),
+            point: p[0].into(),
             day: num(p[1], "restore point day")?,
             size_mb: num(p[2], "restore point size")?,
-            tags: if p[3].trim() == "-" || p[3].trim().is_empty() {
+            tags: if p[3] == "-" {
                 Vec::new()
             } else {
-                p[3].split(',').map(|t| t.trim().to_string()).collect()
+                p[3].split(',').map(str::to_string).collect()
             },
-            pinned: match p[4].trim() {
-                "1" | "pinned" => true,
-                "0" | "unpinned" => false,
+            pinned: match p[4] {
+                "1" => true,
+                "0" => false,
                 other => {
                     return Err(format!(
                         "restore point pinned {other:?} wants 0|1; refusing"
                     ))
                 }
             },
-            note: if p[5].trim() == "-" {
-                String::new()
-            } else {
-                p[5].trim().into()
+            note: match p[5] {
+                "-" => String::new(),
+                "" => return Err(format!("restore point spec {spec:?} wants a note or -")),
+                other => other.into(),
             },
         };
         point.validate()?;
@@ -170,8 +171,10 @@ impl RestoreTagsBook {
     }
     pub fn parse_spec(entries: &str) -> Result<RestoreTagsBook, String> {
         let mut book = RestoreTagsBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(RestorePoint::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(RestorePoint::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -194,13 +197,12 @@ impl RestoreTagsBook {
     /// Record an entry, or `pin:<point>`, `unpin:<point>`,
     /// `tag:<point>:<tag>`. Illegal repeats refuse.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let mut next = self.clone();
         let line = if let Some(point) = spec.strip_prefix("pin:") {
             let entry = next
                 .points
                 .iter_mut()
-                .find(|p| p.point == point.trim())
+                .find(|p| p.point == point)
                 .ok_or_else(|| format!("restore point {point:?} is not recorded; refusing"))?;
             if entry.pinned {
                 return Err(format!(
@@ -213,7 +215,7 @@ impl RestoreTagsBook {
             let entry = next
                 .points
                 .iter_mut()
-                .find(|p| p.point == point.trim())
+                .find(|p| p.point == point)
                 .ok_or_else(|| format!("restore point {point:?} is not recorded; refusing"))?;
             if !entry.pinned {
                 return Err(format!("restore point {point:?} is not pinned; refusing"));
@@ -227,18 +229,14 @@ impl RestoreTagsBook {
             let entry = next
                 .points
                 .iter_mut()
-                .find(|p| p.point == point.trim())
+                .find(|p| p.point == point)
                 .ok_or_else(|| format!("restore point {point:?} is not recorded; refusing"))?;
-            if entry
-                .tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(tag.trim()))
-            {
+            if entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                 return Err(format!(
                     "restore point {point:?} already carries tag {tag:?}; refusing"
                 ));
             }
-            entry.tags.push(tag.trim().into());
+            entry.tags.push(tag.into());
             format!("tagged {}", entry.line())
         } else {
             next.record(RestorePoint::parse_spec(spec)?)?
@@ -383,12 +381,10 @@ impl RestoreTagsBook {
             }
             book.record(RestorePoint {
                 point: unesc(p[0])?,
-                day: p[1]
-                    .parse()
-                    .map_err(|_| "restore point day is malformed".to_string())?,
-                size_mb: p[2]
-                    .parse()
-                    .map_err(|_| "restore point size is malformed".to_string())?,
+                day: crate::parse_canonical(p[1])
+                    .ok_or_else(|| "restore point day is malformed".to_string())?,
+                size_mb: crate::parse_canonical(p[2])
+                    .ok_or_else(|| "restore point size is malformed".to_string())?,
                 tags: if p[3] == "-" {
                     Vec::new()
                 } else {
@@ -419,27 +415,34 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of restore-tags file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of restore_tags file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in restore_tags file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in restore-tags file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in restore-tags file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "restore-tags file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 pub fn restore_tags_path(dir: &Path) -> PathBuf {
     dir.join(RESTORE_TAGS_FILE)
@@ -457,7 +460,8 @@ pub fn load_restore_tags(dir: &Path) -> Result<Option<RestoreTagsBook>, String> 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -591,5 +595,33 @@ mod tests {
             assert!(save_restore_tags(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_restore_tags_spec_exact_no_trim_or_alias() {
+        for bad in [
+            " snap-a|100|4200|monthly|1|note",
+            "snap-a| 100|4200|monthly|1|note",
+            "snap-a|100|4200| monthly|1|note",
+            "snap-a|100|4200|monthly| 1|note",
+            "snap-a|100|4200|monthly|1| note",
+            // Writer/decode grammar is 0|1 and '-' for none.
+            "snap-a|100|4200|monthly|pinned|note",
+            "snap-a|100|4200|monthly|unpinned|note",
+            "snap-a|100|4200||1|note",
+            "snap-a|100|4200|monthly|1|",
+        ] {
+            assert!(RestorePoint::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(RestoreTagsBook::parse_spec(
+            "snap-a|100|4200|monthly|1|note;;snap-b|101|4200|-|0|-"
+        )
+        .is_err());
+        let mut book = RestoreTagsBook::demo();
+        assert!(book.apply_record(" pin:snap-2026-06").is_err());
+        assert!(book.apply_record("pin: snap-2026-06").is_err());
+        assert!(book.apply_record("tag:snap-2026-06: weekly").is_err());
+        assert!(RestorePoint::parse_spec("snap-a|100|4200|monthly|1|note").is_ok());
+        assert!(RestorePoint::parse_spec("snap-a|100|4200|-|0|-").is_ok());
     }
 }

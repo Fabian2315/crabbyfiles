@@ -179,7 +179,13 @@ impl JournalService {
 /// Journal steps for an in-memory undo action, or `None` for
 /// actions the journal cannot represent (chmod: no step kind;
 /// the mode pair is not a path pair and inventing one would
-/// make recovery probe nonsense).
+/// make recovery probe nonsense; replace/merge copies and
+/// moves: the journal's occupancy assessment fails closed on
+/// a copy landing where a staged item was removed from, so
+/// journaling them would record an undo that can only demand
+/// manual review — in-memory undo still restores the replaced
+/// item exactly, and after a restart the `.crabby-replaced-*`
+/// stash next to the destination holds it for manual restore).
 fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
     let done = |kind: JournalStepKind| JournalStep::done(kind);
     match action {
@@ -187,11 +193,19 @@ fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
             from: from.clone(),
             to: to.clone(),
         })]),
-        ops::UndoAction::Move { from, to } => Some(vec![done(JournalStepKind::Move {
+        ops::UndoAction::Move {
+            from,
+            to,
+            replaced: None,
+        } => Some(vec![done(JournalStepKind::Move {
             from: from.clone(),
             to: to.clone(),
         })]),
-        ops::UndoAction::Copy { from, to } => Some(vec![done(JournalStepKind::Copy {
+        ops::UndoAction::Copy {
+            from,
+            to,
+            replaced: None,
+        } => Some(vec![done(JournalStepKind::Copy {
             from: from.clone(),
             to: to.clone(),
         })]),
@@ -210,7 +224,15 @@ fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
                 })
                 .collect(),
         ),
-        ops::UndoAction::Chmod { .. } | ops::UndoAction::ChmodBatch { .. } => None,
+        ops::UndoAction::Chmod { .. }
+        | ops::UndoAction::ChmodBatch { .. }
+        | ops::UndoAction::Move {
+            replaced: Some(_), ..
+        }
+        | ops::UndoAction::Copy {
+            replaced: Some(_), ..
+        }
+        | ops::UndoAction::CopyMerge { .. } => None,
     }
 }
 

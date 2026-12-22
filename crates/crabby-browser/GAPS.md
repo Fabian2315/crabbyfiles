@@ -11,11 +11,23 @@ what is real today; this file is the owed list.
   over layout element offsets), and
   `documentElement/body.scrollTop/scrollLeft` read/write,
   clamped by the laid-out viewport overflow (a propagated
-  `hidden` axis refuses, as in browsers). Still owed: smooth
-  scroll animation (behavior accepted, applied instantly),
-  element scroll boxes (`el.scrollTop` on overflow elements
-  reports 0), scroll events, and the Light/Dark/Glass trio
-  for a scroll fixture.
+  `hidden` axis refuses, as in browsers). Element scroll
+  boxes landed after that: `el.scrollTop/scrollLeft`
+  read/write, `el.scrollTo/scroll/scrollBy` (numeric +
+  options), shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` with metric clamping, every
+  window/element request queued in order for the shell
+  (applied + relaid out same frame), and coalesced
+  non-bubbling `scroll`/`scrollend` events (capture
+  ancestors see them; `onscroll` property handlers work on
+  elements/window/document) at load/dispatch checkpoints
+  for programmatic and shell wheel/drag/keyboard scrolls.
+  Still owed: smooth scroll animation (behavior accepted,
+  applied instantly, so `scrollend` fires at the same
+  checkpoint), forced layout on metric reads (metrics are
+  0 until the shell's first layout sync), `scrollIntoView`
+  scrolling ancestor scroll boxes (page only today), and
+  the Light/Dark/Glass trio for a scroll fixture.
 - Cookies: curated Public Suffix List subset
   (`src/public_suffix.rs`, exact/wildcard/exception rules,
   private suffixes like `github.io`, US state second-level)
@@ -25,7 +37,49 @@ what is real today; this file is the owed list.
   the third-party block only within their partition. Still
   owed: full upstream PSL refresh (unlisted multi-label
   registries fall back to last-two-labels), partitioned
-  `document.cookie` in cross-site iframes (no iframe model).
+  `document.cookie` in cross-site iframes (no iframe model),
+  schemeful same-site (http top-level vs https subresource on
+  one registrable domain still counts as same-site), and the
+  Lax POST grace window.
+- Redirects/cache (2026-12-21 depth): 20-hop cap (fetch
+  spec), 303/301/302 method rewriting per spec (only POST
+  becomes GET on 301/302; PUT/PATCH/DELETE keep method+body),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards, cacheable statuses beyond 200
+  (203/204/300/301/308/404/405/410/414/501), repeated
+  Cache-Control/Vary lines combined, Age/Date corrected-age
+  freshness, heuristic cap 24h, authorized GETs neither
+  served from nor stored in cache, unsafe-method
+  invalidation incl. same-origin Location/Content-Location.
+  Still owed: multi-variant `Vary` secondary keys (non-
+  Accept-Encoding Vary is not stored), `stale-while-
+  revalidate`/`stale-if-error`, request Cache-Control and
+  fetch() cache modes, authorized-reuse exceptions
+  (`public`/`s-maxage`), HEAD cache updates, and real-
+  Windows proof of the whole network path (TLS root-store
+  fix landed earlier is still not real-Windows-proven).
+- WebSocket protocol model landed (2026-12-22,
+  `src/websocket.rs`): RFC 6455 client handshake (request
+  build, accept verification, subprotocol selection, any
+  selected extension refused since none is offered), frame
+  codec + streaming decoder (masking rules, minimal lengths,
+  RSV/reserved-opcode/control rules, over-cap declared
+  lengths fail on the header), message reassembly (UTF-8,
+  close rules), WHATWG URL/subprotocol/`close()` rules,
+  mixed-content block, and the ready-state/`bufferedAmount`
+  state machine with automatic pong/close echo. Still owed:
+  the JS `WebSocket` constructor and live socket wiring
+  (event delivery needs checkpoint integration with the
+  synchronous interpreter plus a non-blocking transport
+  beside synchronous fetch; `binaryType`/`bufferedAmount`
+  JS surface comes with it), `permessage-deflate` and any
+  other extension, handshake redirect following, cookies on
+  the handshake from the jar at connect time (the request
+  builder accepts a computed `Cookie:` value; nothing calls
+  it live yet), and real-server/real-Windows proof. Message
+  cap is a labeled 16 MiB subset limit (fail 1009).
 - Image submit buttons submit click coordinates
   (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
   through forms + shell wiring.
@@ -114,8 +168,21 @@ what is real today; this file is the owed list.
   holes clone as `undefined`, and some host objects without
   a type marker clone as plain objects instead of throwing.
   No push, periodic sync or notifications (absent APIs).
-  No WebRTC/media capture, no extensions, no sync account,
+  No WebRTC/media capture, no sync account,
   no password manager.
+- Extensions: the manifest model landed (2026-12-22,
+  `src/extensions.rs`): MV2/MV3 `manifest.json`
+  parse/validate with all diagnostics collected, Chrome
+  match patterns + glob matching, and a permission-risk /
+  host-access install-consent inventory, over a strict
+  bounded JSON parser (duplicate keys refused). Still owed:
+  everything that makes an extension run -- package
+  install/unpack (`.crx`/zip, signature/ID derivation),
+  content-script injection, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface, options/
+  popup/action UI, update checks, and per-extension storage
+  isolation. Validating a manifest grants and executes
+  nothing.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

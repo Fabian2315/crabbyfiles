@@ -187,6 +187,14 @@ pub use encryption::{
     decrypt_file as decrypt_backup_file, encrypt_file as encrypt_backup_file, inspect_encrypted,
     is_encrypted_file, EncryptedHeader,
 };
+pub mod envelope;
+pub use envelope::{
+    add_or_replace_recovery_slot, generate_recovery_key, inspect_envelope, is_envelope_file,
+    open_envelope_file, open_snapshot_envelope, recovery_key_fingerprint, remove_recovery_slot,
+    reseal_envelope, rotate_envelope_password, seal_file_envelope, seal_snapshot_envelope,
+    verify_envelope_credential, Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind,
+    SealReport, SnapshotOpenReport, SnapshotSealReport, ENVELOPE_MAGIC,
+};
 pub mod compare;
 pub mod coverage;
 pub use coverage::{
@@ -247,10 +255,16 @@ pub use orchestration::{
 };
 pub mod planning;
 pub mod retention;
+pub mod retention_integrity;
 pub use retention::{
-    compare_policies, plan_prune, project_prune, GateSeverity, KeepReason, PlanVerdict, PolicyDiff,
-    PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
+    compare_policies, compare_policies_in_zone, plan_prune, plan_prune_in_zone, project_prune,
+    project_prune_in_zone, GateSeverity, KeepReason, PlanVerdict, PolicyDiff, PruneAction,
+    PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
+};
+pub use retention_integrity::{
+    catalog_consistency, discard_partial_snapshots, list_partial_snapshots, CatalogReport,
+    DiscardPartialReport, PartialKind, PartialSnapshot,
 };
 pub mod service;
 pub mod signing;
@@ -288,7 +302,8 @@ pub use backup_set::{
     SetJob,
 };
 pub use catalog_search::{
-    catalog_search_path, load_catalog_search, save_catalog_search, CatalogQuery, CatalogSearchBook,
+    catalog_search_path, load_catalog_search, pattern_matches as catalog_pattern_matches,
+    save_catalog_search, CatalogQuery, CatalogSearchBook,
 };
 pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
@@ -327,9 +342,9 @@ pub use restore_compare::{
     RestoreComparePoint,
 };
 pub use restore_remap::{
-    load_restore_remap, restore_remap_path, save_restore_remap,
-    ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile, RestoreRemapBook,
-    RestoreRemapPlan,
+    load_restore_remap, normalise_path as restore_remap_normalise_path, restore_remap_path,
+    save_restore_remap, ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile,
+    RestoreRemapBook, RestoreRemapPlan,
 };
 pub use restore_tags::{
     load_restore_tags, restore_tags_path, save_restore_tags, RestorePoint, RestoreTagsBook,
@@ -400,7 +415,9 @@ pub const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
 pub fn read_manifest_text(snapshot_dir: &Path) -> Result<String> {
     let path = snapshot_dir.join(MANIFEST_NAME);
     let mut bytes = Vec::new();
-    fs::File::open(&path)
+    // A symlinked manifest is a forged snapshot identity
+    // pointing outside the snapshot; never follow it.
+    open_regular_no_follow(&path)
         .map_err(|e| BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display())))?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -560,7 +577,14 @@ impl Schedule {
     }
 
     /// Next run strictly after `now_unix` (UTC), or `None` for manual.
+    /// An invalid schedule (hour 24, weekday 7, monthly day 0 --
+    /// a hostile or spliced jobs file that skipped validation)
+    /// also yields `None`: fail closed, never a run time
+    /// computed from numbers that are not a clock time.
     pub fn next_after(&self, now_unix: u64) -> Option<u64> {
+        if self.validate().is_err() {
+            return None;
+        }
         const DAY: u64 = 86_400;
         match *self {
             Schedule::Manual => None,
@@ -647,27 +671,44 @@ impl Retention {
         }
     }
 
-    /// Snapshot ids (oldest-first input) that may be pruned at `now`.
+    /// Snapshot ids that may be pruned at `now`, oldest first.
     /// Pure: decides, deletes nothing. The newest snapshot is never
-    /// pruned, whatever the numbers say.
+    /// pruned, whatever the numbers say. Input order is not
+    /// trusted: a scrambled catalog listing must not make
+    /// keep-last protect the oldest snapshots instead of the
+    /// newest, so the pairs are sorted here exactly as the GFS
+    /// and retention planners sort theirs.
     pub fn prune_candidates(&self, snapshots: &[(String, u64)], now_unix: u64) -> Vec<String> {
+        let mut snapshots: Vec<(String, u64)> = snapshots.to_vec();
+        snapshots.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let snapshots = &snapshots[..];
         let keep_last = self.keep_last.max(1);
-        let n = snapshots.len();
         // Decide keeps first, by id: if a duplicated id appears
         // both inside and outside the keep window (corrupt
         // listing), the keep wins and the id is never emitted
         // twice. Future-dated snapshots are kept, matching GFS:
         // clock skew must not make the newest restore point
         // look ancient.
+        // keep_last counts newest non-future snapshots: future
+        // ones are kept separately and must not shrink the
+        // window (a clock-skewed run must not evict the real
+        // newest restore points from keep-last).
+        let non_future = snapshots.iter().filter(|(_, c)| *c <= now_unix).count();
         let mut keep_ids: HashSet<&str> = HashSet::new();
-        for (i, (id, created)) in snapshots.iter().enumerate() {
-            let among_newest = n - i <= keep_last;
+        let mut non_future_seen = 0usize;
+        for (id, created) in snapshots {
+            let among_newest = if *created <= now_unix {
+                non_future_seen += 1;
+                non_future - non_future_seen < keep_last
+            } else {
+                false
+            };
             let young = *created > now_unix
                 || self
                     .keep_days
                     .map(|d| now_unix.saturating_sub(*created) <= d.saturating_mul(86_400))
                     .unwrap_or(false);
-            if among_newest || young {
+            if among_newest || young || id.is_empty() {
                 keep_ids.insert(id.as_str());
             }
         }
@@ -752,6 +793,27 @@ impl BackupJob {
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
             return invalid("job name is empty");
+        }
+        // Name and paths are recorded/rendered identities
+        // (manifest header, jobs file): control or invisible
+        // format characters spoof them, and the manifest
+        // reader already refuses them in sources (proof100).
+        if self.name.chars().any(|c| c.is_control()) || has_invisible_format(&self.name) {
+            return invalid("job name contains control or invisible format characters");
+        }
+        for path in self
+            .sources
+            .iter()
+            .chain(std::iter::once(&self.destination))
+            .chain(self.signing_key_file.iter())
+        {
+            if let Some(text) = path.to_str() {
+                if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
+                    return invalid(format!(
+                        "job path {text:?} contains control or invisible format characters"
+                    ));
+                }
+            }
         }
         if self.name.chars().count() > MAX_JOB_NAME_CHARS {
             return invalid(format!(
@@ -1215,7 +1277,8 @@ impl SnapshotManifest {
                     }
                     m.version = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
+                        .and_then(|v| u32::try_from(v).ok())
                         .ok_or_else(|| bad("bad version"))?;
                     if m.version != MANIFEST_VERSION {
                         return Err(bad(&format!("unsupported version {}", m.version)));
@@ -1225,14 +1288,17 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("snapshot needs exactly one id"));
                     }
-                    m.snapshot_id = unescape(parts[1])
+                    m.snapshot_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?
                 }
                 "job" => {
                     if !(2..=3).contains(&parts.len()) {
                         return Err(bad("job needs id and optional name"));
                     }
-                    m.job_id = unescape(parts[1]);
-                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
+                    m.job_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""))
+                        .ok_or_else(|| bad("non-canonical percent escape"))?;
                 }
                 "created" => {
                     if parts.len() != 2 {
@@ -1240,14 +1306,15 @@ impl SnapshotManifest {
                     }
                     m.created_unix = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
                     if parts.len() != 2 {
                         return Err(bad("parent needs exactly one id"));
                     }
-                    let v = unescape(parts[1]);
+                    let v =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
@@ -1264,13 +1331,16 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("source needs exactly one path"));
                     }
-                    m.sources.push(unescape(parts[1]))
+                    m.sources.push(
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?,
+                    )
                 }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
@@ -1281,7 +1351,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1290,7 +1361,8 @@ impl SnapshotManifest {
                         "0" => false,
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
-                    let target = unescape(parts[4]);
+                    let target =
+                        unescape(parts[4]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1311,19 +1383,20 @@ impl SnapshotManifest {
                     if parts.len() != 4 {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let modified_unix: u64 = parts[2].parse().map_err(|_| bad("bad dir mtime"))?;
+                    let modified_unix: u64 =
+                        parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
                     // Strict octal like `mode` records, or `-`
                     // for a platform with no mode to record.
                     let mode = if parts[3] == "-" {
                         None
                     } else {
-                        if parts[3].is_empty()
-                            || parts[3].len() > 4
+                        if parts[3].len() != 4
                             || !parts[3].bytes().all(|b| (b'0'..=b'7').contains(&b))
                         {
-                            return Err(bad("dir mode is not octal permission bits"));
+                            return Err(bad("dir mode is not canonical 4-digit octal"));
                         }
                         let mode = u32::from_str_radix(parts[3], 8)
                             .map_err(|_| bad("dir mode is not octal permission bits"))?;
@@ -1345,7 +1418,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
@@ -1355,8 +1429,9 @@ impl SnapshotManifest {
                     }
                     m.files.push(FileEntry {
                         rel_path,
-                        size: parts[2].parse().map_err(|_| bad("bad size"))?,
-                        modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
+                        size: parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad size"))?,
+                        modified_unix: parse_canonical_u64(parts[3])
+                            .ok_or_else(|| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
                         mode: None,
@@ -1367,13 +1442,18 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
                     }
-                    let index: usize = parts[2].parse().map_err(|_| bad("bad chunk index"))?;
-                    let len: u32 = parts[4].parse().map_err(|_| bad("bad chunk len"))?;
+                    let index: usize = parse_canonical_u64(parts[2])
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk index"))?;
+                    let len: u32 = parse_canonical_u64(parts[4])
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk len"))?;
                     if len as usize > dedup::CHUNK_MAX_LEN {
                         return Err(bad("chunk len exceeds the format maximum"));
                     }
@@ -1395,15 +1475,14 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("mode needs rel and octal mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
-                    if parts[2].is_empty()
-                        || parts[2].len() > 4
-                        || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    if parts[2].len() != 4 || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
                     {
-                        return Err(bad("mode is not octal permission bits"));
+                        return Err(bad("mode is not canonical 4-digit octal"));
                     }
                     let mode = u32::from_str_radix(parts[2], 8)
                         .map_err(|_| bad("mode is not octal permission bits"))?;
@@ -1419,9 +1498,11 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let primary = unescape(parts[2]);
+                    let primary =
+                        unescape(parts[2]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
@@ -1451,8 +1532,9 @@ impl SnapshotManifest {
         // tab/newline/CR, and only job_name/sources may carry
         // those. Anything else is a spliced manifest.
         let bad_control = |s: &str, allow_ws: bool| {
-            s.chars()
-                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+            has_invisible_format(s)
+                || s.chars()
+                    .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
         };
         if bad_control(&m.snapshot_id, false)
             || bad_control(&m.job_id, false)
@@ -1676,6 +1758,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     if rel.is_empty()
         || rel.len() > 8192
         || rel.chars().any(char::is_control)
+        || has_invisible_format(rel)
         || rel.starts_with('/')
         || rel.contains('\\')
         || rel.contains(':')
@@ -1759,6 +1842,112 @@ pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Canonical unsigned decimal as the writers emit it: digits
+/// only, no sign, no leading zero on a multi-digit value.
+/// `+1`/`001` spellings of a manifest number are a second
+/// identity for the same record, refused (proof54).
+pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical unsigned decimal converted to a narrower type.
+pub(crate) fn parse_canonical<T: TryFrom<u64>>(s: &str) -> Option<T> {
+    parse_canonical_u64(s).and_then(|v| T::try_from(v).ok())
+}
+
+/// Canonical signed decimal: optional `-`, digits, no `+`,
+/// no leading zero, `-0` refused (proof100: shared by the
+/// jobs file and the editor orchestration field).
+pub(crate) fn parse_canonical_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Invisible format characters (bidi controls, zero-width,
+/// word joiner, BOM) that spoof rendered identities.
+pub(crate) fn has_invisible_format(s: &str) -> bool {
+    // Canonical extended set (proof93-96 parity, proof98):
+    // soft hyphen, combining grapheme joiner, Arabic letter
+    // mark, Hangul fillers, Khmer inherent, Mongolian
+    // separators, line/paragraph separators, bidi controls,
+    // invisible operators incl. unassigned U+2065, braille
+    // blank, Hangul/halfwidth fillers, variation selectors,
+    // interlinear annotation, object replacement, shorthand
+    // and musical format chars, tag characters and the
+    // variation-selector supplement. The proof79 list missed
+    // the last groups, spoofing identities past this check.
+    // Proof113 parity completion: Egyptian format controls,
+    // unassigned specials and plane noncharacters (the
+    // proof106-112 canonical additions) were still missing.
+    s.chars().any(is_invisible_format_char)
+}
+
+/// Single-character form of [`has_invisible_format`] for
+/// sanitizers that walk char by char (proof100).
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Add `O_NOFOLLOW` (where the value is known) so a symlink
+/// swapped in after a `symlink_metadata` check is refused by
+/// the kernel instead of followed (proof79). Other platforms
+/// keep the metadata check only.
+pub(crate) fn apply_no_follow(opts: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000);
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(not(unix))]
+    let _ = opts;
+}
+
+/// Open an existing regular file without following a final
+/// symlink; the opened handle must still be a regular file.
+pub(crate) fn open_regular_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    apply_no_follow(&mut opts);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Lowercase-only SHA-256 hex, the only spelling writers emit.
+pub(crate) fn is_lower_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1773,29 +1962,27 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Both escape bytes must be ASCII hex before slicing:
-        // `%a` + a multi-byte char otherwise slices across a
-        // char boundary and panics on a hostile manifest.
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+fn unescape(s: &str) -> Option<String> {
+    // Strict inverse of escape(): only %25/%09/%0A/%0D decode.
+    // Any other %XX (%2F separator, %2e dot, %00, lowercase
+    // spellings) is a forged second spelling of a manifest
+    // path/identity the writer never emits; refuse the record
+    // instead of silently rewriting it.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        out.push(match rest[idx..].get(..3)? {
+            "%25" => '%',
+            "%09" => '\t',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return None,
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(rest);
+    Some(out)
 }
 
 // ---------------------------------------------------------------- hashing / scan
@@ -2585,15 +2772,23 @@ impl HistoryEntry {
         if p.len() != 7 {
             return None;
         }
-        Some(Self {
-            unix: p[0].parse().ok()?,
-            job_id: unescape(p[1]),
+        let entry = Self {
+            unix: parse_canonical_u64(p[0])?,
+            job_id: unescape(p[1])?,
             event: HistoryEvent::from_code(p[2])?,
-            snapshot_id: unescape(p[3]),
-            files: p[4].parse().ok()?,
-            bytes: p[5].parse().ok()?,
-            message: unescape(p[6]),
-        })
+            snapshot_id: unescape(p[3])?,
+            files: usize::try_from(parse_canonical_u64(p[4])?).ok()?,
+            bytes: parse_canonical_u64(p[5])?,
+            message: unescape(p[6])?,
+        };
+        if entry.job_id.is_empty()
+            || [&entry.job_id, &entry.snapshot_id, &entry.message]
+                .iter()
+                .any(|s| s.chars().any(|c| c.is_control()) || has_invisible_format(s))
+        {
+            return None;
+        }
+        Some(entry)
     }
 }
 
@@ -2626,6 +2821,7 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    apply_no_follow(&mut opts);
     let mut f = opts.open(&path)?;
     f.write_all(entry.to_line().as_bytes())?;
     Ok(())
@@ -2639,8 +2835,22 @@ pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
     // call. Only the newest entries survive the bound, which is
     // what every reader displays; a partial first line from the
     // seek is dropped.
+    // Same posture as append: a symlinked job dir or history
+    // log is not this job's evidence (proof79).
+    if fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let path = job_dir.join(HISTORY_NAME);
-    let Ok(mut file) = fs::File::open(&path) else {
+    if fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Ok(mut file) = open_regular_no_follow(&path) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -2906,7 +3116,7 @@ pub fn run_backup_with_progress(
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
     if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
-            "leftover partial snapshot {} - remove it to retry",
+            "leftover partial snapshot {} - discard it (discard_partial_snapshots) and retry; ingested chunks are reused",
             partial.display()
         ));
     }
@@ -3292,13 +3502,22 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
                 }
                 Some(Err(dedup::ChunkFault::Missing)) => {
                     report.missing.push(f.rel_path.clone());
-                    for c in &f.chunks {
-                        if !store
-                            .as_ref()
-                            .map(|st| dedup::chunks_present(st, std::slice::from_ref(c)))
-                            .unwrap_or(false)
-                        {
-                            report.missing_chunks.push(c.sha256_hex.clone());
+                    // Classify every chunk exactly, not by
+                    // trust-by-size presence: a same-size corrupt
+                    // chunk beside the missing one is corrupt,
+                    // and reporting only the missing half would
+                    // send repair after the wrong damage.
+                    if let Some(store) = &store {
+                        for c in &f.chunks {
+                            match dedup::assemble_chunks(store, std::slice::from_ref(c), None) {
+                                Ok(_) => report.chunks_ok += 1,
+                                Err(dedup::ChunkFault::Missing) => {
+                                    report.missing_chunks.push(c.sha256_hex.clone())
+                                }
+                                Err(dedup::ChunkFault::Corrupt) => {
+                                    report.corrupt_chunks.push(c.sha256_hex.clone())
+                                }
+                            }
                         }
                     }
                 }
@@ -3894,6 +4113,25 @@ pub fn plan_restore(
     let text = read_manifest_text(snapshot_dir)?;
     let manifest = SnapshotManifest::from_text(&text)?;
     let store = dedup::store_for_snapshot(snapshot_dir);
+    // Every destination this restore will land on, so a
+    // KeepBoth rename never picks a name another manifest
+    // entry (file, link, empty dir, dir metadata) is already
+    // restoring to -- `a.txt` renamed to `a.txt.restored`
+    // must not clobber the snapshot's own `a.txt.restored`,
+    // whichever order the actions execute in.
+    let mut reserved: HashSet<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|f| target_root.join(&f.rel_path))
+        .chain(
+            manifest
+                .symlinks
+                .iter()
+                .map(|l| target_root.join(&l.rel_path)),
+        )
+        .chain(manifest.empty_dirs.iter().map(|d| target_root.join(d)))
+        .chain(manifest.dirs.iter().map(|d| target_root.join(&d.rel_path)))
+        .collect();
     let mut actions = Vec::new();
     for f in &manifest.files {
         check_rel_path(&f.rel_path)?;
@@ -3906,9 +4144,34 @@ pub fn plan_restore(
         // A symlink at (or above) the destination would redirect
         // the restore write outside target_root. That is a hard
         // conflict under every policy, including Overwrite.
-        let kind = if restore_path_has_symlink(target_root, &destination) {
+        // A file/symlink ancestor, or a directory (or other
+        // non-regular entry) sitting where the file belongs,
+        // is a hard conflict restore must name in the plan:
+        // planning Overwrite/Copy there would fail mid-restore
+        // after earlier files already landed. Mirror the link
+        // rules: SkipExisting/KeepNewer leave it, KeepBoth
+        // lands beside it, Overwrite/FailOnConflict fail --
+        // restore never deletes a directory to make room.
+        let blocked_by_non_file = match fs::symlink_metadata(&destination) {
+            Ok(md) => !md.is_file() && !md.file_type().is_symlink(),
+            Err(_) => false,
+        };
+        let kind = if restore_path_has_symlink(target_root, &destination)
+            || restore_ancestor_is_file(target_root, &destination)
+        {
             RestoreActionKind::Fail
-        } else if !destination.exists() {
+        } else if blocked_by_non_file {
+            match policy {
+                ConflictPolicy::SkipExisting | ConflictPolicy::KeepNewer => RestoreActionKind::Skip,
+                ConflictPolicy::KeepBoth => {
+                    destination = keep_both_name_reserved(&destination, &reserved);
+                    RestoreActionKind::Rename
+                }
+                ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
+                    RestoreActionKind::Fail
+                }
+            }
+        } else if fs::symlink_metadata(&destination).is_err() {
             RestoreActionKind::Copy
         } else if hash_file(&destination)
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
@@ -3925,7 +4188,7 @@ pub fn plan_restore(
                 ConflictPolicy::SkipExisting => RestoreActionKind::Skip,
                 ConflictPolicy::FailOnConflict => RestoreActionKind::Fail,
                 ConflictPolicy::KeepBoth => {
-                    destination = keep_both_name(&destination);
+                    destination = keep_both_name_reserved(&destination, &reserved);
                     RestoreActionKind::Rename
                 }
                 ConflictPolicy::KeepNewer => {
@@ -3948,6 +4211,7 @@ pub fn plan_restore(
                 }
             }
         };
+        reserved.insert(destination.clone());
         actions.push(RestoreAction {
             rel_path: f.rel_path.clone(),
             source,
@@ -4091,7 +4355,7 @@ pub fn plan_restore(
                             ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
                             ConflictPolicy::FailOnConflict => RestoreLinkActionKind::Fail,
                             ConflictPolicy::KeepBoth => {
-                                destination = keep_both_name(&destination);
+                                destination = keep_both_name_reserved(&destination, &reserved);
                                 RestoreLinkActionKind::Rename
                             }
                             // Links record no mtime, so age can
@@ -4105,7 +4369,7 @@ pub fn plan_restore(
                         RestoreLinkActionKind::Skip
                     }
                     ConflictPolicy::KeepBoth => {
-                        destination = keep_both_name(&destination);
+                        destination = keep_both_name_reserved(&destination, &reserved);
                         RestoreLinkActionKind::Rename
                     }
                     ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
@@ -4114,6 +4378,7 @@ pub fn plan_restore(
                 },
             }
         };
+        reserved.insert(destination.clone());
         links.push(RestoreLinkAction {
             rel_path: link.rel_path.clone(),
             destination,
@@ -4226,21 +4491,25 @@ fn restore_ancestor_is_file(target_root: &Path, destination: &Path) -> bool {
     false
 }
 
-fn keep_both_name(path: &Path) -> PathBuf {
+fn keep_both_name_reserved(path: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     // symlink_metadata, not exists(): a dangling link occupying
-    // the candidate name is still occupying it.
+    // the candidate name is still occupying it. Reserved
+    // destinations (other manifest entries, earlier renames)
+    // are occupied too, even though nothing is on disk there
+    // yet -- the rename must land beside, never on top of,
+    // another entry this same restore is writing.
     let first = parent.join(format!("{name}.restored"));
-    if fs::symlink_metadata(&first).is_err() {
+    if fs::symlink_metadata(&first).is_err() && !reserved.contains(&first) {
         return first;
     }
     for n in 2.. {
         let cand = parent.join(format!("{name}.restored-{n}"));
-        if fs::symlink_metadata(&cand).is_err() {
+        if fs::symlink_metadata(&cand).is_err() && !reserved.contains(&cand) {
             return cand;
         }
     }
@@ -4904,6 +5173,34 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             plan.policy
         ));
     }
+    // No two landing actions may share a destination: a
+    // fabricated (or stale KeepBoth) plan whose rename lands
+    // on another entry's destination would clobber it
+    // depending on execution order. Skips write nothing and
+    // are exempt; every other kind must be unique across
+    // files and links alike.
+    {
+        let mut destinations: HashSet<&Path> = HashSet::new();
+        for dest in plan
+            .actions
+            .iter()
+            .filter(|a| a.kind != RestoreActionKind::Skip)
+            .map(|a| a.destination.as_path())
+            .chain(
+                plan.links
+                    .iter()
+                    .filter(|l| l.kind != RestoreLinkActionKind::Skip)
+                    .map(|l| l.destination.as_path()),
+            )
+        {
+            if !destinations.insert(dest) {
+                return invalid(format!(
+                    "restore refused: destination {} is claimed by more than one restore action; re-plan",
+                    dest.display()
+                ));
+            }
+        }
+    }
     // Preflight every action before writing anything.
     for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
@@ -4941,9 +5238,11 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 a.rel_path
             ));
         }
-        if restore_path_has_symlink(&plan.target_root, &a.destination) {
+        if restore_path_has_symlink(&plan.target_root, &a.destination)
+            || restore_ancestor_is_file(&plan.target_root, &a.destination)
+        {
             return invalid(format!(
-                "restore refused: {} is or passes through a symlink",
+                "restore refused: {} is or passes through a symlink or file",
                 a.destination.display()
             ));
         }
@@ -4972,6 +5271,20 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.rel_path
                 ));
             }
+            // Hash-verify the source bytes now, before any
+            // write: a corrupt/missing legacy file must refuse
+            // the whole restore in preflight, not surface after
+            // earlier files have already landed.
+            match hash_file(&a.source) {
+                Ok((size, hash)) if size == a.size && hash == a.sha256_hex => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: source {} does not match its manifest hash for {:?}; verify the snapshot",
+                        a.source.display(),
+                        a.rel_path
+                    ))
+                }
+            }
         } else {
             // Chunked file: source must be the chunk store that
             // belongs to this snapshot's job, references must be
@@ -4996,11 +5309,33 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.rel_path
                 ));
             }
-            if !dedup::chunks_present(&a.source, &a.chunks) {
-                return invalid(format!(
-                    "restore refused: chunk(s) missing from store for {:?}; verify the snapshot",
-                    a.rel_path
-                ));
+            // Hash-verify every chunk now, before any write.
+            // Presence is trust-by-size: a same-size corrupt
+            // chunk passes it and would only fail mid-restore,
+            // after earlier files landed. Missing and corrupt
+            // are named distinctly; both refuse the whole
+            // restore in preflight (fail closed, no partial
+            // tree presented as a restore).
+            match dedup::assemble_chunks(&a.source, &a.chunks, None) {
+                Ok((size, hash)) if size == a.size && hash == a.sha256_hex => {}
+                Ok(_) => {
+                    return invalid(format!(
+                        "restore refused: assembled bytes do not match its manifest hash for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
+                Err(dedup::ChunkFault::Missing) => {
+                    return invalid(format!(
+                        "restore refused: chunk(s) missing from store for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
+                Err(dedup::ChunkFault::Corrupt) => {
+                    return invalid(format!(
+                        "restore refused: chunk(s) corrupt in store for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
             }
         }
         if a.mode.is_some_and(|m| m > 0o7777) {
@@ -5058,6 +5393,16 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             RestoreActionKind::Copy | RestoreActionKind::Rename if dest_exists => {
                 return invalid(format!(
                     "restore refused: {} appeared since planning; re-plan",
+                    a.destination.display()
+                ))
+            }
+            RestoreActionKind::Overwrite
+                if fs::symlink_metadata(&a.destination)
+                    .map(|md| !md.is_file())
+                    .unwrap_or(false) =>
+            {
+                return invalid(format!(
+                    "restore refused: {} is not a regular file; restore never deletes a directory to make room; re-plan",
                     a.destination.display()
                 ))
             }
@@ -5570,9 +5915,37 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
         .map(|s| (s.id.clone(), s.manifest.created_unix))
         .collect();
     let candidates = job.retention.prune_candidates(&pairs, now_unix);
+    // Catalog consistency gate: an id claimed by two
+    // directories, a directory whose name disagrees with its
+    // manifest, or a manifest belonging to another job is a
+    // corrupt catalog, and deleting by id there could remove
+    // the kept copy through its pruned twin. Such snapshots
+    // are never pruned by this executor; chain verification
+    // names the damage for a human to resolve. The newest
+    // snapshot directory is likewise protected directly, not
+    // only through the candidate computation.
+    let mut id_counts: HashMap<&str, usize> = HashMap::new();
+    for snap in &snapshots {
+        *id_counts.entry(snap.id.as_str()).or_default() += 1;
+    }
+    let newest_dir = snapshots.last().map(|s| s.dir.clone());
     let mut removed = Vec::new();
+    let mut skipped_inconsistent = 0usize;
     for snap in &snapshots {
         if !candidates.contains(&snap.id) {
+            continue;
+        }
+        let dir_name = snap
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if id_counts.get(snap.id.as_str()).copied().unwrap_or(0) > 1
+            || dir_name != snap.id
+            || snap.manifest.job_id != job.id
+            || Some(&snap.dir) == newest_dir.as_ref()
+        {
+            skipped_inconsistent += 1;
             continue;
         }
         // Paranoia: the dir must be a direct child of snapshots_dir.
@@ -5598,7 +5971,14 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
                 snapshot_id: removed.join(","),
                 files: removed.len(),
                 bytes: 0,
-                message: format!("retention: {}", job.retention.label()),
+                message: if skipped_inconsistent > 0 {
+                    format!(
+                        "retention: {}; {skipped_inconsistent} candidate(s) kept: catalog inconsistency (duplicate id, directory/manifest mismatch, or newest)",
+                        job.retention.label()
+                    )
+                } else {
+                    format!("retention: {}", job.retention.label())
+                },
             },
         )?;
     }
@@ -5973,6 +6353,10 @@ pub struct Args {
     pub notification_add: Option<String>,
     pub catalog_search: Option<String>,
     pub catalog_add: Option<String>,
+    /// `--catalog-refresh`: with `--catalog-search <job-dir>`,
+    /// recompute recorded query counts from the job's real
+    /// snapshot manifests and save the refreshed book.
+    pub catalog_refresh: bool,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6351,7 +6735,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-at needs epoch seconds".into())
                 })?;
-                a.timeline_at = Some(v.parse().map_err(|_| {
+                a.timeline_at = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-at needs epoch seconds, got {v:?}"))
                 })?);
             }
@@ -6359,7 +6743,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-quota needs a byte count".into())
                 })?;
-                a.timeline_quota = Some(v.parse().map_err(|_| {
+                a.timeline_quota = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-quota needs a byte count, got {v:?}"))
                 })?);
             }
@@ -6367,7 +6751,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-limit needs a row count".into())
                 })?;
-                a.timeline_limit = Some(v.parse().map_err(|_| {
+                a.timeline_limit = Some(parse_canonical::<usize>(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-limit needs a row count, got {v:?}"))
                 })?);
             }
@@ -6392,7 +6776,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid("--diff-limit needs a row count".into()))?;
-                a.diff_limit = Some(v.parse().map_err(|_| {
+                a.diff_limit = Some(parse_canonical::<usize>(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--diff-limit needs a row count, got {v:?}"))
                 })?);
             }
@@ -6512,7 +6896,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a non-negative integer"))
                 })?;
-                let n: u64 = v.parse().map_err(|_| {
+                let n: u64 = parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a non-negative integer, got {v:?}"))
                 })?;
                 match flag.as_str() {
@@ -6558,7 +6942,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a positive integer"))
                 })?;
-                let n: u64 = v.parse().map_err(|_| {
+                let n: u64 = parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a positive integer, got {v:?}"))
                 })?;
                 if flag == "--daemon-ticks" {
@@ -6578,9 +6962,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid("--orch-parallel needs a number".into()))?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
+                let n: usize = parse_canonical(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
                 if n == 0 || n > 64 {
                     return invalid("--orch-parallel must be 1..=64");
                 }
@@ -6590,9 +6973,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                let n: u32 = parse_canonical(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
                 if n == 0 || n > 1024 {
                     return invalid(format!("{arg} must be 1..=1024"));
                 }
@@ -6606,9 +6988,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
-                let n: u64 = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                let n: u64 = parse_canonical_u64(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
                 if arg == "--orch-byte-budget" {
                     a.orch_byte_budget = Some(n);
                 } else {
@@ -6642,6 +7023,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--window-metered" => a.window_metered = true,
             "--window-battery" => a.window_battery = true,
             "--window-record" => a.window_record = true,
+            "--catalog-refresh" => a.catalog_refresh = true,
             "--service-plan"
             | "--service-exe"
             | "--service-jobs"
@@ -6772,7 +7154,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
                     "--window-bytes" => {
-                        a.window_bytes = Some(v.parse().map_err(|_| {
+                        a.window_bytes = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
                                 "--window-bytes needs a byte count, got {v:?}"
                             ))
@@ -6785,7 +7167,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--service-interval-secs needs a positive integer".into())
                 })?;
-                a.service_interval_secs = Some(v.parse().map_err(|_| {
+                a.service_interval_secs = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!(
                         "--service-interval-secs needs a positive integer, got {v:?}"
                     ))
@@ -7025,7 +7407,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         crate::media_rotation::MediaItem::parse_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(day) = &a.media_next {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--media-next wants a day number, got {day:?}"))
         })?;
     }
@@ -7045,7 +7427,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         crate::encryption_audit::AuditEntry::parse_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(day) = &a.audit_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7053,7 +7435,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         return invalid("--tags-add/--tags-as-of need --restore-tags <dir>");
     }
     if let Some(day) = &a.tags_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--tags-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7061,7 +7443,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         return invalid("--priority-add/--priority-as-of need --job-priority <dir>");
     }
     if let Some(day) = &a.priority_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--priority-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7077,8 +7459,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.catalog_search.is_none() && a.catalog_add.is_some() {
         return invalid("--catalog-add needs --catalog-search <dir>");
     }
+    if a.catalog_refresh && a.catalog_search.is_none() {
+        return invalid("--catalog-refresh needs --catalog-search <job-dir>");
+    }
+    if a.catalog_refresh && a.catalog_add.is_some() {
+        return invalid(
+            "--catalog-refresh and --catalog-add cannot be combined; record first, then refresh",
+        );
+    }
     if let Some(day) = &a.health_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7411,11 +7801,14 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    steps. Recorded rules only:
                    nothing is sent
   --catalog-search <dir> [--catalog-add <spec>]
+                   [--catalog-refresh]
                    Recorded catalog search queries
                    (Leap-47). Spec: name|scope|
                    pattern|matches|snapshot|state
-                   or state: step. Recorded only:
-                   no catalog is searched
+                   or state: step. --catalog-refresh
+                   (dir = job dir) recomputes counts
+                   from real snapshot manifests and
+                   saves them; nothing is restored
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
@@ -8020,10 +8413,10 @@ mod tests {
         assert!(SnapshotManifest::from_text(&evil).is_err());
         // A '%' followed by one ASCII byte and a multi-byte char
         // must not slice across the char boundary (panic on a
-        // hostile manifest); the escape is simply not valid hex.
+        // hostile manifest); proof31: it is also a non-canonical
+        // escape, so the manifest is refused, not preserved.
         let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
-        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
-        assert_eq!(parsed.job_name, "%a\u{e9}");
+        assert!(SnapshotManifest::from_text(&hostile).is_err());
     }
 
     #[test]
@@ -8205,7 +8598,9 @@ mod tests {
         let plan = plan_restore(&legacy_dir, &fresh, ConflictPolicy::FailOnConflict).unwrap();
         assert!(execute_restore(&plan).is_err());
         assert!(!fresh.join("0-documents/a.txt").exists());
-        assert_no_restore_temps(&fresh.join("0-documents"));
+        // Preflight hash verification refuses before any write,
+        // so not even the parent directory is created.
+        assert!(!fresh.join("0-documents").exists());
     }
 
     #[test]
@@ -8417,6 +8812,189 @@ mod tests {
             .iter()
             .all(|a| a.kind == RestoreActionKind::Copy));
         assert_eq!(execute_restore(&plan).unwrap().copied, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue771_restore_fidelity_tree_diff_on_clean_tree() {
+        // #771: backup -> restore onto a clean tree, then diff
+        // the restored tree against the source tree (minus the
+        // excluded paths) entry by entry: kind, bytes / link
+        // target, mode, mtime, empty dirs, and hard-link
+        // sharing. Symlink mtimes are the documented limit
+        // (not recorded), so links compare target only.
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = TempDir::new("issue771");
+        let src = tmp.path().join("documents");
+        write(&src.join("run.sh"), "#!/bin/sh\necho hi\n");
+        write(&src.join("private.txt"), "secret-ish");
+        write(&src.join("readonly.txt"), "locked");
+        write(&src.join("sub/anchored.txt"), "kept: anchor is root-only");
+        write(&src.join("anchored.txt"), "excluded: anchored at root");
+        write(&src.join("sub/notes.tmp"), "excluded: suffix at depth");
+        write(&src.join("build/keep.txt"), "kept: negation re-includes");
+        write(&src.join("build/drop.txt"), "excluded: dir-only prune");
+        write(
+            &src.join("build/sub/deep.txt"),
+            "excluded: under pruned dir",
+        );
+        write(&src.join("secret"), "kept: secret/ is directories-only");
+        write(
+            &src.join("vault/secret/inner.txt"),
+            "excluded: dir at depth",
+        );
+        write(&src.join("vault/keep.txt"), "kept sibling");
+        write(&src.join("orig.txt"), "shared inode");
+        fs::hard_link(src.join("orig.txt"), src.join("alias.txt")).unwrap();
+        fs::create_dir_all(src.join("empty/nested")).unwrap();
+        std::os::unix::fs::symlink("run.sh", src.join("link-file")).unwrap();
+        std::os::unix::fs::symlink("sub", src.join("link-dir")).unwrap();
+        std::os::unix::fs::symlink("no-such-target", src.join("link-dangling")).unwrap();
+
+        let set_meta = |path: &Path, mode: u32, mtime: u64| {
+            if !fs::symlink_metadata(path).unwrap().is_dir() {
+                let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            } else {
+                // Directory mtime via a child-free handle is not
+                // portable in std; use the same open trick.
+                let f = fs::File::open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_meta(&src.join("run.sh"), 0o751, 1_600_000_101);
+        set_meta(&src.join("private.txt"), 0o600, 1_600_000_102);
+        set_meta(&src.join("readonly.txt"), 0o444, 1_600_000_103);
+        set_meta(&src.join("orig.txt"), 0o640, 1_600_000_104);
+        // Directories last, deepest first, so child creation /
+        // metadata writes do not move a parent mtime afterwards.
+        set_meta(&src.join("empty/nested"), 0o711, 1_600_000_201);
+        set_meta(&src.join("empty"), 0o750, 1_600_000_202);
+        set_meta(&src.join("sub"), 0o755, 1_600_000_203);
+        set_meta(&src, 0o750, 1_600_000_200);
+
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec![
+            "*.tmp".into(),
+            "build/".into(),
+            "!build/keep.txt".into(),
+            "/anchored.txt".into(),
+            "secret/".into(),
+        ];
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        execute_restore(&plan).unwrap();
+        let restored = target.join("0-documents");
+
+        // Tree snapshot: rel -> (kind, payload, mode, mtime).
+        // Hard-link sharing is folded into the payload as the
+        // first rel path sharing the inode, so two copies with
+        // identical bytes do not pass as a preserved link.
+        fn snapshot(root: &Path) -> BTreeMap<String, (String, String, u32, u64)> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fn walk(
+                root: &Path,
+                dir: &Path,
+                out: &mut BTreeMap<String, (String, String, u32, u64)>,
+                inodes: &mut BTreeMap<(u64, u64), String>,
+            ) {
+                let mut entries: Vec<_> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                entries.sort();
+                for path in entries {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let md = fs::symlink_metadata(&path).unwrap();
+                    let mode = md.permissions().mode() & 0o7777;
+                    if md.file_type().is_symlink() {
+                        let target = fs::read_link(&path).unwrap();
+                        out.insert(
+                            rel,
+                            (
+                                "symlink".into(),
+                                target.to_string_lossy().into_owned(),
+                                mode,
+                                0, // link mtime is not recorded
+                            ),
+                        );
+                    } else if md.is_dir() {
+                        out.insert(
+                            rel.clone(),
+                            ("dir".into(), String::new(), mode, modified_unix(&md)),
+                        );
+                        walk(root, &path, out, inodes);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let group = inodes
+                            .entry((md.dev(), md.ino()))
+                            .or_insert_with(|| rel.clone())
+                            .clone();
+                        out.insert(
+                            rel,
+                            (
+                                "file".into(),
+                                format!("{}|{group}", String::from_utf8_lossy(&bytes)),
+                                mode,
+                                modified_unix(&md),
+                            ),
+                        );
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            let md = fs::symlink_metadata(root).unwrap();
+            out.insert(
+                ".".to_string(),
+                (
+                    "dir".into(),
+                    String::new(),
+                    md.permissions().mode() & 0o7777,
+                    modified_unix(&md),
+                ),
+            );
+            walk(root, root, &mut out, &mut BTreeMap::new());
+            out
+        }
+
+        let mut expected = snapshot(&src);
+        for excluded in [
+            "anchored.txt",
+            "sub/notes.tmp",
+            "build/drop.txt",
+            "build/sub/deep.txt",
+            "build/sub",
+            "vault/secret/inner.txt",
+            "vault/secret",
+        ] {
+            assert!(
+                expected.remove(excluded).is_some(),
+                "fixture must contain {excluded}"
+            );
+        }
+        let got = snapshot(&restored);
+        assert_eq!(got, expected);
+        // Explicit hard-link proof on top of the diff: one inode.
+        let a = fs::symlink_metadata(restored.join("orig.txt")).unwrap();
+        let b = fs::symlink_metadata(restored.join("alias.txt")).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        assert_eq!(a.nlink(), 2);
     }
 
     #[test]
@@ -10629,5 +11207,603 @@ mod hardlink_tests {
             crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
             u64::MAX
         );
+    }
+    #[test]
+    fn proof31_manifest_noncanonical_percent_escapes_refused() {
+        // escape() only emits %25/%09/%0A/%0D; %2F/%2e spellings
+        // forge path separators/dots the writer never emits.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let hash = "ab".repeat(32);
+        for bad in [
+            format!("{base}file\ta%2Fb.txt\t1\t0\t{hash}\n"),
+            format!("{base}file\t%2e%2e/escape.txt\t1\t0\t{hash}\n"),
+            format!("{base}empty-dir\ta%00b\n"),
+            "crabby-backup-manifest\t1\nsnapshot\ts%31\njob\tj\tJ\ncreated\t1\nparent\t-\n"
+                .to_string(),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        let ok = format!("{base}file\ta%25b.txt\t1\t0\t{hash}\n");
+        assert_eq!(
+            SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
+            "a%b.txt"
+        );
+    }
+
+    #[test]
+    fn proof79_history_and_manifest_symlink_and_canonical() {
+        // Extended invisible set parity (store/services).
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{e0001}',
+            '\u{e0041}',
+        ] {
+            assert!(has_invisible_format(&format!("a{c}b")), "{c:?}");
+        }
+        // History numerics canonical, identities format-free.
+        for bad in [
+            "001\tj\tbackup\ts\t1\t2\tok",
+            "+1\tj\tbackup\ts\t1\t2\tok",
+            "1\tj\u{061c}\tbackup\ts\t1\t2\tok",
+            "1\tj\tbackup\ts\t01\t2\tok",
+            "1\tj\tbackup\ts\t1\t+2\tok",
+            "1\tj\tbackup\ts\u{2800}\t1\t2\tok",
+        ] {
+            assert!(HistoryEntry::from_line(bad).is_none(), "{bad:?}");
+        }
+        assert!(HistoryEntry::from_line("1\tj\tbackup\ts\t1\t2\tok").is_some());
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("crabby-proof79-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("job")).unwrap();
+            fs::create_dir_all(dir.join("snap")).unwrap();
+            fs::write(dir.join("outside.log"), "1\tj\tbackup\ts\t1\t2\tforged\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.log"), dir.join("job/history.log"))
+                .unwrap();
+            assert!(
+                load_history(&dir.join("job")).is_empty(),
+                "symlinked history followed"
+            );
+            fs::write(dir.join("outside.txt"), "manifest").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("snap/manifest.txt"))
+                .unwrap();
+            assert!(
+                read_manifest_text(&dir.join("snap")).is_err(),
+                "symlinked manifest followed"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    #[test]
+    fn proof54_manifest_canonical_numbers_and_lowercase_hashes() {
+        let hash = "ab".repeat(32);
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        for bad in [
+            base.replace("\t1\nsnapshot", "\t01\nsnapshot"),
+            base.replace("\t1\nsnapshot", "\t+1\nsnapshot"),
+            base.replace("created\t1", "created\t001"),
+            base.replace("created\t1", "created\t+1"),
+            format!("{base}file\ta.txt\t01\t0\t{hash}\n"),
+            format!("{base}file\ta.txt\t1\t00\t{hash}\n"),
+            format!("{base}dir\td\t001\t0755\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t00\t{hash}\t1\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t0\t{hash}\t01\n"),
+            base.replace("snapshot\ts1", "snapshot\ts\u{202e}1"),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        assert!(SnapshotManifest::from_text(&format!("{base}file\ta.txt\t1\t0\t{hash}\n")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof98_tests {
+    use super::*;
+
+    #[test]
+    fn proof98_canonical_extended_format_set_central() {
+        // Canonical set (proof93-96): the proof79 list missed
+        // Mongolian separators, variation selectors, object
+        // replacement, shorthand/music formats, unassigned tag
+        // range and the variation-selector supplement.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(
+                has_invisible_format(&format!("a{c}b")),
+                "{c:?} must be refused"
+            );
+        }
+        assert!(!has_invisible_format("plain-name_1"));
+    }
+
+    #[test]
+    fn proof98_sidecar_books_refuse_format_spoof_labels() {
+        // Sidecar-book valid_text/valid_label checked only
+        // is_control, so invisible-format identities were
+        // recorded and rendered as a second, spoofed name.
+        assert!(crate::backup_set::SetJob::parse_spec(
+            "job\u{e0100}|~/Documents|/media/x|daily|gfs|0"
+        )
+        .is_err());
+        assert!(crate::job_templates::JobTemplate::parse_spec(
+            "job\u{fe0f}|~/Documents|/media/x|daily|gfs|0"
+        )
+        .is_err());
+        assert!(crate::encryption_audit::AuditEntry::parse_spec(
+            "a\u{180b}|aes-256|256|10|100|990|yes"
+        )
+        .is_err());
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/tru\u{200b}e|10|abort|yes|").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A\u{fffc}::g:1:yes").is_err());
+        assert!(crate::media_rotation::MediaItem::parse_spec(
+            "m1|lab\u{1d173}el|disk|100|available|1|1"
+        )
+        .is_err());
+        assert!(crate::target_health::parse_target_spec(
+            "t1|lab\u{e0000}el|local|/media/x|100|1|-|7"
+        )
+        .is_err());
+        assert!(crate::catalog_search::CatalogSearchBook::parse_spec(
+            "nightly\u{1bca0}",
+            "100",
+            "Invoices|files|invoice-2026|42|snap-1|saved"
+        )
+        .is_err());
+        assert!(
+            crate::job_health::JobHealthEntry::parse_spec("a\u{fe00}|10|0|0|0|0|0|90").is_err()
+        );
+        assert!(
+            crate::job_priority::JobPriorityBook::parse_spec("a\u{180c}|low|1|1|1|queued").is_err()
+        );
+        assert!(
+            crate::notification_rules::NotificationRulesBook::parse_spec(
+                "nightly\u{e01ef}",
+                "600",
+                "Failure|failure|critical|desktop|0|0|0|yes"
+            )
+            .is_err()
+        );
+        assert!(crate::restore_compare::RestoreCompareBook::parse_spec(
+            "Doc\u{2028}s",
+            "snap-a",
+            "snap-a|21000|4000|12000|0|0|0|-|yes"
+        )
+        .is_err());
+        assert!(crate::restore_tags::RestoreTagsBook::parse_spec("a\u{034f}|1|1|x|0|-").is_err());
+        assert!(crate::recovery_kit::RecoveryKitPlan::new(
+            "job\u{115f}",
+            "label",
+            "target",
+            "ab12 cd34:ef56-7890",
+            crate::recovery_kit::EscrowChoice::PrintOnly,
+            1,
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proof98_sidecar_spec_numerics_canonical_only() {
+        // Raw .parse() in parse_spec accepted +1/001 spellings
+        // the sidecar writers never emit (decode already
+        // refused them), a second identity for one record.
+        for bad in [
+            "job|~/Documents|/media/x|daily|gfs|+1",
+            "job|~/Documents|/media/x|daily|gfs|001",
+        ] {
+            assert!(crate::backup_set::SetJob::parse_spec(bad).is_err(), "{bad}");
+            assert!(
+                crate::job_templates::JobTemplate::parse_spec(bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            crate::encryption_audit::AuditEntry::parse_spec("a|aes-256|+256|10|100|990|yes")
+                .is_err()
+        );
+        assert!(
+            crate::encryption_audit::AuditEntry::parse_spec("a|aes-256|256|010|100|990|yes")
+                .is_err()
+        );
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/true|+10|abort|yes|").is_err());
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/true|010|abort|yes|").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A::g:+1:yes").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A::g:01:yes").is_err());
+        assert!(
+            crate::media_rotation::MediaItem::parse_spec("m1|label|disk|+100|available|1|1")
+                .is_err()
+        );
+        assert!(
+            crate::media_rotation::MediaItem::parse_spec("m1|label|disk|100|available|01|1")
+                .is_err()
+        );
+        assert!(
+            crate::target_health::parse_target_spec("t1|label|local|/media/x|+100|1|-|7").is_err()
+        );
+        assert!(
+            crate::target_health::parse_target_spec("t1|label|local|/media/x|100|1|-|07").is_err()
+        );
+        for bad in [
+            "every:+7d",
+            "every:07d",
+            "every:7d:full-hash@1:00+60m",
+            "every:7d:full-hash@01:0+60m",
+            "every:7d:full-hash@+1:00+60m",
+            "every:7d:full-hash@01:00+060m",
+            "every:7d:full-hash@01:00++60m",
+        ] {
+            assert!(
+                crate::verify_schedule::VerifySchedule::parse(bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            crate::verify_schedule::VerifySchedule::parse("every:7d:full-hash@01:00+60m").is_ok()
+        );
+        // JSON import numbers: leading zeros are neither JSON
+        // nor a spelling the exporter emits.
+        let json = |version: &str, exclusions: &str| {
+            format!(
+                "{{\"format\":\"crabby-backup-set\",\"version\":{version},\"name\":\"S\",\"jobs\":[{{\"name\":\"j\",\"sources\":[\"~/Documents\"],\"destination\":\"/media/x\",\"schedule\":\"daily\",\"retention\":\"gfs\",\"exclusions\":{exclusions}}}]}}"
+            )
+        };
+        assert!(crate::backup_set::BackupSet::import_json(&json("1", "0")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("01", "0")).is_err());
+        assert!(crate::backup_set::BackupSet::import_json(&json("1", "001")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_format_spoof_outside_sidecar_books_refused() {
+        // is_control-only validators outside the sidecar books:
+        // snapshot rel paths, exclude patterns/check paths, job
+        // name/source/destination and jobs-file fields accepted
+        // invisible-format spoofs (extended canonical set).
+        for c in [
+            '\u{034f}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0100}',
+        ] {
+            assert!(check_rel_path(&format!("dir/a{c}b.txt")).is_err(), "{c:?}");
+            assert!(
+                crate::excludes::parse_check_path(&format!("a{c}b.txt")).is_err(),
+                "{c:?}"
+            );
+            assert!(
+                ExcludeSet::parse_all(&[format!("a{c}b.tmp")]).is_err(),
+                "{c:?}"
+            );
+        }
+        assert!(check_rel_path("dir/plain.txt").is_ok());
+        // Job model: name and paths are rendered/recorded
+        // identities; format spoofs must not validate, and a
+        // jobs file carrying them must not load only to fail
+        // (or worse, succeed) on save.
+        let mut job = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dst"));
+        job.name = "Do\u{e0100}cs".into();
+        assert!(job.validate().is_err());
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/sr\u{202e}c")],
+            PathBuf::from("/dst"),
+        );
+        assert!(job.validate().is_err());
+        job.sources = vec![PathBuf::from("/src")];
+        job.destination = PathBuf::from("/ds\u{2800}t");
+        assert!(job.validate().is_err());
+        assert!(serialize_jobs_file(&[job]).is_err());
+        for bad in [
+            "job a\nname A\u{0007}B\nsource /x\ndestination /y\n",
+            "job a\nsource /x\u{fe0f}\ndestination /y\n",
+            "job a\nsource /x\ndestination /y\u{180b}\n",
+            "job a\nsource /x\ndestination /y\nsigning-key-file /k\u{fffc}\n",
+            "job a\nsource /x\ndestination /y\nexclude a\u{e0000}.tmp\n",
+        ] {
+            assert!(parse_jobs_file(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_jobs_file("job a\nsource /x\ndestination /y\n").is_ok());
+    }
+
+    #[test]
+    fn proof100_cli_arg_numerics_canonical_only() {
+        // CLI numbers used raw .parse(): +1/001 spellings of a
+        // count were a second identity for the same command.
+        let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["--timeline-at"],
+            vec!["--timeline-quota"],
+            vec!["--timeline-limit"],
+            vec!["--diff-limit"],
+            vec!["--drill-record", "docs:snap-1", "--drill-mismatches"],
+            vec!["--drill-record", "docs:snap-1", "--drill-finished"],
+            vec!["--daemon-loop", "jobs.txt", "--daemon-ticks"],
+            vec![
+                "--daemon-loop",
+                "jobs.txt",
+                "--daemon-ticks",
+                "3",
+                "--daemon-interval-secs",
+            ],
+            vec!["--orch-parallel"],
+            vec!["--orch-cpu"],
+            vec!["--orch-io"],
+            vec!["--orch-byte-budget"],
+            vec!["--orch-window-secs"],
+            vec!["--transfer-window", "docs", "--window-bytes"],
+            vec![
+                "--service-plan",
+                "systemd",
+                "--service-exe",
+                "/bin/x",
+                "--service-jobs",
+                "jobs.txt",
+                "--service-interval-secs",
+            ],
+            vec!["--media-rotation", "media", "--media-next"],
+            vec!["--encryption-audit", "audit", "--audit-as-of"],
+            vec!["--restore-tags", "tags", "--tags-as-of"],
+            vec!["--job-priority", "prio", "--priority-as-of"],
+            vec!["--job-health", "health", "--health-as-of"],
+        ];
+        for base in &cases {
+            for good in ["0", "1", "42"] {
+                // --daemon-ticks/--orch-*/--service-interval
+                // refuse 0 by range, not by spelling.
+                let mut args = base.clone();
+                args.push(good);
+                if good == "0"
+                    && base.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--daemon-ticks" | "--orch-parallel" | "--orch-cpu" | "--orch-io"
+                        )
+                    })
+                {
+                    continue;
+                }
+                assert!(parse(&args).is_ok(), "{args:?}");
+            }
+            for bad in ["+1", "001", "01", "1_000", "0x10", "010x", "1x", " 1", "1 "] {
+                let mut args = base.clone();
+                args.push(bad);
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn proof100_editor_and_offset_numerics_canonical_only() {
+        for bad in [
+            "daily 1:05",
+            "daily 01:5",
+            "daily +01:05",
+            "weekly 01 01:05",
+            "weekly +1 01:05",
+            "monthly 01 01:05",
+            "monthly +1 01:05",
+        ] {
+            assert!(parse_schedule_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_schedule_text("daily 01:05").is_ok());
+        assert!(parse_schedule_text("weekly 1 01:05").is_ok());
+        for bad in ["+7", "07", "7/+30", "7/030", "7x", "0x7"] {
+            assert!(parse_retention_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_retention_text("7/30").is_ok());
+        assert!(parse_retention_text("7, 30").is_ok());
+        for bad in [
+            "cpu:+2",
+            "cpu:02",
+            "io:01",
+            "est-bytes:+9",
+            "est-secs:060",
+            "priority:+5",
+            "priority:05",
+            "priority:-0",
+        ] {
+            assert!(parse_orchestration_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_orchestration_text("cpu:2 priority:-5").is_ok());
+        // UTC offset: a second sign inside HH/MM aliased a
+        // different offset (--1:00 read as +01:00).
+        for bad in ["--1:00", "++1:00", "+01:+0", "+01:-0", "-01:+0"] {
+            assert!(crate::service::TimeZone::parse(bad).is_err(), "{bad}");
+        }
+        assert!(crate::service::TimeZone::parse("+05:30").is_ok());
+        assert!(crate::service::TimeZone::parse("-04:00").is_ok());
+    }
+
+    #[test]
+    fn proof100_case_fold_and_format_plan_blockers() {
+        // Shared-store planner: format-spoofed and case-fold
+        // duplicate job ids planned as ready.
+        let inv = |id: &str| crate::shared_store::JobChunkInventory {
+            job_id: id.to_string(),
+            ..Default::default()
+        };
+        let policy = crate::shared_store::SharedStorePolicy::default();
+        for ids in [
+            vec!["job\u{e0100}", "other"],
+            vec!["Job", "job"],
+            vec!["JOB", "job"],
+        ] {
+            let plan = crate::shared_store::plan_shared_store(
+                &ids.iter().map(|id| inv(id)).collect::<Vec<_>>(),
+                &policy,
+            );
+            assert_eq!(
+                plan.verdict,
+                crate::shared_store::SharedStoreVerdict::Blocked,
+                "{ids:?}: {:?}",
+                plan.blockers
+            );
+        }
+        // Orchestration planner: case-fold duplicate ids and
+        // case-fold exclusive groups (same disk spelled twice
+        // must never share a wave).
+        let policy = OrchestrationPolicy {
+            now_unix: 0,
+            max_parallel: 4,
+            cpu_budget: 8,
+            io_budget: 8,
+            byte_budget: None,
+            window_secs: None,
+            aging_secs_per_point: 0,
+            failure_policy: FailurePolicy::SkipDependents,
+        };
+        let plan = plan_orchestration(&[JobNode::new("Job"), JobNode::new("job")], &policy);
+        assert!(!plan.can_run(), "{:?}", plan.blockers);
+        let mut a = JobNode::new("a");
+        a.exclusive_group = Some("Disk1".into());
+        let mut b = JobNode::new("b");
+        b.exclusive_group = Some("disk1".into());
+        let plan = plan_orchestration(&[a, b], &policy);
+        assert!(plan.can_run(), "{:?}", plan.blockers);
+        assert_eq!(
+            plan.waves.len(),
+            2,
+            "case-fold group shared a wave: {:?}",
+            plan.waves
+        );
+    }
+
+    #[test]
+    fn proof100_backup_set_json_unicode_escape_canonical() {
+        // \u+123: from_str_radix accepts a leading +, a
+        // spelling JSON never emits.
+        let json = |name: &str| {
+            format!(
+                "{{\"format\":\"crabby-backup-set\",\"version\":1,\"name\":\"{name}\",\"jobs\":[{{\"name\":\"j\",\"sources\":[\"~/Documents\"],\"destination\":\"/media/x\",\"schedule\":\"daily\",\"retention\":\"gfs\",\"exclusions\":0}}]}}"
+            )
+        };
+        assert!(crate::backup_set::BackupSet::import_json(&json("S")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("\\u0053")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("\\u+053")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof113_tests {
+    use super::*;
+
+    const EXTRA: [char; 10] = [
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{fdd0}',
+        '\u{fdef}',
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{fffe}',
+        '\u{ffff}',
+        '\u{1fffe}',
+        '\u{10ffff}',
+    ];
+
+    #[test]
+    fn proof113_canonical_parity_extra_format_set_central() {
+        // Parity with proof106-112 canonical set: Egyptian
+        // format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must
+        // not split backup identity/display judgement. The
+        // central helper missed all three groups, and every
+        // backup validator/sanitizer routes through it.
+        for c in EXTRA {
+            assert!(is_invisible_format_char(c), "{c:?} must be format-spoof");
+            assert!(has_invisible_format(&format!("a{c}b")), "{c:?}");
+        }
+        assert!(!is_invisible_format_char('a'));
+        assert!(!has_invisible_format("plain-name_1"));
+    }
+
+    #[test]
+    fn proof113_job_and_path_identities_refuse_extra_format() {
+        for c in EXTRA {
+            let mut job =
+                BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dst"));
+            job.name = format!("Do{c}cs");
+            assert!(job.validate().is_err(), "{c:?} job name");
+            assert!(
+                check_rel_path(&format!("dir/a{c}b.txt")).is_err(),
+                "{c:?} rel path"
+            );
+            assert!(
+                crate::excludes::parse_check_path(&format!("a{c}b.txt")).is_err(),
+                "{c:?} check path"
+            );
+        }
+        assert!(check_rel_path("dir/plain.txt").is_ok());
+    }
+
+    #[test]
+    fn proof113_sidecar_books_refuse_extra_format_labels() {
+        for c in EXTRA {
+            assert!(
+                crate::backup_set::SetJob::parse_spec(&format!(
+                    "job{c}|~/Documents|/media/x|daily|gfs|0"
+                ))
+                .is_err(),
+                "{c:?} set job"
+            );
+            assert!(
+                crate::job_health::JobHealthEntry::parse_spec(&format!("a{c}|10|0|0|0|0|0|90"))
+                    .is_err(),
+                "{c:?} job health"
+            );
+            assert!(
+                crate::notification_rules::NotificationRulesBook::parse_spec(
+                    &format!("nightly{c}"),
+                    "600",
+                    "Failure|failure|critical|desktop|0|0|0|yes"
+                )
+                .is_err(),
+                "{c:?} notification rules"
+            );
+        }
     }
 }

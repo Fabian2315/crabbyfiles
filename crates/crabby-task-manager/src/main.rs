@@ -883,7 +883,14 @@ impl App {
             self.status = tr(self.locale, "select_process_first").into();
             return;
         };
-        if let Err(e) = kill_guard(pid, std::process::id()) {
+        // Row-aware guard: protected kernel/system and
+        // Windows critical processes refuse here, before the
+        // confirmation arms, not as a failed taskkill later.
+        let guard = match self.selected_row() {
+            Some(row) => kill_guard_row(row, std::process::id()),
+            None => kill_guard(pid, std::process::id()),
+        };
+        if let Err(e) = guard {
             self.status = e;
             self.confirm = None;
             return;

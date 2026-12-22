@@ -150,7 +150,9 @@ Real today:
   real interactive controls: click to toggle/cycle/focus, type
   into focused fields, GET forms submit with a built query
   string, reset restores defaults.
-  2 MiB body cap, 12 s fetch timeout, 5 redirects.
+  2 MiB body cap, 12 s fetch timeout, 20 redirects (fetch-spec cap;
+  303 rewrites non-HEAD to GET, 301/302 only POST, 307/308 preserve
+  method+body, credentials stripped cross-origin, fragment inherited).
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
   DEFLATE inflate (`src/gzip.rs`, checksums verified;
@@ -259,8 +261,13 @@ Real today:
   bars take no layout space, negative (left/top) overflow is
   not scrollable, inline-block baseline is approximated by
   the bottom margin edge, `contain` is not parsed (so it
-  cannot disable body propagation), and `scrollTop` etc.
-  are not exposed to JS yet.
+  cannot disable body propagation). JS sees the boxes:
+  `el.scrollTop/scrollLeft` read/write, `el.scrollTo/
+  scroll/scrollBy`, shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` (0 until first layout sync; no
+  forced layout), and coalesced non-bubbling `scroll`/
+  `scrollend` events for programmatic and wheel/drag
+  scrolls; smooth behavior applies instantly.
 - **Service workers** (Leap-17/18/19, `src/service_worker.rs` +
   `src/js.rs`): wired in secure contexts (https, localhost
   http) -- `navigator.serviceWorker.register/getRegistration(s)/
@@ -326,10 +333,14 @@ Real today:
   cap, per-domain and total caps, third-party blocking enforced
   from the privacy setting, `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
-  must-revalidate, Expires, Last-Modified heuristic freshness,
-  ETag/Last-Modified revalidation with 304 reuse, Vary handling,
-  Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
-  cap). Persistence is opt-in: `open_net_state(dir)` stores
+  must-revalidate incl. repeated header lines and field-name
+  forms, Expires, Age/Date corrected-age, Last-Modified heuristic
+  freshness capped at 24h, ETag/Last-Modified revalidation with
+  304 reuse, cacheable statuses beyond 200 incl. permanent
+  redirects followed from cache, Vary handling, authorized GETs
+  neither served from nor stored in cache, unsafe-method
+  invalidation, Set-Cookie never stored or replayed, LRU eviction
+  to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
   directory with containment checks. The shell opens it under
   the profile directory on real runs (never for `--render`/
@@ -364,6 +375,29 @@ Real today:
   and required-file validation is enforced. One file per pick
   even for `multiple` (labeled in the dialog); image inputs
   remain labeled and unsubmitted.
+- **WebSocket protocol model** (`src/websocket.rs`, RFC 6455
+  client): WHATWG constructor URL rules (`http`->`ws`,
+  `https`->`wss`, fragment/credentials refused, https-page
+  `ws://` mixed content blocked except loopback),
+  subprotocol validation, opening-handshake build/verify
+  (accept value, upgrade tokens, unoffered subprotocol and
+  selected extensions refused), frame codec + streaming
+  decoder with hostile-header rejection, message reassembly
+  with UTF-8/close rules, and the ready-state/
+  `bufferedAmount` state machine (automatic pong/close echo,
+  1002/1007/1009 failure codes). Protocol layer only: no JS
+  `WebSocket` constructor or live socket yet, no
+  `permessage-deflate`, handshake redirects not followed
+  (see GAPS.md).
+- **Extension manifest model** (`src/extensions.rs`):
+  MV2/MV3 `manifest.json` parse/validate (strict bounded
+  JSON, duplicate keys refused, every diagnostic collected
+  with its JSON path), Chrome match-pattern grammar and
+  matching (`<all_urls>`, `*.host`, include/exclude globs),
+  and an install-consent inventory (permission risk tiers,
+  host-access breadth, plain-language warnings). Parse/
+  validate layer only: no extension runtime, install, or
+  `chrome.*` API yet (see GAPS.md).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -500,6 +534,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
+- `src/websocket.rs` -- RFC 6455 client protocol model
+  (handshake, frame codec, reassembly, state machine).
+- `src/extensions.rs` -- MV2/MV3 extension manifest
+  parse/validate, match patterns, consent inventory.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,

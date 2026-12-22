@@ -50,7 +50,32 @@ pub fn default_store_path_from(
     if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
         return Some(p);
     }
-    let absolute = |p: &PathBuf| p.is_absolute();
+    // A base must be a clean absolute directory spelling:
+    // root alone, `.`/`..` components, doubled/trailing
+    // separators, or control/format/Unicode-whitespace chars
+    // name a different (or disguised) directory than the one
+    // shown, so they are refused, never repaired.
+    let absolute = |p: &PathBuf| {
+        if !p.is_absolute() {
+            return false;
+        }
+        let Some(text) = p.to_str() else {
+            return false;
+        };
+        if text.len() <= 1
+            || text.ends_with('/')
+            || text.ends_with('\\')
+            || text.contains("//")
+            || text.contains("\\\\")
+            || text
+                .chars()
+                .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+            || sanitize_text(text, text.chars().count(), false) != text
+        {
+            return false;
+        }
+        !text.split(['/', '\\']).any(|c| c == "." || c == "..")
+    };
     if let Some(x) = xdg_data_home.filter(absolute) {
         return Some(x.join("crabby/notifications.crabby"));
     }
@@ -74,6 +99,17 @@ pub fn post_coalescing(
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(n.created_unix))
+                    // Coalescing replaces in place and resets
+                    // read/snooze: folding into a snoozed item
+                    // un-snoozes it, and folding into an expired
+                    // one resurrects it. Those stack fresh.
+                    && !n.is_snoozed(now_unix)
+                    && !n.is_expired(now_unix)
+                    // Never coalesce across the transient
+                    // boundary: that would either persist
+                    // live-only content or make a persistent
+                    // item vanish from store/history.
+                    && n.transient == new.transient
             });
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);
@@ -274,28 +310,40 @@ mod tests {
 
     #[test]
     fn default_store_path_absolute_bases_only_no_cwd() {
-        assert_eq!(
-            default_store_path_from(
-                Some(PathBuf::from("/tmp/crabby-notify-env.crabby")),
-                None,
-                None
-            ),
-            Some(PathBuf::from("/tmp/crabby-notify-env.crabby"))
+        #[cfg(not(windows))]
+        let (env_path, xdg, home) = ("/tmp/crabby-notify-env.crabby", "/xdg-data", "/home/u");
+        #[cfg(windows)]
+        let (env_path, xdg, home) = (
+            r"C:\tmp\crabby-notify-env.crabby",
+            r"C:\xdg-data",
+            r"C:\home\u",
         );
         assert_eq!(
-            default_store_path_from(None, Some(PathBuf::from("/xdg-data")), None),
-            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+            default_store_path_from(Some(PathBuf::from(env_path)), None, None),
+            Some(PathBuf::from(env_path))
+        );
+        assert_eq!(
+            default_store_path_from(None, Some(PathBuf::from(xdg)), None),
+            Some(
+                PathBuf::from(xdg)
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // Relative XDG ignored; absolute HOME used.
         assert_eq!(
             default_store_path_from(
                 None,
                 Some(PathBuf::from("relative")),
-                Some(PathBuf::from("/home/u"))
+                Some(PathBuf::from(home))
             ),
-            Some(PathBuf::from(
-                "/home/u/.local/share/crabby/notifications.crabby"
-            ))
+            Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // No absolute base: None, never a cwd-relative path.
         assert_eq!(
@@ -307,5 +355,83 @@ mod tests {
             None
         );
         assert_eq!(default_store_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn proof25_coalescing_does_not_unsnooze_or_resurrect_expired() {
+        let mut center = Center::default();
+        let first = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "10%").group("job"),
+            NOW,
+        )
+        .unwrap();
+        center.snooze(first.id.unwrap(), 60, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "snoozed item must not be coalesced into");
+        assert_ne!(second.id, first.id);
+        assert!(center.get(first.id.unwrap()).unwrap().is_snoozed(NOW + 30));
+
+        let mut center = Center::default();
+        let mut expiring = NewNotification::new("mail", "Mail", "Syncing", "10%").group("job");
+        expiring.expires_in_secs = Some(10);
+        let first = post_coalescing(&mut center, expiring, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "expired item must not be resurrected");
+        assert_ne!(second.id, first.id);
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn proof177_store_base_hostile_spellings_refused() {
+        for bad in [
+            "/",
+            "/x/../etc",
+            "/x/./y",
+            "//x",
+            "/x//y",
+            "/x/",
+            "/x\u{a0}y",
+            "/x\u{200b}y",
+            "/x\ty",
+        ] {
+            assert_eq!(
+                default_store_path_from(None, Some(PathBuf::from(bad)), None),
+                None,
+                "XDG {bad:?}"
+            );
+            assert_eq!(
+                default_store_path_from(None, None, Some(PathBuf::from(bad))),
+                None,
+                "HOME {bad:?}"
+            );
+        }
+        // A hostile XDG base falls back to a clean HOME, never to
+        // a repaired spelling of itself.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("/x/../etc")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/crabby/notifications.crabby"
+            ))
+        );
     }
 }

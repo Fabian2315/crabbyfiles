@@ -1760,7 +1760,13 @@ mod proof19_tests {
             std::env::temp_dir().join(format!("crabby-pdf-agent-proof19-{}", std::process::id()));
         let sub = dir.join("a".repeat(100));
         let _ = std::fs::create_dir_all(&sub);
+        // A newline in a filename is Unix-only (Windows refuses
+        // the name outright); there the long path alone proves
+        // the cap, and no control char can reach the detail.
+        #[cfg(unix)]
         let sidecar = sub.join(format!("evil\nname-{}.crabby.json", "x".repeat(100)));
+        #[cfg(not(unix))]
+        let sidecar = sub.join(format!("evil-name-{}.crabby.json", "x".repeat(100)));
         let mut api = AgentApi::new(
             Document::sample(),
             AnnotationStore::new(),

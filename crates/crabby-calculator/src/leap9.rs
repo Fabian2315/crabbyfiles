@@ -396,7 +396,12 @@ impl RatPoly {
         let mut ints = Vec::with_capacity(self.coeffs.len());
         for c in &self.coeffs {
             let v = c.mul(Rational::from_int(lcm))?;
-            if !v.is_integer() || v.numerator().abs() > MAX_RATIONAL_ROOT_SCAN {
+            // checked_abs: numerator can be i128::MIN.
+            if !v.is_integer()
+                || v.numerator()
+                    .checked_abs()
+                    .is_none_or(|a| a > MAX_RATIONAL_ROOT_SCAN)
+            {
                 return None;
             }
             ints.push(v.numerator());
@@ -1325,8 +1330,12 @@ pub fn spectral_peak(x: &[f64], sample_rate: f64) -> Option<(f64, f64)> {
             best = k;
         }
     }
+    // Divide before multiplying: best * sample_rate
+    // overflowed for a huge sample rate although the peak
+    // frequency (at most Nyquist) is representable, and
+    // inf was returned as success.
     Some((
-        best as f64 * sample_rate / x.len() as f64,
+        ok(best as f64 / x.len() as f64 * sample_rate)?,
         ok(spectrum[best] / gain)?,
     ))
 }
@@ -1977,6 +1986,15 @@ pub fn logistic_regression(
     if iterations == 0 || iterations > MAX_OPT_ITERATIONS {
         return None;
     }
+    // Work budget on the product, not just each factor: the
+    // individual caps (100k iterations x 8192 rows x 32
+    // features) multiply to ~26 billion multiply-adds.
+    let work = iterations
+        .checked_mul(x.len())
+        .and_then(|w| w.checked_mul(features + 1));
+    if work.is_none_or(|w| w > 64_000_000) {
+        return None;
+    }
     let n = x.len() as f64;
     let mut intercept = 0.0;
     let mut coef = vec![0.0; features];
@@ -2298,7 +2316,7 @@ impl SiDimension {
         let mut out = [0i8; 7];
         for i in 0..7 {
             out[i] = self.0[i].checked_add(other.0[i])?;
-            if out[i].abs() > 12 {
+            if (out[i] as i32).abs() > 12 {
                 return None;
             }
         }
@@ -2310,7 +2328,7 @@ impl SiDimension {
         let mut out = [0i8; 7];
         for i in 0..7 {
             out[i] = self.0[i].checked_sub(other.0[i])?;
-            if out[i].abs() > 12 {
+            if (out[i] as i32).abs() > 12 {
                 return None;
             }
         }
@@ -2319,7 +2337,7 @@ impl SiDimension {
 
     /// SiDimension raised to an integer power.
     pub fn pow(self, n: i32) -> Option<SiDimension> {
-        if n.abs() > 12 {
+        if !(-12..=12).contains(&n) {
             return None;
         }
         let mut out = [0i8; 7];
@@ -2365,7 +2383,7 @@ impl SiDimension {
                 denominator.push(if e == -1 {
                     SYMBOLS[i].to_string()
                 } else {
-                    format!("{}^{}", SYMBOLS[i], -e)
+                    format!("{}^{}", SYMBOLS[i], -(e as i32))
                 });
             }
         }

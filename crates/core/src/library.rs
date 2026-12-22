@@ -163,8 +163,14 @@ pub struct Section {
 
 impl Section {
     pub fn get(&self, key: &str) -> Option<&str> {
+        // Last occurrence wins, matching how a hand-edited file
+        // is read top-to-bottom (and FolderViewStore's
+        // duplicate-section rule): an appended correction line
+        // must override the stale value above it, not be
+        // silently ignored.
         self.pairs
             .iter()
+            .rev()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
@@ -191,6 +197,9 @@ impl Section {
 /// (a hand-edited sidecar should never brick the library). A leading
 /// `[section]` (single bracket) is also accepted.
 pub fn parse_sections(text: &str) -> Vec<Section> {
+    // A UTF-8 BOM (Windows Notepad's default save) must not
+    // swallow the first header/comment line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sections: Vec<Section> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -955,21 +964,130 @@ fn sort_key_str(key: SortKey) -> &'static str {
     }
 }
 
+/// Per-tab listing arrangement persisted with the session:
+/// sort/group/view for the tab's folder, plus the tab's own
+/// scroll offset and selection. Sort/group also live in the
+/// per-folder store; the tab copy is what lets a restored tab
+/// reopen exactly as it was left even if the folder store was
+/// reset, and scroll/selection exist nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabViewState {
+    pub sort_spec: SortSpec,
+    pub group_key: GroupKey,
+    pub collapsed_groups: CollapsedGroups,
+    pub mode: ViewMode,
+    pub show_hidden: bool,
+    /// Vertical scroll offset in pixels (clamped on normalize;
+    /// the app re-clamps against the actual listing height).
+    pub scroll_px: u32,
+    /// Selected entry paths, most-recently-recorded order kept,
+    /// deduped and capped on normalize.
+    pub selected: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabState {
     pub path: PathBuf,
     pub pinned: bool,
+    /// Locked tabs refuse close (single and bulk) and open
+    /// navigation in a new tab instead of leaving the locked
+    /// folder (XYplorer-style). Pinning is ordering only;
+    /// locking is protection.
+    pub locked: bool,
     pub title: Option<String>,
     /// Back/forward navigation history; `history[hist_idx]` is the
     /// current folder. Restored so Back works after a relaunch.
     pub history: Vec<PathBuf>,
     pub hist_idx: usize,
+    pub view_state: TabViewState,
 }
 
-/// Most history entries kept per tab in the saved session.
+/// Most history entries kept per tab, live and in the session.
 pub const SESSION_HISTORY_CAP: usize = 50;
 /// Most recently-closed tabs kept for Ctrl+Shift+T reopen.
 pub const SESSION_CLOSED_CAP: usize = 10;
+/// Most open tabs restored from a session file. The live tab
+/// strip allows more; a session claiming thousands is corrupt
+/// or hostile, and restoring it is a startup hang.
+pub const SESSION_MAX_TABS: usize = 64;
+/// Most selected paths persisted per tab.
+pub const SESSION_TAB_SELECTION_CAP: usize = 256;
+/// Longest path (bytes) accepted from a session file. Generous
+/// for Windows extended-length paths, far below sidecar abuse.
+pub const SESSION_PATH_MAX_BYTES: usize = 8192;
+/// Current session format version written by `Session::serialize`.
+/// v2 adds locked tabs + per-tab view state; v1 readers ignore
+/// the unknown keys and still restore tabs/history/pins.
+pub const SESSION_FORMAT_VERSION: u32 = 2;
+
+fn session_path_usable(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.as_os_str().len() <= SESSION_PATH_MAX_BYTES
+}
+
+/// Strip control and bidi/format characters from a restored tab
+/// title (a session file is untrusted input; a title must not
+/// be able to spoof its neighbours in the tab strip).
+fn clean_tab_title(title: &str) -> Option<String> {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(200)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Push a navigation onto a back/forward history: navigating to
+/// the current folder is a no-op (`false`), navigating after
+/// going Back truncates the forward branch, and the history is
+/// capped at [`SESSION_HISTORY_CAP`] by dropping the oldest
+/// entries. This is the one history model both the live app and
+/// session restore use, so the cap cannot drift between them.
+pub fn history_navigate(history: &mut Vec<PathBuf>, hist_idx: &mut usize, path: PathBuf) -> bool {
+    if history.get(*hist_idx) == Some(&path) {
+        return false;
+    }
+    history.truncate(hist_idx.saturating_add(1).min(history.len()));
+    history.push(path);
+    if history.len() > SESSION_HISTORY_CAP {
+        let drop = history.len() - SESSION_HISTORY_CAP;
+        history.drain(..drop);
+    }
+    *hist_idx = history.len() - 1;
+    true
+}
+
+/// Step a back/forward history by `delta` (negative = Back).
+/// Returns the folder landed on, or `None` at either end (the
+/// cursor does not move). Oversized deltas clamp to the ends
+/// instead of wrapping.
+pub fn history_step(history: &[PathBuf], hist_idx: &mut usize, delta: isize) -> Option<PathBuf> {
+    if history.is_empty() {
+        return None;
+    }
+    let cur = (*hist_idx).min(history.len() - 1);
+    let next = cur.saturating_add_signed(delta).min(history.len() - 1);
+    if next == cur {
+        *hist_idx = cur;
+        return None;
+    }
+    *hist_idx = next;
+    Some(history[next].clone())
+}
 
 impl TabState {
     pub fn new(path: PathBuf) -> Self {
@@ -978,24 +1096,138 @@ impl TabState {
             hist_idx: 0,
             path,
             pinned: false,
+            locked: false,
             title: None,
+            view_state: TabViewState::default(),
         }
     }
 
-    /// Clamp/dedupe history and keep `path` in sync with the
-    /// history cursor. Safe on hand-edited or old-format data.
-    pub fn normalize(&mut self) {
-        self.history.dedup();
-        if self.history.is_empty() {
-            self.history.push(self.path.clone());
+    pub fn can_back(&self) -> bool {
+        self.hist_idx > 0 && !self.history.is_empty()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.hist_idx + 1 < self.history.len()
+    }
+
+    /// Navigate this tab, applying branch-truncation/dedupe/cap
+    /// rules; `path` stays in sync with the cursor.
+    pub fn navigate_to(&mut self, path: PathBuf) -> bool {
+        let moved = history_navigate(&mut self.history, &mut self.hist_idx, path);
+        if let Some(current) = self.history.get(self.hist_idx) {
+            self.path = current.clone();
         }
+        moved
+    }
+
+    pub fn back(&mut self) -> Option<PathBuf> {
+        let landed = history_step(&self.history, &mut self.hist_idx, -1)?;
+        self.path = landed.clone();
+        Some(landed)
+    }
+
+    pub fn forward(&mut self) -> Option<PathBuf> {
+        let landed = history_step(&self.history, &mut self.hist_idx, 1)?;
+        self.path = landed.clone();
+        Some(landed)
+    }
+
+    /// Drop history entries (and selections) whose folder no
+    /// longer exists, remapping the cursor to the nearest
+    /// surviving entry at or before it, else the first
+    /// survivor. If nothing survives the tab lands on
+    /// `fallback`. Restore must never strand the user in a dead
+    /// folder, and Back must skip dead folders rather than
+    /// landing on a substituted home folder repeatedly.
+    pub fn prune_missing(&mut self, exists: impl Fn(&Path) -> bool, fallback: &Path) {
+        let old_idx = self.hist_idx.min(self.history.len().saturating_sub(1));
+        let mut kept: Vec<PathBuf> = Vec::new();
+        let mut new_idx: Option<usize> = None;
+        for (i, entry) in self.history.iter().enumerate() {
+            if !exists(entry) {
+                continue;
+            }
+            if kept.last() == Some(entry) {
+                // Consecutive duplicate after pruning: the cursor
+                // still counts as landing on this entry.
+                if i <= old_idx {
+                    new_idx = Some(kept.len() - 1);
+                }
+                continue;
+            }
+            kept.push(entry.clone());
+            if i <= old_idx {
+                new_idx = Some(kept.len() - 1);
+            }
+        }
+        if kept.is_empty() {
+            kept.push(fallback.to_path_buf());
+            new_idx = Some(0);
+        }
+        self.hist_idx = new_idx.unwrap_or(0);
+        self.history = kept;
+        self.path = self.history[self.hist_idx].clone();
+        self.view_state.selected.retain(|p| exists(p));
+    }
+
+    /// Clamp/dedupe history and keep `path` in sync with the
+    /// history cursor. Safe on hand-edited or old-format data:
+    /// empty/oversized entries are dropped, consecutive
+    /// duplicates collapse *with the cursor remapped* (a plain
+    /// `dedup` leaves the cursor pointing at the wrong folder
+    /// when a duplicate sat before it), and the cap trims a
+    /// window around the cursor instead of always the front.
+    pub fn normalize(&mut self) {
+        let old_idx = self.hist_idx;
+        let mut kept: Vec<PathBuf> = Vec::new();
+        let mut new_idx: Option<usize> = None;
+        for (i, entry) in self.history.iter().enumerate() {
+            if !session_path_usable(entry) {
+                continue;
+            }
+            if kept.last() == Some(entry) {
+                if i <= old_idx {
+                    new_idx = Some(kept.len() - 1);
+                }
+                continue;
+            }
+            kept.push(entry.clone());
+            if i <= old_idx {
+                new_idx = Some(kept.len() - 1);
+            }
+        }
+        if kept.is_empty() {
+            // Keep the non-empty-history invariant even for a
+            // tab Session::normalize will drop as unusable.
+            kept.push(self.path.clone());
+            new_idx = Some(0);
+        }
+        self.history = kept;
+        self.hist_idx = new_idx.unwrap_or(0);
         if self.history.len() > SESSION_HISTORY_CAP {
-            let drop = self.history.len() - SESSION_HISTORY_CAP;
-            self.history.drain(..drop);
-            self.hist_idx = self.hist_idx.saturating_sub(drop);
+            let keep_from = self
+                .hist_idx
+                .saturating_sub(SESSION_HISTORY_CAP / 2)
+                .min(self.history.len() - SESSION_HISTORY_CAP);
+            self.history.drain(..keep_from);
+            self.history.truncate(SESSION_HISTORY_CAP);
+            self.hist_idx -= keep_from;
         }
         self.hist_idx = self.hist_idx.min(self.history.len() - 1);
         self.path = self.history[self.hist_idx].clone();
+        self.title = self.title.as_deref().and_then(clean_tab_title);
+        // Selection: usable paths only, deduped, capped.
+        let mut selected: Vec<PathBuf> = Vec::new();
+        for entry in self.view_state.selected.drain(..) {
+            if session_path_usable(&entry) && !selected.contains(&entry) {
+                selected.push(entry);
+                if selected.len() >= SESSION_TAB_SELECTION_CAP {
+                    break;
+                }
+            }
+        }
+        self.view_state.selected = selected;
+        self.view_state.scroll_px = self.view_state.scroll_px.min(1 << 30);
     }
 }
 
@@ -1229,34 +1461,86 @@ impl Default for Session {
 impl Session {
     /// Clamp active indices into range (after restore or tab close).
     pub fn normalize(&mut self) {
+        // Tabs/panes/closed tabs with an empty or absurd path
+        // are corrupt entries, not folders: drop them (remapping
+        // the active index) instead of restoring dead tabs.
+        // Duplicate tabs are *not* dropped: two tabs on one
+        // folder is a legitimate user state.
+        if !self.tabs.is_empty() {
+            let active = self.active_tab.min(self.tabs.len() - 1);
+            let mut kept: Vec<TabState> = Vec::new();
+            let mut new_active = 0;
+            for (i, tab) in self.tabs.drain(..).enumerate() {
+                if !session_path_usable(&tab.path)
+                    && !tab.history.iter().any(|p| session_path_usable(p))
+                {
+                    continue;
+                }
+                if i <= active {
+                    new_active = kept.len();
+                }
+                kept.push(tab);
+            }
+            self.tabs = kept;
+            self.active_tab = new_active;
+        }
+        self.closed_tabs.retain(|tab| {
+            session_path_usable(&tab.path) || tab.history.iter().any(|p| session_path_usable(p))
+        });
+        self.panes.retain(|pane| session_path_usable(&pane.path));
+        // Pinned tabs form the leading group (the tab strip's
+        // invariant). A hand-edited or old session with pinned
+        // tabs scattered through the list is stable-partitioned
+        // here, with the active index remapped, so restore
+        // order and the saved active tab cannot diverge.
+        if !self.tabs.is_empty() {
+            let active = self.active_tab.min(self.tabs.len() - 1);
+            let order: Vec<usize> = (0..self.tabs.len())
+                .filter(|&i| self.tabs[i].pinned)
+                .chain((0..self.tabs.len()).filter(|&i| !self.tabs[i].pinned))
+                .collect();
+            self.active_tab = order.iter().position(|&i| i == active).unwrap_or(0);
+            let mut tabs: Vec<Option<TabState>> = self.tabs.drain(..).map(Some).collect();
+            self.tabs = order
+                .into_iter()
+                .map(|i| tabs[i].take().expect("permutation"))
+                .collect();
+        }
         // Caps for hand-edited/corrupt sessions: restoring
         // thousands of tabs or a 100000px window is a hang, not a
         // session. Keep the active tab when trimming.
-        const MAX_TABS: usize = 64;
-        if self.tabs.len() > MAX_TABS {
+        if self.tabs.len() > SESSION_MAX_TABS {
             let active = self.active_tab.min(self.tabs.len() - 1);
             let keep_from = active
-                .saturating_sub(MAX_TABS / 2)
-                .min(self.tabs.len() - MAX_TABS);
+                .saturating_sub(SESSION_MAX_TABS / 2)
+                .min(self.tabs.len() - SESSION_MAX_TABS);
             self.tabs.drain(..keep_from);
-            self.tabs.truncate(MAX_TABS);
+            self.tabs.truncate(SESSION_MAX_TABS);
             self.active_tab = active - keep_from;
         }
         self.panes.truncate(2);
-        self.closed_tabs.truncate(64);
         if let Some((w, h)) = self.window_size {
             self.window_size = Some((w.clamp(320, 16384), h.clamp(240, 16384)));
         }
-        self.theme = self.theme.chars().take(32).collect();
-        for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
-            if let Some(title) = &mut tab.title {
-                *title = title.chars().take(200).collect();
-            }
-        }
+        self.theme = self
+            .theme
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(32)
+            .collect();
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
         for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
             tab.normalize();
+        }
+        for pane in self.panes.iter_mut() {
+            if pane
+                .selected
+                .as_ref()
+                .is_some_and(|p| !session_path_usable(p))
+            {
+                pane.selected = None;
+            }
         }
         if self.closed_tabs.len() > SESSION_CLOSED_CAP {
             let drop = self.closed_tabs.len() - SESSION_CLOSED_CAP;
@@ -1265,10 +1549,20 @@ impl Session {
         self.dual_split_permille = self.dual_split_permille.clamp(250, 750);
     }
 
-    /// Record a closed tab for reopen (Ctrl+Shift+T).
-    pub fn push_closed(&mut self, tab: TabState) {
+    /// Record a closed tab for reopen (Ctrl+Shift+T). Closing
+    /// the same tab state twice in a row records it once, and
+    /// only the closed stack is touched (no whole-session
+    /// renormalization side effects on open tabs).
+    pub fn push_closed(&mut self, mut tab: TabState) {
+        tab.normalize();
+        if self.closed_tabs.last() == Some(&tab) {
+            return;
+        }
         self.closed_tabs.push(tab);
-        self.normalize();
+        if self.closed_tabs.len() > SESSION_CLOSED_CAP {
+            let drop = self.closed_tabs.len() - SESSION_CLOSED_CAP;
+            self.closed_tabs.drain(..drop);
+        }
     }
 
     /// Pop the most recently closed tab, if any.
@@ -1277,21 +1571,31 @@ impl Session {
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# crabby-session v1\n\n[session]\n");
-        out.push_str(&format!("theme = {}\n", quote(&self.theme)));
-        out.push_str(&format!("active_tab = {}\n", self.active_tab));
-        out.push_str(&format!("active_pane = {}\n", self.active_pane));
-        if let Some((w, h)) = self.window_size {
+        // Serialize the normalized form: what lands on disk is
+        // always within caps, pinned-first, cursor-synced, so a
+        // corrupt in-memory state cannot write a session file
+        // that restores differently than it was saved.
+        let mut normalized = self.clone();
+        normalized.normalize();
+        let this = &normalized;
+        let mut out = format!("# crabby-session v{SESSION_FORMAT_VERSION}\n\n[session]\n");
+        out.push_str(&format!("theme = {}\n", quote(&this.theme)));
+        out.push_str(&format!("active_tab = {}\n", this.active_tab));
+        out.push_str(&format!("active_pane = {}\n", this.active_pane));
+        if let Some((w, h)) = this.window_size {
             out.push_str(&format!("window_width = {w}\nwindow_height = {h}\n"));
         }
         out.push_str(&format!(
             "dual_split_permille = {}\n",
-            self.dual_split_permille
+            this.dual_split_permille
         ));
         let write_tab = |out: &mut String, header: &str, tab: &TabState| {
             out.push_str(header);
             out.push_str(&format!("path = {}\n", quote(&tab.path.to_string_lossy())));
             out.push_str(&format!("pinned = {}\n", tab.pinned));
+            if tab.locked {
+                out.push_str("locked = true\n");
+            }
             if let Some(title) = &tab.title {
                 out.push_str(&format!("title = {}\n", quote(title)));
             }
@@ -1302,14 +1606,37 @@ impl Session {
                 .collect();
             out.push_str(&format!("history = {}\n", quote_array(&history)));
             out.push_str(&format!("hist_idx = {}\n", tab.hist_idx));
+            // Per-tab view state only when non-default, so a
+            // plain session stays small and v1 readers see the
+            // same file shape they always did.
+            let view = &tab.view_state;
+            if *view != TabViewState::default() {
+                out.push_str(&format!(
+                    "sort_spec = {}\n",
+                    quote(&view.sort_spec.serialize())
+                ));
+                out.push_str(&format!("group_by = {}\n", quote(view.group_key.as_str())));
+                let collapsed: Vec<String> =
+                    view.collapsed_groups.ids().map(|s| s.to_string()).collect();
+                out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
+                out.push_str(&format!("view = {}\n", quote(view.mode.as_str())));
+                out.push_str(&format!("show_hidden = {}\n", view.show_hidden));
+                out.push_str(&format!("scroll_px = {}\n", view.scroll_px));
+                let selected: Vec<String> = view
+                    .selected
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                out.push_str(&format!("selected = {}\n", quote_array(&selected)));
+            }
         };
-        for tab in &self.tabs {
+        for tab in &this.tabs {
             write_tab(&mut out, "\n[[tab]]\n", tab);
         }
-        for tab in &self.closed_tabs {
+        for tab in &this.closed_tabs {
             write_tab(&mut out, "\n[[closed_tab]]\n", tab);
         }
-        for pane in &self.panes {
+        for pane in &this.panes {
             out.push_str("\n[[pane]]\n");
             out.push_str(&format!("path = {}\n", quote(&pane.path.to_string_lossy())));
             out.push_str(&format!("sort = {}\n", quote(sort_key_str(pane.sort))));
@@ -1334,8 +1661,43 @@ impl Session {
         out
     }
 
-    /// Parse a session; tolerant of malformed entries, indices normalized.
+    /// Format version declared by a session text's header
+    /// (`# crabby-session vN`), if present. Absent means a
+    /// pre-versioning or hand-written file, read as v1 shape.
+    pub fn declared_version(text: &str) -> Option<u32> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for line in text.lines().take(8) {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("# crabby-session v") {
+                return rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok());
+            }
+            if !line.is_empty() && !line.starts_with('#') {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Parse a session; tolerant of malformed entries, indices
+    /// normalized. A truncated tail (crash mid-write is already
+    /// prevented by atomic save, but hand edits and disk damage
+    /// happen) loses only the incomplete section: earlier tabs
+    /// still restore. A newer-than-known format version is read
+    /// best-effort by known keys — unknown sections/keys are
+    /// ignored, never guessed at — and callers can check
+    /// [`Session::declared_version`] to warn. Collection is
+    /// bounded during parse, not only in `normalize`, so a
+    /// hostile file cannot build unbounded vectors first.
     pub fn parse(text: &str) -> Session {
+        // Collect somewhat past the restore caps so normalize
+        // can keep the window around the active tab / most
+        // recent closed tabs instead of blindly the first ones.
+        const PARSE_TAB_CAP: usize = 512;
+        const PARSE_HISTORY_CAP: usize = 512;
         let mut session = Session::default();
         let (mut width, mut height) = (None, None);
         for section in parse_sections(text) {
@@ -1357,24 +1719,78 @@ impl Session {
                     }
                 }
                 "tab" | "closed_tab" => {
+                    let is_closed = section.name == "closed_tab";
+                    if is_closed {
+                        if session.closed_tabs.len() >= PARSE_TAB_CAP {
+                            // Keep the most recent closed tabs.
+                            session.closed_tabs.drain(..PARSE_TAB_CAP / 2);
+                        }
+                    } else if session.tabs.len() >= PARSE_TAB_CAP {
+                        continue;
+                    }
                     if let Some(path) = section.get_string("path") {
                         let path = PathBuf::from(path);
-                        let history: Vec<PathBuf> = section
+                        let mut history: Vec<PathBuf> = section
                             .get_array("history")
                             .map(|items| items.into_iter().map(PathBuf::from).collect())
                             .filter(|h: &Vec<PathBuf>| !h.is_empty())
                             .unwrap_or_else(|| vec![path.clone()]);
+                        let mut hist_idx = section
+                            .get_int("hist_idx")
+                            .map(|v| v.max(0) as usize)
+                            .unwrap_or_else(|| history.len() - 1);
+                        if history.len() > PARSE_HISTORY_CAP {
+                            // Window around the cursor, remapped.
+                            let cursor = hist_idx.min(history.len() - 1);
+                            let keep_from = cursor
+                                .saturating_sub(PARSE_HISTORY_CAP / 2)
+                                .min(history.len() - PARSE_HISTORY_CAP);
+                            history.drain(..keep_from);
+                            history.truncate(PARSE_HISTORY_CAP);
+                            hist_idx = cursor - keep_from;
+                        }
                         let tab = TabState {
-                            hist_idx: section
-                                .get_int("hist_idx")
-                                .map(|v| v.max(0) as usize)
-                                .unwrap_or_else(|| history.len() - 1),
+                            hist_idx,
                             history,
                             path,
                             pinned: section.get_bool("pinned").unwrap_or(false),
+                            locked: section.get_bool("locked").unwrap_or(false),
                             title: section.get_string("title"),
+                            view_state: TabViewState {
+                                sort_spec: section
+                                    .get_string("sort_spec")
+                                    .map(|s| SortSpec::parse(&s))
+                                    .unwrap_or_default(),
+                                group_key: section
+                                    .get_string("group_by")
+                                    .and_then(|s| GroupKey::from_str(&s))
+                                    .unwrap_or(GroupKey::None),
+                                collapsed_groups: section
+                                    .get_array("collapsed")
+                                    .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                                    .unwrap_or_default(),
+                                mode: section
+                                    .get_string("view")
+                                    .and_then(|s| ViewMode::from_str(&s))
+                                    .unwrap_or_default(),
+                                show_hidden: section.get_bool("show_hidden").unwrap_or(false),
+                                scroll_px: section
+                                    .get_int("scroll_px")
+                                    .map(|v| v.clamp(0, 1 << 30) as u32)
+                                    .unwrap_or(0),
+                                selected: section
+                                    .get_array("selected")
+                                    .map(|items| {
+                                        items
+                                            .into_iter()
+                                            .take(SESSION_TAB_SELECTION_CAP * 2)
+                                            .map(PathBuf::from)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            },
                         };
-                        if section.name == "closed_tab" {
+                        if is_closed {
                             session.closed_tabs.push(tab);
                         } else {
                             session.tabs.push(tab);
@@ -1382,6 +1798,9 @@ impl Session {
                     }
                 }
                 "pane" => {
+                    if session.panes.len() >= 8 {
+                        continue;
+                    }
                     if let Some(path) = section.get_string("path") {
                         let sort = section
                             .get_string("sort")
@@ -2355,6 +2774,249 @@ mod tests {
         // Round-trips through the text format.
         let back = Session::parse(&session.serialize());
         assert_eq!(back, session);
+    }
+
+    #[test]
+    fn session_history_model_branch_dedupe_cap_and_steps() {
+        let mut tab = TabState::new(PathBuf::from("/a"));
+        assert!(tab.navigate_to(PathBuf::from("/b")));
+        assert!(tab.navigate_to(PathBuf::from("/c")));
+        // Same-folder navigation is a no-op, not a duplicate.
+        assert!(!tab.navigate_to(PathBuf::from("/c")));
+        assert_eq!(tab.history.len(), 3);
+        assert_eq!(tab.back(), Some(PathBuf::from("/b")));
+        assert!(tab.can_forward());
+        // Navigating after Back truncates the forward branch.
+        assert!(tab.navigate_to(PathBuf::from("/d")));
+        assert_eq!(
+            tab.history,
+            [
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/d")
+            ]
+        );
+        assert!(!tab.can_forward());
+        assert_eq!(tab.forward(), None);
+        assert_eq!(tab.path, PathBuf::from("/d"));
+        // Ends clamp; oversized deltas do not wrap.
+        let mut idx = tab.hist_idx;
+        assert_eq!(
+            history_step(&tab.history, &mut idx, isize::MIN),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(history_step(&tab.history, &mut idx, -1), None);
+        assert_eq!(idx, 0);
+        assert_eq!(
+            history_step(&tab.history, &mut idx, isize::MAX),
+            Some(PathBuf::from("/d"))
+        );
+        // Cap: oldest entries drop, cursor stays on current.
+        let mut tab = TabState::new(PathBuf::from("/0"));
+        for i in 1..(SESSION_HISTORY_CAP + 20) {
+            tab.navigate_to(PathBuf::from(format!("/{i}")));
+        }
+        assert_eq!(tab.history.len(), SESSION_HISTORY_CAP);
+        assert_eq!(tab.hist_idx, SESSION_HISTORY_CAP - 1);
+        assert_eq!(
+            tab.path,
+            PathBuf::from(format!("/{}", SESSION_HISTORY_CAP + 19))
+        );
+        assert_eq!(tab.history[0], PathBuf::from("/20"));
+    }
+
+    #[test]
+    fn session_normalize_remaps_cursor_over_duplicates() {
+        // Duplicate before the cursor: a plain dedup would
+        // leave hist_idx pointing at /c instead of /b.
+        let mut tab = TabState::new(PathBuf::from("/b"));
+        tab.history = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ];
+        tab.hist_idx = 2;
+        tab.normalize();
+        assert_eq!(tab.history.len(), 3);
+        assert_eq!(tab.hist_idx, 1);
+        assert_eq!(tab.path, PathBuf::from("/b"));
+        // Empty/oversized entries drop with the same remap.
+        tab.history = vec![
+            PathBuf::from(""),
+            PathBuf::from("/a"),
+            PathBuf::from("/".to_string() + &"x".repeat(SESSION_PATH_MAX_BYTES)),
+            PathBuf::from("/b"),
+        ];
+        tab.hist_idx = 3;
+        tab.normalize();
+        assert_eq!(tab.history, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(tab.path, PathBuf::from("/b"));
+        // Cap trims a window around an early cursor instead of
+        // discarding the folder the user is actually on.
+        let mut tab = TabState::new(PathBuf::from("/0"));
+        tab.history = (0..200).map(|i| PathBuf::from(format!("/{i}"))).collect();
+        tab.hist_idx = 3;
+        tab.normalize();
+        assert_eq!(tab.history.len(), SESSION_HISTORY_CAP);
+        assert_eq!(tab.path, PathBuf::from("/3"));
+    }
+
+    #[test]
+    fn session_prune_missing_dead_folders() {
+        let alive = |p: &Path| matches!(p.to_str(), Some("/a" | "/c" | "/home"));
+        let mut tab = TabState::new(PathBuf::from("/dead"));
+        tab.history = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/dead"),
+            PathBuf::from("/c"),
+        ];
+        tab.hist_idx = 1;
+        tab.view_state.selected = vec![PathBuf::from("/a"), PathBuf::from("/gone")];
+        tab.prune_missing(alive, Path::new("/home"));
+        // Cursor lands on nearest survivor at-or-before it.
+        assert_eq!(tab.history, [PathBuf::from("/a"), PathBuf::from("/c")]);
+        assert_eq!(tab.path, PathBuf::from("/a"));
+        assert_eq!(tab.view_state.selected, [PathBuf::from("/a")]);
+        // Nothing survives: fallback, single-entry history.
+        let mut tab = TabState::new(PathBuf::from("/dead"));
+        tab.prune_missing(|_| false, Path::new("/home"));
+        assert_eq!(tab.history, [PathBuf::from("/home")]);
+        assert_eq!(tab.path, PathBuf::from("/home"));
+        assert!(!tab.can_back() && !tab.can_forward());
+    }
+
+    #[test]
+    fn session_v2_locked_and_view_state_round_trip() {
+        let mut tab = TabState::new(PathBuf::from("/home/user"));
+        tab.locked = true;
+        tab.pinned = true;
+        tab.view_state = TabViewState {
+            sort_spec: SortSpec::parse("size:desc,name:asc"),
+            group_key: GroupKey::Modified,
+            collapsed_groups: CollapsedGroups::parse("last-year"),
+            mode: ViewMode::Grid,
+            show_hidden: true,
+            scroll_px: 1234,
+            selected: vec![
+                PathBuf::from("/home/user/b.txt"),
+                PathBuf::from("/home/user/a.txt"),
+                PathBuf::from("/home/user/b.txt"),
+            ],
+        };
+        let session = Session {
+            tabs: vec![tab],
+            ..Default::default()
+        };
+        let text = session.serialize();
+        assert!(text.starts_with("# crabby-session v2"), "{text}");
+        assert_eq!(Session::declared_version(&text), Some(2));
+        let back = Session::parse(&text);
+        assert!(back.tabs[0].locked && back.tabs[0].pinned);
+        assert_eq!(back.tabs[0].view_state.scroll_px, 1234);
+        assert_eq!(back.tabs[0].view_state.mode, ViewMode::Grid);
+        // Selection deduped in recorded order.
+        assert_eq!(
+            back.tabs[0].view_state.selected,
+            [
+                PathBuf::from("/home/user/b.txt"),
+                PathBuf::from("/home/user/a.txt")
+            ]
+        );
+        // A v1 reader shape (unknown keys present) and a future
+        // version both parse best-effort by known keys.
+        let future = text.replace("# crabby-session v2", "# crabby-session v99")
+            + "\n[[future_thing]]\npath = \"/nope\"\n";
+        assert_eq!(Session::declared_version(&future), Some(99));
+        let back = Session::parse(&future);
+        assert_eq!(back.tabs.len(), 1);
+        assert_eq!(back.tabs[0].path, PathBuf::from("/home/user"));
+    }
+
+    #[test]
+    fn session_hostile_recovery() {
+        // BOM + CRLF (Notepad save) still restores.
+        let bom = "\u{feff}# crabby-session v1\r\n[[tab]]\r\npath = \"/a\"\r\npinned = true\r\n";
+        let session = Session::parse(bom);
+        assert_eq!(session.tabs.len(), 1);
+        assert!(session.tabs[0].pinned);
+        // Truncated tail loses only the incomplete section.
+        let truncated = "[[tab]]\npath = \"/a\"\n[[tab]]\npath = \"/b\n[[tab]]\npath = \"/c\"\n";
+        let session = Session::parse(truncated);
+        let paths: Vec<_> = session.tabs.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("/a"), PathBuf::from("/c")]);
+        // Unterminated history array falls back to the tab path.
+        let session = Session::parse("[[tab]]\npath = \"/a\"\nhistory = [\"/x\", \"/y\"\n");
+        assert_eq!(session.tabs[0].history, [PathBuf::from("/a")]);
+        // Duplicate keys: last wins (appended correction).
+        let session = Session::parse("[[tab]]\npath = \"/stale\"\npath = \"/fresh\"\n");
+        assert_eq!(session.tabs[0].path, PathBuf::from("/fresh"));
+        // Empty-path and missing-path tabs drop; duplicate tabs
+        // on one folder are legitimate and kept.
+        let session = Session::parse(
+            "[[tab]]\npath = \"\"\n[[tab]]\ntitle = \"no path\"\n\
+             [[tab]]\npath = \"/a\"\n[[tab]]\npath = \"/a\"\n",
+        );
+        assert_eq!(session.tabs.len(), 2);
+        // Scattered pinned tabs stable-partition to the front,
+        // active index remapped to the same tab.
+        let session = Session::parse(
+            "[session]\nactive_tab = 2\n[[tab]]\npath = \"/u1\"\n\
+             [[tab]]\npath = \"/p1\"\npinned = true\n[[tab]]\npath = \"/u2\"\n",
+        );
+        assert_eq!(session.tabs[0].path, PathBuf::from("/p1"));
+        assert_eq!(session.tabs[session.active_tab].path, PathBuf::from("/u2"));
+        // Hostile title: control/bidi chars stripped, capped.
+        let session =
+            Session::parse("[[tab]]\npath = \"/a\"\ntitle = \"evil\\u{202e}name\\nnext\"\n");
+        assert_eq!(session.tabs[0].title.as_deref(), Some("evilnamenext"));
+        // Negative/huge indices and scroll clamp, never wrap.
+        let session = Session::parse(
+            "[session]\nactive_tab = -5\n[[tab]]\npath = \"/a\"\n\
+             hist_idx = 999999999\nscroll_px = -42\n",
+        );
+        assert_eq!(session.active_tab, 0);
+        assert_eq!(session.tabs[0].hist_idx, 0);
+        assert_eq!(session.tabs[0].view_state.scroll_px, 0);
+        // Thousands of tabs/history entries: bounded restore,
+        // active tab preserved.
+        let mut text = String::from("[session]\nactive_tab = 400\n");
+        for i in 0..600 {
+            text.push_str(&format!("[[tab]]\npath = \"/t{i}\"\n"));
+        }
+        let session = Session::parse(&text);
+        assert_eq!(session.tabs.len(), SESSION_MAX_TABS);
+        assert_eq!(
+            session.tabs[session.active_tab].path,
+            PathBuf::from("/t400")
+        );
+        let history: Vec<String> = (0..2000).map(|i| format!("\"/h{i}\"")).collect();
+        let text = format!(
+            "[[tab]]\npath = \"/h10\"\nhistory = [{}]\nhist_idx = 10\n",
+            history.join(", ")
+        );
+        let session = Session::parse(&text);
+        assert_eq!(session.tabs[0].history.len(), SESSION_HISTORY_CAP);
+        assert_eq!(session.tabs[0].path, PathBuf::from("/h10"));
+    }
+
+    #[test]
+    fn session_closed_stack_dedupe_and_non_utf8() {
+        let mut session = Session::default();
+        let tab = TabState::new(PathBuf::from("/a"));
+        session.push_closed(tab.clone());
+        session.push_closed(tab);
+        assert_eq!(session.closed_tabs.len(), 1);
+        session.push_closed(TabState::new(PathBuf::from("/b")));
+        assert_eq!(session.pop_closed().unwrap().path, PathBuf::from("/b"));
+        // Non-UTF8 session file: load errors (caller defaults)
+        // and the original is preserved as .corrupt-backup.
+        let dir = TempDir::new("session-nonutf8");
+        let file = dir.path().join("session.toml");
+        fs::write(&file, [0xff, 0xfe, 0x00, 0x61]).unwrap();
+        assert!(Session::load(&file).is_err());
+        assert!(dir.path().join("session.toml.corrupt-backup").exists());
+        assert!(file.exists());
     }
 
     #[test]

@@ -142,9 +142,7 @@ impl AgentApi {
             raw.chars()
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                    {
+                    if crate::tray::is_format_spoof(c) {
                         ' '
                     } else {
                         c
@@ -189,11 +187,11 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: self.state.brightness,
-            volume: self.state.volume,
+            brightness: self.state.slider(Slider::Brightness),
+            volume: self.state.slider(Slider::Volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
-            battery_percent: self.state.battery.as_ref().map(|b| b.percent),
+            battery_percent: self.state.battery.as_ref().map(|b| b.percent.min(100)),
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
@@ -804,6 +802,7 @@ mod proof5_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod proof7_tests {
     use super::*;
     use crate::tray::demo_registry;
@@ -855,5 +854,55 @@ mod proof7_tests {
         assert!(a.schedule_status(1440).is_err());
         assert!(a.schedule_status(u32::MAX).is_err());
         assert!(a.schedule_status(0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_snapshot_and_audit_coherence() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        state.volume = 200;
+        state.battery = Some(crate::model::Battery {
+            percent: 200,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "x".into(),
+        });
+        let mut a = AgentApi::new(
+            state,
+            TrayRegistry::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let snap = a.get_state().unwrap();
+        assert_eq!(
+            (snap.brightness, snap.volume, snap.battery_percent),
+            (100, 100, Some(100))
+        );
+        // Audit text strips the full invisible-format set, not
+        // only bidi controls.
+        assert!(a
+            .set_tray_pinned(
+                0,
+                "org\u{200b}.example\u{fe0f}.App",
+                "/StatusNotifierItem",
+                true
+            )
+            .is_err());
+        assert!(
+            !a.audit()[0]
+                .detail
+                .chars()
+                .any(|c| matches!(c, '\u{200b}' | '\u{fe0f}')),
+            "{:?}",
+            a.audit()[0].detail
+        );
     }
 }

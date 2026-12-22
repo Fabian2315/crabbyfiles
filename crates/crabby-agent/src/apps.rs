@@ -2609,12 +2609,12 @@ fn programmer_operand(args: &Json, key: &str) -> Result<Option<u64>, BusError> {
         Some(Json::Str(s)) => {
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid(format!(
-                    "{key} string must be decimal digits only (0..=18446754073709551615)"
+                    "{key} string must be decimal digits only (0..=18446744073709551615)"
                 )));
             }
             s.parse::<u64>().map(Some).map_err(|_| {
                 invalid(format!(
-                    "{key} string exceeds the u64 range (max 18446754073709551615)"
+                    "{key} string exceeds the u64 range (max 18446744073709551615)"
                 ))
             })
         }
@@ -6855,7 +6855,7 @@ mod calculator_tests {
     fn programmer_64bit_value_is_exact_decimal_string() {
         let mut reg = registry();
         // NOT 0 in 64 bits is u64::MAX; as an f64 JSON number
-        // it would round-trip as 18446754073709552000.
+        // it would round-trip as 18446744073709551616.
         let out = programmer(
             &mut reg,
             vec![
@@ -6867,14 +6867,14 @@ mod calculator_tests {
         .unwrap();
         assert_eq!(
             out.get("value").and_then(Json::as_str),
-            Some("18446754073709551615")
+            Some("18446744073709551615")
         );
         // Full-range string operands: (2^64 - 2) | 1 = u64::MAX.
         let out = programmer(
             &mut reg,
             vec![
                 ("op", Json::s("OR")),
-                ("a", Json::s("18446754073709551614")),
+                ("a", Json::s("18446744073709551614")),
                 ("b", Json::Num(1.0)),
                 ("bits", Json::Num(64.0)),
             ],
@@ -6882,7 +6882,7 @@ mod calculator_tests {
         .unwrap();
         assert_eq!(
             out.get("value").and_then(Json::as_str),
-            Some("18446754073709551615")
+            Some("18446744073709551615")
         );
         // 2^53 + 1 has no exact f64; as a string it round-trips.
         let out = programmer(
@@ -6936,7 +6936,7 @@ mod calculator_tests {
         for b in [
             Json::s("x"),
             Json::s("-1"),
-            Json::s("18446754073709551616"), // u64::MAX + 1
+            Json::s("18446744073709551616"), // u64::MAX + 1
             Json::Num(-1.0),
             Json::Num(1.5),
             Json::Num(9_007_199_254_740_994.0),
