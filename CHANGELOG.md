@@ -7,6 +7,10 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: German translation review
+- Improve German wording, grammar, and terminology across the file manager
+  and its dialogs (#856).
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
