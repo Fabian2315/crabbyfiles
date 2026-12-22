@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder compare/sync normalization collisions (2026-12-22)
+- **Compare/sync now flags NFC-vs-NFD name collisions**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented gap left by the name-audit normalization bundle:
+  folder-compare's equivalence key was Windows-only, so a
+  normalization twin across the trees planned copy-then-delete
+  in mirror mode, which destroys the surviving file on
+  APFS/HFS+. Core `folder_compare` checks Windows case
+  equivalence and canonical/normalization equivalence
+  separately (they are not transitive together, so the keys are
+  never merged): typed `name_collisions` groups with
+  `normalization_collisions` alongside the existing
+  `case_collisions` view, sync planning conflicts colliding
+  paths in all five modes with rule-naming reasons, rename
+  candidates flag `normalization_only`, and the Explorer
+  compare dialog (7-locale status suffix) plus agent
+  `files.compare_folders` count surface it. Honest limits: VM
+  tests only, no real APFS/NTFS proof; neither key is the real
+  NTFS upcase / APFS fold table.
+
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
   BLAKE2s-256** (AI-assisted, Roshan-directed; chief lane 1),

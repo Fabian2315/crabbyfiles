@@ -121,6 +121,20 @@ app, the testing still owed before the app can be called done.
       long-s/Kelvin folds, sharp-s non-merge, suggestion and
       fix-row avoidance, both-equivalence dedupe).
 
+## Files folder-compare normalization collisions owed (2026-12-22 09:41 EST, chief/0941-lane1)
+- [ ] Real-host proof: NFC-left vs NFD-right compare + mirror
+      sync refusal on a real APFS volume (pair cannot coexist
+      in one folder there, so verify cross-tree conflict and
+      that neither file is copied over or deleted), NTFS
+      (pair coexists; compare must flag it as a portability
+      collision without claiming NTFS merges it), and the
+      Explorer compare dialog status/report on Windows/macOS.
+      Offline chief0941 tests cover the model on Linux
+      (within/cross/nested collisions, non-transitive triple,
+      trailing-dot case-only, compatibility neither, combining
+      order, Hangul jamo, identical-spellings non-blocking,
+      apply safety, 40-iteration seeded naive-model groups).
+
 ## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
 - [ ] Real-host proof: rename detection and unreadable-folder
       partial-scan refusal on Windows/macOS (case-insensitive

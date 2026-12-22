@@ -113,10 +113,33 @@ nothing here claims real-Windows/Mac proof.
   VM tests only.
 - Still open: neither key is the real NTFS upcase / APFS fold
   table (ligature over-fold documented in `namecheck`);
-  folder-compare's relative-path equivalence key is still
-  Windows-only, so compare/sync does not yet flag a pair
-  differing only by normalization; non-UTF-8 names are still
-  lossy in the tree walk. No real APFS/NTFS proof yet.
+  non-UTF-8 names are still lossy in the tree walk. No real
+  APFS/NTFS proof yet. (Folder-compare/sync normalization
+  flagging closed below.)
+
+## Files/Folder compare normalization collisions (2026-12-22, chief lane 1)
+
+- Closed: folder-compare's relative-path equivalence key was
+  Windows-only, so an NFC name on one side and its NFD twin on
+  the other read as only-left + only-right and a mirror sync
+  planned copy-then-delete — on APFS/HFS+ that destroys the
+  surviving file. Core `folder_compare` now checks both
+  equivalences separately (never merged: they are not
+  transitive together): typed `name_collisions` groups
+  (case / normalization, left / right / both, nested parents
+  included) with `case_collisions` kept as the case view and
+  `normalization_collisions` added; sync planning conflicts
+  every colliding non-identical path in all five modes with a
+  reason naming the rule(s) hit, recomputed from the entries;
+  rename candidates flag `normalization_only`; the Explorer
+  compare dialog status/report and agent `files.compare_folders`
+  (`normalization_collisions` count, no catalog change) surface
+  it, status suffix in 7 locales. VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table; identical-spelling pairs already on both sides are
+  reported but not blocked (nothing to copy or delete);
+  non-UTF-8 names are skipped as partial scans, not compared;
+  no real APFS/NTFS/Windows proof yet.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 

@@ -444,6 +444,17 @@ impl App {
                                     )],
                                 ));
                             }
+                            if !report.normalization_collisions.is_empty() {
+                                status.push_str(&i18n::tf(
+                                    "cmp.normalization_suffix",
+                                    &[(
+                                        "count",
+                                        &i18n::fmt_int(
+                                            report.normalization_collisions.len() as i64,
+                                        ),
+                                    )],
+                                ));
+                            }
                             if report.total_failures > 0 {
                                 status.push_str(&i18n::tf(
                                     "cmp.failures_suffix",
@@ -535,8 +546,13 @@ impl App {
                     entry.reason
                 ));
             }
-            for (side, paths) in &report.case_collisions {
-                out.push_str(&format!("case-collision\t{side}\t{}\n", paths.join(", ")));
+            for group in &report.name_collisions {
+                out.push_str(&format!(
+                    "{}-collision\t{}\t{}\n",
+                    group.kind.label(),
+                    group.side,
+                    group.paths.join(", ")
+                ));
             }
             for failure in &report.failures {
                 out.push_str(&format!(

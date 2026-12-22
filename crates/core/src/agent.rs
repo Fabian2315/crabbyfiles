@@ -1043,6 +1043,7 @@ pub enum AgentResponse {
         failures: usize,
         truncated: bool,
         case_collisions: usize,
+        normalization_collisions: usize,
     },
     /// Outcome of `SyncPlan` (read-only dry run).
     SyncPlan {
@@ -3286,6 +3287,7 @@ impl Agent {
             failures: report.total_failures as usize,
             truncated: report.truncated || report.cancelled,
             case_collisions: report.case_collisions.len(),
+            normalization_collisions: report.normalization_collisions.len(),
         })
     }
 

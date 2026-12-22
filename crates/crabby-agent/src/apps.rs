@@ -1974,6 +1974,7 @@ fn response_json(r: &AgentResponse) -> Json {
             failures,
             truncated,
             case_collisions,
+            normalization_collisions,
         } => Json::obj(vec![
             ("left", Json::s(left.to_string_lossy())),
             ("right", Json::s(right.to_string_lossy())),
@@ -1990,6 +1991,10 @@ fn response_json(r: &AgentResponse) -> Json {
             ("failures", Json::Num(*failures as f64)),
             ("truncated", Json::Bool(*truncated)),
             ("case_collisions", Json::Num(*case_collisions as f64)),
+            (
+                "normalization_collisions",
+                Json::Num(*normalization_collisions as f64),
+            ),
             (
                 "entries",
                 Json::Arr(
