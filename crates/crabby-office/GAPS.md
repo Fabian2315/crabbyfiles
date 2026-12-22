@@ -1132,3 +1132,25 @@ not callables, optional-parameter ODS spelling and
 Excel/LibreOffice recalculation of all spellings/edge
 semantics unverified (testing backlog), no GUI
 function-picker entry.
+Complex-number family closed (chief lane 4, 2026-12-22):
+Sheets `COMPLEX` and all 25 `IM*` functions
+(`IMABS`/`IMAGINARY`/`IMARGUMENT`/`IMCONJUGATE`/`IMCOS`/
+`IMCOSH`/`IMCOT`/`IMCSC`/`IMCSCH`/`IMDIV`/`IMEXP`/`IMLN`/
+`IMLOG10`/`IMLOG2`/`IMPOWER`/`IMPRODUCT`/`IMREAL`/`IMSEC`/
+`IMSECH`/`IMSIN`/`IMSINH`/`IMSQRT`/`IMSUB`/`IMSUM`/`IMTAN`)
+as real evaluated functions (previously entirely absent,
+so engineering workbooks imported them as dead names).
+Excel `a+bi`/`a+bj` text parse/format in
+`src/complex_funcs.rs` (pure-real/pure-imaginary spellings,
+scientific coefficients, suffix preserved, mixed suffixes
+`#VALUE!`), principal-branch roots/logs/powers, poles and
+overflow `#NUM!`, `IMARGUMENT(0)` `#DIV/0!`, logicals
+refused, elementwise array broadcast/spill. Pre-2007
+built-in names, so bare spelling in both .xlsx and .ods,
+round-tripped on import/export. Still open: lowercase
+`i`/`j` suffixes only, interior spaces refused,
+coefficients print at 15 significant digits (last-bit
+round-trip loss), `IMABS` via `hypot` can return finite
+where Excel might overflow at ~1e308 components,
+Excel/LibreOffice recalculation unverified (testing
+backlog), no GUI function-picker entry.

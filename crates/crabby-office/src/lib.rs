@@ -43,6 +43,7 @@ pub mod bibliography;
 pub mod cf_manager;
 pub mod chart;
 pub mod compare;
+pub mod complex_funcs;
 pub mod consolidation;
 pub mod cross_refs;
 pub mod custom_shows;

@@ -651,6 +651,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   than reinterpreted as JIS X 0212, no real-provider
   Japanese mailbox corpus proof yet, Mail real-Windows
   launch retest still owed.
+### Office: Sheets COMPLEX/IM* complex-number family (2026-12-22)
+- **Excel's complex-number functions are real evaluated
+  functions** (AI-assisted, Roshan-directed; chief lane 4),
+  previously absent entirely. `COMPLEX` plus all 25 `IM*`
+  functions (`IMABS`, `IMAGINARY`, `IMARGUMENT`,
+  `IMCONJUGATE`, `IMCOS`/`IMCOSH`/`IMCOT`/`IMCSC`/`IMCSCH`,
+  `IMDIV`, `IMEXP`, `IMLN`/`IMLOG10`/`IMLOG2`, `IMPOWER`,
+  `IMPRODUCT`, `IMREAL`, `IMSEC`/`IMSECH`, `IMSIN`/`IMSINH`,
+  `IMSQRT`, `IMSUB`, `IMSUM`, `IMTAN`) over Excel `a+bi` /
+  `a+bj` text (`crates/crabby-office/src/complex_funcs.rs`,
+  no new deps): suffix preserved, mixed suffixes `#VALUE!`,
+  principal-branch roots/logs/powers, poles and overflow
+  `#NUM!`, `IMARGUMENT(0)` `#DIV/0!`, logical arguments
+  refused, elementwise array broadcast/spill, bare pre-2007
+  spelling in .xlsx and .ods round-tripping on import.
+  Honest limits: lowercase `i`/`j` only, coefficients print
+  at 15 significant digits, Excel/LibreOffice recalculation
+  unverified (testing backlog), no GUI function-picker
+  entry yet.
 ### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
 - **Excel's regex functions are real evaluated functions**
   (AI-assisted, Roshan-directed; chief lane 4), previously

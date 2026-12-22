@@ -7177,6 +7177,15 @@ mod tests {
                 .as_deref(),
             Some("LAMBDA([x],ISOMITTED(x))()")
         );
+        // Complex family imports bare from both formats.
+        assert_eq!(
+            normalize_xlsx_formula("IMABS(COMPLEX(3,4))").as_deref(),
+            Some("IMABS(COMPLEX(3,4))")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=IMSUM([.A1];\"1+i\")").as_deref(),
+            Some("IMSUM(A1,\"1+i\")")
+        );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),

@@ -865,6 +865,12 @@ app, the testing still owed before the app can be called done.
       edge semantics (omitted-initial REDUCE/SCAN seeding,
       unused error LET bindings, MAP shape mismatch,
       recursive-LAMBDA limits) against real Excel
+- [ ] COMPLEX/IM* complex-number family (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the bare
+      .xlsx/.ods spellings and edge semantics (mixed i/j
+      suffix refusal, IMARGUMENT(0) #DIV/0!, pole/overflow
+      #NUM!, 15-digit coefficient printing, IMABS near
+      1e308) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 

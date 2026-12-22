@@ -38,6 +38,18 @@ nothing here claims real-Windows/Mac proof.
   eta function names are not callables, Excel/LibreOffice
   recalculation unverified, no GUI function-picker entry,
   no real-hardware proof.
+## Office/Sheets complex-number functions (2026-12-22, chief lane 4)
+- Closed: `COMPLEX` and all 25 `IM*` functions were absent
+  (no evaluation; engineering formulas imported as dead
+  names). Now real evaluated functions (`complex_funcs.rs`):
+  Excel `a+bi`/`a+bj` text arithmetic, suffix preservation
+  and mixed-suffix refusal, principal-branch roots/logs/
+  powers, pole/overflow `#NUM!`, elementwise broadcast,
+  bare .xlsx/.ods spelling round-trip. VM tests only.
+- Still open: lowercase suffixes only, 15-significant-digit
+  coefficient printing, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
 
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 
