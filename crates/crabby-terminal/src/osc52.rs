@@ -45,13 +45,17 @@ pub enum Selection {
 }
 
 impl Selection {
+    /// The `Pc` code; `'\0'` for a forged numbered
+    /// buffer past 7 (proof 16 supplement: clamping to
+    /// '7' aliased distinct buffers onto buffer 7).
     pub fn code(self) -> char {
         match self {
             Selection::Clipboard => 'c',
             Selection::Primary => 'p',
             Selection::Secondary => 's',
             Selection::CutBuffer => 'q',
-            Selection::Numbered(n) => (b'0' + n.min(7)) as char,
+            Selection::Numbered(n) if n <= 7 => (b'0' + n) as char,
+            Selection::Numbered(_) => '\0',
         }
     }
     fn parse(c: char) -> Option<Selection> {
@@ -222,10 +226,13 @@ pub fn encode_base64(data: &[u8]) -> String {
 /// is truncated on a char boundary to the hard cap rather than
 /// streaming an unbounded reply into the pane.
 pub fn build_query_response(selection: Selection, text: &str) -> String {
-    // Numbered cut buffers are 0..=7 (proof15): refuse
-    // (empty reply) instead of silently answering for
-    // buffer 7, which `Selection::code`'s clamp did.
-    if matches!(selection, Selection::Numbered(n) if n > 7) {
+    // Numbered cut buffers are 0..=7: refuse (empty
+    // reply) instead of silently answering for buffer 7.
+    let code = selection.code();
+    if code == '\0' || text.len() > HARD_MAX_DECODED_BYTES {
+        // Oversized clipboard text refuses whole rather
+        // than truncating into a reply claiming to be
+        // the whole clipboard.
         return String::new();
     }
     let mut end = text.len().min(HARD_MAX_DECODED_BYTES);
@@ -234,7 +241,7 @@ pub fn build_query_response(selection: Selection, text: &str) -> String {
     }
     format!(
         "\u{1b}]52;{};{}\u{1b}\\",
-        selection.code(),
+        code,
         encode_base64(&text.as_bytes()[..end])
     )
 }
@@ -611,10 +618,11 @@ mod tests {
     fn query_response_is_well_formed_and_bounded() {
         let resp = build_query_response(Selection::Clipboard, "hi");
         assert_eq!(resp, "\u{1b}]52;c;aGk=\u{1b}\\");
+        // Oversized clipboard refuses whole instead of a
+        // truncated reply claiming completeness (proof16
+        // supplement).
         let big = "é".repeat(HARD_MAX_DECODED_BYTES);
-        let resp = build_query_response(Selection::Primary, &big);
-        assert!(resp.len() < HARD_MAX_DECODED_BYTES * 2);
-        assert!(resp.starts_with("\u{1b}]52;p;"));
+        assert_eq!(build_query_response(Selection::Primary, &big), "");
     }
 
     #[test]

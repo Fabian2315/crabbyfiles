@@ -602,11 +602,22 @@ pub fn link_at(links: &[Link], col: usize) -> Option<&Link> {
 // OSC 8 explicit hyperlinks: ESC ] 8 ; params ; URI ST … ESC ] 8 ; ; ST
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Osc8 {
     pub params: String,
     /// Empty URI closes the current hyperlink.
     pub uri: String,
+}
+
+// Debug carries lengths only: URIs can embed credentials
+// (proof16 supplement).
+impl std::fmt::Debug for Osc8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc8")
+            .field("params_len", &self.params.len())
+            .field("uri_len", &self.uri.len())
+            .finish()
+    }
 }
 
 impl Osc8 {

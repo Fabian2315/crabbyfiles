@@ -864,7 +864,9 @@ mod tests {
         let mut profile = EnvSet::new();
         profile.set("V0", "changed").unwrap();
         profile.set("NEW", "1").unwrap();
-        let _ = base.overlay(&profile, false);
+        let report = base.overlay(&profile, false);
+        assert_eq!(report.dropped, vec!["NEW".to_string()]);
+        assert!(report.changed.is_empty());
         assert_eq!(base.get("V0"), Some("x"), "half-applied overlay");
         assert_eq!(base.get("NEW"), None);
         // At the unset-record cap, removing A locally while
@@ -877,7 +879,8 @@ mod tests {
         }
         let mut profile = EnvSet::new();
         profile.unset("A").unwrap();
-        let _ = base.overlay(&profile, false);
+        let report = base.overlay(&profile, false);
+        assert_eq!(report.dropped, vec!["A".to_string()]);
         assert_eq!(base.get("A"), Some("1"), "unrecorded removal applied");
     }
 
@@ -1017,8 +1020,7 @@ mod tests {
         let (_, errors) = TriggerSet::from_text("x | ERROR | bell | color=\u{1b}[31mevil\n");
         assert_eq!(errors.len(), 1);
         assert!(!errors[0].1.contains('\u{1b}'), "{:?}", errors[0]);
-        let (_, errors) =
-            TriggerSet::from_text("x | ERROR | bell | \u{1b}[31m=1 | \u{1b}[31m=2\n");
+        let (_, errors) = TriggerSet::from_text("x | ERROR | bell | \u{1b}[31m=1 | \u{1b}[31m=2\n");
         assert!(!errors[0].1.contains('\u{1b}'), "{:?}", errors[0]);
         // Quadratic duplicate-option scan over many options
         // in one line: cap fields per line.
@@ -1036,8 +1038,8 @@ mod tests {
     #[test]
     fn proof16_mux_session_and_shallow_forged_bounds() {
         use crate::mux_layout::{
-            kill_pane, relayout, resize_pane, rotate_panes, split_pane, swap_panes, Dir,
-            FocusDir, Node, Rect, Session, Window, MAX_PANES, MAX_WINDOWS,
+            kill_pane, relayout, resize_pane, rotate_panes, split_pane, swap_panes, Dir, FocusDir,
+            Node, Rect, Session, Window, MAX_PANES, MAX_WINDOWS,
         };
         let rect = Rect::new(80, 24, 0, 0);
         // Zero area accepted as window geometry.
@@ -1145,10 +1147,10 @@ mod tests {
         // Numbered(8..=255) clamped to '7': distinct cut
         // buffers aliased onto buffer 7 for any host
         // dispatching/logging via code().
-        assert_eq!(format!("{:?}", Selection::Numbered(7).code()), "Some('7')");
-        assert_eq!(format!("{:?}", Selection::Numbered(8).code()), "None");
-        assert_eq!(format!("{:?}", Selection::Numbered(255).code()), "None");
-        assert_eq!(format!("{:?}", Selection::Clipboard.code()), "Some('c')");
+        assert_eq!(Selection::Numbered(7).code(), '7');
+        assert_eq!(Selection::Numbered(8).code(), '\0');
+        assert_eq!(Selection::Numbered(255).code(), '\0');
+        assert_eq!(Selection::Clipboard.code(), 'c');
     }
 
     #[test]
@@ -1156,7 +1158,7 @@ mod tests {
         use crate::graphics::{kitty_response, parse_kitty};
         // Forged quiet > 2 fell through to "reply always"
         // (fail-open) and echoed a forged image id.
-        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAA").unwrap();
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAAAA==").unwrap();
         assert!(kitty_response(&cmd, Ok(())).is_some());
         cmd.quiet = 3;
         cmd.image_id = Some(u32::MAX);
@@ -1170,7 +1172,7 @@ mod tests {
         // sanitize stripped the hidden char: the cleaned
         // secret was displayed. Credential shapes with no
         // marker word were echoed too.
-        let secret = "hunter2secret";
+        let secret = "hunter2value";
         let records: Vec<CommandRecord> = [
             format!("export pass\u{200b}word={secret}"),
             format!("sshpass -p {secret} ssh host"),
@@ -1244,8 +1246,16 @@ mod tests {
         // trusted sorted input; step clamped a stale
         // current into wrong navigation.
         let matches = [
-            SearchMatch { line: 0, col: 0, len: usize::MAX },
-            SearchMatch { line: 0, col: 10, len: 2 },
+            SearchMatch {
+                line: 0,
+                col: 0,
+                len: usize::MAX,
+            },
+            SearchMatch {
+                line: 0,
+                col: 10,
+                len: 2,
+            },
         ];
         let spans = highlight_spans(&matches, None);
         assert!(
@@ -1253,14 +1263,32 @@ mod tests {
             "unbounded span: {spans:?}"
         );
         let unsorted = [
-            HighlightSpan { line: 2, start: 0, end: 1, current: false },
-            HighlightSpan { line: 0, start: 0, end: 1, current: false },
+            HighlightSpan {
+                line: 2,
+                start: 0,
+                end: 1,
+                current: false,
+            },
+            HighlightSpan {
+                line: 0,
+                start: 0,
+                end: 1,
+                current: false,
+            },
         ];
         assert_eq!(spans_on_line(&unsorted, 0).len(), 1);
         assert_eq!(spans_on_line(&unsorted, 0)[0].line, 0);
         let m = [
-            SearchMatch { line: 0, col: 0, len: 1 },
-            SearchMatch { line: 1, col: 0, len: 1 },
+            SearchMatch {
+                line: 0,
+                col: 0,
+                len: 1,
+            },
+            SearchMatch {
+                line: 1,
+                col: 0,
+                len: 1,
+            },
         ];
         assert_eq!(step(&m, Some(99), true), None);
         assert_eq!(step(&m, Some(0), true), Some(1));
@@ -1293,7 +1321,7 @@ mod tests {
             source: "test",
         };
         assert!(!format!("{profile:?}").contains(secret));
-        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAA").unwrap();
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAAAA==").unwrap();
         cmd.payload_b64 = secret.to_string();
         assert!(!format!("{cmd:?}").contains(secret));
         let link = Osc8 {
@@ -1329,5 +1357,4 @@ mod tests {
         assert_eq!(parse_forward(ForwardKind::Local, &huge), None);
         assert!(parse_forward(ForwardKind::Local, "8080 localhost:80").is_some());
     }
-
 }

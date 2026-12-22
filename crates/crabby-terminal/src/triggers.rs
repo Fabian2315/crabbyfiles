@@ -214,8 +214,10 @@ impl TriggerRule {
 
     pub fn with_color(mut self, color: &str) -> Result<Self, String> {
         if !HIGHLIGHT_COLORS.contains(&color) {
+            // Never echo the colour: it is hostile text
+            // headed for logs/status (proof16 supplement).
             return Err(format!(
-                "unknown highlight colour '{color}' (one of {})",
+                "unknown highlight colour (one of {})",
                 HIGHLIGHT_COLORS.join(", ")
             ));
         }
@@ -476,28 +478,55 @@ impl TriggerSet {
             errors.push((0, "trigger file too large".to_string()));
             return (set, errors);
         }
+        // Errors bounded during the scan (proof16 supp.):
+        // a hostile file minted one error string per line.
+        const MAX_ERRORS: usize = 256;
+        let mut dropped_errors = 0usize;
+        let mut push_error = |errors: &mut Vec<(usize, String)>, line_no: usize, e: String| {
+            if errors.len() < MAX_ERRORS {
+                errors.push((line_no, e));
+            } else {
+                dropped_errors += 1;
+            }
+        };
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // A rule line is name+pattern+actions+options,
+            // all capped; a longer line is refused before
+            // splitting allocates per field.
+            if line.len() > 4096 {
+                push_error(&mut errors, line_no, "trigger line too long".to_string());
+                continue;
+            }
             match parse_rule_line(line) {
                 Ok(rule) => {
                     if let Err(e) = set.add(rule) {
-                        errors.push((line_no, e));
+                        push_error(&mut errors, line_no, e);
                     }
                 }
-                Err(e) => errors.push((line_no, e)),
+                Err(e) => push_error(&mut errors, line_no, e),
             }
+        }
+        if dropped_errors > 0 {
+            errors.push((0, "further trigger errors omitted".to_string()));
         }
         (set, errors)
     }
 
     pub fn summary(&self) -> String {
         let enabled = self.rules.iter().filter(|r| r.enabled).count();
-        let fired: u64 = self.rules.iter().map(|r| r.fired_count).sum();
-        let suppressed: u64 = self.rules.iter().map(|r| r.suppressed_count).sum();
+        let fired: u64 = self
+            .rules
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.fired_count));
+        let suppressed: u64 = self
+            .rules
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.suppressed_count));
         format!(
             "{} trigger(s), {enabled} enabled, {fired} firing(s), {suppressed} suppressed",
             self.rules.len()
@@ -529,6 +558,11 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
     if parts.len() < 3 {
         return Err("expected 'name | pattern | actions'".to_string());
     }
+    // Field cap before the duplicate-option scan, which
+    // was quadratic in options per line (proof16 supp.).
+    if parts.len() > 16 {
+        return Err("too many trigger fields".to_string());
+    }
     let mut insensitive = false;
     // Options may appear in any trailing field; scan first so
     // the pattern compiles with the right case sensitivity.
@@ -542,7 +576,8 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
         // `enabled=0 | enabled=1` must not silently re-enable
         // a rule a reviewer read as disabled (proof round 9).
         if options.iter().any(|(seen, _)| seen == k.trim()) {
-            return Err(format!("duplicate trigger option '{}'", k.trim()));
+            // Never echo the key: hostile text.
+            return Err("duplicate trigger option".to_string());
         }
         if k.trim() == "insensitive" {
             insensitive = match v.trim() {

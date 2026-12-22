@@ -77,6 +77,12 @@ pub fn records_from_blocks(blocks: &[CommandBlock]) -> Vec<CommandRecord> {
 /// Examined input is bounded: a long hidden prefix is not
 /// scanned whole to find visible text past the cap.
 pub fn sanitize_command(command: &str) -> String {
+    // Secret-bearing commands redact wholesale: this is
+    // the "safe display" helper, so it must not clean a
+    // secret into readable form (proof 16 supplement).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return "<redacted>".to_string();
+    }
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut pending_space = false;
@@ -111,6 +117,13 @@ pub fn sanitize_command(command: &str) -> String {
 /// wrapper flags, and overlong names identically instead
 /// of diverging (proof14 late audit).
 pub fn program_of(command: &str) -> Option<String> {
+    // Same privacy rule as command_analytics::program_name
+    // (proof 16 supplement: this path bypassed the
+    // secret-marker check and counted secret-bearing
+    // programs by name).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return None;
+    }
     crate::command_analytics::extract_program(command)
 }
 
