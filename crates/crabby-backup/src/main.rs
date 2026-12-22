@@ -12294,6 +12294,38 @@ fn main() {
         return;
     }
 
+    if let Some(pattern) = &args.catalog_search_all {
+        let Some(jobs_path) = args
+            .jobs
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(default_jobs_path)
+        else {
+            eprintln!("crabby-backup: no jobs file known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(&jobs_path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let limit = usize::try_from(args.catalog_limit.unwrap_or(100)).unwrap_or(usize::MAX);
+        match search_across_jobs(&jobs, pattern, limit) {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(dir) = &args.catalog_search {
         let dir = std::path::Path::new(dir);
         let mut book = match load_catalog_search(dir) {

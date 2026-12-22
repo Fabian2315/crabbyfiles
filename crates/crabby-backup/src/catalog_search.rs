@@ -6,7 +6,10 @@
 //! query's match count, snapshot and state from the job's real snapshot
 //! manifests. Refresh reads manifests only: no file bytes are read,
 //! nothing is restored, and a malformed manifest refuses the whole
-//! refresh rather than silently undercounting.
+//! refresh rather than silently undercounting. `search_across_jobs`
+//! completes the cross-job half: one pattern over every job's
+//! manifests, distinct (job, path, kind) matches with newest
+//! snapshot and deleted-since marking, exact totals, bounded hits.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -433,37 +436,7 @@ impl CatalogSearchBook {
     /// Symlinked snapshot entries are skipped, matching
     /// `list_snapshots` (a symlinked snapshot is never trusted).
     pub fn refresh_from_job_dir(&mut self, job_dir: &Path) -> Result<Vec<String>, String> {
-        let snapshots = job_dir.join("snapshots");
-        let entries = fs::read_dir(&snapshots).map_err(|e| {
-            format!(
-                "cannot refresh catalog search: no readable snapshots directory {}: {e}",
-                snapshots.display()
-            )
-        })?;
-        let mut manifests = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot list snapshots: {e}"))?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            let dir = entry.path();
-            match fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-                _ => continue,
-            }
-            let text = crate::read_manifest_text(&dir).map_err(|e| {
-                format!(
-                    "cannot refresh catalog search: snapshot {}: {e}",
-                    dir.display()
-                )
-            })?;
-            manifests.push(crate::SnapshotManifest::from_text(&text).map_err(|e| {
-                format!(
-                    "cannot refresh catalog search: snapshot {}: {e}",
-                    dir.display()
-                )
-            })?);
-        }
+        let manifests = load_job_manifests(job_dir)?;
         if manifests.is_empty() {
             return Err(format!(
                 "cannot refresh catalog search: {} holds no snapshots yet",
@@ -563,6 +536,275 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Strictly load every snapshot manifest under
+/// `<job_dir>/snapshots/`, sorted by (created, id). A missing
+/// snapshots directory is an empty vec (job never ran); a real
+/// snapshot directory whose manifest is missing/malformed
+/// refuses, so partial catalogs never present as exact counts.
+/// Symlinked and dot-prefixed entries are skipped, matching
+/// `list_snapshots` (a symlinked snapshot is never trusted).
+pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>, String> {
+    let snapshots = job_dir.join("snapshots");
+    let entries = match fs::read_dir(&snapshots) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot search catalog: no readable snapshots directory {}: {e}",
+                snapshots.display()
+            ))
+        }
+    };
+    let mut manifests = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list snapshots: {e}"))?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let dir = entry.path();
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let text = crate::read_manifest_text(&dir)
+            .map_err(|e| format!("cannot search catalog: snapshot {}: {e}", dir.display()))?;
+        manifests.push(
+            crate::SnapshotManifest::from_text(&text)
+                .map_err(|e| format!("cannot search catalog: snapshot {}: {e}", dir.display()))?,
+        );
+    }
+    manifests.sort_by(|a, b| {
+        a.created_unix
+            .cmp(&b.created_unix)
+            .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
+    });
+    Ok(manifests)
+}
+
+/// One distinct (job, path, kind) match in a cross-job search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossJobHit {
+    pub job_id: String,
+    pub job_name: String,
+    pub path: String,
+    /// "file", "symlink" or "empty-dir".
+    pub kind: &'static str,
+    /// Newest snapshot of that job holding the match.
+    pub newest_snapshot: String,
+    /// True when the match is in the job's latest snapshot;
+    /// false means it survives only in older snapshots
+    /// (a deleted-file recovery candidate).
+    pub in_latest: bool,
+    /// Snapshots of that job holding the match.
+    pub snapshots_holding: usize,
+}
+
+impl CrossJobHit {
+    pub fn line(&self) -> String {
+        format!(
+            "{} ({}) {} [{}] newest {} in {} snapshot(s){}",
+            self.job_id,
+            self.job_name,
+            self.path,
+            self.kind,
+            self.newest_snapshot,
+            self.snapshots_holding,
+            if self.in_latest {
+                ""
+            } else {
+                "; deleted since, recoverable from older snapshot"
+            }
+        )
+    }
+}
+
+/// Result of [`search_across_jobs`]: exact totals, bounded hits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossJobSearch {
+    pub pattern: String,
+    pub jobs_searched: usize,
+    pub snapshots_searched: usize,
+    /// Jobs with no snapshots yet, named (searched as empty).
+    pub jobs_without_snapshots: Vec<String>,
+    /// Distinct (job, path, kind) matches, exact.
+    pub total_matches: usize,
+    /// Matches present in their job's latest snapshot, exact.
+    pub total_in_latest: usize,
+    /// Matches surviving only in older snapshots, exact.
+    pub total_deleted: usize,
+    pub hits: Vec<CrossJobHit>,
+    pub truncated: bool,
+}
+
+impl CrossJobSearch {
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Cross-job catalog search {:?}: {} match(es) ({} in latest snapshots, {} deleted since) across {} job(s), {} snapshot manifest(s){}.",
+            self.pattern,
+            self.total_matches,
+            self.total_in_latest,
+            self.total_deleted,
+            self.jobs_searched,
+            self.snapshots_searched,
+            if self.truncated {
+                format!("; showing first {}", self.hits.len())
+            } else {
+                String::new()
+            }
+        )];
+        if !self.jobs_without_snapshots.is_empty() {
+            lines.push(format!(
+                "No snapshots yet (searched as empty): {}.",
+                self.jobs_without_snapshots.join(", ")
+            ));
+        }
+        lines.extend(self.hits.iter().map(|h| format!("  {}", h.line())));
+        lines.push("Manifests only: no file bytes read and nothing restored.".into());
+        lines
+    }
+}
+
+pub const MAX_CROSS_JOB_LIMIT: usize = 1_000;
+pub const MAX_CROSS_JOB_JOBS: usize = 1_000;
+
+/// Search one pattern across every job's snapshot manifests
+/// (Leap-47 cross-job completion; per-job refresh above only
+/// ever counted one job, and its `jobs` scope could only say
+/// 0/1). Pattern semantics match [`pattern_matches`]. Matches
+/// are distinct (job, path, kind) across all snapshots, each
+/// naming the newest snapshot holding it and whether it is
+/// still in the job's latest snapshot. Exact totals with a
+/// bounded hit list (`limit` 1..=1000, refused outside, never
+/// clamped). Duplicate job ids, a manifest naming another job,
+/// duplicate snapshot ids within a job, or any malformed
+/// manifest refuse the whole search: a partial catalog must
+/// never present as an exact cross-job answer. Jobs with no
+/// snapshots are named and searched as empty.
+pub fn search_across_jobs(
+    jobs: &[crate::BackupJob],
+    pattern: &str,
+    limit: usize,
+) -> Result<CrossJobSearch, String> {
+    valid_text(pattern, "catalog pattern", 200)?;
+    if limit == 0 || limit > MAX_CROSS_JOB_LIMIT {
+        return Err(format!(
+            "cross-job catalog limit {limit} refused (1..={MAX_CROSS_JOB_LIMIT})"
+        ));
+    }
+    if jobs.len() > MAX_CROSS_JOB_JOBS {
+        return Err(format!(
+            "cross-job catalog search over {} jobs refused (max {MAX_CROSS_JOB_JOBS})",
+            jobs.len()
+        ));
+    }
+    let mut seen_jobs: Vec<&str> = Vec::new();
+    for job in jobs {
+        if seen_jobs.contains(&job.id.as_str()) {
+            return Err(format!(
+                "cross-job catalog search names job {:?} twice; refusing",
+                job.id
+            ));
+        }
+        seen_jobs.push(&job.id);
+    }
+    let mut all_hits: Vec<CrossJobHit> = Vec::new();
+    let mut snapshots_searched = 0usize;
+    let mut jobs_without_snapshots = Vec::new();
+    for job in jobs {
+        let manifests =
+            load_job_manifests(&job.job_dir()).map_err(|e| format!("job {:?}: {e}", job.id))?;
+        if manifests.is_empty() {
+            jobs_without_snapshots.push(job.id.clone());
+            continue;
+        }
+        let mut seen_snapshots: Vec<&str> = Vec::new();
+        for manifest in &manifests {
+            if manifest.job_id != job.id {
+                return Err(format!(
+                    "job {:?} holds snapshot {:?} naming job {:?}; refusing a spliced catalog",
+                    job.id, manifest.snapshot_id, manifest.job_id
+                ));
+            }
+            if seen_snapshots.contains(&manifest.snapshot_id.as_str()) {
+                return Err(format!(
+                    "job {:?} holds snapshot {:?} twice; refusing",
+                    job.id, manifest.snapshot_id
+                ));
+            }
+            seen_snapshots.push(&manifest.snapshot_id);
+        }
+        snapshots_searched += manifests.len();
+        let latest_id = &manifests.last().expect("non-empty").snapshot_id;
+        // Group by (path, kind), oldest first so the last write
+        // is the newest snapshot holding the match.
+        let mut grouped: Vec<CrossJobHit> = Vec::new();
+        for manifest in &manifests {
+            let entries = manifest
+                .files
+                .iter()
+                .map(|f| (f.rel_path.as_str(), "file"))
+                .chain(
+                    manifest
+                        .symlinks
+                        .iter()
+                        .map(|l| (l.rel_path.as_str(), "symlink")),
+                )
+                .chain(
+                    manifest
+                        .empty_dirs
+                        .iter()
+                        .map(|d| (d.as_str(), "empty-dir")),
+                );
+            for (path, kind) in entries {
+                if !pattern_matches(pattern, path) {
+                    continue;
+                }
+                match grouped
+                    .iter_mut()
+                    .find(|h| h.path == path && h.kind == kind)
+                {
+                    Some(hit) => {
+                        hit.newest_snapshot = manifest.snapshot_id.clone();
+                        hit.in_latest = &manifest.snapshot_id == latest_id;
+                        hit.snapshots_holding += 1;
+                    }
+                    None => grouped.push(CrossJobHit {
+                        job_id: job.id.clone(),
+                        job_name: job.name.clone(),
+                        path: path.to_string(),
+                        kind,
+                        newest_snapshot: manifest.snapshot_id.clone(),
+                        in_latest: &manifest.snapshot_id == latest_id,
+                        snapshots_holding: 1,
+                    }),
+                }
+            }
+        }
+        all_hits.extend(grouped);
+    }
+    all_hits.sort_by(|a, b| {
+        a.job_id
+            .cmp(&b.job_id)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.kind.cmp(b.kind))
+    });
+    let total_matches = all_hits.len();
+    let total_in_latest = all_hits.iter().filter(|h| h.in_latest).count();
+    let truncated = total_matches > limit;
+    all_hits.truncate(limit);
+    Ok(CrossJobSearch {
+        pattern: pattern.to_string(),
+        jobs_searched: jobs.len(),
+        snapshots_searched,
+        jobs_without_snapshots,
+        total_matches,
+        total_in_latest,
+        total_deleted: total_matches - total_in_latest,
+        hits: all_hits,
+        truncated,
+    })
 }
 
 pub const FILE: &str = "catalog-search.txt";
@@ -839,6 +1081,101 @@ mod tests {
         assert!(
             CatalogQuery::parse_spec("Invoices|files|invoice-2026|42|snap-21000|saved").is_ok()
         );
+    }
+    fn cross_job_fixture(tag: &str) -> (PathBuf, Vec<crate::BackupJob>) {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-catalog-cross-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs_src = dir.join("docs-src");
+        let pics_src = dir.join("pics-src");
+        fs::create_dir_all(&docs_src).unwrap();
+        fs::create_dir_all(&pics_src).unwrap();
+        fs::write(docs_src.join("invoice-2026-a.pdf"), "a").unwrap();
+        fs::write(docs_src.join("old-invoice.pdf"), "old").unwrap();
+        fs::write(pics_src.join("invoice-scan.png"), "png").unwrap();
+        let docs = crate::BackupJob::new("Docs", vec![docs_src.clone()], dir.join("dest-docs"));
+        let pics = crate::BackupJob::new("Pics", vec![pics_src], dir.join("dest-pics"));
+        let empty = crate::BackupJob::new(
+            "Never Ran",
+            vec![dir.join("nowhere")],
+            dir.join("dest-empty"),
+        );
+        crate::run_backup(&docs, 1_700_000_000).unwrap();
+        crate::run_backup(&pics, 1_700_000_000).unwrap();
+        // Second docs snapshot without old-invoice.pdf: it
+        // survives only in the older snapshot.
+        fs::remove_file(docs_src.join("old-invoice.pdf")).unwrap();
+        crate::run_backup(&docs, 1_700_100_000).unwrap();
+        (dir, vec![docs, pics, empty])
+    }
+
+    #[test]
+    fn cross_job_search_exact_totals_deleted_and_empty_job() {
+        let (dir, jobs) = cross_job_fixture("exact");
+        let got = search_across_jobs(&jobs, "invoice", 100).unwrap();
+        assert_eq!(got.jobs_searched, 3);
+        assert_eq!(got.snapshots_searched, 3);
+        assert_eq!(got.jobs_without_snapshots, vec!["never-ran".to_string()]);
+        assert_eq!(got.total_matches, 3);
+        assert_eq!(got.total_in_latest, 2);
+        assert_eq!(got.total_deleted, 1);
+        assert!(!got.truncated);
+        let deleted = got
+            .hits
+            .iter()
+            .find(|h| h.path.ends_with("old-invoice.pdf"))
+            .unwrap();
+        assert_eq!(deleted.job_id, "docs");
+        assert!(!deleted.in_latest);
+        assert_eq!(deleted.snapshots_holding, 1);
+        let kept = got
+            .hits
+            .iter()
+            .find(|h| h.path.ends_with("invoice-2026-a.pdf"))
+            .unwrap();
+        assert!(kept.in_latest);
+        assert_eq!(kept.snapshots_holding, 2);
+        assert!(got.lines().join("\n").contains("deleted since"));
+        // Glob semantics carry across jobs too.
+        let pdfs = search_across_jobs(&jobs, "*.pdf", 100).unwrap();
+        assert_eq!(pdfs.total_matches, 2);
+        // Bounded hits, exact total.
+        let bounded = search_across_jobs(&jobs, "invoice", 1).unwrap();
+        assert_eq!(bounded.total_matches, 3);
+        assert_eq!(bounded.hits.len(), 1);
+        assert!(bounded.truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_job_search_refuses_hostile_inputs() {
+        let (dir, jobs) = cross_job_fixture("hostile");
+        assert!(search_across_jobs(&jobs, "invoice", 0).is_err());
+        assert!(search_across_jobs(&jobs, "invoice", MAX_CROSS_JOB_LIMIT + 1).is_err());
+        assert!(search_across_jobs(&jobs, "  ", 10).is_err());
+        assert!(search_across_jobs(&jobs, "a|b", 10).is_err());
+        let mut dup = jobs.clone();
+        dup.push(jobs[0].clone());
+        assert!(search_across_jobs(&dup, "invoice", 10).is_err());
+        // Malformed manifest in one job refuses the whole
+        // search rather than undercounting that job.
+        let bad = jobs[1].snapshots_dir().join("20990101-000000");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join(crate::MANIFEST_NAME), "not a manifest").unwrap();
+        let err = search_across_jobs(&jobs, "invoice", 10).unwrap_err();
+        assert!(err.contains("pics"), "{err}");
+        fs::remove_dir_all(&bad).unwrap();
+        // A manifest spliced from another job refuses too.
+        let docs_latest = load_job_manifests(&jobs[0].job_dir())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let spliced = jobs[1].snapshots_dir().join("20990102-000000");
+        fs::create_dir_all(&spliced).unwrap();
+        fs::write(spliced.join(crate::MANIFEST_NAME), docs_latest.to_text()).unwrap();
+        let err = search_across_jobs(&jobs, "invoice", 10).unwrap_err();
+        assert!(err.contains("spliced"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

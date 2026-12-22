@@ -2877,6 +2877,7 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_all", "Search one pattern across every job's snapshot manifests: distinct (job, path, kind) matches with newest snapshot, deleted-since marking, exact totals and bounded hits; malformed or spliced manifests refuse, nothing restored", self.permissions.can_read, false, read_reason.clone()),
             mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
                 "orchestration_plan",
@@ -4173,6 +4174,27 @@ impl AgentApi {
             format!("read catalog search for job {job_id}"),
             true,
             "recorded only; no catalog searched",
+        );
+        Ok(lines)
+    }
+    pub fn catalog_search_all(
+        &mut self,
+        pattern: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_search_all", now)?;
+        let report = crate::search_across_jobs(&self.jobs, pattern, limit)?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "catalog_search_all",
+            format!(
+                "searched {:?} across {} job(s): {} match(es)",
+                pattern, report.jobs_searched, report.total_matches
+            ),
+            true,
+            "manifests only; nothing restored",
         );
         Ok(lines)
     }

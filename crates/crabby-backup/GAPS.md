@@ -519,7 +519,19 @@ only; daemon dispatch/enforcement and real
 desktop/email/webhook delivery remain open and
 nothing is sent.
 
-Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). Refresh now derives match counts from real manifests (chief/1541-lane4): `--catalog-search <job-dir> --catalog-refresh` and agent `catalog_search_record` with spec `refresh` recompute every query against the job's snapshot manifests (files = matching file/symlink/empty-dir entries in the latest snapshot; snapshots = snapshots holding a match; jobs = this job's id/name; substring patterns, anchored glob when `*`/`?` present; snapshot/state updated, stale cleared, atomic, malformed manifest refuses). Manifests only: no file bytes are read and nothing is restored. GUI refresh button and cross-job catalog search remain open.
+Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). Refresh now derives match counts from real manifests (chief/1541-lane4): `--catalog-search <job-dir> --catalog-refresh` and agent `catalog_search_record` with spec `refresh` recompute every query against the job's snapshot manifests (files = matching file/symlink/empty-dir entries in the latest snapshot; snapshots = snapshots holding a match; jobs = this job's id/name; substring patterns, anchored glob when `*`/`?` present; snapshot/state updated, stale cleared, atomic, malformed manifest refuses). Manifests only: no file bytes are read and nothing is restored. GUI refresh button remains open. Cross-job catalog search
+landed (chief lane 4, 2026-12-22): `search_across_jobs`
+searches one pattern over every job's snapshot manifests
+(distinct job/path/kind matches, newest snapshot holding
+each, deleted-since marking for matches surviving only in
+older snapshots, exact totals with bounded hits, jobs with
+no snapshots named; duplicate job ids, spliced or malformed
+manifests refuse the whole search), wired as CLI
+`--catalog-search-all <pattern> [--jobs <path>]
+[--catalog-limit <n>]` and agent facade `catalog_search_all`
+(read-only, audited). Bus registration and a GUI cross-job
+search surface remain open; manifests only, no file bytes
+read, nothing restored.
 
 Leap-48 retention/restore-point integrity (chief lane 4,
 2026-12-21): GFS/simple retention future-snapshot and
