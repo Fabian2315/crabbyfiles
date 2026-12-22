@@ -80,9 +80,16 @@
 //! socket wiring are still owed (see GAPS.md).
 //! [`extensions`] adds the web-extension manifest model
 //! (MV2/MV3 `manifest.json` parse/validate, Chrome match
-//! patterns, permission-risk/install-consent inventory);
-//! there is no extension runtime, install, or `chrome.*` API
-//! yet (see GAPS.md).
+//! patterns, permission-risk/install-consent inventory), and
+//! [`extension_package`] the package layer above it: CRX3
+//! (RSA/ECDSA proof verification, `crx_id` binding, extension
+//! ID derivation), legacy CRX2, and plain-zip sideload
+//! packages opened under zip-slip/bomb guards, cross-checked
+//! against their manifest (referenced files, declarativeNet-
+//! Request rulesets, `_locales` `__MSG_` resolution), with a
+//! contained unpack writer. Inspecting/unpacking grants and
+//! executes nothing; there is still no extension runtime or
+//! `chrome.*` API (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -127,6 +134,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_package;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -228,6 +236,13 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extension_package::{
+    extension_id_from_crx_id, extension_id_from_public_key, inspect_package,
+    is_valid_extension_id, unpacked_extension_id, ExtensionPackage, LoadedRuleset,
+    PackageEntry, PackageFormat, PackageReport, SignatureStatus, UnpackReport,
+    MAX_CRX_HEADER_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES,
+    MAX_PACKAGE_PATH_CHARS, MAX_PACKAGE_RATIO, MAX_PACKAGE_TOTAL_BYTES,
 };
 pub use extensions::{
     glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,

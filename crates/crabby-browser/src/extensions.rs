@@ -5,9 +5,10 @@
 //! breadth) derived from the validated manifest.
 //!
 //! Honest scope: this is the parse/validate layer only, the
-//! prerequisite for any extension support. There is no
-//! extension runtime, no install/unpack (`.crx`/zip), no
-//! content-script injection, no background service-worker
+//! prerequisite for any extension support. Package
+//! verification/unpack lives in [`crate::extension_package`];
+//! there is still no extension runtime, no content-script
+//! injection, no background service-worker
 //! hosting for extensions, no `chrome.*`/`browser.*` API, and
 //! no store/update client. A manifest that validates here is
 //! well-formed and its requested capabilities are inventoried;
