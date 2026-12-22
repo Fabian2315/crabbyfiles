@@ -77,6 +77,8 @@ pub mod piecetable;
 mod proof15;
 #[cfg(test)]
 mod proof16;
+#[cfg(test)]
+mod proof17;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
