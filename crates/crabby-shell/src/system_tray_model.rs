@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MAX_TRAY_ICONS: usize = 64;
+/// Visibility preferences kept for apps that may return;
+/// bounded so repeated `set_visibility` calls (or a planted
+/// prefs file) cannot grow state/text without limit.
+pub const MAX_TRAY_PREFS: usize = 256;
 pub const MAX_AGENDA_EVENTS: usize = 512;
 pub const MAX_DND_RULES: usize = 16;
 
@@ -136,28 +140,42 @@ impl TrayStore {
         &self.icons
     }
     pub fn visibility(&self, id: &str) -> TrayVisibility {
-        self.prefs
-            .get(id)
-            .copied()
+        // Canonical (trimmed) id, as `register`/`set_visibility`
+        // store it: " a " and "a" are the same icon.
+        clean_id(id)
+            .and_then(|id| self.prefs.get(&id).copied())
             .unwrap_or(TrayVisibility::Overflow)
     }
     pub fn set_visibility(&mut self, id: &str, v: TrayVisibility) {
-        if clean_id(id).is_some() {
-            self.prefs.insert(id.to_string(), v);
+        // Store the normalised id `register` uses, so a pref
+        // for " a " matches icon "a"; cap total prefs (an
+        // update to an existing pref always lands).
+        if let Some(id) = clean_id(id) {
+            if self.prefs.contains_key(&id) || self.prefs.len() < MAX_TRAY_PREFS {
+                self.prefs.insert(id, v);
+            }
         }
     }
 
     /// Register or update an icon. Re-registering the same id
     /// updates in place and keeps its position and preference.
     pub fn register(&mut self, icon: TrayIcon) -> Result<(), String> {
+        // Store the canonical (trimmed) id/app_id/label, not
+        // just validate them: every lookup below trims too,
+        // so " a " registers, resolves, and unregisters as
+        // the one icon "a" instead of a lookalike twin.
         let id = clean_id(&icon.id).ok_or("invalid tray icon id")?;
-        clean_id(&icon.app_id).ok_or("invalid app id")?;
-        clean_label(&icon.label, 64).ok_or("invalid label")?;
-        if icon.tooltip.chars().count() > 256 || icon.tooltip.chars().any(|c| c.is_control()) {
+        let app_id = clean_id(&icon.app_id).ok_or("invalid app id")?;
+        let label = clean_label(&icon.label, 64).ok_or("invalid label")?;
+        let tooltip = icon.tooltip.trim().to_string();
+        if tooltip.chars().count() > 256 || tooltip.chars().any(|c| c.is_control()) {
             return Err("invalid tooltip".into());
         }
         let icon = TrayIcon {
             id: id.clone(),
+            app_id,
+            label,
+            tooltip,
             badge: icon.badge.min(999_999),
             ..icon
         };
@@ -174,14 +192,16 @@ impl TrayStore {
     }
 
     pub fn unregister(&mut self, id: &str) -> bool {
+        let Some(id) = clean_id(id) else { return false };
         let before = self.icons.len();
         self.icons.retain(|i| i.id != id);
-        self.order.retain(|o| o != id);
+        self.order.retain(|o| o != &id);
         // Preference is kept: the app may come back next session.
         self.icons.len() != before
     }
 
     pub fn set_state(&mut self, id: &str, state: TrayState, badge: u32) -> bool {
+        let Some(id) = clean_id(id) else { return false };
         match self.icons.iter_mut().find(|i| i.id == id) {
             Some(i) => {
                 i.state = state;
@@ -248,6 +268,9 @@ impl TrayStore {
     }
 
     pub fn click(&self, id: &str, click: TrayClick) -> TrayAction {
+        let Some(id) = clean_id(id) else {
+            return TrayAction::None;
+        };
         let Some(icon) = self.icons.iter().find(|i| i.id == id) else {
             return TrayAction::None;
         };
@@ -286,7 +309,23 @@ impl TrayStore {
                     }
                 }
                 ["order", v] if !v.is_empty() => {
-                    let wanted: Vec<String> = v.split(',').map(unesc).collect();
+                    // Dedupe preserving first occurrence: a
+                    // planted `order a,a,a` must not render
+                    // icon `a` three times in the layout.
+                    let mut seen: Vec<String> = Vec::new();
+                    let wanted: Vec<String> = v
+                        .split(',')
+                        .map(unesc)
+                        .filter_map(|id| clean_id(&id))
+                        .filter(|id| {
+                            if seen.contains(id) {
+                                false
+                            } else {
+                                seen.push(id.clone());
+                                true
+                            }
+                        })
+                        .collect();
                     let mut next: Vec<String> = wanted
                         .into_iter()
                         .filter(|id| self.order.contains(id))
@@ -310,7 +349,8 @@ impl TrayStore {
         std::fs::write(path, self.prefs_to_text())
     }
     pub fn load_prefs_from(&mut self, path: &Path) {
-        if let Ok(t) = std::fs::read_to_string(path) {
+        let t = crate::core::read_text_bounded(path, 256 * 1024);
+        if !t.is_empty() {
             self.load_prefs_text(&t);
         }
     }
@@ -595,9 +635,7 @@ impl DndSchedule {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> DndSchedule {
-        std::fs::read_to_string(path)
-            .map(|t| DndSchedule::from_text(&t))
-            .unwrap_or_default()
+        DndSchedule::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 
@@ -766,5 +804,80 @@ mod tests {
         assert!(sched.is_active(3, 12 * 60), "manual overrides");
         let back = DndSchedule::from_text(&sched.to_text());
         assert_eq!(back, sched);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn icon(id: &str) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: "app".into(),
+            label: id.into(),
+            tooltip: String::new(),
+            state: TrayState::Passive,
+            badge: 0,
+        }
+    }
+    #[test]
+    fn duplicate_order_entries_do_not_duplicate_icons() {
+        let mut s = TrayStore::new();
+        s.register(icon("a")).unwrap();
+        s.register(icon("b")).unwrap();
+        s.load_prefs_text("crabby-tray-prefs\t1\norder\ta,a,a,b\n");
+        let (bar, over) = s.layout(10);
+        assert_eq!(bar.len() + over.len(), 2);
+    }
+    #[test]
+    fn visibility_prefs_are_bounded_and_normalised() {
+        let mut s = TrayStore::new();
+        s.register(icon("a")).unwrap();
+        s.set_visibility(" a ", TrayVisibility::Show);
+        assert_eq!(
+            s.visibility("a"),
+            TrayVisibility::Show,
+            "trimmed id must match"
+        );
+        for i in 0..(MAX_TRAY_PREFS + 50) {
+            s.set_visibility(&format!("icon-{i}"), TrayVisibility::Show);
+        }
+        assert!(s.prefs_to_text().lines().count() <= MAX_TRAY_PREFS + 2);
+        // Updating an existing pref still works at the cap.
+        s.set_visibility("a", TrayVisibility::Hide);
+        assert_eq!(s.visibility("a"), TrayVisibility::Hide);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn icon(id: &str, app_id: &str) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: app_id.into(),
+            label: " App ".into(),
+            tooltip: String::new(),
+            state: TrayState::Passive,
+            badge: 0,
+        }
+    }
+    #[test]
+    fn proof5_tray_ids_canonical_everywhere() {
+        let mut t = TrayStore::new();
+        t.register(icon(" a ", " app ")).unwrap();
+        assert_eq!(t.icons()[0].id, "a");
+        assert_eq!(t.icons()[0].app_id, "app");
+        assert_eq!(t.icons()[0].label, "App");
+        t.set_visibility(" a ", TrayVisibility::Hide);
+        assert_eq!(t.visibility(" a "), TrayVisibility::Hide);
+        assert_eq!(t.visibility("a"), TrayVisibility::Hide);
+        assert!(t.set_state(" a ", TrayState::NeedsAttention, 3));
+        assert_eq!(
+            t.click(" a ", TrayClick::Primary),
+            TrayAction::ActivateApp("app".into())
+        );
+        assert!(t.unregister(" a "));
+        assert!(t.icons().is_empty());
     }
 }

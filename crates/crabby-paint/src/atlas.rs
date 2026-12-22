@@ -63,12 +63,15 @@ impl AtlasPlan {
         if sheet == 0 {
             return 0.0;
         }
+        // Saturating: forged placements (pub fields) of
+        // u32::MAX x u32::MAX overflowed the u64 sum, and
+        // overlapping placements reported utilization > 1.
         let used: u64 = self
             .placements
             .iter()
             .map(|p| p.width as u64 * p.height as u64)
-            .sum();
-        used as f32 / sheet as f32
+            .fold(0u64, u64::saturating_add);
+        (used as f64 / sheet as f64).min(1.0) as f32
     }
 
     pub fn placement(&self, name: &str) -> Option<&PlacedSprite> {
@@ -238,6 +241,38 @@ pub fn render_atlas(
     {
         return None;
     }
+    // Hand-built plans: overlapping or duplicate placements
+    // would silently overwrite sprites; zero-size placements
+    // and duplicate source names are likewise ambiguous.
+    for (i, p) in plan.placements.iter().enumerate() {
+        if p.width == 0 || p.height == 0 {
+            return None;
+        }
+        for q in &plan.placements[i + 1..] {
+            let overlap = p.x < q.x.saturating_add(q.width)
+                && q.x < p.x.saturating_add(p.width)
+                && p.y < q.y.saturating_add(q.height)
+                && q.y < p.y.saturating_add(p.height);
+            if overlap || p.name == q.name {
+                return None;
+            }
+        }
+    }
+    // Duplicate source names after sanitising are
+    // ambiguous: picking the first silently drops a sprite.
+    {
+        let mut seen: Vec<String> = Vec::with_capacity(sprites.len());
+        for (name, _) in sprites {
+            let clean = sanitize_sprite_name(name);
+            if seen.contains(&clean) {
+                return None;
+            }
+            seen.push(clean);
+        }
+    }
+    // Alpha-0 background RGB is invisible, not a colour
+    // to fill the sheet with.
+    let background = if background >> 24 == 0 { 0 } else { background };
     let mut sheet = Canvas::new(plan.width, plan.height, background);
     for p in &plan.placements {
         let (_, src) = sprites
@@ -255,7 +290,8 @@ pub fn render_atlas(
             for x in 0..p.width {
                 let s = (y * src.width + x) as usize;
                 let d = ((p.y + y) * sheet.width + (p.x + x)) as usize;
-                sheet.pixels[d] = src.pixels[s];
+                let px = src.pixels[s];
+                sheet.pixels[d] = if px >> 24 == 0 { 0 } else { px };
             }
         }
     }
@@ -271,9 +307,16 @@ pub fn manifest_text(plan: &AtlasPlan) -> String {
         plan.width, plan.height, plan.padding
     );
     for p in &plan.placements {
+        // Sanitise like every other name path: a hand-built
+        // placement name with spaces/newlines must not
+        // inject extra manifest lines.
         out.push_str(&format!(
             "{} {} {} {} {}\n",
-            p.name, p.x, p.y, p.width, p.height
+            sanitize_sprite_name(&p.name),
+            p.x,
+            p.y,
+            p.width,
+            p.height
         ));
     }
     out
@@ -293,10 +336,19 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
         .ok_or("bad manifest header")?;
     let (dims, padding_part) = rest.split_once(" padding=").ok_or("bad manifest header")?;
     let (w, h) = dims.split_once('x').ok_or("bad manifest dimensions")?;
-    let parse_u32 = |s: &str| s.parse::<u32>().map_err(|_| format!("bad number {s:?}"));
+    // Canonical spelling only (proof round 9): `+64`,
+    // `064`, `-0` are not spellings manifest_text emits.
+    let parse_u32 = |s: &str| {
+        crate::canonical::parse_canonical_u64(s)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("bad number {s:?}"))
+    };
     let (width, height, padding) = (parse_u32(w)?, parse_u32(h)?, parse_u32(padding_part)?);
     if width == 0 || height == 0 || width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
         return Err("manifest sheet size out of range".into());
+    }
+    if padding > 256 {
+        return Err("manifest padding out of range".into());
     }
     let mut placements: Vec<PlacedSprite> = Vec::new();
     for (i, line) in lines.enumerate() {
@@ -312,6 +364,17 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
             return Err(format!("manifest line {}: expected 5 fields", i + 2));
         }
         let name = sanitize_sprite_name(fields[0]);
+        if name != fields[0] {
+            // Renaming on parse can collide two distinct
+            // sprites into one identity; a manifest name
+            // must already be in sanitised form, as
+            // manifest_text writes it.
+            return Err(format!(
+                "manifest line {}: name {:?} is not sanitised",
+                i + 2,
+                fields[0]
+            ));
+        }
         if placements.iter().any(|p: &PlacedSprite| p.name == name) {
             return Err(format!("duplicate sprite name {name:?}"));
         }
@@ -328,6 +391,17 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
         {
             return Err(format!("manifest line {}: placement out of sheet", i + 2));
         }
+        // Overlapping placements corrupt each other's
+        // sprites on render; a manifest claiming them is
+        // not a valid packing.
+        if placements.iter().any(|p: &PlacedSprite| {
+            x < p.x + p.width && p.x < x + pw && y < p.y + p.height && p.y < y + ph
+        }) {
+            return Err(format!(
+                "manifest line {}: placement overlaps another",
+                i + 2
+            ));
+        }
         placements.push(PlacedSprite {
             name,
             x,
@@ -342,7 +416,7 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     Ok(AtlasPlan {
         width,
         height,
-        padding: padding.min(256),
+        padding,
         placements,
     })
 }

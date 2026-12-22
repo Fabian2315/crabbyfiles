@@ -41,13 +41,15 @@ pub mod model;
 pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod query_recovery;
 pub mod smart_folder;
 pub mod unit_convert;
 
 pub use agent::{
-    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
-    SmartFolderMatchView, SmartFolderView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
+    ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SmartFolderMatchView,
+    SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -87,6 +89,10 @@ pub use providers::{
     conversion_item, conversion_item_from_id, demo_providers, live_providers,
     live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
     ClipboardProvider, FilesProvider, UnitConversionProvider,
+};
+pub use query_recovery::{
+    diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
+    RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,

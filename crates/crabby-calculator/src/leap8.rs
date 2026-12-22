@@ -148,40 +148,82 @@ pub fn black_scholes(
         } else {
             0.0
         };
-        return Some(OptionQuote {
+        // Same finite invariant as the vol > 0 branch:
+        // strike * disc can overflow (put price = inf,
+        // rho = -inf) although every input is finite.
+        let quote = OptionQuote {
             price: forward_intrinsic,
             delta,
             gamma: 0.0,
             vega: 0.0,
             theta: 0.0,
             rho,
-        });
-    }
-    let sqrt_t = years.sqrt();
-    let d1 = ((spot / strike).ln() + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t);
-    let d2 = d1 - vol * sqrt_t;
-    if !fin(d1) || !fin(d2) {
+        };
+        if [quote.price, quote.delta, quote.rho]
+            .iter()
+            .all(|v| fin(*v))
+            && quote.price >= 0.0
+        {
+            return Some(quote);
+        }
         return None;
     }
-    let n_d1 = crate::analysis::normal_cdf(d1);
-    let n_d2 = crate::analysis::normal_cdf(d2);
-    let pdf_d1 = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let sqrt_t = years.sqrt();
+    // d1 = u + s/2, d2 = u - s/2 with s = vol*sqrt_t and
+    // u = [ln(spot/strike) + rate*years] / s. Forming
+    // spot/strike or vol*vol first overflows for deep-ITM
+    // or huge-vol quotes whose prices are representable
+    // (the leap22 black76 analogue was fixed in proof7).
+    let s_vol = vol * sqrt_t;
+    let u = (spot.ln() - strike.ln()) / s_vol + rate * sqrt_t / vol;
+    let d1 = u + 0.5 * s_vol;
+    let d2 = u - 0.5 * s_vol;
+    if d1.is_nan() || d2.is_nan() {
+        // u and s both infinite and comparable: d2 is a
+        // cancellation of infinities; refuse rather than
+        // guess the razor-edge quote.
+        return None;
+    }
+    let n_d1 = if d1 == f64::INFINITY {
+        1.0
+    } else if d1 == f64::NEG_INFINITY {
+        0.0
+    } else {
+        crate::analysis::normal_cdf(d1)
+    };
+    let n_d2 = if d2 == f64::INFINITY {
+        1.0
+    } else if d2 == f64::NEG_INFINITY {
+        0.0
+    } else {
+        crate::analysis::normal_cdf(d2)
+    };
+    let pdf_d1 = if d1.abs() > 50.0 {
+        0.0
+    } else {
+        (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt()
+    };
+    // Order products so a zero CDF/PDF factor kills a term
+    // before an overflowing strike*years can NaN it.
+    let disc_strike = strike * disc;
+    let rho_unit = disc_strike * years;
+    let theta_vol = spot * pdf_d1 * vol / (2.0 * sqrt_t);
     let (price, delta, theta, rho) = match kind {
         OptionKind::Call => (
-            spot * n_d1 - strike * disc * n_d2,
+            spot * n_d1 - disc_strike * n_d2,
             n_d1,
-            -(spot * pdf_d1 * vol) / (2.0 * sqrt_t) - rate * strike * disc * n_d2,
-            strike * years * disc * n_d2,
+            -theta_vol - rate * disc_strike * n_d2,
+            rho_unit * n_d2,
         ),
         OptionKind::Put => (
-            strike * disc * (1.0 - n_d2) - spot * (1.0 - n_d1),
+            disc_strike * (1.0 - n_d2) - spot * (1.0 - n_d1),
             n_d1 - 1.0,
-            -(spot * pdf_d1 * vol) / (2.0 * sqrt_t) + rate * strike * disc * (1.0 - n_d2),
-            -strike * years * disc * (1.0 - n_d2),
+            -theta_vol + rate * disc_strike * (1.0 - n_d2),
+            -rho_unit * (1.0 - n_d2),
         ),
     };
-    let gamma = pdf_d1 / (spot * vol * sqrt_t);
-    let vega = spot * pdf_d1 * sqrt_t;
+    let gamma = pdf_d1 / spot / s_vol;
+    let vega = spot * (pdf_d1 * sqrt_t);
     let quote = OptionQuote {
         price,
         delta,
@@ -380,6 +422,7 @@ fn dijkstra_partial(
         return None;
     }
     let adj = adjacency(nodes, edges, false);
+    let mut overflowed = vec![false; nodes];
     let mut dist: Vec<Option<f64>> = vec![None; nodes];
     let mut prev: Vec<Option<usize>> = vec![None; nodes];
     let mut done = vec![false; nodes];
@@ -401,13 +444,24 @@ fn dijkstra_partial(
         for &(v, w) in &adj[u] {
             let cand = du + w;
             if !fin(cand) {
-                return None;
+                // A non-improving overflow (target already
+                // has a finite distance) must not refuse the
+                // whole query; an overflowed *best* distance
+                // is unrepresentable and still refuses.
+                if dist[v].is_none() {
+                    overflowed[v] = true;
+                }
+                continue;
             }
             if dist[v].map_or(true, |d| cand < d) {
                 dist[v] = Some(cand);
                 prev[v] = Some(u);
+                overflowed[v] = false;
             }
         }
+    }
+    if overflowed.iter().zip(&dist).any(|(o, d)| *o && d.is_none()) {
+        return None;
     }
     Some((dist, prev))
 }
@@ -421,6 +475,7 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
         return None;
     }
     let mut dist: Vec<Option<f64>> = vec![None; nodes];
+    let mut overflowed = vec![false; nodes];
     dist[source] = Some(0.0);
     for _ in 0..nodes.saturating_sub(1) {
         let mut changed = false;
@@ -428,10 +483,19 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
             if let Some(du) = dist[e.from] {
                 let cand = du + e.weight;
                 if !fin(cand) {
-                    return None;
+                    if cand < 0.0 {
+                        // Best distance below -f64::MAX:
+                        // unrepresentable, refuse.
+                        return None;
+                    }
+                    if dist[e.to].is_none() {
+                        overflowed[e.to] = true;
+                    }
+                    continue;
                 }
                 if dist[e.to].map_or(true, |d| cand < d) {
                     dist[e.to] = Some(cand);
+                    overflowed[e.to] = false;
                     changed = true;
                 }
             }
@@ -439,6 +503,9 @@ pub fn bellman_ford(nodes: usize, edges: &[Edge], source: usize) -> Option<Vec<O
         if !changed {
             break;
         }
+    }
+    if overflowed.iter().zip(&dist).any(|(o, d)| *o && d.is_none()) {
+        return None;
     }
     // One more relaxation round: any improvement means a
     // reachable negative cycle.
@@ -703,6 +770,7 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
             *slot = Some(e.weight);
         }
     }
+    let mut overflowed = vec![vec![false; nodes]; nodes];
     for k in 0..nodes {
         for i in 0..nodes {
             if let Some(dik) = dist[i][k] {
@@ -710,15 +778,29 @@ pub fn floyd_warshall(nodes: usize, edges: &[Edge]) -> Option<Vec<Vec<Option<f64
                     if let Some(dkj) = dist[k][j] {
                         let cand = dik + dkj;
                         if !fin(cand) {
-                            return None;
+                            if cand < 0.0 {
+                                return None;
+                            }
+                            if dist[i][j].is_none() {
+                                overflowed[i][j] = true;
+                            }
+                            continue;
                         }
                         if dist[i][j].map_or(true, |d| cand < d) {
                             dist[i][j] = Some(cand);
+                            overflowed[i][j] = false;
                         }
                     }
                 }
             }
         }
+    }
+    if overflowed
+        .iter()
+        .zip(&dist)
+        .any(|(orow, drow)| orow.iter().zip(drow).any(|(o, d)| *o && d.is_none()))
+    {
+        return None;
     }
     if (0..nodes).any(|i| dist[i][i].map_or(false, |d| d < -1e-12)) {
         return None;
@@ -755,7 +837,9 @@ impl Point {
         self.x * o.x + self.y * o.y
     }
     pub fn distance(self, o: Self) -> f64 {
-        self.sub(o).dot(self.sub(o)).sqrt()
+        // hypot: sqrt(dx*dx + dy*dy) overflowed for
+        // dx = dy = 1e308 although the distance is finite.
+        (self.x - o.x).hypot(self.y - o.y)
     }
 }
 
@@ -823,10 +907,14 @@ pub fn polygon_area_abs(polygon: &[Point]) -> Option<f64> {
     if !points_ok(polygon) || polygon.len() < 3 {
         return None;
     }
+    // Translate to the first vertex first: shoelace terms
+    // cancel catastrophically for a small polygon far from
+    // the origin (a 2x2 square at 1e16 reported area 0).
+    let origin = polygon[0];
     let mut sum = 0.0;
     for i in 0..polygon.len() {
-        let a = polygon[i];
-        let b = polygon[(i + 1) % polygon.len()];
+        let a = polygon[i].sub(origin);
+        let b = polygon[(i + 1) % polygon.len()].sub(origin);
         sum += a.x * b.y - b.x * a.y;
         if !fin(sum) {
             return None;
@@ -905,6 +993,20 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     if ![a, b, c, d].iter().all(|p| fin(p.x) && fin(p.y)) {
         return None;
     }
+    // Scale coordinates first: cross products overflowed at
+    // 1e200 scale although the crossing is the origin. t/u
+    // are scale-invariant; the point rescales at the end.
+    let scale = [a, b, c, d]
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled = |p: Point| Point {
+        x: p.x / scale,
+        y: p.y / scale,
+    };
+    let (a, b, c, d) = (scaled(a), scaled(b), scaled(c), scaled(d));
     let r = b.sub(a);
     let s = d.sub(c);
     let denom = r.cross(s);
@@ -915,7 +1017,7 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     let t = qp.cross(s) / denom;
     let u = qp.cross(r) / denom;
     if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-        Point::new(a.x + t * r.x, a.y + t * r.y)
+        Point::new((a.x + t * r.x) * scale, (a.y + t * r.y) * scale)
     } else {
         None
     }
@@ -947,8 +1049,11 @@ pub fn closest_pair(points: &[Point]) -> Option<(f64, usize, usize)> {
     for i in 0..points.len() {
         for j in (i + 1)..points.len() {
             let d = points[i].distance(points[j]);
+            // A pair farther apart than f64 range is simply
+            // not the closest pair; it must not refuse the
+            // whole query when a finite pair exists.
             if !fin(d) {
-                return None;
+                continue;
             }
             if best.map_or(true, |(bd, _, _)| d < bd) {
                 best = Some((d, i, j));
@@ -1189,18 +1294,21 @@ pub fn huffman_encode(data: &[u8]) -> Option<HuffmanEncoded> {
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut bit_len = 0usize;
-    let mut cur: u32 = 0;
+    // u64 accumulator: cur_bits reaches 7 + 32 (deepest code)
+    // before draining, which truncated a u32 accumulator and
+    // silently corrupted the bitstream for deep codes.
+    let mut cur: u64 = 0;
     let mut cur_bits = 0u32;
     for &b in data {
         let (c, len) = lookup[b as usize]?;
-        cur = (cur << len) | c;
+        cur = (cur << len) | u64::from(c);
         cur_bits += u32::from(len);
         bit_len += usize::from(len);
         while cur_bits >= 8 {
             cur_bits -= 8;
             bytes.push((cur >> cur_bits) as u8);
         }
-        cur &= (1u32 << cur_bits) - 1;
+        cur &= (1u64 << cur_bits) - 1;
     }
     if cur_bits > 0 {
         bytes.push((cur << (8 - cur_bits)) as u8);
@@ -1385,7 +1493,9 @@ pub fn leb128_decode_u64(bytes: &[u8]) -> Option<(u64, usize)> {
 /// Zigzag map signed -> unsigned (small magnitudes stay
 /// small), the usual LEB128 companion.
 pub fn zigzag_encode(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
+    // Shift in u64: value << 1 overflowed i64 at both
+    // extremes (panic in debug).
+    ((value as u64) << 1) ^ ((value >> 63) as u64)
 }
 
 pub fn zigzag_decode(value: u64) -> i64 {

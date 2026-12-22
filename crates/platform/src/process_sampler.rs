@@ -54,9 +54,7 @@ pub const MAX_CORES: usize = 4096;
 /// a crafted image name), and cap its length.
 pub fn sanitize_process_name(name: &str) -> String {
     name.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
         .take(256)
         .collect()
 }
@@ -457,11 +455,21 @@ pub fn parse_memory_status_ex(buf: &[u8]) -> Option<WindowsMemoryStatus> {
     if buf.len() < 64 {
         return None;
     }
-    // dwLength must describe at least the struct we decode.
-    if read_u32(buf, 0)? < 64 {
+    // dwLength must describe at least the struct we decode,
+    // and no more than the buffer actually holds.
+    let dw_length = read_u32(buf, 0)? as usize;
+    if dw_length < 64 || dw_length > buf.len() {
+        return None;
+    }
+    // dwMemoryLoad is a percentage; >100 is corrupt, and a
+    // zero physical total is a false-ready empty machine.
+    if read_u32(buf, 4)? > 100 {
         return None;
     }
     let total_phys = read_u64(buf, 8)?;
+    if total_phys == 0 {
+        return None;
+    }
     let total_pagefile = read_u64(buf, 24)?;
     Some(WindowsMemoryStatus {
         total_phys_bytes: total_phys,
@@ -738,6 +746,20 @@ pub fn parse_proc_taskallinfo(
             "proc_taskallinfo: implausible thread counts ({threads}/{running})"
         ));
     }
+    // Resident cannot exceed virtual, and nice is -20..=20;
+    // either out of range means the record layout is not what
+    // we think it is, so refuse rather than publish the row.
+    let virtual_bytes = u64_at(136, "pti_virtual_size")?;
+    let resident_bytes = u64_at(136 + 8, "pti_resident_size")?;
+    if resident_bytes > virtual_bytes {
+        return Err(format!(
+            "proc_taskallinfo: resident {resident_bytes} exceeds virtual {virtual_bytes}"
+        ));
+    }
+    let nice = i32_at(116, "pbi_nice")?;
+    if !(-20..=20).contains(&nice) {
+        return Err(format!("proc_taskallinfo: implausible nice {nice}"));
+    }
     let to_ns = |ticks: u64| {
         mach_ticks_to_ns(ticks, timebase_numer, timebase_denom)
             .ok_or_else(|| format!("invalid Mach timebase {timebase_numer}/{timebase_denom}"))
@@ -751,10 +773,10 @@ pub fn parse_proc_taskallinfo(
         path: None,
         user: None,
         status: u32_at(4, "pbi_status")?,
-        nice: i32_at(116, "pbi_nice")?,
+        nice,
         start_tvsec: u64_at(120, "pbi_start_tvsec")?,
-        virtual_bytes: u64_at(136, "pti_virtual_size")?,
-        resident_bytes: u64_at(136 + 8, "pti_resident_size")?,
+        virtual_bytes,
+        resident_bytes,
         user_time_ns: to_ns(u64_at(136 + 16, "pti_total_user")?)?,
         system_time_ns: to_ns(u64_at(136 + 24, "pti_total_system")?)?,
         threads: threads as u32,
@@ -854,8 +876,8 @@ pub fn parse_vm_statistics64(
     Some(MacosMemoryStatus {
         total_bytes,
         avail_bytes: bytes(free + inactive + speculative).min(total_bytes),
-        free_bytes: bytes(free),
-        cached_bytes: bytes(external),
+        free_bytes: bytes(free).min(total_bytes),
+        cached_bytes: bytes(external).min(total_bytes),
         swap_total_bytes,
         swap_free_bytes: swap_free_bytes.min(swap_total_bytes),
     })
@@ -870,7 +892,13 @@ pub fn parse_xsw_usage(buf: &[u8]) -> Option<(u64, u64)> {
     }
     let total = read_u64(buf, 0)?;
     let avail = read_u64(buf, 8)?;
-    Some((total, avail.min(total)))
+    let used = read_u64(buf, 16)?;
+    // The three fields must cohere; a lying used/avail pair is
+    // corrupt, not something to clamp into a plausible swap row.
+    if avail > total || used != total - avail {
+        return None;
+    }
+    Some((total, avail))
 }
 
 /// Sample every process. macOS only; elsewhere an honest
@@ -1717,6 +1745,7 @@ mod tests {
         let mut swap = vec![0u8; 32];
         put_u64(&mut swap, 0, 4 << 30);
         put_u64(&mut swap, 8, 3 << 30);
+        put_u64(&mut swap, 16, 1 << 30); // used = total - avail (proof80 coherence)
         assert_eq!(parse_xsw_usage(&swap), Some((4 << 30, 3 << 30)));
         assert_eq!(parse_xsw_usage(&swap[..16]), None);
     }
@@ -1783,5 +1812,65 @@ mod tests {
             let _ = parse_system_process_information(&buf[..len], 0, 8);
             let _ = parse_system_process_information(&buf[..len], u64::MAX - 10, 8);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof80_tests {
+    use super::*;
+
+    #[test]
+    fn proof80_memory_status_incoherent_refused() {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&64u32.to_le_bytes());
+        // total_phys = 0: false-ready zero machine.
+        assert!(parse_memory_status_ex(&buf).is_none());
+        buf[8..16].copy_from_slice(&100u64.to_le_bytes());
+        buf[16..24].copy_from_slice(&50u64.to_le_bytes());
+        assert!(parse_memory_status_ex(&buf).is_some());
+        // dwLength claims more than the buffer holds.
+        buf[0..4].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(parse_memory_status_ex(&buf).is_none());
+        // dwMemoryLoad > 100.
+        buf[0..4].copy_from_slice(&64u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&101u32.to_le_bytes());
+        assert!(parse_memory_status_ex(&buf).is_none());
+    }
+
+    #[test]
+    fn proof80_vm_stats_clamped_to_total() {
+        let mut buf = vec![0u8; VM_STATISTICS64_SIZE];
+        // free = 1M pages, external = huge: both exceed total.
+        buf[0..4].copy_from_slice(&1_000_000u32.to_le_bytes());
+        buf[64 + 6 * 8..64 + 7 * 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mem = parse_vm_statistics64(&buf, 4096, 100 * 4096, 0, 0).unwrap();
+        assert!(mem.free_bytes <= mem.total_bytes, "{mem:?}");
+        assert!(mem.cached_bytes <= mem.total_bytes, "{mem:?}");
+        assert!(mem.avail_bytes <= mem.total_bytes);
+    }
+
+    #[test]
+    fn proof80_xsw_incoherent_refused() {
+        let mut buf = vec![0u8; 32];
+        buf[0..8].copy_from_slice(&100u64.to_le_bytes()); // total
+        buf[8..16].copy_from_slice(&30u64.to_le_bytes()); // avail
+        buf[16..24].copy_from_slice(&10u64.to_le_bytes()); // used != total-avail
+        assert!(parse_xsw_usage(&buf).is_none());
+        buf[16..24].copy_from_slice(&70u64.to_le_bytes());
+        assert_eq!(parse_xsw_usage(&buf), Some((100, 30)));
+    }
+
+    #[test]
+    fn proof80_taskallinfo_implausible_refused() {
+        let mut buf = vec![0u8; PROC_TASKALLINFO_SIZE];
+        buf[12..16].copy_from_slice(&42u32.to_le_bytes()); // pid
+        buf[136..144].copy_from_slice(&1000u64.to_le_bytes()); // virtual
+        buf[144..152].copy_from_slice(&2000u64.to_le_bytes()); // resident > virtual
+        assert!(parse_proc_taskallinfo(&buf, 1, 1).is_err());
+        buf[144..152].copy_from_slice(&500u64.to_le_bytes());
+        buf[116..120].copy_from_slice(&999i32.to_le_bytes()); // nice out of range
+        assert!(parse_proc_taskallinfo(&buf, 1, 1).is_err());
+        buf[116..120].copy_from_slice(&0i32.to_le_bytes());
+        assert!(parse_proc_taskallinfo(&buf, 1, 1).is_ok());
     }
 }

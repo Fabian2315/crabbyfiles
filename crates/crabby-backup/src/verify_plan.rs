@@ -263,6 +263,21 @@ impl Default for VerifyPolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl VerifyPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=100).contains(&self.sample_percent) {
@@ -352,7 +367,8 @@ impl VerifyPolicy {
                 return Err(format!("duplicate verify policy key {key:?}"));
             }
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("verify policy {key}={v:?} is not a number"))
             };
             match key {
@@ -398,6 +414,11 @@ impl VerifyPolicy {
                 }
                 other => return Err(format!("unknown verify policy key {other:?}")),
             }
+        }
+        if seen.is_empty() {
+            // An empty/comment-only file is a truncated policy,
+            // not a request for defaults.
+            return Err("empty verify policy text".into());
         }
         policy.validate()?;
         Ok(policy)
@@ -671,10 +692,7 @@ impl VerificationPlan {
 }
 
 fn has_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    })
+    s.chars().any(|c| c.is_control()) || crate::has_invisible_format(s)
 }
 
 /// Validate one manifest-relative path. Returns the finding
@@ -1946,5 +1964,13 @@ mod tests {
         let _ = p2.in_window(NOW);
         let _ = p2.next_window_start(u64::MAX - 10);
         let _ = VerifyPolicy::default().next_window_start(u64::MAX - 10);
+    }
+    #[test]
+    fn proof16_policy_empty_and_noncanonical_numbers_refused() {
+        assert!(VerifyPolicy::from_text("").is_err());
+        assert!(VerifyPolicy::from_text("  \n").is_err());
+        assert!(VerifyPolicy::from_text("sample_percent=+5").is_err());
+        assert!(VerifyPolicy::from_text("sample_percent=05").is_err());
+        assert!(VerifyPolicy::from_text("sample_percent=5").is_ok());
     }
 }

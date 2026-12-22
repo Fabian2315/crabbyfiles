@@ -680,23 +680,29 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                         break;
                     }
                     let path = dedup::chunk_path(&store, &chunk.sha256_hex)?;
-                    let healthy = fs::symlink_metadata(&path)
-                        .map(|m| {
-                            m.is_file()
-                                && !m.file_type().is_symlink()
-                                && m.len() == chunk.len as u64
-                        })
-                        .unwrap_or(false)
-                        && hash_file(&path)
-                            .map(|(_, h)| h == chunk.sha256_hex)
-                            .unwrap_or(false);
+                    // Leap-29: healthy means the plain bytes
+                    // decode and hash to the chunk name, plain
+                    // or compressed; healing writes through
+                    // the compressing store path. A corrupt
+                    // file under the name is removed first so
+                    // the store path can land the donor bytes
+                    // (the donor slice already hash-verified
+                    // above; nothing unverified is written).
+                    let healthy =
+                        dedup::read_chunk_plain(&store, &chunk.sha256_hex, chunk.len).is_some();
                     if !healthy {
                         let fanout = path.parent().expect("chunk path has a fanout parent");
                         if let Some(store_parent) = fanout.parent() {
                             ensure_real_dir(store_parent)?;
                         }
                         ensure_real_dir(fanout)?;
-                        write_atomic_bytes(&path, slice)?;
+                        if fs::symlink_metadata(&path)
+                            .map(|m| m.is_file() && !m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            fs::remove_file(&path)?;
+                        }
+                        dedup::store_chunk_plain(&store, slice, &chunk.sha256_hex)?;
                         restored += 1;
                     }
                 }

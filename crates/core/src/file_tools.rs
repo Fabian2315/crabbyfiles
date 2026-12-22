@@ -99,9 +99,12 @@ pub fn validate_bare_name(name: &str) -> ToolResult<()> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(ToolError::Refused(format!("unsafe file name {name:?}")));
     }
-    if name.contains('/') || name.contains('\\') || name.chars().any(|c| c.is_control()) {
+    if name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(crate::dup_detect::is_hostile_char)
+    {
         return Err(ToolError::Refused(format!(
-            "file name {name:?} contains a path separator or control character"
+            "file name {name:?} contains a path separator or control/format character"
         )));
     }
     Ok(())
@@ -2284,3 +2287,15 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_bare_name_rejects_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(validate_bare_name(&format!("part{c}.bin")).is_err(), "{c:?} accepted");
+        }
+    }
+}
+
