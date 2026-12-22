@@ -8,6 +8,24 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/Archive browsing (2026-12-22, chief lane 1)
+
+- Closed: archive-as-folder rows were rebuilt per navigation
+  in O(entries x rows) and misreported hostile listings
+  (duplicate entries size-summed onto the last copy,
+  file/folder conflicts order-dependent, Windows/macOS-
+  equivalent siblings unflagged, unchecked size sums).
+  Core `archive_browse::ArchiveTree` now indexes once,
+  session caches it, duplicates/conflicts/equivalent
+  siblings/overflow are flagged, unsafe names (incl.
+  control characters) carry named reasons, depth/node
+  budgets bound hostile listings. VM tests only.
+- Still open: whole archive still read into memory to
+  browse; conflict row's file entry not separately openable
+  (extraction selection reaches it); no search UI over the
+  core `search` yet; equivalence is canonical fold, not
+  NTFS upcase tables. No real-Windows proof yet.
+
 ## Files/Trash (2026-12-22, chief lane 1)
 
 - Closed: per-volume trash resolution was a stub
