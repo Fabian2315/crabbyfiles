@@ -634,11 +634,17 @@ pub fn parallel_reliability(components: &[f64]) -> Option<f64> {
     if components.is_empty() || components.len() > MAX_SURVIVAL_N {
         return None;
     }
-    let mut q = 1.0;
+    // -expm1(sum log1p(-p)): 1 - 1e-17 == 1 in f64, so a
+    // direct product erased thousands of tiny components.
+    let mut log_q = 0.0f64;
     for &c in components {
-        q *= 1.0 - prob(c)?;
+        let p = prob(c)?;
+        if p == 1.0 {
+            return Some(1.0);
+        }
+        log_q += (-p).ln_1p();
     }
-    prob(1.0 - q)
+    prob(-log_q.exp_m1())
 }
 
 /// k-out-of-n reliability for identical components with
@@ -2555,8 +2561,16 @@ pub fn second_order_metrics(omega_n: f64, zeta: f64) -> Option<SecondOrderMetric
             rise_time: fin(rise)?,
         })
     } else {
-        // Dominant pole magnitude: ωn(ζ - sqrt(ζ²-1)).
-        let dom = omega_n * (zeta - (zeta * zeta - 1.0).sqrt());
+        // Dominant pole magnitude: ωn(ζ - sqrt(ζ²-1))
+        // = ωn/(ζ + sqrt(ζ²-1)). The direct form overflowed
+        // zeta^2 at huge zeta, giving -inf pole and -0.0
+        // settling/rise times; sqrt via hypot-style scaling.
+        let root = if zeta > 1e150 {
+            zeta * (1.0 - 0.5 / (zeta * zeta))
+        } else {
+            (zeta * zeta - 1.0).sqrt()
+        };
+        let dom = omega_n / (zeta + root);
         Some(SecondOrderMetrics {
             overshoot_percent: 0.0,
             peak_time: None,

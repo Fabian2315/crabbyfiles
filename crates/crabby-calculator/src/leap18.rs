@@ -1551,6 +1551,32 @@ fn incircle(a: Point, b: Point, c: Point, d: Point) -> f64 {
     ax * (by * c2 - b2 * cy) - ay * (bx * c2 - b2 * cx) + a2 * (bx * cy - by * cx)
 }
 
+/// Translate to the bounding-box corner and scale by the
+/// span, so orientation/incircle determinants neither
+/// underflow (a 1e-200 square read as collinear) nor
+/// overflow at extreme coordinates. Indices are unchanged.
+fn normalized_points(points: &[Point]) -> Vec<Point> {
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !(span > 0.0) || !span.is_finite() {
+        return points.to_vec();
+    }
+    points
+        .iter()
+        .map(|p| Point {
+            x: (p.x - min_x) / span,
+            y: (p.y - min_y) / span,
+        })
+        .collect()
+}
+
 /// Delaunay triangulation of a point set by Bowyer–Watson
 /// insertion: triangles are index triples into `points`,
 /// counter-clockwise, with the empty-circumcircle property.
@@ -1561,6 +1587,8 @@ fn incircle(a: Point, b: Point, c: Point, d: Point) -> f64 {
 /// diagonal — both satisfy the Delaunay condition.
 pub fn delaunay_triangulation(points: &[Point]) -> Option<Vec<[usize; 3]>> {
     check_points(points, MAX_GEOM_POINTS)?;
+    let scaled = normalized_points(points);
+    let points = &scaled[..];
     let n = points.len();
     if n < 3 {
         return None;
@@ -1679,6 +1707,8 @@ pub fn delaunay_triangulation(points: &[Point]) -> Option<Vec<[usize; 3]>> {
 /// a merely wrong triangulation returns `Some(false)`.
 pub fn delaunay_is_valid(points: &[Point], tris: &[[usize; 3]]) -> Option<bool> {
     check_points(points, MAX_GEOM_POINTS)?;
+    let scaled = normalized_points(points);
+    let points = &scaled[..];
     if tris.len() > 4 * points.len() + 16 {
         return None;
     }
@@ -1698,7 +1728,11 @@ pub fn delaunay_is_valid(points: &[Point], tris: &[[usize; 3]]) -> Option<bool> 
             }
             // Relative tolerance: cocircular points are legal.
             let det = incircle(a, b, c, p);
-            let scale = (a.distance(p) * b.distance(p) * c.distance(p)).max(1.0);
+            // No absolute floor: points are prescaled to unit
+            // span, and a 1.0 floor waved through a centre
+            // point strictly inside the circumcircle of a
+            // 1e-10 square.
+            let scale = a.distance(p) * b.distance(p) * c.distance(p);
             if det > 1e-9 * scale * scale {
                 return Some(false);
             }
@@ -1741,17 +1775,21 @@ pub fn voronoi_cells(points: &[Point], lo: Point, hi: Point) -> Option<Vec<Vec<P
             if i == j || cell.is_empty() {
                 continue;
             }
-            // Keep {x : |x-pi| <= |x-pj|} i.e.
-            // (pj-pi)·x <= (|pj|^2 - |pi|^2)/2.
+            // Keep {x : |x-pi| <= |x-pj|}, i.e.
+            // (pj-pi)·(x - midpoint) <= 0. Forming the rhs as
+            // (|pj|^2 - |pi|^2)/2 cancelled catastrophically
+            // far from the origin and left a strip belonging
+            // to neither cell.
             let nx = pj.x - pi.x;
             let ny = pj.y - pi.y;
-            let rhs = 0.5 * (pj.x * pj.x + pj.y * pj.y - pi.x * pi.x - pi.y * pi.y);
+            let mx = pi.x / 2.0 + pj.x / 2.0;
+            let my = pi.y / 2.0 + pj.y / 2.0;
             let mut next: Vec<Point> = Vec::with_capacity(cell.len() + 1);
             for k in 0..cell.len() {
                 let cur = cell[k];
                 let nxt = cell[(k + 1) % cell.len()];
-                let d_cur = nx * cur.x + ny * cur.y - rhs;
-                let d_nxt = nx * nxt.x + ny * nxt.y - rhs;
+                let d_cur = nx * (cur.x - mx) + ny * (cur.y - my);
+                let d_nxt = nx * (nxt.x - mx) + ny * (nxt.y - my);
                 if d_cur <= 0.0 {
                     next.push(cur);
                 }

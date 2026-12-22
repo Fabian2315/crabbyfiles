@@ -55,6 +55,7 @@
 //! the caller's learning rate and epoch budget.
 
 use crate::leap8::SplitMix64;
+use crate::numeric::ScaledFloat;
 
 fn fin(x: f64) -> bool {
     x.is_finite()
@@ -322,7 +323,8 @@ pub fn mohr_circle(sigma_x: f64, sigma_y: f64, tau_xy: f64) -> Option<MohrCircle
         return None;
     }
     let center = 0.5 * (sigma_x + sigma_y);
-    let radius = (0.25 * (sigma_x - sigma_y).powi(2) + tau_xy * tau_xy).sqrt();
+    // hypot: squared terms underflowed at 1e-200 stress.
+    let radius = (0.5 * (sigma_x - sigma_y)).hypot(tau_xy);
     let (s1, s2) = (center + radius, center - radius);
     let tau_abs = radius.max(s1.abs() / 2.0).max(s2.abs() / 2.0);
     let m = MohrCircle {
@@ -371,12 +373,24 @@ pub fn von_mises_plane(sigma_x: f64, sigma_y: f64, tau_xy: f64) -> Option<f64> {
     if !sf_bounded(sigma_x, 1.0e15) || !sf_bounded(sigma_y, 1.0e15) || !sf_bounded(tau_xy, 1.0e15) {
         return None;
     }
-    ok((sigma_x * sigma_x - sigma_x * sigma_y + sigma_y * sigma_y + 3.0 * tau_xy * tau_xy).sqrt())
+    // Prescale: squares underflowed at 1e-200 stress,
+    // reporting zero equivalent stress.
+    let scale = sigma_x.abs().max(sigma_y.abs()).max(tau_xy.abs());
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let (a, b, t) = (sigma_x / scale, sigma_y / scale, tau_xy / scale);
+    ok(scale * (a * a - a * b + b * b + 3.0 * t * t).sqrt())
 }
 /// Slenderness ratio `K L / r` (dimensionless): effective-length factor `k_factor`, length `length` (m), radius of gyration `r` (m).
 pub fn slenderness_ratio(k_factor: f64, length: f64, r: f64) -> Option<f64> {
     if sf_pos_bounded(k_factor) && sf_pos_bounded(length) && sf_pos_bounded(r) {
-        ok(k_factor * length / r)
+        // ScaledFloat: k*length underflowed before the
+        // division at tiny scale.
+        ScaledFloat::from_f64(k_factor)
+            .mul(ScaledFloat::from_f64(length))
+            .div(ScaledFloat::from_f64(r))
+            .to_f64()
     } else {
         None
     }
@@ -927,8 +941,11 @@ pub fn open_channel_rectangular_normal_depth(
     })
 }
 fn sf_normal_depth<F: Fn(f64) -> Option<f64>>(target_flow: f64, flow_at: F) -> Option<f64> {
-    // Bracket: double the upper depth until it carries the target flow.
-    let mut lo = 1.0e-12_f64;
+    // Bracket: double the upper depth until it carries the
+    // target flow. lo starts at 0 (zero depth, zero flow):
+    // an absolute 1e-12 floor returned depths carrying
+    // orders of magnitude more than a tiny target flow.
+    let mut lo = 0.0_f64;
     let mut hi = 1.0_f64;
     loop {
         let q_hi = flow_at(hi)?;
@@ -947,7 +964,7 @@ fn sf_normal_depth<F: Fn(f64) -> Option<f64>>(target_flow: f64, flow_at: F) -> O
         } else {
             hi = mid;
         }
-        if hi - lo <= 1.0e-12 * hi.max(1.0) {
+        if hi - lo <= 1.0e-12 * hi {
             break;
         }
     }

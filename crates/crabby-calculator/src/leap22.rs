@@ -47,7 +47,7 @@
 //! roughly grid spacing rather than analytic; CDS protection is
 //! paid at period ends; image work is 8-bit grayscale only.
 
-use crate::analysis::normal_cdf;
+use crate::analysis::{normal_cdf, normal_inverse_cdf};
 use crate::leap8::SplitMix64;
 use crate::leap9::{window_coefficients, Window};
 use crate::numeric::{fft, Complex};
@@ -93,22 +93,50 @@ fn norm_pdf(z: f64) -> f64 {
     (-0.5 * z * z).exp() / std::f64::consts::TAU.sqrt()
 }
 
-/// Inverse normal CDF by bisection on [`normal_cdf`]; `p` in
-/// `(0, 1)`. Accurate to the CDF approximation (~1e-6 in `z`).
+/// Inverse normal CDF (Acklam's rational approximation via
+/// [`normal_inverse_cdf`]); `p` in `(0, 1)`. Bisection on the
+/// CDF over a (-10, 10) bracket silently clamped tail
+/// quantiles: z(5e-324) is about -38.3, not -8.4.
 fn norm_quantile(p: f64) -> Option<f64> {
-    if !fin(p) || p <= 0.0 || p >= 1.0 {
-        return None;
+    normal_inverse_cdf(p).filter(|z| fin(*z))
+}
+
+/// Standard normal survival function `Q(z) = 1 - CDF(z)`,
+/// with relative accuracy in the tail: for z >= 0 the Mills
+/// ratio continued fraction `Q(z) = pdf(z) / (z + 1/(z +
+/// 2/(z + 3/(...))))` (modified Lentz), never `1 - CDF`
+/// cancellation.
+fn norm_sf(z: f64) -> f64 {
+    if z < 0.0 {
+        return 1.0 - norm_sf(-z);
     }
-    let (mut lo, mut hi) = (-10.0f64, 10.0f64);
-    for _ in 0..120 {
-        let mid = 0.5 * (lo + hi);
-        if normal_cdf(mid) < p {
-            lo = mid;
-        } else {
-            hi = mid;
+    if z > 40.0 {
+        return 0.0;
+    }
+    if z < 2.0 {
+        // 0.5 * erfc(z/sqrt(2)) via the erf Taylor series.
+        let x = z / std::f64::consts::SQRT_2;
+        let mut term = x;
+        let mut sum = x;
+        for n in 1..=100u32 {
+            term *= -x * x / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            sum += add;
+            if add.abs() <= sum.abs() * 1e-18 {
+                break;
+            }
         }
+        return 0.5 * (1.0 - (2.0 / std::f64::consts::PI.sqrt()) * sum);
     }
-    ok(0.5 * (lo + hi))
+    // Mills ratio R(z) = Q/pdf = 1/(z + 1/(z + 2/(z + ...)))
+    // by backward recurrence; at z >= 2 a hundred levels are
+    // far past f64 convergence.
+    let mut r = 0.0f64;
+    for k in (1..=100u32).rev() {
+        let a = if k == 1 { 1.0 } else { (k - 1) as f64 };
+        r = a / (z + r);
+    }
+    norm_pdf(z) * r
 }
 
 fn rng_below(rng: &mut SplitMix64, n: usize) -> usize {
@@ -1737,13 +1765,32 @@ pub fn black76(
     // subnormal total volatility (d1 = +-inf) answering the
     // intrinsic limit instead of refusing.
     let (d1, d2) = (d1.clamp(-40.0, 40.0), d2.clamp(-40.0, 40.0));
+    // Price in difference form: F*N(d1) - K*N(d2) cancels
+    // catastrophically at-the-money with tiny total vol
+    // (both CDFs round to 0.5, or approximation dust times a
+    // huge forward swamps the price). The CDF difference
+    // over the narrow interval [d2, d1] is integrated from
+    // the pdf directly when s is small.
+    let cdf_diff = if s < 0.25 {
+        // Composite Simpson, 64 panels over width s.
+        let panels = 64usize;
+        let h = (d1 - d2) / panels as f64;
+        let mut sum = norm_pdf(d2) + norm_pdf(d1);
+        for i in 1..panels {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * norm_pdf(d2 + i as f64 * h);
+        }
+        sum * h / 3.0
+    } else {
+        normal_cdf(d1) - normal_cdf(d2)
+    };
     let (price, delta) = match kind {
         ExoticKind::Call => (
-            discount * (forward * normal_cdf(d1) - strike * normal_cdf(d2)),
+            discount * ((forward - strike) * normal_cdf(d2) + forward * cdf_diff),
             discount * normal_cdf(d1),
         ),
         ExoticKind::Put => (
-            discount * (strike * normal_cdf(-d2) - forward * normal_cdf(-d1)),
+            discount * ((strike - forward) * normal_cdf(-d1) + strike * cdf_diff),
             -discount * normal_cdf(-d1),
         ),
     };
@@ -2526,6 +2573,9 @@ fn check_compartments(values: &[f64], dt: f64, steps: usize) -> Option<f64> {
         || !fin(dt)
         || dt <= 0.0
         || steps > MAX_MODEL_STEPS
+        // Trajectory times are step * dt: the final time
+        // must be representable, not inf in the output.
+        || !(dt * steps as f64).is_finite()
     {
         return None;
     }
@@ -2558,14 +2608,23 @@ pub fn sir_final_attack_rate(r0: f64, s0: f64, r0_frac: f64) -> Option<f64> {
     {
         return None;
     }
-    let i0 = 1.0 - s0 - r0_frac;
+    // s0 + r0_frac can round to <= 1 while the exact sum of
+    // the f64 inputs exceeds it by an ulp (0.9 + 0.1), making
+    // i0 a tiny negative: clamp to a zero seed rather than
+    // returning a negative attack rate. (A materially larger
+    // sum was refused above.)
+    let i0 = (1.0 - s0 - r0_frac).max(0.0);
     if s0 == 0.0 {
         return Some(i0);
     }
     // f(s) = s - s0 exp(-R0 (s0 + i0 - s)); f(0) < 0, f(s0) >= 0
-    // when i0 > 0 or R0 s0 > 1; otherwise s_inf = s0.
+    // when i0 > 0 or R0 s0 > 1; otherwise s_inf = s0. The
+    // endpoint value f(s0) = s0 (1 - exp(-R0 i0)) is formed
+    // with expm1: for a tiny seed (i0 ~ 1e-17) the direct
+    // form rounds to exactly 0 and a seeded epidemic read as
+    // no epidemic at all.
     let f = |s: f64| s - s0 * (-r0 * (s0 + i0 - s)).exp();
-    if f(s0) <= 0.0 {
+    if -s0 * (-r0 * i0).exp_m1() <= 0.0 {
         return Some(i0);
     }
     let (mut lo, mut hi) = (0.0, s0);
@@ -2812,7 +2871,9 @@ pub fn normal_loss(z: f64) -> Option<f64> {
     if !fin(z) {
         return None;
     }
-    ok(norm_pdf(z) - z * (1.0 - normal_cdf(z)))
+    // Survival function directly: `1 - CDF(8)` cancellation
+    // made L(8) negative.
+    ok(norm_pdf(z) - z * norm_sf(z))
 }
 
 /// Newsvendor result for normal demand.
@@ -2836,6 +2897,7 @@ pub fn newsvendor_normal(
     salvage: f64,
 ) -> Option<NewsvendorResult> {
     if [mean, sd, price, cost, salvage].iter().any(|v| !fin(*v))
+        || mean < 0.0
         || sd < 0.0
         || price <= cost
         || cost < salvage

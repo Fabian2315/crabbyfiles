@@ -165,22 +165,38 @@ fn encode_text(text: &str) -> String {
 }
 
 fn decode_text(text: &str) -> Option<String> {
+    // Canonical form only, exactly what `encode_text` writes:
+    // raw bytes from `[A-Za-z0-9._+-]`, everything else as
+    // uppercase `%XX`. Spellings the serializer never produces
+    // (`%41` for `A`, lowercase `%2f`, raw non-ASCII) are a
+    // forged/corrupt record, not something to repair.
+    let raw_ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-');
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = text.get(i + 1..i + 3)?;
-            // Strictly two hex digits: `from_str_radix` alone
-            // would also accept a leading `+` (e.g. `%+1`).
-            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Strictly two uppercase hex digits:
+            // `from_str_radix` alone would also accept a
+            // leading `+` (e.g. `%+1`) and lowercase.
+            if !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            {
                 return None;
             }
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if raw_ok(byte) {
+                return None;
+            }
+            out.push(byte);
             i += 3;
-        } else {
+        } else if raw_ok(bytes[i]) {
             out.push(bytes[i]);
             i += 1;
+        } else {
+            return None;
         }
     }
     String::from_utf8(out).ok()

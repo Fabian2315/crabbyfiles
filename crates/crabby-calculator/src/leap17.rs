@@ -295,7 +295,9 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-10 * scale.max(1.0);
+    // Relative to the matrix scale only: an absolute floor
+    // waved through a -1e-11 variance as PSD.
+    let tol = 1e-10 * scale;
     let mut a: Vec<Vec<f64>> = m.to_vec();
     for i in 0..n {
         let pivot = a[i][i];

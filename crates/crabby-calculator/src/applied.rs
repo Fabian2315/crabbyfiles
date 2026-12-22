@@ -14,7 +14,7 @@
 
 use crate::analysis::{days_in_month, is_leap_year, normal_cdf, Date};
 use crate::engine::lgamma;
-use crate::numeric::{Complex, Matrix};
+use crate::numeric::{Complex, Matrix, ScaledFloat};
 
 /// Dataset cap for the statistics helpers (pairwise ones are
 /// O(n^2), so this also bounds Kendall / Theil-Sen work).
@@ -1926,12 +1926,19 @@ pub struct DateTime {
 
 impl DateTime {
     pub fn new(date: Date, hour: u32, minute: u32, second: u32) -> Option<DateTime> {
-        (hour < 24 && minute < 60 && second < 60).then_some(DateTime {
-            date,
-            hour,
-            minute,
-            second,
-        })
+        // The calendar date too, not just the clock: a
+        // struct-literal Feb 31 must not construct (and then
+        // print as an ISO string).
+        (Date::new(date.year, date.month, date.day) == Some(date)
+            && hour < 24
+            && minute < 60
+            && second < 60)
+            .then_some(DateTime {
+                date,
+                hour,
+                minute,
+                second,
+            })
     }
 
     /// Seconds since 1970-01-01T00:00:00Z treating this as UTC.
@@ -2002,12 +2009,32 @@ pub fn parse_iso_date(text: &str) -> Option<Date> {
         (1i64, t)
     };
     let mut parts = rest.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let (year_part, month_part, day_part) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
+    // Field widths are part of the format: exactly four year
+    // digits unsigned (more only with an explicit sign), two
+    // each for month/day, digits only — `2024-2-3` and
+    // `2024-+2-03` were repaired by integer parsing.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let year_ok = digits(year_part)
+        && if sign == 1 && !t.starts_with('+') {
+            year_part.len() == 4
+        } else {
+            year_part.len() > 4
+        };
+    if !year_ok
+        || month_part.len() != 2
+        || day_part.len() != 2
+        || !digits(month_part)
+        || !digits(day_part)
+    {
+        return None;
+    }
+    let year: i64 = year_part.parse().ok()?;
+    let month: u32 = month_part.parse().ok()?;
+    let day: u32 = day_part.parse().ok()?;
     Date::new(sign * year, month, day)
 }
 
@@ -2022,10 +2049,16 @@ pub fn parse_iso_datetime(text: &str) -> Option<DateTime> {
     let (date_part, time_part) = t.split_once(['T', ' '])?;
     let date = parse_iso_date(date_part)?;
     let mut parts = time_part.split(':');
-    let hour: u32 = parts.next()?.parse().ok()?;
-    let minute: u32 = parts.next()?.parse().ok()?;
+    // Two digits per field, as written in the format.
+    let field = |s: &str| -> Option<u32> {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let hour: u32 = field(parts.next()?)?;
+    let minute: u32 = field(parts.next()?)?;
     let second: u32 = match parts.next() {
-        Some(s) => s.parse().ok()?,
+        Some(s) => field(s)?,
         None => 0,
     };
     if parts.next().is_some() {
@@ -2219,14 +2252,22 @@ pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) ->
 
 /// 3-D vector helpers on plain tuples (finite-checked).
 pub fn vec3_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
-    fin(a.0 * b.0 + a.1 * b.1 + a.2 * b.2)
+    // Scaled products: raw products overflow to inf and
+    // cancel to NaN although the true dot is representable
+    // ((1e308, 1e308, 0) . (1e308, -1e308, 0) is exactly 0).
+    let term = |x: f64, y: f64| ScaledFloat::from_f64(x).mul(ScaledFloat::from_f64(y));
+    term(a.0, b.0)
+        .add(term(a.1, b.1))
+        .add(term(a.2, b.2))
+        .to_f64()
 }
 
 pub fn vec3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let term = |x: f64, y: f64| ScaledFloat::from_f64(x).mul(ScaledFloat::from_f64(y));
     Some((
-        fin(a.1 * b.2 - a.2 * b.1)?,
-        fin(a.2 * b.0 - a.0 * b.2)?,
-        fin(a.0 * b.1 - a.1 * b.0)?,
+        term(a.1, b.2).sub(term(a.2, b.1)).to_f64()?,
+        term(a.2, b.0).sub(term(a.0, b.2)).to_f64()?,
+        term(a.0, b.1).sub(term(a.1, b.0)).to_f64()?,
     ))
 }
 
@@ -2310,11 +2351,29 @@ pub fn triangle_area_sss(a: f64, b: f64, c: f64) -> Option<f64> {
     let mut sides = [a, b, c];
     sides.sort_by(|x, y| y.total_cmp(x)); // descending
     let (a, b, c) = (sides[0], sides[1], sides[2]);
-    if b + c <= a {
+    // Scaled arithmetic throughout: the f64 degenerate check
+    // `b + c <= a` rounded a tiny c away (the valid needle
+    // 1e308/1e308/1e-308, area ~0.5, read as degenerate) and
+    // the Heron product overflowed at large scale.
+    let (sa, sb, sc) = (
+        ScaledFloat::from_f64(a),
+        ScaledFloat::from_f64(b),
+        ScaledFloat::from_f64(c),
+    );
+    // b + c > a, formed as c > a - b so a tiny c is not
+    // rounded away against b (scaled addition drops terms
+    // more than 64 binades smaller).
+    if sc.cmp_abs(sa.sub(sb)) != std::cmp::Ordering::Greater {
         return None; // degenerate / impossible
     }
-    let area = 0.25 * ((a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c))).sqrt();
-    fin(area)
+    let area = sa
+        .add(sb.add(sc))
+        .mul(sc.sub(sa.sub(sb)))
+        .mul(sc.add(sa.sub(sb)))
+        .mul(sa.add(sb.sub(sc)))
+        .sqrt()
+        .mul_f64(0.25);
+    area.to_f64()
 }
 
 /// Triangle angles (radians, opposite sides a, b, c) from SSS.

@@ -1181,26 +1181,49 @@ pub fn sanitize(input: &str) -> String {
         let c = chars[i];
         i += 1;
         // Superscript exponent run (`5²`, `5⁻¹`): a power,
-        // not a droppable edge glyph.
-        if matches!(c, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻') {
-            out.push('^');
-            let mut c = c;
-            loop {
-                out.push(match c {
-                    '⁰' => '0',
-                    '¹' => '1',
-                    '²' => '2',
-                    '³' => '3',
-                    '⁻' => '-',
-                    _ => (b'0' + (c as u32 - '⁰' as u32) as u8) as char,
-                });
-                match chars.get(i) {
-                    Some(&n) if matches!(n, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹') => {
-                        c = n;
-                        i += 1;
-                    }
-                    _ => break,
+        // not a droppable edge glyph. The whole run is one
+        // exponent: an optional leading sign then digits. A
+        // sign anywhere else (`5²⁻¹` manufactured `5^2^-1`),
+        // a sign with no digits, or a run with no base to
+        // raise (`²`, `2+²`) becomes a dangling caret the
+        // engine refuses, never a fabricated power operator.
+        if matches!(c, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻' | '⁺') {
+            let mut run = vec![c];
+            while let Some(&n) = chars.get(i) {
+                if matches!(n, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻' | '⁺') {
+                    run.push(n);
+                    i += 1;
+                } else {
+                    break;
                 }
+            }
+            let digits = run.iter().filter(|c| !matches!(c, '⁻' | '⁺')).count();
+            let sign_ok = run
+                .iter()
+                .enumerate()
+                .all(|(idx, c)| !matches!(c, '⁻' | '⁺') || idx == 0);
+            let has_base = out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ')' | '!' | '%'));
+            if digits > 0 && sign_ok && has_base {
+                out.push('^');
+                for c in run {
+                    out.push(match c {
+                        '⁰' => '0',
+                        '¹' => '1',
+                        '²' => '2',
+                        '³' => '3',
+                        '⁻' => '-',
+                        '⁺' => '+',
+                        _ => (b'0' + (c as u32 - '⁰' as u32) as u8) as char,
+                    });
+                }
+            } else {
+                // A dangling caret the engine refuses; a space
+                // separator would trim away at the end and the
+                // base alone would evaluate (`5²⁻¹` as `5`).
+                out.push('^');
             }
         } else {
             match c {

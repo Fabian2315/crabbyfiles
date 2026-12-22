@@ -27,6 +27,12 @@ pub const MAX_ANALYSIS_VALUES: usize = 100_000;
 /// as `1e999`) are rejected, as are datasets over
 /// [`MAX_DATASET_VALUES`].
 pub fn parse_dataset(input: &str) -> Result<Vec<f64>, String> {
+    // Bound the scan itself: 10k numbers need far less than
+    // this, and an unbounded paste was split/trimmed whole
+    // before the value cap ever ran.
+    if input.len() > 1024 * 1024 {
+        return Err("dataset is too large".into());
+    }
     let mut out = Vec::new();
     for tok in input.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let tok = tok.trim();
@@ -560,10 +566,15 @@ impl Date {
     /// calendar convention). Saturates at the supported year
     /// range instead of overflowing.
     pub fn add_months(self, months: i64) -> Date {
-        let total = (self.year as i128) * 12 + (self.month as i128 - 1) + months as i128;
-        let year = total
-            .div_euclid(12)
-            .clamp(-(MAX_DATE_YEAR as i128), MAX_DATE_YEAR as i128) as i64;
+        // Clamp the total month count, not just the year:
+        // clamping the year alone kept the wrapped month, so
+        // Dec of the last supported year + 1 month landed in
+        // Jan of the same year, eleven months backwards.
+        let total = ((self.year as i128) * 12 + (self.month as i128 - 1) + months as i128).clamp(
+            -(MAX_DATE_YEAR as i128) * 12,
+            MAX_DATE_YEAR as i128 * 12 + 11,
+        );
+        let year = total.div_euclid(12) as i64;
         let month = total.rem_euclid(12) as u32 + 1;
         let day = self.day.min(days_in_month(year, month)).max(1);
         Date { year, month, day }
@@ -1132,26 +1143,88 @@ pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
     Some((pop, sample))
 }
 
-/// Standard normal CDF via the Abramowitz-Stegun erf
-/// approximation (|error| < 1.5e-7). Labelled approximate
-/// wherever shown; good for z-table work, not for tails
-/// beyond about 6 sigma where it saturates to 0/1.
+/// Standard normal CDF, computed from the complementary
+/// error function so the tails keep relative accuracy: the
+/// old Abramowitz-Stegun erf approximation (|error| up to
+/// 1.5e-7 absolute) saturated beyond about 6 sigma, and that
+/// absolute dust multiplied by a 1e308 forward in Black-76
+/// pricing swamped the true price by seven orders of
+/// magnitude. NaN in stays NaN, +/-infinity saturate to 1/0.
 pub fn normal_cdf(z: f64) -> f64 {
-    // Clamp approximation dust to a true probability; NaN in
-    // stays NaN, +/-infinity saturate to 1/0.
-    (0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).clamp(0.0, 1.0)
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    let x = z / std::f64::consts::SQRT_2;
+    let cdf = if x >= 0.0 {
+        1.0 - 0.5 * erfc_nonneg(x)
+    } else {
+        0.5 * erfc_nonneg(-x)
+    };
+    cdf.clamp(0.0, 1.0)
 }
 
-fn erf(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-x * x).exp();
-    sign * y
+/// `erfc(x)` for x >= 0: Taylor series for erf below 1.5,
+/// continued fraction for the regularized upper incomplete
+/// gamma `Q(1/2, x^2)` above it (same algorithm as the
+/// engine's erf/erfc, which keeps full relative accuracy
+/// far into the tail).
+fn erfc_nonneg(x: f64) -> f64 {
+    if x <= 1.5 {
+        // erf Taylor series with Neumaier compensation.
+        let mut term = x;
+        let mut sum = x;
+        let mut compensation = 0.0f64;
+        for n in 1..=100u32 {
+            term *= -x * x / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            let total = sum + add;
+            if sum.abs() >= add.abs() {
+                compensation += (sum - total) + add;
+            } else {
+                compensation += (add - total) + sum;
+            }
+            sum = total;
+            if add.abs() <= sum.abs() * 1e-18 {
+                break;
+            }
+        }
+        return 1.0 - (2.0 / std::f64::consts::PI.sqrt()) * (sum + compensation);
+    }
+    if x > 30.0 {
+        return 0.0;
+    }
+    let big_x = x * x;
+    const TINY: f64 = 1e-300;
+    let mut b = big_x + 0.5;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..=1000u32 {
+        let i = i as f64;
+        let an = -i * (i - 0.5);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-16 {
+            break;
+        }
+    }
+    let residual = x.mul_add(x, -big_x);
+    let coeff = x / std::f64::consts::PI.sqrt() * h * (1.0 - residual);
+    if big_x > 600.0 {
+        (-big_x + 700.0).exp() * coeff * (-700.0f64).exp()
+    } else {
+        (-big_x).exp() * coeff
+    }
 }
 
 /// Largest trial count the binomial helpers accept. The PMF
