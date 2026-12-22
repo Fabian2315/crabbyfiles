@@ -7,6 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: extension action/popup/options/side-panel UI model (2026-12-22)
+- **Extensions now have a toolbar-UI state model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented "options/popup/action UI" gap in
+  `crates/crabby-browser` (new `src/extension_action.rs`).
+  Per-extension global vs per-tab overrides for
+  title/popup/icon/enabled/badge text and badge colors over
+  the manifest defaults (an explicitly cleared popup is a
+  real state distinct from never-set, so `onClicked` vs
+  popup resolves correctly), page-action per-tab
+  visibility, per-tab reset on navigation, click dispatch
+  in Chrome's order (hidden/disabled,
+  `openPanelOnActionClick`, popup, queued `onClicked`),
+  one-popup sessions clamped to Chrome's 25x25..800x600
+  bounds, options-page embedded vs open-in-tab decisions
+  with focus-existing, `sidePanel`-gated default/per-tab
+  panel options, panel behavior and per-window panel
+  sessions, and toolbar pinning/order with bounded
+  persistence re-validated on load (runtime badge/title
+  state is not persisted, as in Chrome). The manifest model
+  now retains `options_ui.open_in_tab` and
+  `side_panel.default_path` (previously parsed and dropped)
+  and the package layer cross-checks the panel page exists.
+- Honest limits: model layer only -- no shell rendering of
+  toolbar buttons/popups/options/side panels, no execution
+  of those pages, no `setIcon` imageData, and no `chrome.*`
+  dispatch yet; title/badge/per-tab caps and the default
+  badge background are labeled subset choices, and manifest
+  `default_icon` sizes remain lost in the manifest model.
+  Real-Windows Browser/TLS proof remains owed by Roshan.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

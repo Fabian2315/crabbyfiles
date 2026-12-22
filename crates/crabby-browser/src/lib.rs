@@ -104,7 +104,12 @@
 //! `gupdate` XML parsing, the offer decision engine, and
 //! periodic/manual check scheduling with backoff and
 //! declined-version suppression); neither fetches, downloads,
-//! or executes extension code.
+//! or executes extension code. [`extension_action`] is the
+//! action/popup/options/side-panel UI state model above the
+//! manifest (global vs per-tab overrides, click dispatch
+//! order, popup session bounds, options focus-existing,
+//! side-panel options/behavior, toolbar pinning with bounded
+//! persistence); it renders and executes nothing.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -149,6 +154,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_action;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -254,6 +260,15 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extension_action::{
+    ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
+    BadgeColor, ClickOutcome, ExtensionActionUi, IconSet, OptionsOutcome, PopupCloseReason,
+    PopupSession, SidePanelSession, SidePanelView, DEFAULT_BADGE_BACKGROUND,
+    DEFAULT_BADGE_TEXT_COLOR, MAX_ACTION_CHANGE_RECORDS, MAX_ACTION_EXTENSIONS,
+    MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
+    MAX_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
+    POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,

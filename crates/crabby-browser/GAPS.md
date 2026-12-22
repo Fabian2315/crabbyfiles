@@ -330,7 +330,36 @@ what is real today; this file is the owed list.
   backoff and manual-throttle constants are labeled subset
   choices, not Chrome-exact). Inspecting,
   unpacking, or registering a package executes nothing. The
-  declarativeNetRequest static-ruleset model landed on top
+  action/popup/options/side-panel UI state model landed
+  beside the registry (2026-12-22,
+  `src/extension_action.rs`): global vs per-tab overrides
+  for title/popup/icon/enabled/badge text and colors over
+  the manifest defaults (explicit popup clearing distinct
+  from never-set, so `onClicked` vs popup is a real state),
+  page-action per-tab visibility, per-tab reset on
+  navigation (side-panel per-tab options survive it, die
+  with the tab), click dispatch in Chrome's order
+  (hidden/disabled, `openPanelOnActionClick`, popup, queued
+  `onClicked`), one-popup sessions clamped to Chrome's
+  25x25..800x600 bounds with focus-loss/navigation close,
+  options-page embedded vs open-in-tab decisions with
+  focus-existing (the manifest model now retains
+  `options_ui.open_in_tab` and `side_panel.default_path`,
+  and the package layer cross-checks the panel page),
+  `sidePanel`-permission-gated default/per-tab panel
+  options, panel behavior and per-window panel sessions
+  whose content follows the active tab, and toolbar
+  pinning/order with bounded persistence re-validated on
+  load (runtime badge/title/popup state is not persisted,
+  as in Chrome; title/badge/per-tab caps and the default
+  badge background are labeled subset choices, and manifest
+  `default_icon` sizes are lost by the manifest model so
+  those icons carry unknown size). Still owed on this
+  surface: shell rendering of toolbar buttons/popups/
+  options/side panels (Light/Dark/Glass), executing those
+  pages, `setIcon` imageData, context-menu/command
+  surfaces, and the `chrome.*` dispatch into the model.
+  The declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,
   `src/declarative_net.rs`): ruleset parse/validate with
   collected diagnostics, Chrome `urlFilter`/`regexFilter`

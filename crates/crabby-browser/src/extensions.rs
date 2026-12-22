@@ -903,6 +903,13 @@ pub struct ExtensionManifest {
     pub commands: Vec<String>,
     pub devtools_page: Option<String>,
     pub options_page: Option<String>,
+    /// `options_ui.open_in_tab`; a legacy `options_page`-only
+    /// manifest opens in a full tab, `options_ui` embeds by
+    /// default. Meaningful only with `options_page` set.
+    pub options_open_in_tab: bool,
+    /// `side_panel.default_path`, retained for the action /
+    /// side-panel UI model (`crate::extension_action`).
+    pub side_panel_default_path: Option<String>,
     pub update_url: Option<String>,
     pub homepage_url: Option<String>,
     pub author: Option<String>,
@@ -1060,7 +1067,7 @@ fn msg_placeholders(text: &str) -> Vec<String> {
 /// A resource path inside the extension package: relative,
 /// `/`-separated, no escape above the root, no scheme/drive,
 /// no control characters. Returns the cleaned path.
-fn validate_resource_path(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_resource_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("resource path is empty".into());
     }
@@ -2029,19 +2036,40 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
     }
     m.devtools_page = v.resource_field(&root, "devtools_page", "$", &[".html", ".htm"]);
     m.options_page = v.resource_field(&root, "options_page", "$", &[".html", ".htm"]);
+    // Legacy `options_page` opens in a full tab; `options_ui`
+    // embeds unless `open_in_tab` says otherwise, and its page
+    // wins when both are declared (Chrome's precedence).
+    m.options_open_in_tab = m.options_page.is_some();
     if let Some(options_ui) = root.get("options_ui") {
-        if m.options_page.is_none() {
-            m.options_page =
-                v.resource_field(options_ui, "page", "$.options_ui", &[".html", ".htm"]);
+        if !matches!(options_ui, Json::Obj(_)) {
+            v.error("$.options_ui", "\"options_ui\" must be an object");
+        } else {
+            if let Some(page) =
+                v.resource_field(options_ui, "page", "$.options_ui", &[".html", ".htm"])
+            {
+                m.options_page = Some(page);
+                m.options_open_in_tab = false;
+            }
+            if let Some(open_in_tab) = v.bool_field(options_ui, "open_in_tab", "$.options_ui") {
+                m.options_open_in_tab = open_in_tab;
+            }
+            // `chrome_style` is accepted and ignored: it only
+            // restyles Chrome's embedded options chrome, which
+            // this model does not reproduce.
+            let _ = v.bool_field(options_ui, "chrome_style", "$.options_ui");
         }
     }
     if let Some(side_panel) = root.get("side_panel") {
-        let _ = v.resource_field(
-            side_panel,
-            "default_path",
-            "$.side_panel",
-            &[".html", ".htm"],
-        );
+        if !matches!(side_panel, Json::Obj(_)) {
+            v.error("$.side_panel", "\"side_panel\" must be an object");
+        } else {
+            m.side_panel_default_path = v.resource_field(
+                side_panel,
+                "default_path",
+                "$.side_panel",
+                &[".html", ".htm"],
+            );
+        }
     }
     m.author = v.string_field(&root, "author", "$", false);
     m.homepage_url = v.string_field(&root, "homepage_url", "$", false);

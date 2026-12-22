@@ -464,6 +464,26 @@ Real today:
   Decides only: nothing fetches, downloads, or installs an
   offer yet, and there is no store client or
   `chrome.runtime.requestUpdateCheck` surface (see GAPS.md).
+- **Extension action/popup/options/side-panel UI model**
+  (`src/extension_action.rs`): per-extension toolbar state
+  over the manifest -- global vs per-tab overrides for
+  title/popup/icon/enabled/badge text and colors (explicit
+  popup clearing distinct from never-set), page-action
+  per-tab visibility, navigation reset of per-tab state,
+  click dispatch in Chrome's order (hidden/disabled,
+  `openPanelOnActionClick`, popup, queued `onClicked`),
+  one-popup sessions clamped to Chrome's 25x25..800x600
+  bounds, options-page embedded vs open-in-tab decisions
+  with focus-existing, `sidePanel`-gated default/per-tab
+  panel options and per-window panel sessions, and toolbar
+  pinning/order with bounded persistence re-validated on
+  load (runtime badge/title state is not persisted, as in
+  Chrome). The manifest model now retains
+  `options_ui.open_in_tab` and `side_panel.default_path`
+  (the package layer cross-checks the panel page exists).
+  Model only: no shell rendering, no popup/options/panel
+  page execution, and no `chrome.*` dispatch yet (see
+  GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -651,6 +671,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_update.rs` -- extension update-check
   model: `update_url` planning, `gupdate` XML parsing,
   offer decisions, check scheduling/backoff, persistence.
+- `src/extension_action.rs` -- extension action/popup/
+  options/side-panel UI state model: global vs per-tab
+  overrides, click dispatch, popup bounds, options
+  focus-existing, panel options/behavior, toolbar pinning.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.
