@@ -717,6 +717,10 @@ app, the testing still owed before the app can be called done.
       LibreOffice; open theirs in Crabby)
 - [ ] Formula correctness cross-check (Sheets *IFS, MATCH/INDEX,
       wildcards) against LibreOffice results
+- [ ] TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the `_xlfn.` /
+      `COM.MICROSOFT.*` spellings and edge semantics (empty
+      delimiter, match_end, blank coercion) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 
