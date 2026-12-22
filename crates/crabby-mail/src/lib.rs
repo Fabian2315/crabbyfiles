@@ -56,6 +56,12 @@ pub fn now_unix() -> i64 {
 
 pub mod charset_mb;
 mod charset_mb_tables;
+pub mod pop3;
+pub use pop3::{
+    plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
+    Pop3FetchOptions, Pop3FetchReport, Pop3Listing, Pop3State, Pop3Uid, MAX_POP3_LISTING,
+    MAX_POP3_MESSAGE_BYTES,
+};
 pub mod protocol;
 pub mod sasl;
 pub use protocol::{

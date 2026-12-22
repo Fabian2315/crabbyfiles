@@ -351,6 +351,14 @@ app, the testing still owed before the app can be called done.
 - [ ] Real IMAP/SMTP server interop (IDLE, APPEND, expunge,
       CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
       PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN)
+- [ ] Real POP3 server interop for `src/pop3.rs`
+      (2026-12-22): implicit-TLS and STLS against a real
+      server, APOP/SASL variants per provider, UIDL
+      stability across sessions, delete-after-download
+      commit on QUIT vs disconnect, oversized-message
+      drain; POP3 account kind + setup GUI wiring owed
+      before any of this is user-reachable. VM proof:
+      mock-stream unit tests only.
 - [ ] OAuth sign-in with a real provider account (client ID owed)
 - [ ] PGP/Sieve if implemented; multi-folder sync against a
       second client on the same account
