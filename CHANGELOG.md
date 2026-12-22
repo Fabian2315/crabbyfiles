@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: extension package verification + unpack (2026-12-22)
+- **Crabby Browser can open real extension packages**
+  (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_package.rs` sits above
+  the manifest and declarativeNetRequest models: CRX3 header
+  parse (bounded protobuf) with RSA/ECDSA proof verification
+  over the CRX3 signed data, `crx_id` binding and extension-ID
+  derivation, legacy CRX2 (SHA-256 verified; SHA-1-era
+  signatures reported unverified and not installable), and
+  unsigned zip sideload packages (ID from the manifest `key`
+  when present, unpack-path ID helper otherwise). The zip
+  reader is bounded and hostile-input hardened: zip64,
+  self-extracting prefix shift, stored/deflate via the own
+  inflate, CRC-32 verification, encrypted/symlink/special-file
+  refusal, traversal/DOS-reserved/duplicate/case-collision path
+  refusal, and entry/per-file/total/ratio caps. Packages are
+  cross-checked against their manifest: root `manifest.json`
+  required (nested one named), every referenced file present
+  (icons, content scripts, background, action, options,
+  devtools, sandbox, URL overrides, web-accessible resources),
+  declarativeNetRequest static rulesets loaded and validated
+  from the package, `_locales` `__MSG_` name/description
+  resolution, and manifest-`key`/CRX identity agreement. A
+  contained unpack writer refuses non-installable packages,
+  non-empty/symlinked targets, overwrites and symlink
+  components.
+- Honest limits: inspecting or unpacking grants and executes
+  nothing -- still no extension runtime, content-script
+  injection, `chrome.*` API, install/consent UI, update
+  checks, or `_metadata/` verified-contents checking (see
+  `crates/crabby-browser/GAPS.md`). VM tests only; the Browser
+  TLS ROOT-store fix still awaits Roshan's real-Windows retest.
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,

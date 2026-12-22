@@ -403,9 +403,21 @@ Real today:
   with its JSON path), Chrome match-pattern grammar and
   matching (`<all_urls>`, `*.host`, include/exclude globs),
   and an install-consent inventory (permission risk tiers,
-  host-access breadth, plain-language warnings). Parse/
-  validate layer only: no extension runtime, install, or
-  `chrome.*` API yet (see GAPS.md).
+  host-access breadth, plain-language warnings).
+- **Extension package layer** (`src/extension_package.rs`):
+  opens real `.crx`/`.zip` packages -- CRX3 RSA/ECDSA proof
+  verification over the signed data with `crx_id` binding
+  and extension-ID derivation, legacy CRX2, unsigned zip
+  sideload (ID from the manifest `key` when present) -- over
+  a bounded zip reader (zip64, stored/deflate, CRC-32,
+  encrypted/symlink/traversal/duplicate/case-collision
+  refusal, entry/size/ratio caps), cross-checked against
+  the manifest (root `manifest.json`, referenced files
+  present, declarativeNetRequest rulesets loaded and
+  validated from the package, `_locales` `__MSG_`
+  resolution), with a contained unpack writer. Inspecting
+  or unpacking grants and executes nothing: no extension
+  runtime or `chrome.*` API yet (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -557,6 +569,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   (handshake, frame codec, reassembly, state machine).
 - `src/extensions.rs` -- MV2/MV3 extension manifest
   parse/validate, match patterns, consent inventory.
+- `src/extension_package.rs` -- CRX3/CRX2/zip extension
+  package verification, bounded unpack, manifest
+  cross-checks.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate + request evaluation model.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
