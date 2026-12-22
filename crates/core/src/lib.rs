@@ -277,9 +277,10 @@ pub use folder_compare::{
     apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
     sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+    FolderHashMode, FolderRenameCandidate, FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
+    FolderSyncApplyOptions, FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan,
+    FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES,
+    MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,

@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder-compare renames + duplicate byte-confirmation (2026-12-21)
+- Folder compare now reports probable rename/move candidates:
+  one-sided files with equal size and SHA-256 pair up
+  deterministically (hashing one-sided files only when an
+  opposite one-sided file shares their size), ambiguous
+  buckets and case-only spellings are flagged, zero-byte and
+  rename-plus-edit pairs are never claimed, and hash mode
+  `Never` reports none. Sync planning is unchanged.
+- A scan failure (unreadable folder, vanished entry) now marks
+  the comparison truncated/partial instead of complete, so an
+  unseen subtree never reads as identical and mirror deletes
+  are refused from such a scan; `max_depth: 0` scans nothing
+  and reports truncation honestly.
+- The duplicate finder byte-compares full-hash groups before
+  reporting them (streaming, stability-checked), so different
+  content can never group even under a hash collision;
+  unreadable/changed members are skipped, not grouped.
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline

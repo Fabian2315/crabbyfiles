@@ -1,5 +1,11 @@
 //! Duplicate finder: group by size first (cheap), then SHA-256 only
-//! same-size candidates.
+//! same-size candidates, then byte-compare confirmation: a group
+//! is reported only when members are byte-identical to the group
+//! representative, so even a (simulated or real) full-hash
+//! collision can never group different content. The byte pass
+//! streams in bounded chunks and re-checks size/mtime stability;
+//! an unreadable or changed member is skipped, never grouped on
+//! hash evidence alone.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -204,6 +210,112 @@ fn stable_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
     Some(digest)
 }
 
+/// Streaming byte equality with stability checks. `None` when
+/// either file cannot be read or changed during the compare.
+fn files_byte_equal(a: &Path, b: &Path, size: u64, cancel: &AtomicBool) -> Option<bool> {
+    let meta_a = fs::metadata(a).ok()?;
+    let meta_b = fs::metadata(b).ok()?;
+    if meta_a.len() != size || meta_b.len() != size {
+        return None;
+    }
+    let mut fa = fs::File::open(a).ok()?;
+    let mut fb = fs::File::open(b).ok()?;
+    let mut bufa = [0u8; 64 * 1024];
+    let mut bufb = [0u8; 64 * 1024];
+    let mut seen: u64 = 0;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let na = read_full(&mut fa, &mut bufa)?;
+        let nb = read_full(&mut fb, &mut bufb)?;
+        if na != nb || bufa[..na] != bufb[..nb] {
+            return Some(false);
+        }
+        if na == 0 {
+            break;
+        }
+        seen = seen.saturating_add(na as u64);
+    }
+    if seen != size {
+        return None;
+    }
+    let after_a = fs::metadata(a).ok()?;
+    let after_b = fs::metadata(b).ok()?;
+    if after_a.len() != size
+        || after_b.len() != size
+        || after_a.modified().ok() != meta_a.modified().ok()
+        || after_b.modified().ok() != meta_b.modified().ok()
+    {
+        return None;
+    }
+    Some(true)
+}
+
+fn read_full(file: &mut fs::File, buf: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
+/// Split one full-hash bucket into byte-identical subgroups
+/// (chief2341). Members that error or change are counted in
+/// `skipped` and dropped; a hash collision therefore yields
+/// separate subgroups (or singletons, dropped by the caller),
+/// never a mixed group. Deterministic: candidates are sorted
+/// first and subgroups keep first-appearance order.
+fn confirm_by_bytes(
+    mut candidates: Vec<PathBuf>,
+    size: u64,
+    cancel: &AtomicBool,
+    skipped: &mut usize,
+) -> Vec<Vec<PathBuf>> {
+    candidates.sort();
+    let mut subgroups: Vec<Vec<PathBuf>> = Vec::new();
+    for path in candidates {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut placed = false;
+        let mut errored = false;
+        for group in subgroups.iter_mut() {
+            match files_byte_equal(&group[0], &path, size, cancel) {
+                Some(true) => {
+                    group.push(path.clone());
+                    placed = true;
+                    break;
+                }
+                Some(false) => continue,
+                None => {
+                    errored = true;
+                    break;
+                }
+            }
+        }
+        if !placed {
+            if errored {
+                *skipped += 1;
+            } else {
+                // New representative: prove it is readable and
+                // stable at the collected size before it can
+                // anchor a group (self-compare).
+                match files_byte_equal(&path, &path, size, cancel) {
+                    Some(true) => subgroups.push(vec![path]),
+                    _ => *skipped += 1,
+                }
+            }
+        }
+    }
+    subgroups
+}
+
 /// Find duplicate files under the given roots. Groups are sorted by
 /// wasted bytes descending; paths within a group are sorted.
 pub fn find_duplicates(roots: &[PathBuf], include_empty: bool) -> Vec<DuplicateGroup> {
@@ -288,14 +400,25 @@ pub fn find_duplicates_with(
                     None => report.skipped += 1,
                 }
             }
-            for (hash, mut dup_paths) in by_hash {
-                if dup_paths.len() >= 2 {
-                    dup_paths.sort();
-                    groups.push(DuplicateGroup {
-                        size,
-                        sha256_hex: to_hex(&hash),
-                        paths: dup_paths,
-                    });
+            for (hash, dup_paths) in by_hash {
+                if dup_paths.len() < 2 {
+                    continue;
+                }
+                // Byte-compare confirmation (chief2341): hash
+                // equality alone never groups different bytes.
+                for mut subgroup in confirm_by_bytes(dup_paths, size, cancel, &mut report.skipped) {
+                    if subgroup.len() >= 2 {
+                        subgroup.sort();
+                        groups.push(DuplicateGroup {
+                            size,
+                            sha256_hex: to_hex(&hash),
+                            paths: subgroup,
+                        });
+                    }
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    report.cancelled = true;
+                    break;
                 }
             }
         }
@@ -663,5 +786,59 @@ mod chief1641_model_tests {
             ..DuplicateReport::default()
         };
         assert_eq!(report.total_wasted_bytes(), u64::MAX);
+    }
+    #[test]
+    fn chief2341_hash_collision_never_groups_different_bytes() {
+        // Simulate a full-hash collision: same bucket, different
+        // bytes. Byte confirmation must split, never mix.
+        let dir = TempDir::new("collision");
+        let a = dir.write("a.bin", b"aaaa");
+        let b = dir.write("b.bin", b"bbbb");
+        let c = dir.write("c.bin", b"aaaa");
+        let d = dir.write("d.bin", b"bbbb");
+        let mut skipped = 0;
+        let groups = confirm_by_bytes(
+            vec![d.clone(), b.clone(), c.clone(), a.clone()],
+            4,
+            &AtomicBool::new(false),
+            &mut skipped,
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(groups, vec![vec![a, c], vec![b, d]]);
+        // A vanished member is skipped, not grouped on hash alone.
+        let mut skipped = 0;
+        let groups = confirm_by_bytes(
+            vec![dir.path().join("gone.bin")],
+            4,
+            &AtomicBool::new(false),
+            &mut skipped,
+        );
+        assert!(groups.is_empty() && skipped == 1);
+    }
+
+    #[test]
+    fn chief2341_sparse_files_middle_difference_not_grouped() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = TempDir::new("sparse");
+        let make = |name: &str, middle: u8| {
+            let path = dir.path().join(name);
+            let mut f = fs::File::create(&path).unwrap();
+            f.set_len(4 * 1024 * 1024).unwrap();
+            f.seek(SeekFrom::Start(2 * 1024 * 1024)).unwrap();
+            f.write_all(&[middle]).unwrap();
+            path
+        };
+        let a = make("a.bin", 1);
+        let b = make("b.bin", 2);
+        let c = make("c.bin", 1);
+        let report = find_duplicates_with(
+            &[dir.path().to_path_buf()],
+            &DuplicateOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        );
+        assert_eq!(report.groups.len(), 1, "{report:?}");
+        assert_eq!(report.groups[0].paths, vec![a, c]);
+        assert!(!report.groups[0].paths.contains(&b));
     }
 }
