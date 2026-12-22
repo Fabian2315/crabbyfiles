@@ -147,6 +147,21 @@ Mouse wheel scrolls lists.
 - Unknown apps are allowed on first post (OS convention) and
   appear in Apps to be tightened. This is separate from the
   agent API, which is deny-by-default.
+- Silenced notifications (focus / DND / quiet hours /
+  banners-off) also queue into a bounded, title-only digest
+  (`src/digest.rs`): policy interval (default 1h), flush
+  threshold (20) and max age (7d), per-app/total caps with
+  oldest-non-critical eviction, grouped summary rendering
+  (critical groups first, repeat counts, bounded body, no
+  body text ever). Handling the live item (read, dismiss,
+  action, clear, expiry) removes it from the digest;
+  transient items never queue. The queue and policy persist
+  in the shared store (`digestcfg`/`digest` lines, older
+  binaries skip them) and three-way merge with deletion
+  winning and policy conflicts resolving restrictively.
+  This is the center-side queue for its own store; the shell
+  crate's scheduled-digest planner is a separate surface and
+  the two are not unified yet.
 
 ## Semantic agent API
 
@@ -192,6 +207,10 @@ library facade, not a network endpoint.
   casual impersonation and privilege inheritance, it does
   not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
+- The digest model is not yet driven by the GUI: nothing
+  calls `take_due_digest` on a timer or banners the summary,
+  there is no per-app digest opt-out (global policy only),
+  and no agent verb exposes it yet.
 - Quiet-hours/schedule clock uses a fixed local UTC offset
   (env / system `date`, `--offset-min` override); there is no
   timezone database, so DST transitions are not applied.

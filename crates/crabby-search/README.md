@@ -72,14 +72,31 @@ audit, and undo — not a network endpoint.
 - `explain` — Search Leap-3: query explanation (scope/terms/
   phrases/exclusions/operators), category grouping + facet
   counts, bounded result pagination, and typo-correction
-  suggestions drawn only from candidate titles. Model only;
-  overlay/agent wiring is owed (no UI surface changed).
+  suggestions drawn only from candidate titles. Wired into
+  the agent facade as `explain_query` (see `agent` below);
+  overlay chips rendering is still owed.
+- `query_recovery` — query diagnostics + zero-result recovery:
+  validates a query against the operator grammar the index
+  really implements (invalid/empty values, near-miss operator
+  names with a rewritten fix, contradictory ext/kind/size/date
+  filters, term caps), and plans ordered widening rewrites
+  built only from the user's own tokens. Also behind the
+  agent `explain_query` verb; overlay chips rendering is
+  owed, like `explain`.
 - `calc` — arithmetic evaluator (`+ - * / % ^`, parens,
   percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/trig).
 - `agent` — semantic facade: query/execute/undo behind
   permissions, clipboard withholding + sensitive masking,
   destructive confirmation, audit; catalog executes return a
   validated host plan with `wired: false` until the host spawns it.
+  `explain_query` wires `explain` + `query_recovery` behind
+  the same gates: parse summary, facet/group counts over
+  visible results (clipboard counts as 0 without permission,
+  capped counts flagged), diagnostics always, relaxations
+  and typo suggestions only on zero visible results, with
+  suggestion words drawn only from titles the caller may
+  already see (clipboard needs `can_read_clipboard`,
+  sensitive titles need `can_read_sensitive`).
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

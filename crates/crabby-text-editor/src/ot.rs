@@ -100,7 +100,18 @@ impl OpBuilder {
         if c.is_empty() || self.error.is_some() {
             return;
         }
-        if self.components.len() > MAX_COMPONENTS {
+        // Refuse at the cap, not past it: `> MAX` here let
+        // the builder emit MAX+1 components, an operation
+        // `build` returned Ok but `validate`/`apply` then
+        // rejected (false-ready). Merging into the last
+        // component needs no new slot, so allow that.
+        let merges = matches!(
+            (self.components.last(), &c),
+            (Some(Component::Retain(_)), Component::Retain(_))
+                | (Some(Component::Delete(_)), Component::Delete(_))
+                | (Some(Component::Insert(_)), Component::Insert(_))
+        );
+        if self.components.len() >= MAX_COMPONENTS && !merges {
             self.fail("too many components");
             return;
         }
@@ -140,11 +151,21 @@ impl OpBuilder {
         self
     }
     pub fn insert(&mut self, text: &str) -> &mut Self {
-        let n = text.chars().count();
-        if n > MAX_INSERT_CHARS {
+        if text.chars().count() > MAX_INSERT_CHARS {
             self.fail("insert too large");
             return self;
         }
+        self.insert_internal(text)
+    }
+
+    /// Insert without the per-insert cap, for transform /
+    /// compose / invert re-emitting an already-validated
+    /// component: adjacent inserts merge past
+    /// [`MAX_INSERT_CHARS`], and refusing the merged whole
+    /// made valid operations non-closed under those ops.
+    /// The aggregate target cap still applies.
+    fn insert_internal(&mut self, text: &str) -> &mut Self {
+        let n = text.chars().count();
         match self.target_len.checked_add(n) {
             Some(t) if t <= MAX_DOC_CHARS => {
                 self.target_len = t;
@@ -311,9 +332,10 @@ impl Operation {
         for c in &self.components {
             match c {
                 Component::Retain(n) => {
-                    for ch in chars.iter().skip(pos).take(*n) {
-                        out.push(*ch);
-                    }
+                    // Slice, never skip(pos): skip re-walks
+                    // from 0 per component, quadratic in
+                    // components x document length.
+                    out.extend(chars[pos..pos + n].iter());
                     pos += n;
                 }
                 Component::Insert(t) => out.push_str(t),
@@ -339,8 +361,8 @@ impl Operation {
                     b.delete(t.chars().count());
                 }
                 Component::Delete(n) => {
-                    let restored: String = chars.iter().skip(pos).take(*n).collect();
-                    b.insert(&restored);
+                    let restored: String = chars[pos..pos + n].iter().collect();
+                    b.insert_internal(&restored);
                     pos += n;
                 }
             }
@@ -373,7 +395,7 @@ impl Operation {
                 }
                 (_, Some(Component::Insert(t))) => {
                     let t = t.clone();
-                    out.insert(&t);
+                    out.insert_internal(&t);
                     b.advance(t.chars().count());
                 }
                 (None, _) | (_, None) => {
@@ -388,9 +410,9 @@ impl Operation {
                         (Component::Retain(_), Component::Delete(_)) => {
                             out.delete(n);
                         }
-                        (Component::Insert(t), Component::Retain(_)) => {
-                            let part: String = t.chars().skip(a.offset).take(n).collect();
-                            out.insert(&part);
+                        (Component::Insert(_), Component::Retain(_)) => {
+                            let part = a.peek_text(n);
+                            out.insert_internal(&part);
                         }
                         (Component::Insert(_), Component::Delete(_)) => {
                             // Inserted then deleted: cancels out.
@@ -407,18 +429,29 @@ impl Operation {
 }
 
 /// Cursor over components with an intra-component char offset.
+///
+/// Char lengths are cached up front and the insert byte
+/// offset advances monotonically: recounting an insert's
+/// chars (`char_len`) and `chars().skip(offset)` on every
+/// step made compose/transform quadratic when one large
+/// insert met many small components on the other side.
 struct Cursor<'a> {
     comps: &'a [Component],
+    char_lens: Vec<usize>,
     idx: usize,
     offset: usize,
+    /// Byte offset of `offset` inside an Insert component.
+    byte_offset: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(comps: &'a [Component]) -> Cursor<'a> {
         Cursor {
+            char_lens: comps.iter().map(|c| c.char_len()).collect(),
             comps,
             idx: 0,
             offset: 0,
+            byte_offset: 0,
         }
     }
     fn peek(&self) -> Option<&'a Component> {
@@ -426,8 +459,9 @@ impl<'a> Cursor<'a> {
     }
     /// Remaining chars in the current component.
     fn take_len(&self) -> usize {
-        self.peek()
-            .map(|c| c.char_len().saturating_sub(self.offset))
+        self.char_lens
+            .get(self.idx)
+            .map(|len| len.saturating_sub(self.offset))
             .unwrap_or(0)
     }
     fn advance(&mut self, mut n: usize) {
@@ -436,19 +470,40 @@ impl<'a> Cursor<'a> {
             if remaining == 0 {
                 break;
             }
-            if n < remaining {
-                self.offset += n;
-                n = 0;
-            } else {
-                n -= remaining;
+            let step = n.min(remaining);
+            if let Some(Component::Insert(t)) = self.peek() {
+                // Walk only the chars being consumed; each
+                // insert char is visited once per cursor.
+                for ch in t[self.byte_offset..].chars().take(step) {
+                    self.byte_offset += ch.len_utf8();
+                }
+            }
+            self.offset += step;
+            n -= step;
+            if self.offset >= self.char_lens[self.idx] {
                 self.idx += 1;
                 self.offset = 0;
+                self.byte_offset = 0;
             }
         }
     }
     fn remaining_text(&self) -> String {
         match self.peek() {
-            Some(Component::Insert(t)) => t.chars().skip(self.offset).collect(),
+            Some(Component::Insert(t)) => t[self.byte_offset..].to_string(),
+            _ => String::new(),
+        }
+    }
+    /// The next `n` chars of the current Insert component
+    /// without consuming them.
+    fn peek_text(&self, n: usize) -> String {
+        match self.peek() {
+            Some(Component::Insert(t)) => {
+                let rest = &t[self.byte_offset..];
+                match rest.char_indices().nth(n) {
+                    Some((end, _)) => rest[..end].to_string(),
+                    None => rest.to_string(),
+                }
+            }
             _ => String::new(),
         }
     }
@@ -486,14 +541,14 @@ pub fn transform(
             {
                 let text = ca.remaining_text();
                 let n = text.chars().count();
-                a_out.insert(&text);
+                a_out.insert_internal(&text);
                 b_out.retain(n);
                 ca.advance(n);
             }
             (_, Some(Component::Insert(_))) => {
                 let text = cb.remaining_text();
                 let n = text.chars().count();
-                b_out.insert(&text);
+                b_out.insert_internal(&text);
                 a_out.retain(n);
                 cb.advance(n);
             }
@@ -831,5 +886,28 @@ mod tests {
             let b = op(&doc, pb, db, "BBB", "b");
             converge(&doc, &a, &b);
         }
+    }
+    #[test]
+    fn proof7_ot_large_merged_insert_roundtrips() {
+        // Adjacent inserts merge past the per-insert cap, but
+        // transform/compose/invert re-inserted the merged
+        // component through the capped path and refused a
+        // valid operation.
+        let mut b = OpBuilder::new();
+        b.insert(&"a".repeat(600_000));
+        b.insert(&"b".repeat(600_000));
+        let op = b.build("x", 1).unwrap();
+        let identity = Operation::identity(0, "y", 1).unwrap();
+        let (a2, _) = transform(&op, &identity, true).unwrap();
+        assert_eq!(a2.target_len, 1_200_000);
+        let composed = identity.compose(&op).unwrap();
+        assert_eq!(composed.target_len, 1_200_000);
+        // Invert of a >cap delete.
+        let mut b = OpBuilder::new();
+        b.delete(1_500_000);
+        let del = b.build("x", 1).unwrap();
+        let doc = "z".repeat(1_500_000);
+        let inv = del.invert(&doc).unwrap();
+        assert_eq!(inv.target_len, 1_500_000);
     }
 }

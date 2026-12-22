@@ -606,8 +606,18 @@ impl FillMetric {
 }
 
 fn luma_of(px: u32) -> f32 {
-    let [_, r, g, b] = channels(px);
-    0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
+    // Alpha-weighted: invisible stored RGB has no luma.
+    let [a, r, g, b] = channels(px);
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) * a as f32 / 255.0
+}
+
+/// Canonical form for matching: alpha 0 erases stored RGB.
+fn canonical(px: u32) -> u32 {
+    if px >> 24 == 0 {
+        0
+    } else {
+        px
+    }
 }
 
 /// Does `px` match `seed` within `tolerance` under `metric`?
@@ -617,6 +627,7 @@ fn luma_of(px: u32) -> f32 {
 /// Larger tolerances simply match everything.
 pub fn color_matches(seed: u32, px: u32, tolerance: u16, metric: FillMetric) -> bool {
     let tol = tolerance as f32;
+    let (seed, px) = (canonical(seed), canonical(px));
     let (s, p) = (channels(seed), channels(px));
     match metric {
         FillMetric::Chebyshev => (0..4).all(|i| s[i].abs_diff(p[i]) as f32 <= tol),
@@ -709,7 +720,8 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
     let mut matched = 0u64;
     let mut perimeter = 0u64;
     let mut touches_border = false;
-    let mut sums = [0u64; 4];
+    // Premultiplied sums: mean RGB is over visible colour.
+    let mut sums = [0f64; 4];
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, -1i32, -1i32);
     for y in 0..h {
         for x in 0..w {
@@ -726,8 +738,9 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
                 touches_border = true;
             }
             let ch = channels(canvas.pixels[i]);
-            for c in 0..4 {
-                sums[c] += ch[c] as u64;
+            sums[0] += ch[0] as f64;
+            for c in 1..4 {
+                sums[c] += ch[c] as f64 * ch[0] as f64 / 255.0;
             }
             for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
                 if nx < 0 || ny < 0 || nx >= w || ny >= h || !mask[(ny * w + nx) as usize] {
@@ -738,7 +751,7 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
     }
     let total = canvas.pixels.len() as u64;
     WandReport {
-        seed_color,
+        seed_color: canonical(seed_color),
         matched,
         fraction: if total == 0 {
             0.0
@@ -755,12 +768,14 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
                 height: (max_y - min_y + 1) as u32,
             })
         },
-        mean_color: if matched == 0 {
+        mean_color: if matched == 0 || sums[0] <= 0.0 {
             0
         } else {
-            let mut px = 0u32;
-            for c in 0..4 {
-                px |= (((sums[c] + matched / 2) / matched) as u32) << (24 - 8 * c as u32);
+            let mean_a = sums[0] / matched as f64;
+            let mut px = (mean_a.round().clamp(0.0, 255.0) as u32) << 24;
+            for c in 1..4 {
+                let straight = (sums[c] / matched as f64) * 255.0 / mean_a;
+                px |= (straight.round().clamp(0.0, 255.0) as u32) << (24 - 8 * c as u32);
             }
             px
         },
@@ -1058,9 +1073,19 @@ pub fn delta_e_76(a: Lab, b: Lab) -> f32 {
 
 /// CIEDE2000 ΔE, the perceptual difference palette tooling
 /// actually wants (~1.0 is a just-noticeable difference).
-/// Non-finite components yield `f32::INFINITY`.
+/// Non-finite or out-of-gamut components (L outside
+/// `0..=100`, a/b beyond ±512) yield `f32::INFINITY`:
+/// huge finite values overflowed `c^7` to inf/inf = NaN,
+/// which the final `.max(0.0)` turned into a false 0.0
+/// ("identical") for maximally different colours.
 pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
-    if ![a.l, a.a, a.b, b.l, b.a, b.b].iter().all(|v| v.is_finite()) {
+    let in_range = |c: Lab| {
+        [c.l, c.a, c.b].iter().all(|v| v.is_finite())
+            && (0.0..=100.0).contains(&c.l)
+            && c.a.abs() <= 512.0
+            && c.b.abs() <= 512.0
+    };
+    if !in_range(a) || !in_range(b) {
         return f32::INFINITY;
     }
     let (l1, a1, b1) = (a.l as f64, a.a as f64, a.b as f64);
@@ -1068,7 +1093,9 @@ pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
     let c1 = (a1 * a1 + b1 * b1).sqrt();
     let c2 = (a2 * a2 + b2 * b2).sqrt();
     let c_mean = (c1 + c2) / 2.0;
-    let g = 0.5 * (1.0 - (c_mean.powi(7) / (c_mean.powi(7) + 25f64.powi(7))).sqrt());
+    // Stable form of c^7/(c^7+25^7): no overflow at large c.
+    let ratio = |c: f64| 1.0 / (1.0 + (25.0 / c.max(1e-12)).powi(7));
+    let g = 0.5 * (1.0 - ratio(c_mean).sqrt());
     let a1p = a1 * (1.0 + g);
     let a2p = a2 * (1.0 + g);
     let c1p = (a1p * a1p + b1 * b1).sqrt();
@@ -1110,7 +1137,7 @@ pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
         + 0.32 * (3.0 * h_mean + 6.0).to_radians().cos()
         - 0.20 * (4.0 * h_mean - 63.0).to_radians().cos();
     let d_theta = 30.0 * (-((h_mean - 275.0) / 25.0).powi(2)).exp();
-    let r_c = 2.0 * (c_mean_p.powi(7) / (c_mean_p.powi(7) + 25f64.powi(7))).sqrt();
+    let r_c = 2.0 * ratio(c_mean_p).sqrt();
     let s_l = 1.0 + 0.015 * (l_mean - 50.0).powi(2) / (20.0 + (l_mean - 50.0).powi(2)).sqrt();
     let s_c = 1.0 + 0.045 * c_mean_p;
     let s_h = 1.0 + 0.015 * c_mean_p * t;
@@ -1478,20 +1505,32 @@ pub fn draw_jittered_stroke(
     let radius = clamp_or(radius, 0.5, 256.0, 6.0);
     let hardness = clamp_or(hardness, 0.0, 1.0, 0.85);
     let base_a = ((color >> 24) & 0xff) as f32;
-    let mut laid = 0usize;
+    // Plan and charge stamps x clipped stamp area before
+    // painting (proof round 8): sample count and radius
+    // were capped separately, their product was not.
+    // Over-budget strokes refuse whole and unmutated.
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    let mut plan: Vec<(f32, f32, f32, u32)> = Vec::new();
+    let mut work = 0u64;
     for s in sample_stroke(points, spacing_px, jitter_px, seed, curve) {
         let a = (base_a * s.pressure).round() as u32;
         if a == 0 {
             continue;
         }
-        canvas.stamp(
-            s.x,
-            s.y,
-            (radius * (0.1 + 0.9 * s.pressure)).max(0.4),
-            (color & 0x00ff_ffff) | (a << 24),
-            hardness,
-        );
-        laid += 1;
+        let r = (radius * (0.1 + 0.9 * s.pressure)).max(0.4);
+        let x0 = (s.x as f64 - r as f64).floor().max(0.0);
+        let x1 = (s.x as f64 + r as f64).ceil().min(cw);
+        let y0 = (s.y as f64 - r as f64).floor().max(0.0);
+        let y1 = (s.y as f64 + r as f64).ceil().min(ch);
+        work = work.saturating_add(((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64);
+        if work > crate::paint_ops::MAX_STROKE_WORK {
+            return 0;
+        }
+        plan.push((s.x, s.y, r, (color & 0x00ff_ffff) | (a << 24)));
+    }
+    let laid = plan.len();
+    for (x, y, r, stamp_color) in plan {
+        canvas.stamp(x, y, r, stamp_color, hardness);
     }
     laid
 }

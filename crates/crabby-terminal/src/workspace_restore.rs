@@ -209,19 +209,12 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             is_active: index == active,
         });
     }
-    // Tabs past MAX_TABS are reported as skipped, not vanished.
-    for index in usable..total {
-        tabs.push(PlannedTab {
-            saved_index: index,
-            profile: state.tabs[index].profile,
-            action: TabAction::Skip {
-                reason: format!("beyond {MAX_TABS}-tab restore cap"),
-            },
-            custom_title: state.tabs[index].custom_title,
-            is_active: false,
-            stagger_ms: 0,
-        });
-    }
+    // Tabs past MAX_TABS are counted as skipped (the
+    // warning above names the cap), not materialised: a
+    // hostile/forged session with a million tabs must not
+    // turn into a million plan entries with formatted
+    // reasons. `tabs` holds only the considered prefix.
+    let excess_skipped = total - usable;
 
     let deferred = tabs
         .iter()
@@ -230,7 +223,8 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     let skipped = tabs
         .iter()
         .filter(|t| matches!(t.action, TabAction::Skip { .. }))
-        .count();
+        .count()
+        + excess_skipped;
     let fallback_cwds = tabs
         .iter()
         .filter(|t| {
@@ -262,17 +256,46 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             TabAction::Skip { .. } => {}
         }
     }
+    // The split secondary is a real shell spawned now: it
+    // counts toward spawn_now / the memory estimate (and
+    // therefore the confirmation threshold), and it only
+    // restores when its primary (the active tab) actually
+    // spawns — a split with no primary is an orphan shell
+    // the plan used to emit while reporting spawn_now=0.
+    let active_spawns = tabs
+        .iter()
+        .any(|t| t.saved_index == active && t.action.spawns_now());
+    let mut split_spawns = 0usize;
     if let Some(split) = &state.split {
-        if facts.installed_profiles.contains(&split.secondary.profile) {
+        if !facts.installed_profiles.contains(&split.secondary.profile) {
+            warnings.push("split pane skipped: its profile is not installed".into());
+        } else if !active_spawns {
+            warnings.push("split pane skipped: its primary tab is not being restored".into());
+        } else {
             steps.push(RestoreStep::RestoreSplit {
                 secondary_saved_profile: split.secondary.profile,
             });
-        } else {
-            warnings.push("split pane skipped: its profile is not installed".into());
+            split_spawns = 1;
         }
     }
-    steps.push(RestoreStep::ActivateTab(active));
+    // Activate the active tab only if it was created;
+    // otherwise activate the first created tab, and when
+    // nothing was created there is nothing to activate.
+    // (Activating a skipped tab is a false-ready step the
+    // executor would have to guess at.)
+    let activate = tabs
+        .iter()
+        .find(|t| t.saved_index == active && !matches!(t.action, TabAction::Skip { .. }))
+        .or_else(|| {
+            tabs.iter()
+                .find(|t| !matches!(t.action, TabAction::Skip { .. }))
+        })
+        .map(|t| t.saved_index);
+    if let Some(index) = activate {
+        steps.push(RestoreStep::ActivateTab(index));
+    }
 
+    let spawn_now = spawn_now + split_spawns;
     let shells_total = spawn_now + deferred;
     Ok(RestorePlan {
         tabs,
@@ -333,17 +356,29 @@ pub struct SessionDiff {
 }
 
 pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDiff {
-    // Multiset comparison on (profile, cwd): duplicates count.
-    let mut pool: Vec<(ProfileKind, &PathBuf)> =
-        current.tabs.iter().map(|t| (t.profile, &t.cwd)).collect();
+    // Multiset comparison on (profile, cwd): duplicates
+    // count. Sort/merge over references — the old
+    // position+remove pool was O(n·m), so a forged
+    // oversized session hung the confirm-before-restore
+    // path quadratically.
+    fn key(t: &TabState) -> (bool, &PathBuf) {
+        (matches!(t.profile, ProfileKind::PowerShell), &t.cwd)
+    }
+    let mut pool: Vec<(bool, &PathBuf)> = current.tabs.iter().map(key).collect();
+    let mut want: Vec<(bool, &PathBuf)> = saved.tabs.iter().map(key).collect();
+    pool.sort();
+    want.sort();
     let mut kept = 0usize;
-    for tab in &saved.tabs {
-        if let Some(pos) = pool
-            .iter()
-            .position(|(p, cwd)| *p == tab.profile && *cwd == &tab.cwd)
-        {
-            pool.remove(pos);
-            kept += 1;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < pool.len() && j < want.len() {
+        match pool[i].cmp(&want[j]) {
+            std::cmp::Ordering::Equal => {
+                kept += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
         }
     }
     SessionDiff {

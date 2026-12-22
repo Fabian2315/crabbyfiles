@@ -116,7 +116,11 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
   Delete in Trash behind a two-click confirmation.
 - Charset decoding covers UTF-8, ISO-8859-1/-2/-5/-7/-9/-15,
   Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16 and UTF-32 in
-  bodies, encoded-words, and RFC 2231 parameters (Leap-5).
+  bodies, encoded-words, and RFC 2231 parameters (Leap-5),
+  plus the multi-byte encodings in `src/charset_mb.rs`:
+  Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
+  GB18030 (incl. four-byte plane), Big5-HKSCS,
+  EUC-KR/Windows-949, and ISO-2022-KR.
 
 ## Network: IMAP / SMTP
 
@@ -180,8 +184,14 @@ client (implicit TLS and STARTTLS; no downgrade path):
   QRESYNC/CONDSTORE flag refresh (ENABLE CONDSTORE with
   SELECT (CONDSTORE) fallback; batched header FETCH on
   [NOMODSEQ] or without CONDSTORE),
-  expunge reconciliation, and UIDVALIDITY relabeling, with
-  per-folder state persisted between cycles. After a successful
+  expunge reconciliation, and UIDVALIDITY relabeling (including
+  copies filed elsewhere as pending offline moves, re-matched
+  by Message-ID under the new validity), with per-folder state
+  persisted between cycles. Flag records are modseq-ordered so
+  stale or duplicated deliveries cannot roll flags back,
+  duplicate local copies of one UID reconcile together, IDLE
+  events only act on labels naming that folder/validity, and a
+  mailbox missing from LIST is reported with local mail kept. After a successful
   cycle a persistent IDLE watcher (one login, DONE + re-IDLE
   rounds, exponential-backoff reconnect) triggers resync on new
   mail; a server without IDLE falls back to labeled 5-minute
@@ -214,9 +224,10 @@ interop test.
   `foundation::tls_client`).
 - HTML bodies are not rendered as HTML; HTML-only mail shows
   safe extracted text (no remote content, links not actionable).
-- Charsets beyond the set above (multi-byte Shift_JIS,
-  GB18030, EUC-JP/KR, which need full mapping tables) fall
-  back to lossy UTF-8.
+- Charsets beyond the sets above fall back to lossy UTF-8.
+  Multi-byte decoding is read-only (compose stays UTF-8);
+  invalid/truncated sequences decode as U+FFFD with
+  one-byte resync, never a dropped body.
 - Attachment bodies over 10 MiB are metadata-only locally
   and re-fetched on demand per click (see above); parts over
   the 64 MiB re-fetch cap stay metadata-only, a fetched
@@ -330,7 +341,7 @@ per-sender suppression ledger in the store. Agent verbs
 (bus catalog wiring owed outside this crate). Honest
 limits: no real ManageSieve server proof (4190/TLS socket,
 server-side execution), no automatic vacation trigger, and
-Shift_JIS/GB18030/EUC charset tables remain owed.
+Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
 
 ## Leap-7: automatic vacation trigger (2026-12-18)
 
@@ -348,7 +359,7 @@ Honest limits: the host must call the trigger on arrival
 (no background daemon in this crate; GUI surface and
 Light/Dark/Glass screenshots owed), replies still send via
 the normal Outbox/SMTP path, no real ManageSieve server
-proof, Shift_JIS/GB18030/EUC charset tables remain owed.
+proof, Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
 
 ## Leap-8: sender authentication trust surface (2026-12-18)
 
@@ -457,3 +468,98 @@ limits: library/planner only, no GUI bounce surface yet, no
 real-server DSN corpus proof.
 
 ARC chain validation/planning (RFC 8617, structure only, signatures unverified) lives in `src/arc.rs`; see `GAPS.md`.
+
+## Sieve no-silent-drops depth (#820, 2026-12-22)
+
+Audit of #820 after the RFC corpus/hostile sweep landed found
+constructs still parsed-then-dropped or silently downgraded;
+all are now retained or refused by name: vacation RFC 5230
+`:from`/`:handle`/`:addresses`/`:mime` in the AST (validated),
+`:seconds` refused; `ereject` distinct from `reject` with its
+own capability; body RFC 5173 `:raw`/`:text` transform in the
+AST (`:content` refused, `:raw` preview diagnostic); bracketed
+string-list where one string belongs refused; envelope parts
+other than `from`/`to` and invalid header field names are
+validation errors; variables flag form refused by name; single
+leading BOM accepted. Honest limits unchanged: no real
+ManageSieve server proof, no vacation sending from the parser.
+
+## CardDAV Digest authentication (2026-12-22)
+
+`src/dav_digest.rs` + transport wiring in
+`src/carddav_transport.rs`: RFC 7235 `WWW-Authenticate`
+challenge parsing (bounded; duplicate known params refused,
+never first-wins) and an RFC 7616 Digest responder — MD5 /
+MD5-sess / SHA-256 / SHA-256-sess (SHA-256 preferred when
+both are offered), `qop=auth` preferred with `auth-int`
+(entity-body hash) accepted and other qop values refused by
+name, RFC 2069 no-qop form, `stale=true` re-challenges
+retried a bounded number of times while a non-stale
+re-challenge after an answer is a wrong-password rejection
+with no retry loop, `charset=UTF-8` `username*` (RFC 8187)
+and `userhash=true` honoured, nonce-count increments per
+request under one nonce and never wraps. `DavAuth::Digest`
+never sends the password; the GUI's `DavAuth::Basic` session
+upgrades to Digest when a 401 offers it, so Digest-only
+servers (many Radicale/DAViCal/Baikal deployments) now work
+with no UI change; a Bearer token is never downgraded into
+a Digest password hash. The session reports the scheme the
+server accepted (`auth_scheme()`). Calendar's CalDAV
+responder gained the same `userhash` handling and a
+password-redacted `Debug`. Honest limits: no SHA-512-256
+(named refusal), no `auth-conf`, challenge `domain` ignored
+(credentials stay pinned to the configured origin), MD5
+only where the server mandates it, and no real-server proof
+yet — RFC 7616 worked example plus mock-stream tests only.
+
+## Multi-byte charsets (2026-12-22)
+
+`src/charset_mb.rs` + generated `src/charset_mb_tables.rs`:
+Japanese (Shift_JIS/Windows-31J incl. CP932 NEC/IBM
+extensions and halfwidth katakana, EUC-JP incl. JIS X 0212,
+stateful ISO-2022-JP), Chinese (GBK with the `gb2312` label
+decoding as GBK, GB18030 incl. its four-byte astral plane,
+Big5-HKSCS incl. its four two-scalar sequences), and Korean
+(Windows-949 with the `euc-kr` label decoding as 949,
+ISO-2022-KR) mail now decodes in bodies, RFC 2047
+encoded-words, and RFC 2231 parameters instead of falling
+back to lossy UTF-8. Tables are packed sorted
+`(code << 16) | scalar` entries, binary-searched; invalid
+or truncated sequences yield U+FFFD and resync one byte
+later. Honest limits: decode-only, no ISO-2022-CN, no
+JIS X 0213 plane-2 state in ISO-2022-JP (ESC $ ( Q/P is
+refused as an unknown escape, resyncing), CP932
+user-defined gaiji decode to private-use scalars as in
+other clients, and no real-provider Japanese/Chinese/
+Korean mailbox proof yet.
+## POP3 client (2026-12-22)
+`src/pop3.rs`: Crabby previously had no POP3 client at all
+(autodiscovery recorded POP3 servers only to refuse them).
+Now a full protocol client over any transport: RFC 1939
+session state machine (authorization/transaction/update),
+CAPA (RFC 2449; a refusal means capabilities unknown, not
+unsupported), STLS upgrade (RFC 2595, pre-TLS capability and
+APOP-timestamp state discarded and CAPA re-read), USER/PASS,
+APOP (RFC 1939 worked-example digest pinned), SASL PLAIN and
+XOAUTH2/OAUTHBEARER via `AUTH` (RFC 5034/7628, JSON error
+challenge answered with the empty response, only its status
+surfaced), STAT/LIST/UIDL (single and full listings;
+duplicate numbers or uidls refused), TOP, RETR
+(dot-unstuffed, CRLF preserved, size-capped with bounded
+drain so an oversized message does not kill the session),
+DELE/RSET/NOOP/QUIT (deletions commit only on QUIT), and
+`RESP-CODES` extraction (`[AUTH]`, `[IN-USE]`, ...).
+Credentials are refused on plaintext for every mechanism,
+server error text is secret-scrubbed, and CR/LF injection in
+username/password is refused before sending. The
+`fetch_new` executor dedupes on UIDL (refusing to run
+without it rather than re-download or lose mail), marks a
+message seen only after its bytes arrive complete, records
+per-message failures without aborting the pass, and deletes
+after download only on explicit opt-in (leave-on-server is
+the default). Autodiscovery wording now says POP3 account
+setup is not wired yet instead of claiming no client
+exists. Honest limits: protocol + sync-executor layer,
+mock-stream tested offline; POP3 account kind in the store,
+account-setup GUI wiring, seen-uidl persistence, and
+real-server proof are still owed.

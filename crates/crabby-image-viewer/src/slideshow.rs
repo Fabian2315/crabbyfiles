@@ -13,6 +13,10 @@ pub struct ShuffleBag {
     order: Vec<usize>,
     pos: usize,
     state: u64,
+    /// Gallery length the current order was built for;
+    /// checking staleness by scanning the whole order on
+    /// every draw made a cycle quadratic.
+    bag_len: usize,
 }
 
 impl ShuffleBag {
@@ -21,6 +25,7 @@ impl ShuffleBag {
             order: Vec::new(),
             pos: 0,
             state: seed.max(1),
+            bag_len: 0,
         }
     }
 
@@ -31,7 +36,7 @@ impl ShuffleBag {
         x ^= x << 25;
         x ^= x >> 27;
         self.state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        x.wrapping_mul(0x2545_F491_4F6C_DD1)
     }
 
     /// Fresh permutation of `0..len` excluding `current`
@@ -45,32 +50,36 @@ impl ShuffleBag {
             self.order.swap(i, j);
         }
         self.pos = 0;
+        self.bag_len = len;
     }
 
     /// Next photo index. `current`/`len` describe the show
-    /// now; a stale bag (gallery size changed, current no
-    /// longer matches the cycle) restarts transparently.
-    /// Returns `current` when there is nowhere to go.
+    /// now; a stale bag (gallery size changed) restarts
+    /// transparently. Returns `current` when there is
+    /// nowhere to go.
     pub fn next(&mut self, len: usize, current: usize) -> usize {
         if len < 2 {
             return current.min(len.saturating_sub(1));
         }
-        if self.pos >= self.order.len()
-            || self.order.iter().any(|&i| i >= len)
-            || self.order.len() + 1 != len
-        {
-            // New cycle: exclude current, which also prevents
-            // an immediate repeat across the boundary.
-            self.restart(len, current);
-        }
-        let idx = self.order[self.pos];
-        self.pos += 1;
-        if idx == current {
+        // A current past the gallery end (stale selection)
+        // used to fail the staleness check on every draw
+        // and restart forever, repeating photos.
+        let current = if current < len { current } else { usize::MAX };
+        loop {
+            if self.pos >= self.order.len() || self.bag_len != len {
+                // New cycle: exclude current, which also
+                // prevents an immediate repeat across the
+                // boundary.
+                self.restart(len, current);
+            }
+            let idx = self.order[self.pos];
+            self.pos += 1;
+            if idx != current {
+                return idx;
+            }
             // Manual navigation landed on the queued photo;
             // draw once more rather than repeat it.
-            return self.next(len, current);
         }
-        idx
     }
 
     /// Photos left in this cycle (for status/tests).
@@ -116,13 +125,32 @@ impl SlideshowSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Report/persist the clamped interval save() would
+        // write, and never let a preserved line inject a
+        // known key or extra lines on reload.
+        let clamped = self.clamped();
         let mut out = format!(
             "# Crabby Image Viewer slideshow settings\ninterval_secs={}\nloop={}\nshuffle={}\n",
-            self.interval_secs,
+            clamped.interval_secs,
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
         );
-        for line in &self.preserved {
+        for line in self.preserved.iter().take(256) {
+            let line = line.trim();
+            let Some((k, _)) = line.split_once('=') else {
+                continue;
+            };
+            if line.contains(['\n', '\r'])
+                || line.starts_with('#')
+                || line.len() > 1024
+                || matches!(k.trim(), "interval_secs" | "loop" | "shuffle")
+            {
+                continue;
+            }
+            // Stay inside the bounded-load cap (see prefs).
+            if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
+                break;
+            }
             out.push_str(line);
             out.push('\n');
         }
@@ -131,6 +159,11 @@ impl SlideshowSettings {
 
     pub fn from_text(text: &str) -> Self {
         let mut s = Self::default();
+        let d = Self::default();
+        // Duplicate keys are ambiguous (see ViewerPrefs):
+        // repeated known key resets to default, repeated
+        // preserved key keeps only its first line.
+        let mut seen: Vec<(String, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -139,7 +172,29 @@ impl SlideshowSettings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            let key = k.trim();
+            let vl0 = v.trim().to_ascii_lowercase();
+            let valid = match key {
+                "interval_secs" => v.trim().parse::<u64>().is_ok(),
+                "loop" | "shuffle" => parse_on_off(v.trim()).is_some(),
+                _ => false,
+            };
+            if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
+                if !(valid && *first != vl0) {
+                    continue;
+                }
+                match key {
+                    "interval_secs" => s.interval_secs = d.interval_secs,
+                    "loop" => s.loop_on = d.loop_on,
+                    "shuffle" => s.shuffle = d.shuffle,
+                    _ => {}
+                }
+                continue;
+            }
+            if valid || !matches!(key, "interval_secs" | "loop" | "shuffle") {
+                seen.push((key.to_string(), vl0));
+            }
+            match (key, v.trim()) {
                 ("interval_secs", v) => {
                     if let Ok(n) = v.parse::<u64>() {
                         s.interval_secs = n;
@@ -147,7 +202,11 @@ impl SlideshowSettings {
                 }
                 ("loop", v) => s.loop_on = parse_on_off(v).unwrap_or(s.loop_on),
                 ("shuffle", v) => s.shuffle = parse_on_off(v).unwrap_or(s.shuffle),
-                _ => s.preserved.push(line.to_string()),
+                _ => {
+                    if s.preserved.len() < 256 && line.len() <= 1024 {
+                        s.preserved.push(line.to_string());
+                    }
+                }
             }
         }
         s.clamped()
@@ -170,7 +229,7 @@ impl SlideshowSettings {
     pub fn label(&self) -> String {
         format!(
             "{}s \u{b7} loop {} \u{b7} shuffle {}",
-            self.interval_secs,
+            self.clamped().interval_secs,
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
         )

@@ -39,20 +39,55 @@
 //!   (Fetch/MIME-sniffing spec lists); a missing or wrong
 //!   type blocks the load instead of sniffing.
 //!
+//! Cross-origin isolation / embedding (2026-12-22):
+//! `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-
+//! Policy`, `Cross-Origin-Resource-Policy`,
+//! `Permissions-Policy`, and `X-Frame-Options` are parsed
+//! from response headers onto the document
+//! (`Document::apply_response_security_headers`).
+//! `cross_origin_isolated` follows the platform rule
+//! (secure context + COOP `same-origin` + COEP
+//! `require-corp`/`credentialless`) and is exposed to page
+//! script as `window.crossOriginIsolated` next to
+//! `window.isSecureContext`. CORP/COEP are enforced before
+//! a cross-origin subresource is *used* (stylesheets and
+//! `@import`, classic/module scripts, images, webfonts --
+//! fonts in CORS mode, so a cross-origin font also needs
+//! `Access-Control-Allow-Origin`, as in browsers).
+//! Permissions-Policy allowlists evaluate per feature
+//! (header value, else the feature's default allowlist for
+//! the known-feature subset) and are exposed as
+//! `document.permissionsPolicy`. `X-Frame-Options`
+//! evaluates against an ancestor chain with CSP
+//! `frame-ancestors` taking precedence when present.
+//!
 //! Honest limits: no HSTS preload list (a first visit to a
 //! host that was never seen over https can still start on
 //! http if the user/link asks for http, exactly like a
-//! browser without the host in its preload list); no
-//! `Permissions-Policy`, COOP/COEP/CORP, or
-//! `X-Frame-Options` enforcement yet (there is no iframe
-//! model to frame-bust, and no powerful-feature surface for
-//! Permissions-Policy to gate beyond the existing permission
-//! planner); referrer policy of a stylesheet's own `@import`
-//! chain uses the document policy (the CSS `referrerpolicy`
-//! descriptor is not modeled).
+//! browser without the host in its preload list); COOP
+//! popup/opener severing and COEP `credentialless`
+//! credential omission are not modeled (there is no
+//! multi-window opener graph, and third-party cookies are
+//! already blocked by default -- a same-site cross-origin
+//! credentialless load may still carry cookies);
+//! `report-to` parameters on COOP/COEP are parsed and
+//! dropped (no reporting-endpoint client, same as CSP
+//! reporting); there is no iframe model, so XFO /
+//! `frame-ancestors` evaluation has no live embedding to
+//! refuse yet; Permissions-Policy gates no powerful-feature
+//! API yet because none exists (camera/mic/location have
+//! no engine API -- see GAPS.md), so it is evaluation +
+//! page-visible state, not a prompt veto; referrer policy
+//! of a stylesheet's own `@import` chain uses the document
+//! policy (the CSS `referrerpolicy` descriptor is not
+//! modeled). CORP/COEP block use after the response
+//! arrives; the bytes were already downloaded (browsers
+//! can stop at the headers -- the synchronous fetch layer
+//! cannot).
 
 use std::collections::HashMap;
 
+use crate::public_suffix::site_of_host;
 use crate::url::{is_local_host, parse_absolute, ParsedUrl};
 
 /// Hostile-input caps.
@@ -600,6 +635,657 @@ pub fn nosniff_block(headers: &[(String, String)], kind: NosniffKind) -> Option<
     }
 }
 
+// ------------------------------------------------------------------ cross-origin isolation / embedding
+
+/// Hostile-header caps for the isolation policies.
+pub const MAX_ISOLATION_HEADER_BYTES: usize = 1024;
+pub const MAX_PERMISSIONS_POLICY_BYTES: usize = 8192;
+pub const MAX_PERMISSIONS_FEATURES: usize = 64;
+pub const MAX_ALLOWLIST_ORIGINS: usize = 32;
+
+/// `Cross-Origin-Opener-Policy` value (HTML spec). Invalid
+/// or repeated headers parse to `UnsafeNone`: a malformed
+/// header must never grant isolation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coop {
+    #[default]
+    UnsafeNone,
+    SameOrigin,
+    SameOriginAllowPopups,
+}
+
+impl Coop {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Coop::UnsafeNone => "unsafe-none",
+            Coop::SameOrigin => "same-origin",
+            Coop::SameOriginAllowPopups => "same-origin-allow-popups",
+        }
+    }
+
+    pub fn from_headers(headers: &[(String, String)]) -> Coop {
+        match sf_token_header(headers, "cross-origin-opener-policy") {
+            Some((token, _report_to)) => match token.as_str() {
+                "same-origin" => Coop::SameOrigin,
+                "same-origin-allow-popups" => Coop::SameOriginAllowPopups,
+                _ => Coop::UnsafeNone,
+            },
+            None => Coop::UnsafeNone,
+        }
+    }
+}
+
+/// `Cross-Origin-Embedder-Policy` value (HTML spec).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coep {
+    #[default]
+    UnsafeNone,
+    RequireCorp,
+    Credentialless,
+}
+
+impl Coep {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Coep::UnsafeNone => "unsafe-none",
+            Coep::RequireCorp => "require-corp",
+            Coep::Credentialless => "credentialless",
+        }
+    }
+
+    pub fn from_headers(headers: &[(String, String)]) -> Coep {
+        match sf_token_header(headers, "cross-origin-embedder-policy") {
+            Some((token, _report_to)) => match token.as_str() {
+                "require-corp" => Coep::RequireCorp,
+                "credentialless" => Coep::Credentialless,
+                _ => Coep::UnsafeNone,
+            },
+            None => Coep::UnsafeNone,
+        }
+    }
+}
+
+/// `Cross-Origin-Resource-Policy` value (Fetch spec). An
+/// absent or invalid header is `None` -- the Fetch parsing
+/// algorithm ignores unrecognized values rather than
+/// blocking, so protection only exists when the server
+/// spells it correctly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corp {
+    SameSite,
+    SameOrigin,
+    CrossOrigin,
+}
+
+impl Corp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Corp::SameSite => "same-site",
+            Corp::SameOrigin => "same-origin",
+            Corp::CrossOrigin => "cross-origin",
+        }
+    }
+
+    pub fn from_headers(headers: &[(String, String)]) -> Option<Corp> {
+        let (token, report_to) = sf_token_header(headers, "cross-origin-resource-policy")?;
+        if report_to.is_some() {
+            return None; // CORP takes no parameters
+        }
+        match token.as_str() {
+            "same-site" => Some(Corp::SameSite),
+            "same-origin" => Some(Corp::SameOrigin),
+            "cross-origin" => Some(Corp::CrossOrigin),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a structured-field token header (`token` or
+/// `token; report-to="endpoint"`). Exactly one header may
+/// be present; repeats, oversize values, unknown
+/// parameters, and malformed tokens all yield `None`.
+/// The `report-to` endpoint is returned for completeness;
+/// callers currently drop it (no reporting client yet).
+fn sf_token_header(headers: &[(String, String)], name: &str) -> Option<(String, Option<String>)> {
+    let mut values = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str());
+    let value = values.next()?;
+    if values.next().is_some() || value.len() > MAX_ISOLATION_HEADER_BYTES {
+        return None;
+    }
+    let mut parts = value.split(';');
+    let token = parts.next()?.trim().to_ascii_lowercase();
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*'))
+    {
+        return None;
+    }
+    let mut report_to = None;
+    for param in parts {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let (key, raw) = param.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("report-to") || report_to.is_some() {
+            return None;
+        }
+        let raw = raw.trim();
+        let endpoint = raw
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(raw);
+        if endpoint.is_empty()
+            || endpoint.len() > 128
+            || !endpoint
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        report_to = Some(endpoint.to_string());
+    }
+    Some((token, report_to))
+}
+
+/// Secure-context test for a document URL (Secure Contexts
+/// spec, subset): https/wss, loopback http/ws (potentially
+/// trustworthy), and `file:` are secure; everything else
+/// (plain http on a public host, `data:`, internal pages)
+/// is not.
+pub fn is_secure_context_url(url: &str) -> bool {
+    let Some(parsed) = parse_absolute(url) else {
+        return false;
+    };
+    match parsed.scheme.as_str() {
+        "https" | "wss" | "file" => true,
+        "http" | "ws" => is_local_host(&parsed.host),
+        _ => false,
+    }
+}
+
+/// Schemeful same-site between two URLs: same scheme and
+/// same registrable domain (public-suffix site). An http
+/// page and an https subresource on one domain are
+/// cross-site, matching modern browsers.
+pub fn schemeful_same_site(a: &ParsedUrl, b: &ParsedUrl) -> bool {
+    matches!(a.scheme.as_str(), "http" | "https")
+        && a.scheme == b.scheme
+        && site_of_host(&a.host) == site_of_host(&b.host)
+}
+
+/// `window.crossOriginIsolated`: secure context + COOP
+/// `same-origin` + COEP `require-corp` or `credentialless`.
+pub fn cross_origin_isolated(document_url: &str, coop: Coop, coep: Coep) -> bool {
+    is_secure_context_url(document_url)
+        && coop == Coop::SameOrigin
+        && matches!(coep, Coep::RequireCorp | Coep::Credentialless)
+}
+
+/// How a subresource load participates in CORS. Element
+/// loads (script/style/img without `crossorigin`) are
+/// `NoCors`; webfonts are always `Cors` in browsers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedMode {
+    NoCors,
+    Cors,
+}
+
+/// `Some(reason)` when a cross-origin subresource response
+/// must not be used by `document_url` under its COEP and
+/// the response's CORP (Fetch "cross-origin resource
+/// policy check" + COEP require-corp rule). Same-origin
+/// loads and non-http(s) resources never block here (other
+/// layers gate `file:`/`data:`). In `Cors` mode CORP does
+/// not apply; the response instead needs a matching
+/// `Access-Control-Allow-Origin` (non-credentialed), which
+/// is also what satisfies COEP for CORS loads.
+pub fn embedding_block(
+    document_url: &str,
+    coep: Coep,
+    resource_url: &str,
+    response_headers: &[(String, String)],
+    mode: EmbedMode,
+) -> Option<String> {
+    let resource = parse_absolute(resource_url)?;
+    if !matches!(resource.scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let document = parse_absolute(document_url);
+    if let Some(document) = &document {
+        if same_origin(document, &resource) {
+            return None;
+        }
+    }
+    match mode {
+        EmbedMode::Cors => {
+            let Some(origin) = crate::web_security::origin_of(document_url) else {
+                return Some(format!(
+                    "cross-origin load of {resource_url} blocked: document has no origin to approve it"
+                ));
+            };
+            crate::web_security::check_actual_response(response_headers, &origin, false)
+                .err()
+                .map(|reason| format!("{reason} (cross-origin font/resource load)"))
+        }
+        EmbedMode::NoCors => match Corp::from_headers(response_headers) {
+            Some(Corp::SameOrigin) => Some(format!(
+                "cross-origin load of {resource_url} blocked by Cross-Origin-Resource-Policy: same-origin"
+            )),
+            Some(Corp::SameSite) => {
+                let same_site = document
+                    .as_ref()
+                    .is_some_and(|d| schemeful_same_site(d, &resource));
+                if same_site {
+                    None
+                } else {
+                    Some(format!(
+                        "cross-site load of {resource_url} blocked by Cross-Origin-Resource-Policy: same-site"
+                    ))
+                }
+            }
+            Some(Corp::CrossOrigin) => None,
+            None => {
+                if coep == Coep::RequireCorp {
+                    Some(format!(
+                        "cross-origin load of {resource_url} blocked by Cross-Origin-Embedder-Policy: require-corp (response has no Cross-Origin-Resource-Policy)"
+                    ))
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ Permissions-Policy
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AllowItem {
+    SelfOrigin,
+    Origin(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Allowlist {
+    All,
+    List(Vec<AllowItem>),
+}
+
+/// Known features whose default allowlist is `self`
+/// (Permissions Policy spec / feature specs; subset --
+/// features not listed here and not in the header are
+/// treated as allowed, since gating an unknown feature
+/// would break pages for no defined benefit).
+const DEFAULT_SELF_FEATURES: &[&str] = &[
+    "accelerometer",
+    "autoplay",
+    "bluetooth",
+    "camera",
+    "clipboard-read",
+    "clipboard-write",
+    "display-capture",
+    "encrypted-media",
+    "fullscreen",
+    "geolocation",
+    "gyroscope",
+    "hid",
+    "local-fonts",
+    "magnetometer",
+    "microphone",
+    "midi",
+    "payment",
+    "publickey-credentials-get",
+    "screen-wake-lock",
+    "serial",
+    "usb",
+    "web-share",
+    "window-management",
+    "xr-spatial-tracking",
+];
+
+/// Known features whose default allowlist is `*`.
+const DEFAULT_ALL_FEATURES: &[&str] = &[
+    "attribution-reporting",
+    "browsing-topics",
+    "interest-cohort",
+    "picture-in-picture",
+];
+
+/// Parsed `Permissions-Policy` header (structured-fields
+/// dictionary: `camera=(self "https://meet.example"),
+/// geolocation=(), payment=*`). Malformed members are
+/// skipped (the feature falls back to its default
+/// allowlist, which is `self` for the sensitive features
+/// -- fail-closed where it matters); caps bound hostile
+/// headers. The legacy `Feature-Policy` header is not
+/// parsed (removed from browsers).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionsPolicy {
+    features: Vec<(String, Allowlist)>,
+}
+
+impl PermissionsPolicy {
+    pub fn from_headers(headers: &[(String, String)]) -> PermissionsPolicy {
+        let mut policy = PermissionsPolicy::default();
+        let mut total = 0usize;
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("permissions-policy") {
+                continue;
+            }
+            total += value.len();
+            if total > MAX_PERMISSIONS_POLICY_BYTES {
+                break;
+            }
+            for member in split_sf_members(value) {
+                policy.add_member(member.trim());
+            }
+        }
+        policy
+    }
+
+    fn add_member(&mut self, member: &str) {
+        let Some((name, raw)) = member.split_once('=') else {
+            return;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return;
+        }
+        let Some(allowlist) = parse_allowlist(raw.trim()) else {
+            return;
+        };
+        // Structured-fields dictionary: a repeated key
+        // replaces the earlier value.
+        if let Some(slot) = self.features.iter_mut().find(|(f, _)| *f == name) {
+            slot.1 = allowlist;
+        } else if self.features.len() < MAX_PERMISSIONS_FEATURES {
+            self.features.push((name, allowlist));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.features.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.features.len()
+    }
+
+    /// Feature names named by the header, in header order.
+    pub fn named_features(&self) -> Vec<String> {
+        self.features.iter().map(|(f, _)| f.clone()).collect()
+    }
+
+    /// May `target_url` (the origin asking) use `feature`
+    /// in a document at `document_url`? Header allowlist
+    /// wins; absent that, the feature's default allowlist
+    /// for the known subset; unknown features are allowed.
+    pub fn feature_allowed(&self, feature: &str, document_url: &str, target_url: &str) -> bool {
+        let feature = feature.trim().to_ascii_lowercase();
+        if let Some((_, allowlist)) = self.features.iter().find(|(f, _)| *f == feature) {
+            return allowlist_allows(allowlist, document_url, target_url);
+        }
+        if DEFAULT_SELF_FEATURES.contains(&feature.as_str()) {
+            return allowlist_allows(
+                &Allowlist::List(vec![AllowItem::SelfOrigin]),
+                document_url,
+                target_url,
+            );
+        }
+        // DEFAULT_ALL_FEATURES and unknown features alike.
+        true
+    }
+
+    /// Features usable by the document's own origin (the
+    /// `document.permissionsPolicy.allowedFeatures()`
+    /// surface): every known feature plus every named one
+    /// that the policy allows for self.
+    pub fn allowed_features(&self, document_url: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for feature in DEFAULT_SELF_FEATURES
+            .iter()
+            .chain(DEFAULT_ALL_FEATURES.iter())
+            .map(|f| f.to_string())
+            .chain(self.named_features())
+        {
+            if !out.contains(&feature) && self.feature_allowed(&feature, document_url, document_url)
+            {
+                out.push(feature);
+            }
+        }
+        out
+    }
+}
+
+fn allowlist_allows(allowlist: &Allowlist, document_url: &str, target_url: &str) -> bool {
+    match allowlist {
+        Allowlist::All => true,
+        Allowlist::List(items) => items.iter().any(|item| match item {
+            AllowItem::SelfOrigin => {
+                match (parse_absolute(document_url), parse_absolute(target_url)) {
+                    (Some(doc), Some(target)) => same_origin(&doc, &target),
+                    _ => false,
+                }
+            }
+            AllowItem::Origin(origin) => {
+                crate::web_security::origin_of(target_url).as_deref() == Some(origin.as_str())
+            }
+        }),
+    }
+}
+
+/// Split a structured-fields dictionary on top-level
+/// commas (commas inside quotes or the allowlist
+/// parentheses do not split).
+fn split_sf_members(value: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut depth = 0usize;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_quotes => {
+                current.push(c);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            '(' if !in_quotes => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' if !in_quotes => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if !in_quotes && depth == 0 => {
+                members.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        members.push(current);
+    }
+    members
+}
+
+fn parse_allowlist(raw: &str) -> Option<Allowlist> {
+    if raw == "*" {
+        return Some(Allowlist::All);
+    }
+    // Liberal bare forms some servers send: `feature=self`.
+    if raw.eq_ignore_ascii_case("self") {
+        return Some(Allowlist::List(vec![AllowItem::SelfOrigin]));
+    }
+    let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+    let mut items = Vec::new();
+    for token in split_allowlist_items(inner) {
+        if items.len() >= MAX_ALLOWLIST_ORIGINS {
+            return None;
+        }
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("self") {
+            items.push(AllowItem::SelfOrigin);
+        } else if token.eq_ignore_ascii_case("src") {
+            // `src` means the iframe src origin; with no
+            // iframe model it can only mean self here.
+            items.push(AllowItem::SelfOrigin);
+        } else if let Some(origin) = token
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .and_then(crate::web_security::origin_of)
+        {
+            // origin_of refuses opaque/non-web origins and
+            // strips any path the server wrongly included.
+            items.push(AllowItem::Origin(origin));
+        } else {
+            return None;
+        }
+    }
+    Some(Allowlist::List(items))
+}
+
+/// Whitespace split that keeps quoted origins together.
+fn split_allowlist_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in inner.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+// ------------------------------------------------------------------ X-Frame-Options
+
+/// `X-Frame-Options` value. `ALLOW-FROM` is obsolete and
+/// ignored (as in modern browsers); when several valid
+/// values arrive the most restrictive wins (`DENY` over
+/// `SAMEORIGIN`), so a duplicated header cannot weaken
+/// framing protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XFrameOptions {
+    Deny,
+    SameOrigin,
+}
+
+impl XFrameOptions {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            XFrameOptions::Deny => "DENY",
+            XFrameOptions::SameOrigin => "SAMEORIGIN",
+        }
+    }
+
+    pub fn from_headers(headers: &[(String, String)]) -> Option<XFrameOptions> {
+        let mut found = None;
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("x-frame-options") || value.len() > 256 {
+                continue;
+            }
+            for token in value.split(',') {
+                match token.trim().to_ascii_uppercase().as_str() {
+                    "DENY" => return Some(XFrameOptions::Deny),
+                    "SAMEORIGIN" => found = Some(XFrameOptions::SameOrigin),
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// May `document_url` be framed by every ancestor in
+    /// `ancestors` (outermost last; empty = top-level,
+    /// always allowed)?
+    pub fn allows_framing(self, document_url: &str, ancestors: &[&str]) -> bool {
+        match self {
+            XFrameOptions::Deny => ancestors.is_empty(),
+            XFrameOptions::SameOrigin => {
+                let Some(document) = parse_absolute(document_url) else {
+                    return ancestors.is_empty();
+                };
+                ancestors.iter().all(|ancestor| {
+                    parse_absolute(ancestor).is_some_and(|a| same_origin(&document, &a))
+                })
+            }
+        }
+    }
+}
+
+/// Framing decision for a document response: CSP
+/// `frame-ancestors` wins when any policy carries it
+/// (XFO is then ignored, per spec); otherwise
+/// `X-Frame-Options` decides. `Some(reason)` blocks the
+/// embedding. No iframe model exists yet, so this is the
+/// evaluated decision a future embedder must honor --
+/// stated plainly rather than claimed as live enforcement.
+pub fn framing_block(
+    document_url: &str,
+    csp: &crate::web_security::CspSet,
+    xfo: Option<XFrameOptions>,
+    ancestors: &[&str],
+) -> Option<String> {
+    if ancestors.is_empty() {
+        return None;
+    }
+    if csp.has_frame_ancestors() {
+        if ancestors
+            .iter()
+            .all(|ancestor| csp.allows_framing(document_url, ancestor))
+        {
+            None
+        } else {
+            Some(format!(
+                "framing of {document_url} blocked by Content-Security-Policy: frame-ancestors"
+            ))
+        }
+    } else if let Some(xfo) = xfo {
+        if xfo.allows_framing(document_url, ancestors) {
+            None
+        } else {
+            Some(format!(
+                "framing of {document_url} blocked by X-Frame-Options: {}",
+                xfo.as_str()
+            ))
+        }
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1619,355 @@ mod tests {
         assert!(nosniff_block(&plain_style, NosniffKind::Style).is_some());
         let no_header = headers(&[("Content-Type", "text/html")]);
         assert_eq!(nosniff_block(&no_header, NosniffKind::Script), None);
+    }
+    #[test]
+    fn coop_coep_parse_and_isolation_rule() {
+        let isolated = headers(&[
+            ("Cross-Origin-Opener-Policy", "same-origin"),
+            (
+                "Cross-Origin-Embedder-Policy",
+                "require-corp; report-to=\"coep-endpoint\"",
+            ),
+        ]);
+        assert_eq!(Coop::from_headers(&isolated), Coop::SameOrigin);
+        assert_eq!(Coep::from_headers(&isolated), Coep::RequireCorp);
+        assert!(cross_origin_isolated(
+            "https://example.com/",
+            Coop::SameOrigin,
+            Coep::RequireCorp
+        ));
+        assert!(cross_origin_isolated(
+            "https://example.com/",
+            Coop::SameOrigin,
+            Coep::Credentialless
+        ));
+        // Every leg is required.
+        assert!(!cross_origin_isolated(
+            "https://example.com/",
+            Coop::SameOriginAllowPopups,
+            Coep::RequireCorp
+        ));
+        assert!(!cross_origin_isolated(
+            "https://example.com/",
+            Coop::SameOrigin,
+            Coep::UnsafeNone
+        ));
+        assert!(!cross_origin_isolated(
+            "http://example.com/",
+            Coop::SameOrigin,
+            Coep::RequireCorp
+        ));
+        // Loopback http is a secure context.
+        assert!(cross_origin_isolated(
+            "http://127.0.0.1:8080/",
+            Coop::SameOrigin,
+            Coep::RequireCorp
+        ));
+        // Malformed / repeated headers never grant isolation.
+        for bad in [
+            headers(&[("Cross-Origin-Opener-Policy", "same-origin; bogus=1")]),
+            headers(&[
+                ("Cross-Origin-Opener-Policy", "same-origin"),
+                ("Cross-Origin-Opener-Policy", "same-origin"),
+            ]),
+            headers(&[("Cross-Origin-Opener-Policy", "same origin")]),
+            headers(&[("Cross-Origin-Opener-Policy", "")]),
+        ] {
+            assert_eq!(Coop::from_headers(&bad), Coop::UnsafeNone);
+        }
+        assert_eq!(
+            Coop::from_headers(&headers(&[(
+                "cross-origin-opener-policy",
+                "Same-Origin-Allow-Popups"
+            )])),
+            Coop::SameOriginAllowPopups
+        );
+        assert_eq!(Coep::from_headers(&[]), Coep::UnsafeNone);
+    }
+
+    #[test]
+    fn secure_context_matrix() {
+        for (url, expected) in [
+            ("https://example.com/", true),
+            ("http://example.com/", false),
+            ("http://localhost:3000/", true),
+            ("http://127.0.0.1/", true),
+            ("http://[::1]/", true),
+            ("file:///home/user/page.html", true),
+            ("data:text/html,hi", false),
+            ("about:blank", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(is_secure_context_url(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn corp_blocks_cross_origin_embedding() {
+        let doc = "https://example.com/page";
+        let img = "https://cdn.other.example/pic.png";
+        let corp = |v: &str| headers(&[("Cross-Origin-Resource-Policy", v)]);
+        // No CORP + no COEP: classic embedding still works.
+        assert_eq!(
+            embedding_block(doc, Coep::UnsafeNone, img, &[], EmbedMode::NoCors),
+            None
+        );
+        // CORP same-origin blocks any cross-origin embedder,
+        // even same-site.
+        assert!(embedding_block(
+            doc,
+            Coep::UnsafeNone,
+            "https://sub.example.com/pic.png",
+            &corp("same-origin"),
+            EmbedMode::NoCors
+        )
+        .is_some());
+        // CORP same-site: sibling subdomain ok, other site
+        // blocked, scheme downgrade is cross-site.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::UnsafeNone,
+                "https://sub.example.com/pic.png",
+                &corp("same-site"),
+                EmbedMode::NoCors
+            ),
+            None
+        );
+        assert!(embedding_block(
+            doc,
+            Coep::UnsafeNone,
+            img,
+            &corp("same-site"),
+            EmbedMode::NoCors
+        )
+        .is_some());
+        assert!(embedding_block(
+            doc,
+            Coep::UnsafeNone,
+            "http://sub.example.com/pic.png",
+            &corp("same-site"),
+            EmbedMode::NoCors
+        )
+        .is_some());
+        // CORP cross-origin explicitly allows.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::RequireCorp,
+                img,
+                &corp("cross-origin"),
+                EmbedMode::NoCors
+            ),
+            None
+        );
+        // Same-origin resource never blocks, whatever CORP says.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::RequireCorp,
+                "https://example.com/pic.png",
+                &corp("same-origin"),
+                EmbedMode::NoCors
+            ),
+            None
+        );
+        // Invalid CORP is ignored by the Fetch parser (no
+        // protection), but COEP require-corp still blocks
+        // the unapproved cross-origin load.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::UnsafeNone,
+                img,
+                &corp("everyone"),
+                EmbedMode::NoCors
+            ),
+            None
+        );
+        assert!(embedding_block(doc, Coep::RequireCorp, img, &[], EmbedMode::NoCors).is_some());
+        assert!(embedding_block(
+            doc,
+            Coep::RequireCorp,
+            img,
+            &corp("everyone"),
+            EmbedMode::NoCors
+        )
+        .is_some());
+        // Credentialless allows the load (credentials omitted
+        // is the labeled unmodeled half).
+        assert_eq!(
+            embedding_block(doc, Coep::Credentialless, img, &[], EmbedMode::NoCors),
+            None
+        );
+        // data:/file: resources are other layers' business.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::RequireCorp,
+                "data:image/png;base64,x",
+                &[],
+                EmbedMode::NoCors
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cors_mode_embedding_needs_acao_not_corp() {
+        let doc = "https://example.com/page";
+        let font = "https://fonts.other.example/f.woff";
+        // Cross-origin font without ACAO blocks even with
+        // CORP cross-origin (fonts are CORS loads).
+        assert!(embedding_block(
+            doc,
+            Coep::UnsafeNone,
+            font,
+            &headers(&[("Cross-Origin-Resource-Policy", "cross-origin")]),
+            EmbedMode::Cors
+        )
+        .is_some());
+        // ACAO * or exact origin approves, and satisfies COEP.
+        for acao in ["*", "https://example.com"] {
+            assert_eq!(
+                embedding_block(
+                    doc,
+                    Coep::RequireCorp,
+                    font,
+                    &headers(&[("Access-Control-Allow-Origin", acao)]),
+                    EmbedMode::Cors
+                ),
+                None,
+                "{acao}"
+            );
+        }
+        // ACAO for someone else does not approve.
+        assert!(embedding_block(
+            doc,
+            Coep::UnsafeNone,
+            font,
+            &headers(&[("Access-Control-Allow-Origin", "https://evil.example")]),
+            EmbedMode::Cors
+        )
+        .is_some());
+        // Same-origin font needs no ACAO.
+        assert_eq!(
+            embedding_block(
+                doc,
+                Coep::RequireCorp,
+                "https://example.com/f.woff",
+                &[],
+                EmbedMode::Cors
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn permissions_policy_parse_and_evaluate() {
+        let policy = PermissionsPolicy::from_headers(&headers(&[(
+            "Permissions-Policy",
+            "camera=(self \"https://meet.example\"), geolocation=(), payment=*, microphone=self",
+        )]));
+        let doc = "https://example.com/app";
+        assert_eq!(policy.len(), 4);
+        assert!(policy.feature_allowed("camera", doc, doc));
+        assert!(policy.feature_allowed("camera", doc, "https://meet.example/room"));
+        assert!(!policy.feature_allowed("camera", doc, "https://other.example/"));
+        assert!(!policy.feature_allowed("geolocation", doc, doc));
+        assert!(policy.feature_allowed("payment", doc, "https://other.example/"));
+        assert!(policy.feature_allowed("microphone", doc, doc));
+        assert!(!policy.feature_allowed("microphone", doc, "https://sub.example.com/"));
+        // Defaults: sensitive features are self-only without
+        // a header; picture-in-picture defaults to *;
+        // unknown features are allowed.
+        let empty = PermissionsPolicy::default();
+        assert!(empty.feature_allowed("camera", doc, doc));
+        assert!(!empty.feature_allowed("camera", doc, "https://other.example/"));
+        assert!(empty.feature_allowed("picture-in-picture", doc, "https://other.example/"));
+        assert!(empty.feature_allowed("some-future-feature", doc, "https://other.example/"));
+        // allowedFeatures excludes header-disabled features.
+        let allowed = policy.allowed_features(doc);
+        assert!(allowed.iter().any(|f| f == "camera"));
+        assert!(!allowed.iter().any(|f| f == "geolocation"));
+    }
+
+    #[test]
+    fn permissions_policy_hostile_members_skipped() {
+        let policy = PermissionsPolicy::from_headers(&headers(&[(
+            "Permissions-Policy",
+            "camera=(*), Bad Feature=(self), geolocation=(self https://unquoted.example), \
+             microphone=(\"https://ok.example/path\"), usb=(self), usb=()",
+        )]));
+        let doc = "https://example.com/";
+        // `(*)` is malformed: camera falls back to the self
+        // default instead of opening to everyone.
+        assert!(policy.feature_allowed("camera", doc, doc));
+        assert!(!policy.feature_allowed("camera", doc, "https://other.example/"));
+        // Unquoted origin member is malformed: geolocation
+        // falls back to self default.
+        assert!(policy.feature_allowed("geolocation", doc, doc));
+        // Path in a quoted origin is stripped to the origin.
+        assert!(policy.feature_allowed("microphone", doc, "https://ok.example/"));
+        assert!(!policy.feature_allowed("microphone", doc, doc));
+        // Repeated feature: last member wins (SF dictionary).
+        assert!(!policy.feature_allowed("usb", doc, doc));
+        // Oversize header stops being read, never panics.
+        let huge = "camera=(), ".repeat(2000);
+        let policy = PermissionsPolicy::from_headers(&headers(&[("Permissions-Policy", &huge)]));
+        assert!(policy.len() <= MAX_PERMISSIONS_FEATURES);
+    }
+
+    #[test]
+    fn x_frame_options_and_csp_precedence() {
+        let doc = "https://example.com/page";
+        let deny = XFrameOptions::from_headers(&headers(&[("X-Frame-Options", "DENY")]));
+        assert_eq!(deny, Some(XFrameOptions::Deny));
+        assert!(deny.unwrap().allows_framing(doc, &[]));
+        assert!(!deny.unwrap().allows_framing(doc, &["https://example.com/"]));
+        let same = XFrameOptions::from_headers(&headers(&[("x-frame-options", "sameorigin")]));
+        assert!(same
+            .unwrap()
+            .allows_framing(doc, &["https://example.com/wrap"]));
+        assert!(!same
+            .unwrap()
+            .allows_framing(doc, &["https://sub.example.com/wrap"]));
+        // Most restrictive wins across repeated headers;
+        // ALLOW-FROM and garbage are ignored.
+        assert_eq!(
+            XFrameOptions::from_headers(&headers(&[
+                ("X-Frame-Options", "SAMEORIGIN"),
+                ("X-Frame-Options", "DENY"),
+            ])),
+            Some(XFrameOptions::Deny)
+        );
+        assert_eq!(
+            XFrameOptions::from_headers(&headers(&[(
+                "X-Frame-Options",
+                "ALLOW-FROM https://other.example"
+            )])),
+            None
+        );
+        // CSP frame-ancestors beats XFO both ways.
+        let mut csp = crate::web_security::CspSet::default();
+        csp.add_from_headers(&headers(&[(
+            "Content-Security-Policy",
+            "frame-ancestors https://partner.example",
+        )]));
+        assert!(csp.has_frame_ancestors());
+        assert_eq!(
+            framing_block(doc, &csp, deny, &["https://partner.example/"]),
+            None
+        );
+        assert!(framing_block(doc, &csp, None, &["https://other.example/"]).is_some());
+        // No CSP framing policy: XFO decides; top-level is
+        // never blocked.
+        let no_csp = crate::web_security::CspSet::default();
+        assert!(framing_block(doc, &no_csp, deny, &["https://example.com/"]).is_some());
+        assert_eq!(framing_block(doc, &no_csp, deny, &[]), None);
+        assert_eq!(
+            framing_block(doc, &no_csp, None, &["https://other.example/"]),
+            None
+        );
     }
 }

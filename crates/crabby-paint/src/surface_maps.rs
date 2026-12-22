@@ -38,6 +38,10 @@ use crate::imaging::is_consistent_canvas;
 pub const MAX_SURFACE_PIXELS: u64 = 16_777_216;
 /// Horizon samples per direction for AO (bounded work).
 pub const MAX_AO_RADIUS: u32 = 64;
+/// Total horizon samples one AO pass may march
+/// (pixels x 8 directions x radius): a product budget, so a
+/// max-size field at max radius is refused, not marched.
+pub const MAX_AO_WORK: u64 = 67_108_864;
 
 /// Which channel becomes height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,9 +334,9 @@ pub fn relight(
 /// for 8 compass directions, march up to `radius` pixels and
 /// record the highest horizon angle; occlusion is how much
 /// of the hemisphere those horizons block. Output `0..1`
-/// (1 = fully open). Work is capped: radius clamps to
-/// [`MAX_AO_RADIUS`] and total samples are bounded by the
-/// pixel cap.
+/// (1 = fully open). Work is capped as a product: radius
+/// clamps to [`MAX_AO_RADIUS`] and pixels x directions x
+/// radius must fit [`MAX_AO_WORK`], else `None`.
 pub fn ambient_occlusion(
     field: &[f32],
     width: u32,
@@ -344,6 +348,13 @@ pub fn ambient_occlusion(
         return None;
     }
     let radius = radius.clamp(1, MAX_AO_RADIUS) as i32;
+    if (field.len() as u64)
+        .checked_mul(8)
+        .and_then(|w| w.checked_mul(radius as u64))
+        .map_or(true, |w| w > MAX_AO_WORK)
+    {
+        return None;
+    }
     let strength = sane(strength, 0.0, 16.0, 1.0);
     const DIRS: [(i32, i32); 8] = [
         (1, 0),

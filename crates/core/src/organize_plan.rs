@@ -808,7 +808,10 @@ pub fn organize_category_for_extension(ext: &str) -> &'static str {
 /// every platform, so a plan made on Linux cannot collide when
 /// executed on Windows/macOS).
 fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    // Separator-normalized for the same reason: snapshot
+    // paths and generated destinations may spell the same
+    // folder with `/` vs `\\` on Windows.
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
 const DEST_PLACEHOLDERS: &[&str] = &[
@@ -1756,7 +1759,7 @@ mod tests {
         let dests: Vec<String> = plan
             .moves
             .iter()
-            .map(|m| m.to.to_string_lossy().into_owned())
+            .map(|m| m.to.to_string_lossy().replace('\\', "/"))
             .collect();
         assert!(
             dests.contains(&"/base/Images/2023/cat.jpg".to_string()),
@@ -1849,7 +1852,7 @@ mod tests {
         let dests: Vec<String> = plan
             .moves
             .iter()
-            .map(|m| m.to.to_string_lossy().into_owned())
+            .map(|m| m.to.to_string_lossy().replace('\\', "/"))
             .collect();
         assert_eq!(
             dests,
@@ -1893,7 +1896,7 @@ mod tests {
         let dests: Vec<String> = plan
             .moves
             .iter()
-            .map(|m| m.to.to_string_lossy().into_owned())
+            .map(|m| m.to.to_string_lossy().replace('\\', "/"))
             .collect();
         assert_eq!(dests, ["/base/Docs/a (1).txt", "/base/Docs/a (2).txt"]);
         assert!(plan.moves.iter().all(|m| m.renamed_for_collision));
