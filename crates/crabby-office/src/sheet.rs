@@ -6760,6 +6760,31 @@ fn is_elementwise_function(name: &str) -> bool {
             | "OCT2DEC"
             | "OCT2HEX"
             | "CONVERT"
+            | "DAYS360"
+            | "YEARFRAC"
+            | "COUPDAYBS"
+            | "COUPDAYS"
+            | "COUPDAYSNC"
+            | "COUPNCD"
+            | "COUPNUM"
+            | "COUPPCD"
+            | "ACCRINT"
+            | "ACCRINTM"
+            | "PRICE"
+            | "PRICEDISC"
+            | "PRICEMAT"
+            | "YIELD"
+            | "YIELDDISC"
+            | "YIELDMAT"
+            | "DURATION"
+            | "MDURATION"
+            | "DISC"
+            | "INTRATE"
+            | "RECEIVED"
+            | "TBILLEQ"
+            | "TBILLPRICE"
+            | "TBILLYIELD"
+            | "AMORLINC"
     )
 }
 
@@ -8458,7 +8483,17 @@ impl Sheet {
                 // their array arguments: ABS(A1:A3),
                 // IF(A1:A3>0,"y","n"), UPPER(B1:B3)...
                 if !is_elementwise_function(name) {
-                    return Err("#VALUE!".into());
+                    // A scalar call with no array arguments
+                    // (e.g. DATE(2007,11,15) beside a broadcast
+                    // range) is a 1x1 grid, as in Excel; a
+                    // non-elementwise call over an array still
+                    // refuses honestly.
+                    if args.iter().any(contains_array) {
+                        return Err("#VALUE!".into());
+                    }
+                    return Ok(ArrayGrid::scalar(
+                        self.eval_call(name, args, visiting)?,
+                    ));
                 }
                 let mut grids = Vec::new();
                 for arg in args {
@@ -9950,6 +9985,29 @@ impl Sheet {
                 } else {
                     Err("#NUM!".into())
                 };
+            }
+            "DAYS360" | "YEARFRAC" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD"
+            | "COUPNUM" | "COUPPCD" | "ACCRINT" | "ACCRINTM" | "PRICE" | "PRICEDISC"
+            | "PRICEMAT" | "YIELD" | "YIELDDISC" | "YIELDMAT" | "DURATION" | "MDURATION"
+            | "DISC" | "INTRATE" | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD"
+            | "AMORLINC" => {
+                // Securities/bond family (chief lane 4,
+                // 2026-12-22): day-count bases, coupon
+                // schedules, accrued interest, price/yield/
+                // duration, discount and T-bill formulas in
+                // `bond_funcs`; every name broadcasts
+                // elementwise over array arguments via the
+                // elementwise path. Missing (,,) arguments
+                // stay missing so arity refuses honestly
+                // instead of coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::bond_funcs::eval_bond_family(name, &values);
             }
             "XNPV" | "XIRR" => {
                 // XNPV(rate, values, dates) discounts each flow
@@ -18508,6 +18566,71 @@ mod tests {
         assert_eq!(s.display(addr("C3")), "#NUM!");
         // Nested composition round-trips.
         assert_eq!(put(&mut s, "D1", "=BIN2DEC(DEC2BIN(-100))"), "-100");
+    }
+
+    #[test]
+    fn securities_bond_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(
+            put(&mut s, "A1", "=DAYS360(DATE(2011,1,30),DATE(2011,2,1))"),
+            "1"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "A2",
+                "=COUPNUM(DATE(2007,1,25),DATE(2007,11,15),2,1)"
+            ),
+            "2"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "A3",
+                "=ROUND(PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0),6)"
+            ),
+            "94.634362"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "A4",
+                "=TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09)"
+            ),
+            "98.45"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "A5",
+                "=PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,-0.065,100,2)"
+            ),
+            "#NUM!"
+        );
+        assert_eq!(put(&mut s, "A6", "=YEARFRAC(DATE(2012,1,1),,1)"), "#VALUE!");
+        // Broadcast: COUPNUM over a column of settlements
+        // spills counts, an invalid element stays an error
+        // cell in the spill.
+        s.set(addr("H1"), "=DATE(2007,1,25)");
+        s.set(addr("H2"), "=DATE(2007,6,1)");
+        s.set(addr("H3"), "=DATE(2008,1,1)");
+        s.set(addr("C1"), "=COUPNUM(H1:H3,DATE(2007,11,15),2,1)");
+        assert_eq!(s.display(addr("C1")), "2");
+        assert_eq!(s.display(addr("C2")), "1");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
+        // Nested composition: YIELD inverts PRICE.
+        assert_eq!(
+            put(
+                &mut s,
+                "D1",
+                "=ROUND(YIELD(DATE(2008,2,15),DATE(2017,11,15),0.0575,PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0),100,2,0),6)"
+            ),
+            "0.065"
+        );
     }
 
     #[test]
