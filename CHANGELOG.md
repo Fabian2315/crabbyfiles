@@ -65,6 +65,36 @@ version (currently 0.2.0, pre-release; packaging prep on
   retention-integrity discard path, not listed snapshots),
   and no host surface passes a zone yet — zoned planning is
   library-level until a caller wires the user's zone.
+### Browser: WebSocket protocol model (RFC 6455 client)
+- **New `crates/crabby-browser/src/websocket.rs`**: the
+  WebSocket surface was entirely absent (no framing,
+  handshake, or JS API). This lands the protocol layer:
+  WHATWG constructor URL rules (`http`->`ws`, `https`->`wss`,
+  fragment/credentials refused, https-page `ws://` mixed
+  content blocked except loopback), subprotocol token +
+  duplicate validation, opening-handshake request build and
+  101 response verification (`Sec-WebSocket-Accept` via
+  audited RustCrypto SHA-1, upgrade tokens, unoffered
+  subprotocol and any selected extension refused), frame
+  codec with role masking rules and minimal length encoding,
+  streaming decoder (hostile headers fail before payload is
+  buffered), message reassembly (fragmentation sequencing,
+  interleaved control, UTF-8 incl. split multi-byte
+  characters, close-code/reason rules), and the connection
+  state machine (`send`/`close` WHATWG rules,
+  `bufferedAmount`, automatic pong/close echo, 1002/1007/1009
+  failure codes). Masking/handshake keys come from the OS
+  randomness source; no predictable fallback.
+- **Honest gap**: no JS `WebSocket` constructor and no live
+  socket wiring yet (synchronous interpreter; event delivery
+  needs checkpoint integration plus a non-blocking
+  transport), no `permessage-deflate` (no extensions
+  offered), handshake redirects not followed. Tracked in
+  `crates/crabby-browser/GAPS.md`.
+- Tests: RFC 6455 section 1.3/5.7 vectors, length
+  boundaries, hostile framing corpus, handshake validation,
+  state-machine flows, deterministic roundtrip/mutation
+  corpus.
 
 ### Files: reserved names with compound extensions (2026-12-20, #754)
 - **Safe-name suggestions check the first-dot stem**: `CON.a.b`

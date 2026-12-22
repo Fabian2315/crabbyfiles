@@ -375,6 +375,20 @@ Real today:
   and required-file validation is enforced. One file per pick
   even for `multiple` (labeled in the dialog); image inputs
   remain labeled and unsubmitted.
+- **WebSocket protocol model** (`src/websocket.rs`, RFC 6455
+  client): WHATWG constructor URL rules (`http`->`ws`,
+  `https`->`wss`, fragment/credentials refused, https-page
+  `ws://` mixed content blocked except loopback),
+  subprotocol validation, opening-handshake build/verify
+  (accept value, upgrade tokens, unoffered subprotocol and
+  selected extensions refused), frame codec + streaming
+  decoder with hostile-header rejection, message reassembly
+  with UTF-8/close rules, and the ready-state/
+  `bufferedAmount` state machine (automatic pong/close echo,
+  1002/1007/1009 failure codes). Protocol layer only: no JS
+  `WebSocket` constructor or live socket yet, no
+  `permessage-deflate`, handshake redirects not followed
+  (see GAPS.md).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -511,6 +525,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
+- `src/websocket.rs` -- RFC 6455 client protocol model
+  (handshake, frame codec, reassembly, state machine).
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
