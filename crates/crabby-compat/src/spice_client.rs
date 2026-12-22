@@ -200,7 +200,10 @@ fn validate_spice_socket_path(socket: &Path) -> Vec<String> {
             "spice socket {shown} contains a comma, which option parsing would split on"
         ));
     }
-    if shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if shown
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || crate::textfmt::is_format_char(c))
+    {
         errors.push(
             "spice socket path contains whitespace or control characters (the URI must \
              stay unambiguous)"
@@ -1021,5 +1024,15 @@ mod proof9_tests {
             let errors = validate_spice_socket_path(Path::new(bad));
             assert!(!errors.is_empty(), "{bad} accepted: {errors:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_spice_socket_format_chars_refused() {
+        let errors = validate_spice_socket_path(Path::new("/tmp/evil\u{202e}.sock"));
+        assert!(!errors.is_empty(), "format-char spice socket accepted");
     }
 }

@@ -12,6 +12,10 @@
 //! - Characters Windows forbids in names: `< > : " / \ | ? *`
 //!   (the colon also covers NTFS alternate-data-stream syntax).
 //! - Control characters U+0000-U+001F.
+//! - Format/bidi/invisible characters (the canonical set in
+//!   `dup_detect::is_hostile_char`): a name carrying one displays
+//!   as a different name, and a format-split reserved stem
+//!   (`C<U+13430>ON.txt`) still reads as the device name.
 //! - Trailing dots/spaces, which Windows silently strips, so
 //!   `file.` and `file` are the same file there.
 //! - Leading spaces (kept by NTFS, stripped by much tooling).
@@ -47,6 +51,9 @@ pub enum NameIssueKind {
     InvalidChar(char),
     /// Control character U+0000-U+001F.
     ControlChar(char),
+    /// Format/bidi/invisible character (canonical hostile set):
+    /// spoofs the displayed name.
+    FormatChar(char),
     /// Ends with a dot or space Windows would strip.
     TrailingDotOrSpace,
     /// Starts with a space.
@@ -68,6 +75,7 @@ impl NameIssueKind {
             NameIssueKind::ReservedDevice => "reserved-device",
             NameIssueKind::InvalidChar(_) => "invalid-char",
             NameIssueKind::ControlChar(_) => "control-char",
+            NameIssueKind::FormatChar(_) => "format-char",
             NameIssueKind::TrailingDotOrSpace => "trailing-dot-or-space",
             NameIssueKind::LeadingSpace => "leading-space",
             NameIssueKind::EmptyStem => "empty-stem",
@@ -85,6 +93,9 @@ impl NameIssueKind {
             NameIssueKind::InvalidChar(c) => format!("character '{c}' not allowed on Windows"),
             NameIssueKind::ControlChar(c) => {
                 format!("control character U+{:04X}", *c as u32)
+            }
+            NameIssueKind::FormatChar(c) => {
+                format!("format/invisible character U+{:04X}", *c as u32)
             }
             NameIssueKind::TrailingDotOrSpace => {
                 "trailing dot/space stripped by Windows".to_string()
@@ -187,11 +198,14 @@ fn is_reserved_stem(stem: &str) -> bool {
     }
 }
 
-/// Windows-equivalence key: trailing dots/spaces stripped, then
-/// Unicode-lowercase folded.
+/// Windows-equivalence key: trailing dots/spaces stripped,
+/// control/format/invisible characters removed (so
+/// `report<U+13430>.txt` collides with `report.txt`, as it
+/// displays), then Unicode-lowercase folded.
 pub fn windows_equivalence_key(name: &str) -> String {
     name.trim_end_matches(['.', ' '])
         .chars()
+        .filter(|c| !crate::dup_detect::is_hostile_char(*c))
         .flat_map(|c| c.to_lowercase())
         .collect()
 }
@@ -210,8 +224,17 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
     // so it flags too; the suggestion keeps the name readable.
     if stem.is_empty() {
         kinds.push(NameIssueKind::EmptyStem);
-    } else if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
-        kinds.push(NameIssueKind::ReservedDevice);
+    } else {
+        // Judge the stem with format/invisible characters removed
+        // too: `C<U+13430>ON` displays as the CON device name.
+        let visible_stem: String = stem
+            .trim_end_matches(['.', ' '])
+            .chars()
+            .filter(|c| !crate::dup_detect::is_hostile_char(*c))
+            .collect();
+        if is_reserved_stem(&visible_stem) {
+            kinds.push(NameIssueKind::ReservedDevice);
+        }
     }
     let mut seen_invalid: Vec<char> = Vec::new();
     for c in name.chars() {
@@ -224,6 +247,11 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
             if !seen_invalid.contains(&c) {
                 seen_invalid.push(c);
                 kinds.push(NameIssueKind::ControlChar(c));
+            }
+        } else if crate::dup_detect::is_hostile_char(c) {
+            if !seen_invalid.contains(&c) {
+                seen_invalid.push(c);
+                kinds.push(NameIssueKind::FormatChar(c));
             }
         }
     }
@@ -253,7 +281,7 @@ pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
         .chars()
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || (c as u32) < 0x20
+                || crate::dup_detect::is_hostile_char(c)
             {
                 '_'
             } else {
@@ -277,13 +305,13 @@ pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
             format!("file{cleaned}")
         };
     }
+    // Match audit_name's first-dot stem, including compound extensions.
+    let stem_end = cleaned.find('.').unwrap_or(cleaned.len());
+    if is_reserved_stem(cleaned[..stem_end].trim_end_matches(['.', ' '])) {
+        cleaned.insert(stem_end, '_');
+    }
     let (stem, ext) = split_extension(&cleaned);
-    let stem = if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
-        format!("{stem}_")
-    } else {
-        stem.to_string()
-    };
-    let base = truncate_component(&stem, ext);
+    let base = truncate_component(stem, ext);
     if !taken(&base) {
         return base;
     }
@@ -329,9 +357,33 @@ fn truncate_component(stem: &str, ext: &str) -> String {
         out.push(c);
     }
     if out.is_empty() {
-        out.push_str("file");
+        // A retained extension can leave fewer than four bytes for the fallback.
+        for c in "file".chars() {
+            if !fits(&format!("{out}{c}{ext}")) {
+                break;
+            }
+            out.push(c);
+        }
     }
-    format!("{}{}", out.trim_end_matches(['.', ' ']), ext)
+    let mut out = out.trim_end_matches(['.', ' ']).to_string();
+    // Truncation and trimming can expose a reserved first-dot stem.
+    let stem_end = out.find('.').unwrap_or(out.len());
+    if is_reserved_stem(out[..stem_end].trim_end_matches(['.', ' '])) {
+        out.insert(stem_end, '_');
+        if !fits(&format!("{out}{ext}")) {
+            // The added ASCII '_' costs one byte/unit. Remove one original
+            // stem character, keeping both the correction and the extension.
+            let end = if stem_end + 1 == out.len() {
+                stem_end
+            } else {
+                out.len()
+            };
+            if let Some((i, _)) = out[..end].char_indices().next_back() {
+                out.remove(i);
+            }
+        }
+    }
+    format!("{out}{ext}")
 }
 
 /// Audit a sibling set (one directory's names): per-name checks
@@ -476,6 +528,297 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_with_multiple_extensions_is_safe() {
+        let input = "CON.a.b";
+        let suggestion = suggest_safe_name(input, &|_| false);
+        assert_eq!(suggestion, "CON_.a.b", "input={input:?}");
+        let issues = audit_name(&suggestion);
+        assert!(
+            issues.is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+        );
+    }
+
+    #[test]
+    fn suggestion_truncation_does_not_expose_reserved_stem() {
+        let input = format!("CON{}x", " ".repeat(252));
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(suggestion, "CON_", "input={input:?}");
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
+    fn suggestion_reserved_stem_correction_respects_exact_component_limit() {
+        let input = format!("CONx.{}", "a".repeat(251));
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(
+            suggestion,
+            format!("CO_.{}", "a".repeat(251)),
+            "input={input:?}"
+        );
+        assert_eq!(suggestion.len(), MAX_COMPONENT, "input={input:?}");
+        assert_eq!(
+            suggestion.encode_utf16().count(),
+            MAX_COMPONENT,
+            "input={input:?}"
+        );
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
+    fn suggestion_multibyte_truncation_does_not_expose_reserved_stem() {
+        let input = format!("NUL{}é", " ".repeat(251));
+        assert_eq!(input.len(), 256, "input={input:?}");
+        assert_eq!(input.encode_utf16().count(), 255, "input={input:?}");
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert_eq!(suggestion, "NUL_", "input={input:?}");
+        assert!(
+            audit_name(&suggestion).is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
+    fn fallback_stem_fits_with_long_extension() {
+        for (length, fallback) in [(251, "fil"), (252, "fi"), (253, "f")] {
+            let extension = "a".repeat(length);
+            let input = format!("🦀.{extension}");
+            let suggestion = suggest_safe_name(&input, &|_| false);
+            assert_eq!(
+                suggestion,
+                format!("{fallback}.{extension}"),
+                "input={input:?}"
+            );
+            assert_eq!(suggestion.len(), MAX_COMPONENT, "input={input:?}");
+            assert!(
+                suggestion.encode_utf16().count() <= MAX_COMPONENT,
+                "input={input:?}"
+            );
+            assert!(
+                audit_name(&suggestion).is_empty(),
+                "input={input:?}, suggestion={suggestion:?}"
+            );
+        }
+    }
+
+    fn assert_safe_suggestion(input: &str) -> String {
+        let suggestion = suggest_safe_name(input, &|_| false);
+        let issues = audit_name(&suggestion);
+        assert!(
+            issues.is_empty(),
+            "input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+        );
+        suggestion
+    }
+
+    #[test]
+    fn reserved_device_spellings_and_extensions() {
+        let mut reserved = vec!["CON".to_string(), "PRN".into(), "AUX".into(), "NUL".into()];
+        for prefix in ["COM", "LPT"] {
+            for digit in 1..=9 {
+                reserved.push(format!("{prefix}{digit}"));
+            }
+            for digit in ['¹', '²', '³'] {
+                reserved.push(format!("{prefix}{digit}"));
+            }
+        }
+        reserved.extend(["CONIN$".into(), "CONOUT$".into()]);
+        for device in reserved {
+            let mixed: String = device
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for spelling in [device.clone(), device.to_lowercase(), mixed] {
+                for extension in ["", ".txt", ".tar.gz"] {
+                    let input = format!("{spelling}{extension}");
+                    assert_eq!(
+                        audit_name(&input),
+                        vec![NameIssueKind::ReservedDevice],
+                        "input={input:?}"
+                    );
+                    assert_safe_suggestion(&input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_inputs_do_not_panic_and_suggestions_are_clean() {
+        for input in [
+            "",
+            ".",
+            "..",
+            "........",
+            " ",
+            "        ",
+            "é漢🦀",
+            "\u{0300}\u{0301}\u{0308}",
+            "\u{202e}\u{202c}\u{2066}\u{2069}",
+            "\u{200b}\u{200c}\u{200d}\u{feff}",
+        ] {
+            // Calling both APIs directly makes any panic fail with this case's input.
+            let result = std::panic::catch_unwind(|| {
+                let _ = audit_name(input);
+                assert_safe_suggestion(input)
+            });
+            assert!(result.is_ok(), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn component_length_boundaries_preserve_unicode_and_safety() {
+        for (unit, counts) in [
+            ("a", [254, 255, 256]),
+            ("é", [127, 128, 255]),
+            ("🦀", [63, 64, 128]),
+        ] {
+            for count in counts {
+                let input = unit.repeat(count);
+                let bytes = input.len();
+                let utf16_units = input.encode_utf16().count();
+                let expected = if bytes > MAX_COMPONENT || utf16_units > MAX_COMPONENT {
+                    vec![NameIssueKind::ComponentTooLong { bytes, utf16_units }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(audit_name(&input), expected, "input={input:?}");
+                assert_safe_suggestion(&input);
+            }
+        }
+        assert_safe_suggestion(&format!("CON{}x", " ".repeat(252)));
+    }
+
+    fn seeded_adversarial_cases() -> Vec<(usize, String)> {
+        // Xorshift64, fixed seed: no dependency, clock, filesystem or network.
+        let mut state = 0x5a17_754c_0ffe_e123u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let devices = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "COM¹", "LPT³",
+        ];
+        let unicode = [
+            '\u{202a}', '\u{202b}', '\u{202d}', '\u{202e}', '\u{202c}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', 'א', 'ع',
+        ];
+        let mut cases = Vec::new();
+        for category in 0..8 {
+            for _ in 0..64 {
+                let token = next();
+                let input = match category {
+                    0 | 5 => {
+                        let device = devices[(token as usize) % devices.len()];
+                        let mixed: String = device
+                            .chars()
+                            .map(|c| {
+                                if next() & 1 == 0 {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        let extension = if category == 5 {
+                            ".tar.gz"
+                        } else if token & 1 == 0 {
+                            ""
+                        } else {
+                            ".txt"
+                        };
+                        format!("{mixed}{extension}")
+                    }
+                    1 => format!(
+                        "name{token}{}",
+                        [".", " ", ". . ", "..."][(token as usize) % 4]
+                    ),
+                    2 => format!("file{token}.txt:stream:$DATA"),
+                    3 => format!(
+                        "a{}{}z",
+                        unicode[(token as usize) % unicode.len()],
+                        unicode[(next() as usize) % unicode.len()]
+                    ),
+                    4 => {
+                        let unit = ["a", "é", "🦀"][(token as usize) % 3];
+                        format!("{}.txt", unit.repeat(255 + (next() as usize) % 64))
+                    }
+                    6 => format!(" \u{0}<file{token}>|?*\"/\\\u{1f}. "),
+                    _ => {
+                        if token & 1 == 0 {
+                            format!("🦀.{}", "a".repeat(251 + (next() as usize) % 6))
+                        } else {
+                            format!("CON{}x", " ".repeat(252 + (next() as usize) % 8))
+                        }
+                    }
+                };
+                cases.push((category, input));
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn seeded_adversarial_suggestions_are_clean() {
+        let cases = seeded_adversarial_cases();
+        assert_eq!(cases.len(), 512);
+        let mut active_cases = 0;
+        for (case_index, (category, input)) in cases.iter().enumerate() {
+            let suggestion = suggest_safe_name(input, &|_| false);
+            let issues = audit_name(&suggestion);
+            assert!(
+                issues.is_empty(),
+                "case_index={case_index}, completed_cases={active_cases}, category={category}, input={input:?}, suggestion={suggestion:?}, issues={issues:?}"
+            );
+            active_cases += 1;
+        }
+        assert!(active_cases >= 200, "active_cases={active_cases}");
+        assert_eq!(active_cases, 512);
+    }
+
+    #[test]
+    fn case_only_collisions_are_explicit_and_suggestions_avoid_taken_names() {
+        let names = vec!["Readme.md".to_string(), "README.md".to_string()];
+        let issues = audit_names(&names);
+        assert_eq!(issues.len(), 1, "input={names:?}, issues={issues:?}");
+        assert_eq!(
+            issues[0].kind,
+            NameIssueKind::CaseCollision {
+                other: names[0].clone()
+            },
+            "input={names:?}, issues={issues:?}"
+        );
+        // Case-only collisions require a human choice; audit_names supplies no rename.
+        assert_eq!(issues[0].suggestion, None, "input={names:?}");
+        let input = "Readme.md";
+        let original_key = windows_equivalence_key(input);
+        let taken = |candidate: &str| windows_equivalence_key(candidate) == original_key;
+        let suggestion = suggest_safe_name(input, &taken);
+        assert!(
+            audit_name(&suggestion).is_empty() && !taken(&suggestion),
+            "input={input:?}, suggestion={suggestion:?}, issues={:?}",
+            audit_name(&suggestion)
+        );
+    }
+
+    #[test]
     fn reserved_devices_with_and_without_extension() {
         for name in [
             "CON", "con", "Nul.txt", "COM1", "lpt9.log", "AUX", "PRN", "COM¹", "CONIN$",
@@ -597,34 +940,46 @@ mod tests {
             std::env::temp_dir().join(format!("crabby-namecheck-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("CON.txt"), b"x").unwrap();
+        // Names Windows itself cannot hold (invalid char,
+        // trailing dot stripped on create) only exist on Unix;
+        // on Windows use flagged-but-creatable names.
+        #[cfg(not(windows))]
+        let (bad_root, bad_sub) = ("CON.txt", ["a<b.txt", "trailing."]);
+        #[cfg(windows)]
+        let (bad_root, bad_sub) = ("COM\u{00b9}.txt", [" leading.txt", ".empty.txt"]);
+        std::fs::write(root.join(bad_root), b"x").unwrap();
         std::fs::write(root.join("ok.txt"), b"x").unwrap();
-        std::fs::write(root.join("sub").join("a<b.txt"), b"x").unwrap();
-        std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+        for name in bad_sub {
+            std::fs::write(root.join("sub").join(name), b"x").unwrap();
+        }
         let cancel = AtomicBool::new(false);
         let audit = audit_tree(&root, NameAuditOptions::default(), &cancel);
         assert_eq!(audit.scanned, 5);
         assert_eq!(audit.dirs_scanned, 2);
         assert!(!audit.truncated);
         let tags: Vec<_> = audit.issues.iter().map(|i| i.kind.tag()).collect();
-        assert_eq!(
-            tags,
-            ["reserved-device", "invalid-char", "trailing-dot-or-space"],
-            "{:?}",
-            audit.issues
-        );
+        #[cfg(not(windows))]
+        let expected_tags = ["reserved-device", "invalid-char", "trailing-dot-or-space"];
+        #[cfg(windows)]
+        let expected_tags = ["reserved-device", "leading-space", "empty-stem"];
+        assert_eq!(tags, expected_tags, "{:?}", audit.issues);
         assert!(audit
             .issues
             .iter()
             .all(|i| i.suggestion.is_some() && i.path.starts_with(&root)));
-        assert_eq!(
-            audit.counts_by_tag(),
-            [
-                ("invalid-char", 1),
-                ("reserved-device", 1),
-                ("trailing-dot-or-space", 1)
-            ]
-        );
+        #[cfg(not(windows))]
+        let expected_counts = [
+            ("invalid-char", 1),
+            ("reserved-device", 1),
+            ("trailing-dot-or-space", 1),
+        ];
+        #[cfg(windows)]
+        let expected_counts = [
+            ("empty-stem", 1),
+            ("leading-space", 1),
+            ("reserved-device", 1),
+        ];
+        assert_eq!(audit.counts_by_tag(), expected_counts);
         // Cap: scanning stops and truncated is honest.
         let capped = audit_tree(
             &root,
@@ -663,3 +1018,23 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_audit_flags_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            let kinds = audit_name(&format!("report{c}.txt"));
+            assert!(kinds.iter().any(|k| k.tag() == "format-char"), "{c:?} {kinds:?}");
+            let s = suggest_safe_name(&format!("report{c}.txt"), &|_| false);
+            assert!(!s.contains(c), "{c:?} suggestion {s:?}");
+            assert_eq!(windows_equivalence_key(&format!("Report{c}.TXT")), "report.txt", "{c:?}");
+        }
+        // Format-split reserved stem and sibling collision.
+        assert!(audit_name("C\u{13430}ON.txt").iter().any(|k| matches!(k, NameIssueKind::ReservedDevice)));
+        let issues = audit_names(&["report.txt".into(), "report\u{13430}.txt".into()]);
+        assert!(issues.iter().any(|i| matches!(i.kind, NameIssueKind::CaseCollision { .. })), "{issues:?}");
+    }
+}
+

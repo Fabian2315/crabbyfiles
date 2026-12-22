@@ -199,6 +199,28 @@ impl AgentApi {
         self.redo_depth = 0;
     }
 
+    /// Commit a probe canvas only if it actually differs.
+    /// A no-op verb must neither push a phantom undo step
+    /// nor clear the redo stack (proof round 5); deciding
+    /// on a probe, as `trim` already did, is the only way
+    /// to know before `push_history` destroys redo.
+    fn commit_if_changed(&mut self, probe: Canvas) -> bool {
+        if probe == self.canvas {
+            return false;
+        }
+        self.push_history();
+        self.canvas = probe;
+        true
+    }
+
+    fn undo_note(changed: bool) -> &'static str {
+        if changed {
+            "undo restores the previous canvas"
+        } else {
+            "no state changed"
+        }
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             self.audit.remove(0);
@@ -1726,42 +1748,43 @@ impl AgentApi {
             );
             return Err(format!("unknown filter {shown}"));
         }
-        self.push_history();
+        let mut probe = self.canvas.clone();
         match canonical.as_str() {
-            "invert" => self.canvas.invert(),
-            "grayscale" => self.canvas.grayscale(),
-            "sepia" => self.canvas.sepia(),
-            "blur" => self.canvas.blur(),
-            "sharpen" => self.canvas.sharpen(),
-            "flip-horizontal" => self.canvas.flip_horizontal(),
-            "flip-vertical" => self.canvas.flip_vertical(),
-            "rotate-90-ccw" => self.canvas.rotate_90_ccw(),
-            "emboss" => self.canvas.emboss(),
-            "edge-detect" => self.canvas.edge_detect(),
+            "invert" => probe.invert(),
+            "grayscale" => probe.grayscale(),
+            "sepia" => probe.sepia(),
+            "blur" => probe.blur(),
+            "sharpen" => probe.sharpen(),
+            "flip-horizontal" => probe.flip_horizontal(),
+            "flip-vertical" => probe.flip_vertical(),
+            "rotate-90-ccw" => probe.rotate_90_ccw(),
+            "emboss" => probe.emboss(),
+            "edge-detect" => probe.edge_detect(),
             // Fixed presets: the verb takes a name only, so
             // the parameters are part of the documented
             // meaning (8px tiles, 4 posterize levels, luma
             // threshold 128, 0.1% tail clip for auto-levels).
-            "pixelate" => self.canvas.pixelate(8),
-            "posterize" => self.canvas.posterize(4),
-            "threshold" => self.canvas.threshold(128),
+            "pixelate" => probe.pixelate(8),
+            "posterize" => probe.posterize(4),
+            "threshold" => probe.threshold(128),
             "auto-levels" => {
-                self.canvas.auto_levels(0.001);
+                probe.auto_levels(0.001);
             }
             // Fixed presets, as above: sigma 2 Gaussian,
             // radius-1 median despeckle, half-strength
             // vignette feathered from mid-radius.
-            "gaussian-blur" => self.canvas.gaussian_blur(2.0),
-            "median" => self.canvas.median_filter(1),
-            "vignette" => self.canvas.vignette(0.5, 0.5),
-            _ => self.canvas.rotate_90_cw(),
+            "gaussian-blur" => probe.gaussian_blur(2.0),
+            "median" => probe.median_filter(1),
+            "vignette" => probe.vignette(0.5, 0.5),
+            _ => probe.rotate_90_cw(),
         }
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "apply_filter",
             canonical,
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(())
     }
@@ -1787,14 +1810,15 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("draw_rect", confirmed, now)?;
-        self.push_history();
-        self.canvas.rect_shape(x0, y0, x1, y1, 1.0, color, filled);
+        let mut probe = self.canvas.clone();
+        probe.rect_shape(x0, y0, x1, y1, 1.0, color, filled);
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "draw_rect",
             format!("({x0},{y0})-({x1},{y1}) #{color:08x} filled={filled}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(())
     }
@@ -1821,15 +1845,15 @@ impl AgentApi {
             );
             return Err("line width must be finite and within 0..=512".into());
         }
-        self.push_history();
-        self.canvas
-            .line_shape(x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, color);
+        let mut probe = self.canvas.clone();
+        probe.line_shape(x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, color);
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "draw_line",
             format!("({x0},{y0})-({x1},{y1}) w={width} #{color:08x}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(())
     }
@@ -1855,20 +1879,15 @@ impl AgentApi {
             );
             return Err(format!("({x}, {y}) is outside the canvas"));
         }
-        self.push_history();
-        let changed = self.canvas.flood_fill(x, y, color, tolerance);
-        if changed == 0 {
-            // No-op fill: drop the phantom undo step. The
-            // snapshot lands on the redo stack, so mirror it.
-            self.history.undo(&mut self.canvas);
-            self.redo_depth = self.redo_depth.saturating_add(1);
-        }
+        let mut probe = self.canvas.clone();
+        let changed = probe.flood_fill(x, y, color, tolerance);
+        let committed = self.commit_if_changed(probe);
         self.log(
             now,
             "flood_fill",
             format!("({x},{y}) #{color:08x} tol={tolerance} changed={changed}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(committed),
         );
         Ok(changed)
     }
@@ -1908,15 +1927,15 @@ impl AgentApi {
         } else {
             (0, 0)
         };
-        self.push_history();
-        self.canvas
-            .resize_anchored(width, height, background, ox, oy);
+        let mut probe = self.canvas.clone();
+        probe.resize_anchored(width, height, background, ox, oy);
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "resize",
             format!("{ow}x{oh} -> {width}x{height} centre={centre}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(())
     }
@@ -1972,25 +1991,17 @@ impl AgentApi {
             );
             return Err("arrow start and end must differ".into());
         }
-        self.push_history();
+        let mut probe = self.canvas.clone();
         studio::arrow_shape(
-            &mut self.canvas,
-            x0 as f32,
-            y0 as f32,
-            x1 as f32,
-            y1 as f32,
-            width,
-            0.0,
-            0.0,
-            heads,
-            color,
+            &mut probe, x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, 0.0, 0.0, heads, color,
         );
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "draw_arrow",
             format!("({x0},{y0})->({x1},{y1}) w={width} heads={heads:?} #{color:08x}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(())
     }
@@ -2021,9 +2032,9 @@ impl AgentApi {
             );
             return Err("curve width must be finite and within 0..=256".into());
         }
-        self.push_history();
+        let mut probe = self.canvas.clone();
         let segments = studio::draw_quadratic_bezier(
-            &mut self.canvas,
+            &mut probe,
             (x0 as f32, y0 as f32),
             (cx as f32, cy as f32),
             (x1 as f32, y1 as f32),
@@ -2031,6 +2042,7 @@ impl AgentApi {
             color,
             0,
         );
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "draw_bezier",
@@ -2038,7 +2050,7 @@ impl AgentApi {
                 "({x0},{y0}) c=({cx},{cy}) ({x1},{y1}) w={width} #{color:08x} segments={segments}"
             ),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(segments)
     }
@@ -2093,9 +2105,9 @@ impl AgentApi {
             );
             return Err("stamp radius must be finite and within 0..=256".into());
         }
-        self.push_history();
+        let mut probe = self.canvas.clone();
         let stamps = studio::stamp_symmetric(
-            &mut self.canvas,
+            &mut probe,
             mode,
             axis_x as f32,
             axis_y as f32,
@@ -2105,12 +2117,13 @@ impl AgentApi {
             color,
             1.0,
         );
+        let changed = self.commit_if_changed(probe);
         self.log(
             now,
             "stamp_symmetric",
             format!("mode={mode:?} axis=({axis_x},{axis_y}) at=({x},{y}) r={radius} #{color:08x} stamps={stamps}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(changed),
         );
         Ok(stamps)
     }
@@ -2146,9 +2159,9 @@ impl AgentApi {
             );
             return Err("clone radius must be within 0..=256 and opacity within 0..=1".into());
         }
-        self.push_history();
+        let mut probe = self.canvas.clone();
         let changed = studio::clone_stamp(
-            &mut self.canvas,
+            &mut probe,
             src_x as f32,
             src_y as f32,
             dst_x as f32,
@@ -2157,16 +2170,13 @@ impl AgentApi {
             opacity,
             1.0,
         );
-        if changed == 0 {
-            self.history.undo(&mut self.canvas);
-            self.redo_depth = self.redo_depth.saturating_add(1);
-        }
+        let committed = self.commit_if_changed(probe);
         self.log(
             now,
             "clone_stamp",
             format!("src=({src_x},{src_y}) dst=({dst_x},{dst_y}) r={radius} opacity={opacity} changed={changed}"),
             true,
-            "undo restores the previous canvas",
+            Self::undo_note(committed),
         );
         Ok(changed)
     }
@@ -2674,7 +2684,22 @@ mod tests {
             "median",
             "vignette",
         ] {
-            let mut api = control_api();
+            // Patterned canvas: on a uniform canvas several
+            // of these are genuine no-ops and correctly push
+            // no undo step (proof round 5).
+            let pixels: Vec<u32> = (0..12u32)
+                .map(|i| {
+                    0xff00_0000 | ((i * 37 % 256) << 16) | ((i * 91 % 256) << 8) | (i * 53 % 256)
+                })
+                .collect();
+            let mut api = AgentApi::new(
+                Canvas::from_pixels(4, 3, pixels).unwrap(),
+                AgentPermissions {
+                    can_read: true,
+                    can_control: true,
+                    require_confirmation: true,
+                },
+            );
             api.apply_filter(name, true, 7).unwrap();
             assert!(api.info().unwrap().can_undo, "{name} undoable");
             assert_eq!(api.audit().last().unwrap().detail, name);

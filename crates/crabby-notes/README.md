@@ -123,10 +123,19 @@ not an image or emoji.
   `demo_store` (every note labelled demo).
 - `markdown` — subset parser to structured `Block`/`Span`
   (ATX + setext headings, paragraphs, bullet/ordered/checkbox
-  lists, fenced code, quotes, rules, GFM tables with alignment,
-  standalone images; bold/italic/code/strike/links/inline
+  lists, run-length-aware fenced code and code spans, quotes,
+  rules, GFM tables with alignment, standalone images;
+  bold/italic/code/strike/links/reference links/inline
   images/autolinks/escapes inline), plain-text/excerpt/
-  word-count, checkbox toggling in source. Tables and image
+  word-count, checkbox toggling in source, and the canonical
+  `blocks_to_markdown` serializer (parse -> serialize -> parse
+  is stable; serialize is idempotent). Raw HTML stays inert
+  literal text and link/image destinations outside
+  http/https/mailto/tel/`note:`/relative (incl. entity- or
+  control-character-obfuscated `javascript:`/`data:`) are
+  neutralised to plain label text. Front matter is stripped
+  at import (`persist`), not by the block parser, which
+  preserves a leading `---` block as content. Tables and image
   cards render in the editor.
 - `attachments` — SHA-256 integrity verify/backfill, dedupe
   groups, body-reference scanning, orphan + missing-reference

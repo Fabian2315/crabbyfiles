@@ -19,6 +19,18 @@
 //! (hidden profiles, WSL/source-generated entries without a
 //! command line, etc.) instead of silently dropping them.
 
+/// Strip control/spoof-format characters and cap length
+/// for text echoed into a skipped-note: notes are printed
+/// to a terminal, so a hostile profile name must not carry
+/// escapes or bidi overrides into the report (proof round
+/// 6; `validate_report` already did this for its own note).
+fn note_safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(128)
+        .collect()
+}
+
 /// Import bounds. The config file is untrusted input (synced,
 /// downloaded, hand-edited): cap the input, the profile count
 /// and every field so a hostile file cannot exhaust memory or
@@ -410,6 +422,12 @@ fn parse_json(src: &str) -> Option<Json> {
 /// `defaultProfile` (a GUID) is resolved to the profile name.
 pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if settings_json.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "settings.json is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let Some(root) = parse_json(settings_json) else {
         report
             .skipped
@@ -446,7 +464,9 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             .unwrap_or("(unnamed)")
             .to_string();
         if entry.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
-            report.skipped.push(format!("{name}: hidden profile"));
+            report
+                .skipped
+                .push(format!("{}: hidden profile", note_safe(&name)));
             continue;
         }
         let mut cmdline_owned = String::new();
@@ -458,14 +478,17 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
                 Some(cmdline_owned.as_str())
             })
         else {
-            report
-                .skipped
-                .push(format!("{name}: no commandline (generated/WSL profile)"));
+            report.skipped.push(format!(
+                "{}: no commandline (generated/WSL profile)",
+                note_safe(&name)
+            ));
             continue;
         };
         let command = split_command_line(cmdline);
         if command.is_empty() {
-            report.skipped.push(format!("{name}: empty commandline"));
+            report
+                .skipped
+                .push(format!("{}: empty commandline", note_safe(&name)));
             continue;
         }
         let cwd = entry
@@ -501,6 +524,12 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
 /// import, and we say so in `skipped`).
 pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if toml.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "alacritty.toml is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let mut section = String::new();
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
@@ -661,6 +690,12 @@ fn inline_value(table: &str, key: &str) -> Option<String> {
 /// the `env` line are read, env is reported as skipped detail).
 pub fn import_kitty(conf: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if conf.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "kitty.conf is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let mut shell: Option<String> = None;
     for raw in conf.lines() {
         let line = raw.trim();
@@ -674,9 +709,10 @@ pub fn import_kitty(conf: &str) -> ImportReport {
         if key == "shell" {
             shell = Some(value.trim().to_string());
         } else if key == "include" {
-            report
-                .skipped
-                .push(format!("kitty: include {} not followed", value.trim()));
+            report.skipped.push(format!(
+                "kitty: include {} not followed",
+                note_safe(value.trim())
+            ));
         }
     }
     match shell {
@@ -714,6 +750,12 @@ pub fn import_kitty(conf: &str) -> ImportReport {
 /// the default.
 pub fn import_vscode(settings_json: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if settings_json.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "settings.json is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let Some(root) = parse_json(settings_json) else {
         report
             .skipped
@@ -735,7 +777,7 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
             if entry.as_bool() == Some(false) || entry == &Json::Null {
                 report
                     .skipped
-                    .push(format!("{name}: profile disabled/removed"));
+                    .push(format!("{}: profile disabled/removed", note_safe(name)));
                 continue;
             }
             let path = match entry.get("path") {
@@ -747,8 +789,12 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
             };
             let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
                 let why = match entry.get("source").and_then(|v| v.as_str()) {
-                    Some(src) => format!("{name}: source-only profile ({src}), no path"),
-                    None => format!("{name}: no path"),
+                    Some(src) => format!(
+                        "{}: source-only profile ({}), no path",
+                        note_safe(name),
+                        note_safe(src)
+                    ),
+                    None => format!("{}: no path", note_safe(name)),
                 };
                 report.skipped.push(why);
                 continue;
@@ -836,7 +882,8 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
         return ImportReport {
             profiles: Vec::new(),
             skipped: vec![format!(
-                "{path_hint}: file is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+                "{}: file is larger than {MAX_IMPORT_BYTES} bytes; refusing to import",
+                note_safe(path_hint)
             )],
             default_profile: None,
         };
@@ -849,7 +896,8 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
         None => ImportReport {
             profiles: Vec::new(),
             skipped: vec![format!(
-                "{path_hint}: unrecognised profile config format (expected Windows Terminal/VS Code settings.json, alacritty.toml or kitty.conf)"
+                "{}: unrecognised profile config format (expected Windows Terminal/VS Code settings.json, alacritty.toml or kitty.conf)",
+                note_safe(path_hint)
             )],
             default_profile: None,
         },
@@ -865,6 +913,16 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
 pub fn validate_report(mut report: ImportReport) -> ImportReport {
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
+    // Bound total work: a forged report with a million
+    // invalid profiles must not produce a million skipped
+    // notes. Past a generous multiple of the profile cap,
+    // the rest are refused with one note.
+    if report.profiles.len() > MAX_PROFILES * 4 {
+        report.profiles.truncate(MAX_PROFILES * 4);
+        report
+            .skipped
+            .push("profile list far over the import cap; excess profiles not examined".to_string());
+    }
     for mut p in report.profiles {
         if kept.len() >= MAX_PROFILES {
             report.skipped.push(format!(
@@ -879,11 +937,18 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 p.cwd = None;
             }
         }
-        let has_control = p.name.chars().any(|c| c.is_control())
-            || p.command.iter().any(|t| t.chars().any(|c| c.is_control()))
-            || p.cwd
-                .as_deref()
-                .is_some_and(|c| c.chars().any(|ch| ch.is_control()));
+        let has_control = p
+            .name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            || p.command.iter().any(|t| {
+                t.chars()
+                    .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            })
+            || p.cwd.as_deref().is_some_and(|c| {
+                c.chars()
+                    .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+            });
         let over_cap = p.name.chars().count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
@@ -891,10 +956,15 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
+                // The skipped note is printed to a terminal;
+                // never echo the hostile name verbatim.
                 if p.name.is_empty() {
-                    "(unnamed)"
+                    "(unnamed)".to_string()
                 } else {
-                    &p.name
+                    p.name
+                        .chars()
+                        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+                        .collect()
                 }
             ));
             continue;

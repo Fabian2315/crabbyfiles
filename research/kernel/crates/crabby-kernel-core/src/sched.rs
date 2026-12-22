@@ -191,6 +191,17 @@ impl<const N: usize> Scheduler<N> {
         if priority >= PRIORITY_LEVELS {
             return Err(SchedError::InvalidPriority);
         }
+        // Task names are the log/shell identity: two live tasks
+        // with one name make fault logs and all_exited_except
+        // ambiguous. An exited task's name is free again.
+        if self
+            .tasks
+            .iter()
+            .flatten()
+            .any(|t| t.state != TaskState::Exited && t.name.eq_ignore_ascii_case(name))
+        {
+            return Err(SchedError::InvalidTask);
+        }
         // Prefer a never-used slot; reuse an exited slot only
         // when none is fresh (keeps the shell's per-slot state
         // from churning). Reuse is safe against stale ids
@@ -929,5 +940,38 @@ mod proof13_tests {
         let d = s.spawn("d", 2).unwrap();
         assert_ne!(d, c);
         assert!(s.task(c).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_duplicate_live_task_name_rejected() {
+        // Task names are the log/shell identity: two live tasks
+        // named "idle" make all_exited_except and fault logs
+        // ambiguous about which task they mean.
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        assert_eq!(s.spawn("idle", 3), Err(SchedError::InvalidTask));
+        // Once the first has exited, the name is free again.
+        s.set_current(idle).unwrap();
+        s.exit_current().unwrap();
+        assert!(s.spawn("idle", PRIORITY_IDLE).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_duplicate_live_task_name_case_insensitive() {
+        // Task names are the log/shell identity; "Idle" and
+        // "idle" live at once make fault logs ambiguous
+        // (driver registry already treats names this way).
+        let mut s = Scheduler::<4>::new();
+        s.spawn("Idle", PRIORITY_IDLE).unwrap();
+        assert_eq!(s.spawn("idle", 3), Err(SchedError::InvalidTask));
     }
 }

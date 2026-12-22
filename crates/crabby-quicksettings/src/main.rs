@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_quicksettings::backend::{execute_and_apply, SystemRunner};
-use crabby_quicksettings::model::{Change, MutationPlan};
+use crabby_quicksettings::model::{Change, MutationPlan, UndoEntry};
 use crabby_quicksettings::persist::{
     default_store_path, load_state_with_tray_pins, save_state_with_tray_pins,
 };
@@ -68,7 +68,7 @@ struct App {
     selected_tray: Option<String>, // service+path key
     overflow_open: bool,
     pending: Option<MutationPlan>,
-    undo_stack: Vec<Change>,
+    undo_stack: Vec<UndoEntry>,
     audit: Vec<String>,
     offset_min: i32,
     frozen_now: Option<i64>,
@@ -284,8 +284,9 @@ impl App {
         );
         if local {
             let desc = change.describe();
+            let prior = self.state.clone();
             let inverse = self.state.apply(&change);
-            self.undo_stack.push(inverse);
+            self.undo_stack.push(UndoEntry { inverse, prior });
             if let Change::Toggle(Toggle::DarkMode, on) = change {
                 self.kind = if on {
                     ThemeKind::Dark
@@ -312,8 +313,9 @@ impl App {
                 // Demo state is seeded fiction: dry-run the plan
                 // for the audit trail, fold the demo model, and
                 // never touch hardware.
+                let prior = self.state.clone();
                 let inverse = self.state.apply(&plan.change);
-                self.undo_stack.push(inverse);
+                self.undo_stack.push(UndoEntry { inverse, prior });
                 self.log(format!(
                     "{} (demo dry run, would run: {})",
                     plan.title, plan.command
@@ -325,6 +327,7 @@ impl App {
                 return;
             }
             let mut runner = SystemRunner;
+            let prior = self.state.clone();
             let (outcome, inverse) = execute_and_apply(
                 &mut self.state,
                 &plan,
@@ -334,7 +337,7 @@ impl App {
             );
             match inverse {
                 Some(inverse) => {
-                    self.undo_stack.push(inverse);
+                    self.undo_stack.push(UndoEntry { inverse, prior });
                     self.log(format!("{} ({})", plan.title, outcome.label()));
                     self.status = format!("{}. Undo is available.", plan.title);
                 }
@@ -350,10 +353,12 @@ impl App {
 
     fn undo(&mut self) {
         match self.undo_stack.pop() {
-            Some(inverse) => {
+            Some(entry) => {
+                let UndoEntry { inverse, prior } = entry;
                 let desc = inverse.describe();
                 if self.demo {
                     self.state.apply(&inverse);
+                    self.state.restore_undo_fields(&prior);
                     if let Change::Toggle(Toggle::DarkMode, on) = inverse {
                         self.kind = if on {
                             ThemeKind::Dark
@@ -367,8 +372,11 @@ impl App {
                 }
                 // System inverses run through the same backend;
                 // a failed undo keeps its entry for retry.
-                let Some(plan) = self.state.plan(inverse.clone()) else {
-                    self.status = format!("Already restored: {desc}.");
+                // Forced: side-effect fields may need restoring
+                // even when the model already equals the inverse.
+                let Some(plan) = self.state.plan_forced(inverse.clone()) else {
+                    self.undo_stack.push(UndoEntry { inverse, prior });
+                    self.status = format!("Undo of {desc} could not be planned; entry kept.");
                     return;
                 };
                 let mut runner = SystemRunner;
@@ -381,6 +389,7 @@ impl App {
                 );
                 match applied {
                     Some(_) => {
+                        self.state.restore_undo_fields(&prior);
                         if let Change::Toggle(Toggle::DarkMode, on) = inverse {
                             self.kind = if on {
                                 ThemeKind::Dark
@@ -392,7 +401,7 @@ impl App {
                         self.status = format!("Undone. Restored: {desc}.");
                     }
                     None => {
-                        self.undo_stack.push(inverse);
+                        self.undo_stack.push(UndoEntry { inverse, prior });
                         self.log(format!(
                             "Undo of {desc} not applied: {}; entry kept",
                             outcome.label()

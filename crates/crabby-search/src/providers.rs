@@ -1066,17 +1066,35 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     // `Bearer <long token>` authorization headers.
     if let Some(pos) = lower.find("bearer ") {
-        let token = t[pos + 7..].trim();
-        if token.len() >= 16 && !token.contains(char::is_whitespace) {
+        // First token after Bearer, even with log text after it.
+        let token = t[pos + 7..].trim_start();
+        let token = token.split_whitespace().next().unwrap_or("");
+        if token.len() >= 16 {
             return true;
         }
     }
-    (lower.contains("api_key")
+    if (lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("password")
         || lower.contains("secret")
         || lower.contains("access_token"))
         && (t.contains('=') || t.contains(':'))
+    {
+        return true;
+    }
+    // `api_key <value>` / `password is <value>` shapes: a
+    // credential keyword followed by a long value token.
+    for keyword in ["api_key", "apikey", "password", "secret", "access_token"] {
+        if let Some(pos) = lower.find(keyword) {
+            let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            let value = rest.split_whitespace().next().unwrap_or("");
+            if value.len() >= 12 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ---------- files: live bounded scan or demo fixture ----------
@@ -1918,5 +1936,22 @@ mod tests {
             .meta
             .iter()
             .any(|(k, v)| k == "Deep link" && v.starts_with("crabby-settings://"))));
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_sensitive_shapes_embedded() {
+        // Bearer token followed by more log text is still a
+        // credential shape.
+        assert!(looks_sensitive(
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789 (retry 2)"
+        ));
+        assert!(looks_sensitive("api_key abcdefghijklmnopqrstuvwxyz"));
+        assert!(looks_sensitive("password is correcthorsebatterystaple"));
+        assert!(!looks_sensitive("the password field is empty"));
+        assert!(!looks_sensitive("Bearer of good news"));
     }
 }

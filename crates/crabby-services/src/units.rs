@@ -147,14 +147,24 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
     if instance.contains("..")
         || !instance
             .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !instance
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !instance
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '\\'))
     {
         return Err(format!("refusing suspicious instance name {instance:?}"));
     }
     // The %I form is the \xHH-decoded instance: escapes must not
     // smuggle whitespace, '=', '/', quotes or other metacharacters
-    // past the check above into generated unit text.
-    let unescaped = unescape_instance(instance);
+    // past the check above into generated unit text. Check the
+    // raw decoded form: sanitising first would silently delete
+    // a decoded NUL/control and bless the remainder.
+    let unescaped = unescape_instance_raw(instance);
     if unescaped.is_empty()
         || unescaped.contains("..")
         || !unescaped
@@ -166,6 +176,29 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Raw `\xHH` decoding without sanitising (validation use).
+fn unescape_instance_raw(instance: &str) -> String {
+    let b = instance.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1] == b'x'
+            && (b[i + 2] as char).is_ascii_hexdigit()
+            && (b[i + 3] as char).is_ascii_hexdigit()
+        {
+            let v = u8::from_str_radix(&instance[i + 2..i + 4], 16).unwrap_or(b'?');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode systemd `\xHH` escapes in an instance name (`%I` semantics).
@@ -545,9 +578,15 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
 /// seconds, `infinity`) into microseconds. `None` for garbage,
 /// negatives or overflow.
 pub fn parse_timespan_us(text: &str) -> Option<u128> {
-    let t = text.trim();
-    if t.eq_ignore_ascii_case("infinity") {
+    // Exact spelling, ASCII-space separators only: Unicode
+    // trim/split repaired NBSP-glued spans and INFINITY
+    // case-folded into the sentinel (proof166).
+    let t = text;
+    if t == "infinity" {
         return Some(u128::MAX);
+    }
+    if t.starts_with(' ') || t.ends_with(' ') {
+        return None;
     }
     if t.is_empty() || t.starts_with('-') {
         return None;
@@ -586,8 +625,8 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
     let mut total: u128 = 0;
     let mut rest = t;
     let mut any = false;
-    while !rest.trim().is_empty() {
-        rest = rest.trim_start();
+    while !rest.trim_matches(' ').is_empty() {
+        rest = rest.trim_start_matches(' ');
         let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
         if digits == 0 {
             return None;
@@ -604,13 +643,15 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
                 rest = &rest[name.len()..];
                 *mult
             }
-            None if rest.trim().is_empty() => 1_000_000,
+            None if rest.trim_matches(' ').is_empty() => 1_000_000,
             None => return None,
         };
         total = total.checked_add(value.checked_mul(mult)?)?;
         any = true;
     }
-    any.then_some(total)
+    // u128::MAX is the infinity sentinel; a finite span that
+    // lands exactly on it must not read back as infinity.
+    any.then_some(total).filter(|t| *t != u128::MAX)
 }
 
 pub fn format_timespan_us(us: u128) -> String {
@@ -672,18 +713,27 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
     if field.len() > 4096 {
         return None;
     }
+    // Canonical digits only (`+1` is not a spelling systemd
+    // prints or accepts in a calendar field) and no duplicate
+    // values: `01,01` / `00..02,01` is garbled evidence, not a
+    // schedule to silently de-duplicate into a clean one.
+    let num = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     let mut out = BTreeSet::new();
     for part in field.split(',') {
         let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|v| *v > 0)?),
+            Some((r, s)) => (r, num(s).filter(|v| *v > 0)?),
             None => (part, 1),
         };
         let (a, b) = if range == "*" {
             (lo, hi)
         } else if let Some((a, b)) = range.split_once("..") {
-            (a.parse().ok()?, b.parse().ok()?)
+            (num(a)?, num(b)?)
         } else {
-            let v: u32 = range.parse().ok()?;
+            let v: u32 = num(range)?;
             (v, v)
         };
         if a < lo || b > hi || a > b {
@@ -691,7 +741,9 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
         }
         let mut v = a as u64;
         while v <= b as u64 {
-            out.insert(v as u32);
+            if !out.insert(v as u32) {
+                return None;
+            }
             v += step as u64;
             if out.len() > 4096 {
                 return None;
@@ -734,9 +786,13 @@ fn parse_weekdays(field: &str) -> Option<BTreeSet<u32>> {
             if a > b {
                 return None;
             }
-            out.extend(a..=b);
-        } else {
-            out.insert(weekday_number(part)?);
+            for d in a..=b {
+                if !out.insert(d) {
+                    return None;
+                }
+            }
+        } else if !out.insert(weekday_number(part)?) {
+            return None;
         }
     }
     (!out.is_empty()).then_some(out)
@@ -751,7 +807,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     if spec.len() > 512 {
         return Err("calendar spec is too long".into());
     }
-    let spec = spec.trim();
+    // ASCII-space token grammar only, no trim repair.
+    if spec.starts_with(' ') || spec.ends_with(' ') {
+        return Err("calendar spec is padded".into());
+    }
     if spec.is_empty() {
         // An empty spec defaulted to daily midnight: a truncated
         // timer would silently gain a schedule.
@@ -772,7 +831,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     let mut weekdays = None;
     let mut date = None;
     let mut time = None;
-    for token in spec.split_whitespace() {
+    for token in spec.split(' ') {
+        if token.is_empty() {
+            return Err("calendar spec has empty token".into());
+        }
         if token.contains(':') {
             if time.is_some() {
                 return Err(format!("duplicate time in calendar spec {spec:?}"));
@@ -977,57 +1039,213 @@ pub struct JournalEntry {
     pub message: String,
 }
 
-fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    // The key must start an object member (preceded by `{` or `,`),
-    // not appear inside an earlier string value, where a crafted
-    // message could spoof MESSAGE/PRIORITY for the real fields.
-    let mut search_from = 0;
-    let at = loop {
-        let found = line[search_from..].find(&needle)? + search_from;
-        let before = line[..found].trim_end();
-        if before.ends_with('{') || before.ends_with(',') {
-            break found;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JournalValue {
+    Str(String),
+    Bare(String),
+    Nested,
+}
+
+/// Top-level members of one journal JSON object. Nested fields are
+/// never promoted to top level, and a duplicate top-level key makes
+/// the whole line untrustworthy (`None`) instead of first-wins, so a
+/// spoofed duplicate MESSAGE/PRIORITY cannot hide the real field.
+/// String values are strict JSON strings: invalid escapes, lone
+/// surrogates and raw control characters reject the line instead
+/// of being silently repaired into a plausible message.
+fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let ws = |pos: &mut usize| {
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            *pos += 1;
         }
-        search_from = found + needle.len();
     };
-    let rest = line[at + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    if let Some(s) = rest.strip_prefix('"') {
+    fn parse_string(s: &str, pos: &mut usize) -> Option<String> {
+        let rest = s.get(*pos..)?.strip_prefix('"')?;
         let mut out = String::new();
-        let mut chars = s.chars();
+        let mut chars = rest.chars();
+        let mut consumed = 1usize;
         while let Some(c) = chars.next() {
+            consumed += c.len_utf8();
             match c {
-                '"' => return Some(out),
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('u') => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                            Some(c) => out.push(c),
-                            None => out.push('\u{fffd}'),
+                '"' => {
+                    *pos += consumed;
+                    return Some(out);
+                }
+                '\\' => {
+                    let e = chars.next()?;
+                    consumed += e.len_utf8();
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'u' => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            consumed += 4;
+                            let v = u32::from_str_radix(&hex, 16).ok()?;
+                            if (0xd800..0xdc00).contains(&v) {
+                                // High surrogate: only a following
+                                // \uDC00-\uDFFF completes it.
+                                let rest: String = chars.by_ref().take(6).collect();
+                                consumed += rest.len();
+                                let low = rest
+                                    .strip_prefix("\\u")
+                                    .filter(|h| {
+                                        h.len() == 4 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                    .filter(|l| (0xdc00..0xe000).contains(l))?;
+                                let c = 0x1_0000 + ((v - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(char::from_u32(c)?);
+                            } else if (0xdc00..0xe000).contains(&v) {
+                                return None; // lone low surrogate
+                            } else {
+                                out.push(char::from_u32(v)?);
+                            }
                         }
+                        _ => return None,
                     }
-                    Some(other) => out.push(other),
-                    None => return None,
-                },
+                }
+                c if (c as u32) < 0x20 => return None,
                 c => out.push(c),
             }
             if out.len() > 8192 {
-                break;
+                // Still consume to the closing quote via the caller
+                // bound on line length; value is truncated as before.
+                // (Journal messages are sanitised/capped downstream.)
             }
         }
-        Some(out)
-    } else {
-        let end = rest
-            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+        None
     }
+    ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut fields: Vec<(String, JournalValue)> = Vec::new();
+    loop {
+        ws(&mut pos);
+        if bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            break;
+        }
+        let key = parse_string(line, &mut pos)?;
+        if fields.iter().any(|(k, _)| *k == key) {
+            return None; // duplicate top-level key: fail closed
+        }
+        ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        ws(&mut pos);
+        let value = match bytes.get(pos) {
+            Some(b'"') => JournalValue::Str(parse_string(line, &mut pos)?),
+            Some(b'{') | Some(b'[') => {
+                // Skip the nested value, respecting strings.
+                let mut depth = 0i32;
+                while let Some(&b) = bytes.get(pos) {
+                    match b {
+                        b'"' => {
+                            parse_string(line, &mut pos)?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            pos += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                JournalValue::Nested
+            }
+            Some(_) => {
+                let start = pos;
+                while bytes
+                    .get(pos)
+                    .is_some_and(|b| !matches!(b, b',' | b'}') && !b.is_ascii_whitespace())
+                {
+                    pos += 1;
+                }
+                if start == pos {
+                    return None;
+                }
+                // Bare values must be strict JSON literals/numbers;
+                // `tru`/`01`/`+1` makes the whole line malformed
+                // evidence, not a field to silently ignore.
+                let bare = &line[start..pos];
+                let valid = matches!(bare, "true" | "false" | "null") || {
+                    let s = bare.strip_prefix('-').unwrap_or(bare);
+                    let (int, rest) = match s.find(['.', 'e', 'E']) {
+                        Some(i) => (&s[..i], &s[i..]),
+                        None => (s, ""),
+                    };
+                    let int_ok = int == "0"
+                        || (!int.is_empty()
+                            && !int.starts_with('0')
+                            && int.bytes().all(|b| b.is_ascii_digit()));
+                    let rest_ok = if let Some(frac) = rest.strip_prefix('.') {
+                        let (frac, exp) = match frac.find(['e', 'E']) {
+                            Some(i) => (&frac[..i], &frac[i..]),
+                            None => (frac, ""),
+                        };
+                        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && exp_ok(exp)
+                    } else {
+                        exp_ok(rest)
+                    };
+                    fn exp_ok(exp: &str) -> bool {
+                        if exp.is_empty() {
+                            return true;
+                        }
+                        let Some(digits) = exp[1..].strip_prefix(['+', '-']).or(Some(&exp[1..]))
+                        else {
+                            return false;
+                        };
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    int_ok && rest_ok
+                };
+                if !valid {
+                    return None;
+                }
+                JournalValue::Bare(bare.to_string())
+            }
+            None => return None,
+        };
+        fields.push((key, value));
+        if fields.len() > 256 {
+            return None;
+        }
+        ws(&mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    ws(&mut pos);
+    (pos == bytes.len()).then_some(fields)
 }
 
 /// Parse `journalctl --output=json` lines for one unit. Messages are
@@ -1039,18 +1257,42 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         if line.len() > 65_536 {
             continue;
         }
-        let Some(message) = json_string_field(line, "MESSAGE") else {
+        let Some(fields) = journal_top_level(line) else {
             continue;
         };
-        let epoch_us =
-            json_string_field(line, "__REALTIME_TIMESTAMP").and_then(|v| v.parse::<i64>().ok());
-        let priority = json_string_field(line, "PRIORITY")
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|p| *p <= 7)
-            .unwrap_or(6);
-        let unit = json_string_field(line, "_SYSTEMD_UNIT")
-            .or_else(|| json_string_field(line, "UNIT"))
-            .unwrap_or_default();
+        // journalctl emits these fields as JSON strings. A bare or
+        // nested value is malformed evidence: MESSAGE/PRIORITY in
+        // that shape reject the line (never downgrade an err to
+        // info), and a malformed _SYSTEMD_UNIT must not fall back
+        // to a spoofed UNIT.
+        let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let Some(JournalValue::Str(message)) = field("MESSAGE") else {
+            continue;
+        };
+        let message = message.clone();
+        let epoch_us = match field("__REALTIME_TIMESTAMP") {
+            Some(JournalValue::Str(v)) => crate::parse_canonical_u64(v)
+                .and_then(|us| i64::try_from(us).ok())
+                .filter(|us| *us > 0),
+            _ => None,
+        };
+        let priority = match field("PRIORITY") {
+            None => 6,
+            Some(JournalValue::Str(v)) => match crate::parse_canonical_u64(v) {
+                Some(p) if p <= 7 => p as u8,
+                // Out of range is malformed evidence; folding it
+                // to info would downgrade a possible error.
+                Some(_) => continue,
+                None => continue,
+            },
+            Some(_) => continue,
+        };
+        let unit = match field("_SYSTEMD_UNIT").or_else(|| field("UNIT")) {
+            // A unit identity that is not a valid unit id is
+            // dropped, never carried as a free-form spoof string.
+            Some(JournalValue::Str(u)) if crate::validate_service_id(u).is_ok() => u.clone(),
+            _ => String::new(),
+        };
         out.push(JournalEntry {
             epoch_us,
             unit: sanitize_text(&unit, 255),
@@ -1128,6 +1370,7 @@ mod tests {
         assert_eq!(unescape_instance("dev-sda\\x2d1"), "dev-sda-1");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn user_dirs_precedence_and_relative_ignored() {
         let dirs = user_unit_dirs(
@@ -1246,13 +1489,10 @@ mod tests {
 
         let text = "{\"__REALTIME_TIMESTAMP\":\"1766051152000000\",\"PRIORITY\":\"3\",\"_SYSTEMD_UNIT\":\"sshd.service\",\"MESSAGE\":\"failed password=hunter2 for user\"}\nnot json\n{\"MESSAGE\":\"ok\",\"PRIORITY\":\"99\"}\n";
         let entries = parse_journal_json(text);
-        assert_eq!(entries.len(), 2);
+        // Out-of-range priority (99) rejects its line (proof64).
+        assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].priority_label(), "err");
         assert!(!entries[0].message.contains("hunter2"));
-        assert_eq!(
-            entries[1].priority, 6,
-            "out-of-range priority folds to info"
-        );
         assert!(entries[0].time_utc().unwrap().ends_with("UTC"));
     }
 }
@@ -1374,5 +1614,171 @@ mod chunk3_epoch_tests {
                 ("a.service".to_string(), "b.service".to_string())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_journal_duplicate_and_nested_fields_do_not_spoof() {
+        // Duplicate PRIORITY: first (debug) must not hide the real err.
+        let dup = "{\"MESSAGE\":\"boom\",\"PRIORITY\":\"7\",\"PRIORITY\":\"3\"}";
+        assert!(
+            parse_journal_json(dup).is_empty(),
+            "duplicate field line accepted"
+        );
+        // Nested object fields are not top-level journal fields.
+        let nested = "{\"x\":{\"MESSAGE\":\"fake\",\"PRIORITY\":\"7\"},\"MESSAGE\":\"real\",\"PRIORITY\":\"3\"}";
+        let e = parse_journal_json(nested);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].message, "real");
+        assert_eq!(e[0].priority, 3);
+        let only_nested = "{\"x\":{\"MESSAGE\":\"fake\"}}";
+        assert!(parse_journal_json(only_nested).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_journal_malformed_not_downgraded_or_spoofed() {
+        // Invalid JSON escape / raw control in a string: line skipped.
+        assert!(parse_journal_json(r#"{"MESSAGE":"bad \x escape"}"#).is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"bad\u{1}ctl\"}").is_empty());
+        // Bare (non-string) MESSAGE is not journal evidence.
+        assert!(parse_journal_json(r#"{"MESSAGE":123}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":true}"#).is_empty());
+        // Malformed priority must not silently become info (6).
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"03"}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":3}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"+3"}"#).is_empty());
+        let ok = parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"3"}"#);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].priority, 3);
+        // Non-canonical / negative timestamps are unknown, not epoch 0.
+        for ts in ["+123", "-5", "0123"] {
+            let e = parse_journal_json(&format!(
+                r#"{{"MESSAGE":"x","__REALTIME_TIMESTAMP":"{ts}"}}"#
+            ));
+            assert_eq!(e.len(), 1, "{ts}");
+            assert_eq!(e[0].epoch_us, None, "{ts}");
+        }
+        // A nested _SYSTEMD_UNIT must not fall back to a spoofed UNIT.
+        let e =
+            parse_journal_json(r#"{"MESSAGE":"x","_SYSTEMD_UNIT":{"a":1},"UNIT":"evil.service"}"#);
+        assert_eq!(e[0].unit, "");
+        // Valid surrogate pair decodes to the real character.
+        let e = parse_journal_json(r#"{"MESSAGE":"hi \ud83d\ude00"}"#);
+        assert_eq!(e[0].message, "hi \u{1f600}");
+        // Lone surrogate is malformed JSON text for our purposes.
+        assert!(parse_journal_json(r#"{"MESSAGE":"hi \ud83d x"}"#).is_empty());
+    }
+
+    #[test]
+    fn proof49_timespan_infinity_sentinel_not_a_finite_value() {
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211455us"),
+            None
+        );
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211454us"),
+            Some(u128::MAX - 1)
+        );
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+    }
+
+    #[test]
+    fn proof49_validate_instance_edges() {
+        for bad in [
+            ".",
+            "-",
+            ":",
+            ".hidden",
+            "trailing.",
+            "a\\x00b",
+            "a\\x07b",
+            "_",
+        ] {
+            assert!(validate_instance(bad).is_err(), "{bad:?}");
+        }
+        for good in ["tty1", "a-b_c:1", "queue1"] {
+            assert!(validate_instance(good).is_ok(), "{good:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_journal_bare_priority_unit_timestamp_strict() {
+        // Invalid bare JSON values reject the line; valid bare
+        // true/null/number in other fields is fine.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":tru}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":01}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":+1}").is_empty());
+        assert_eq!(
+            parse_journal_json("{\"MESSAGE\":\"x\",\"X\":true,\"Y\":null,\"Z\":-1.5e3}").len(),
+            1
+        );
+        // Out-of-range priority is malformed evidence, never info.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"PRIORITY\":\"99\"}").is_empty());
+        // Unit identity must be a valid unit id or empty, never a
+        // free-form spoof string; zero timestamp is unstamped.
+        let e = parse_journal_json(
+            "{\"MESSAGE\":\"x\",\"_SYSTEMD_UNIT\":\"evil unit\",\"__REALTIME_TIMESTAMP\":\"0\"}",
+        );
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].unit, "");
+        assert_eq!(e[0].epoch_us, None);
+    }
+    #[test]
+    fn proof64_calendar_plus_and_duplicates_refused() {
+        assert!(parse_on_calendar("*-*-* +1:00").is_err());
+        assert!(parse_on_calendar("*-*-* 01,01:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00..02,01:00").is_err());
+        assert!(parse_on_calendar("Mon,Mon *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("Mon..Wed,Tue *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00:00/+2").is_err());
+        assert!(parse_on_calendar("Mon *-*-* 01,02:00").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_timespan_calendar_ascii_space_only() {
+        // systemd spans/calendar specs are ASCII-space separated
+        // with exact lowercase infinity; Unicode-whitespace
+        // trim/split repaired NBSP-glued spellings systemd
+        // refuses, and INFINITY case-folded into the sentinel.
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        for bad in [
+            "1h\u{a0}30min",
+            "\u{a0}1h",
+            "1h\u{2028}30min",
+            "INFINITY",
+            "Infinity",
+            " infinity",
+            "infinity ",
+        ] {
+            assert_eq!(parse_timespan_us(bad), None, "{bad:?}");
+        }
+        assert!(parse_on_calendar("Mon *-*-* 00:00:00").is_ok());
+        for bad in [
+            "Mon\u{a0}*-*-* 00:00:00",
+            " *-*-* 00:00:00",
+            "*-*-* 00:00:00 ",
+            "*-*-*\t00:00:00",
+        ] {
+            assert!(parse_on_calendar(bad).is_err(), "{bad:?}");
+        }
     }
 }

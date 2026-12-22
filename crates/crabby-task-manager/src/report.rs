@@ -124,7 +124,9 @@ pub fn build_process_report(
     let name = clean(&proc.name, MAX_NAME_CHARS);
     let mut truncated = false;
     let mut out = String::new();
-    out.push_str(&format!("Crabby Task Manager process report: {name} (pid {pid})\n"));
+    out.push_str(&format!(
+        "Crabby Task Manager process report: {name} (pid {pid})\n"
+    ));
     out.push_str(if options.include_paths {
         "Paths: included (local export)\n"
     } else {
@@ -140,11 +142,7 @@ pub fn build_process_report(
         clean(&proc.user, MAX_NAME_CHARS),
         proc.uid
     ));
-    out.push_str(&format!(
-        "state: {} ({})\n",
-        proc.state,
-        proc.state_label()
-    ));
+    out.push_str(&format!("state: {} ({})\n", proc.state, proc.state_label()));
     let cpu_pct = if row.cpu_pct.is_finite() {
         row.cpu_pct.clamp(0.0, 100_000.0)
     } else {
@@ -156,14 +154,8 @@ pub fn build_process_report(
     out.push_str(&format!("virtual size: {}\n", human_kb(proc.vsize_kb)));
     out.push_str(&format!("swap: {}\n", human_kb(proc.swap_kb)));
     out.push_str(&format!("threads: {}\n", proc.threads));
-    out.push_str(&format!(
-        "io read: {}\n",
-        opt_bytes(proc.io_read_bytes)
-    ));
-    out.push_str(&format!(
-        "io write: {}\n",
-        opt_bytes(proc.io_write_bytes)
-    ));
+    out.push_str(&format!("io read: {}\n", opt_bytes(proc.io_read_bytes)));
+    out.push_str(&format!("io write: {}\n", opt_bytes(proc.io_write_bytes)));
     out.push_str(&format!("open fds: {}\n", opt_num(proc.fd_count)));
     out.push_str(&format!("open handles: {}\n", opt_num(proc.handle_count)));
     out.push_str(&format!(
@@ -202,7 +194,10 @@ pub fn build_process_report(
         Some(subtree) => {
             truncated |= subtree.truncated;
             out.push_str(&format!("descendants: {}\n", subtree.descendant_count));
-            out.push_str(&format!("subtree cpu: {:.1}% of one core\n", subtree.cpu_pct));
+            out.push_str(&format!(
+                "subtree cpu: {:.1}% of one core\n",
+                subtree.cpu_pct
+            ));
             out.push_str(&format!("subtree rss: {}\n", human_kb(subtree.rss_kb)));
             out.push_str(&format!("subtree threads: {}\n", subtree.threads));
             out.push_str(&format!("subtree swap: {}\n", human_kb(subtree.swap_kb)));
@@ -291,10 +286,7 @@ pub fn build_process_report(
             out.push_str(&format!("memory uss: {}\n", opt_kb(mem.uss_kb())));
             out.push_str(&format!("memory shared: {}\n", opt_kb(mem.shared_kb())));
             out.push_str(&format!("memory swap: {}\n", opt_kb(mem.swap_kb)));
-            out.push_str(&format!(
-                "memory anonymous: {}\n",
-                opt_kb(mem.anonymous_kb)
-            ));
+            out.push_str(&format!("memory anonymous: {}\n", opt_kb(mem.anonymous_kb)));
             out.push_str(&format!("memory locked: {}\n", opt_kb(mem.locked_kb)));
             let signals = [
                 ("pending", &insp.signals.pending),
@@ -313,10 +305,7 @@ pub fn build_process_report(
                 ));
             }
 
-            out.push_str(&format!(
-                "\n[threads] {} total\n",
-                insp.thread_total
-            ));
+            out.push_str(&format!("\n[threads] {} total\n", insp.thread_total));
             let thread_cap = options.max_threads.min(MAX_REPORT_THREADS * 4);
             for thread in insp.threads.iter().take(thread_cap) {
                 out.push_str(&format!(
@@ -563,8 +552,7 @@ mod tests {
     fn missing_pid_and_uninspected_are_honest() {
         let rows = vec![row(10, 1, "app")];
         assert!(build_process_report(&rows, 99, None, &[], ReportOptions::default()).is_none());
-        let report =
-            build_process_report(&rows, 10, None, &[], ReportOptions::default()).unwrap();
+        let report = build_process_report(&rows, 10, None, &[], ReportOptions::default()).unwrap();
         assert!(report.text.contains("not inspected"));
         assert!(report.text.contains("[health findings] 0"));
     }
@@ -587,7 +575,9 @@ mod tests {
         )
         .unwrap();
         assert!(report.truncated);
-        assert!(report.text.contains("thread list truncated (0 of 500 shown)"));
+        assert!(report
+            .text
+            .contains("thread list truncated (0 of 500 shown)"));
     }
 
     #[test]
