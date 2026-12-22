@@ -365,6 +365,36 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Case folding for search/sort: lowercase plus the
+/// expansions it misses (ß/ẞ -> ss, final sigma -> sigma,
+/// Latin ligatures), matching crabby-pdf search so
+/// "strasse" finds "Straße" in the library too.
+fn fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{3c2}' => out.push('\u{3c3}'),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            _ => {
+                for lc in c.to_lowercase() {
+                    match lc {
+                        '\u{df}' => out.push_str("ss"),
+                        '\u{3c2}' => out.push('\u{3c3}'),
+                        _ => out.push(lc),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortOrder {
     #[default]
@@ -378,10 +408,10 @@ pub enum SortOrder {
 
 impl SortOrder {
     fn apply(self, tracks: &mut [&Track]) {
-        // Cached keys: lowercasing inside the comparator
+        // Cached keys: folding inside the comparator
         // allocated several strings per comparison, so sorting
         // a large catalog was O(n log n) allocations.
-        let ci = |s: &str| s.to_lowercase();
+        let ci = fold_case;
         match self {
             SortOrder::Title => tracks.sort_by_cached_key(|t| (ci(&t.title), ci(&t.artist))),
             SortOrder::Artist => tracks.sort_by_cached_key(|t| {
@@ -459,7 +489,7 @@ impl Query {
             if raw.chars().count() > MAX_TOKEN_CHARS {
                 return None;
             }
-            let token = raw.to_lowercase();
+            let token = fold_case(raw);
             if seen.insert(token.clone()) {
                 tokens.push(token);
                 if tokens.len() > MAX_QUERY_TOKENS {
@@ -477,12 +507,9 @@ impl Query {
             }
         }
         // Unicode case fold, not ASCII-only: "BJÖRK" must
-        // match "Björk" in facets and free text alike.
-        let eq_ci = |a: &str, b: &str| {
-            a.chars()
-                .flat_map(|c| c.to_lowercase())
-                .eq(b.chars().flat_map(|c| c.to_lowercase()))
-        };
+        // match "Björk", and ß/ss, ligatures and final
+        // sigma fold as in PDF search.
+        let eq_ci = |a: &str, b: &str| fold_case(a) == fold_case(b);
         if let Some(artist) = &self.artist {
             if !eq_ci(track.display_artist(), artist) {
                 return false;
@@ -496,15 +523,14 @@ impl Query {
         if tokens.is_empty() {
             return true;
         }
-        let haystack = format!(
+        let haystack = fold_case(&format!(
             "{} {} {} {} {}",
             track.title,
             track.artist,
             track.album,
             track.genre,
             track.path.display()
-        )
-        .to_lowercase();
+        ));
         tokens.iter().all(|token| haystack.contains(token.as_str()))
     }
 }
@@ -846,5 +872,31 @@ mod proof15_tests {
         );
         assert!(report.errors >= 1, "broken symlink unreported: {report:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_search_folds_sharp_s_ligature_and_final_sigma() {
+        let mut lib = Library::new();
+        let mut t = Track::from_path(0, PathBuf::from("/m/x.mp3"), 1).unwrap();
+        t.title = "Die Straße".into();
+        t.artist = "Σίσυφος".into();
+        t.album = "ﬁle".into();
+        lib.insert(t);
+        assert_eq!(lib.search(&Query::text("strasse")).len(), 1, "ß/ss");
+        assert_eq!(lib.search(&Query::text("straße")).len(), 1);
+        assert_eq!(lib.search(&Query::text("file")).len(), 1, "ligature");
+        assert_eq!(
+            lib.search(&Query {
+                artist: Some("σίσυφοσ".into()),
+                ..Query::default()
+            })
+            .len(),
+            1,
+            "final sigma facet"
+        );
     }
 }

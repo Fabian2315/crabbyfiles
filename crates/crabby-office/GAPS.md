@@ -9,7 +9,7 @@ external dependencies, no telemetry):
   bullet/numbered lists with restart numbering, tables
   (header row, column weights), find/replace, undo/redo,
   plain-text and Markdown-subset import/export, and the own
-  line format `CRABDOC 1` (`.crabdoc`).
+  sealed line format `CRABDOC 2` (`.crabdoc`; legacy `CRABDOC 1` still read).
 - **Sheets**: sparse cells, formula lexer/parser/evaluator
   (refs, `$` refs, ranges, `+ - * / ^ % &`, comparisons,
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
@@ -65,7 +65,12 @@ external dependencies, no telemetry):
   XLOOKUP; Leap-25 adds whole-row/column spill return),
   TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
   ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
-  SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
+  SUBSTITUTE/REPLACE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/
+  UNICHAR/UNICODE/VALUE (VALUE also reads currency, date and
+  time text; string indexing counts Unicode scalar values,
+  so LEN of an astral character is 1 where Excel's UTF-16
+  count is 2 — deliberate, a scalar never splits a surrogate
+  pair; combining marks count separately in both),
   COUNTBLANK/ISBLANK/ISNUMBER/ISTEXT/ISERROR/ISNA/ISLOGICAL
   and DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials
   (overflow normalisation, fictitious 1900-02-29 = serial 60;
@@ -73,8 +78,17 @@ external dependencies, no telemetry):
   clamping), DAYS, NETWORKDAYS/WORKDAY and their .INTL forms
   (weekend codes and 7-char masks, holiday ranges, negative
   ranges), WEEKNUM (types 1/2/21), ISOWEEKNUM, DATEDIF
-  (Y/M/D/YM/YD/MD), DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY,
-  Mon DD YYYY) and TIMEVALUE (HH:MM[:SS], AM/PM) (Leap-4;
+  (Y/M/D/YM/YD/MD, month-end clamping like EDATE),
+  DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY, Mon DD YYYY;
+  strict calendar validation, two-digit years in the
+  1930-2029 window, trailing time ignored, locale pinned
+  month-first) and TIMEVALUE (HH:MM[:SS[.fraction]], AM/PM,
+  leading date ignored) (Leap-4; TEXT format codes cover
+  sections, conditionals, colour codes ignored, scientific,
+  trailing-comma scaling, weekday/month names, elapsed
+  [h]/[m]/[s] — fraction formats, `?`/`_` digit-pad codes
+  and the fourth text section are refused as #VALUE!
+  rather than rendered wrong; issue #848 corpus pins this),
   ISOWEEKNUM/DAYS/.INTL forms carry the `_xlfn.` prefix in
   .xlsx; no NOW/TODAY — the model has no clock, and ODS
   writing passes the new names through unconverted, so
@@ -96,7 +110,7 @@ external dependencies, no telemetry):
   each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
-  own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
+  sealed own format `CRABSHEET 2` (`.crabsheet`; legacy `CRABSHEET 1` still read), frozen panes +
   AutoFilter (Leap-16 model, Leap-17 completion: per-column
   checkbox values + include-blanks *or* comparison/custom
   criteria (`>100`, `>=20 and <30`, contains/begins/ends/
@@ -143,7 +157,7 @@ external dependencies, no telemetry):
   (text box, rect, rounded rect, ellipse, triangle, line,
   arrow, bar chart with data), z-order reorder, duplicate/
   move/delete slides, speaker notes, outline export, undo/
-  redo, own format `CRABDECK 1` (`.crabdeck`).
+  redo, sealed own format `CRABDECK 2` (`.crabdeck`; legacy `CRABDECK 1` still read).
 - **UI**: one window, app switcher + ribbon (File/Home/
   Insert/… tabs with grouped tools), Writer ruler + navigation
   + style gallery + computed page count/thumbnails/scrollbar
@@ -802,9 +816,14 @@ What does **not** exist — no compatibility is claimed:
   through paragraph-less wrapper items that LibreOffice
   shows as empty bullets; heading/title runs export at the
   paragraph style's size/boldness, as the Writer surface
-  renders them. XLSX formula text is written as typed, so
-  Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
-  (ODS formulas are converted to OpenFormula instead); cells
+  renders them. XLSX formula text is translated to Excel's
+  file spellings (Crabby-only `AVG` becomes `AVERAGE`;
+  post-2007 functions including `MODE.MULT`/`UNICHAR`/
+  `UNICODE` carry `_xlfn.`, and the importer strips it back
+  to a live formula; ODS uses OpenFormula with
+  `COM.MICROSOFT.` for the 2010 family incl. `MODE.MULT`);
+  other Crabby-only spellings, if added, would still show
+  `#NAME?` in Excel until mapped. Cells
   past the grid are dropped and XML-1.0-illegal characters
   stripped. The OOXML packages open and recalculate in
   LibreOffice (headless conversion checked 2026-12-16) and

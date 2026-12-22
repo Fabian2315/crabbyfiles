@@ -70,15 +70,16 @@ impl WebCalSubscription {
     pub fn due(&self, now_unix: i64) -> bool {
         match self.last_sync_unix {
             None => true,
-            Some(last) => {
-                now_unix >= last + self.refresh_secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS)
-            }
+            Some(last) => last
+                .checked_add(self.refresh_secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS))
+                .is_some_and(|due| now_unix >= due),
         }
     }
 
     pub fn next_due_unix(&self) -> Option<i64> {
-        self.last_sync_unix
-            .map(|last| last + self.refresh_secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS))
+        self.last_sync_unix.map(|last| {
+            last.saturating_add(self.refresh_secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS))
+        })
     }
 
     /// Line format, one subscription per line, tab separated
@@ -104,37 +105,99 @@ impl WebCalSubscription {
     }
 
     pub fn parse_all(text: &str) -> Vec<WebCalSubscription> {
-        let mut out = Vec::new();
+        fn canonical(s: &str) -> Option<i64> {
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return None;
+            }
+            s.parse().ok()
+        }
+        fn escapes_ok(s: &str) -> bool {
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' {
+                    if !matches!(s.get(i + 1..i + 3), Some("25" | "09" | "0A" | "0D")) {
+                        return false;
+                    }
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            true
+        }
+        let mut out: Vec<WebCalSubscription> = Vec::new();
         for line in text.lines() {
             if line.trim().is_empty() || out.len() >= MAX_WEBCAL_SUBSCRIPTIONS {
                 continue;
             }
-            let fields: Vec<String> = line.split('\t').map(unescape_field).collect();
-            if fields.len() != 9 {
+            let raw: Vec<&str> = line.split('\t').collect();
+            if raw.len() != 9 || !raw.iter().all(|f| escapes_ok(f)) {
                 continue;
             }
-            // A stored URL that no longer passes the feed
-            // rules (hand-edited store) is dropped, not fetched.
+            let fields: Vec<String> = raw.iter().map(|f| unescape_field(f)).collect();
+            if fields[0].trim().is_empty()
+                || fields[0].chars().any(is_invisible)
+                || out
+                    .iter()
+                    .any(|s: &WebCalSubscription| s.calendar_id == fields[0])
+            {
+                continue;
+            }
             let Ok(url) = normalize_feed_url(&fields[2]) else {
                 continue;
             };
+            let Some(refresh) = canonical(&fields[5]) else {
+                continue;
+            };
+            let last_sync = if fields[6].is_empty() {
+                None
+            } else {
+                match canonical(&fields[6]) {
+                    Some(v) => Some(v),
+                    None => continue,
+                }
+            };
+            let Some(event_count) = canonical(&fields[8]) else {
+                continue;
+            };
+            if [&fields[3], &fields[4]]
+                .iter()
+                .any(|v| v.chars().any(|c| c.is_control() || is_invisible(c)))
+            {
+                continue;
+            }
             out.push(WebCalSubscription {
                 calendar_id: fields[0].clone(),
                 name: fields[1].clone(),
                 url,
                 etag: (!fields[3].is_empty()).then(|| fields[3].clone()),
                 last_modified: (!fields[4].is_empty()).then(|| fields[4].clone()),
-                refresh_secs: fields[5]
-                    .parse()
-                    .unwrap_or(DEFAULT_REFRESH_SECS)
-                    .clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS),
-                last_sync_unix: fields[6].parse().ok(),
+                refresh_secs: refresh.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS),
+                last_sync_unix: last_sync,
                 last_error: fields[7].clone(),
-                event_count: fields[8].parse().unwrap_or(0),
+                event_count: event_count as usize,
             });
         }
         out
     }
+}
+
+fn is_invisible(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        || c.is_whitespace() && c != ' '
 }
 
 fn escape_field(s: &str) -> String {
@@ -177,15 +240,19 @@ impl FeedUrl {
 /// HTTP only for loopback.
 pub fn parse_feed_url(raw: &str) -> Result<FeedUrl, String> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == ' ') {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || is_invisible(c))
+    {
         return Err("feed URL is empty or contains spaces/controls".into());
     }
     let (scheme, rest) = raw
         .split_once("://")
         .ok_or("feed URL needs a scheme (webcal:// or https://)")?;
     let scheme = match scheme.to_ascii_lowercase().as_str() {
-        "webcal" => "https".to_string(),
-        "https" => "https".to_string(),
+        "webcal" | "https" => "https".to_string(),
         "http" => "http".to_string(),
         other => return Err(format!("unsupported feed scheme {other:?}")),
     };
@@ -204,12 +271,84 @@ pub fn parse_feed_url(raw: &str) -> Result<FeedUrl, String> {
     if path.contains('#') {
         return Err("feed URL must not carry a fragment".into());
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
-            h.to_ascii_lowercase(),
-            Some(p.parse::<u16>().map_err(|_| "bad port in feed URL")?),
-        ),
-        _ => (authority.to_ascii_lowercase(), None),
+    // Percent escapes in path/query must be well-formed.
+    let pb = path.as_bytes();
+    let mut i = 0;
+    while i < pb.len() {
+        if pb[i] == b'%' {
+            if path
+                .get(i + 1..i + 3)
+                .is_none_or(|h| !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("feed URL has a malformed percent escape".into());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    fn parse_port(p: &str) -> Result<u16, String> {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || (p.len() > 1 && p.starts_with('0'))
+        {
+            return Err("bad port in feed URL".into());
+        }
+        let v: u16 = p.parse().map_err(|_| "bad port in feed URL")?;
+        if v == 0 {
+            return Err("bad port in feed URL".into());
+        }
+        Ok(v)
+    }
+    let (host, port) = if let Some(rest6) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest6.split_once(']') else {
+            return Err("feed URL has an unclosed IPv6 host".into());
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("feed URL has an invalid IPv6 host".into());
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(parse_port(p)?)
+        } else {
+            return Err("feed URL authority is malformed".into());
+        };
+        (format!("[{}]", inside.to_ascii_lowercase()), port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err("feed URL authority is malformed".into());
+        }
+        let (h, port) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err("feed URL authority is malformed".into());
+                }
+                (h, Some(parse_port(p)?))
+            }
+            None => (authority, None),
+        };
+        let host = h.to_ascii_lowercase();
+        if host.len() > 253
+            || host.ends_with('.')
+            || host.split('.').any(|l| {
+                l.is_empty()
+                    || l.len() > 63
+                    || l.starts_with('-')
+                    || l.ends_with('-')
+                    || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("feed URL has an invalid host".into());
+        }
+        // All-numeric dotted hosts must be canonical IPv4, not
+        // octal/overflow lookalikes a resolver may reinterpret.
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && host.parse::<std::net::Ipv4Addr>().is_err()
+        {
+            return Err("feed URL has an invalid IPv4 host".into());
+        }
+        (host, port)
     };
     let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
     if scheme == "http" && !loopback {
@@ -231,20 +370,64 @@ pub fn normalize_feed_url(raw: &str) -> Result<String, String> {
 /// refusing anything that leaves the origin.
 fn resolve_redirect(current: &FeedUrl, location: &str) -> Result<FeedUrl, String> {
     let location = location.trim();
-    if location.starts_with('/') {
-        let mut next = current.clone();
-        next.path_and_query = location.to_string();
-        if next.path_and_query.contains('#') {
-            return Err("redirect carries a fragment".into());
+    if location.is_empty()
+        || location.contains('\\')
+        || location.contains('#')
+        || location
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || is_invisible(c))
+    {
+        return Err("feed redirect Location is malformed".into());
+    }
+    if location.starts_with("//") {
+        return Err("feed redirect to another origin (protocol-relative) refused".into());
+    }
+    if location.starts_with('/') || location.starts_with('?') || !location.contains("://") {
+        // Absolute-path, query-only, or relative-path redirect:
+        // resolve inside the current origin, normalising dot
+        // segments and refusing escape above the root.
+        let (loc_path, loc_query) = match location.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (location, None),
+        };
+        if loc_path.contains(':') && !location.starts_with('/') {
+            return Err("feed redirect scheme is not allowed".into());
         }
-        return Ok(next);
+        let cur_path = current.path_and_query.split('?').next().unwrap_or("/");
+        let joined = if loc_path.is_empty() {
+            cur_path.to_string()
+        } else if let Some(abs) = loc_path.strip_prefix('/') {
+            format!("/{abs}")
+        } else {
+            let dir = cur_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            format!("{dir}/{loc_path}")
+        };
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in joined.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if segs.pop().is_none() {
+                        return Err("feed redirect escapes the origin root".into());
+                    }
+                }
+                other => segs.push(other),
+            }
+        }
+        let mut next = current.clone();
+        next.path_and_query = format!("/{}", segs.join("/"));
+        if let Some(q) = loc_query {
+            next.path_and_query.push('?');
+            next.path_and_query.push_str(q);
+        }
+        // Re-validate the resolved URL as a whole.
+        return parse_feed_url(&next.to_string_url());
     }
     let next = parse_feed_url(location)?;
     if next.origin() != current.origin() {
         return Err(format!(
             "feed redirect to another origin ({}) refused; re-subscribe with the new URL if it is intended",
-            next.origin()
-        ));
+            next.origin()));
     }
     Ok(next)
 }
@@ -348,16 +531,20 @@ pub enum FeedOutcome {
 pub fn feed_refresh_hint(ics: &str) -> Option<i64> {
     for line in ics.lines().take(200) {
         let line = line.trim_end_matches('\r');
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("BEGIN:") && upper != "BEGIN:VCALENDAR" {
+            break;
+        }
         let Some((head, value)) = line.split_once(':') else {
             continue;
         };
         let name = head.split(';').next().unwrap_or("").to_ascii_uppercase();
         if name == "REFRESH-INTERVAL" || name == "X-PUBLISHED-TTL" {
-            if let Some(secs) = crate::ics::parse_ics_duration(value.trim()) {
-                if secs > 0 {
-                    return Some(secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS));
-                }
-            }
+            // First declaration is authoritative, even if invalid:
+            // a later duplicate must not override it.
+            return crate::ics::parse_ics_duration(value.trim())
+                .filter(|secs| *secs > 0)
+                .map(|secs| secs.clamp(MIN_REFRESH_SECS, MAX_REFRESH_SECS));
         }
     }
     None
@@ -623,5 +810,112 @@ mod tests {
         assert!(remove_subscription(&mut subs, &mut store, "webcal-1"));
         assert!(subs.is_empty() && store.calendars.is_empty());
         assert!(!remove_subscription(&mut subs, &mut store, "webcal-1"));
+    }
+    #[test]
+    fn proof59_hostile_url_redirect_and_store() {
+        for bad in [
+            "https://exa_mple..com/cal.ics",
+            "https://example.com:0/cal.ics",
+            "https://example.com:0443/cal.ics",
+            "https://[::1/cal.ics",
+            "https://example.com\\@evil.example/cal.ics",
+            "https://example.com/\\evil.ics",
+            "https://exam\u{202e}ple.com/cal.ics",
+            "https://-example.com/cal.ics",
+            "https://example-.com/cal.ics",
+            "https://example.com./cal.ics",
+        ] {
+            assert!(normalize_feed_url(bad).is_err(), "{bad}");
+        }
+        let cur = parse_feed_url("https://example.com/a/b.ics?x=1").unwrap();
+        for bad in [
+            "//evil.example/x.ics",
+            "/\\evil.example/x.ics",
+            "/x.ics#frag",
+            "/x y.ics",
+        ] {
+            assert!(resolve_redirect(&cur, bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            resolve_redirect(&cur, "c.ics").unwrap().path_and_query,
+            "/a/c.ics"
+        );
+        assert_eq!(
+            resolve_redirect(&cur, "?y=2").unwrap().path_and_query,
+            "/a/b.ics?y=2"
+        );
+        // Duplicate/empty/non-canonical store rows: first valid wins, rest dropped.
+        let row = |id: &str, refresh: &str, last: &str, etag: &str| {
+            format!("{id}\tN\thttps://example.com/t.ics\t{etag}\t\t{refresh}\t{last}\t\t0")
+        };
+        let text = [
+            row("a", "3600", "123", ""),
+            row("a", "300", "999", ""),
+            row("", "3600", "1", ""),
+            row("b", "+3600", "1", ""),
+            row("c", "03600", "1", ""),
+            row("d", "3600", "-1", ""),
+            row("e", "3600", "9223372036854775807", ""),
+            row("f", "3600", "1", "%0DInjected: x"),
+        ]
+        .join("\n");
+        let parsed = WebCalSubscription::parse_all(&text);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|s| s.calendar_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "e"]
+        );
+        assert!(!parsed[1].due(i64::MAX)); // saturating, no overflow panic/wrap
+        assert_eq!(parsed[1].next_due_unix(), Some(i64::MAX));
+        // Refresh hint only in calendar header, first declaration authoritative.
+        assert_eq!(
+            feed_refresh_hint("BEGIN:VCALENDAR\nBEGIN:VEVENT\nREFRESH-INTERVAL:P1D\nEND:VEVENT\n"),
+            None
+        );
+        assert_eq!(
+            feed_refresh_hint("BEGIN:VCALENDAR\nREFRESH-INTERVAL:bogus\nREFRESH-INTERVAL:P1D\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn proof101_webcal_canonical_extended_format_set() {
+        for c in [
+            '\u{034f}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e0100}',
+        ] {
+            assert!(is_invisible(c), "U+{:04X}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_invisible(c), "{c:?}");
+        }
     }
 }

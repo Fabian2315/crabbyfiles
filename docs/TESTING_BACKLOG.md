@@ -29,6 +29,95 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+
+## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
+- [ ] Real-corpus proof: verify against producer manifests from
+      real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
+      Ubuntu SHA256SUMS + .gpg-adjacent sidecars, an SFV from a
+      Windows tool, BSD `shasum -a 512` output from macOS) and
+      cross-check Crabby-written MD5/SHA1/SHA512/SFV manifests
+      with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
+      Offline chief0411 tests cover known vectors, mixed/BSD/
+      SFV/sidecar parsing, hostile lines, and weak accounting
+      on Linux only.
+- [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
+      and a selected `.sfv`/`.md5` sidecar verify from the
+      Explorer menu on real Windows/macOS.
+## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
+- [ ] Real-Windows proof: desktop.ini written by Crabby
+      honored by Explorer (display name/icon/tooltip, folder
+      read-only bit + hidden/system attributes), and
+      Explorer-written UTF-16 desktop.ini with resource-string
+      names read back; Dolphin .directory round-trip on KDE.
+      Offline chief0511 tests cover parse/merge/write,
+      hostile truncation/mutation, symlink refusal, and the
+      agent verb on Linux.
+- [ ] GUI wiring proof: listing display names/icons and a
+      Properties > Customize surface (Light/Dark/Glass),
+      including escaping/UNC/env-var icon gating for
+      untrusted folders.
+## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
+- [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
+      `Disabled` toggle on a real Mac (plutil-written and
+      installer-written agents, launchd honouring the rewritten
+      file at next login), and `.lnk` target resolution against
+      Explorer-written Startup shortcuts on real Windows (local,
+      UNC/mapped-drive, environment-block, relative-only).
+      Offline: startup/startup_binary tests incl. a Python
+      plistlib interop fixture and truncation/mutation sweeps.
+- [ ] Producer corpus: `.lnk` files from third-party installers
+      (property-store / tracker / shim extra blocks in the wild)
+      and binary plists from `plutil`/Xcode, checked in as
+      fixtures if licensing allows.
+
+## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
+- [ ] Real-host proof: Replace staging/undo/redo on Windows
+      (case-insensitive volume name spellings, folder onto
+      junction/link, read-only destination trees) and macOS
+      (case-insensitive APFS, symlink replace), cross-volume
+      replace move with rollback, and large-tree merge
+      rollback cost/cancel behaviour on real hardware. Offline
+      chief0111 tests cover the model on Linux (sequential +
+      parallel queue, merge extras, partial-failure rollback,
+      tampered stash, symlink/hardlink children).
+- [ ] Stash lifecycle: `.crabby-replaced-*` retention/GC policy
+      when undo history is dropped or the app restarts
+      (replace/merge actions are not journaled yet), and
+      merge folder mode/mtime restoration on undo.
+
+## Files name-audit normalization collisions owed (2026-12-22 06:11 EST, chief/0611-lane1b)
+- [ ] Real-host proof: NFC/NFD sibling pair and safe-rename
+      fix-all on a real APFS volume (pair cannot be created
+      there, so verify the audit of a Linux-created tree copied
+      over, plus rename-onto-NFD-twin refusal in the dialog),
+      and on NTFS (pair coexists; audit must still flag it as
+      a portability issue without claiming NTFS merges it).
+      Offline chief0611 tests cover the model on Linux
+      (NFC/NFD, combining order, Hangul jamo, sigma/micro/
+      long-s/Kelvin folds, sharp-s non-merge, suggestion and
+      fix-row avoidance, both-equivalence dedupe).
+
+## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
+- [ ] Real-host proof: rename detection and unreadable-folder
+      partial-scan refusal on Windows/macOS (case-insensitive
+      volumes, ACL-denied folders), sparse-file duplicate scan
+      on NTFS/APFS, and large-tree rename-candidate hashing
+      cost on real hardware. Offline chief2341 tests cover the
+      model; permission fixtures self-skip under privileged
+      runners.
+
+## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
+
+- [ ] Explorer search query/ranking/freshness depth (negation of
+  every term kind, negated content, Unicode case folding, query
+  caps, iterative wildcard, OR/dedup ranking, future-mtime
+  recency, SearchIndex refresh_tree, junk-toggle prune): model and
+  hostile tests are in `crates/core/src/search.rs` +
+  `crates/core/src/index.rs`; still owed a real Windows/macOS pass
+  for Unicode case folding against NTFS/APFS filename casing and
+  a GUI pass that invalid-operator queries (`content:`, `ext:`)
+  read as "no results" rather than a broken search box while typing.
+
 ## Chief 22:11 EST cycle owed (2026-12-17 night)
 
 - [x] crabby-agent catalog recount: stale pins (bus 422, ttev
@@ -98,6 +187,35 @@ app, the testing still owed before the app can be called done.
 - [ ] Self-review + cross-review by another agent, no self-merge
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
+
+## Explorer file-operations safety (2026-12-20, chief lane1)
+- [ ] Real-Windows/macOS proof: parallel copy/move replace over
+      destination symlinks and junctions, staged-replace restore
+      after a cross-device failure, batch-rename rollback when a
+      final name is claimed mid-batch, 255-byte unique-name and
+      rename-suffix truncation on NTFS/APFS (unit evidence only)
+- [ ] Real-volume proof: copy/move into own subfolder via
+      symlinked/junctioned destination parents on Windows/macOS,
+      trash restore into a destination inside the payload
+- [ ] Large-tree proof: parallel expansion depth/cycle bound and
+      trash payload-size entry bound on a 100k-entry tree
+      (latency + memory), prune revalidation against a trash
+      mutated between plan and apply
+
+## Explorer session/tab restore + history (2026-12-21, chief lane1)
+- [ ] Real-Windows proof: session v2 restore (locked tabs,
+      per-tab scroll/selection/sort/group) after clean exit and
+      after kill, dead-folder history pruning with mapped/
+      unmapped drives, Notepad BOM/CRLF hand-edited session,
+      non-UTF8 session preserved as .corrupt-backup (unit
+      evidence only so far)
+- [ ] Live-UI proof: locked tab close refusal status and
+      navigate-away-opens-new-tab, restored scroll position
+      clamping in a huge folder, Light/Dark/Glass tab strip
+      with pinned+locked tabs (no lock toggle UI yet — locked
+      state currently arrives via session restore only)
+- [ ] Multi-window proof: two Explorer windows saving sessions
+      concurrently (atomic rename, last writer wins by design)
 
 ## Explorer operation journal/recovery (2026-12-19, chief lane next12)
 - [ ] Real-crash proof: kill/power-loss mid batch-rename and
@@ -246,6 +364,14 @@ app, the testing still owed before the app can be called done.
 - [ ] Real IMAP/SMTP server interop (IDLE, APPEND, expunge,
       CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
       PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN)
+- [ ] Real POP3 server interop for `src/pop3.rs`
+      (2026-12-22): implicit-TLS and STLS against a real
+      server, APOP/SASL variants per provider, UIDL
+      stability across sessions, delete-after-download
+      commit on QUIT vs disconnect, oversized-message
+      drain; POP3 account kind + setup GUI wiring owed
+      before any of this is user-reachable. VM proof:
+      mock-stream unit tests only.
 - [ ] OAuth sign-in with a real provider account (client ID owed)
 - [ ] PGP/Sieve if implemented; multi-folder sync against a
       second client on the same account
@@ -532,11 +658,20 @@ app, the testing still owed before the app can be called done.
       unit-covered, not benchmarked at 2M+ records); oversize
       manifest/history refusal at the real caps (512 MiB /
       4 MiB tail unit-covered at reduced scale)
-- [ ] Restore fidelity: mode/mtime, hard links, symlinks,
+- [x] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
-      clean tree and diff
+      clean tree and diff (2026-12-21, #771: Linux tree-diff
+      test covers all five plus anchored/dir-only/negated
+      excludes; Windows/Mac semantics remain the item below)
+- [x] Interrupted-backup resume (2026-12-22, chief lane 4):
+      checkpoint journal in the partial, next run adopts and
+      completes it reusing scan-hash-verified checkpointed
+      files; changed-source/missing-chunk/foreign/corrupt/
+      torn-tail/symlink cases unit-covered in `resume::tests`.
+      Owed: real power-loss/Windows/macOS proof, GUI + agent-bus
+      resume surfaces
 - [ ] Signed manifests / daemon / cloud destination if
-      implemented; interrupted-backup resume
+      implemented
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
       points, extended attributes); real screen reader pass
       for editor text fields; RTL layout mirroring
@@ -568,6 +703,13 @@ app, the testing still owed before the app can be called done.
       images, tracked changes if claimed)
 
 ### Store (chief)
+
+- [x] Dependency resolver vs brute-force model (#823,
+      2026-12-21): 400 seeded catalogs agree on
+      satisfiable/unsatisfiable, chosen versions satisfy every
+      range/minimum, conflicts name both packages, cyclic and
+      600-deep graphs terminate with named blockers; gaps found
+      fixed in the same change (see CHANGELOG)
 
 - [x] Standard end gate for the completed app (2026-12-17
       whole-app run: fmt clean for touched crates, one
@@ -3649,11 +3791,18 @@ app, the testing still owed before the app can be called done.
       for office.writer_tracked_changes_*; Excel/Word
       interop generally; real pointer/screen reader/
       high-DPI, native-speaker review of es/fr/de
-- [ ] Backup transfer windows: daemon enforcement of
-      throttle/allowed hours during real runs, OS
-      metered/battery detection, stated-zone daemon tick;
-      real backup targets/restores on Windows/macOS/
-      Linux; live-host bus grant/confirmation for
+- [x] Backup transfer windows: daemon enforcement landed
+      2026-12-22 (chief lane 4): stated-zone tick hours/pause
+      gate (deferred, no backoff), run pacing of newly
+      ingested bytes, unknown metered/battery fails
+      closed/slow, corrupt/mismatched policy fails closed;
+      VM unit/integration tests only
+- [ ] Backup transfer windows remainder: OS metered/battery
+      detection (host probe feeding EnvState; until then
+      pause policies defer in the zone tick), pacing
+      timing on real backup targets/restores on Windows/
+      macOS/Linux, mid-file pacing for one huge file;
+      live-host bus grant/confirmation for
       set_transfer_window; real pointer/screen reader/
       high-DPI, native review
 - [ ] Store sharing + bundles: production Store server/
@@ -5461,3 +5610,30 @@ app, the testing still owed before the app can be called done.
       high-DPI; Windows/macOS/Linux real-host equivalents
       for every leg above. Previews and stored prefs here
       claim none of it.
+
+## Files compare/duplicates naive-model bundle (2026-12-21, chief/1641-lane1, #826)
+- [x] Offline targeted tests: `cargo test -p crabby-core --offline
+      -- chief1641 folder_compare dup cleanup` — 110 passed,
+      0 failed (16 new chief1641 tests: 120 generated compare
+      tree pairs x 3 hash modes, 150 generated dup-candidate
+      sets, 25 generated finder trees, plus pinned symlink /
+      case-collision / hash-failure / non-UTF-8 / cap /
+      saturation cases). Permission-based fixtures (unreadable
+      file/folder) self-skip under a privileged runner.
+- [ ] Real-host proof still owed: case-insensitive volume
+      behavior (Windows/macOS default) for the new sync
+      conflicts, non-UTF-8 names on Windows, symlink mtime
+      granularity on real Windows/macOS, and large-tree
+      compare/duplicate scans on real hardware.
+## Task Manager canonical process-tree model (2026-12-21, chief lane 5)
+- [ ] Real Windows proof: critical-process refusal
+      (lsass/csrss/smss/System rows) in GUI + agent guard,
+      end-tree plan refusal, and whether the Windows sampler
+      can report process start times so reused-parent links
+      can be severed there too (today start_ticks=0 keeps
+      the link, documented)
+- [ ] Real macOS proof: parentless-row classification
+      (launchd/kernel_task shapes) does not protect ordinary
+      processes; start-time availability as above
+- [ ] GUI Light/Dark/Glass screenshot: protected-process
+      refusal status line (no UI layout change this bundle)

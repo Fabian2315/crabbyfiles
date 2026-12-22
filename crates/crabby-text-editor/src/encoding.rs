@@ -202,7 +202,31 @@ pub fn decode(bytes: &[u8]) -> Decoded {
             None => Encoding::Windows1252,
         },
     };
-    let (text, had_errors) = decode_body(body, encoding);
+    let (text, mut had_errors) = decode_body(body, encoding);
+    // A BOM-less UTF-16/32 sniff samples only the head; a long
+    // run of plain ASCII later in the file contradicts it
+    // (real UTF-16 ASCII has a NUL every other byte), so the
+    // decode must not report clean.
+    if matches!(
+        encoding,
+        Encoding::Utf16LeNoBom
+            | Encoding::Utf16BeNoBom
+            | Encoding::Utf32LeNoBom
+            | Encoding::Utf32BeNoBom
+    ) {
+        let mut run = 0usize;
+        for &b in bytes {
+            if matches!(b, 0x09 | 0x0a | 0x0d | 0x20..=0x7e) {
+                run += 1;
+                if run >= 128 {
+                    had_errors = true;
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
     let line_ending = detect_line_ending(&text);
     Decoded {
         text,
@@ -756,5 +780,16 @@ mod tests {
         assert_eq!(back, [0x81, 0x8D, b'a', b'b', b'\n']);
         assert_eq!(lossy, 0);
         assert!(looks_binary("\u{7F}\u{7F}\u{7F}\u{7F}text"));
+    }
+    #[test]
+    fn proof4_sniff_contradicted_by_tail_is_not_clean() {
+        let mut bytes = b"a\0".repeat(4096);
+        bytes.extend_from_slice(&b"hello world\n".repeat(10_000));
+        let d = decode(&bytes);
+        assert!(
+            d.had_errors,
+            "ASCII tail contradicts UTF-16 sniff: {:?}",
+            d.encoding
+        );
     }
 }

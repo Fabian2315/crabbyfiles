@@ -462,6 +462,14 @@ pub enum AgentRequest {
     /// dates, mode, link state, embedded-tag format/fields.
     /// Credential-named paths are refused like reads.
     Properties { path: PathBuf },
+    /// Read-only folder customization for one folder inside
+    /// the grant (Windows `desktop.ini` + KDE `.directory`
+    /// merged, `crate::folder_custom`): display name/tooltip
+    /// (resource references reported, never resolved), icon
+    /// reference classified without loading it, folder type
+    /// and flags, parse diagnostics. Symlinked customization
+    /// files are refused, never followed.
+    FolderCustomization { path: PathBuf },
     /// Read-only preview-handler document for one file:
     /// handler identity, capped lines/fields. The core
     /// handlers redact private-key material before lines
@@ -566,6 +574,7 @@ impl AgentRequest {
             AgentRequest::IndexStatus { .. } => "index_status",
             AgentRequest::SavedSearches { .. } => "saved_searches",
             AgentRequest::Properties { .. } => "properties",
+            AgentRequest::FolderCustomization { .. } => "folder_customization",
             AgentRequest::Preview { .. } => "preview",
             AgentRequest::TrashStatus { .. } => "trash_status",
             AgentRequest::DropPlan { .. } => "drop_plan",
@@ -600,6 +609,7 @@ impl AgentRequest {
                 | AgentRequest::IndexStatus { .. }
                 | AgentRequest::SavedSearches { .. }
                 | AgentRequest::Properties { .. }
+                | AgentRequest::FolderCustomization { .. }
                 | AgentRequest::Preview { .. }
                 | AgentRequest::TrashStatus { .. }
                 | AgentRequest::DropPlan { .. }
@@ -630,6 +640,7 @@ impl AgentRequest {
             | AgentRequest::IndexStatus { path }
             | AgentRequest::SavedSearches { path }
             | AgentRequest::Properties { path }
+            | AgentRequest::FolderCustomization { path }
             | AgentRequest::Preview { path, .. }
             | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::NameAudit { path, .. }
@@ -839,6 +850,10 @@ pub enum AgentResponse {
         /// True only when every entry verified and the
         /// manifest was non-empty.
         clean: bool,
+        /// Entries that verified OK under a weak algorithm
+        /// (SHA-1/MD5/CRC-32). `weak_ok == ok` means the clean
+        /// result proves only accidental-corruption detection.
+        weak_ok: usize,
         failures: Vec<String>,
     },
     /// Outcome of `DuplicatesFind` (read-only plan preview).
@@ -979,6 +994,12 @@ pub enum AgentResponse {
         /// Embedded tag format label, empty when unsupported.
         tag_format: String,
         tags: Vec<(String, String)>,
+    },
+    /// Outcome of `FolderCustomization` (read-only merged
+    /// `desktop.ini`/`.directory` model).
+    FolderCustomization {
+        path: PathBuf,
+        customization: crate::folder_custom::FolderCustomization,
     },
     /// Outcome of `Preview` (read-only, capped lines).
     Preview {
@@ -1250,6 +1271,9 @@ enum Validated {
     Properties {
         path: PathBuf,
     },
+    FolderCustomization {
+        path: PathBuf,
+    },
     Preview {
         path: PathBuf,
         max_lines: usize,
@@ -1440,6 +1464,13 @@ impl Validated {
             ),
             Validated::Properties { path } => (
                 format!("Report properties of {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::FolderCustomization { path } => (
+                format!(
+                    "Report folder customization of {} (read-only)",
+                    path.display()
+                ),
                 vec![path.clone()],
             ),
             Validated::Preview { path, max_lines } => (
@@ -2468,7 +2499,7 @@ impl Agent {
                     });
                 }
                 let parsed = parse_query(query);
-                if !parsed.content_phrases().is_empty() && !self.policy.allow_content_search {
+                if parsed.has_content_terms() && !self.policy.allow_content_search {
                     return Err(AgentError::PermissionDenied {
                         reason: "content search is not granted".to_string(),
                     });
@@ -2945,6 +2976,16 @@ impl Agent {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
                 self.check_not_sensitive(&path)?;
                 Ok(Validated::Properties { path })
+            }
+            AgentRequest::FolderCustomization { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::FolderCustomization { path })
             }
             AgentRequest::Preview { path, max_lines } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
@@ -3646,6 +3687,13 @@ impl Agent {
                     tags,
                 })
             }
+            Validated::FolderCustomization { path } => {
+                let customization = crate::folder_custom::read_folder_customization(&path)?;
+                Ok(AgentResponse::FolderCustomization {
+                    path,
+                    customization,
+                })
+            }
             Validated::Preview { path, max_lines } => {
                 let doc =
                     crate::preview::preview_document_file(&path, max_lines).ok_or_else(|| {
@@ -3719,6 +3767,21 @@ impl Agent {
                 dest,
                 conflict,
             } => {
+                // Agent contract is per-item: Fail/Skip see any
+                // existing destination (folder included) as a
+                // conflict/skip, even though ops copy merges
+                // folder-into-folder for the host UI.
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    match conflict {
+                        AgentConflict::Fail => {
+                            return Err(OpError::Conflict(dest.clone()).into());
+                        }
+                        AgentConflict::Skip => {
+                            return Ok(AgentResponse::Copied { src, dest: None });
+                        }
+                        AgentConflict::Rename => {}
+                    }
+                }
                 let actual = copy_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
                 if let Some(actual) = &actual {
                     self.push_record(Record::Copy {
@@ -4037,7 +4100,10 @@ impl Agent {
                 manifest.display()
             ),
         })?;
-        let parse = crate::checksum::parse_manifest(&text);
+        let parse = crate::checksum::parse_manifest_named(
+            &text,
+            manifest.file_name().and_then(|n| n.to_str()),
+        );
         if parse.entries.len() > self.policy.max_search_visited {
             return Err(AgentError::LimitExceeded {
                 reason: format!(
@@ -4091,6 +4157,7 @@ impl Agent {
             failed,
             parse_errors: parse.errors.len(),
             clean: failed == 0 && ok > 0 && !report.cancelled,
+            weak_ok: report.weak_ok_count(),
             failures,
         })
     }
@@ -5055,6 +5122,7 @@ impl Agent {
     ) -> AgentResult<AgentResponse> {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let negated_phrases = query.negated_content_phrases();
         let mut entries = Vec::new();
         let mut visited = 0usize;
         let mut truncated = false;
@@ -5129,18 +5197,36 @@ impl Agent {
                         .unwrap_or(0),
                     extension: path
                         .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .map(|e| e.to_string_lossy().to_lowercase())
                         .unwrap_or_default(),
                 };
                 if !query.matches(&index_entry) {
                     continue;
                 }
-                if !phrases.is_empty()
-                    && (is_real_dir
-                        || !read_text_file(&path, MAX_CONTENT_BYTES)
-                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
-                {
-                    continue;
+                if !phrases.is_empty() || !negated_phrases.is_empty() {
+                    // Folders fail positive content, pass negated.
+                    if is_real_dir {
+                        if !phrases.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        let text = read_text_file(&path, MAX_CONTENT_BYTES);
+                        if !phrases.is_empty()
+                            && !text
+                                .as_deref()
+                                .is_some_and(|t| text_matches_phrases(t, &phrases))
+                        {
+                            continue;
+                        }
+                        if let Some(t) = text.as_deref() {
+                            if negated_phrases
+                                .iter()
+                                .any(|phrase| text_matches_phrases(t, &[phrase]))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if entries.len() >= limit {
                     truncated = true;
@@ -7184,6 +7270,48 @@ mod tests {
     }
 
     #[test]
+    fn chief0511_folder_customization_is_read_only() {
+        let f = fixture("agent-folder-custom");
+        fs::write(
+            f.root.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=Family\nIconResource=icons\\family.ico,0\n",
+        )
+        .unwrap();
+        let policy = AgentPolicy::read_only(&f.root);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::FolderCustomization {
+            path: f.root.clone(),
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "folder_customization");
+        match agent.execute(request).unwrap() {
+            AgentResponse::FolderCustomization { customization, .. } => {
+                assert_eq!(
+                    customization.display_name.as_ref().unwrap().plain(),
+                    Some("Family")
+                );
+                assert_eq!(
+                    customization.icon.as_ref().unwrap().kind,
+                    crate::folder_custom::IconKind::RelativeFile
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Outside the grant and non-directories are refused.
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.outside.clone(),
+            })
+            .is_err());
+        fs::write(f.root.join("plain.txt"), b"x").unwrap();
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.root.join("plain.txt"),
+            })
+            .is_err());
+    }
+
+    #[test]
     fn cleanup_plan_is_read_only_and_policy_filtered() {
         use crate::cleanup::CleanupCategory;
         let f = fixture("agent-cleanup");
@@ -7413,6 +7541,52 @@ mod tests {
         assert!(!f.root.join("SHA256SUMS").exists());
         agent.execute(AgentRequest::Redo).unwrap();
         assert!(f.root.join("SHA256SUMS").exists());
+    }
+
+    #[test]
+    fn checksum_verify_legacy_manifest_reports_weak_ok() {
+        let f = fixture("agent-checksum-legacy");
+        fs::write(f.root.join("a.txt"), b"abc").unwrap();
+        // MD5SUMS in the folder: folder verify finds it (no
+        // SHA256SUMS present) and reports the clean as weak.
+        fs::write(
+            f.root.join("MD5SUMS"),
+            "900150983cd24fb0d6963f7d28e17f72 *a.txt\n",
+        )
+        .unwrap();
+        let mut agent = rw_agent(&f);
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok,
+                failed,
+                clean,
+                weak_ok,
+                ..
+            } => assert_eq!((ok, failed, clean, weak_ok), (1, 0, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Bare-digest sidecar by manifest path.
+        fs::write(
+            f.root.join("a.txt.md5"),
+            "900150983cd24fb0d6963f7d28e17f72\n",
+        )
+        .unwrap();
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.join("a.txt.md5"),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok, clean, weak_ok, ..
+            } => assert_eq!((ok, clean, weak_ok), (1, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
     }
 
     #[test]

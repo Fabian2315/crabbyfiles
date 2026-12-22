@@ -31,6 +31,7 @@ pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod persist;
+pub mod prefs;
 pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
@@ -57,7 +58,9 @@ pub use links::{
     rewrite_inbound_links, rewrite_link_target, Backlink, RelatedNote, RenameReport, RenameSkip,
     Resolution, ResolvedLink, RestoreReport, WikiLink,
 };
-pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
+pub use markdown::{
+    blocks_to_markdown, is_safe_link_target, parse_inline, parse_markdown, Align, Block, Span,
+};
 pub use model::{
     demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
     NoteTemplate, Notebook, Reminder, ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff,
@@ -73,6 +76,9 @@ pub use persist::{
     ImportedAttachment, ImportedNote, StoreError,
 };
 pub use png::encode_png_argb;
+pub use prefs::{
+    load_prefs, prefs_path_for, save_prefs, NotesPrefs, PanelPref, ThemePref, MAX_PREFS_BYTES,
+};
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,
     ParsedQuery, SearchIndex, WordCmp,

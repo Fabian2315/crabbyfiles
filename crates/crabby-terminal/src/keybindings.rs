@@ -34,15 +34,7 @@ pub const MAX_BINDING_LINE_CHARS: usize = 256;
 /// an error message (config text is untrusted input to the
 /// status bar / log).
 fn is_hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    crate::proof2::is_hidden_format(c)
 }
 
 /// Untrusted text quoted in an error: controls and format
@@ -134,7 +126,12 @@ impl Key {
             Key::Char(c) if c.is_alphabetic() => {
                 let mut upper = c.to_uppercase();
                 match (upper.next(), upper.next()) {
-                    (Some(u), None) => u.to_string(),
+                    // Only use the uppercase spelling when it
+                    // parses back to this key: 'ı' uppercases
+                    // to 'I' (which parses as 'i') and 'ſ' to
+                    // 'S' ('s'), so those take the Uxxxx form.
+                    (Some(u), None) if u.to_lowercase().eq(std::iter::once(c)) => u.to_string(),
+                    (Some(_), None) => format!("U{:04X}", c as u32),
                     _ => c.to_string(),
                 }
             }
@@ -185,6 +182,26 @@ impl Key {
             "backslash" => Key::Char('\\'),
             "pluskey" => Key::Char('+'),
             "u0020" => Key::Char(' '),
+            _ if lower.len() > 1
+                && lower.starts_with('u')
+                && (4..=6).contains(&(lower.len() - 1))
+                && lower[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                // Uxxxx spelling (the label form for keys
+                // whose glyph is syntax or case-ambiguous).
+                // Controls/format/whitespace stay unbindable
+                // however they are spelled.
+                let value = u32::from_str_radix(&lower[1..], 16).ok()?;
+                let c = char::from_u32(value)?;
+                if c.is_control() || c.is_whitespace() || is_hidden_format(c) {
+                    return None;
+                }
+                let mut lower_chars = c.to_lowercase();
+                match (lower_chars.next(), lower_chars.next()) {
+                    (Some(l), None) => Key::Char(l),
+                    _ => Key::Char(c),
+                }
+            }
             _ => {
                 if let Some(rest) = lower.strip_prefix('f') {
                     // Canonical decimal only: F01 is not F1.
@@ -342,7 +359,11 @@ impl Chord {
             return match self.key {
                 Key::Char(c) => {
                     c.is_ascii_alphabetic()
-                        || matches!(c, '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
+                        // Char(' ') is Ctrl+Space (NUL) under
+                        // its U0020 spelling: reserved like
+                        // Key::Space below, or an override
+                        // could bind it dead-or-stealing.
+                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
                 }
                 Key::Space | Key::Enter | Key::Backspace | Key::Escape => true,
                 _ => false,
@@ -617,6 +638,21 @@ pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
 /// Validate one proposed binding in isolation (the table-level
 /// checks are [`conflicts`]).
 pub fn validate_binding(binding: Binding) -> Result<(), String> {
+    // A hand-constructed chord must be in the domain the
+    // parser produces: F0/F25 and control/format character
+    // keys have labels that do not parse back and no key
+    // event can ever match them.
+    match binding.chord.key {
+        Key::F(n) if !(1..=24).contains(&n) => {
+            return Err(format!("function key F{n} is outside F1..=F24"));
+        }
+        Key::Char(c)
+            if c != ' ' && (c.is_control() || c.is_whitespace() || is_hidden_format(c)) =>
+        {
+            return Err(format!("character key U{:04X} cannot be bound", c as u32));
+        }
+        _ => {}
+    }
     if binding.chord.is_shell_reserved() {
         return Err(Conflict::ShellReserved {
             action: binding.action,
@@ -1387,5 +1423,39 @@ jump-tab-3 = Alt+3
             assert!(problems.len() <= 8);
             assert_error_clean(&problems);
         }
+    }
+    #[test]
+    fn label_round_trip_case_ambiguous_keys() {
+        for spelling in ["Ctrl+\u{131}", "Ctrl+\u{17f}", "Ctrl+\u{df}", "Ctrl+\u{e9}"] {
+            let chord = Chord::parse(spelling).unwrap();
+            assert_eq!(
+                Chord::parse(&chord.label()).unwrap(),
+                chord,
+                "{spelling} via {}",
+                chord.label()
+            );
+        }
+        // Uxxxx cannot smuggle an unbindable key.
+        for bad in ["Ctrl+U001B", "Ctrl+U0009", "Ctrl+U202E", "Ctrl+U0000"] {
+            assert!(Chord::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Chord::parse("Ctrl+U0041").unwrap(),
+            Chord::parse("Ctrl+A").unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_binding_rejects_out_of_domain_keys() {
+        let binding = |key: Key| Binding {
+            action: Action::Find,
+            chord: Chord::new(Modifiers::CTRL_SHIFT, key),
+        };
+        assert!(validate_binding(binding(Key::F(0))).is_err());
+        assert!(validate_binding(binding(Key::F(25))).is_err());
+        assert!(validate_binding(binding(Key::F(24))).is_ok());
+        assert!(validate_binding(binding(Key::Char('\u{1b}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('\u{202e}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('t'))).is_ok());
     }
 }

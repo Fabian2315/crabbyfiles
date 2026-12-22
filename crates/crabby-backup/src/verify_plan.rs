@@ -692,10 +692,7 @@ impl VerificationPlan {
 }
 
 fn has_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    })
+    s.chars().any(|c| c.is_control()) || crate::has_invisible_format(s)
 }
 
 /// Validate one manifest-relative path. Returns the finding

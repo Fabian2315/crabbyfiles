@@ -131,6 +131,9 @@ fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn luma(color: u32) -> f32 {
+    if color >> 24 == 0 {
+        return 0.0;
+    }
     let (_, r, g, b) = channels(color);
     0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
 }
@@ -266,6 +269,12 @@ pub fn linear_to_srgb(c: f32) -> f32 {
 }
 
 fn linear_rgb(color: u32) -> (f64, f64, f64) {
+    // Fully transparent is canonical transparent black:
+    // stored RGB is invisible (proof round 5). This also
+    // covers argb_to_xyz and, through it, CAM16.
+    if color >> 24 == 0 {
+        return (0.0, 0.0, 0.0);
+    }
     let (_, r, g, b) = channels(color);
     (
         srgb_to_linear(r as f32 / 255.0) as f64,
@@ -274,7 +283,8 @@ fn linear_rgb(color: u32) -> (f64, f64, f64) {
     )
 }
 
-/// ARGB to OKLab (alpha ignored).
+/// ARGB to OKLab (alpha ignored except that fully
+/// transparent is canonical transparent black).
 pub fn argb_to_oklab(color: u32) -> Oklab {
     let (r, g, b) = linear_rgb(color);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
@@ -2063,15 +2073,25 @@ impl Vec3 {
     }
 
     /// Unit vector, or `None` for zero/non-finite input.
+    /// Scale-invariant (f64): direction vectors like face
+    /// normals carry area magnitude, so the position bound
+    /// in `is_sane` must not refuse them — meshes with
+    /// edges over ~1000 units rendered blank with all
+    /// vertex normals falling back to +Y.
     pub fn normalized(self) -> Option<Vec3> {
-        if !self.is_sane() {
+        if ![self.x, self.y, self.z].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let len = self.length();
+        let (x, y, z) = (self.x as f64, self.y as f64, self.z as f64);
+        let len = (x * x + y * y + z * z).sqrt();
         if len <= 1.0e-12 || !len.is_finite() {
             return None;
         }
-        Some(self.scale(1.0 / len))
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
     }
 
     /// Rotate about the Y axis by `degrees` (turntable motion).
@@ -3007,6 +3027,14 @@ pub fn polygon_boolean(
                 crossings.push((i, alpha, j, beta, p));
             }
         }
+    }
+    // Crossing-driven work budget: build_loop filters
+    // all crossings per edge and select() runs
+    // point-in-polygon per sub-segment, so cost scales
+    // with crossings x vertices — comb polygons produced
+    // ~1e6 crossings inside the a.len() x b.len() cap.
+    if !work_ok(&[na + nb + crossings.len(), na + nb]) {
+        return None;
     }
     // Node ids: A vertices 0..na, B vertices na..na+nb,
     // crossings after that (shared by both polygons).

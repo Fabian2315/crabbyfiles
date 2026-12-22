@@ -11,21 +11,110 @@ what is real today; this file is the owed list.
   over layout element offsets), and
   `documentElement/body.scrollTop/scrollLeft` read/write,
   clamped by the laid-out viewport overflow (a propagated
-  `hidden` axis refuses, as in browsers). Still owed: smooth
-  scroll animation (behavior accepted, applied instantly),
-  element scroll boxes (`el.scrollTop` on overflow elements
-  reports 0), scroll events, and the Light/Dark/Glass trio
-  for a scroll fixture.
+  `hidden` axis refuses, as in browsers). Element scroll
+  boxes landed after that: `el.scrollTop/scrollLeft`
+  read/write, `el.scrollTo/scroll/scrollBy` (numeric +
+  options), shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` with metric clamping, every
+  window/element request queued in order for the shell
+  (applied + relaid out same frame), and coalesced
+  non-bubbling `scroll`/`scrollend` events (capture
+  ancestors see them; `onscroll` property handlers work on
+  elements/window/document) at load/dispatch checkpoints
+  for programmatic and shell wheel/drag/keyboard scrolls.
+  Still owed: smooth scroll animation (behavior accepted,
+  applied instantly, so `scrollend` fires at the same
+  checkpoint), forced layout on metric reads (metrics are
+  0 until the shell's first layout sync), `scrollIntoView`
+  scrolling ancestor scroll boxes (page only today), and
+  the Light/Dark/Glass trio for a scroll fixture.
 - Cookies: curated Public Suffix List subset
   (`src/public_suffix.rs`, exact/wildcard/exception rules,
   private suffixes like `github.io`, US state second-level)
   drives same-site and `Domain=` rejection; CHIPS
-  partitioned cookies (`Partitioned; Secure`, top-level-site
-  key, persistence v2 with v1 read compat) store/send under
-  the third-party block only within their partition. Still
-  owed: full upstream PSL refresh (unlisted multi-label
-  registries fall back to last-two-labels), partitioned
-  `document.cookie` in cross-site iframes (no iframe model).
+  partitioned cookies (`Partitioned; Secure`, schemeful
+  top-level-site key, persistence v3 with v1/v2 read compat)
+  store/send under the third-party block only within their
+  partition. Schemeful same-site landed (2026-12-22): the
+  site is (scheme, registrable domain) end to end (engine
+  plumbs the initiator/client scheme into the jar), so an
+  http top level embedding https on one domain is cross-site
+  (Strict withheld, third-party block applies) and vice
+  versa; the Lax-Allow-Unsafe grace is modeled (Lax-by-default
+  cookies only, 2 minutes from set/refresh, cross-site
+  top-level unsafe-method navigation; explicit `SameSite=Lax`
+  never); a top-level navigation target is first-party for
+  the third-party block (previously Lax navigation cookies
+  were refused wholesale under the default block, and form
+  POSTs carried no initiator, so Strict rode cross-site
+  posts -- both fixed, `fetch_request_from`). Still owed:
+  full upstream PSL refresh (unlisted multi-label registries
+  fall back to last-two-labels), partitioned
+  `document.cookie` in cross-site iframes (no iframe model),
+  a trustworthy-localhost scheme exception (http vs https on
+  localhost counts cross-site today), pre-v3 profile files
+  lose the Lax grace (set time was not recorded; fail-closed)
+  and pre-schemeful CHIPS partitions do not match the new
+  schemeful keys (those cookies simply stop being sent until
+  re-set), and real-Windows proof of the cookie path.
+- Redirects/cache (2026-12-21 depth): 20-hop cap (fetch
+  spec), 303/301/302 method rewriting per spec (only POST
+  becomes GET on 301/302; PUT/PATCH/DELETE keep method+body),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards, cacheable statuses beyond 200
+  (203/204/300/301/308/404/405/410/414/501), repeated
+  Cache-Control/Vary lines combined, Age/Date corrected-age
+  freshness, heuristic cap 24h, authorized GETs neither
+  served from nor stored in cache, unsafe-method
+  invalidation incl. same-origin Location/Content-Location.
+  Cache directives depth (2026-12-22): RFC 5861
+  `stale-while-revalidate` (serve stale with `Warning: 110`,
+  then revalidate synchronously before returning -- fetch is
+  synchronous, so no background thread; the next request
+  gets the refreshed entry) and `stale-if-error` (transport
+  failure or 500/502/503/504 only, `Warning: 111`, never
+  masking a 4xx), both forbidden by `must-revalidate` /
+  response `no-cache`; request `Cache-Control`
+  (`no-store`/`no-cache`/`max-age`/`max-stale`/`min-fresh`/
+  `only-if-cached`, legacy `Pragma: no-cache`); fetch()
+  cache modes (`default`/`no-store`/`reload`/`no-cache`/
+  `force-cache`/`only-if-cached`) wired through the JS
+  `fetch()` init and `Request`, with GET/HEAD fetch() now
+  using the HTTP cache; RFC 9111 section 3.5 authorized
+  store/reuse exceptions (`public`/`s-maxage`/
+  `must-revalidate`); fresh `immutable` entries survive
+  reload; HEAD responses update/remove the stored GET entry
+  without creating one; cache-entry disk format v2 tail
+  (v1 entries still load, fields re-derived from headers).
+  Still owed: multi-variant `Vary` secondary keys (non-
+  Accept-Encoding Vary is not stored), background (async)
+  stale-while-revalidate revalidation, `Age` header
+  synthesis on cache hits (stored `Age` is replayed as-is),
+  and real-Windows proof of the whole network path (TLS
+  root-store fix landed earlier is still not
+  real-Windows-proven).
+- WebSocket protocol model landed (2026-12-22,
+  `src/websocket.rs`): RFC 6455 client handshake (request
+  build, accept verification, subprotocol selection, any
+  selected extension refused since none is offered), frame
+  codec + streaming decoder (masking rules, minimal lengths,
+  RSV/reserved-opcode/control rules, over-cap declared
+  lengths fail on the header), message reassembly (UTF-8,
+  close rules), WHATWG URL/subprotocol/`close()` rules,
+  mixed-content block, and the ready-state/`bufferedAmount`
+  state machine with automatic pong/close echo. Still owed:
+  the JS `WebSocket` constructor and live socket wiring
+  (event delivery needs checkpoint integration with the
+  synchronous interpreter plus a non-blocking transport
+  beside synchronous fetch; `binaryType`/`bufferedAmount`
+  JS surface comes with it), `permessage-deflate` and any
+  other extension, handshake redirect following, cookies on
+  the handshake from the jar at connect time (the request
+  builder accepts a computed `Cookie:` value; nothing calls
+  it live yet), and real-server/real-Windows proof. Message
+  cap is a labeled 16 MiB subset limit (fail 1009).
 - Image submit buttons submit click coordinates
   (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
   through forms + shell wiring.
@@ -114,8 +203,33 @@ what is real today; this file is the owed list.
   holes clone as `undefined`, and some host objects without
   a type marker clone as plain objects instead of throwing.
   No push, periodic sync or notifications (absent APIs).
-  No WebRTC/media capture, no extensions, no sync account,
+  No WebRTC/media capture, no sync account,
   no password manager.
+- Extensions: the manifest model landed (2026-12-22,
+  `src/extensions.rs`): MV2/MV3 `manifest.json`
+  parse/validate with all diagnostics collected, Chrome
+  match patterns + glob matching, and a permission-risk /
+  host-access install-consent inventory, over a strict
+  bounded JSON parser (duplicate keys refused). Still owed:
+  everything that makes an extension run -- package
+  install/unpack (`.crx`/zip, signature/ID derivation),
+  content-script injection, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface, options/
+  popup/action UI, update checks, and per-extension storage
+  isolation. Validating a manifest grants and executes
+  nothing. The declarativeNetRequest static-ruleset model
+  landed on top of it (2026-12-22, `src/declarative_net.rs`):
+  ruleset parse/validate with collected diagnostics, Chrome
+  `urlFilter`/`regexFilter` matching, all six actions,
+  priority + action-precedence evaluation, redirect
+  transform/regex-substitution resolution, and merged
+  modifyHeaders ops. Still owed there: wiring into the
+  network stack (evaluation returns a decision; nothing is
+  blocked or rewritten yet), loading rulesets from an
+  installed extension, dynamic/session rules and the
+  `updateDynamicRules`/`getMatchedRules` APIs, a compiled
+  rule index (evaluation is a linear scan), and host-access
+  permission enforcement at request time.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no
@@ -127,6 +241,27 @@ what is real today; this file is the owed list.
   per-site expiry editor in the shell yet (expiry is settable
   via the model/agent tightening verb and shown in rows),
   and no "ask every time" one-shot grants.
+  `Permissions-Policy` is parsed/evaluated
+  (`src/transport_security.rs`, `document.permissionsPolicy`)
+  but gates nothing yet for the same reason: no
+  powerful-feature API exists to veto.
+- Cross-origin isolation (2026-12-22): COOP/COEP/CORP,
+  `window.crossOriginIsolated`/`isSecureContext`, and
+  `X-Frame-Options` (CSP `frame-ancestors` precedence)
+  landed in `src/transport_security.rs`; CORP/COEP block
+  cross-origin stylesheet/`@import`/script/image use and
+  cross-origin fonts/modules need CORS approval. Still
+  owed: COOP opener/popup severing (no multi-window opener
+  graph), COEP `credentialless` credential omission
+  (same-site cross-origin loads may still carry cookies;
+  third-party cookies are already blocked by default),
+  COOP/COEP `report-to` reporting (no reporting client,
+  same as CSP), an iframe model for XFO/`frame-ancestors`
+  to refuse in, `crossorigin` attribute modes on element
+  loads (all element loads are no-cors today), and
+  real-Windows proof of the whole network path (the TLS
+  root-store fix is still not real-Windows-proven; this
+  bundle is offline-tested policy, not hardware proof).
 
 ## Localization / accessibility
 - Chrome i18n is partial: 189 keys en/es/fr/de/ar (print,

@@ -16,6 +16,12 @@
 //! password-required/wrong-password as typed outcomes and the
 //! prompt is restored for retry with the destination unchanged.
 //!
+//! The virtual-folder rows come from the core indexed tree
+//! (`archive_browse`): duplicates show the effective last copy
+//! flagged, file/folder conflicts and Windows/macOS-equivalent
+//! siblings are flagged in the kind column, and unsafe names
+//! (including control-character names) stay hidden and counted.
+//!
 //! Honest limits: the whole archive is read into memory (the core
 //! archive API is slice-based). Opening an archive (read +
 //! listing decode, RAR volume-set load included) and opening
@@ -62,6 +68,7 @@ use crabby_core::archive::{
     write_contained_file, ArchiveEntry, ArchiveError, ArchiveFormat, ExtractionBudget,
     ExtractionReport, MtimeRestorer, ZipWriter,
 };
+use crabby_core::archive_browse::{normalize_archive_entry_name, ArchiveTree, BrowseRow};
 use crabby_core::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
@@ -168,27 +175,12 @@ pub(crate) fn format_label(format: ArchiveFormat) -> &'static str {
 }
 
 /// Normalize an entry name to a safe relative path (`a/b/c`), or
-/// `None` for absolute / drive-letter / `..` names, which are never
-/// shown or extracted.
+/// `None` for unsafe names, which are never shown or extracted.
+/// Single implementation in core (`archive_browse`), shared with
+/// the virtual-folder tree so browsing and extraction agree on
+/// exactly which names are unsafe.
 pub(crate) fn normalize_entry_name(name: &str) -> Option<String> {
-    let replaced = name.replace('\\', "/");
-    let bytes = replaced.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in replaced.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return None,
-            p => parts.push(p),
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    normalize_archive_entry_name(name).ok()
 }
 
 fn is_symlink_mode(mode: Option<u32>) -> bool {
@@ -213,6 +205,12 @@ pub(crate) struct ArchiveRow {
     pub count: usize,
     /// This row (or anything under it) is password-protected.
     pub encrypted: bool,
+    /// Shadowed duplicate file entries at or under this row.
+    pub duplicates: usize,
+    /// A file entry and folder contents share this exact path.
+    pub file_and_dir_conflict: bool,
+    /// A sibling collides under case/normalization folding.
+    pub equivalent_sibling: bool,
 }
 
 impl ArchiveRow {
@@ -229,78 +227,60 @@ impl ArchiveRow {
                 .unwrap_or_default();
             crate::i18n::kind_label(crabby_core::Kind::from_extension(&ext))
         };
+        let mut label = base;
         if self.encrypted {
-            format!("{base} · {}", crate::i18n::t("common.password"))
-        } else {
-            base
+            label = format!("{label} · {}", crate::i18n::t("common.password"));
         }
+        if self.duplicates > 0 {
+            label = format!(
+                "{label} · {}",
+                crate::i18n::tf(
+                    "archive.row_duplicates",
+                    &[("count", &crate::i18n::fmt_int(self.duplicates as i64))],
+                )
+            );
+        }
+        if self.file_and_dir_conflict {
+            label = format!("{label} · {}", crate::i18n::t("archive.row_conflict"));
+        }
+        if self.equivalent_sibling {
+            label = format!(
+                "{label} · {}",
+                crate::i18n::t("archive.row_equivalent_sibling")
+            );
+        }
+        label
+    }
+}
+
+fn map_browse_row(row: BrowseRow) -> ArchiveRow {
+    ArchiveRow {
+        name: row.name,
+        full: row.full,
+        is_dir: row.is_dir,
+        is_symlink: row.is_symlink && !row.is_dir,
+        size: row.size,
+        modified_unix: row.modified_unix,
+        index: row.index,
+        count: row.count,
+        encrypted: row.encrypted,
+        duplicates: row.duplicates,
+        file_and_dir_conflict: row.file_and_dir_conflict,
+        equivalent_sibling: row.equivalent_sibling,
     }
 }
 
 /// Rows visible in virtual directory `dir` (`""` = archive root).
-/// Implicit folders (paths with no explicit directory entry) are
-/// synthesized and aggregate size/count/latest mtime of their
-/// contents. Unsafe entry names are skipped.
+/// Implicit folders are synthesized by the core tree; duplicate
+/// entries show the effective (last) copy extraction would leave,
+/// flagged rather than size-summed. The session caches its tree;
+/// this one-shot form rebuilds it for probes and tests.
 pub(crate) fn rows_for(entries: &[ArchiveEntry], dir: &str) -> Vec<ArchiveRow> {
-    let prefix = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    let mut rows: Vec<ArchiveRow> = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(norm) = normalize_entry_name(&entry.name) else {
-            continue;
-        };
-        let Some(rest) = norm.strip_prefix(&prefix) else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue; // the directory entry for `dir` itself
-        }
-        let (child, deeper) = match rest.split_once('/') {
-            Some((child, _)) => (child, true),
-            None => (rest, false),
-        };
-        let full = format!("{prefix}{child}");
-        let is_dir = deeper || entry.is_dir;
-        if let Some(row) = rows.iter_mut().find(|r| r.full == full) {
-            row.count += 1;
-            if !entry.is_dir {
-                row.size += entry.size;
-            }
-            if entry.modified_unix > row.modified_unix {
-                row.modified_unix = entry.modified_unix;
-            }
-            if !deeper && !entry.is_dir {
-                row.index = Some(index);
-                row.is_symlink = is_symlink_mode(entry.mode);
-            }
-            row.encrypted |= entry.encrypted;
-            continue;
-        }
-        rows.push(ArchiveRow {
-            name: child.to_string(),
-            full,
-            is_dir,
-            is_symlink: !is_dir && is_symlink_mode(entry.mode),
-            size: if entry.is_dir { 0 } else { entry.size },
-            modified_unix: entry.modified_unix,
-            index: if deeper || entry.is_dir {
-                None
-            } else {
-                Some(index)
-            },
-            count: 1,
-            encrypted: entry.encrypted,
-        });
-    }
-    rows.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    rows
+    ArchiveTree::build(entries)
+        .children(dir)
+        .into_iter()
+        .map(map_browse_row)
+        .collect()
 }
 
 /// `dir/stem.ext`, or `stem (2).ext` etc. when taken. `ext` includes
@@ -795,6 +775,9 @@ pub(crate) struct ArchiveSession {
     /// disk (`data` is then empty; reads go through the set).
     pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
     pub entries: Vec<ArchiveEntry>,
+    /// Indexed virtual-folder tree over `entries` (built once;
+    /// navigation never re-scans the listing).
+    pub tree: ArchiveTree,
     /// Entries hidden because their names are unsafe.
     pub skipped: usize,
     /// The listing itself was encrypted (7z/RAR header): entry
@@ -835,7 +818,12 @@ fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry
 
 impl ArchiveSession {
     fn refresh_rows(&mut self) {
-        self.rows = rows_for(&self.entries, &self.dir);
+        self.rows = self
+            .tree
+            .children(&self.dir)
+            .into_iter()
+            .map(map_browse_row)
+            .collect();
         let live: HashSet<&str> = self.rows.iter().map(|r| r.full.as_str()).collect();
         self.selected.retain(|s| live.contains(s.as_str()));
         self.anchor = None;
@@ -854,11 +842,12 @@ impl ArchiveSession {
         }
     }
     fn total_size(&self) -> u64 {
+        // Declared sizes are attacker-controlled; saturate
+        // instead of overflowing on a hostile listing.
         self.entries
             .iter()
             .filter(|e| !e.is_dir)
-            .map(|e| e.size)
-            .sum()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
 }
 
@@ -1511,10 +1500,8 @@ impl App {
         rar_set: Option<crabby_core::rar::RarVolumeSet>,
         header_encrypted: bool,
     ) {
-        let skipped = entries
-            .iter()
-            .filter(|e| normalize_entry_name(&e.name).is_none())
-            .count();
+        let tree = ArchiveTree::build(&entries);
+        let skipped = tree.diagnostics().unsafe_count();
         let encrypted = entries.iter().filter(|e| e.encrypted).count();
         let mut session = ArchiveSession {
             path,
@@ -1523,6 +1510,7 @@ impl App {
             data,
             rar_set,
             entries,
+            tree,
             skipped,
             header_encrypted,
             dir: String::new(),
@@ -2959,6 +2947,30 @@ mod tests {
         assert_eq!(names, ["deep", "readme.txt"]);
         assert_eq!(in_docs[1].index, Some(0));
         assert_eq!(in_docs[1].full, "docs/readme.txt");
+    }
+
+    #[test]
+    fn rows_flag_duplicates_conflicts_and_equivalent_siblings() {
+        let entries = vec![
+            entry("a.txt", 100, false),
+            entry("a.txt", 3, false),
+            entry("both", 5, false),
+            entry("both/inner.txt", 7, false),
+            entry("Readme.md", 1, false),
+            entry("README.md", 1, false),
+        ];
+        let root = rows_for(&entries, "");
+        let a = root.iter().find(|r| r.name == "a.txt").unwrap();
+        assert_eq!(a.size, 3, "effective copy, not the summed duplicates");
+        assert_eq!(a.index, Some(1));
+        assert_eq!(a.duplicates, 1);
+        let both = root.iter().find(|r| r.name == "both").unwrap();
+        assert!(both.is_dir && both.file_and_dir_conflict);
+        assert_eq!(both.size, 12);
+        assert!(root
+            .iter()
+            .filter(|r| r.name.to_lowercase() == "readme.md")
+            .all(|r| r.equivalent_sibling));
     }
 
     #[test]

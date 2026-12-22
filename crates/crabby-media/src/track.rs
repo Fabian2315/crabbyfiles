@@ -181,7 +181,7 @@ impl Track {
         }
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
-                if let Some(title) = info.title.filter(|t| !t.is_empty()) {
+                if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
                     self.title = cap_tag_field(&title);
                 }
             }
@@ -192,7 +192,7 @@ impl Track {
                 let set = |slot: &mut String, keys: &[&str]| {
                     for key in keys {
                         if let Some(v) = info.tag(key) {
-                            if !v.is_empty() {
+                            if !v.trim().is_empty() {
                                 *slot = cap_tag_field(v);
                                 return;
                             }
@@ -224,17 +224,17 @@ impl Track {
             None
         };
         let Some(meta) = meta else { return };
-        if let Some(v) = meta.get("Title") {
-            self.title = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Artist") {
-            self.artist = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Album") {
-            self.album = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Genre") {
-            self.genre = cap_tag_field(v);
+        // Empty/whitespace tag fields never clobber a
+        // filename value (the documented contract).
+        for (slot, key) in [
+            (&mut self.title, "Title"),
+            (&mut self.artist, "Artist"),
+            (&mut self.album, "Album"),
+            (&mut self.genre, "Genre"),
+        ] {
+            if let Some(v) = meta.get(key).filter(|v| !v.trim().is_empty()) {
+                *slot = cap_tag_field(v);
+            }
         }
         if let Some(v) = meta.get("Year") {
             self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
@@ -253,21 +253,26 @@ impl Track {
     /// defaults. Empty fields never clobber a filename value.
     pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
         let meta = &info.metadata;
-        if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
             self.title = cap_tag_field(title);
         }
+        // A blank artist falls through to album artist.
         if let Some(artist) = meta
             .artist
             .as_deref()
-            .or(meta.album_artist.as_deref())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                meta.album_artist
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+            })
         {
             self.artist = cap_tag_field(artist);
         }
-        if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
+        if let Some(album) = meta.album.as_deref().filter(|a| !a.trim().is_empty()) {
             self.album = cap_tag_field(album);
         }
-        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
+        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.trim().is_empty()) {
             self.genre = cap_tag_field(genre);
         }
         if let Some(year) = meta.year() {
@@ -311,7 +316,7 @@ const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAG_FIELD_CHARS: usize = 512;
 
 fn cap_tag_field(value: &str) -> String {
-    value.chars().take(MAX_TAG_FIELD_CHARS).collect()
+    value.trim().chars().take(MAX_TAG_FIELD_CHARS).collect()
 }
 
 /// Durations past a week from container claims are forged.
@@ -674,8 +679,11 @@ pub fn title_from_filename(path: &Path) -> (String, String, Option<u32>) {
     // Leading "NN" followed by a separator.
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() && digits.len() <= 3 {
-        let after = rest[digits.len()..].trim_start_matches([' ', '-', '.', ')']);
-        if after.len() < rest.len() && !after.is_empty() {
+        // A separator must follow the digits: "123abc" is
+        // a title, not track 123 + "abc".
+        let tail = &rest[digits.len()..];
+        let after = tail.trim_start_matches([' ', '-', '.', ')']);
+        if tail.starts_with([' ', '-', '.', ')']) && !after.is_empty() {
             track_no = digits.parse().ok();
             rest = after.to_string();
         }
@@ -1556,5 +1564,32 @@ mod proof15_tests {
         // Bare mvhd with no box structure is not a header.
         assert_eq!(mp4_duration(&mvhd), None);
         assert_eq!(format_duration(Some(1.0e30)), "--:--");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_filename_digits_need_a_separator() {
+        // "123abc" is a title, not track 123 + "abc".
+        let (title, _, no) = title_from_filename(Path::new("/m/123abc.mp3"));
+        assert_eq!((title.as_str(), no), ("123abc", None));
+        let (title, _, no) = title_from_filename(Path::new("/m/03 - Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+        let (title, _, no) = title_from_filename(Path::new("/m/03.Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+    }
+    #[test]
+    fn proof24_whitespace_tags_do_not_clobber_filename() {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Real Title.m4a"), 1).unwrap();
+        track.artist = "Real Artist".into();
+        let mut info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        info.metadata.title = Some("   ".into());
+        info.metadata.artist = Some("  ".into());
+        info.metadata.album_artist = Some("Album Artist".into());
+        track.apply_mp4_info(&info);
+        assert_eq!(track.title, "Real Title");
+        assert_eq!(track.artist, "Album Artist", "blank artist falls through");
     }
 }

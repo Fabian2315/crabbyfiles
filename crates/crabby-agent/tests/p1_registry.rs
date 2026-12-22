@@ -420,7 +420,9 @@ fn every_facade_action_registered_exactly_once() {
     // +4 facade verbs wired in apps_p1 (archive.package_info,
     // browser.reading_snapshot/export_reading_snapshot/
     // clear_reading_snapshot): 542 + 4 = 546.
-    assert_eq!(actual.len(), 546);
+    // +1 backup.catalog_search_all wired at chief 0611
+    // integration (facade landed 0511 lane4 unwired): 547.
+    assert_eq!(actual.len(), 547);
 }
 
 #[test]

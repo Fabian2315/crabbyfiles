@@ -13,14 +13,16 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        match s
-            .trim()
+        // POSIX names carry an `@modifier` suffix
+        // (fr_FR@euro) and C/POSIX mean English.
+        let base = s.trim().split('@').next().unwrap_or("");
+        match base
             .to_ascii_lowercase()
             .split(['-', '_', '.'])
             .next()
             .unwrap_or("")
         {
-            "en" => Some(Self::En),
+            "en" | "c" | "posix" => Some(Self::En),
             "fr" => Some(Self::Fr),
             "de" => Some(Self::De),
             "es" => Some(Self::Es),
@@ -28,10 +30,20 @@ impl Locale {
         }
     }
     pub fn from_env() -> Self {
-        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LC_ALL", "LANG"] {
+        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE"] {
             if let Ok(v) = std::env::var(key) {
                 if let Some(l) = Self::parse(&v) {
                     return l;
+                }
+            }
+        }
+        // LC_ALL outranks LANG absolutely: LC_ALL=C with
+        // LANG=fr must be English, not fall through to
+        // French because "C" did not parse.
+        for key in ["LC_ALL", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    return Self::parse(&v).unwrap_or(Self::En);
                 }
             }
         }

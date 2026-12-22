@@ -40,6 +40,14 @@ Known gaps / not proven:
   `sender_authentication` agent verb. No DNS lookups, no DKIM
   signature verification of our own, no ARC chain validation;
   banner screenshots (Light/Dark/Glass) owed.
+- POP3 (2026-12-22): protocol client + UIDL download
+  executor in `src/pop3.rs` (CAPA/STLS/APOP/SASL
+  PLAIN/XOAUTH2/OAUTHBEARER, LIST/UIDL/TOP/RETR/DELE,
+  delete-after-download opt-in only, credentials refused
+  on plaintext, mock-stream tests). Still owed: POP3
+  account kind in the store, account-setup GUI wiring
+  (autodiscovery records POP3 servers but cannot select
+  them yet), seen-uidl persistence, real-server proof.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see
@@ -51,9 +59,15 @@ Known gaps / not proven:
 - HTML mail renders as safe extracted text, never HTML; no
   remote content, links not actionable. Charsets beyond
   UTF-8/ASCII, ISO-8859-1/-2/-5/-7/-9/-15,
-  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32 (i.e.
-  multi-byte Shift_JIS/GB18030/EUC) fall back to lossy
-  UTF-8. Date labels are UTC.
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, and the
+  multi-byte set landed 2026-12-22 (`src/charset_mb.rs`:
+  Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
+  GB18030 incl. four-byte plane, Big5-HKSCS,
+  EUC-KR/Windows-949, ISO-2022-KR; decode-only, U+FFFD
+  one-byte resync on invalid sequences) fall back to lossy
+  UTF-8. Still owed: ISO-2022-CN, JIS X 0213 ISO-2022-JP
+  states, and real-provider CJK mailbox proof. Date labels
+  are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
   (attach by typed path).
@@ -79,8 +93,12 @@ Known gaps / not proven:
   deletes toggle, conflict/failure rows) and dials for real
   on a worker thread (foundation TLS, plain loopback only,
   discovery when unconfigured, address book/state/server
-  sidecars, password never persisted). Still owed: Digest
-  auth, OAuth, and real-server proof.
+  sidecars, password never persisted). Digest auth landed
+  2026-12-22 (`src/dav_digest.rs`: RFC 7616 MD5/SHA-256,
+  -sess, qop auth/auth-int, stale, charset username*,
+  userhash; Basic sessions upgrade on a Digest 401, Bearer
+  never downgrades; no SHA-512-256). Still owed: OAuth
+  flow and real-server proof.
 - DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
   disposition parsing and a safe follow-up planner in
   `src/dsn.rs` (delayed is never final, permanent failures are
@@ -102,3 +120,44 @@ declared when advertised) by existing design; charsets beyond
 the listed set still fall back to lossy UTF-8; agent `health`
 is a library facade verb, bus wiring/catalog counts are owned
 outside this crate and unchanged by Leap-2.
+
+MIME corpus notes (2026-12-21): `tests/mime_hostile_corpus.rs`
+pins RFC 5322/2045-2049 parse+generate round trips (groups,
+comments, CFWS, digest defaults, transport padding, QP
+generation, injection refusal). Still owed/honest: real-server
+IMAP/SMTP interop and other clients importing our .eml/mbox;
+multi-byte charset tables (Shift_JIS/GB18030/EUC-JP) fall back
+to lossy UTF-8; duplicate singleton headers read first-wins
+rather than being
+rejected; a multipart with no/invalid boundary is preserved as
+raw body text, not reconstructed.
+
+Sync reconciliation notes (2026-12-21): UIDVALIDITY changes
+relabel pending-move copies filed in other folders by
+Message-ID and start a fresh modseq epoch; flag records are
+modseq-ordered; duplicate local copies of one UID reconcile
+together; IDLE events require a label naming that folder and
+validity; vanished mailboxes are reported with local mail
+kept. Still owed/honest: UID reuse inside one validity is
+only detected on batched-header cycles (CONDSTORE/QRESYNC
+records carry no Message-ID, so a reused UID there keeps the
+old body until a header cycle); a pending move whose message
+falls outside the sync window on a validity change loses its
+stale label and becomes local-only until the server copy
+re-enters the window; a move that landed on the server but
+whose local label rewrite was lost (crash between MOVE and
+persist) can still duplicate on the next destination sync;
+real-server proof for all of the above is still owed.
+
+Mailbox notes (2026-12-22): quoted-string local parts and
+domain literals (IPv4, tagged IPv6, general `[tag:content]`)
+parse and canonicalise in `src/mailbox.rs`, wired through
+address lists, `Address::full()`, SMTP envelope validation,
+contacts, and Sieve address parts. Still owed/honest:
+real-server acceptance of quoted/literal envelope addresses;
+general-literal content restricted to list-safe characters
+(no parentheses/commas/semicolons/spaces); empty quoted local
+parts and untagged `[::1]` refused by design; ASCII only in
+this parser (SMTPUTF8 envelope path separate in
+`src/protocol.rs`); account autodiscovery refuses literal
+domains rather than looking them up.

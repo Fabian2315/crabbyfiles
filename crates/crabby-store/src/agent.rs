@@ -72,10 +72,39 @@ use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, Range
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
-    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
-    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
-    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
+    is_format_char, load_signed_manifest_file, load_state, merge_remote_catalog,
+    recover_install_batch, recover_uninstalls, rollout_bucket, verify_artifact, Catalog,
+    InstallBatchReport, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
+    UninstallExecReport, UpdateOffer,
 };
+
+/// Typed caller-supplied app id gate for the plan verbs: the
+/// same refusal the CLI spec parsers apply (proof102/107), so a
+/// format-spoofed id (zero-width, bidi, variation selector,
+/// control) cannot plan or render as the app it imitates.
+fn typed_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+}
+
+/// Single-id list verbs: empty id is the documented
+/// list-all spelling; anything else must be a clean typed
+/// id. A whitespace-only or format-spoofed id is refused,
+/// never read as list-all or as an empty result (proof151).
+fn optional_typed_id_ok(id: &str) -> bool {
+    id.is_empty() || typed_id_ok(id)
+}
+
+fn relations_typed_ids_ok(relations: &[AppRelations]) -> bool {
+    relations.iter().all(|r| {
+        typed_id_ok(&r.app_id)
+            && r.depends_on.iter().all(|d| typed_id_ok(&d.app_id))
+            && r.conflicts_with.iter().all(|c| typed_id_ok(c))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -541,6 +570,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("reviews_list", now)?;
         let reviews = crate::reviews::load_reviews(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -693,6 +725,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("storage_usage_list", now)?;
         let usage = crate::storage_usage::load_usage(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -720,6 +755,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.gate("storage_clear_cache_plan", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let (home, _) = self.library_state("storage_clear_cache_plan", now)?;
         let usage = crate::storage_usage::load_usage(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -989,11 +1027,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("app_compat_check", now)?;
         let book = crate::compat::load_compat(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.check_plan(app_id)?
@@ -1051,11 +1092,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(collection_id) {
+            return Err(format!("refused: malformed id {collection_id:?}"));
+        }
         let (home, _) = self.library_state("editorial_list", now)?;
         let book = crate::editorial::load_editorial(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if collection_id.trim().is_empty() {
+        let lines = if collection_id.is_empty() {
             book.lines(50)
         } else {
             book.publish_plan(collection_id)?
@@ -1111,9 +1155,12 @@ impl AgentApi {
         let book = crate::parental::load_parental(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if profile.trim().is_empty() && app_id.trim().is_empty() {
+        if !optional_typed_id_ok(profile) || !optional_typed_id_ok(app_id) {
+            return Err("refused: malformed profile or app id".into());
+        }
+        let lines = if profile.is_empty() && app_id.is_empty() {
             book.lines(50)
-        } else if profile.trim().is_empty() || app_id.trim().is_empty() {
+        } else if profile.is_empty() || app_id.is_empty() {
             return Err("refused: parental check needs both profile and app_id".into());
         } else {
             book.check(profile, app_id)?
@@ -1171,11 +1218,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("preorder_list", now)?;
         let book = crate::preorder::load_preorder(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.release_plan(app_id, today)?
@@ -1222,11 +1272,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("addons_list", now)?;
         let book = crate::addons::load_addons(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.collection_quote(app_id)?
@@ -2064,8 +2117,8 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
-        if app_id.chars().count() > 256 {
-            return Err("app_id too long (max 256 chars)".into());
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let entry = self
             .catalog
@@ -2309,11 +2362,8 @@ impl AgentApi {
                 "utc offset {utc_offset_minutes} minutes out of range"
             ));
         }
-        if pending
-            .iter()
-            .any(|u| u.app_id.is_empty() || u.app_id.chars().count() > 128)
-        {
-            return Err("pending update with empty or overlong app id".into());
+        if pending.iter().any(|u| !typed_id_ok(&u.app_id)) {
+            return Err("pending update with empty, overlong or format-spoofed app id".into());
         }
         let plan = policy.plan_queue(
             pending,
@@ -2408,6 +2458,22 @@ impl AgentApi {
                 crate::deps::MAX_RESOLVE_APPS,
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+            || !policy.opt_in.iter().all(|id| typed_id_ok(id))
+        {
+            self.log(
+                now,
+                "resolve_plan",
+                "refused: format-spoofed app id in typed input".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in resolution input".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2513,6 +2579,16 @@ impl AgentApi {
                 "too many relation rows (max {})",
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !relations_typed_ids_ok(caller_relations) {
+            self.log(
+                now,
+                "update_plan",
+                "refused: format-spoofed app id in typed relations".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in update relations".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2680,6 +2756,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2754,6 +2833,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2811,6 +2893,14 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(&input.app_id)
+            || (!input.install_id.is_empty() && !typed_id_ok(&input.install_id))
+        {
+            return Err(format!(
+                "refused: malformed app/install id {:?}",
+                input.app_id
+            ));
+        }
         let mut input = input.clone();
         if input.install_id.is_empty() {
             input.install_id = self.device_id.clone();
@@ -2864,6 +2954,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let plan = plan_rollout(
             app_id,
@@ -2977,6 +3070,17 @@ impl AgentApi {
             || relations.len() > crate::deps::MAX_RELATIONS
         {
             let e = "requested/relation rows over cap".to_string();
+            self.log(
+                now,
+                "offline_bundle_plan",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !requested.iter().all(|id| typed_id_ok(id)) || !relations_typed_ids_ok(relations) {
+            let e = "format-spoofed app id in bundle input".to_string();
             self.log(
                 now,
                 "offline_bundle_plan",
@@ -4491,6 +4595,14 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+        {
+            return Err("refused: malformed app id in uninstall plan".into());
         }
         let (relations, ranged) = self.uninstall_relations(relations, ranged);
         let plan = plan_uninstall(
