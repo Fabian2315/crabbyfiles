@@ -84,6 +84,12 @@ struct App {
     /// `decide` refuses approval when false (fail closed before
     /// the first draw and after a shrink-resize).
     detail_fully_visible: bool,
+    /// Token of the request the last detail draw showed in
+    /// full. Visibility is bound to that exact request: if the
+    /// queue shifts (expiry/refresh) and a different request
+    /// lands at the selected index, the stale flag must not
+    /// approve a request the human never saw.
+    detail_visible_token: Option<String>,
     audit: Vec<String>,
     shared: Option<SharedHost>,
 }
@@ -122,6 +128,12 @@ impl App {
         if self.selected >= self.requests.len() {
             self.selected = self.requests.len().saturating_sub(1);
         }
+        if self.detail_visible_token.as_deref()
+            != self.requests.get(self.selected).map(|r| r.token.as_str())
+        {
+            self.detail_fully_visible = false;
+            self.detail_visible_token = None;
+        }
     }
 
     fn decide(&mut self, approve: bool) {
@@ -129,7 +141,10 @@ impl App {
             return;
         };
         let decide_now = now_unix();
-        if approve && !self.detail_fully_visible {
+        if approve
+            && (!self.detail_fully_visible
+                || self.detail_visible_token.as_deref() != Some(request.token.as_str()))
+        {
             self.status = format!(
                 "Approval unavailable for {}: not everything is visible at this window size. Enlarge the window, or deny it.",
                 request.action_id
@@ -594,6 +609,7 @@ fn draw_detail(
 
     let Some(request) = app.requests.get(app.selected).cloned() else {
         app.detail_fully_visible = false;
+        app.detail_visible_token = None;
         chrome::heading(text, p, "Nothing to approve", x + 20.0, y + 34.0, pal);
         let lines = text.wrap(
             "When an agent asks for a confirmation-gated mutation, this panel shows the exact actor, action, plan and arguments. Approving here does not execute anything by itself: it arms the agent's single-use, plan-bound token, and the agent must re-present it before expiry. Denying kills the token.",
@@ -709,6 +725,11 @@ fn draw_detail(
     let lines = wrap_text(&request.arguments, cols, max_lines);
     fully_visible &= fully_shown(&request.arguments, &lines);
     app.detail_fully_visible = fully_visible;
+    app.detail_visible_token = if fully_visible {
+        Some(request.token.clone())
+    } else {
+        None
+    };
     let shown_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
     for (i, line) in lines.iter().enumerate() {
         text.draw(
@@ -1803,6 +1824,9 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
         let take_value =
             |inline: Option<String>, i: &mut usize, flag: &str| -> Result<String, String> {
                 match inline {
+                    // Inline form matches separate form: a
+                    // flag-shaped value is not a value.
+                    Some(v) if v.starts_with('-') => Err(format!("{flag} needs a value, got {v}")),
                     Some(v) if !v.is_empty() => Ok(v),
                     Some(_) => Err(format!("{flag} needs a non-empty value")),
                     None => {
@@ -1811,7 +1835,7 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
                             .get(*i)
                             .cloned()
                             .ok_or_else(|| format!("{flag} needs a value"))?;
-                        if v.starts_with("--") {
+                        if v.starts_with('-') {
                             return Err(format!("{flag} needs a value, got {v}"));
                         }
                         Ok(v)
@@ -1849,6 +1873,9 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
         }
         i += 1;
     }
+    if out.help && (seen.len() > 1 || !out.host_args.is_empty()) {
+        return Err("--help takes no other options".into());
+    }
     // Fail closed on combinations that would silently ignore
     // operator intent: demo/render seed their own state, so host
     // grants/roots passed alongside must not look applied.
@@ -1857,8 +1884,8 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
             "host options are not accepted with --demo/--render (nothing would apply them)".into(),
         );
     }
-    if out.demo && out.no_live {
-        return Err("--no-live is meaningless with --demo".into());
+    if (out.demo || out.render.is_some()) && out.no_live {
+        return Err("--no-live is meaningless with --demo/--render".into());
     }
     Ok(out)
 }
@@ -1927,7 +1954,11 @@ fn main() {
                     std::process::exit(2);
                 }
             },
-            Err(_) => ThemeKind::Light,
+            Err(std::env::VarError::NotPresent) => ThemeKind::Light,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                eprintln!("crabby-agent-host: CRABBY_AGENT_HOST_THEME must be valid UTF-8");
+                std::process::exit(2);
+            }
         },
     };
     let demo = gui.demo || gui.render.is_some();
@@ -1967,6 +1998,7 @@ fn main() {
         },
         selected: 0,
         detail_fully_visible: false,
+        detail_visible_token: None,
         audit: Vec::new(),
         shared: None,
     };
@@ -2225,5 +2257,98 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod proof66_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App {
+            view: View::Approvals,
+            audit_entries: Vec::new(),
+            audit_state: AuditViewState::new(),
+            descriptors: Vec::new(),
+            policy_selected: 0,
+            registry_preset: 0,
+            session_preset: 0,
+            approver_idx: 0,
+            token_idx: 0,
+            kind: ThemeKind::Light,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status: String::new(),
+            demo: true,
+            live: false,
+            actor: "agent".into(),
+            grants: Vec::new(),
+            action_count: 0,
+            requests: demo_requests(now_unix()),
+            selected: 0,
+            detail_fully_visible: false,
+            detail_visible_token: None,
+            audit: Vec::new(),
+            shared: None,
+        }
+    }
+
+    #[test]
+    fn proof66_visibility_from_another_request_must_not_approve() {
+        // The detail panel showed request 0 in full; then the
+        // queue shifted (expiry/refresh) so a different, unseen
+        // request sits at the selected index. A stale
+        // fully-visible flag must not approve the unseen one.
+        let mut app = demo_app();
+        app.detail_fully_visible = true;
+        let unseen = app.requests.remove(0);
+        assert_eq!(app.requests[0].action_id, "files.trash");
+        let _ = unseen;
+        app.decide(true);
+        assert_eq!(
+            app.requests.len(),
+            1,
+            "unseen request was approved: {}",
+            app.status
+        );
+        // Once that exact request has been shown in full (the
+        // draw binds visibility to its token), approval works.
+        app.detail_visible_token = Some(app.requests[0].token.clone());
+        app.decide(true);
+        assert_eq!(
+            app.requests.len(),
+            0,
+            "seen request not approved: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn proof66_gui_args_reject_ignored_or_flag_shaped_values() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Inline form must match separate form: a flag-shaped
+        // render value is not a path the operator meant.
+        assert!(parse_gui_args(&args(&["--render=--demo"])).is_err());
+        // --no-live with --render would be silently ignored
+        // (render seeds demo state), like --demo already rejects.
+        assert!(parse_gui_args(&args(&["--render", "out.png", "--no-live"])).is_err());
+        assert!(parse_gui_args(&args(&["--render", "out.png"])).is_ok());
+        assert!(parse_gui_args(&args(&["--no-live"])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+
+    #[test]
+    fn proof86_gui_args_help_and_flag_shaped_values() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_gui_args(&args(&["--help", "--demo"])).is_err());
+        assert!(parse_gui_args(&args(&["--help", "--grant", "*"])).is_err());
+        assert!(parse_gui_args(&args(&["--help"])).is_ok());
+        assert!(parse_gui_args(&args(&["--render", "-x.png"])).is_err());
+        assert!(parse_gui_args(&args(&["--view", "-audit"])).is_err());
+        assert!(parse_gui_args(&args(&["--render", "out.png"])).is_ok());
     }
 }

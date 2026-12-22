@@ -151,9 +151,14 @@ impl ProbeRoots {
                 ),
             ]);
         }
+        // Extra roots obey the same anti-cwd rule as home/PATH:
+        // a relative custom root would probe the working
+        // directory's layout and could report a planted
+        // `./steamapps/common/Proton*/proton` as a runtime.
         roots.extend(
             self.extra_steam_roots
                 .iter()
+                .filter(|p| is_usable_root(p))
                 .cloned()
                 .map(|p| (p, RuntimeSource::Custom)),
         );
@@ -859,5 +864,15 @@ mod tests {
         let wine = found.iter().find(|r| r.id == "wine:wine-ge-8-26").unwrap();
         assert_eq!(wine.source, RuntimeSource::Bottles);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof12_relative_extra_steam_root_ignored() {
+        let roots = ProbeRoots {
+            home: PathBuf::new(),
+            path_dirs: vec![],
+            extra_steam_roots: vec![PathBuf::from("."), PathBuf::from("relative/steam")],
+        };
+        assert!(roots.steam_roots().is_empty(), "{:?}", roots.steam_roots());
     }
 }

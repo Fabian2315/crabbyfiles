@@ -109,6 +109,9 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-21: **Search reference tests (#822).** Added checks for
+  length, mass, temperature, data, time and compound arithmetic.
+  No changes to the overlay or providers.
 - 2026-12-17: **Search clipboard wiring (issue #13, Remy).**
   `--clipboard-store PATH` loads real Crabby Clipboard history
   into Search (read-only, sensitive entries excluded); no

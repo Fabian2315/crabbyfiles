@@ -120,6 +120,13 @@ pub(crate) fn trailer_dict_value(dict: &str, key: &str) -> Option<String> {
                 }
                 i += 1;
             }
+            b'%' => {
+                // Comment to end of line: a key spelled in a
+                // comment is not a trailer entry.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
             b'/' if depth == 1 => {
                 let start = i + 1;
                 let mut end = start;
@@ -134,12 +141,18 @@ pub(crate) fn trailer_dict_value(dict: &str, key: &str) -> Option<String> {
                 }
                 if crate::scan::unescape_name(&dict[start..end]) == key {
                     let value = dict[end..].trim_start();
+                    // Any PDF delimiter ends the keyword:
+                    // null] / null%comment / null) are null.
                     let is_null = value == "null"
-                        || value.starts_with("null/")
-                        || value.starts_with("null>")
-                        || value
-                            .strip_prefix("null")
-                            .is_some_and(|r| r.starts_with(char::is_whitespace));
+                        || value.strip_prefix("null").is_some_and(|r| {
+                            r.starts_with(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(
+                                        c,
+                                        '/' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '%'
+                                    )
+                            })
+                        });
                     if is_null {
                         if key != "Encrypt" {
                             found = None;
@@ -211,21 +224,96 @@ pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
     parse_ref(crate::scan::key_value_rest(dict, key)?.trim_start())
 }
 
-pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
-    let after = crate::scan::key_value_rest(dict, key)?;
-    let open = after.find('[')?;
-    let close = after.find(']')?;
-    if close < open {
+/// Strict PDF number token (no exponent/NaN/inf spellings,
+/// which Rust's float parser would otherwise accept as
+/// geometry), finite and page-space bounded.
+fn parse_number_token(token: &str) -> Option<f32> {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let (int, frac) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
         return None;
     }
-    // Bounded and finite-only: `f32::from_str` accepts
-    // `inf`/`NaN`, which must never reach rect/height math or
-    // baked output numbers.
-    after[open + 1..close]
-        .split_whitespace()
-        .take(8192)
-        .map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
-        .collect()
+    if !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    (value.is_finite() && value.abs() <= 100_000.0).then_some(value)
+}
+
+/// Numbers of an array at the very start of `text`
+/// (`[1 2 3]`, trailing dict entries allowed). Anchored:
+/// searching forward for the first `[` would borrow a
+/// later key's array for an indirect or non-array value.
+/// Every token must be a strict PDF number or an indirect
+/// reference to a number object; one bad token poisons
+/// the whole array instead of being dropped and shifting
+/// the rest into fabricated geometry. Past the token cap
+/// the array is refused whole, not truncated silently.
+fn parse_numbers_array(text: &str, objects: Option<&BTreeMap<u32, String>>) -> Option<Vec<f32>> {
+    let inner = text.trim_start().strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let inner = &inner[..close];
+    if inner.contains('[') {
+        return None;
+    }
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    if tokens.len() > 8192 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(tokens.len().min(1024));
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 2 < tokens.len()
+            && tokens[i + 2] == "R"
+            && tokens[i].bytes().all(|b| b.is_ascii_digit())
+            && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            let num: u32 = tokens[i].parse().ok()?;
+            let body = objects?.get(&num)?;
+            nums.push(parse_number_token(body.trim())?);
+            i += 3;
+        } else {
+            nums.push(parse_number_token(tokens[i])?);
+            i += 1;
+        }
+    }
+    Some(nums)
+}
+
+/// Anchored inline-array form; production callers use
+/// `dict_numbers_resolved`, this stays for tests.
+#[cfg(test)]
+pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
+    let after = crate::scan::key_value_rest(dict, key)?;
+    parse_numbers_array(after, None)
+}
+
+/// `dict_numbers` plus indirect resolution: a value that
+/// is a reference resolves to the array object it names,
+/// and array elements may be number objects. An
+/// unresolvable reference is `None`, never the next
+/// array in the dictionary.
+pub(crate) fn dict_numbers_resolved(
+    dict: &str,
+    key: &str,
+    objects: &BTreeMap<u32, String>,
+) -> Option<Vec<f32>> {
+    let after = crate::scan::key_value_rest(dict, key)?.trim_start();
+    if let Some(num) = parse_ref(after) {
+        // Only a bare reference resolves; `9 0 R [1 2]`
+        // trailing junk is not an array value.
+        let tokens: Vec<&str> = after.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[2] == "R" {
+            let body = objects.get(&num)?;
+            return parse_numbers_array(body, Some(objects));
+        }
+    }
+    parse_numbers_array(after, Some(objects))
 }
 
 pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
@@ -237,7 +325,7 @@ pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
             break;
         }
         let Some(dict) = objects.get(&num) else { break };
-        if let Some(mb) = dict_numbers(dict, "MediaBox") {
+        if let Some(mb) = dict_numbers_resolved(dict, "MediaBox", objects) {
             if mb.len() == 4 {
                 return (mb[3] - mb[1]).abs().clamp(1.0, 100_000.0);
             }
@@ -257,22 +345,47 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
         let Some(close) = arr.find(']') else {
             return err("unterminated /Annots array");
         };
-        let mut refs = Vec::new();
-        let tokens: Vec<&str> = arr[..close].split_whitespace().collect();
-        let mut i = 0;
-        while i + 2 < tokens.len() + 1 && i + 2 <= tokens.len().saturating_sub(1) {
-            if tokens.get(i + 2) == Some(&"R") {
-                if let Ok(n) = tokens[i].parse::<u32>() {
-                    refs.push(n);
-                    if refs.len() > 100_000 {
-                        return err(
-                            "existing /Annots array is implausibly large; refusing to rewrite",
-                        );
+        // Every entry must be an indirect reference. A
+        // direct-dict annotation or a malformed token was
+        // silently dropped here, so import lost it and a
+        // replace-bake (which strips /Annots) deleted it
+        // from the document. Refuse to rewrite instead.
+        // Comments are whitespace.
+        let mut cleaned = String::with_capacity(close);
+        let mut chars = arr[..close].chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                for c in chars.by_ref() {
+                    if c == '\n' || c == '\r' {
+                        cleaned.push('\n');
+                        break;
                     }
                 }
-                i += 3;
             } else {
-                i += 1;
+                cleaned.push(c);
+            }
+        }
+        let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+        if tokens.len() % 3 != 0 {
+            return err("existing /Annots array holds a non-reference entry; refusing to rewrite");
+        }
+        let mut refs: Vec<u32> = Vec::new();
+        for triple in tokens.chunks_exact(3) {
+            let (Ok(n), Ok(_gen)) = (triple[0].parse::<u32>(), triple[1].parse::<u32>()) else {
+                return err(
+                    "existing /Annots array holds a non-reference entry; refusing to rewrite",
+                );
+            };
+            if triple[2] != "R" || n == 0 {
+                return err(
+                    "existing /Annots array holds a non-reference entry; refusing to rewrite",
+                );
+            }
+            if !refs.contains(&n) {
+                refs.push(n);
+            }
+            if refs.len() > 100_000 {
+                return err("existing /Annots array is implausibly large; refusing to rewrite");
             }
         }
         Ok(refs)
@@ -338,46 +451,75 @@ pub(crate) fn pdf_string(s: &str) -> String {
 }
 
 fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
-    let needle = format!("/{key}");
-    // Whole-name token only: /T must not match /Type.
-    let mut search = 0;
-    let at = loop {
-        let at = dict[search..].find(&needle)? + search;
-        let next = dict[at + needle.len()..].chars().next();
-        if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
-            search = at + needle.len();
-            continue;
-        }
-        break at;
-    };
-    let after = dict[at + needle.len()..].trim_start();
+    // Whole-name token outside strings/comments (any #xx
+    // spelling), via the shared dict primitive: a raw
+    // substring search reads a `/Contents` mentioned inside
+    // an earlier string value as the annotation text.
+    let after = crate::scan::key_value_rest(dict, key)?.trim_start();
     if let Some(hex) = after.strip_prefix('<') {
         if hex.starts_with('<') {
             return None; // a dict, not a string
         }
         let close = hex.find('>')?;
-        let digits: String = hex[..close]
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
-        let mut bytes = Vec::new();
-        let mut chars = digits.chars();
-        while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
-            bytes.push(u8::from_str_radix(&format!("{a}{b}"), 16).ok()?);
+        // Strict hex: filtering garbage out fabricates a
+        // different string than the producer wrote. An odd
+        // final nibble pads with 0 (ISO 32000 7.3.4.1).
+        let mut digits: Vec<u8> = Vec::new();
+        for b in hex[..close].bytes() {
+            if b.is_ascii_hexdigit() {
+                digits.push(b);
+            } else if !b.is_ascii_whitespace() {
+                return None;
+            }
+        }
+        if digits.len() % 2 != 0 {
+            digits.push(b'0');
+        }
+        let mut bytes = Vec::with_capacity(digits.len() / 2);
+        for pair in digits.chunks_exact(2) {
+            bytes.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
         }
         Some(decode_pdf_string(&bytes))
     } else if after.starts_with('(') {
+        // Literal string with the full escape set: \n \r \t
+        // \b \f \( \) \\, up-to-3-digit octal, and a
+        // backslash-newline line continuation. An
+        // unterminated literal is not a partial string.
         let mut bytes = Vec::new();
-        let mut chars = after[1..].chars();
-        let mut depth = 1;
+        let mut chars = after[1..].chars().peekable();
+        let mut depth = 1usize;
         while let Some(c) = chars.next() {
             match c {
                 '\\' => match chars.next() {
                     Some('n') => bytes.push(b'\n'),
                     Some('r') => bytes.push(b'\r'),
                     Some('t') => bytes.push(b'\t'),
-                    Some(other) => bytes.push(other as u8),
-                    None => break,
+                    Some('b') => bytes.push(0x08),
+                    Some('f') => bytes.push(0x0c),
+                    Some('\n') => {}
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    }
+                    Some(d @ '0'..='7') => {
+                        let mut value = d as u32 - '0' as u32;
+                        for _ in 0..2 {
+                            match chars.peek() {
+                                Some(d @ '0'..='7') => {
+                                    value = value * 8 + (*d as u32 - '0' as u32);
+                                    chars.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(value as u8);
+                    }
+                    Some(other) => {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => return None,
                 },
                 '(' => {
                     depth += 1;
@@ -386,20 +528,43 @@ fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        break;
+                        return Some(decode_pdf_string(&bytes));
                     }
                     bytes.push(b')');
                 }
-                c => bytes.push(c as u8),
+                c => {
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
             }
         }
-        Some(decode_pdf_string(&bytes))
+        None
     } else {
         None
     }
 }
 
 // -------------------------------------------------------------- import
+
+/// The annotation `/Subtype` name value, as a whole name
+/// token with `#xx` escapes decoded: `/HighlightX` is not a
+/// highlight, `/High#6cight` is, and a subtype mentioned
+/// inside a `/Contents` string is not a subtype at all.
+fn annot_subtype(adict: &str) -> Option<String> {
+    let rest = crate::scan::key_value_rest(adict, "Subtype")?.trim_start();
+    let name = rest.strip_prefix('/')?;
+    let token: String = name
+        .chars()
+        .take_while(|c| {
+            !c.is_whitespace()
+                && !matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%')
+        })
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    Some(crate::scan::unescape_name(&token))
+}
 
 /// Read existing Highlight/Text annotations into the editable
 /// model. Other subtypes are skipped (counted in the returned
@@ -429,14 +594,16 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             let Some(adict) = objects.get(&annot_ref) else {
                 continue;
             };
-            let subtype = ["Highlight", "Underline", "StrikeOut", "FreeText", "Text"]
-                .iter()
-                .find(|name| adict.contains(&format!("/Subtype /{name}")))
-                .copied();
-            let Some(subtype) = subtype else {
+            let subtype = annot_subtype(adict);
+            let Some(subtype) = subtype.as_deref().filter(|name| {
+                matches!(
+                    *name,
+                    "Highlight" | "Underline" | "StrikeOut" | "FreeText" | "Text"
+                )
+            }) else {
                 continue;
             };
-            let rect = dict_numbers(adict, "Rect").unwrap_or_default();
+            let rect = dict_numbers_resolved(adict, "Rect", &objects).unwrap_or_default();
             if rect.len() != 4 {
                 continue;
             }
@@ -457,7 +624,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                 let x1 = rect[0].max(rect[2]);
                 let y1 = rect[1].max(rect[3]);
                 let y0 = rect[1].min(rect[3]);
-                let color = nearest_color(dict_numbers(adict, "C"));
+                let color = nearest_color(dict_numbers_resolved(adict, "C", &objects));
                 let id = store.add_freetext(
                     page_idx,
                     PageRect::new(x0, height - y1, x1 - x0, y1 - y0),
@@ -470,7 +637,18 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                     store.set_resolved(id, true, 0);
                 }
             } else {
-                let quads = dict_numbers(adict, "QuadPoints").unwrap_or_default();
+                // QuadPoints present but malformed (bad
+                // token, remainder past whole quads) is not
+                // a licence to substitute the /Rect: the
+                // highlight geometry the file declares is
+                // unreadable, so the annotation is skipped
+                // rather than imported at invented geometry.
+                let quads = match dict_numbers_resolved(adict, "QuadPoints", &objects) {
+                    Some(q) if !q.is_empty() && q.len() % 8 == 0 => q,
+                    Some(_) => continue,
+                    None if crate::scan::key_value_rest(adict, "QuadPoints").is_some() => continue,
+                    None => Vec::new(),
+                };
                 let mut rects = Vec::new();
                 for quad in quads.chunks_exact(8) {
                     let xs = [quad[0], quad[2], quad[4], quad[6]];
@@ -488,7 +666,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                     let y0 = rect[1].min(rect[3]);
                     rects.push(PageRect::new(x0, height - y1, x1 - x0, y1 - y0));
                 }
-                let color = nearest_color(dict_numbers(adict, "C"));
+                let color = nearest_color(dict_numbers_resolved(adict, "C", &objects));
                 let quote = (!contents.is_empty()).then_some(contents);
                 let kind = match subtype {
                     "Underline" => AnnotationKind::Underline { rects, color },
@@ -984,6 +1162,56 @@ mod tests {
     }
 
     #[test]
+    fn proof10_dict_numbers_never_borrow_a_later_array() {
+        // dict_numbers used to search forward for the first
+        // '[' after the key, so an indirect /Rect imported
+        // the following /QuadPoints as its geometry, and an
+        // indirect /MediaBox borrowed /CropBox's height.
+        assert_eq!(
+            dict_numbers(
+                "<< /Rect 9 0 R /QuadPoints [0 0 10 0 0 10 10 10] >>",
+                "Rect"
+            ),
+            None
+        );
+        assert_eq!(
+            dict_numbers("<< /MediaBox 9 0 R /CropBox [0 0 100 200] >>", "MediaBox"),
+            None
+        );
+        assert_eq!(
+            dict_numbers("<< /Rect /Widget /QuadPoints [1 2 3 4] >>", "Rect"),
+            None
+        );
+        // Non-numeric / exponent / NaN tokens poison the whole
+        // array instead of being dropped or float-parsed.
+        for bad in [
+            "<< /Rect [72 /Foo 300 722] >>",
+            "<< /Rect [72 700 1e2 722] >>",
+            "<< /Rect [NaN 700 300 722] >>",
+            "<< /Rect [72 700 300 722] >>",
+        ] {
+            let got = dict_numbers(bad, "Rect");
+            if bad.contains("72 700 300") {
+                assert_eq!(got, Some(vec![72.0, 700.0, 300.0, 722.0]));
+            } else {
+                assert_eq!(got, None, "{bad}");
+            }
+        }
+        // A legitimate indirect MediaBox resolves through the
+        // object map; without the target it falls back to the
+        // labelled Letter height, never to /CropBox.
+        let mut objects: BTreeMap<u32, String> = BTreeMap::new();
+        objects.insert(
+            4,
+            "<< /Type /Page /MediaBox 9 0 R /CropBox [0 0 100 200] >>".into(),
+        );
+        objects.insert(9, "[0 0 612 1000]".into());
+        assert_eq!(page_height(4, &objects), 1000.0);
+        objects.remove(&9);
+        assert_eq!(page_height(4, &objects), 792.0);
+    }
+
+    #[test]
     fn bake_trailer_carries_info_and_id_and_annotations_have_appearances() {
         // Third-party-reader regression (2026-12-17): poppler
         // reads metadata from the newest trailer only, so an
@@ -1104,6 +1332,46 @@ mod tests {
     }
 
     #[test]
+    fn proof11_import_subtype_is_a_name_token_not_a_substring() {
+        // The highlight's /Contents text mentions a subtype
+        // and its real /Subtype is /Link: substring matching
+        // imported it as an editable highlight anyway. The
+        // escaped spelling of a real subtype is the same
+        // name and must still import.
+        let baked = bake_annotations(&sample_pdf(), &demo_store(), BakeMode::Append).unwrap();
+        let text = String::from_utf8_lossy(&baked).into_owned();
+        let forged = text
+            .replacen("/Subtype /Highlight", "/Subtype /Link     ", 1)
+            .replacen("(Highlighted passage)", "(/Subtype /Highlight)", 1);
+        assert_eq!(forged.len(), text.len());
+        let imported = import_pdf_annotations(forged.as_bytes()).unwrap();
+        assert!(
+            !imported.items.iter().any(|a| a.is_highlight()),
+            "{:?}",
+            imported.items.iter().map(|a| a.label()).collect::<Vec<_>>()
+        );
+        assert_eq!(imported.items.len(), 3);
+        // /High#6cight is /Highlight (name #xx escapes).
+        // Same-length splice so xref offsets stay true.
+        let escaped = text.replacen(
+            "/Type /Annot /Subtype /Highlight",
+            "/Type/Annot/Subtype/High#6cight ",
+            1,
+        );
+        assert_eq!(escaped.len(), text.len());
+        let imported = import_pdf_annotations(escaped.as_bytes()).unwrap();
+        assert_eq!(
+            imported.items.iter().filter(|a| a.is_highlight()).count(),
+            1
+        );
+        // A lookalike longer name is not the subtype.
+        let lookalike = text.replacen("/Subtype /Highlight", "/Subtype/HighlightX", 1);
+        assert_eq!(lookalike.len(), text.len());
+        let imported = import_pdf_annotations(lookalike.as_bytes()).unwrap();
+        assert!(!imported.items.iter().any(|a| a.is_highlight()));
+    }
+
+    #[test]
     fn refusals_are_loud() {
         assert!(bake_annotations(b"not a pdf", &demo_store(), BakeMode::Append).is_err());
         let mut store = AnnotationStore::new();
@@ -1115,5 +1383,72 @@ mod tests {
             bake_annotations(&pdf, &AnnotationStore::new(), BakeMode::Append).unwrap(),
             pdf
         );
+    }
+
+    #[test]
+    fn proof12_annot_string_and_annots_strictness() {
+        // /Contents mentioned inside an earlier string value
+        // is not the annotation text; the real /Contents
+        // (here #xx-spelled key, octal escape, odd hex) wins.
+        let dict = "<< /Subtype /Text /T (/Contents (fake)) \
+                    /Cont#65nts (real \\053 text) >>";
+        assert_eq!(
+            parse_pdf_string_value(dict, "Contents").as_deref(),
+            Some("real + text")
+        );
+        // Hex garbage is refused, not filtered into a
+        // different string; an odd final nibble pads (spec).
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <4G1> >>", "Contents"),
+            None
+        );
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <41> >>", "Contents").as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <4> >>", "Contents").as_deref(),
+            Some("@")
+        );
+        // Unterminated literal is not a partial string.
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents (open >>", "Contents"),
+            None
+        );
+        // Direct-dict / malformed /Annots entries were
+        // silently dropped, so a replace-bake would delete
+        // annotations it never imported. Refuse instead.
+        for dict in [
+            "<< /Annots [5 0 R << /Subtype /Text >>] >>",
+            "<< /Annots [5 0 R junk] >>",
+            "<< /Annots [5 0] >>",
+            "<< /Annots [(note)] >>",
+        ] {
+            assert!(existing_annots(dict).is_err(), "{dict}");
+        }
+        assert_eq!(
+            existing_annots("<< /Annots [5 0 R 6 2 R] >>").unwrap(),
+            vec![5, 6]
+        );
+        assert!(existing_annots("<< /Annots [] >>").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_trailer_comment_and_null_delimiters() {
+        assert_eq!(
+            trailer_dict_value("<< /Root 1 0 R % /Encrypt 2 0 R\n >>", "Encrypt"),
+            None,
+            "commented-out key read as trailer entry"
+        );
+        assert_eq!(trailer_dict_value("<< /Encrypt null] >>", "Encrypt"), None);
+        assert_eq!(
+            trailer_dict_value("<< /Encrypt null%note\n >>", "Encrypt"),
+            None
+        );
+        assert!(trailer_dict_value("<< /Encrypt 2 0 R >>", "Encrypt").is_some());
     }
 }

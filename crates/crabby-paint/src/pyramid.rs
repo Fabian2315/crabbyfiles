@@ -50,18 +50,35 @@ fn usable(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_PYRAMID_PIXELS
 }
 
+/// Premultiplied float channels [A, R*A/255, ...]: pyramid
+/// averaging in straight alpha lets a transparent white
+/// pixel halo grey into opaque neighbours.
 fn channels(px: u32) -> [f32; 4] {
+    let a = (px >> 24) as f32;
+    let k = a / 255.0;
     [
-        (px >> 24) as f32,
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        a,
+        ((px >> 16) & 0xff) as f32 * k,
+        ((px >> 8) & 0xff) as f32 * k,
+        (px & 0xff) as f32 * k,
     ]
 }
 
 fn pack(c: [f32; 4]) -> u32 {
-    let q = |v: f32| v.round().clamp(0.0, 255.0) as u32;
-    (q(c[0]) << 24) | (q(c[1]) << 16) | (q(c[2]) << 8) | q(c[3])
+    let q = |v: f32| {
+        if v.is_finite() {
+            v.round().clamp(0.0, 255.0) as u32
+        } else {
+            0
+        }
+    };
+    let a = q(c[0]);
+    if a == 0 {
+        return 0;
+    }
+    // Un-premultiply.
+    let k = 255.0 / c[0].clamp(1.0, 255.0);
+    (a << 24) | (q(c[1] * k) << 16) | (q(c[2] * k) << 8) | q(c[3] * k)
 }
 
 fn to_planes(canvas: &Canvas) -> Vec<[f32; 4]> {
@@ -263,7 +280,10 @@ pub struct LapLevel {
 /// low-pass residual (last entry). `levels` counts bands +
 /// residual, clamped like [`gaussian_pyramid`].
 pub fn laplacian_pyramid(canvas: &Canvas, levels: usize) -> Option<Vec<LapLevel>> {
-    if !usable(canvas) {
+    // Float planes at every level: cap well below the
+    // Gaussian cap so blend (two Laplacians + mask) stays
+    // bounded in memory.
+    if !usable(canvas) || canvas.pixels.len() > 8_388_608 {
         return None;
     }
     let levels = levels.clamp(1, max_levels(canvas.width, canvas.height));
@@ -313,11 +333,14 @@ pub fn reconstruct_laplacian(levels: &[LapLevel]) -> Option<Canvas> {
     for level in levels {
         if level.width == 0
             || level.height == 0
+            || level.width > crate::canvas::MAX_CANVAS_DIM
+            || level.height > crate::canvas::MAX_CANVAS_DIM
+            || level.planes.len() > MAX_PYRAMID_PIXELS
             || level.planes.len() as u64 != level.width as u64 * level.height as u64
             || level
                 .planes
                 .iter()
-                .any(|c| c.iter().any(|v| !v.is_finite()))
+                .any(|c| c.iter().any(|v| !v.is_finite() || v.abs() > 8192.0))
         {
             return None;
         }
@@ -376,7 +399,17 @@ pub fn pyramid_blend(a: &Canvas, b: &Canvas, mask: &Canvas, levels: usize) -> Op
     let mut mask_levels: Vec<(Vec<f32>, usize, usize)> = vec![(
         mask.pixels
             .iter()
-            .map(|&p| (p & 0xff) as f32 / 255.0)
+            .map(|&p| {
+                // Mask strength is luma x alpha: a
+                // transparent white mask takes nothing,
+                // an opaque red mask is not "blue=0".
+                let a = (p >> 24) as f32 / 255.0;
+                let luma = (0.299 * ((p >> 16) & 0xff) as f32
+                    + 0.587 * ((p >> 8) & 0xff) as f32
+                    + 0.114 * (p & 0xff) as f32)
+                    / 255.0;
+                luma * a
+            })
             .collect(),
         mask.width as usize,
         mask.height as usize,

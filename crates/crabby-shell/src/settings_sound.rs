@@ -6624,7 +6624,10 @@ mod tests {
         // platform; Windows/macOS keep the stored-only label
         // (asserted in spatial_tests via support_for).
         let spatial = rows.iter().find(|r| r.id == "sound.spatial").unwrap();
+        #[cfg(target_os = "linux")]
         assert!(matches!(spatial.support, Support::Available));
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(spatial.support, Support::StoredOnly(_)));
         // Legacy row ids from settings.rs are preserved.
         for id in ["sound.volume", "sound.muted", "sound.system_sounds"] {
             assert!(rows.iter().any(|r| r.id == id), "missing row {id}");
@@ -6922,7 +6925,10 @@ mod spatial_tests {
         let hrir_dir = dir.join("pulseaudio/hrir");
         std::fs::create_dir_all(&hrir_dir).unwrap();
         std::fs::write(hrir_dir.join("hrir.wav"), b"wav").unwrap();
-        let hrir = hrir_dir.join("hrir.wav");
+        // Construct the expected path exactly as find_hrir does
+        // (root.join(candidate)) so separator spelling matches
+        // the argv the mock must recognize on every OS.
+        let hrir = dir.join(HRIR_CANDIDATES[0]);
         let hrir_arg = format!("hrir={}", hrir.to_string_lossy());
         let runner = MockRunner::new()
             .on(

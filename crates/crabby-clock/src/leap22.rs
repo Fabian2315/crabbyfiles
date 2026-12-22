@@ -167,7 +167,7 @@ pub fn iv_bolus_auc_to_time22(dose_mg: f64, vd_l: f64, ke_per_h: f64, t_h: f64) 
     {
         return None;
     }
-    ok22(dose_mg / (vd_l * ke_per_h) * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(dose_mg / (vd_l * ke_per_h) * (-(-ke_per_h * t_h).exp_m1()))
 }
 
 /// Time for an exponentially decaying concentration to fall
@@ -200,7 +200,7 @@ pub fn accumulation_ratio22(ke_per_h: f64, tau_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !positive22(tau_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 / (1.0 - (-ke_per_h * tau_h).exp()))
+    ok22(1.0 / (-(-ke_per_h * tau_h).exp_m1()))
 }
 
 /// Concentration `t_h` after the most recent of `doses`
@@ -225,8 +225,11 @@ pub fn conc_after_doses22(
     {
         return None;
     }
-    let per_interval = (-ke_per_h * tau_h).exp();
-    let series = (1.0 - per_interval.powi(doses as i32)) / (1.0 - per_interval);
+    // Geometric series in expm1 form: for ke*tau below
+    // ~1e-16 the decay factor rounds to 1 and the series
+    // was 0/0 (proof round 7).
+    let x = ke_per_h * tau_h;
+    let series = (-(-x * doses as f64).exp_m1()) / (-(-x).exp_m1());
     ok22(dose_mg / vd_l * (-ke_per_h * t_h).exp() * series)
 }
 
@@ -260,7 +263,8 @@ pub fn steady_state_peak_trough22(
         return None;
     }
     let decay = (-ke_per_h * tau_h).exp();
-    let peak = bioavailability * dose_mg / vd_l / (1.0 - decay);
+    // 1 - decay via expm1, as in conc_after_doses22.
+    let peak = bioavailability * dose_mg / vd_l / (-(-ke_per_h * tau_h).exp_m1());
     let trough = peak * decay;
     let average = bioavailability * dose_mg / (vd_l * ke_per_h * tau_h);
     if peak.is_finite() && trough.is_finite() && average.is_finite() {
@@ -308,7 +312,7 @@ pub fn dose_for_target_peak22(
     {
         return None;
     }
-    ok22(target_peak * vd_l * (1.0 - (-ke_per_h * tau_h).exp()) / bioavailability)
+    ok22(target_peak * vd_l * (-(-ke_per_h * tau_h).exp_m1()) / bioavailability)
 }
 
 /// Average steady-state concentration: `F * dose / (CL * tau)`.
@@ -386,7 +390,7 @@ pub fn infusion_conc22(rate_mg_h: f64, clearance_l_h: f64, ke_per_h: f64, t_h: f
     {
         return None;
     }
-    ok22(rate_mg_h / clearance_l_h * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(rate_mg_h / clearance_l_h * (-(-ke_per_h * t_h).exp_m1()))
 }
 
 /// Concentration after an infusion that ran for `infusion_h`
@@ -412,7 +416,7 @@ pub fn fraction_steady_state_at22(ke_per_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !nonnegative22(t_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 - (-ke_per_h * t_h).exp())
+    ok22(-(-ke_per_h * t_h).exp_m1())
 }
 
 /// Time to reach `fraction` of steady state. 90% takes about
@@ -449,10 +453,12 @@ pub fn oral_conc22(
     if (ka_per_h - ke_per_h).abs() <= 1.0e-12 * ka_per_h.max(ke_per_h) {
         return ok22(scale * ka_per_h * t_h * (-ka_per_h * t_h).exp());
     }
-    ok22(
-        scale * ka_per_h / (ka_per_h - ke_per_h)
-            * ((-ke_per_h * t_h).exp() - (-ka_per_h * t_h).exp()),
-    )
+    // Stable Bateman form: e^{-ke t} - e^{-ka t} written
+    // with expm1 so near-equal rates do not catastrophically
+    // cancel (the direct difference loses ~all precision
+    // when ka - ke is ~1e-11 relative).
+    let d = ka_per_h - ke_per_h;
+    ok22(scale * ka_per_h / d * (-ke_per_h * t_h).exp() * (-(-d * t_h).exp_m1()))
 }
 
 /// Time of peak concentration after an oral dose:
@@ -1090,21 +1096,25 @@ pub fn mean_kinetic_temp_c22(temps_c: &[f64], ea_j_mol: f64) -> Option<f64> {
     if temps_c.is_empty() || temps_c.len() > MAX_ITEMS22 || !positive22(ea_j_mol, 1.0e7) {
         return None;
     }
-    let mut sum = 0.0;
+    // Log-sum-exp: exp(-Ea/(R T)) underflows to 0 for
+    // large Ea even for a single ordinary reading, and the
+    // old code then refused a temperature it was handed
+    // verbatim (proof round 7).
+    let exponent = |temp_c: f64| -ea_j_mol / (GAS_CONSTANT22 * (temp_c + 273.15));
+    let mut max_e = f64::NEG_INFINITY;
     for &temp_c in temps_c {
         if !finite_in22(temp_c, -272.0, 1_000.0) {
             return None;
         }
-        sum += (-ea_j_mol / (GAS_CONSTANT22 * (temp_c + 273.15))).exp();
-        if !sum.is_finite() {
-            return None;
-        }
+        max_e = max_e.max(exponent(temp_c));
     }
-    let mean = sum / temps_c.len() as f64;
-    if mean <= 0.0 {
-        return None;
-    }
-    ok22(-ea_j_mol / GAS_CONSTANT22 / mean.ln() - 273.15)
+    let scaled_mean = temps_c
+        .iter()
+        .map(|&temp_c| (exponent(temp_c) - max_e).exp())
+        .sum::<f64>()
+        / temps_c.len() as f64;
+    let ln_mean = max_e + scaled_mean.ln();
+    ok22(-ea_j_mol / GAS_CONSTANT22 / ln_mean - 273.15)
 }
 
 /// Sensible-heat energy `Q = m c_p delta_T`, joules.
@@ -1337,7 +1347,7 @@ pub fn cv_charge_added_ah22(i0_a: f64, tau_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(i0_a, 1.0e9) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(i0_a * tau_h * (1.0 - (-t_h / tau_h).exp()))
+    ok22(i0_a * tau_h * (-(-t_h / tau_h).exp_m1()))
 }
 
 /// Time for a CV taper current to fall to `i_target_a`

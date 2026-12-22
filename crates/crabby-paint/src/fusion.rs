@@ -92,13 +92,22 @@ impl HdrImage {
             return 0.0;
         }
         let mut sum = 0.0f64;
+        let mut counted = 0usize;
         for i in 0..n {
             let lum = 0.2126 * self.radiance[3 * i]
                 + 0.7152 * self.radiance[3 * i + 1]
                 + 0.0722 * self.radiance[3 * i + 2];
-            sum += (lum.max(0.0) as f64 + 1e-6).ln();
+            // Non-finite/negative radiance (hand-built) does
+            // not poison the statistic into NaN/inf.
+            if lum.is_finite() && lum >= 0.0 {
+                sum += (lum as f64 + 1e-6).ln();
+                counted += 1;
+            }
         }
-        (sum / n as f64).exp() as f32
+        if counted == 0 {
+            return 0.0;
+        }
+        (sum / counted as f64).exp() as f32
     }
 
     /// Largest radiance component.
@@ -152,6 +161,9 @@ fn rgb_fields(canvas: &Canvas) -> [Vec<f32>; 3] {
     let n = canvas.pixels.len();
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
+        // Alpha-0 stored RGB is invisible and must not enter
+        // any stack/HDR/weight computation.
+        let px = if px >> 24 == 0 { 0 } else { px };
         rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
         rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
         rgb[2][i] = (px & 0xff) as f32 / 255.0;
@@ -169,7 +181,11 @@ fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
                 0
             }
         };
-        *px = (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
+        *px = if *px >> 24 == 0 {
+            0 // canonical transparent, no stored-RGB residue
+        } else {
+            (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i])
+        };
     }
     out
 }
@@ -294,7 +310,13 @@ fn upsample(field: &[f32], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32>
 pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     if frames.len() == 1 {
-        return Some(frames[0].clone());
+        let mut out = frames[0].clone();
+        for px in &mut out.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+            }
+        }
+        return Some(out);
     }
     let n = w * h;
     let mut weight_maps: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
@@ -598,8 +620,20 @@ pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
         return None;
     }
     let n = (hdr.width as u64).checked_mul(hdr.height as u64)?;
-    if hdr.width == 0 || n > MAX_FUSION_PIXELS as u64 || hdr.radiance.len() != (n as usize) * 3 {
+    // Per-axis cap too: Canvas::new clamps each axis to
+    // 8192, so a 100000x40 header indexed past the
+    // clamped buffer and panicked (proof round 7).
+    if hdr.width == 0
+        || hdr.height == 0
+        || hdr.width > crate::canvas::MAX_CANVAS_DIM
+        || hdr.height > crate::canvas::MAX_CANVAS_DIM
+        || n > MAX_FUSION_PIXELS as u64
+        || hdr.radiance.len() != (n as usize) * 3
+    {
         return None;
+    }
+    if hdr.radiance.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None; // refused, not rendered as black
     }
     let avg = hdr.log_average_luminance().max(1e-6);
     let scale = key.clamp(0.01, 4.0) / avg;

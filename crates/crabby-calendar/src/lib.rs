@@ -60,6 +60,14 @@ pub use participant::{
     ParticipantError, ParticipantResult, ParticipantType, RosterEntry, RosterEntryKind, RosterPlan,
     MAX_PARTICIPANTS_PER_EVENT, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANT_FIELD_BYTES,
 };
+pub mod caldav_schedule;
+pub use caldav_schedule::{
+    freebusy_post_request, freebusy_query_ics, itip_post_request, parse_schedule_discovery,
+    parse_schedule_inbox, parse_schedule_response, run_freebusy_query, run_itip_delivery,
+    run_schedule_discovery, run_schedule_inbox, schedule_discovery_request,
+    schedule_inbox_query_request, ScheduleDiscovery, ScheduleInboxItem, ScheduleRecipientResult,
+    ScheduleResponse, MAX_SCHEDULE_INBOX_ITEMS, MAX_SCHEDULE_RECIPIENTS,
+};
 pub mod caldav_sync;
 pub mod conflict_planner;
 pub use conflict_planner::{
@@ -87,6 +95,44 @@ pub use itip::{
     ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
+pub mod leap30;
+pub use leap30::{
+    apply_occurrence_scope, duplicate_event, format_slot_for_zone, list_exceptions, parse_polls,
+    parse_templates, plan_occurrence_scope, revert_exception, serialize_polls, serialize_templates,
+    EditScope, EventTemplate, ExceptionRow, OccurrenceScopePlan, PollSlot, PollStatus, PollVote,
+    SchedulingPoll, SlotTally, VoteChoice, MAX_POLLS, MAX_POLL_INVITEES, MAX_POLL_SLOTS,
+    MAX_TEMPLATES,
+};
+pub mod leap31;
+pub use leap31::{
+    agenda_to_html, agenda_to_text, assess_travel, build_agenda, classify_event_location,
+    contrast_ratio, generate_contact_date_events, html_escape, label_text_for, plan_out_of_office,
+    Agenda, AgendaDay, AgendaItem, BirthdayPlan, CalendarSet, CalendarWorkingHours, Category,
+    CategoryBook, ContactDate, ContactDateKind, EventLocationKind, OooPlan, TravelAssessment,
+    TravelBuffer, TravelConflict, WorkingHoursBook, COLORBLIND_PALETTE, STANDARD_PALETTE,
+};
+pub mod leap32;
+pub use leap32::{
+    contact_dates_from_records, permission_preview, visible_title, year_heatmap, BookingPlan,
+    BookingStatus, CalendarInvitee, HeatDay, InviteStatus, PermissionPreview, Resource,
+    ResourceBook, ResourceBooking, ResourceConflict, ResourceKind, SharingBook, SharingPlan,
+    YearHeatmap, MAX_BOOKINGS, MAX_INVITEES, MAX_RESOURCES,
+};
+pub mod leap33;
+pub use leap33::{
+    apply_planner_move, booking_candidates, create_invitee, dual_zone_time, next_invitee_role,
+    plan_picker_booking, plan_planner_move, planner_days, reminder_escalations,
+    search_events_filtered, AttachmentBook, BookingCandidate, DualZoneTime, EscalationBook,
+    EscalationState, EventAttachment, EventFilter, Leap33State, PlannerMove, PlannerPlan,
+    ReminderEscalation, SavedFilter, SavedFilterBook, ScanState, TravelLeg, TravelLegKind,
+    TravelMode, INVITEE_ROLES, MAX_ATTACHMENTS_PER_EVENT, MAX_INLINE_ATTACHMENT_BYTES,
+};
+pub mod leap34;
+pub use leap34::{
+    book_focus_block, conflict_alternatives, focus_blocks, meeting_load, rsvp_tracker,
+    series_health, AlternativeSlot, FreeBlock, LoadDay, MeetingLoad, RsvpRow, SeriesHealth,
+    SeriesRow,
+};
 pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
@@ -96,7 +142,7 @@ pub use jscalendar::{
     event_from_jscalendar, event_to_jscalendar, export_jscalendar_group, format_duration,
     format_local_datetime, import_jscalendar, parse_duration, parse_local_datetime,
     parse_recurrence_rule, plan_event_patch, write_recurrence_rule, ImportReport, JVal, JsCalError,
-    JsCalResult, MAX_JSCAL_BYTES,
+    JsCalResult, MAX_JSCAL_BYTES, VTIMEZONE_VENDOR_PROP,
 };
 pub mod model;
 pub mod oauth_vault;
@@ -108,6 +154,11 @@ pub use presence::{
     FocusAudit, FocusBlock, FocusIntrusion, FocusWindow, InviteDecision, InvitePlan,
     LocationCounts, LocationSchedule, OooDeclinePolicy, OutOfOffice, PresenceProfile,
     WorkingLocation, MAX_FOCUS_WINDOWS, MAX_LOCATION_OVERRIDES, MAX_OOO_BLOCKS,
+};
+pub mod presence_publish;
+pub use presence_publish::{
+    export_presence_payload, plan_presence_publish, PresencePublishPlan, PresencePublishPolicy,
+    MAX_PUBLISH_AUDIENCE_CHARS, MAX_PUBLISH_HORIZON_DAYS,
 };
 pub mod reminders;
 pub mod scheduling;
@@ -149,14 +200,35 @@ pub use transition_planner::{
     TravelOverride, TravelSource, MAX_LOCATION_CHARS, MAX_PREP_MINUTES, MAX_TRANSITION_EVENTS,
     MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
 };
+pub mod editor_conflicts;
+pub use editor_conflicts::{
+    assess_proposed, ConflictAssessment, ConflictHit, ProposedEvent, SlotSuggestion,
+    MAX_CONFLICT_SUGGESTIONS,
+};
+pub mod import_preview;
+pub use import_preview::{
+    apply_import, classify_import, ImportApplyReport, ImportChoice, ImportClass, ImportPreview,
+    ImportPreviewItem, MAX_IMPORT_PREVIEW_ITEMS,
+};
 pub mod tz;
+pub mod tz_generate;
+pub use tz_generate::{
+    generatable_zone_ids, generate_vtimezone, local_to_utc, utc_to_local, zone_label_at,
+    zone_offset_at_utc, REQUIRED_ZONES,
+};
 pub mod vavailability;
 pub use vavailability::{
     combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,
     AvailablePeriod, BusyType, MAX_AVAILABILITY_DOCS, MAX_AVAILABLE_PERIODS,
 };
 pub mod vtimezone;
+pub mod webcal;
 pub use crabby_suite_ui::png;
+pub use webcal::{
+    feed_refresh_hint, normalize_feed_url, parse_feed_url, refresh_subscription,
+    remove_subscription, FeedOutcome, FeedUrl, HttpsFeedTransport, WebCalSubscription,
+    MAX_WEBCAL_BYTES, MAX_WEBCAL_SUBSCRIPTIONS,
+};
 pub mod views;
 
 pub use agent::{
@@ -165,15 +237,17 @@ pub use agent::{
     TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
-    calendar_list_request, calendar_multiget_request, calendar_query_request,
-    calendar_sync_token_request, classify_status, parse_multistatus, plan_sync,
-    sync_collection_request, CalDavRequest, LocalState, MultiStatus, RemoteResource, ResponseClass,
-    ServerUrl, SyncAction,
+    calendar_component_query_request, calendar_list_request, calendar_multiget_request,
+    calendar_props_request, calendar_query_request, calendar_sync_token_request, classify_status,
+    parse_multistatus, plan_sync, sync_collection_request, CalDavRequest, LocalState, MultiStatus,
+    RemoteResource, ResponseClass, ServerUrl, SyncAction,
 };
 pub use caldav_sync::{
-    event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once,
-    sync_once_with_credential as caldav_sync_once_with_credential, CalDavResponse, CalDavTransport,
-    HttpsTransport, SyncReport as CalDavSyncReport,
+    event_content_hash, events_content_hash, journal_sync_hash, parse_http_response,
+    sync_once as caldav_sync_once, sync_once_with_components as caldav_sync_once_with_components,
+    sync_once_with_credential as caldav_sync_once_with_credential, task_sync_hash, CalDavResponse,
+    CalDavTransport, ComponentEntry, ComponentLists, ComponentSyncState, HttpsTransport,
+    SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
     Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,
@@ -194,7 +268,7 @@ pub use graph::{
     GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
     MAX_GRAPH_PENDING_WRITES,
 };
-pub use i18n::LocaleNames;
+pub use i18n::{leap30_str, leap31_str, leap32_str, leap33_str, leap34_str, LocaleNames};
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,
@@ -226,7 +300,10 @@ pub use png::encode_png_argb;
 pub use reminders::{ReminderEngine, ReminderKey, ReminderState, SnoozePreset};
 pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};
 pub use tz::{known_zone_ids, WallResolution, ZoneOffset};
-pub use views::{agenda_view, day_view, month_view, week_view, year_view, ViewKind, YearView};
+pub use views::{
+    agenda_view, day_view, month_view, plan_drag, snap_drag_minutes, week_view, year_view,
+    DragMode, DragPlan, ViewKind, YearView, DRAG_SNAP_MINUTES,
+};
 pub use vtimezone::{
     format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone, VtzOffset,
     VtzTransition, VtzWallResolution,
