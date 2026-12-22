@@ -6048,3 +6048,8 @@ app, the testing still owed before the app can be called done.
       below-absolute-zero error code, and bare .xlsx/.ods
       spelling round-trip in both apps. VM unit tests
       only so far; no GUI function-picker entry.
+## Notes content dedup merge (2026-12-22, chief lane 5b)
+- [ ] GUI Light/Dark/Glass screenshots owed with the future
+      duplicate-review/merge UI (no UI in this bundle).
+- [ ] Real-library proof: large real note corpus scan timing
+      and threshold tuning on real duplicates (fixtures only).

@@ -630,6 +630,11 @@ version (currently 0.2.0, pre-release; packaging prep on
   Excel/LibreOffice recalculation of edge semantics
   (places precedence, prefixable-unit set, mmHg factor)
   unverified, no GUI function-picker entry, VM tests only.
+- Notes content near-duplicate detection + merge (chief lane 5,
+  AI-assisted): new `crabby-notes::dedup` — normalised exact
+  groups, bounded shingle/Jaccard near pairs + clusters via an
+  inverted index, survivor/tag/attachment/reminder merge plan,
+  confirmed apply that trashes merged notes (never deletes).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
