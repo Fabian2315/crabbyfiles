@@ -388,6 +388,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   locale and destructive actions stay disabled. CLI
   `--once`/`--json`, agent verbs and most library denial
   reasons stay English (documented in the crate README).
+### Files: checksum create algorithm choice (2026-12-22)
+- **Creating a checksum manifest now offers every algorithm,
+  not just SHA-256** (AI-assisted, Roshan-directed; chief
+  lane 1), closing the create-UI gap left by the
+  multi-algorithm manifest bundles. Core
+  `checksum::create_manifest` builds and writes any
+  `ChecksumAlg` under its conventional name (`SHA256SUMS`
+  default, `SHA512SUMS`, `SHA384SUMS`, `B2SUMS`, `B2SSUMS`,
+  `SHA224SUMS`, `SHA1SUMS`, `MD5SUMS`, `checksums.sfv`),
+  refusing overwrite, truncated, and empty builds with typed
+  errors; `B2SSUMS`/`checksums.b2s` joined the
+  strongest-first manifest probe list. Explorer's background
+  menu and command palette list each algorithm (weak
+  SHA-1/MD5/CRC-32 labelled weak in menu, palette, and the
+  created status; status lines name the manifest written, 12
+  locales), and agent `files.checksum_create` accepts an
+  optional `algorithm` argument (unknown tags refused, weak
+  labelled in plan/response, undo/redo keep the algorithm; no
+  new catalog verb). Honest limits: VM tests only, no
+  real-download/`b2sum`-producer corpus or live-UI proof yet,
+  and sibling manifests are hashed like any other file.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -83,6 +83,17 @@ app, the testing still owed before the app can be called done.
 - [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
       and a selected `.sfv`/`.md5` sidecar verify from the
       Explorer menu on real Windows/macOS.
+- [ ] Create-algorithm-choice proof (2026-12-22, chief lane 1):
+      background-menu/palette per-algorithm create entries
+      (incl. weak labelling and the taller scrolling menu) and
+      created/exists status lines naming each manifest, in
+      Light/Dark/Glass on real Windows/macOS; cross-check
+      Crabby-created `B2SSUMS`/`checksums.sfv` against external
+      BLAKE2s/SFV tools (no `b2sum` BLAKE2s mode exists).
+      Offline chief1111 tests cover create/verify round-trips
+      for all nine algorithms, refusals, agent undo/redo
+      algorithm preservation, and palette registry coverage on
+      Linux only.
 ## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
 - [ ] Real-Windows proof: desktop.ini written by Crabby
       honored by Explorer (display name/icon/tooltip, folder

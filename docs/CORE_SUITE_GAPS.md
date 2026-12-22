@@ -115,11 +115,29 @@ nothing here claims real-Windows/Mac proof.
   argon2 backend, no new package). Explorer/agent verify gain
   it through the existing named-parse path; weak accounting
   unchanged (none of the three is weak). VM tests only.
-- Still open: create UI still offers SHA-256 only (core can
-  build the others, BLAKE2 create round-trips only under a
-  BLAKE2 manifest name, like GNU `b2sum -c`); no verification
-  against a real-download manifest corpus (Debian/Ubuntu
-  release files, a GNU `b2sum` producer file) yet.
+- Closed (2026-12-22, chief lane 1, same day): create-side
+  algorithm choice. Core `checksum::create_manifest` writes
+  any algorithm under its conventional name
+  (`ChecksumAlg::manifest_name`: `SHA512SUMS`/`SHA384SUMS`/
+  `B2SUMS`/`B2SSUMS`/`SHA224SUMS`/`SHA1SUMS`/`MD5SUMS`/
+  `checksums.sfv`; `B2SSUMS`/`checksums.b2s` joined the
+  strongest-first probe list so a created BLAKE2s manifest is
+  discoverable), refusing overwrite/truncated/empty with
+  typed errors. Explorer background menu + command palette
+  offer every algorithm (SHA-256 default entry unchanged;
+  weak SHA-1/MD5/CRC-32 labelled weak in menu, palette, and
+  created status; status strings now name the manifest
+  written, 12 locales), and agent `files.checksum_create`
+  gains an optional `algorithm` argument (unknown tags
+  refused by name, weak labelled in plan/response, undo/redo
+  preserve the algorithm; no new catalog verb). VM tests
+  only.
+- Still open: no verification against a real-download
+  manifest corpus (Debian/Ubuntu release files, a GNU
+  `b2sum` producer file) yet; sibling manifests of other
+  algorithms are hashed like any other file when creating;
+  background menu grew by eight entries (scrolls when taller
+  than the window) with no live-UI proof yet.
 ## Files/Folder customization (2026-12-22, chief lane 1)
 
 - Closed: `desktop.ini` / `.directory` folder customization

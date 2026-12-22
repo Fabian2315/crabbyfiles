@@ -243,10 +243,11 @@ pub use archive::{
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
-    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
-    parse_manifest_named, verify_manifest, ChecksumAlg, ManifestBuild, ManifestEntry,
-    ManifestError, ManifestOptions, ManifestParse, SkipReason, SkippedEntry, VerifyEntry,
-    VerifyOptions, VerifyReport, VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
+    build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
+    parse_manifest, parse_manifest_named, verify_manifest, ChecksumAlg, ManifestBuild,
+    ManifestCreate, ManifestCreateError, ManifestEntry, ManifestError, ManifestOptions,
+    ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport,
+    VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
     classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
