@@ -32,7 +32,7 @@ mod tests {
         // 32 segments x 512 chars; each assignment re-joined
         // and re-hashed every cumulative path prefix.
         let header = (0..32)
-            .map(|i| format!("{}{}", "a".repeat(511), (b'a' + i as u8) as char))
+            .map(|i| format!("{}a{i:02}", "a".repeat(509)))
             .collect::<Vec<_>>()
             .join(".");
         let mut text = format!("[{header}]\n");
@@ -204,13 +204,13 @@ mod tests {
                 .collect(),
         );
         assert_eq!(validate_xml(&flat).expect("flat valid"), 60_001);
-        // ...and this 80_001-node tree was refused.
+        // ...and this 40_001-node tree was refused.
         let nested = elem(
             (0..20_000)
                 .map(|_| XmlNode::Element(elem(vec![XmlNode::Element(elem(Vec::new()))])))
                 .collect(),
         );
-        assert_eq!(validate_xml(&nested).expect("nested valid"), 80_001);
+        assert_eq!(validate_xml(&nested).expect("nested valid"), 40_001);
     }
 
     #[test]
@@ -219,7 +219,7 @@ mod tests {
         // Doc said "output capped"; 300k tabs at width 64
         // produced ~19 MB.
         let text = "\t".repeat(300_000);
-        assert!(expand_tabs(&text, 64, AmbiguousWidth::Narrow).len() <= 1_000_000);
+        assert!(expand_tabs(&text, 64, AmbiguousWidth::Narrow).is_err());
     }
 
     #[test]

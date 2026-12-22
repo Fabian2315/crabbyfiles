@@ -314,6 +314,12 @@ fn split_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
 /// HSL → RGB. Hue wraps; saturation/lightness are fractions
 /// in `0..=1` (validated by callers).
 pub fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> Rgba {
+    // Forged non-finite / out-of-range inputs sanitise to
+    // the documented domain instead of distorting channels
+    // (proof18).
+    let s = if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+    let l = if l.is_nan() { 0.0 } else { l.clamp(0.0, 1.0) };
+    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
     let h = h_deg.rem_euclid(360.0) / 60.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());

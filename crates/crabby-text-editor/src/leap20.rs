@@ -2254,6 +2254,10 @@ impl DerNode {
         if b.is_empty() || b.len() > 16 {
             return None;
         }
+        // Non-minimal forged INTEGER (proof18).
+        if b.len() > 1 && ((b[0] == 0 && b[1] & 0x80 == 0) || (b[0] == 0xFF && b[1] & 0x80 != 0)) {
+            return None;
+        }
         let mut v: i128 = if b[0] & 0x80 != 0 { -1 } else { 0 };
         for &x in b {
             v = (v << 8) | x as i128;
@@ -2272,6 +2276,9 @@ impl DerNode {
             let (v, n) = read_base128(&b[i..]).ok()?;
             subs.push(v);
             i += n;
+        }
+        if subs.len() > 256 {
+            return None;
         }
         let first = subs[0];
         let (a, b2) = if first < 40 {
@@ -2624,10 +2631,17 @@ fn validate_der_node(node: &DerNode, at: usize) -> Res<()> {
             if b.is_empty() {
                 return Err(bad("der: empty OID"));
             }
+            // Arc cap matches the constructor (proof18: the
+            // decoder accepted arbitrarily many arcs).
+            let mut arcs = 1usize; // first subidentifier = two arcs
             let mut i = 0;
             while i < b.len() {
                 let (_, n) = read_base128(&b[i..]).map_err(|_| bad("der: bad OID arc"))?;
                 i += n;
+                arcs += 1;
+                if arcs > 256 {
+                    return Err(bad("der: OID has too many arcs"));
+                }
             }
         }
         12 => {
@@ -2667,10 +2681,81 @@ pub fn der_decode(data: &[u8]) -> Res<DerNode> {
     reject_at_if(pos != data.len(), pos, "der: trailing bytes")?;
     Ok(node)
 }
+fn der_header_len(tag: u32, content_len: usize) -> usize {
+    let tag_len = if tag < 31 {
+        1
+    } else {
+        // 0x1F plus base-128 tag number.
+        let mut n = 1usize;
+        let mut v = tag;
+        loop {
+            n += 1;
+            v >>= 7;
+            if v == 0 {
+                break;
+            }
+        }
+        n
+    };
+    let len_len = if content_len < 128 {
+        1
+    } else {
+        1 + (usize::BITS as usize - content_len.leading_zeros() as usize).div_ceil(8)
+    };
+    tag_len + len_len
+}
+
+/// (total, content) encoded lengths of `node`, refusing
+/// past the output cap before any content is copied
+/// (proof18: nested content was copied at every level,
+/// then cap-checked).
+fn der_encoded_len(node: &DerNode, depth: usize, nodes: &mut usize) -> Res<(usize, usize)> {
+    reject_if(depth > MAX_DEPTH, "der: nesting too deep to encode")?;
+    *nodes += 1;
+    reject_if(*nodes > MAX_NODES, "der: value too large to encode")?;
+    let content_len = match &node.content {
+        DerContent::Primitive(b) => {
+            reject_if(
+                node.constructed,
+                "der: constructed flag with primitive content",
+            )?;
+            b.len()
+        }
+        DerContent::Constructed(children) => {
+            reject_if(
+                !node.constructed,
+                "der: primitive flag with constructed content",
+            )?;
+            let mut total = 0usize;
+            for child in children {
+                total = total
+                    .checked_add(der_encoded_len(child, depth + 1, nodes)?.0)
+                    .ok_or_else(|| err("der: value too large to encode"))?;
+                reject_if(total > MAX_LEAP20_OUTPUT, "der: value too large to encode")?;
+            }
+            total
+        }
+    };
+    let total = der_header_len(node.tag, content_len)
+        .checked_add(content_len)
+        .ok_or_else(|| err("der: value too large to encode"))?;
+    reject_if(total > MAX_LEAP20_OUTPUT, "der: value too large to encode")?;
+    Ok((total, content_len))
+}
+
 fn der_write(node: &DerNode, out: &mut Vec<u8>, depth: usize, nodes: &mut usize) -> Res<()> {
     reject_if(depth > MAX_DEPTH, "der: nesting too deep to encode")?;
     *nodes += 1;
     if *nodes > MAX_NODES || out.len() > MAX_LEAP20_OUTPUT {
+        return Err(err("der: value too large to encode"));
+    }
+    // Content length first (cap-checked), then write
+    // directly into `out` with no intermediate copy. The
+    // length walk is O(nodes) per level; node/depth caps
+    // bound it, and no bytes are copied by it.
+    let mut len_nodes = 0usize;
+    let (total, content_len) = der_encoded_len(node, depth, &mut len_nodes)?;
+    if out.len().saturating_add(total) > MAX_LEAP20_OUTPUT {
         return Err(err("der: value too large to encode"));
     }
     let class_bits = match node.class {
@@ -2686,36 +2771,25 @@ fn der_write(node: &DerNode, out: &mut Vec<u8>, depth: usize, nodes: &mut usize)
         out.push(class_bits | cons_bit | 0x1F);
         write_base128(node.tag as u64, out);
     }
-    let mut content = Vec::new();
-    match &node.content {
-        DerContent::Primitive(b) => {
-            reject_if(
-                node.constructed,
-                "der: constructed flag with primitive content",
-            )?;
-            content.extend_from_slice(b);
-        }
-        DerContent::Constructed(children) => {
-            reject_if(
-                !node.constructed,
-                "der: primitive flag with constructed content",
-            )?;
-            for child in children {
-                der_write(child, &mut content, depth + 1, nodes)?;
-            }
-        }
-    }
-    if content.len() < 128 {
-        out.push(content.len() as u8);
+    if content_len < 128 {
+        out.push(content_len as u8);
     } else {
-        let bytes = content.len().to_be_bytes();
+        let bytes = content_len.to_be_bytes();
         let first = bytes.iter().position(|&b| b != 0).unwrap();
         out.push(0x80 | (bytes.len() - first) as u8);
         out.extend_from_slice(&bytes[first..]);
     }
-    out.extend_from_slice(&content);
+    match &node.content {
+        DerContent::Primitive(b) => out.extend_from_slice(b),
+        DerContent::Constructed(children) => {
+            for child in children {
+                der_write(child, out, depth + 1, nodes)?;
+            }
+        }
+    }
     Ok(())
 }
+
 /// Encode a node as DER. The node is validated first, so a
 pub fn der_encode(node: &DerNode) -> Res<Vec<u8>> {
     validate_der_tree(node, 0)?;
@@ -2833,9 +2907,14 @@ pub fn pem_render(block: &PemBlock) -> Res<String> {
     reject_if(!valid_pem_label(&block.label), "pem: bad label")?;
     check_len(block.data.len(), MAX_LEAP20_BYTES, "pem data")?;
     let mut out = format!("-----BEGIN {}-----\n", block.label);
+    reject_if(block.headers.len() > 64, "pem: too many headers")?;
     for (k, v) in &block.headers {
+        // Match the parser (proof18: empty/control header
+        // names rendered output the parser rejects).
         reject_if(
-            k.contains([':', '\n', '\r']) || v.contains(['\n', '\r']),
+            k.is_empty()
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || v.chars().any(|c| c.is_control()),
             "pem: bad header",
         )?;
         out.push_str(&format!("{k}: {v}\n"));

@@ -346,7 +346,12 @@ pub fn plan_enter(text: &str, caret: usize, unit: &str) -> Option<TypingPlan> {
     let line = &text[line_start..caret];
     let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
     let indent = &line[..indent_len];
-    let unit: String = unit.chars().take(16).collect();
+    // A forged unit was inserted verbatim (proof18): only a
+    // short run of spaces/tabs is an indent unit.
+    if unit.chars().count() > 16 || !unit.chars().all(|c| c == ' ' || c == '\t') {
+        return None;
+    }
+    let unit: String = unit.to_string();
     let after = char_at(text, caret);
     if after == closing_for(before, Language::Plain) {
         // {|} -> {\n<indent+unit>|\n<indent>}
@@ -412,9 +417,16 @@ pub fn apply_plan(text: &str, plan: &TypingPlan) -> Option<(String, usize, usize
     out.push_str(&text[..start]);
     out.push_str(&plan.insert);
     out.push_str(&text[end..]);
-    let caret = clamp_boundary(&out, plan.caret);
-    let anchor = clamp_boundary(&out, plan.anchor);
-    Some((out, caret, anchor))
+    // Forged caret/anchor were silently clamped into the
+    // new text (proof18); a stale plan refuses whole.
+    if plan.caret > out.len()
+        || plan.anchor > out.len()
+        || !out.is_char_boundary(plan.caret)
+        || !out.is_char_boundary(plan.anchor)
+    {
+        return None;
+    }
+    Some((out, plan.caret, plan.anchor))
 }
 
 #[cfg(test)]

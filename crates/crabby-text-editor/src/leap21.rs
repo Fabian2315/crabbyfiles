@@ -40,6 +40,9 @@ pub const MAX_LEAP21_BYTES: usize = 1024 * 1024;
 pub const MAX_LEAP21_OUTPUT: usize = 4 * 1024 * 1024;
 /// Most documents in one index / clustering / training set.
 pub const MAX_LEAP21_DOCS: usize = 4_096;
+/// Aggregate title+body bytes one index build retains
+/// (proof18: per-document caps alone allowed gigabytes).
+pub const MAX_LEAP21_CORPUS_BYTES: usize = 16 * 1024 * 1024;
 /// Most tokens in one document.
 pub const MAX_LEAP21_TOKENS_PER_DOC: usize = 20_000;
 /// Most tokens across a whole corpus operation.
@@ -265,15 +268,6 @@ fn floor_boundary(text: &str, mut offset: usize) -> usize {
 }
 
 /// Snap `offset` up to a char boundary of `text`.
-fn ceil_boundary(text: &str, mut offset: usize) -> usize {
-    if offset >= text.len() {
-        return text.len();
-    }
-    while offset < text.len() && !text.is_char_boundary(offset) {
-        offset += 1;
-    }
-    offset
-}
 
 /// Deterministic descending sort for scored items: score first
 /// (total float order), then the caller's tie-break key.
@@ -559,7 +553,16 @@ impl SearchIndex {
         let mut docs: Vec<DocMeta> = Vec::with_capacity(documents.len());
         let mut postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         let mut total_tokens = 0usize;
+        let mut corpus_bytes = 0usize;
         for (doc_idx, doc) in documents.iter().enumerate() {
+            corpus_bytes = corpus_bytes
+                .saturating_add(doc.id.len())
+                .saturating_add(doc.title.len())
+                .saturating_add(doc.body.len());
+            reject_if(
+                corpus_bytes > MAX_LEAP21_CORPUS_BYTES,
+                format!("corpus exceeds {MAX_LEAP21_CORPUS_BYTES} bytes"),
+            )?;
             check_label(&doc.id, "document id")?;
             reject_if(
                 !seen_ids.insert(doc.id.as_str()),
@@ -639,6 +642,9 @@ impl SearchIndex {
 
     /// Documents containing `term` (lowercased before lookup).
     pub fn document_frequency(&self, term: &str) -> usize {
+        if term.len() > MAX_LEAP21_BYTES {
+            return 0;
+        }
         let key: String = term.chars().flat_map(|c| c.to_lowercase()).collect();
         self.postings.get(&key).map_or(0, |p| p.len())
     }
@@ -941,7 +947,16 @@ pub fn make_snippet(body: &str, terms: &[String], width: usize) -> Option<String
     let hit = tokens.iter().find(|t| term_set.contains(t.term.as_str()))?;
     let half = width / 2;
     let start = floor_boundary(body, hit.start.saturating_sub(half));
-    let end = ceil_boundary(body, hit.end.saturating_add(half).min(body.len()));
+    // Cap the window at `width` (proof18: a huge matched
+    // token was returned whole).
+    let end = floor_boundary(
+        body,
+        hit.end
+            .saturating_add(half)
+            .min(body.len())
+            .min(start.saturating_add(width)),
+    )
+    .max(start);
     let mut out = String::new();
     if start > 0 {
         out.push('…');
