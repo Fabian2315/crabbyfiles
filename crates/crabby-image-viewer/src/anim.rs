@@ -106,6 +106,12 @@ impl Animation {
 
     /// Info-panel / chip summary, e.g. "WebP \u{b7} 12 frames \u{b7} 1.2 s \u{b7} loops forever".
     pub fn summary(&self) -> String {
+        if self.frames.is_empty() {
+            return format!(
+                "{} \u{b7} 0 frames \u{b7} 0.0 s \u{b7} no frames",
+                self.kind.label()
+            );
+        }
         format!(
             "{} \u{b7} {} frame{} \u{b7} {:.1} s \u{b7} {}",
             self.kind.label(),
@@ -897,6 +903,13 @@ impl Player {
     }
 
     pub fn toggle_play(&mut self) {
+        // A zero-loop/empty animation plays zero times,
+        // whatever forged playing/finished flags say.
+        if self.anim.loop_count == Some(0) || self.anim.frames.is_empty() {
+            self.finished = true;
+            self.playing = false;
+            return;
+        }
         if self.finished {
             self.restart();
         } else {
@@ -924,8 +937,9 @@ impl Player {
             return 0;
         }
         self.playing = false;
-        // Stepping must not resurrect a zero-loop animation.
-        self.finished = self.anim.loop_count == Some(0);
+        // Stepping must not resurrect a finished (or
+        // zero-loop) animation as paused-not-finished.
+        self.finished = self.finished || self.anim.loop_count == Some(0);
         self.carry_ms = 0;
         // i64 math: frame/n as i32 truncates for huge values.
         let cur = self.frame.min(n - 1) as i64;

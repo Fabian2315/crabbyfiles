@@ -46,14 +46,23 @@ impl Locale {
         }
         let mut tokens = base.split(['-', '_']);
         let lang = tokens.next().unwrap_or("").to_ascii_lowercase();
-        if tokens.any(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric())) {
+        let subtags: Vec<&str> = tokens.collect();
+        if subtags
+            .iter()
+            .any(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
             return None;
         }
+        // The language token itself is exact (2-3 letters,
+        // ISO-639-1 or -2): "f"/"fr1" are not locales, and
+        // C/POSIX take no subtags. fra/deu/spa are French/
+        // German/Spanish, not an English fallthrough.
         match lang.as_str() {
-            "en" | "c" | "posix" => Some(Self::En),
-            "fr" => Some(Self::Fr),
-            "de" => Some(Self::De),
-            "es" => Some(Self::Es),
+            "en" | "eng" => Some(Self::En),
+            "c" | "posix" if subtags.is_empty() => Some(Self::En),
+            "fr" | "fra" | "fre" => Some(Self::Fr),
+            "de" | "deu" | "ger" => Some(Self::De),
+            "es" | "spa" => Some(Self::Es),
             _ => None,
         }
     }

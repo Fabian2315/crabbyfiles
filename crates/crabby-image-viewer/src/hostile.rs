@@ -86,6 +86,10 @@ pub struct AuditReport {
     /// JPEG as "0 error(s)".
     pub suppressed: usize,
     pub suppressed_errors: usize,
+    /// Suppressed warnings, likewise: warning_count
+    /// stopped at the findings cap while errors counted
+    /// past it.
+    pub suppressed_warnings: usize,
 }
 
 impl AuditReport {
@@ -95,6 +99,7 @@ impl AuditReport {
             findings: Vec::new(),
             suppressed: 0,
             suppressed_errors: 0,
+            suppressed_warnings: 0,
         }
     }
 
@@ -109,6 +114,9 @@ impl AuditReport {
             self.suppressed += 1;
             if severity == Severity::Error {
                 self.suppressed_errors += 1;
+            }
+            if severity == Severity::Warning {
+                self.suppressed_warnings += 1;
             }
         }
     }
@@ -126,7 +134,13 @@ impl AuditReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty() && self.suppressed == 0
+        // Forged counters must agree: suppressed errors
+        // with suppressed == 0 read as clean while
+        // has_errors said otherwise.
+        self.findings.is_empty()
+            && self.suppressed == 0
+            && self.suppressed_errors == 0
+            && self.suppressed_warnings == 0
     }
 
     pub fn has_errors(&self) -> bool {
@@ -138,7 +152,7 @@ impl AuditReport {
             .iter()
             .filter(|f| f.severity == Severity::Error)
             .count()
-            + self.suppressed_errors
+            .saturating_add(self.suppressed_errors)
     }
 
     pub fn warning_count(&self) -> usize {
@@ -146,6 +160,7 @@ impl AuditReport {
             .iter()
             .filter(|f| f.severity == Severity::Warning)
             .count()
+            .saturating_add(self.suppressed_warnings)
     }
 
     pub fn codes(&self) -> Vec<&'static str> {
@@ -159,25 +174,52 @@ impl AuditReport {
     /// One-line summary for info panels / agent reports. Says
     /// "no structural findings", never "valid": see module docs.
     pub fn summary(&self) -> String {
-        if self.findings.is_empty() && self.suppressed == 0 {
-            format!("{}: no structural findings", self.format)
+        // A forged format string must not inject controls
+        // into the panel/agent summary.
+        let format: String = self
+            .format
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                    )
+            })
+            .take(128)
+            .collect();
+        let format = if format.trim().is_empty() {
+            "Image".to_string()
+        } else {
+            format
+        };
+        if self.is_clean() {
+            format!("{format}: no structural findings")
         } else {
             let stored_errors = self
                 .findings
                 .iter()
                 .filter(|f| f.severity == Severity::Error)
                 .count();
-            let extra = if self.suppressed > 0 {
-                format!(" (+{} suppressed past the findings cap)", self.suppressed)
+            let stored_warnings = self
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Warning)
+                .count();
+            let suppressed = self
+                .suppressed
+                .max(self.suppressed_errors)
+                .max(self.suppressed_warnings);
+            let extra = if suppressed > 0 {
+                format!(" (+{suppressed} suppressed past the findings cap)")
             } else {
                 String::new()
             };
             format!(
-                "{}: {} error(s), {} warning(s), {} info{}",
-                self.format,
+                "{format}: {} error(s), {} warning(s), {} info{}",
                 self.error_count(),
                 self.warning_count(),
-                self.findings.len() - stored_errors - self.warning_count(),
+                self.findings.len() - stored_errors - stored_warnings,
                 extra
             )
         }

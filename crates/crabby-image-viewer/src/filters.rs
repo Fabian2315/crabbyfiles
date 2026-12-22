@@ -127,6 +127,11 @@ pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) ->
         return Image::new(0, 0, Vec::new());
     }
     let sum: f32 = kernel.iter().flatten().sum();
+    if divisor == 0.0 && !sum.is_finite() {
+        // Divisor 0 means the kernel sum, and the sum
+        // itself overflowed: no finite weights exist.
+        return Image::new(0, 0, Vec::new());
+    }
     let div = if divisor != 0.0 && divisor.is_finite() {
         divisor
     } else if sum != 0.0 && sum.is_finite() {
@@ -134,6 +139,14 @@ pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) ->
     } else {
         1.0
     };
+    // Finite kernel/divisor can still overflow in the
+    // quotient or the accumulation (1e38 / 1e-38): refuse
+    // rather than pack an infinite-weight image as a
+    // successful filter.
+    let weight_sum: f32 = kernel.iter().flatten().map(|v| (v / div).abs()).sum();
+    if !weight_sum.is_finite() || !(bias.abs() + 255.0 * weight_sum).is_finite() {
+        return Image::new(0, 0, Vec::new());
+    }
     let mut out = Vec::with_capacity(img.pixels.len());
     for y in 0..img.height {
         for x in 0..img.width {

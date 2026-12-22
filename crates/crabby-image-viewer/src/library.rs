@@ -17,6 +17,17 @@
 //! can draw real thumbnails.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Control or bidi-override characters: curation text
+/// (tags, album names) carrying them is display spoofing,
+/// refused/sanitised everywhere control characters are.
+fn is_forbidden_text_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+fn has_forbidden_text(s: &str) -> bool {
+    s.chars().any(is_forbidden_text_char)
+}
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,11 +68,23 @@ impl PhotoEntry {
     }
 
     pub fn folder(&self) -> String {
-        self.path
+        let name = self
+            .path
             .parent()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Library".to_string())
+            .unwrap_or_else(|| "Library".to_string());
+        // Folder names are filesystem-controlled display
+        // text: no control/bidi injection into panels.
+        let cleaned: String = name
+            .chars()
+            .filter(|c| !is_forbidden_text_char(*c))
+            .collect();
+        if cleaned.trim().is_empty() {
+            "Library".to_string()
+        } else {
+            cleaned
+        }
     }
 
     pub fn megapixels(&self) -> f64 {
@@ -272,7 +295,7 @@ impl PhotoLibrary {
             .map(|t| {
                 t.trim()
                     .chars()
-                    .filter(|c| !c.is_control())
+                    .filter(|c| !is_forbidden_text_char(*c))
                     .take(128)
                     .collect::<String>()
             })
@@ -328,7 +351,7 @@ impl PhotoLibrary {
     /// curation can never serialize into an unloadable sidecar.
     pub fn add_tag(&mut self, id: u64, tag: &str) -> bool {
         let tag = tag.trim();
-        if tag.is_empty() || tag.chars().count() > 128 || tag.chars().any(|c| c.is_control()) {
+        if tag.is_empty() || tag.chars().count() > 128 || has_forbidden_text(tag) {
             return false;
         }
         match self.get_mut(id) {
@@ -403,7 +426,27 @@ impl PhotoLibrary {
         // the form is unambiguous).
         fn esc_path(path: &std::path::Path) -> Option<String> {
             let out = if let Some(text) = path.to_str() {
-                esc(text)
+                // Control/bidi characters escape byte-wise
+                // (\xNN, as the non-UTF8 form does) instead
+                // of riding raw into the sidecar; the loader
+                // reconstructs the exact path bytes.
+                let mut out = String::new();
+                for c in text.chars() {
+                    match c {
+                        '\\' => out.push_str("\\\\"),
+                        '\t' => out.push_str("\\t"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        c if is_forbidden_text_char(c) => {
+                            let mut buf = [0u8; 4];
+                            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                out.push_str(&format!("\\x{b:02x}"));
+                            }
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out
             } else {
                 #[cfg(unix)]
                 {
@@ -472,7 +515,7 @@ impl PhotoLibrary {
             for tag in &p.tags {
                 let tag = tag.trim();
                 if tag.is_empty()
-                    || tag.chars().any(|c| c.is_control())
+                    || has_forbidden_text(tag)
                     || tag.chars().count() > 128
                     || written_tags >= MAX_PHOTO_TAGS
                     || !seen_tags.insert(tag.to_lowercase())
@@ -506,7 +549,7 @@ impl PhotoLibrary {
         for album in self.user_albums.iter().take(MAX_LIBRARY_ALBUMS) {
             let name = album.name.trim();
             if name.is_empty()
-                || name.chars().any(|c| c.is_control())
+                || has_forbidden_text(name)
                 || name.chars().count() > 128
                 || !seen_albums.insert(name.to_lowercase())
             {
@@ -749,7 +792,9 @@ impl PhotoLibrary {
         let mut top: Vec<u64> = self
             .photos
             .iter()
-            .filter(|p| p.rating >= 4)
+            // A forged rating past the 5-star scale is
+            // not a top-rated photo (query agrees).
+            .filter(|p| (4..=5).contains(&p.rating))
             .map(|p| p.id)
             .collect();
         if !top.is_empty() {
@@ -897,7 +942,7 @@ impl PhotoLibrary {
         let name = name.trim();
         let reserved = self.album_name_reserved(name);
         if name.is_empty()
-            || name.chars().any(|c| c.is_control())
+            || has_forbidden_text(name)
             || reserved
             || name.chars().count() > 128
             || self.user_albums.len() >= MAX_LIBRARY_ALBUMS
@@ -971,7 +1016,7 @@ impl PhotoLibrary {
         for p in &self.photos {
             for tag in &p.tags {
                 let tag = tag.trim();
-                if tag.is_empty() || tag.chars().any(|c| c.is_control()) {
+                if tag.is_empty() || has_forbidden_text(tag) {
                     continue;
                 }
                 let key = tag.to_lowercase();
@@ -1153,7 +1198,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 for tag in &fields[4..] {
                     if tag.trim() != tag.as_str()
                         || tag.is_empty()
-                        || tag.chars().any(|c| c.is_control())
+                        || has_forbidden_text(tag)
                         || tag.chars().count() > 128
                         || !seen_tags.insert(tag.to_lowercase())
                     {
@@ -1174,7 +1219,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 let name = &fields[1];
                 if name.trim() != name.as_str()
                     || name.is_empty()
-                    || name.chars().any(|c| c.is_control())
+                    || has_forbidden_text(name)
                     || name.chars().count() > 128
                     || !seen_albums.insert(name.to_lowercase())
                 {

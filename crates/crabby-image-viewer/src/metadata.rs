@@ -57,13 +57,19 @@ fn field_row(value: &str) -> String {
 }
 
 fn keyword_row(keywords: &[String]) -> String {
-    keywords
-        .iter()
-        .take(64)
-        .map(|k| field_row(k))
-        .filter(|k| !k.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
+    // Filter/dedupe before the cap: 64 blank forged
+    // keywords hid the real 65th (and is_empty agreed).
+    let mut seen: Vec<String> = Vec::new();
+    for keyword in keywords {
+        let row = field_row(keyword);
+        if !row.is_empty() && !seen.contains(&row) {
+            seen.push(row);
+        }
+        if seen.len() >= 64 {
+            break;
+        }
+    }
+    seen.join(", ")
 }
 
 impl XmpMetadata {
@@ -106,11 +112,20 @@ impl XmpMetadata {
                 },
             ));
         }
-        for (label, value) in [
-            ("Label", &self.label),
-            ("Created", &self.create_date),
-            ("Rights", &self.rights),
-        ] {
+        if let Some(v) = &self.label {
+            let row = field_row(v);
+            if !row.is_empty() {
+                out.push(("Label".to_string(), row));
+            }
+        }
+        // A forged non-date is not a creation date.
+        if let Some(v) = &self.create_date {
+            let row = field_row(v);
+            if valid_xmp_date(&row) {
+                out.push(("Created".to_string(), row));
+            }
+        }
+        for (label, value) in [("Rights", &self.rights)] {
             if let Some(v) = value {
                 let row = field_row(v);
                 if !row.is_empty() {
@@ -1312,7 +1327,6 @@ impl IptcMetadata {
             ("Credit", &self.credit),
             ("City", &self.city),
             ("Country", &self.country),
-            ("Date created", &self.date_created),
             ("Copyright", &self.copyright),
         ] {
             if let Some(v) = value {
@@ -1320,6 +1334,14 @@ impl IptcMetadata {
                 if !row.is_empty() {
                     out.push((label.to_string(), row));
                 }
+            }
+        }
+        // A forged non-date is not a creation date; the
+        // parser only ever produces real YYYY-MM-DD.
+        if let Some(v) = &self.date_created {
+            let row = field_row(v);
+            if format_iim_date(&row.replace('-', "")).as_deref() == Some(row.as_str()) {
+                out.push(("Date created".to_string(), row));
             }
         }
         out

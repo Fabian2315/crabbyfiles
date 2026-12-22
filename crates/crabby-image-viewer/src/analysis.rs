@@ -306,7 +306,9 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
         };
     }
     let total = img.pixels.len();
-    let stride = (total / MAX_SAMPLES).max(1);
+    // Ceiling division: total/MAX sampled nearly twice
+    // the cap just under 2x it.
+    let stride = total.div_ceil(MAX_SAMPLES).max(1);
     let mut samples = 0u64;
     let mut visible = 0u64;
     let mut sum_rgb = [0f64; 3];
@@ -460,7 +462,7 @@ impl ImageAnalysis {
             "square"
         };
         let megapixels = self.width as f64 * self.height as f64 / 1_000_000.0;
-        if self.transparent_fraction >= 1.0 && self.transparent_fraction.is_finite() {
+        if self.transparent_fraction == 1.0 {
             return format!(
                 "{} {}x{} ({:.1} MP), fully transparent",
                 orientation, self.width, self.height, megapixels
@@ -469,6 +471,9 @@ impl ImageAnalysis {
         let palette = self
             .palette
             .iter()
+            // Forged shares (NaN, 0, past 1) are not
+            // palette entries.
+            .filter(|c| c.share.is_finite() && c.share > 0.0 && c.share <= 1.0)
             .take(3)
             .map(|c| c.hex())
             .collect::<Vec<_>>()
@@ -478,13 +483,13 @@ impl ImageAnalysis {
         } else {
             format!(", palette {palette}")
         };
-        let mean_luma = if self.mean_luma.is_finite() {
-            self.mean_luma
+        let mean_luma = if (0.0..=255.0).contains(&self.mean_luma) {
+            format!("{:.0}", self.mean_luma)
         } else {
-            0.0
+            "unknown".to_string()
         };
         format!(
-            "{} {}x{} ({:.1} MP), {}, mean luma {:.0}, {}{}",
+            "{} {}x{} ({:.1} MP), {}, mean luma {}, {}{}",
             orientation,
             self.width,
             self.height,

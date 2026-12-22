@@ -26,6 +26,21 @@ pub const MAX_LIBRARY_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_EDIT_SIDECAR_BYTES: u64 = 64 * 1024;
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
+/// Path text for error messages: filesystem-controlled
+/// names must not inject control/bidi bytes into logs or
+/// panels through an error string.
+fn display_sanitized(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .take(512)
+        .collect()
+}
+
 fn too_large(what: &str, cap: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -77,7 +92,7 @@ fn open_regular(path: &Path, follow: bool, what: &str) -> io::Result<std::fs::Fi
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{what} {} is not a regular file", path.display()),
+            format!("{what} {} is not a regular file", display_sanitized(path)),
         ));
     }
     Ok(file)
@@ -153,7 +168,16 @@ fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option
     }
     // `file` must be a bare file name: a separator or `..`
     // would escape the config directory entirely.
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file == "."
+        || file == ".."
+        || file.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+    {
         return None;
     }
     Some(PathBuf::from(home).join(".config/crabby").join(file))
@@ -186,7 +210,7 @@ pub fn write_atomic_private(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{what}: refusing to write through symlink {}",
-                    path.display()
+                    display_sanitized(path)
                 ),
             ));
         }
@@ -198,7 +222,7 @@ pub fn write_atomic_private(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{what}: refusing to replace non-regular file {}",
-                    path.display()
+                    display_sanitized(path)
                 ),
             ));
         }

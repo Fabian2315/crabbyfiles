@@ -75,9 +75,15 @@ impl ColorInfo {
         let name = if name.trim().is_empty() {
             "Unnamed ICC profile".to_string()
         } else {
-            name
+            name.trim().to_string()
         };
-        format!("{} ({}) · {}", name, clean(self.source), what)
+        let source = clean(self.source);
+        let source = if source.trim().is_empty() {
+            "unknown source".to_string()
+        } else {
+            source.trim().to_string()
+        };
+        format!("{name} ({source}) · {what}")
     }
 }
 

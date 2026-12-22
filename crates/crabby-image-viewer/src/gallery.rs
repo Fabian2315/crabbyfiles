@@ -31,7 +31,14 @@ pub fn is_image_path(path: &Path) -> bool {
 /// everything else by lowercase char. Ties break on the raw string
 /// so the order is total and stable across filesystems.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    // Compare the full lowercase expansion: İ folds to
+    // i + combining dot, and comparing only the first
+    // folded char made the combining mark the next
+    // compared character instead of the real one.
+    let (mut ai, mut bi) = (
+        a.chars().flat_map(|c| c.to_lowercase()).peekable(),
+        b.chars().flat_map(|c| c.to_lowercase()).peekable(),
+    );
     loop {
         match (ai.peek(), bi.peek()) {
             (None, None) => return a.cmp(b),
@@ -46,11 +53,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                         ord => return ord,
                     }
                 }
-                let ord = ca
-                    .to_lowercase()
-                    .next()
-                    .unwrap_or(ca)
-                    .cmp(&cb.to_lowercase().next().unwrap_or(cb));
+                let ord = ca.cmp(&cb);
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -61,7 +64,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn take_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> (usize, String) {
+fn take_number(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> (usize, String) {
     let mut digits = String::new();
     while let Some(&c) = chars.peek() {
         if !c.is_ascii_digit() {
@@ -210,7 +213,9 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
         }
         return (paths, index, truncated);
     }
-    (Vec::new(), 0, false)
+    // A missing/non-file target is an incomplete scan, not
+    // an empty complete one (same as an unreadable folder).
+    (Vec::new(), 0, true)
 }
 
 /// Ordered gallery with wrap-around navigation.
@@ -221,12 +226,27 @@ pub struct Gallery {
 }
 
 impl Gallery {
-    pub fn new(paths: Vec<PathBuf>, index: usize) -> Self {
-        let index = if paths.is_empty() {
-            0
-        } else {
-            index.min(paths.len() - 1)
-        };
+    pub fn new(mut paths: Vec<PathBuf>, index: usize) -> Self {
+        if paths.is_empty() {
+            return Self { paths, index: 0 };
+        }
+        let index = index.min(paths.len() - 1);
+        // The gallery cap holds however the gallery was
+        // constructed, not only on the scan/agent paths; an
+        // explicitly selected photo past the cap keeps the
+        // last slot, as in scan_gallery_capped.
+        if paths.len() > MAX_GALLERY {
+            if index >= MAX_GALLERY {
+                let selected = paths[index].clone();
+                paths.truncate(MAX_GALLERY - 1);
+                paths.push(selected);
+                return Self {
+                    paths,
+                    index: MAX_GALLERY - 1,
+                };
+            }
+            paths.truncate(MAX_GALLERY);
+        }
         Self { paths, index }
     }
     pub fn len(&self) -> usize {
