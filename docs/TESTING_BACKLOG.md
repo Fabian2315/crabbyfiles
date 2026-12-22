@@ -45,6 +45,18 @@ app, the testing still owed before the app can be called done.
       (replace/merge actions are not journaled yet), and
       merge folder mode/mtime restoration on undo.
 
+## Files name-audit normalization collisions owed (2026-12-22 06:11 EST, chief/0611-lane1b)
+- [ ] Real-host proof: NFC/NFD sibling pair and safe-rename
+      fix-all on a real APFS volume (pair cannot be created
+      there, so verify the audit of a Linux-created tree copied
+      over, plus rename-onto-NFD-twin refusal in the dialog),
+      and on NTFS (pair coexists; audit must still flag it as
+      a portability issue without claiming NTFS merges it).
+      Offline chief0611 tests cover the model on Linux
+      (NFC/NFD, combining order, Hangul jamo, sigma/micro/
+      long-s/Kelvin folds, sharp-s non-merge, suggestion and
+      fix-row avoidance, both-equivalence dedupe).
+
 ## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
 - [ ] Real-host proof: rename detection and unreadable-folder
       partial-scan refusal on Windows/macOS (case-insensitive

@@ -8,6 +8,24 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
+
+- Closed: the filename portability audit compared siblings
+  only under Windows equivalence, so NFC/NFD pairs (one name
+  on APFS/HFS+) audited clean and safe-rename suggestions
+  could collide by normalization alone. `namecheck` now also
+  checks canonical equivalence and reports a distinct
+  `normalization-collision` issue through the existing
+  `files.name_audit` verb and Explorer dialog; suggestions
+  and fix-row destination checks avoid both equivalences.
+  VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table (ligature over-fold documented in `namecheck`);
+  folder-compare's relative-path equivalence key is still
+  Windows-only, so compare/sync does not yet flag a pair
+  differing only by normalization; non-UTF-8 names are still
+  lossy in the tree walk. No real APFS/NTFS proof yet.
+
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 
 - Closed: archive-as-folder rows were rebuilt per navigation

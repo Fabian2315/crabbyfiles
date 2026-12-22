@@ -7,6 +7,33 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: name audit catches normalization collisions (2026-12-22)
+- **NFC/NFD sibling pairs no longer audit clean.** The filename
+  portability audit only compared siblings under Windows
+  equivalence (lowercase + trailing dot/space trim), so NFC
+  `café.txt` beside NFD `cafe` + combining acute — one name on
+  APFS/HFS+, two on Linux/NTFS — reported no issue, and a
+  suggested safe rename could land on a name that only differs
+  by normalization. Core `namecheck` now also compares under
+  canonical equivalence (`unicode_norm::equivalence_key`:
+  decomposed, combining-class ordered, case-folded, format
+  characters removed, trailing dots/spaces kept) and reports a
+  distinct `normalization-collision` issue (tag + label +
+  counts flow through the existing `files.name_audit` agent
+  verb and the Explorer name-audit dialog; no new verb).
+  Hangul syllable/jamo and final-sigma/micro-sign/long-s/Kelvin
+  spellings flag; `ß` vs `ss` correctly does not merge, and a
+  pair colliding under both equivalences is reported once.
+  Suggestions and the dialog's fix-row destination check now
+  avoid both equivalences (`names_collide`).
+- Honest limits: neither key is the real NTFS upcase or APFS
+  fold table; the canonical fold over-merges a few uppercase-
+  expansion ligatures (`ﬁ` vs `fi`, safe direction, same fold
+  as the rename planner); folder-compare's relative-path key is
+  still Windows-only, so a compare/sync pair differing only by
+  normalization is not yet flagged there. VM tests only, no
+  real APFS/NTFS proof.
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing
