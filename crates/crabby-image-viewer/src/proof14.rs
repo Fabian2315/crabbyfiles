@@ -1034,6 +1034,11 @@ mod tests {
         // Guard: the clean stream parses.
         let clean = crate::hostile::seed_iptc_stream();
         assert!(crate::parse_iim(&clean).headline.is_some(), "seed guard");
+        // Guard: container zero padding (TIFF LONG units)
+        // is not a truncated record.
+        let mut padded = clean.clone();
+        padded.extend([0, 0, 0]);
+        assert!(crate::parse_iim(&padded).headline.is_some(), "zero pad");
     }
 
     #[test]

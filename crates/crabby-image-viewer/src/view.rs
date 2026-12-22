@@ -188,7 +188,9 @@ impl ViewTransform {
             MIN_SCALE
         };
         let new = (old * factor).clamp(floor, MAX_SCALE);
-        if (new - old).abs() < f32::EPSILON {
+        // Relative, not absolute: at a tiny fit scale an
+        // absolute epsilon froze every zoom step.
+        if new == old {
             return;
         }
         let c = vp.center();

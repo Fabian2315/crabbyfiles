@@ -75,6 +75,13 @@ impl Filter {
     /// history steps.
     pub fn normalized(self) -> Self {
         match self {
+            // Identity parameters fold to None like
+            // Sharpen amount 0: clamping sigma 0 to 0.3,
+            // block 1 to 2, levels 256 to 32 turned an
+            // identity choice into a destructive filter.
+            Filter::GaussianBlur { sigma } if !sigma.is_nan() && sigma <= 0.0 => Filter::None,
+            Filter::Pixelate { block } if block <= 1 => Filter::None,
+            Filter::Posterize { levels } if levels >= 256 => Filter::None,
             Filter::GaussianBlur { sigma } => Filter::GaussianBlur {
                 sigma: if sigma.is_nan() {
                     1.0
@@ -112,6 +119,9 @@ impl Filter {
         match self {
             Filter::None => true,
             Filter::Sharpen { amount, .. } => amount.is_nan() || *amount <= 0.0,
+            Filter::GaussianBlur { sigma } => !sigma.is_nan() && *sigma <= 0.0,
+            Filter::Pixelate { block } => *block <= 1,
+            Filter::Posterize { levels } => *levels >= 256,
             _ => false,
         }
     }
@@ -277,6 +287,13 @@ pub fn apply_filter(img: &Image, filter: Filter) -> Image {
     if !consistent(img) {
         return Image::new(0, 0, Vec::new());
     }
+    // Identity parameters render the identity, never the
+    // clamped destructive filter.
+    let filter = if filter.is_none() {
+        Filter::None
+    } else {
+        filter
+    };
     match filter {
         Filter::None => Image::new(img.width, img.height, img.pixels.clone()),
         Filter::GaussianBlur { sigma } => gaussian_blur(img, sigma),

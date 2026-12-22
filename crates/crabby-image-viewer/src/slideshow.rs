@@ -154,7 +154,7 @@ impl SlideshowSettings {
                 || line.len() > 1024
                 || line.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 })
                 || seen_preserved.contains(&k.trim().to_ascii_lowercase())
                 || matches!(
@@ -245,7 +245,7 @@ impl SlideshowSettings {
                             c.is_control()
                                 || matches!(
                                     c,
-                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                                 )
                         })
                     {
@@ -294,7 +294,10 @@ fn parse_on_off(v: &str) -> Option<bool> {
 /// else `~/.config/crabby/image-viewer-slideshow.txt`
 /// beside the shared suite settings.
 pub fn default_settings_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_IMAGE_SLIDESHOW_SETTINGS") {
+    // var_os: a non-UTF8 override is a valid Unix path,
+    // not "unset" (env::var fell through to the default
+    // file and loaded/saved the wrong one).
+    if let Some(p) = std::env::var_os("CRABBY_IMAGE_SLIDESHOW_SETTINGS") {
         if !p.is_empty() {
             return Some(std::path::PathBuf::from(p));
         }

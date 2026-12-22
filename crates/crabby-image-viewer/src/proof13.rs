@@ -201,8 +201,24 @@ mod tests {
         // counts claim 1 symbol, none follow
         let jpeg = wrap(vec![jpeg_segment(0xC4, &dht), sof(0), sos(0, 63, 0)]);
         assert!(crate::audit_image(&jpeg).has_errors(), "short DHT clean");
-        // Guard: the minimal valid shape still audits clean.
-        let jpeg = wrap(vec![sof(0), sos(0, 63, 0)]);
+        // Guard: the minimal valid shape still audits clean
+        // (defined quant/Huffman tables included; proof14
+        // audit refuses undefined table references).
+        let mut dqt = vec![0u8];
+        dqt.extend([1u8; 64]);
+        let dht = |class: u8| {
+            let mut d = vec![class, 0, 1];
+            d.extend([0u8; 14]);
+            d.push(0);
+            jpeg_segment(0xC4, &d)
+        };
+        let jpeg = wrap(vec![
+            jpeg_segment(0xDB, &dqt),
+            dht(0x00),
+            dht(0x10),
+            sof(0),
+            sos(0, 63, 0),
+        ]);
         assert!(
             !crate::audit_image(&jpeg).has_errors(),
             "{:?}",

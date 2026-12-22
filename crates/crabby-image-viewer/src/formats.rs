@@ -1051,7 +1051,7 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
         (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             || matches!(
                 c,
-                '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
                     | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
             )
     }) {
@@ -1814,6 +1814,15 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
     let ymin = u16::from_le_bytes([data[6], data[7]]) as u32;
     let xmax = u16::from_le_bytes([data[8], data[9]]) as u32;
     let ymax = u16::from_le_bytes([data[10], data[11]]) as u32;
+    // A non-zero origin is a canvas placement this
+    // viewer does not honour; decoding as if (0,0)
+    // silently repositioned the image (proof13 refused
+    // the same for TGA).
+    if xmin != 0 || ymin != 0 {
+        return Err(format!(
+            "PCX: non-zero origin ({xmin},{ymin}) is not supported"
+        ));
+    }
     let (w, h) = (xmax - xmin + 1, ymax - ymin + 1);
     let n = check_dims(w, h, "PCX")?;
     let bpl = u16::from_le_bytes([data[66], data[67]]) as usize;
@@ -1947,6 +1956,11 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                 row[filled] = byte;
                 filled += 1;
             }
+        }
+        // A 4th plane is intensity: silently dropping a
+        // non-zero one flattens data the file carries.
+        if bpp == 8 && planes == 4 && row[3 * bpl..4 * bpl].iter().any(|&b| b != 0) {
+            return Err("PCX: non-zero fourth (intensity) plane is not supported".into());
         }
         for x in 0..w as usize {
             let px = if bpp == 8 && planes >= 3 {

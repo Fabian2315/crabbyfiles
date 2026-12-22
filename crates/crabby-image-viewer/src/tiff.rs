@@ -1216,9 +1216,20 @@ fn lzw(raw: &[u8], expected: usize, exact: bool) -> Result<Vec<u8>, String> {
                 bits.pos = save;
             }
         }
-        let _ = saw_eoi;
+        // An exact segment must end with EOI and zero
+        // pad bits: a stream that merely produced the
+        // expected bytes was truncated-or-padded data
+        // reported as a clean decode.
+        if !saw_eoi {
+            return Err("TIFF LZW segment has no EOI code".into());
+        }
         if raw.len() * 8 - bits.pos >= 8 {
             return Err("TIFF LZW segment has trailing bytes past its stream".into());
+        }
+        for pos in bits.pos..raw.len() * 8 {
+            if (raw[pos / 8] >> (7 - (pos % 8))) & 1 != 0 {
+                return Err("TIFF LZW segment has non-zero pad bits".into());
+            }
         }
     }
     Ok(out)
