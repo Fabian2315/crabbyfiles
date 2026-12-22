@@ -525,6 +525,38 @@ version (currently 0.2.0, pre-release; packaging prep on
   headless scene. Honest limits: name/path search only (no
   content search inside entries), VM tests only, no
   Light/Dark/Glass or real-hardware proof yet.
+### Browser: extension background-host lifecycle model (2026-12-22)
+- **Extension background contexts now have a hosting
+  lifecycle** (AI-assisted, Roshan-directed; chief lane 2).
+  New `crates/crabby-browser/src/extension_background.rs`
+  sits above the manifest `background` declaration: MV3
+  service-worker / MV2 event-page / MV2 persistent-page
+  state machine with generation-tagged incarnations (stale
+  completions, activity, and crashes refused by name),
+  install/update unconditional wake, `runtime.onStartup`
+  wake only for synchronous listeners (persistent pages
+  always start with the browser), synchronous top-level
+  listener registration as the wake rule over a
+  permission-gated known-event catalog (async registration
+  recorded but named non-waking, MV2 action aliases
+  honoured), bounded queued delivery while starting flushed
+  in order on start completion, 30s idle termination and
+  5-minute MV3 maximum lifetime (activity extends idle only;
+  persistent pages exempt), start-timeout/failed-start/crash
+  exponential backoff (1s doubling, 60s cap) with crash-loop
+  quarantine after 5 failures in 10 minutes (lifted by
+  update or explicit reset), enable/disable/uninstall/
+  update/browser-shutdown transitions, named skip reasons
+  for every non-wake, a shell-timer deadline query, and
+  bounded length-prefixed persistence that re-validates on
+  load (running contexts restore stopped; listeners,
+  generations, queue, backoff, and quarantine survive).
+- Honest limits: lifecycle/planning model only -- no
+  extension script executes until a runtime hosts the
+  planned incarnations; backoff/quarantine numbers and caps
+  are labelled subset policy, not Chrome guarantees; no
+  `chrome.*` API surface, options/popup/action UI, or
+  real-Windows proof claimed.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

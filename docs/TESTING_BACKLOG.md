@@ -5980,3 +5980,23 @@ app, the testing still owed before the app can be called done.
       Windows/macOS/Linux, shell frame-tree reporting wired
       to the planner, and Roshan's real-Windows Browser TLS
       ROOT-store retest (not claimed by this bundle).
+## Browser extension background-host lifecycle (2026-12-22, chief/1241-lane2b)
+      --offline -j2 --lib extension_background` -- 11 passed,
+      0 failed (install wake + queued flush + async-listener
+      non-wake + permission/unknown-event skips, idle/activity/
+      max-lifetime/start-timeout backoff, persistent-page
+      startup/idle-exemption/enable-disable, crash backoff +
+      quarantine + reset, stale-generation refusal + clock
+      regression, dispatch skip naming in ID order + MV2 action
+      alias, update clearing listeners/quarantine, registration
+      + listener validation warnings, queue cap + failed-start
+      queue drop, persistence round-trip + tamper/truncation/
+      mutation refusal, 2,000-step seeded invariant sweep with
+      per-step state round-trip); `rustfmt` clean on the new
+      module, no new warnings in touched files.
+      826 passed, 0 failed (815 base + 11 new).
+      extension management UI (no UI in this bundle).
+- [ ] Real-host proof still owed: extension runtime executing
+      background scripts under sandbox on Windows/macOS/Linux,
+      and Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed by this bundle).

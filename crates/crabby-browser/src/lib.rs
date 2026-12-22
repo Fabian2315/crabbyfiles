@@ -160,6 +160,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_background;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -272,6 +273,19 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extension_background::{
+    event_permission as background_event_permission, BackgroundDelivery, BackgroundHost,
+    BackgroundKind, BackgroundListener, BackgroundSnapshot, HostState as BackgroundHostState,
+    SkipReason as BackgroundSkipReason, StopNotice as BackgroundStopNotice,
+    StopReason as BackgroundStopReason, WakeOutcome as BackgroundWakeOutcome, WakeReason,
+    BACKOFF_BASE_MS as BACKGROUND_BACKOFF_BASE_MS, BACKOFF_CAP_MS as BACKGROUND_BACKOFF_CAP_MS,
+    FAILURE_WINDOW_MS as BACKGROUND_FAILURE_WINDOW_MS,
+    IDLE_TIMEOUT_MS as BACKGROUND_IDLE_TIMEOUT_MS,
+    MAX_BACKGROUND_EXTENSIONS, MAX_BACKGROUND_STATE_BYTES, MAX_LIFETIME_MS as BACKGROUND_MAX_LIFETIME_MS,
+    MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
+    QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
+    START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,

@@ -477,6 +477,19 @@ Real today:
   lifecycle records. Plans and tracks only: no script
   executes until an extension runtime hosts it (see
   GAPS.md).
+- **Extension background-host lifecycle**
+  (`src/extension_background.rs`): when an installed
+  extension's background context (MV3 service worker, MV2
+  event page, MV2 persistent page) starts, wakes, idles out,
+  crashes, backs off, and restarts -- generation-tagged
+  incarnations with stale-completion refusal, install/update
+  unconditional wake, synchronous-listener wake rule over a
+  permission-gated event catalog (async registration named
+  non-waking), bounded queued delivery while starting, 30s
+  idle / 5-minute MV3 max-lifetime termination, crash
+  backoff + quarantine, named skip reasons, and bounded
+  persistence re-validated on load. Lifecycle model only: no
+  extension script executes yet (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -666,6 +679,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   offer decisions, check scheduling/backoff, persistence.
 - `src/content_script_injection.rs` -- content-script
   injection planner + dynamic registration model.
+- `src/extension_background.rs` -- background-host lifecycle:
+  service-worker/event-page/persistent-page wake, idle,
+  crash backoff/quarantine, persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.

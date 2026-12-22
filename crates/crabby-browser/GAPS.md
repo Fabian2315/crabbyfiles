@@ -316,6 +316,27 @@ what is real today; this file is the owed list.
   -- executing planned injections in a real isolated-world
   runtime, background service-worker
   hosting, the `chrome.*`/`browser.*` API surface,
+  load. The background-host lifecycle model landed on top of
+  the manifest `background` declaration (2026-12-22,
+  `src/extension_background.rs`): MV3 service-worker / MV2
+  event-page / MV2 persistent-page state machine with
+  generation-tagged incarnations (stale completions refused),
+  install/update unconditional wake, `runtime.onStartup`
+  wake only for synchronous listeners (persistent pages
+  always start), synchronous-top-level listener registration
+  as the wake rule over a permission-gated known-event
+  catalog (async registration named non-waking), bounded
+  queued delivery while starting, 30s idle termination and
+  5-minute MV3 max lifetime (activity extends idle only,
+  persistent pages exempt), start-timeout/failed-start/crash
+  exponential backoff with crash-loop quarantine lifted by
+  update or reset, enable/disable/uninstall/update/shutdown
+  transitions with named skip reasons, and bounded
+  persistence re-validated on load (running contexts restore
+  stopped). Still owed: everything that makes an extension
+  run -- content-script injection, executing the planned
+  background incarnations in a real runtime, the
+  `chrome.*`/`browser.*` API surface,
   options/popup/action UI, update checks, per-extension
   storage isolation, an install/consent UI driving the
   registry, wiring registry decisions into the live fetch
