@@ -25,7 +25,11 @@
 /// escapes or bidi overrides into the report (proof round
 /// 6; `validate_report` already did this for its own note).
 fn note_safe(text: &str) -> String {
+    // Bounded examined input (proof16 supplement): a
+    // flood of control chars was fully scanned and the
+    // visible tail still echoed.
     text.chars()
+        .take(4096)
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect()
@@ -52,7 +56,7 @@ pub const MAX_JSON_KEYS_PER_OBJECT: usize = 8192;
 /// per-entry skipped notes) before the profile cap.
 pub const MAX_JSON_NODES: usize = 262_144;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportedProfile {
     pub name: String,
     /// Program + arguments (command line already split).
@@ -62,13 +66,36 @@ pub struct ImportedProfile {
     pub source: &'static str,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub profiles: Vec<ImportedProfile>,
     /// Entries seen but not importable, with the reason.
     pub skipped: Vec<String>,
     /// Name of the source's default profile, when declared.
     pub default_profile: Option<String>,
+}
+
+/// Debug carries counts/presence only: argv is
+/// secret-bearing (`bash -c "export K=…"`) and cwd/skipped
+/// notes carry paths and hostile names (proof16 supp.).
+impl std::fmt::Debug for ImportedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedProfile")
+            .field("source", &self.source)
+            .field("command_tokens", &self.command.len())
+            .field("cwd", &self.cwd.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportReport")
+            .field("profiles", &self.profiles.len())
+            .field("skipped", &self.skipped.len())
+            .field("default_profile", &self.default_profile.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Split a command line the way Windows does (double quotes group,
@@ -653,20 +680,45 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
         .get("defaultProfile")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    // profiles may be an object with list, or (old schema) an array.
-    let list: Vec<Json> = match profiles {
+    // profiles may be an object with list, or (old schema)
+    // an array. Iterate by reference, bounded: cloning the
+    // whole list and minting a note per entry scaled with
+    // a hostile file, not the profile cap.
+    let empty: &[Json] = &[];
+    let list: &[Json] = match profiles {
         Some(p) => match p.get("list").and_then(|l| l.as_arr()) {
-            Some(arr) => arr.to_vec(),
-            None => p.as_arr().map(|a| a.to_vec()).unwrap_or_default(),
+            Some(arr) => arr,
+            None => p.as_arr().unwrap_or(empty),
         },
-        None => Vec::new(),
+        None => empty,
     };
-    for entry in &list {
+    if list.len() > MAX_PROFILES * 4 {
+        report
+            .skipped
+            .push("profile list far over the import cap; excess profiles not examined".to_string());
+    }
+    let mut seen_names: Vec<String> = Vec::new();
+    for entry in list.iter().take(MAX_PROFILES * 4) {
+        // Present-but-wrong-type fields refuse the entry:
+        // `"hidden": "true"` imported a hidden profile and
+        // `"commandline": 42` inherited a default command
+        // the entry never declared (proof16 supplement).
+        let wrong_type = ["name", "commandline", "startingDirectory", "guid"]
+            .iter()
+            .any(|k| entry.get(k).is_some_and(|v| v.as_str().is_none()))
+            || entry.get("hidden").is_some_and(|v| v.as_bool().is_none());
         let name = entry
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("(unnamed)")
             .to_string();
+        if wrong_type {
+            report.skipped.push(format!(
+                "{}: field has the wrong type; refusing entry",
+                note_safe(&name)
+            ));
+            continue;
+        }
         if entry.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
             report
                 .skipped
@@ -700,15 +752,43 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| default_cwd.clone());
+        // Duplicate names disambiguated here, where GUID
+        // identity is known: validate_report alone cannot
+        // tell which duplicate a default meant and drops
+        // ambiguous defaults (proof16 supplement).
+        let mut final_name = name.trim().to_string();
+        if seen_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&final_name))
+        {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{} ({n})", final_name);
+                if !seen_names
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&candidate))
+                {
+                    final_name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+            report.skipped.push(format!(
+                "{}: duplicate profile name; renamed to {}",
+                note_safe(&name),
+                note_safe(&final_name)
+            ));
+        }
+        seen_names.push(final_name.clone());
         if let (Some(guid), Some(entry_guid)) =
             (&default_guid, entry.get("guid").and_then(|v| v.as_str()))
         {
             if guid.eq_ignore_ascii_case(entry_guid) {
-                report.default_profile = Some(name.clone());
+                report.default_profile = Some(final_name.clone());
             }
         }
         report.profiles.push(ImportedProfile {
-            name,
+            name: final_name,
             command,
             cwd,
             source: "windows-terminal",
@@ -742,6 +822,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut seen_args = false;
     let mut seen_cwd = false;
     let mut duplicate = false;
+    let mut invalid = false;
     let mut lines = toml.lines().peekable();
     while let Some(raw) = lines.next() {
         // Join a multi-line array value (`args = [` ... `]`).
@@ -796,15 +877,40 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 continue;
             }
             *seen = true;
+            // Present-but-invalid fields refuse the whole
+            // import: dropping args/cwd imported a different
+            // command than written (proof16 supplement).
             match slot {
-                "program" => program = toml_string(value),
+                "program" => {
+                    program = toml_string(value);
+                    if program.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell program is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
+                }
                 "args" => match toml_string_array(value) {
                     Some(parsed) => args = parsed,
-                    None => report
-                        .skipped
-                        .push("alacritty: shell args is not a string array".to_string()),
+                    None => {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell args is not a string array; refusing to import"
+                                .to_string(),
+                        );
+                    }
                 },
-                _ => cwd = toml_string(value),
+                _ => {
+                    cwd = toml_string(value);
+                    if cwd.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: working_directory is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
+                }
             }
             continue;
         }
@@ -823,10 +929,24 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 seen_args = true;
                 if let Some(p) = inline_value(value, "program") {
                     program = toml_string(&p);
+                    if program.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell program is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
                 }
                 if let Some(a) = inline_value(value, "args") {
-                    if let Some(parsed) = toml_string_array(&a) {
-                        args = parsed;
+                    match toml_string_array(&a) {
+                        Some(parsed) => args = parsed,
+                        None => {
+                            invalid = true;
+                            report.skipped.push(
+                                "alacritty: shell args is not a string array; refusing to import"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
@@ -834,7 +954,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         }
     }
     match program {
-        Some(p) => {
+        Some(p) if !invalid => {
             let mut command = vec![p];
             command.extend(args);
             report.profiles.push(ImportedProfile {
@@ -844,10 +964,10 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 source: "alacritty",
             });
         }
-        None if !duplicate => report
+        None if !duplicate && !invalid => report
             .skipped
             .push("alacritty: no [shell] program configured (login shell)".to_string()),
-        None => {}
+        _ => {}
     }
     validate_report(report)
 }
@@ -1055,6 +1175,7 @@ pub fn import_kitty(conf: &str) -> ImportReport {
     let mut seen_shell = false;
     let mut duplicate_shell = false;
     let mut include_notes = 0usize;
+    let mut env_notes = 0usize;
     for raw in conf.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1080,6 +1201,20 @@ pub fn import_kitty(conf: &str) -> ImportReport {
             } else {
                 seen_shell = true;
                 shell = Some(value.trim().to_string());
+            }
+        } else if key == "env" {
+            // Reported as skipped detail, bounded like
+            // include notes; the value (possibly a secret)
+            // is never echoed (proof16 supplement).
+            env_notes += 1;
+            if env_notes <= 32 {
+                report
+                    .skipped
+                    .push("kitty: env line not imported".to_string());
+            } else if env_notes == 33 {
+                report
+                    .skipped
+                    .push("kitty: further env lines omitted".to_string());
             }
         } else if key == "include" {
             // Bound notes during the scan, not after a
@@ -1163,15 +1298,30 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
                     .push(format!("{}: profile disabled/removed", note_safe(name)));
                 continue;
             }
+            // Present-but-wrong-type cwd/path refuse the
+            // entry instead of silently dropping the field
+            // or skipping a non-string candidate (proof16
+            // supplement).
+            if entry.get("cwd").is_some_and(|v| v.as_str().is_none()) {
+                report.skipped.push(format!(
+                    "{}: cwd is not a string; refusing entry",
+                    note_safe(name)
+                ));
+                continue;
+            }
             let path = match entry.get("path") {
                 Some(Json::Str(p)) => Some(p.clone()),
                 // First *usable* candidate: an empty first entry
-                // must not block a later real path.
-                Some(Json::Arr(candidates)) => candidates.iter().find_map(|c| {
-                    c.as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string())
-                }),
+                // must not block a later real path. A
+                // non-string candidate is a malformed entry,
+                // not a candidate to skip.
+                Some(Json::Arr(candidates)) if candidates.iter().all(|c| c.as_str().is_some()) => {
+                    candidates.iter().find_map(|c| {
+                        c.as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string())
+                    })
+                }
                 _ => None,
             };
             let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
@@ -1240,6 +1390,13 @@ pub enum ProfileFormat {
 /// recognisable is present — callers must say so rather than
 /// guessing (the CLI used to treat every unknown file as kitty).
 pub fn detect_format(path_hint: &str, content: &str) -> Option<ProfileFormat> {
+    // Content past the import cap is not scanned for keys;
+    // the path hint alone decides (proof16 supplement).
+    let content = if content.len() > MAX_IMPORT_BYTES {
+        ""
+    } else {
+        content
+    };
     let lower = path_hint.to_ascii_lowercase();
     let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     if name.contains("alacritty") || lower.ends_with(".toml") {
@@ -1330,6 +1487,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     }
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
+    let mut kept_original_names: Vec<String> = Vec::new();
     // Bound total work: a forged report with a million
     // invalid profiles must not produce a million skipped
     // notes. Past a generous multiple of the profile cap,
@@ -1348,29 +1506,40 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             break;
         }
         p.name = p.name.trim().to_string();
-        p.command.retain(|t| !t.trim().is_empty());
+        // Empty/whitespace arguments are meaningful argv
+        // (`bash -c ""`); dropping them rewrites the
+        // command. Only an empty program token refuses
+        // (checked below, proof16 supplement).
         if let Some(cwd) = &p.cwd {
             if cwd.trim().is_empty() {
                 p.cwd = None;
             }
         }
-        let has_control = p
-            .name
-            .chars()
-            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
-            || p.command.iter().any(|t| {
-                t.chars()
-                    .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
-            })
-            || p.cwd.as_deref().is_some_and(|c| {
-                c.chars()
-                    .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
-            });
-        let over_cap = p.name.chars().count() > MAX_NAME_CHARS
+        // Caps before content scans: a forged mega-field
+        // was fully walked for controls before its length
+        // was checked (proof16 supplement).
+        let over_cap = p.name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
             || p.cwd.as_deref().is_some_and(|c| c.len() > MAX_FIELD_BYTES);
-        if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
+        let has_control = !over_cap
+            && (p
+                .name
+                .chars()
+                .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+                || p.command.iter().any(|t| {
+                    t.chars()
+                        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+                })
+                || p.cwd.as_deref().is_some_and(|c| {
+                    c.chars()
+                        .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+                }));
+        if p.name.is_empty()
+            || p.command.first().is_none_or(|t| t.trim().is_empty())
+            || has_control
+            || over_cap
+        {
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
                 // The skipped note is printed to a terminal;
@@ -1383,6 +1552,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             ));
             continue;
         }
+        let base_name = p.name.clone();
         if seen.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
             let base = p.name.clone();
             let mut n = 2;
@@ -1406,6 +1576,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 .push(format!("{base}: duplicate name renamed to {}", p.name));
         }
         seen.push(p.name.clone());
+        kept_original_names.push(base_name);
         kept.push(p);
     }
     report.profiles = kept;
@@ -1422,6 +1593,18 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     // report may claim (proof round 9).
     report.default_profile = report.default_profile.and_then(|d| {
         let d = d.trim().to_string();
+        // A default naming a duplicated original name is
+        // ambiguous: renaming makes the name point at the
+        // first profile whichever one the source meant.
+        // Fail closed (proof16 supplement).
+        if kept_original_names
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(&d))
+            .count()
+            > 1
+        {
+            return None;
+        }
         // Duplicate renaming is case-insensitive, so the
         // default match is too, canonicalised to the kept
         // profile's spelling instead of silently dropped
@@ -1441,8 +1624,12 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
 pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
     let mut merged = ImportReport::default();
     for r in reports {
-        merged.profiles.extend(r.profiles);
-        merged.skipped.extend(r.skipped);
+        // Bound while merging, not after extending whole
+        // forged reports (proof16 supplement).
+        let room = (MAX_PROFILES * 4).saturating_sub(merged.profiles.len());
+        merged.profiles.extend(r.profiles.into_iter().take(room));
+        let room = 256usize.saturating_sub(merged.skipped.len());
+        merged.skipped.extend(r.skipped.into_iter().take(room));
         if merged.default_profile.is_none() {
             merged.default_profile = r.default_profile;
         }

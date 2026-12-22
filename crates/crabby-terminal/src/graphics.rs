@@ -581,7 +581,7 @@ pub enum KittyDelete {
     Other(char),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KittyCommand {
     pub action: KittyAction,
     pub format: KittyFormat,
@@ -617,6 +617,25 @@ pub struct KittyCommand {
     pub payload_b64: String,
     /// Unknown control keys, preserved for diagnostics (capped).
     pub unknown_keys: Vec<char>,
+}
+
+// Debug carries geometry/counts only: payload text never
+// reaches logs (proof16 supplement).
+impl std::fmt::Debug for KittyCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KittyCommand")
+            .field("action", &self.action)
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("image_id", &self.image_id)
+            .field("placement_id", &self.placement_id)
+            .field("quiet", &self.quiet)
+            .field("payload_decoded_len", &self.payload_decoded_len)
+            .field("payload_b64_len", &self.payload_b64.len())
+            .field("unknown_keys", &self.unknown_keys.len())
+            .finish()
+    }
 }
 
 impl KittyCommand {
@@ -1013,6 +1032,12 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
 /// error code (`EINVAL:…`, `ENOSPC:…`, `ENOENT:…`). Honours
 /// the `q=` quiet level: `None` means send nothing.
 pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) -> Option<Vec<u8>> {
+    // Forged quiet past the parser's domain refuses
+    // (proof 16 supplement: it fell through to
+    // "reply always", fail-open).
+    if cmd.quiet > 2 {
+        return None;
+    }
     match (cmd.quiet, &result) {
         (2, _) => return None,
         (1, Ok(())) => return None,

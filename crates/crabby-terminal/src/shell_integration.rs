@@ -92,7 +92,7 @@ pub enum BlockState {
     Finished,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandBlock {
     /// Absolute line of the prompt (OSC 133;A).
     pub prompt_line: usize,
@@ -164,7 +164,7 @@ impl CommandBlock {
 }
 
 /// Parsed OSC 133/633 payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShellMark {
     pub kind: MarkKind,
     pub exit_code: Option<i32>,
@@ -175,6 +175,42 @@ pub struct ShellMark {
     pub command: Option<String>,
     /// Cwd from `P;Cwd=…`, validated like other cwd reports.
     pub cwd: Option<String>,
+}
+
+// Debug carries line numbers / presence / lengths only:
+// command text and cwd never reach logs (proof16
+// supplement).
+impl std::fmt::Debug for CommandBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandBlock")
+            .field("prompt_line", &self.prompt_line)
+            .field("prompt_trimmed", &self.prompt_trimmed)
+            .field("command_line", &self.command_line)
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().take(4097).count()),
+            )
+            .field("output_line", &self.output_line)
+            .field("end_line", &self.end_line)
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ShellMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellMark")
+            .field("kind", &self.kind)
+            .field("exit_code", &self.exit_code)
+            .field("prompt_kind", &self.prompt_kind)
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().take(4097).count()),
+            )
+            .field("has_cwd", &self.cwd.is_some())
+            .finish()
+    }
 }
 
 impl ShellMark {

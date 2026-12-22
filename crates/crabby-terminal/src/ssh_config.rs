@@ -592,6 +592,11 @@ fn split_bind_port(text: &str) -> Option<(String, u16)> {
 /// Parse one forward value. `None` on malformed input; the
 /// resolver records a warning rather than guessing.
 pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
+    // Over-cap values refuse before splitting whole
+    // (proof16 supplement).
+    if value.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+        return None;
+    }
     let parts: Vec<&str> = value.split_whitespace().collect();
     match kind {
         ForwardKind::Dynamic => {
@@ -725,6 +730,17 @@ fn match_criteria(
     ctx: &ResolveContext,
     warnings: &mut Vec<String>,
 ) -> bool {
+    // Forged criteria past the parser cap refuse whole
+    // instead of minting a warning per token (proof16
+    // supplement).
+    if criteria.len() > MAX_PATTERNS {
+        if warnings.len() < 32 {
+            warnings.push(format!(
+                "Match block has more than {MAX_PATTERNS} criteria; block treated as non-matching"
+            ));
+        }
+        return false;
+    }
     let mut i = 0;
     let mut any = false;
     while i < criteria.len() {
@@ -765,7 +781,14 @@ fn match_criteria(
                     "user" => effective_user,
                     _ => ctx.local_user.as_str(),
                 };
-                let list: Vec<String> = patterns.split(',').map(str::to_string).collect();
+                if patterns.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+                    return false;
+                }
+                let list: Vec<String> = patterns
+                    .split(',')
+                    .take(MAX_PATTERNS + 1)
+                    .map(str::to_string)
+                    .collect();
                 Some(host_patterns_match(&list, subject))
             }
             "exec" => {

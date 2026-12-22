@@ -309,9 +309,12 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
     if matches.is_empty() {
         return None;
     }
-    // A forged/stale `current` past the end wraps from the
-    // clamped position instead of overflowing (proof 9).
-    let current = current.map(|i| i.min(matches.len() - 1));
+    // A forged/stale `current` past the end refuses
+    // instead of clamping into wrong navigation
+    // (proof16 supplement; supersedes proof9 clamp).
+    if current.is_some_and(|i| i >= matches.len()) {
+        return None;
+    }
     Some(match (current, forward) {
         (None, true) => 0,
         (None, false) => matches.len() - 1,
@@ -349,14 +352,18 @@ pub struct HighlightSpan {
 /// paint nothing and are dropped. Output is sorted by
 /// (line, start) so the painter can walk it once.
 pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<HighlightSpan> {
+    // Forged matches: examined count, column and length
+    // capped to the searched-line domain so no unbounded
+    // paint range is minted (proof16 supplement).
     let mut spans: Vec<HighlightSpan> = matches
         .iter()
+        .take(MAX_PLAIN_MATCHES)
         .enumerate()
-        .filter(|(_, m)| m.len > 0)
+        .filter(|(_, m)| m.len > 0 && m.col <= MAX_LINE_CHARS)
         .map(|(i, m)| HighlightSpan {
             line: m.line,
             start: m.col,
-            end: m.col.saturating_add(m.len),
+            end: m.col.saturating_add(m.len.min(MAX_LINE_CHARS)),
             current: current == Some(i),
         })
         .collect();
@@ -378,12 +385,27 @@ pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<H
 /// needs, via binary search over [`highlight_spans`] output
 /// (which is sorted by line).
 pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
-    let lo = spans.partition_point(|s| s.line < line);
-    let hi = spans.partition_point(|s| s.line <= line);
-    if lo >= hi {
-        &[]
+    // Sorted input (highlight_spans output) takes the
+    // binary-search path; unsorted forged input must not
+    // silently return the wrong rows, so fall back to the
+    // first contiguous run for the line (proof16
+    // supplement).
+    if spans.windows(2).all(|w| w[0].line <= w[1].line) {
+        let lo = spans.partition_point(|s| s.line < line);
+        let hi = spans.partition_point(|s| s.line <= line);
+        if lo >= hi {
+            &[]
+        } else {
+            &spans[lo..hi]
+        }
     } else {
-        &spans[lo..hi]
+        match spans.iter().position(|s| s.line == line) {
+            Some(start) => {
+                let end = start + spans[start..].iter().take_while(|s| s.line == line).count();
+                &spans[start..end]
+            }
+            None => &[],
+        }
     }
 }
 

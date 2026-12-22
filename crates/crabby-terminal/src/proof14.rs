@@ -1083,7 +1083,10 @@ mod tests {
             sanitize_tab_title(&format!("{hidden}bash"), "fallback"),
             "fallback"
         );
-        assert_eq!(sanitize_command(&format!("{hidden}x")), "");
+        // Proof16 supplement: secret-marker commands redact
+        // wholesale; the hidden-char prefix no longer
+        // launders the marker past the check.
+        assert_eq!(sanitize_command(&format!("{hidden}x")), "<redacted>");
         assert!(
             sanitize_command(&format!("{} y", "x".repeat(80)))
                 .chars()

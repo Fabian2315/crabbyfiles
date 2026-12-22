@@ -110,13 +110,28 @@ impl MacroPlan {
             Some(chord) => format!(" on {}", chord.label()),
             None => String::new(),
         };
+        // Forged plans: name sanitised/bounded, totals
+        // recomputed from capped steps instead of echoing
+        // forged counters (proof16 supplement).
+        let name = crate::host_osc::sanitize_host_text(&self.name, MAX_NAME_CHARS);
+        let mut text_bytes = 0usize;
+        let mut delay_ms = 0u64;
+        for step in self.steps.iter().take(MAX_STEPS) {
+            match step {
+                MacroStep::Text(text) => {
+                    text_bytes = text_bytes.saturating_add(text.len().min(MAX_TEXT_BYTES));
+                }
+                MacroStep::DelayMs(ms) => delay_ms = delay_ms.saturating_add(*ms),
+                _ => {}
+            }
+        }
         format!(
             "macro '{}'{}: {} step(s), {} text byte(s), {} ms delay{}",
-            self.name,
+            name,
             trigger,
-            self.steps.len(),
-            self.total_text_bytes,
-            self.total_delay_ms,
+            self.steps.len().min(MAX_STEPS),
+            text_bytes.min(MAX_TEXT_BYTES),
+            delay_ms.min(MAX_TOTAL_DELAY_MS),
             if self.submits_command {
                 ", submits a command"
             } else {

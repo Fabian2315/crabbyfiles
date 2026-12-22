@@ -234,12 +234,64 @@ pub fn contains_secret_marker(command: &str) -> bool {
     if end < command.len() {
         return true;
     }
-    let hay = command.as_bytes();
-    SECRET_MARKERS.iter().any(|marker| {
+    // Normalise before scanning (proof 16 supplement):
+    // a hidden-format/control character inside the
+    // marker (`pass\u{200b}word=`) evaded the raw scan,
+    // then display sanitising removed it and showed the
+    // secret cleaned.
+    let normalised: String = command
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .collect();
+    let hay = normalised.as_bytes();
+    if SECRET_MARKERS.iter().any(|marker| {
         let needle = marker.as_bytes();
         hay.windows(needle.len())
             .any(|w| w.eq_ignore_ascii_case(needle))
-    })
+    }) {
+        return true;
+    }
+    credential_shape(&normalised)
+}
+
+/// Credential shapes carrying no marker word: URL
+/// userinfo with a password, `sshpass -p…`, and
+/// `-u user:pass` / `--user=user:pass` (proof 16
+/// supplement). Deliberately narrow: a bare `-u admin`
+/// or `ssh -p 22` is not a credential.
+fn credential_shape(command: &str) -> bool {
+    if let Some((_, rest)) = command.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return true;
+            }
+        }
+    }
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if *token == "sshpass"
+            && tokens[i + 1..]
+                .iter()
+                .any(|t| *t == "-p" || (t.starts_with("-p") && t.len() > 2))
+        {
+            return true;
+        }
+        if *token == "-u" || *token == "--user" {
+            if tokens.get(i + 1).is_some_and(|t| t.contains(':')) {
+                return true;
+            }
+        }
+        if let Some(value) = token
+            .strip_prefix("--user=")
+            .or_else(|| token.strip_prefix("-u").filter(|v| !v.is_empty()))
+        {
+            if value.contains(':') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Wrappers skipped to find the real program (`sudo make`
@@ -347,10 +399,22 @@ pub(crate) fn extract_program(command: &str) -> Option<String> {
         if truncated && i + 1 == tokens.len() && !prefix.ends_with(char::is_whitespace) {
             return None;
         }
-        let token = tokens[i].trim_matches(|c| c == '"' || c == '\'');
+        let raw_token = tokens[i];
+        let token = raw_token.trim_matches(|c| c == '"' || c == '\'');
         i += 1;
         if token.is_empty() {
             continue;
+        }
+        // An assignment whose quoted value does not close
+        // within the token (`FOO="a b" prog`) must not
+        // invent a program from inside the value
+        // (proof 16 supplement).
+        if let Some((_, value)) = raw_token.split_once('=') {
+            let opens = value.starts_with('"') || value.starts_with('\'');
+            let quote = value.chars().next().unwrap_or(' ');
+            if opens && !(value.len() > 1 && value.ends_with(quote)) {
+                return None;
+            }
         }
         if is_env_assignment(token) {
             continue;

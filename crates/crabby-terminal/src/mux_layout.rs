@@ -606,8 +606,12 @@ fn distribute(available: u32, weights: &[u32]) -> Option<Vec<u16>> {
 /// proportional share along its container axis. This is the
 /// resize path: structure and ratios survive, cells change.
 pub fn relayout(node: &mut Node, rect: Rect) -> Result<(), String> {
-    if !shape_ok(node) {
-        return Err("layout shape past pane/depth caps".into());
+    // A shallow non-tiling forged tree (gap/overlap) was
+    // relaid out into a plausible layout; refuse the
+    // shape the parser would reject (proof16 supplement).
+    validate_tiling(node)?;
+    if rect.w == 0 || rect.h == 0 || rect.w > MAX_CELLS || rect.h > MAX_CELLS {
+        return Err("layout area out of range".into());
     }
     relayout_inner(node, rect)
 }
@@ -849,9 +853,7 @@ pub fn split_pane(
     new_id: u32,
     percent: u16,
 ) -> Result<(), String> {
-    if !shape_ok(root) {
-        return Err("layout shape past pane/depth caps".into());
-    }
+    validate_tiling(root)?;
     if root.leaf_count() >= MAX_PANES {
         return Err(format!("pane cap ({MAX_PANES}) reached"));
     }
@@ -963,9 +965,7 @@ fn split_in(
 /// Killing the last pane is refused (a window with no panes
 /// is a closed window — the session layer decides that).
 pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
-    if !shape_ok(root) {
-        return Err("layout shape past pane/depth caps".into());
-    }
+    validate_tiling(root)?;
     if root.leaf_count() <= 1 {
         return Err("cannot kill the last pane".into());
     }
@@ -1007,9 +1007,7 @@ pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
 
 /// Swap two panes' positions (ids move, geometry stays).
 pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
-    if !shape_ok(root) {
-        return Err("layout shape past pane/depth caps".into());
-    }
+    validate_tiling(root)?;
     if a == b {
         return Ok(());
     }
@@ -1041,6 +1039,9 @@ pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
 /// Rotate pane ids one position through layout order
 /// (tmux `rotate-window`): geometry fixed, contents move.
 pub fn rotate_panes(root: &mut Node, forward: bool) {
+    if validate_tiling(root).is_err() {
+        return;
+    }
     let ids = root.leaf_ids();
     if ids.len() < 2 {
         return;
@@ -1080,6 +1081,9 @@ pub enum FocusDir {
 /// geometry, so it behaves the same however the tree was
 /// built.
 pub fn focus_neighbour(root: &Node, from: u32, dir: FocusDir) -> Option<u32> {
+    if validate_tiling(root).is_err() {
+        return None;
+    }
     let origin = root.find(from)?;
     let mut best: Option<(i64, u32)> = None;
     for id in root.leaf_ids() {
@@ -1127,9 +1131,7 @@ fn overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> i64 {
 /// (positive grows the pane toward `dir`). Walks ancestors
 /// for the first container on that axis with a neighbour.
 pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> Result<(), String> {
-    if !shape_ok(root) {
-        return Err("layout shape past pane/depth caps".into());
-    }
+    validate_tiling(root)?;
     if delta == 0 {
         return Ok(());
     }
@@ -1211,7 +1213,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("name is empty".into());
     }
-    if name.chars().count() > MAX_NAME_CHARS {
+    if name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS {
         return Err(format!("name over {MAX_NAME_CHARS} chars"));
     }
     if name.starts_with('-') {
@@ -1241,9 +1243,23 @@ pub struct Session {
     pub active_window: usize,
 }
 
+fn valid_area(area: Rect) -> Result<(), String> {
+    if area.w == 0
+        || area.h == 0
+        || area.w > MAX_CELLS
+        || area.h > MAX_CELLS
+        || area.x > MAX_CELLS
+        || area.y > MAX_CELLS
+    {
+        return Err("window area out of range".into());
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn new(name: &str, area: Rect) -> Result<Self, String> {
         valid_name(name)?;
+        valid_area(area)?;
         Ok(Self {
             name: name.to_string(),
             windows: vec![Window {
@@ -1258,6 +1274,17 @@ impl Session {
 
     pub fn new_window(&mut self, name: &str, area: Rect) -> Result<usize, String> {
         valid_name(name)?;
+        valid_area(area)?;
+        // A forged over-cap/non-tiling layout makes the
+        // id scan below unreliable (leaf_ids refuses it);
+        // refuse instead of minting a duplicate id.
+        if self
+            .windows
+            .iter()
+            .any(|w| validate_tiling(&w.layout).is_err())
+        {
+            return Err("existing window layout is invalid".into());
+        }
         if self.windows.len() >= MAX_WINDOWS {
             return Err(format!("window cap ({MAX_WINDOWS}) reached"));
         }
@@ -1380,9 +1407,14 @@ impl Session {
             })
             .collect();
         format!(
-            "session {}: {} window(s), {} pane(s) [{}{}]",
+            "session {}: {}{} window(s), {} pane(s) [{}{}]",
             crate::host_osc::sanitize_host_text(&self.name, MAX_NAME_CHARS),
-            self.windows.len(),
+            self.windows.len().min(MAX_SUMMARY_WINDOWS),
+            if self.windows.len() > MAX_SUMMARY_WINDOWS {
+                "+"
+            } else {
+                ""
+            },
             self.pane_count(),
             windows.join(" "),
             if self.windows.len() > MAX_SUMMARY_WINDOWS {

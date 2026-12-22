@@ -57,6 +57,9 @@ pub const MAX_COMMAND_CHARS: usize = 16 * 1024;
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Timestamps outside 1970..=2100 are treated as absent.
 pub const MAX_TIMESTAMP: i64 = 4_102_444_800;
+/// Elapsed seconds past ~10 years are forged, not a
+/// command duration; serialise/merge treat them as absent.
+pub const MAX_ELAPSED_SECS: u64 = 315_576_000;
 
 /// Which shell wrote the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,6 +695,15 @@ pub fn merge(reports: &[HistoryReport]) -> Vec<HistoryEntry> {
         .map(|(_, entry)| {
             let mut entry = entry.clone();
             entry.started_at = valid_ts(&entry);
+            // Survivor fields capped like the parser caps
+            // them: a forged mega-command/path list was
+            // cloned whole (proof16 supplement).
+            if entry.command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS {
+                entry.command = entry.command.chars().take(MAX_COMMAND_CHARS).collect();
+                entry.truncated = true;
+            }
+            entry.paths.truncate(16);
+            entry.elapsed_secs = entry.elapsed_secs.filter(|e| *e <= MAX_ELAPSED_SECS);
             entry
         })
         .collect()
@@ -725,10 +737,10 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         ..Default::default()
     };
     for entry in entries.iter().take(MAX_ENTRIES) {
-        if entry.started_at.is_some() && !target.has_timestamps() {
+        if entry.started_at.and_then(valid_timestamp).is_some() && !target.has_timestamps() {
             plan.timestamps_lost += 1;
         }
-        if entry.elapsed_secs.is_some() && !target.has_elapsed() {
+        if entry.elapsed_secs.is_some_and(|e| e <= MAX_ELAPSED_SECS) && !target.has_elapsed() {
             plan.elapsed_lost += 1;
         }
         if !entry.paths.is_empty() && !target.has_paths() {
@@ -742,12 +754,9 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         }
         let line = (entry.command.len() as u64)
             .saturating_add(24)
-            .saturating_add(
-                entry
-                    .paths
-                    .iter()
-                    .fold(0u64, |acc, p| acc.saturating_add(p.len() as u64 + 4)),
-            );
+            .saturating_add(entry.paths.iter().take(16).fold(0u64, |acc, p| {
+                acc.saturating_add((p.len().min(MAX_LINE_BYTES)) as u64 + 4)
+            }));
         plan.estimated_bytes = plan.estimated_bytes.saturating_add(line);
     }
     plan
@@ -769,7 +778,10 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
         let mut rendered = String::new();
         match target {
             HistoryFormat::Bash => {
-                if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
+                // Invalid timestamps count as absent, as in
+                // merge: a `#<huge>` line reparses as a
+                // command (proof16 supplement).
+                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
                     rendered.push_str(&format!("#{ts}\n"));
                 }
                 rendered.push_str(&entry.command);
@@ -782,20 +794,23 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
             HistoryFormat::ZshExtended => {
                 rendered.push_str(&format!(
                     ": {}:{};{}\n",
-                    entry.started_at.unwrap_or(0).max(0),
-                    entry.elapsed_secs.unwrap_or(0),
+                    entry.started_at.and_then(valid_timestamp).unwrap_or(0),
+                    entry
+                        .elapsed_secs
+                        .filter(|e| *e <= MAX_ELAPSED_SECS)
+                        .unwrap_or(0),
                     entry.command.replace('\n', "\\\n")
                 ));
             }
             HistoryFormat::Fish => {
                 let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
                 rendered.push_str(&format!("- cmd: {escaped}\n"));
-                if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
+                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
                     rendered.push_str(&format!("  when: {ts}\n"));
                 }
                 if !entry.paths.is_empty() {
                     rendered.push_str("  paths:\n");
-                    for path in &entry.paths {
+                    for path in entry.paths.iter().take(16) {
                         // The byte cap binds inside one
                         // entry's path list too, checked
                         // before escaping the path.

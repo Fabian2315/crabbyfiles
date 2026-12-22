@@ -2500,6 +2500,41 @@ const REFUSED_PROGRAMS: &[&str] = &[
     // Multicall binary: `coreutils rm …` is every tool
     // above under one name.
     "coreutils",
+    // Build/package tools run build scripts and install
+    // hooks; editors/openers dispatch to arbitrary
+    // handlers; fd/entr exec per file/event (proof16
+    // supplement, cf. refused make/cargo/find/vim).
+    "cmake",
+    "ninja",
+    "meson",
+    "bazel",
+    "gradle",
+    "mvn",
+    "ant",
+    "sbt",
+    "just",
+    "entr",
+    "fd",
+    "apt",
+    "apt-get",
+    "dpkg",
+    "pip",
+    "pip3",
+    "gem",
+    "brew",
+    "emacsclient",
+    "vimdiff",
+    "code",
+    "codium",
+    "gio",
+    "explorer",
+    "kde-open",
+    "wmic",
+    "forfiles",
+    "javaw",
+    "kotlinc",
+    "gosh",
+    "chezscheme",
 ];
 
 /// Extensions that are scripts, not programs: running one is
@@ -2628,6 +2663,13 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || ["-gcc", "-g++", "-cc", "-clang", "-clang++"]
             .iter()
             .any(|suffix| base.ends_with(suffix))
+        // Windows 8.3 short names (`POWERS~1.EXE`) resolve
+        // to the long program; no legitimate program name
+        // needs a `~<digit>` stem (proof16 supplement).
+        || base
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
     {
         return Err(format!(
             "refusing to run {shown}: shells, interpreters, exec-wrappers and destructive tools are not agent-runnable"
