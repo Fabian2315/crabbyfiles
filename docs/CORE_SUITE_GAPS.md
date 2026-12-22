@@ -117,10 +117,24 @@ nothing here claims real-Windows/Mac proof.
   `files.properties` gain it with no catalog change. VM tests
   only.
 - Still open: encrypted/signed PDFs refused; Album/Track/
-  Composer have no info equivalent; XMP packet contents not
-  edited and earlier revisions retain stripped values until a
-  rewrite; one Ghostscript-produced PDF verified via poppler
-  `pdfinfo`, broader producer corpus still owed.
+  Composer have no info equivalent; earlier revisions retain
+  stripped values until a rewrite; one Ghostscript-produced PDF
+  verified via poppler `pdfinfo`, broader producer corpus still
+  owed.
+- Closed (2026-12-22, chief lane 1, same day): XMP packet
+  contents. Core `properties` now reads the catalog `/Metadata`
+  stream (plain or FlateDecode, capped; `dc:title`/`dc:creator`/
+  `dc:description` Alt/Seq and plain forms, `pdf:Keywords`,
+  `xmp:CreateDate`, element and attribute forms, prefix-to-URI
+  checked) filling fields the info dictionary lacks, and edits
+  rewrite the managed properties to match the revised info
+  dictionary in the same incremental update (unknown RDF
+  properties preserved verbatim, packet created when absent and
+  the info actually changes, stale packet repaired on an info
+  no-op, non-RDF packet replaced, `xmp:ModifyDate`/
+  `xmp:MetadataDate` stamped, unreadable metadata stream refuses
+  the edit rather than going stale). Comments-only strip also
+  removes `dc:description`. No catalog change. VM tests only.
 
 ## Files/Checksum manifests (2026-12-22, chief lane 1)
 

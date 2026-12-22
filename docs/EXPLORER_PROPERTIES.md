@@ -89,9 +89,15 @@ for operations, sort, search, and rename.
   alter a signed document; detection is a `/ByteRange` scan, so a
   content stream merely containing that text also refuses).
   Album/Track/Composer have no info-dictionary equivalent and are
-  refused per-file. XMP packet contents are not edited — only the
-  catalog reference is removed on strip — and the XMP stream
-  object itself remains in earlier revisions. Verified against
+  refused per-file. XMP packet contents are read (filling fields
+  the info dictionary lacks) and kept in sync on edit — managed
+  properties rewritten, unknown RDF properties preserved, packet
+  created when absent — and comments-only strip removes
+  `dc:description`; all-tags/EXIF strip removes the catalog
+  reference. The XMP stream object itself remains in earlier
+  revisions, and a metadata stream that cannot be decoded
+  (unknown filter/decode parameters) refuses edits rather than
+  going stale. Verified against
   one real producer: a Ghostscript 10.02 PDF edited/stripped
   here reads back correctly in poppler `pdfinfo`
   (Title/Author/Keywords set, Producer preserved, Metadata
