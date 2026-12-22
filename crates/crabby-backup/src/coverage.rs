@@ -155,6 +155,21 @@ impl Default for CoveragePolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl CoveragePolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.rpo_secs == 0 {
@@ -203,20 +218,30 @@ impl CoveragePolicy {
         }
         let mut p = Self::default();
         let mut seen: HashSet<&str> = HashSet::new();
-        for raw in text.lines() {
-            let line = raw.trim();
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
+            }
+            // Exact `key=value` only (proof130): writers emit
+            // no padding, and trim-repair would let a spliced
+            // line carry a second spelling past a reader that
+            // compares text. A single CRLF is line ending, not
+            // padding; doubled CR stays in the line and fails.
+            if line.trim() != line {
+                return Err(format!("padded coverage policy line {line:?}"));
             }
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| format!("bad coverage policy line {line:?}"))?;
-            let (key, value) = (key.trim(), value.trim());
+            if key.trim() != key || value.trim() != value {
+                return Err(format!("padded coverage policy line {line:?}"));
+            }
             if !seen.insert(key) {
                 return Err(format!("duplicate coverage policy key {key:?}"));
             }
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("bad number for {key}: {v:?}"))
             };
             match key {
@@ -241,6 +266,11 @@ impl CoveragePolicy {
                 }
                 _ => return Err(format!("unknown coverage policy key {key:?}")),
             }
+        }
+        if seen.is_empty() {
+            // An empty/comment-only file is a truncated policy,
+            // not a request for defaults.
+            return Err("empty coverage policy text".into());
         }
         p.validate()?;
         Ok(p)
@@ -948,5 +978,33 @@ mod tests {
             .map(|i| pt(&format!("p{i}"), 1))
             .collect();
         assert!(plan_coverage(&many, &CoveragePolicy::default(), 100).is_err());
+    }
+    #[test]
+    fn proof16_policy_empty_and_noncanonical_numbers_refused() {
+        assert!(CoveragePolicy::from_text("").is_err());
+        assert!(CoveragePolicy::from_text("# only a comment\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=+3600\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=03600\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=3600\n").is_ok());
+    }
+    #[test]
+    fn proof130_policy_text_exact_no_trim_repair() {
+        // Writers emit exact `key=value`; padding is a second
+        // spelling a text-comparing reader would miss.
+        for bad in [
+            " rpo_secs=3600\n",
+            "rpo_secs=3600 \n",
+            "rpo_secs =3600\n",
+            "rpo_secs= 3600\n",
+            "\trpo_secs=3600\n",
+            "rpo_secs=3600\r\r\n",
+            " # comment\nrpo_secs=3600\n",
+            "\u{feff}rpo_secs=3600\n",
+            "rpo_secs\u{200b}=3600\n",
+            " \nrpo_secs=3600\n",
+        ] {
+            assert!(CoveragePolicy::from_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(CoveragePolicy::from_text("# comment\n\nrpo_secs=3600\n").is_ok());
     }
 }

@@ -38,6 +38,7 @@ use crate::analytics::{
 };
 use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
+    MAX_BUNDLE_ENTRIES,
 };
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
 use crate::cards::{card_summary_for_entry, CardKind};
@@ -78,7 +79,7 @@ use crate::model::{
 };
 use crate::paste::{
     plan_paste, plan_paste_sequence, PastePlan, PasteSequenceOptions, PasteSequencePlan,
-    PasteTarget, SequenceSeparator,
+    PasteTarget, SequenceSeparator, MAX_SEQUENCE_ENTRIES,
 };
 use crate::query::{search_history, QueryReport};
 use crate::ranksearch::{bm25_search, Bm25Report};
@@ -349,7 +350,7 @@ pub struct ActionInfo {
 /// the masked preview for sensitive entries regardless of
 /// permissions; only an audited `get` returns full sensitive
 /// content.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EntryView {
     pub id: u64,
     pub kind: String,
@@ -357,6 +358,22 @@ pub struct EntryView {
     pub sensitive: bool,
     pub created_unix: i64,
     pub text: String,
+}
+
+/// Hand-written `Debug`: view text is clipboard content
+/// (an audited `get` carries the full secret) and must
+/// not ride a `{:?}` into logs.
+impl std::fmt::Debug for EntryView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("pinned", &self.pinned)
+            .field("sensitive", &self.sensitive)
+            .field("created_unix", &self.created_unix)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// Counts/posture only; see `AgentApi::health`. Deliberately
@@ -391,6 +408,47 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+}
+
+/// Render a caller-supplied token for an error message:
+/// bounded and escape-free. Echoing the raw token let a
+/// hostile caller plant terminal escapes, newlines or a
+/// megabyte of text (possibly a secret they were
+/// probing with) into errors hosts log.
+fn error_token(token: &str) -> String {
+    let cleaned: String = token
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{61c}' | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(32)
+        .collect();
+    let cleaned = cleaned.trim();
+    // Only a short identifier-shaped token is echoed at
+    // all (the legitimate case is a typo'd verb name);
+    // anything else — long, punctuated, escape-bearing
+    // or sensitive-looking — is redacted whole.
+    if cleaned.is_empty()
+        || token.chars().count() > 32
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || looks_sensitive(token)
+    {
+        "<redacted>".to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 impl AgentApi {
@@ -1360,13 +1418,44 @@ impl AgentApi {
         Ok(health)
     }
 
-    /// Counts/byte totals only; sensitive entries contribute
-    /// counts, never content. Read permission required.
+    /// Counts/byte totals only. Read permission required.
+    /// Without sensitive-read permission the totals cover
+    /// non-sensitive entries only and `sensitive` reports
+    /// 0, exactly like `health`: folding sensitive entries
+    /// into the totals would let a plain-read caller infer
+    /// their count and size from how the totals move.
     pub fn stats(&self) -> Result<HistoryStats, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
-        Ok(self.history.stats())
+        if self.permissions.can_read_sensitive {
+            return Ok(self.history.stats());
+        }
+        let mut stats = HistoryStats {
+            total: 0,
+            pinned: 0,
+            sensitive: 0,
+            total_bytes: 0,
+            unpinned_bytes: 0,
+            byte_budget: self.history.stats().byte_budget,
+            total_copies: 0,
+        };
+        for entry in self
+            .history
+            .entries
+            .iter()
+            .filter(|e| !Self::effective_sensitive(e))
+        {
+            stats.total += 1;
+            if entry.pinned {
+                stats.pinned += 1;
+            } else {
+                stats.unpinned_bytes = stats.unpinned_bytes.saturating_add(entry.text.len());
+            }
+            stats.total_bytes = stats.total_bytes.saturating_add(entry.text.len());
+            stats.total_copies = stats.total_copies.saturating_add(entry.copy_count);
+        }
+        Ok(stats)
     }
 
     /// Export the whole history in `format`. Read permission
@@ -1940,6 +2029,22 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read clipboard history".into());
         }
+        // Cap before any lookup or clone: an over-cap id
+        // list (millions of duplicates) must refuse on
+        // size, not after cloning an entry per id.
+        if ids.len() > MAX_BUNDLE_ENTRIES {
+            self.log(
+                now,
+                "bundle_pack",
+                "refused: too many ids".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "{} ids; the limit is {MAX_BUNDLE_ENTRIES}",
+                ids.len()
+            ));
+        }
         let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
             match self.history.get(*id) {
@@ -1976,7 +2081,7 @@ impl AgentApi {
             true,
             "content was disclosed to the caller; nothing changed",
         );
-        Ok(serialize_bundle(&bundle))
+        serialize_bundle(&bundle)
     }
 
     /// Validate a transformation recipe spec without running
@@ -2096,7 +2201,10 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown paste target {target_token:?}"));
+            return Err(format!(
+                "unknown paste target {}",
+                error_token(target_token)
+            ));
         };
         let Some(entry) = self.history.get(id).cloned() else {
             self.log(
@@ -2141,11 +2249,30 @@ impl AgentApi {
             return Err("permission denied: agent may not read clipboard history".into());
         }
         let Some(target) = PasteTarget::from_token(target_token) else {
-            return Err(format!("unknown paste target {target_token:?}"));
+            return Err(format!(
+                "unknown paste target {}",
+                error_token(target_token)
+            ));
         };
         let Some(separator) = SequenceSeparator::from_token(separator_token) else {
-            return Err(format!("unknown separator {separator_token:?}"));
+            return Err(format!(
+                "unknown separator {}",
+                error_token(separator_token)
+            ));
         };
+        if ids.len() > MAX_SEQUENCE_ENTRIES {
+            self.log(
+                now,
+                "paste_sequence",
+                "refused: too many ids".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "{} ids; the limit is {MAX_SEQUENCE_ENTRIES}",
+                ids.len()
+            ));
+        }
         let mut entries: Vec<Entry> = Vec::new();
         for id in ids {
             let Some(entry) = self.history.get(*id).cloned() else {
@@ -2198,7 +2325,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown grid format {format_token:?}"));
+            return Err(format!("unknown grid format {}", error_token(format_token)));
         };
         let Some(entry) = self.history.get(id).cloned() else {
             self.log(
@@ -2314,7 +2441,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown bulk action {action_token:?}"));
+            return Err(format!("unknown bulk action {}", error_token(action_token)));
         };
         plan_bulk(&self.history, ids, action).map_err(|e| {
             self.log(
@@ -3181,18 +3308,30 @@ fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<Strin
 
 fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
     match kind {
-        InventoryKind::Numeric => Ok(crate::leap17::numeric_summary_lines(
-            &crate::leap17::numeric_report_entry(entry, 8)?,
-        )),
+        InventoryKind::Numeric => {
+            let report = crate::leap17::numeric_report_entry(entry, 8)?;
+            Ok(vec![format!(
+                "numeric: {} values, {} candidates, {} out of range, {} integers, {} decimals",
+                report.count,
+                report.candidates,
+                report.out_of_range,
+                report.integers,
+                report.decimals
+            )])
+        }
         InventoryKind::Identifier => Ok(crate::leap17::identifier_summary_lines(
             &crate::leap17::identifier_report_entry(entry)?,
         )),
         InventoryKind::Network => Ok(crate::leap17::network_summary_lines(
             &crate::leap17::network_report_entry(entry)?,
         )),
-        InventoryKind::Geo => Ok(crate::leap17::geo_summary_lines(
-            &crate::leap17::geo_report_entry(entry)?,
-        )),
+        InventoryKind::Geo => {
+            let report = crate::leap17::geo_report_entry(entry)?;
+            Ok(vec![format!(
+                "geo: {} points, {} invalid candidates, truncated {}",
+                report.total_points, report.invalid_candidates, report.truncated
+            )])
+        }
         InventoryKind::Env => Ok(crate::leap17::env_summary_lines(
             &crate::leap17::env_lint_entry(entry)?,
         )),
@@ -3202,9 +3341,16 @@ fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec
         InventoryKind::Patch => Ok(crate::leap18::patch_summary_lines(
             &crate::leap18::patch_report_entry(entry)?,
         )),
-        InventoryKind::Http => Ok(crate::leap18::http_summary_lines(
-            &crate::leap18::http_report_entry(entry)?,
-        )),
+        InventoryKind::Http => {
+            let report = crate::leap18::http_report_entry(entry)?;
+            Ok(vec![format!(
+                "http: {} headers, status class {}, target depth {}, query params {}",
+                report.header_count,
+                report.status_class,
+                report.target_path_depth,
+                report.target_query_params
+            )])
+        }
         InventoryKind::JsonSchema => Ok(crate::leap18::json_schema_summary_lines(
             &crate::leap18::json_schema_entry(entry, 64)?,
         )),
@@ -3243,9 +3389,17 @@ fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec
         InventoryKind::GitLog => Ok(crate::leap20::git_log_summary_lines(
             &crate::leap20::git_log_report_entry(entry)?,
         )),
-        InventoryKind::Docker => Ok(crate::leap20::docker_summary_lines(
-            &crate::leap20::docker_report_entry(entry)?,
-        )),
+        InventoryKind::Docker => {
+            let report = crate::leap20::docker_report_entry(entry)?;
+            Ok(vec![format!(
+                "docker: {} stages, {} instructions, {} exposed ports, healthcheck {}, final-user-root {}",
+                report.stages.len(),
+                report.instructions,
+                report.exposed_ports.len(),
+                report.healthcheck,
+                report.final_user_root
+            )])
+        }
         InventoryKind::Semver => {
             // Counts only: the subsystem summary embeds
             // the normalised range text itself.
@@ -3263,12 +3417,25 @@ fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec
         InventoryKind::Svg => Ok(crate::leap20::svg_summary_lines(
             &crate::leap20::svg_report_entry(entry)?,
         )),
-        InventoryKind::Bib => Ok(crate::leap20::bib_summary_lines(
-            &crate::leap20::bib_report_entry(entry)?,
-        )),
-        InventoryKind::Qr => Ok(crate::leap21::qr_summary_lines(
-            &crate::leap21::qr_report_entry(entry)?,
-        )),
+        InventoryKind::Bib => {
+            let report = crate::leap20::bib_report_entry(entry)?;
+            Ok(vec![format!(
+                "bib: {} entries, {} authors, {} with doi, {} with url",
+                report.entries,
+                report.authors_total,
+                report.entries_with_doi,
+                report.entries_with_url
+            )])
+        }
+        InventoryKind::Qr => {
+            let report = crate::leap21::qr_report_entry(entry)?;
+            Ok(vec![format!(
+                "qr: {} fields, {} findings, password-present {}",
+                report.field_keys.len(),
+                report.findings.len(),
+                report.password_present
+            )])
+        }
         InventoryKind::Systemd => Ok(crate::leap21::systemd_summary_lines(
             &crate::leap21::systemd_report_entry(entry)?,
         )),
@@ -3317,9 +3484,13 @@ fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec
         InventoryKind::Pgn => Ok(crate::leap23::pgn_summary_lines(
             &crate::leap23::pgn_report_entry(entry)?,
         )),
-        InventoryKind::Subtitle => Ok(crate::leap23::subtitle_summary_lines(
-            &crate::leap23::subtitle_report_entry(entry)?,
-        )),
+        InventoryKind::Subtitle => {
+            let report = crate::leap23::subtitle_report_entry(entry)?;
+            Ok(vec![format!(
+                "subtitles: {} cues, {} words, {} speaker labels",
+                report.cue_count, report.word_count, report.speaker_label_count
+            )])
+        }
     }
 }
 
@@ -4048,7 +4219,9 @@ mod tests {
         assert!(api.pin(note_id, true, 100).is_err());
         assert!(api.clear_sensitive(true, 100).is_err());
         let stats = api.stats().unwrap();
-        assert_eq!((stats.total, stats.sensitive), (3, 1));
+        // Plain-read stats cover non-sensitive entries only:
+        // sensitive totals are not an oracle (proof8).
+        assert_eq!((stats.total, stats.sensitive), (2, 0));
         // Full model grammar through list: unicode, phrase,
         // exclude, kind alias, source filter; no secret probe.
         assert_eq!(api.list("CAF\u{c9}").unwrap().len(), 1);
@@ -4231,9 +4404,11 @@ mod tests {
         with_secret.add("password: hunter2hunter2", Source::Captured, 40);
         let api = AgentApi::new(with_secret, AgentPermissions::default());
         assert_eq!(api.health().unwrap(), baseline);
-        // Full totals remain available via stats.
-        assert_eq!(api.stats().unwrap().sensitive, 2);
-        assert_eq!(api.stats().unwrap().total, 4);
+        // Stats withhold sensitive totals from plain-read
+        // callers too (proof8); only sensitive-read
+        // permission sees full totals.
+        assert_eq!(api.stats().unwrap().sensitive, 0);
+        assert_eq!(api.stats().unwrap().total, 2);
     }
 
     #[test]
@@ -5263,17 +5438,20 @@ mod proof_tests {
         // and Semver carried the range text itself, so a
         // "content-free" summary leaked entry content into
         // logs/CLI output.
+        // (Not a stated credential: `hunter2x is the
+        // passphrase …` is sensitive by detection now, so
+        // the content-free check uses plain repeated prose.)
         let e = entry(
             1,
-            "hunter2x is the passphrase hunter2x is the passphrase",
+            "correct horse battery staple correct horse battery staple",
             false,
         );
         let lines = inventory_entry_summary(&e, InventoryKind::Ngram).unwrap();
         assert!(
-            lines.iter().all(|l| !l.contains("hunter2x")),
+            lines.iter().all(|l| !l.contains("correct")),
             "ngram summary leaked content: {lines:?}"
         );
-        assert!(lines.iter().all(|l| !l.contains("passphrase")));
+        assert!(lines.iter().all(|l| !l.contains("battery")));
         let e = entry(2, "^1.2.3 || ~2.0.0", false);
         let lines = inventory_entry_summary(&e, InventoryKind::Semver).unwrap();
         assert!(

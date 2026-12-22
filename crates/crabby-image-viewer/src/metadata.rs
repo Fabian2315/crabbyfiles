@@ -471,7 +471,13 @@ fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
         if marker == 0xED {
             for header in [&b"Photoshop 3.0\0"[..], b"Adobe_Photoshop2.5:"] {
                 if let Some(irb) = seg.strip_prefix(header) {
-                    if photoshop_irb_resource(irb, 0x0424).is_some() {
+                    // Tri-state, not is_some(): the plain
+                    // lookup returns None on duplicate 0x0424
+                    // resources and malformed IRB tails, which
+                    // read as "absent" here while embed
+                    // removes both packets. Anything but a
+                    // proven absence is a second carrier.
+                    if photoshop_irb_presence(irb, 0x0424) != IrbPresence::Absent {
                         ambiguous = true;
                     }
                 }
@@ -1452,18 +1458,37 @@ fn photoshop_irb_iptc(data: &[u8]) -> Option<&[u8]> {
     photoshop_irb_resource(data, 0x0404)
 }
 
-fn photoshop_irb_resource(mut data: &[u8], want: u16) -> Option<&[u8]> {
+/// Presence of one resource id in a Photoshop IRB stream.
+/// `Ambiguous` covers duplicates and any malformed or
+/// truncated block: absence cannot be proven past bytes
+/// that do not parse, so callers deciding "is there a
+/// second carrier?" must not read it as `Absent`.
+#[derive(PartialEq, Eq)]
+enum IrbPresence<'a> {
+    Absent,
+    One(&'a [u8]),
+    Ambiguous,
+}
+
+fn photoshop_irb_resource(data: &[u8], want: u16) -> Option<&[u8]> {
+    match photoshop_irb_presence(data, want) {
+        IrbPresence::One(block) => Some(block),
+        IrbPresence::Absent | IrbPresence::Ambiguous => None,
+    }
+}
+
+fn photoshop_irb_presence(mut data: &[u8], want: u16) -> IrbPresence<'_> {
     // Iterative, never recursive: the duplicate scan used
     // to recurse once per IPTC block, so a TIFF Photoshop
     // tag packed with tiny 0x0404 resources overflowed the
     // stack (recursion depth as an allocation vector).
-    // Exactly one IPTC resource, and every block must
+    // Exactly one wanted resource, and every block must
     // parse: a malformed tail makes the whole IRB
     // ambiguous rather than leaving the first block clean.
     let mut found: Option<&[u8]> = None;
     while !data.is_empty() {
         if data.len() < 7 || &data[0..4] != b"8BIM" {
-            return None;
+            return IrbPresence::Ambiguous;
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
         let name_len = data[6] as usize;
@@ -1476,23 +1501,39 @@ fn photoshop_irb_resource(mut data: &[u8], want: u16) -> Option<&[u8]> {
         };
         let size_at = 6 + name_field;
         if data.len() < size_at + 4 {
-            return None;
+            return IrbPresence::Ambiguous;
         }
-        let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().ok()?) as usize;
+        let size = match data[size_at..size_at + 4].try_into() {
+            Ok(bytes) => u32::from_be_bytes(bytes) as usize,
+            Err(_) => return IrbPresence::Ambiguous,
+        };
         let start = size_at + 4;
-        let block = data.get(start..start.checked_add(size)?)?;
+        let Some(end) = start.checked_add(size) else {
+            return IrbPresence::Ambiguous;
+        };
+        let Some(block) = data.get(start..end) else {
+            return IrbPresence::Ambiguous;
+        };
         if id == want {
             if found.is_some() {
-                return None;
+                return IrbPresence::Ambiguous;
             }
             found = Some(block);
         }
-        let advance = start.checked_add(size)?.checked_add(size & 1)?;
+        let Some(advance) = end.checked_add(size & 1) else {
+            return IrbPresence::Ambiguous;
+        };
         // The pad byte is part of the block: a final block
         // missing it is truncated, not complete.
-        data = data.get(advance..)?;
+        let Some(rest) = data.get(advance..) else {
+            return IrbPresence::Ambiguous;
+        };
+        data = rest;
     }
-    found
+    match found {
+        Some(block) => IrbPresence::One(block),
+        None => IrbPresence::Absent,
+    }
 }
 
 /// Parse an IIM dataset stream: 0x1C, record, dataset,
@@ -2057,12 +2098,22 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     // kept arbitrary multi-chunk payload verbatim while
     // the reader rejected the assembly.
     let mut icc_chunks: Vec<(u8, u8, Vec<u8>)> = Vec::new();
+    let mut icc_stub = false;
     walk_jpeg_segments_pub(data, &mut |marker, seg| {
-        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") && seg.len() >= 14 {
-            icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
+        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") {
+            if seg.len() >= 14 {
+                icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
+            } else {
+                // 12-13-byte stub: no seq/total pair. The
+                // reader voids the whole set on one; if
+                // collection just skipped it, the keep arm
+                // below carried the stub through beside a
+                // valid set.
+                icc_stub = true;
+            }
         }
     });
-    let icc_set_valid = {
+    let icc_set_valid = !icc_stub && {
         let total = icc_chunks.first().map(|c| c.1).unwrap_or(0);
         total >= 1
             && icc_chunks.len() == total as usize

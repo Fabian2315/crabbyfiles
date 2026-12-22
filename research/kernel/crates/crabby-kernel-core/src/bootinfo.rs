@@ -10,6 +10,9 @@
 /// "CRAB" in little-endian ASCII, plus a format tag in the high bytes.
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_4142_4b45_524e; // "CRABKERN"
 pub const BOOT_INFO_VERSION: u32 = 1;
+/// Physical addresses are 52-bit at most (paging::ADDR_MASK);
+/// a handoff range ending past this names no mappable memory.
+const PHYS_LIMIT: u64 = 1 << 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -145,12 +148,18 @@ impl BootInfo {
             let need = (fb.stride_pixels as u64)
                 .checked_mul(fb.height as u64)
                 .and_then(|px| px.checked_mul(4));
-            let ok = fb.base != 0
+            let ok = fb.base >= 0x10_0000
+                // GOP framebuffers are device MMIO, never the
+                // low 1 MiB (IVT/BDA/legacy ROM): a base there
+                // has the console writing over low memory.
                 // Pixel writes are u32: a misaligned base or a
                 // base+size wrapping past 2^64 turns the console
                 // slice construction into wild memory.
                 && fb.base % 4 == 0
-                && fb.base.checked_add(fb.size_bytes).is_some()
+                && fb
+                    .base
+                    .checked_add(fb.size_bytes)
+                    .is_some_and(|end| end <= PHYS_LIMIT)
                 && fb.width > 0
                 && fb.height > 0
                 // Dimension/size caps: a 1x1 framebuffer claiming
@@ -190,7 +199,7 @@ impl BootInfo {
             || self
                 .memory_map_addr
                 .checked_add(self.memory_map_size)
-                .is_none()
+                .is_none_or(|end| end > PHYS_LIMIT)
         {
             return Err(BootInfoError::BadMemoryMap);
         }
@@ -203,10 +212,22 @@ impl BootInfo {
         }
         // Runtime Services is a firmware table in high memory,
         // never in the low 1 MiB; and neither pointer may wrap.
+        // The table is a 24-byte header plus fourteen function
+        // pointers (136 bytes); the tail pointers
+        // (ResetSystem, QueryVariableInfo) are as much part of
+        // it as the head.
+        const RUNTIME_SERVICES_BYTES: u64 = 136;
         if (self.runtime_services_addr != 0 && self.runtime_services_addr < 0x10_0000)
-            || (self.rsdp_addr != 0 && self.rsdp_addr.checked_add(36).is_none())
+            || (self.rsdp_addr != 0
+                && self
+                    .rsdp_addr
+                    .checked_add(36)
+                    .is_none_or(|end| end > PHYS_LIMIT))
             || (self.runtime_services_addr != 0
-                && self.runtime_services_addr.checked_add(64).is_none())
+                && self
+                    .runtime_services_addr
+                    .checked_add(RUNTIME_SERVICES_BYTES)
+                    .is_none_or(|end| end > PHYS_LIMIT))
         {
             return Err(BootInfoError::BadPointer);
         }
@@ -214,7 +235,7 @@ impl BootInfo {
         // a framebuffer that aliases the memory map (or the
         // RSDP/runtime table) would corrupt what the kernel is
         // about to walk. Sizes: RSDP is 20/36 bytes, the runtime
-        // table header is well over 64.
+        // services table is 136 bytes (see above).
         let mut ranges = [(0u64, 0u64); 4];
         let mut n = 0;
         if self.framebuffer_present != 0 {
@@ -234,7 +255,10 @@ impl BootInfo {
             n += 1;
         }
         if self.runtime_services_addr != 0 {
-            ranges[n] = (self.runtime_services_addr, self.runtime_services_addr + 64);
+            ranges[n] = (
+                self.runtime_services_addr,
+                self.runtime_services_addr + RUNTIME_SERVICES_BYTES,
+            );
             n += 1;
         }
         for i in 0..n {
@@ -521,5 +545,136 @@ mod proof9_tests {
         b.memory_map_size = 41 * 16;
         assert!(b.validate().is_err());
         assert_eq!(with_fb().validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    #[test]
+    fn proof14_runtime_services_full_table_must_not_overlap() {
+        // EFI_RUNTIME_SERVICES is a 24-byte header plus fourteen
+        // function pointers: 136 bytes, not 64. A framebuffer or
+        // memory map aliasing its tail (ResetSystem /
+        // QueryVariableInfo pointers) corrupts the table the
+        // kernel later calls through.
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 0x7F00_0000 + 64,
+            size_bytes: 4096,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "fb over runtime tail"
+        );
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.memory_map_addr = 0x7F00_0000 + 64;
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "map over runtime tail"
+        );
+        // A runtime table whose tail wraps past 2^64.
+        let mut b = valid();
+        b.runtime_services_addr = u64::MAX - 127;
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "runtime tail wraps"
+        );
+        // Clear of the full table still validates.
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.memory_map_addr = 0x7F00_0000 + 136;
+        assert_eq!(b.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_framebuffer_must_not_alias_low_memory() {
+        // GOP framebuffers are device MMIO, never the low 1 MiB:
+        // a base there has the console writing over the IVT/BDA
+        // and legacy ROM area instead of a display.
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 0x1000,
+            size_bytes: 4096,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
+        b.framebuffer.base = 0x8000_0000;
+        assert_eq!(b.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    #[test]
+    fn proof89_physical_addresses_beyond_52_bits_refused() {
+        // Paging masks physical addresses to 52 bits
+        // (paging::ADDR_MASK); a handoff pointer at or past
+        // 2^52 names no physical table/framebuffer the kernel
+        // can map, however aligned and non-wrapping it is.
+        let mut b = valid();
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 1 << 52,
+            size_bytes: 4096,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
+        let mut b = valid();
+        b.memory_map_addr = 1 << 52;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        let mut b = valid();
+        b.rsdp_addr = 1 << 52;
+        assert_eq!(b.validate(), Err(BootInfoError::BadPointer));
+        let mut b = valid();
+        b.runtime_services_addr = 1 << 52;
+        assert_eq!(b.validate(), Err(BootInfoError::BadPointer));
+        // Just inside the physical limit still validates.
+        let mut b = valid();
+        b.rsdp_addr = (1 << 52) - 48;
+        assert_eq!(b.validate(), Ok(()));
     }
 }

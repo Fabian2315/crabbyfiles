@@ -105,9 +105,15 @@ impl TokenBucket {
         granted
     }
 
-    /// Milliseconds until `bytes` will be available (0 if now).
+    /// Milliseconds until `bytes` will be available (0 if
+    /// now, `u64::MAX` when `bytes` exceeds the burst cap
+    /// and can never accumulate — a finite promise there
+    /// would send the caller to sleep and retry forever).
     pub fn wait_ms(&mut self, bytes: u64, now_ms: u64) -> u64 {
         self.refill(now_ms);
+        if bytes > self.burst_bytes {
+            return u64::MAX;
+        }
         let cost = bytes.saturating_mul(1000);
         if self.milli_tokens >= cost {
             return 0;

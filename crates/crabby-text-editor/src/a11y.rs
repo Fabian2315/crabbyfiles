@@ -439,38 +439,54 @@ fn speak_inline(line: &str) -> String {
     let mut out = String::new();
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    // Once a '[' finds no ']' (or a tail finds no closer),
+    // no later '[' can form a link either; retrying the
+    // search per bracket was quadratic on a bracket flood
+    // inside the scan cap.
+    let mut links_possible = true;
+    let mut paren_tail_possible = true;
     while i < bytes.len() {
         let rest = &line[i..];
-        if rest.starts_with("![") || rest.starts_with('[') {
+        if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
             let image = rest.starts_with("![");
             let open = if image { 2 } else { 1 };
-            if let Some(close) = rest[open..].find(']') {
-                let text = &rest[open..open + close];
-                let after = open + close + 1;
-                // Skip (target) or [label] tail.
-                let mut end = after;
-                if rest[after..].starts_with('(') {
-                    if let Some(paren) = rest[after..].find(')') {
-                        end = after + paren + 1;
+            match rest[open..].find(']') {
+                Some(close) => {
+                    let text = &rest[open..open + close];
+                    let after = open + close + 1;
+                    // Skip (target) or [label] tail.
+                    let mut end = after;
+                    if rest[after..].starts_with('(') && paren_tail_possible {
+                        match rest[after..].find(')') {
+                            Some(paren) => end = after + paren + 1,
+                            None => paren_tail_possible = false,
+                        }
+                    } else if rest[after..].starts_with('[') {
+                        match rest[after..].find(']') {
+                            Some(bracket) => end = after + bracket + 1,
+                            None => links_possible = false,
+                        }
                     }
-                } else if rest[after..].starts_with('[') {
-                    if let Some(bracket) = rest[after..].find(']') {
-                        end = after + bracket + 1;
-                    }
-                }
-                if image {
-                    if text.trim().is_empty() {
-                        out.push_str("image, no alt text");
+                    // Cap the spoken segment before copying:
+                    // blocks truncate to MAX_SPOKEN_BYTES, but
+                    // a megabyte of link text was formatted
+                    // whole first.
+                    let spoken = truncate_bytes(text.trim(), MAX_SPOKEN_BYTES);
+                    if image {
+                        if spoken.is_empty() {
+                            out.push_str("image, no alt text");
+                        } else {
+                            out.push_str(&format!("image, {spoken}"));
+                        }
+                    } else if spoken.is_empty() {
+                        out.push_str("link, no text");
                     } else {
-                        out.push_str(&format!("image, {}", text.trim()));
+                        out.push_str(&format!("link, {spoken}"));
                     }
-                } else if text.trim().is_empty() {
-                    out.push_str("link, no text");
-                } else {
-                    out.push_str(&format!("link, {}", text.trim()));
+                    i += end;
+                    continue;
                 }
-                i += end;
-                continue;
+                None => links_possible = false,
             }
         }
         let ch = rest.chars().next().unwrap();
@@ -1280,5 +1296,26 @@ mod tests {
         let _ = reading_order(&"# x\n".repeat(10_000), &AnnounceOptions::default());
         let _ = audit_accessibility(&"![](x) ".repeat(10_000));
         assert_eq!(reading_order("", &AnnounceOptions::default()).len(), 0);
+    }
+
+    #[test]
+    fn proof6_speak_inline_bracket_flood_linear() {
+        let text = "[".repeat(200_000);
+        let blocks = reading_order(&text, &AnnounceOptions::default());
+        assert_eq!(blocks.len(), 1);
+        let blocks = reading_order(
+            "see [the docs](https://example.invalid) and ![a crab](crab.png)",
+            &AnnounceOptions::default(),
+        );
+        assert!(
+            blocks[0].spoken.contains("link the docs"),
+            "{}",
+            blocks[0].spoken
+        );
+        assert!(
+            blocks[0].spoken.contains("image a crab"),
+            "{}",
+            blocks[0].spoken
+        );
     }
 }
