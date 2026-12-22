@@ -463,3 +463,18 @@ limits: library/planner only, no GUI bounce surface yet, no
 real-server DSN corpus proof.
 
 ARC chain validation/planning (RFC 8617, structure only, signatures unverified) lives in `src/arc.rs`; see `GAPS.md`.
+
+## Sieve no-silent-drops depth (#820, 2026-12-22)
+
+Audit of #820 after the RFC corpus/hostile sweep landed found
+constructs still parsed-then-dropped or silently downgraded;
+all are now retained or refused by name: vacation RFC 5230
+`:from`/`:handle`/`:addresses`/`:mime` in the AST (validated),
+`:seconds` refused; `ereject` distinct from `reject` with its
+own capability; body RFC 5173 `:raw`/`:text` transform in the
+AST (`:content` refused, `:raw` preview diagnostic); bracketed
+string-list where one string belongs refused; envelope parts
+other than `from`/`to` and invalid header field names are
+validation errors; variables flag form refused by name; single
+leading BOM accepted. Honest limits unchanged: no real
+ManageSieve server proof, no vacation sending from the parser.
