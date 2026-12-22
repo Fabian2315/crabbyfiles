@@ -116,7 +116,11 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
   Delete in Trash behind a two-click confirmation.
 - Charset decoding covers UTF-8, ISO-8859-1/-2/-5/-7/-9/-15,
   Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16 and UTF-32 in
-  bodies, encoded-words, and RFC 2231 parameters (Leap-5).
+  bodies, encoded-words, and RFC 2231 parameters (Leap-5),
+  plus the multi-byte encodings in `src/charset_mb.rs`:
+  Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
+  GB18030 (incl. four-byte plane), Big5-HKSCS,
+  EUC-KR/Windows-949, and ISO-2022-KR.
 
 ## Network: IMAP / SMTP
 
@@ -220,9 +224,10 @@ interop test.
   `foundation::tls_client`).
 - HTML bodies are not rendered as HTML; HTML-only mail shows
   safe extracted text (no remote content, links not actionable).
-- Charsets beyond the set above (multi-byte Shift_JIS,
-  GB18030, EUC-JP/KR, which need full mapping tables) fall
-  back to lossy UTF-8.
+- Charsets beyond the sets above fall back to lossy UTF-8.
+  Multi-byte decoding is read-only (compose stays UTF-8);
+  invalid/truncated sequences decode as U+FFFD with
+  one-byte resync, never a dropped body.
 - Attachment bodies over 10 MiB are metadata-only locally
   and re-fetched on demand per click (see above); parts over
   the 64 MiB re-fetch cap stay metadata-only, a fetched
@@ -336,7 +341,7 @@ per-sender suppression ledger in the store. Agent verbs
 (bus catalog wiring owed outside this crate). Honest
 limits: no real ManageSieve server proof (4190/TLS socket,
 server-side execution), no automatic vacation trigger, and
-Shift_JIS/GB18030/EUC charset tables remain owed.
+Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
 
 ## Leap-7: automatic vacation trigger (2026-12-18)
 
@@ -354,7 +359,7 @@ Honest limits: the host must call the trigger on arrival
 (no background daemon in this crate; GUI surface and
 Light/Dark/Glass screenshots owed), replies still send via
 the normal Outbox/SMTP path, no real ManageSieve server
-proof, Shift_JIS/GB18030/EUC charset tables remain owed.
+proof, Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
 
 ## Leap-8: sender authentication trust surface (2026-12-18)
 
@@ -506,3 +511,24 @@ password-redacted `Debug`. Honest limits: no SHA-512-256
 (credentials stay pinned to the configured origin), MD5
 only where the server mandates it, and no real-server proof
 yet — RFC 7616 worked example plus mock-stream tests only.
+
+## Multi-byte charsets (2026-12-22)
+
+`src/charset_mb.rs` + generated `src/charset_mb_tables.rs`:
+Japanese (Shift_JIS/Windows-31J incl. CP932 NEC/IBM
+extensions and halfwidth katakana, EUC-JP incl. JIS X 0212,
+stateful ISO-2022-JP), Chinese (GBK with the `gb2312` label
+decoding as GBK, GB18030 incl. its four-byte astral plane,
+Big5-HKSCS incl. its four two-scalar sequences), and Korean
+(Windows-949 with the `euc-kr` label decoding as 949,
+ISO-2022-KR) mail now decodes in bodies, RFC 2047
+encoded-words, and RFC 2231 parameters instead of falling
+back to lossy UTF-8. Tables are packed sorted
+`(code << 16) | scalar` entries, binary-searched; invalid
+or truncated sequences yield U+FFFD and resync one byte
+later. Honest limits: decode-only, no ISO-2022-CN, no
+JIS X 0213 plane-2 state in ISO-2022-JP (ESC $ ( Q/P is
+refused as an unknown escape, resyncing), CP932
+user-defined gaiji decode to private-use scalars as in
+other clients, and no real-provider Japanese/Chinese/
+Korean mailbox proof yet.
