@@ -7332,6 +7332,8 @@ impl Sheet {
             Some(Expr::Missing) | None => Ok(None),
             Some(e) => Ok(Some(self.eval_array(e, visiting)?)),
         }
+    }
+
     /// Materialise an expression as a bound value
     /// (Leap-50): a scalar literal, an array-constant
     /// grid, an `Expr::Lambda`, `Missing`, or an error
