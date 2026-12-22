@@ -77,10 +77,15 @@ fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<
     (days - 719_162).checked_mul(86_400)?.checked_add(secs)
 }
 fn month_from_name(name: &str) -> Option<u32> {
+    // Exact 3-letter match: searching a concatenated string
+    // matched boundary-crossing fragments ("nfe" -> a month).
     let lower = name.get(..3)?.to_ascii_lowercase();
-    "janfebmaraprmayjunjulaugsepoctnovdec"
-        .find(&lower)
-        .map(|i| (i / 3) as u32 + 1)
+    [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|&m| m == lower)
+    .map(|i| i as u32 + 1)
 }
 fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
     let p: Vec<&str> = s.split(':').collect();
@@ -126,7 +131,13 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     }
     let (time, offset) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
         (t, 0)
-    } else if let Some(i) = rest[1..].find(['+', '-']).map(|i| i + 1) {
+    } else if let Some(i) = rest
+        .as_bytes()
+        .iter()
+        .skip(1)
+        .position(|b| *b == b'+' || *b == b'-')
+        .map(|i| i + 1)
+    {
         (&rest[..i], parse_utc_offset(&rest[i..])?)
     } else {
         (rest, 0)
@@ -1180,7 +1191,7 @@ pub fn detect_bursts(rs: &[LogRecord], bucket: i64, k: f64, min: usize) -> Vec<B
         .filter(|(_, &c)| c >= min.max(1) && c as f64 > threshold)
         .map(|(&i, &c)| Burst {
             start_epoch: i.saturating_mul(bucket),
-            end_epoch: (i + 1).saturating_mul(bucket),
+            end_epoch: i.saturating_add(1).saturating_mul(bucket),
             error_count: c,
         })
         .collect()
@@ -1495,4 +1506,30 @@ mod tests {
             2026-01-02T15:04:07Z INFO done");
         assert!(out.records.len() == 4 && out.records[3].level == Info);
     });
+    #[test]
+    fn proof7_iso8601_multibyte_time_no_panic() {
+        // rest[1..] assumed byte 1 was a char boundary.
+        assert_eq!(parse_iso8601_epoch("2024-01-01Té+01:00"), None);
+        assert_eq!(parse_iso8601_epoch("2024-01-01T🦀"), None);
+        assert!(parse_iso8601_epoch("2024-01-01T01:00:00+01:00").is_some());
+    }
+    #[test]
+    fn proof7b_burst_and_month_edges() {
+        assert_eq!(month_from_name("nfe"), None);
+        assert_eq!(month_from_name("arf"), None);
+        assert_eq!(month_from_name("January"), Some(1));
+        let rec = |epoch: i64| LogRecord {
+            timestamp_raw: String::new(),
+            epoch_seconds: Some(epoch),
+            level: LogLevel::Error,
+            source: String::new(),
+            message: "boom".into(),
+            fields: Vec::new(),
+        };
+        let records = vec![rec(i64::MAX), rec(i64::MAX), rec(i64::MAX - 1), rec(0)];
+        let bursts = detect_bursts(&records, 1, 0.0, 1);
+        for b in &bursts {
+            assert!(b.end_epoch >= b.start_epoch || b.start_epoch == i64::MAX);
+        }
+    }
 }

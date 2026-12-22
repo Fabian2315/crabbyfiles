@@ -79,8 +79,12 @@ Known gaps / not proven:
   deletes toggle, conflict/failure rows) and dials for real
   on a worker thread (foundation TLS, plain loopback only,
   discovery when unconfigured, address book/state/server
-  sidecars, password never persisted). Still owed: Digest
-  auth, OAuth, and real-server proof.
+  sidecars, password never persisted). Digest auth landed
+  2026-12-22 (`src/dav_digest.rs`: RFC 7616 MD5/SHA-256,
+  -sess, qop auth/auth-int, stale, charset username*,
+  userhash; Basic sessions upgrade on a Digest 401, Bearer
+  never downgrades; no SHA-512-256). Still owed: OAuth
+  flow and real-server proof.
 - DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
   disposition parsing and a safe follow-up planner in
   `src/dsn.rs` (delayed is never final, permanent failures are
@@ -102,3 +106,32 @@ declared when advertised) by existing design; charsets beyond
 the listed set still fall back to lossy UTF-8; agent `health`
 is a library facade verb, bus wiring/catalog counts are owned
 outside this crate and unchanged by Leap-2.
+
+MIME corpus notes (2026-12-21): `tests/mime_hostile_corpus.rs`
+pins RFC 5322/2045-2049 parse+generate round trips (groups,
+comments, CFWS, digest defaults, transport padding, QP
+generation, injection refusal). Still owed/honest: real-server
+IMAP/SMTP interop and other clients importing our .eml/mbox;
+multi-byte charset tables (Shift_JIS/GB18030/EUC-JP) fall back
+to lossy UTF-8; quoted-string local parts (`"a b"@x`) and
+domain literals (`a@[127.0.0.1]`) are refused as invalid;
+duplicate singleton headers read first-wins rather than being
+rejected; a multipart with no/invalid boundary is preserved as
+raw body text, not reconstructed.
+
+Sync reconciliation notes (2026-12-21): UIDVALIDITY changes
+relabel pending-move copies filed in other folders by
+Message-ID and start a fresh modseq epoch; flag records are
+modseq-ordered; duplicate local copies of one UID reconcile
+together; IDLE events require a label naming that folder and
+validity; vanished mailboxes are reported with local mail
+kept. Still owed/honest: UID reuse inside one validity is
+only detected on batched-header cycles (CONDSTORE/QRESYNC
+records carry no Message-ID, so a reused UID there keeps the
+old body until a header cycle); a pending move whose message
+falls outside the sync window on a validity change loses its
+stale label and becomes local-only until the server copy
+re-enters the window; a move that landed on the server but
+whose local label rewrite was lost (crash between MOVE and
+persist) can still duplicate on the next destination sync;
+real-server proof for all of the above is still owed.

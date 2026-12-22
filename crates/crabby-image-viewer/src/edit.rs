@@ -311,6 +311,44 @@ impl Default for EditStack {
     }
 }
 
+/// Filter labels the sidecar may name (the GUI filter set;
+/// `tools::filter_from_label` maps them to filters). An
+/// unknown label is structural corruption: it was accepted by
+/// every edit verb and rejected only at export, leaving the
+/// photo unexportable while edits reported success.
+pub(crate) fn is_known_filter_label(label: &str) -> bool {
+    matches!(
+        label,
+        "None"
+            | "Blur"
+            | "Gaussian Blur"
+            | "Sharpen"
+            | "Edge"
+            | "Edge Detect"
+            | "Emboss"
+            | "Median"
+            | "Median (denoise)"
+            | "Pixelate"
+            | "Posterize"
+            | "Invert"
+    )
+}
+
+/// The `filter <label>` line's label in a sidecar, however it
+/// is whitespace-separated. The export/agent/GUI scans each
+/// looked for the literal `"filter "` prefix, so a tab-form
+/// line parsed as a filter here and silently vanished there.
+pub fn sidecar_filter_label(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("filter")?;
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return None;
+        }
+        let label = rest.trim();
+        (!label.is_empty()).then_some(label)
+    })
+}
+
 impl EditStack {
     pub fn clamped(self) -> EditStack {
         EditStack {
@@ -344,7 +382,13 @@ impl EditStack {
 
     /// Materialize the edited image. The source is never mutated.
     pub fn render(&self, src: &Image) -> Image {
-        if src.width == 0 || src.height == 0 {
+        // Mismatched dims/pixels overflowed crop/orient
+        // capacity and index math (100000x100000 with ten
+        // pixels panicked); refuse as empty instead.
+        if src.width == 0
+            || src.height == 0
+            || src.pixels.len() as u64 != src.width as u64 * src.height as u64
+        {
             return Image::new(0, 0, Vec::new());
         }
         let stack = self.clamped();
@@ -363,10 +407,14 @@ impl EditStack {
     pub fn to_sidecar(&self) -> String {
         let s = self.clamped();
         format!(
-            "crabby-edit 1\ncrop {:.5} {:.5} {:.5} {:.5}\nturns {}\nflip {} {}\nstraighten {:.3}\n\
-             exposure {:.4}\nbrightness {:.4}\ncontrast {:.4}\nhighlights {:.4}\nshadows {:.4}\n\
-             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n\
-             hue {:.3}\ngrayscale {:.4}\nsepia {:.4}\n",
+            // Shortest round-trip float formatting: fixed
+            // decimals quantized small adjustments to zero,
+            // so the applied edit differed from the reloaded
+            // one while reporting success.
+            "crabby-edit 1\ncrop {} {} {} {}\nturns {}\nflip {} {}\nstraighten {}\n\
+             exposure {}\nbrightness {}\ncontrast {}\nhighlights {}\nshadows {}\n\
+             saturation {}\ntemperature {}\ntint {}\nvignette {}\nblacks {}\nwhites {}\n\
+             hue {}\ngrayscale {}\nsepia {}\n",
             s.crop.x,
             s.crop.y,
             s.crop.w,
@@ -403,6 +451,11 @@ impl EditStack {
     /// The `filter <label>` line the GUI appends is accepted
     /// here (its label is validated by the filter owner).
     pub fn from_sidecar(text: &str) -> Option<EditStack> {
+        // The load cap is 64 KiB; raw-text callers must not
+        // materialize token vectors from unbounded input.
+        if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
+            return None;
+        }
         let mut lines = text.lines();
         if lines.next()?.trim() != "crabby-edit 1" {
             return None;
@@ -459,9 +512,12 @@ impl EditStack {
                     stack.flip_v = rest[1] == "1";
                 }
                 "filter" => {
-                    // Label may contain spaces ("Gaussian Blur");
-                    // presence is all this layer checks.
-                    if rest.is_empty() {
+                    // Label may contain spaces ("Gaussian Blur").
+                    // It must be a known filter: an unknown label
+                    // made the sidecar corrupt-and-preserved like
+                    // an unknown key, instead of a stack every
+                    // edit verb accepted and export rejected.
+                    if !is_known_filter_label(&rest.join(" ")) {
                         return None;
                     }
                 }
@@ -482,6 +538,46 @@ impl EditStack {
                 "sepia" => stack.adj.sepia = nums(1)?[0],
                 _ => return None,
             }
+        }
+        // In-domain, as documented: a finite but absurd
+        // value (brightness 999, crop escaping the frame)
+        // is a corrupt/foreign sidecar, not an edit to
+        // silently clamp into a different one. Bounds are
+        // the clamped() domains, with a hair of tolerance
+        // for the writer's decimal rounding.
+        let adj = &stack.adj;
+        let in_range = |v: f32, lo: f32, hi: f32| v >= lo - 0.001 && v <= hi + 0.001;
+        let crop = &stack.crop;
+        let valid = in_range(crop.x, 0.0, 1.0)
+            && in_range(crop.y, 0.0, 1.0)
+            // Minimum crop size is the clamped() domain
+            // floor: a zero/tiny crop clamped into a
+            // different edit instead of rejecting.
+            && in_range(crop.w, 0.02, 1.0)
+            && in_range(crop.h, 0.02, 1.0)
+            && crop.x + crop.w <= 1.001
+            && crop.y + crop.h <= 1.001
+            && in_range(stack.straighten_deg, -15.0, 15.0)
+            && in_range(adj.exposure_ev, -3.0, 3.0)
+            && in_range(adj.hue_degrees, -180.0, 180.0)
+            && [
+                adj.brightness,
+                adj.contrast,
+                adj.highlights,
+                adj.shadows,
+                adj.saturation,
+                adj.temperature,
+                adj.tint,
+                adj.blacks,
+                adj.whites,
+            ]
+            .iter()
+            .all(|&v| in_range(v, -1.0, 1.0))
+            && [adj.vignette, adj.grayscale, adj.sepia]
+                .iter()
+                .all(|&v| in_range(v, 0.0, 1.0));
+        if !valid {
+            return None;
         }
         Some(stack.clamped())
     }
@@ -552,8 +648,11 @@ impl EditHistory {
         if next == self.current && filter == self.current_filter {
             return false;
         }
-        self.past
-            .push((label.into(), self.current, self.current_filter));
+        self.past.push((
+            label.into().chars().take(256).collect(),
+            self.current,
+            self.current_filter,
+        ));
         // Cap history so a long session cannot grow unbounded.
         if self.past.len() > 100 {
             self.past.remove(0);
@@ -609,8 +708,11 @@ impl EditHistory {
         if self.current == start.clamped() {
             return false;
         }
-        self.past
-            .push((label.into(), start.clamped(), self.current_filter));
+        self.past.push((
+            label.into().chars().take(256).collect(),
+            start.clamped(),
+            self.current_filter,
+        ));
         if self.past.len() > 100 {
             self.past.remove(0);
         }
@@ -627,7 +729,7 @@ impl EditHistory {
 fn crop_image(src: &Image, crop: CropRect) -> Image {
     let (x0, y0, x1, y1) = crop.pixel_bounds(src.width, src.height);
     let (w, h) = (x1 - x0, y1 - y0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in y0..y1 {
         for x in x0..x1 {
             pixels.push(src.pixel(x, y));
@@ -639,7 +741,7 @@ fn crop_image(src: &Image, crop: CropRect) -> Image {
 fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
     let (w, h) = (src.width, src.height);
     let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
-    let mut pixels = vec![0u32; (ow * oh) as usize];
+    let mut pixels = vec![0u32; (ow as u64 * oh as u64) as usize];
     for y in 0..h {
         for x in 0..w {
             // Quarter turns clockwise, then flips in output space.
@@ -655,7 +757,7 @@ fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
             if flip_v {
                 oy = oh - 1 - oy;
             }
-            pixels[(oy * ow + ox) as usize] = src.pixel(x, y);
+            pixels[(oy as u64 * ow as u64 + ox as u64) as usize] = src.pixel(x, y);
         }
     }
     Image::new(ow, oh, pixels)
@@ -668,7 +770,7 @@ fn rotate_bilinear(src: &Image, deg: f32) -> Image {
     let rad = deg.to_radians();
     let (sin, cos) = rad.sin_cos();
     let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x as f32 - cx, y as f32 - cy);
@@ -844,23 +946,31 @@ impl Histogram {
     /// Fraction of pixels clipped at black (luma <= 2) / white
     /// (luma >= 253): the editor's clipping warnings.
     pub fn clipped(&self) -> (f32, f32) {
-        if self.total == 0 {
+        // Forged bins (public fields) could sum past
+        // `total` and report >100% clipped.
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        // Forged total past the bin sum reported ~0% clipped
+        // for an all-black histogram; bins are the truth.
+        let total = bin_total;
+        if total == 0 {
             return (0.0, 0.0);
         }
         let black: u64 = self.luma[..=2].iter().map(|&n| n as u64).sum();
         let white: u64 = self.luma[253..].iter().map(|&n| n as u64).sum();
         (
-            black as f32 / self.total as f32,
-            white as f32 / self.total as f32,
+            (black as f64 / total as f64) as f32,
+            (white as f64 / total as f64) as f32,
         )
     }
 
     /// Luma value at a percentile (0..=1), for auto-enhance.
     pub fn luma_percentile(&self, p: f32) -> u8 {
-        if self.total == 0 {
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        let total = bin_total;
+        if total == 0 || !p.is_finite() {
             return 0;
         }
-        let target = (self.total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
+        let target = (total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
         let mut acc = 0u64;
         for (i, &n) in self.luma.iter().enumerate() {
             acc += n as u64;
@@ -883,13 +993,16 @@ impl Histogram {
     /// drew luma only even though the per-channel bins were
     /// already computed.
     pub fn channel_bars(&self, bars: usize) -> [Vec<f32>; 3] {
+        // Cap: bars is a drawing width; an absurd count was
+        // an allocation attempt and `i * bars` overflow.
+        let bars = bars.min(4096);
         if bars == 0 {
             return [Vec::new(), Vec::new(), Vec::new()];
         }
         let raw: [Vec<u32>; 3] = [&self.r, &self.g, &self.b].map(|bins| {
             let mut out = vec![0u32; bars];
             for (i, &n) in bins.iter().enumerate() {
-                out[i * bars / 256] += n;
+                out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
             }
             out
         });
@@ -907,12 +1020,13 @@ impl Histogram {
     }
 
     fn downsample(bins: &[u32; 256], bars: usize) -> Vec<f32> {
+        let bars = bars.min(4096);
         if bars == 0 {
             return Vec::new();
         }
         let mut out = vec![0u32; bars];
         for (i, &n) in bins.iter().enumerate() {
-            out[i * bars / 256] += n;
+            out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
         }
         let max = *out.iter().max().unwrap_or(&1) as f32;
         out.iter()
@@ -927,11 +1041,16 @@ impl Histogram {
             return [0.0; 3];
         }
         [&self.r, &self.g, &self.b].map(|bins| {
-            bins.iter()
+            // Denominator at least the bin sum, so forged
+            // bins cannot report a mean past 255.
+            let bin_total: u64 = bins.iter().map(|&n| n as u64).sum();
+            let total = bin_total.max(1) as f64;
+            (bins
+                .iter()
                 .enumerate()
                 .map(|(v, &n)| v as f64 * n as f64)
-                .sum::<f64>() as f32
-                / self.total as f32
+                .sum::<f64>()
+                / total) as f32
         })
     }
 }
@@ -940,6 +1059,14 @@ impl Histogram {
 /// saturation suggestion. Returns neutral adjustments for empty or
 /// already well-exposed images rather than inventing a change.
 pub fn auto_enhance(img: &Image) -> Adjustments {
+    // A dims/pixels mismatch invented adjustments where
+    // analyze() reports "empty".
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Adjustments::default();
+    }
     let hist = Histogram::compute(img);
     if hist.total == 0 {
         return Adjustments::default();
@@ -1059,6 +1186,15 @@ impl ExportFormat {
     }
 }
 
+/// One channel flattened onto white (PPM/BMP have no alpha;
+/// dropping the alpha byte exported transparent red as
+/// saturated red, unlike the JPEG/PCX paths which flatten).
+fn flattened_channel(px: u32, shift: u32) -> u8 {
+    let a = (px >> 24) & 0xff;
+    let c = (px >> shift) & 0xff;
+    ((c * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
 pub fn encode_ppm(img: &Image) -> Vec<u8> {
     if img.width == 0
         || img.height == 0
@@ -1070,9 +1206,9 @@ pub fn encode_ppm(img: &Image) -> Vec<u8> {
     out.reserve(img.pixels.len() * 3);
     for px in &img.pixels {
         out.extend_from_slice(&[
-            ((px >> 16) & 0xff) as u8,
-            ((px >> 8) & 0xff) as u8,
-            (px & 0xff) as u8,
+            flattened_channel(*px, 16),
+            flattened_channel(*px, 8),
+            flattened_channel(*px, 0),
         ]);
     }
     out
@@ -1115,9 +1251,9 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
         for x in 0..w {
             let px = img.pixel(x, y);
             out.extend_from_slice(&[
-                (px & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                ((px >> 16) & 0xff) as u8,
+                flattened_channel(px, 0),
+                flattened_channel(px, 8),
+                flattened_channel(px, 16),
             ]);
         }
         out.extend(std::iter::repeat(0u8).take(pad));
@@ -1134,6 +1270,14 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
 /// re-exporting after more edits used to silently clobber the
 /// previous export, which may be the only copy of that edit.
 pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    // An empty encode (mismatched image) written as a
+    // 0-byte file reported export success for no image.
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write an empty export",
+        ));
+    }
     for n in 1..=999u32 {
         let candidate = if n == 1 {
             desired.to_path_buf()

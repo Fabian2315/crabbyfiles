@@ -150,6 +150,7 @@
 
 pub mod agent;
 pub mod archive;
+pub mod archive_browse;
 pub mod bzip2;
 pub mod cab;
 pub mod checksum;
@@ -204,6 +205,7 @@ pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
 pub mod trash_service;
+pub mod unicode_norm;
 pub mod update;
 pub mod viewport;
 pub mod volumes;
@@ -218,8 +220,9 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
-    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan,
+    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile,
+    AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -275,9 +278,10 @@ pub use folder_compare::{
     apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
     sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+    FolderHashMode, FolderRenameCandidate, FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
+    FolderSyncApplyOptions, FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan,
+    FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES,
+    MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
@@ -323,13 +327,13 @@ pub use ntfs_acl::{
 };
 pub use opjournal::{
     assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
-    execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
+    execute_recovery, execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
     plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
     requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
-    JournalStep, JournalStepKind, JournalStore, JournalTransaction, PlanError, PlannedRename,
-    RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
-    StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
+    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError,
+    PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue,
+    RenameRequest, StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
     MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{
@@ -337,9 +341,9 @@ pub use opqueue::{
     OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
-    copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
-    CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
-    MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
+    copy_path, copy_path_report, delete_path, delete_path_report, delete_path_report_progress,
+    move_path, ConflictPolicy, CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult,
+    UndoAction, UndoStack, MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
 };
 pub use organize_plan::{
     format_organize_plan_text, organize_category_for_extension, organize_extension_of,
@@ -383,8 +387,9 @@ pub use rename::{
     RenamePlan, RenamePreview, RenameSpec, RenameStatus, RenameSummary,
 };
 pub use search::{
-    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
-    SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
+    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, RefreshStats, SearchFilters,
+    SearchIndex, SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES, MAX_CONTENT_PHRASE_TOKENS,
+    MAX_QUERY_TERMS, MAX_QUERY_TERM_CHARS,
 };
 pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,
@@ -436,13 +441,14 @@ pub use transfer_plan::{
 };
 pub use trash::{Trash, TrashItem};
 pub use trash_service::{
-    choose_trash_root, directorysizes_stamp, encode_recycle_info_v2, filetime_to_unix,
-    format_directorysizes, parse_deletion_date, parse_directorysizes, parse_recycle_info,
-    scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of, trash_age_days,
-    trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, OrphanPurge,
-    PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy,
-    RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize, TrashSort, TrashStats,
-    TRASH_SIZE_MAX_ENTRIES,
+    choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
+    encode_recycle_info_v2, filetime_to_unix, format_directorysizes, mount_point_for_path,
+    parse_deletion_date, parse_directorysizes, parse_proc_status_uid, parse_recycle_info,
+    probe_volume_trash, scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of,
+    trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
+    OrphanPurge, PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo,
+    RestorePolicy, RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize,
+    TrashSort, TrashStats, VolumeTrashProbe, TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,
@@ -473,11 +479,13 @@ pub use net::{
 };
 
 pub use library::{
-    compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
-    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, FolderViewState,
-    FolderViewStore, ItemMeta, LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState,
-    Recents, Section, Session, SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState,
-    ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP, SESSION_HISTORY_CAP,
+    compare_trees, history_navigate, history_step, parse_sections, plan_organize, plan_sync, quote,
+    unique_path, unquote, unquote_array, Collection, CompareOptions, DiffEntry, DiffKind,
+    Favorites, FolderViewState, FolderViewStore, ItemMeta, LibraryStore, OrganizeMove,
+    OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session, SyncAction, SyncActionKind,
+    SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP,
+    SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS, SESSION_PATH_MAX_BYTES,
+    SESSION_TAB_SELECTION_CAP,
 };
 
 pub use sftp::{

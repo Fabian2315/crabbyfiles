@@ -108,6 +108,14 @@ SelectionClear, but until then it can outlive the seam it
 serves if nothing else takes the clipboard. The loop
 mode tracks and restarts its serve process if it dies.
 
+Seam state is fail-closed: state/agent/tool paths must be
+canonical absolute paths with no symlinked component, seam
+files swapped for symlinks or non-regular files mid-loop
+refuse the cycle, a malformed `window-control.applied`
+refuses instead of replaying requests, and a duplicate
+feed id resolves to no title (counted unapplied) rather
+than a first-wins guess.
+
 ## Honest limits
 
 - Evidence is fixture enumerator/clipboard bytes and fake

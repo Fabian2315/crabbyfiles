@@ -27,7 +27,7 @@
 //! stripped and counted, never echoed. Caps and
 //! char-boundary safety throughout; no panics.
 
-use crate::model::{looks_sensitive, Entry};
+use crate::model::{looks_sensitive, secret_key_strength, Entry};
 
 /// Input byte cap.
 pub const MAX_SMART_INPUT_BYTES: usize = 512 * 1024;
@@ -253,11 +253,20 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
                     false
                 } else {
                     // A secret riding in a kept parameter
-                    // must not pass (checked per value: the
-                    // whole-URL detector flags any long URL
-                    // containing a digit).
+                    // must not pass. The value is checked,
+                    // and so is the whole decoded pair when
+                    // the (decoded) parameter name itself
+                    // names a secret: `api_key=hunter2x`
+                    // names the secret in the name while
+                    // the value alone reads benign. Checking
+                    // every pair whole would flag ordinary
+                    // long values (`url=javascript:…`) as
+                    // long mixed tokens.
                     let value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
-                    if looks_sensitive(&percent_decode(value, true)) {
+                    if looks_sensitive(&percent_decode(value, true))
+                        || (secret_key_strength(&decoded_name).is_some()
+                            && looks_sensitive(&percent_decode(pair, true)))
+                    {
                         kept_secret = true;
                     }
                     true
@@ -272,6 +281,18 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
     });
 
     if kept_secret {
+        return Err("sensitive content is refused".into());
+    }
+    // Secrets also ride in the path and fragment
+    // (`/reset/<token>`, `#access_token=…`); the query
+    // check above never sees them. Checked per component
+    // (percent-decoded) for the same reason as query
+    // values: the whole-URL detector flags long URLs.
+    if looks_sensitive(&percent_decode(path, true))
+        || fragment
+            .as_deref()
+            .is_some_and(|f| looks_sensitive(&percent_decode(f, true)))
+    {
         return Err("sensitive content is refused".into());
     }
     let mut url = format!("{scheme}://{host}{path}");
@@ -582,7 +603,14 @@ pub fn unwrap_paragraphs(input: &str) -> Result<(String, usize), String> {
             _ => out.push(line.trim().to_string()),
         }
     }
-    Ok((out.join("\n"), joins))
+    let joined = out.join("\n");
+    // Hyphen-joining can assemble a secret the input
+    // guard could not see (`ghp_abcdefg-\nhij…`); the
+    // output must be re-checked, not just the input.
+    if looks_sensitive(&joined) {
+        return Err("sensitive content is refused".into());
+    }
+    Ok((joined, joins))
 }
 
 /// Wrap prose lines at `width` columns on word boundaries.
@@ -813,6 +841,12 @@ pub fn run_pipeline(input: &str, steps: &[SmartStep]) -> Result<(String, Pipelin
     };
     for step in steps {
         let (next, changes) = step.apply(&text)?;
+        // A step can assemble a secret from fragments the
+        // input guard passed; never hand back output that
+        // looks sensitive.
+        if looks_sensitive(&next) {
+            return Err("sensitive content is refused".into());
+        }
         report.steps.push((step.token(), changes));
         text = next;
     }

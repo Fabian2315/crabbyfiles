@@ -74,6 +74,13 @@ audit, and undo — not a network endpoint.
   counts, bounded result pagination, and typo-correction
   suggestions drawn only from candidate titles. Model only;
   overlay/agent wiring is owed (no UI surface changed).
+- `query_recovery` — query diagnostics + zero-result recovery:
+  validates a query against the operator grammar the index
+  really implements (invalid/empty values, near-miss operator
+  names with a rewritten fix, contradictory ext/kind/size/date
+  filters, term caps), and plans ordered widening rewrites
+  built only from the user's own tokens. Model only; overlay
+  chips rendering is owed, like `explain`.
 - `calc` — arithmetic evaluator (`+ - * / % ^`, parens,
   percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/trig).
 - `agent` — semantic facade: query/execute/undo behind

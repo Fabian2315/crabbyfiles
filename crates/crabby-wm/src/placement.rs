@@ -215,7 +215,10 @@ pub fn overlap_area(a: Geo, b: Geo) -> i64 {
 /// repeatedly, which correctly penalises burying the new
 /// window under a pile).
 pub fn total_overlap(candidate: Geo, existing: &[Geo]) -> i64 {
-    existing.iter().map(|e| overlap_area(candidate, *e)).sum()
+    existing
+        .iter()
+        .map(|e| overlap_area(candidate, *e))
+        .fold(0i64, i64::saturating_add)
 }
 
 /// How a new floating window chooses its starting rect.
@@ -300,19 +303,34 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
     let w = req.w.clamp(1, area.w.max(1));
     let h = req.h.clamp(1, area.h.max(1));
     let raw = match req.strategy {
-        PlacementStrategy::Center => {
-            Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
-        }
+        PlacementStrategy::Center => Geo::new(
+            area.x.saturating_add((area.w - w) / 2),
+            area.y.saturating_add((area.h - h) / 2),
+            w,
+            h,
+        ),
         PlacementStrategy::Cascade => cascade_rect(area, req.cascade_index, w, h),
         PlacementStrategy::Smart => smart_place(area, w, h, &req.existing),
         PlacementStrategy::UnderPointer => match req.pointer {
-            Some((px, py)) => Geo::new(px - w / 2, py - h / 2, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            Some((px, py)) => Geo::new(px.saturating_sub(w / 2), py.saturating_sub(h / 2), w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
-        PlacementStrategy::TopLeft => Geo::new(area.x + 16, area.y + 16, w, h),
+        PlacementStrategy::TopLeft => {
+            Geo::new(area.x.saturating_add(16), area.y.saturating_add(16), w, h)
+        }
         PlacementStrategy::AppRequested => match req.requested {
             Some(r) => Geo::new(r.x, r.y, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
     };
     let clamped = raw.clamped_inside(area);
@@ -338,6 +356,12 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
 /// are deterministic.
 pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     let area = area.sanitized();
+    // Sanitise and cap the existing set once: candidate
+    // generation and scoring both use this bounded set, so
+    // hostile rects (right() == i32::MAX) cannot overflow
+    // candidate arithmetic and scoring stays bounded.
+    let existing: Vec<Geo> = existing.iter().take(64).map(|e| e.sanitized()).collect();
+    let existing = &existing[..];
     let w = w.clamp(1, area.w.max(1));
     let h = h.clamp(1, area.h.max(1));
     let max_x = area.right() - w;
@@ -369,14 +393,20 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     // Flush against existing windows (with a 1px breathing
     // gap so borders do not merge visually).
     for e in existing.iter().take(64) {
-        push(e.right() + 1, e.y);
-        push(e.x - w - 1, e.y);
-        push(e.x, e.bottom() + 1);
-        push(e.x, e.y - h - 1);
-        push(e.right() + 1, e.bottom() - h);
-        push(e.x - w - 1, e.bottom() - h);
-        push(e.right() - w, e.bottom() + 1);
-        push(e.right() - w, e.y - h - 1);
+        push(e.right().saturating_add(1), e.y);
+        push(e.x.saturating_sub(w).saturating_sub(1), e.y);
+        push(e.x, e.bottom().saturating_add(1));
+        push(e.x, e.y.saturating_sub(h).saturating_sub(1));
+        push(e.right().saturating_add(1), e.bottom().saturating_sub(h));
+        push(
+            e.x.saturating_sub(w).saturating_sub(1),
+            e.bottom().saturating_sub(h),
+        );
+        push(e.right().saturating_sub(w), e.bottom().saturating_add(1));
+        push(
+            e.right().saturating_sub(w),
+            e.y.saturating_sub(h).saturating_sub(1),
+        );
     }
     // Coarse grid fallback for crowded desktops.
     for gy in 0..4 {
@@ -453,10 +483,7 @@ impl StackLayer {
         StackLayer::Fullscreen,
     ];
     pub fn from_label(s: &str) -> Option<StackLayer> {
-        StackLayer::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        StackLayer::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -677,6 +704,17 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_under_pointer_extreme_pointer_no_overflow() {
+        let mut r = request(PlacementStrategy::UnderPointer);
+        r.pointer = Some((i32::MIN, i32::MIN));
+        let out = place_window(&r);
+        assert_eq!((out.rect.x, out.rect.y), (0, 0));
+        r.pointer = Some((i32::MAX, i32::MAX));
+        let out = place_window(&r);
+        assert!(out.rect.right() <= 1920 && out.rect.bottom() <= 1080);
+    }
     use super::*;
     use crate::model::demo_wm;
 
@@ -924,5 +962,35 @@ mod tests {
         assert_eq!(occupying_rects(&wm, ws, Some(id)).len(), before - 1);
         wm.set_state(id, WindowState::Minimized).ok();
         assert_eq!(occupying_rects(&wm, ws, None).len(), before - 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn smart_place_hostile_existing_never_panics() {
+        let area = Geo::new(0, 0, 1920, 1080);
+        let existing = vec![Geo::new(i32::MAX - 10, i32::MIN + 10, 100, 100); 5000];
+        let out = smart_place(area, 800, 600, &existing);
+        assert!(out.x >= 0 && out.y >= 0 && out.right() <= 1920 && out.bottom() <= 1080);
+        assert_eq!(
+            total_overlap(area, &[Geo::new(0, 0, i32::MAX, i32::MAX); 4]),
+            4 * 1920 * 1080
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_stack_layer_label_exact() {
+        for bad in ["above", "Above", "fullscreen", "Desktop ", "Dock "] {
+            assert_eq!(StackLayer::from_label(bad), None, "{bad:?}");
+        }
+        for l in StackLayer::ALL {
+            assert_eq!(StackLayer::from_label(l.label()), Some(l));
+        }
     }
 }
