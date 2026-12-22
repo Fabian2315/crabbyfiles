@@ -550,8 +550,11 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 }
 
 fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
+    // Last occurrence wins: incremental updates append a revised
+    // info dictionary, and the newest revision is authoritative.
     let key = key.as_bytes();
     let mut from = 0;
+    let mut found: Option<String> = None;
     while let Some(rel) = find_subslice(&data[from..], key) {
         let mut i = from + rel + key.len();
         // Key must not continue as a longer name (e.g. /TitleX).
@@ -602,19 +605,27 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
                     }
                     i += 1;
                 }
-                return Some(decode_pdf_text(&out));
+                found = Some(decode_pdf_text(&out));
+                from = i;
             }
             Some(b'<') if data.get(i + 1) != Some(&b'<') => {
                 let start = i + 1;
-                let end = data[start..].iter().position(|&b| b == b'>')? + start;
+                let Some(end) = data[start..].iter().position(|&b| b == b'>') else {
+                    break;
+                };
+                let end = end + start;
                 let hex: Vec<u8> = data[start..end]
                     .iter()
                     .copied()
                     .filter(|b| !b.is_ascii_whitespace())
                     .collect();
                 let mut bytes = Vec::new();
+                let mut valid = true;
                 for pair in hex.chunks(2) {
-                    let s = std::str::from_utf8(pair).ok()?;
+                    let Ok(s) = std::str::from_utf8(pair) else {
+                        valid = false;
+                        break;
+                    };
                     let padded;
                     let s = if s.len() == 1 {
                         padded = format!("{s}0");
@@ -622,9 +633,18 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
                     } else {
                         s
                     };
-                    bytes.push(u8::from_str_radix(s, 16).ok()?);
+                    match u8::from_str_radix(s, 16) {
+                        Ok(b) => bytes.push(b),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
                 }
-                return Some(decode_pdf_text(&bytes));
+                if valid {
+                    found = Some(decode_pdf_text(&bytes));
+                }
+                from = end + 1;
             }
             _ => {
                 from = i;
@@ -632,7 +652,7 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
             }
         }
     }
-    None
+    found
 }
 
 fn decode_pdf_text(bytes: &[u8]) -> String {
@@ -3718,6 +3738,15 @@ mod tests {
         assert_eq!(meta.get("Author"), Some("Bob"));
         assert_eq!(meta.get("Producer"), Some("Crabby"));
         assert_eq!(meta.get("Pages"), Some("2"));
+        // Incremental update: appended revised info wins.
+        let mut revised = pdf.to_vec();
+        revised.extend_from_slice(
+            b"\n3 1 obj << /Title (Revised) /Author <FEFF004300610074> >> endobj\n%%EOF",
+        );
+        let meta = parse_pdf(&revised);
+        assert_eq!(meta.get("Title"), Some("Revised"));
+        assert_eq!(meta.get("Author"), Some("Cat"));
+        assert_eq!(meta.get("Producer"), Some("Crabby"));
     }
 
     #[test]

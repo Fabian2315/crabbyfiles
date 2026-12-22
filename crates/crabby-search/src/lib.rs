@@ -22,8 +22,9 @@
 //! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
-//! when one is supplied (`--clipboard-store`, loaded once
-//! read-only, sensitive entries excluded) and is honestly
+//! when one is supplied (`--clipboard-store`, read-only,
+//! refreshes when the store file changes, sensitive
+//! entries excluded) and is honestly
 //! not wired otherwise, the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
@@ -39,15 +40,18 @@ pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
 pub mod overlay;
+pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod query_recovery;
 pub mod smart_folder;
 pub mod unit_convert;
 
 pub use agent::{
-    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
-    SmartFolderMatchView, SmartFolderView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
+    ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SmartFolderMatchView,
+    SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -82,11 +86,19 @@ pub use overlay::{
     empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
     OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
 };
+pub use overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+    MAX_DIAGNOSTIC_CHIPS, MAX_EXPLANATION_CHIPS, MAX_RECOVERY_CHIPS,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
     conversion_item, conversion_item_from_id, demo_providers, live_providers,
     live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
     ClipboardProvider, FilesProvider, UnitConversionProvider,
+};
+pub use query_recovery::{
+    diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
+    RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,

@@ -972,7 +972,7 @@ impl BpeModel {
             .and_then(|h| h.strip_prefix("merges "))
             .and_then(|n| n.trim().parse().ok())
             .ok_or_else(|| bad("bpe serialization bad merges header"))?;
-        if count + 256 > MAX_BPE_VOCAB {
+        if count > MAX_BPE_VOCAB - 256 {
             return err("bpe merge count exceeds vocabulary cap");
         }
         let mut merges = Vec::with_capacity(count);
@@ -1480,5 +1480,12 @@ mod tests {
         assert!(e.to_string().contains("primary") && !e.message.is_empty());
         let boxed: Box<dyn std::error::Error> = Box::new(e);
         assert!(boxed.to_string().contains("leap23"));
+    }
+    #[test]
+    fn proof7b_bpe_load_huge_count() {
+        for n in [usize::MAX, usize::MAX - 255, 4096] {
+            let text = format!("LEAP23-BPE-1\nmerges {n}\n");
+            assert!(BpeModel::load(&text).is_err(), "{n}");
+        }
     }
 }
