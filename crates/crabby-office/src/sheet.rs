@@ -6047,6 +6047,150 @@ fn volatile_seq() -> u64 {
     })
 }
 
+/// One value as `VALUETOTEXT` renders it. Concise is the
+/// General display; strict quotes text (doubling embedded
+/// quotes) so the result parses back in the formula bar,
+/// while numbers, booleans and errors stay bare. A blank
+/// coerces to `0` in both formats, as in Excel; an error
+/// value becomes its code as text, never an error result.
+fn value_to_text(v: &CellValue, strict: bool) -> String {
+    match v {
+        CellValue::Empty => "0".into(),
+        CellValue::Text(t) if strict => format!("\"{}\"", t.replace('"', "\"\"")),
+        other => other.display(),
+    }
+}
+
+/// `ARRAYTOTEXT` over a grid: concise is the row-major
+/// `, `-joined list in one cell; strict is the array-constant
+/// spelling `{a,b;c,d}` with quoted text. Excel's 32,767-char
+/// cell limit is an honest `#VALUE!`, not truncation (the
+/// same rule `TEXTJOIN` uses).
+fn array_to_text(grid: &ArrayGrid, strict: bool) -> Result<String, String> {
+    let out = if strict {
+        let rows: Vec<String> = grid
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| value_to_text(v, true))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        format!("{{{}}}", rows.join(";"))
+    } else {
+        grid.flatten()
+            .iter()
+            .map(|v| value_to_text(v, false))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if out.chars().count() > 32_767 {
+        return Err("#VALUE!".into());
+    }
+    Ok(out)
+}
+
+/// `TEXTBEFORE` / `TEXTAFTER` core (Excel semantics):
+/// `instance` counts delimiter occurrences from the front
+/// (positive) or the back (negative, scanning from the end
+/// so overlapping delimiters segment in reverse); several
+/// delimiters may be given and the earliest (from the back:
+/// latest-ending) match wins, longest first at one position,
+/// occurrences never overlap. `match_end` adds the end of
+/// the text as one extra virtual occurrence. An empty
+/// delimiter matches immediately: before is empty from the
+/// front / the whole text from the back, after the reverse.
+/// Returns `None` when the requested occurrence does not
+/// exist (the caller applies `if_not_found` / `#N/A`).
+/// Case-insensitive matching folds with Unicode lowercase;
+/// indices are Unicode scalar positions, so a match never
+/// splits a character.
+fn text_before_after(
+    before: bool,
+    text: &str,
+    delimiters: &[String],
+    instance: i64,
+    case_insensitive: bool,
+    match_end: bool,
+) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if delimiters.iter().any(|d| d.is_empty()) {
+        return Some(match (before, instance > 0) {
+            (true, true) | (false, false) => String::new(),
+            _ => text.to_string(),
+        });
+    }
+    let fold = |c: char| -> Vec<char> {
+        if case_insensitive {
+            c.to_lowercase().collect()
+        } else {
+            vec![c]
+        }
+    };
+    let folded: Vec<Vec<char>> = chars.iter().map(|c| fold(*c)).collect();
+    let delims: Vec<Vec<char>> = delimiters.iter().map(|d| d.chars().collect()).collect();
+    // Every (start, end) occurrence, overlaps included;
+    // selection below picks the non-overlapping sequence in
+    // the scan direction.
+    let mut occurrences: Vec<(usize, usize)> = Vec::new();
+    for delim in &delims {
+        if delim.len() > chars.len() {
+            continue;
+        }
+        let folded_delim: Vec<Vec<char>> = delim.iter().map(|c| fold(*c)).collect();
+        for start in 0..=chars.len() - delim.len() {
+            if folded[start..start + delim.len()] == folded_delim[..] {
+                occurrences.push((start, start + delim.len()));
+            }
+        }
+    }
+    if match_end {
+        occurrences.push((chars.len(), chars.len()));
+    }
+    let mut selected: Vec<(usize, usize)> = Vec::new();
+    if instance > 0 {
+        occurrences.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut cursor = 0usize;
+        for (start, end) in occurrences {
+            if start >= cursor {
+                selected.push((start, end));
+                cursor = end;
+            }
+        }
+        let (start, end) = selected.get(instance as usize - 1)?;
+        Some(
+            if before {
+                &chars[..*start]
+            } else {
+                &chars[*end..]
+            }
+            .iter()
+            .collect(),
+        )
+    } else {
+        occurrences.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut cursor = chars.len();
+        for (start, end) in occurrences {
+            if end <= cursor {
+                selected.push((start, end));
+                cursor = start;
+            }
+        }
+        let (start, end) = selected.get(instance.unsigned_abs() as usize - 1)?;
+        Some(
+            if before {
+                &chars[..*start]
+            } else {
+                &chars[*end..]
+            }
+            .iter()
+            .collect(),
+        )
+    }
+}
+
 fn broadcast_dims(a: &ArrayGrid, b: &ArrayGrid) -> Result<(usize, usize), String> {
     let rows = a.height().max(b.height());
     let cols = a.width().max(b.width());
@@ -6078,6 +6222,12 @@ fn contains_array(e: &Expr) -> bool {
         Expr::Call(name, args) => {
             spill::is_spill_function(name)
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
+                // TEXTBEFORE/AFTER broadcast over an array
+                // text (and array if_not_found); an array
+                // delimiter is a delimiter list, not a spill.
+                || (matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER")
+                    && (args.first().is_some_and(contains_array)
+                        || args.get(5).is_some_and(contains_array)))
                 || (is_elementwise_function(name) && args.iter().any(contains_array))
                 // Lazy branch functions return whichever array
                 // the taken branch holds (Leap-26):
@@ -6134,6 +6284,7 @@ fn is_elementwise_function(name: &str) -> bool {
             | "UNICHAR"
             | "UNICODE"
             | "CLEAN"
+            | "VALUETOTEXT"
     )
 }
 
@@ -6144,6 +6295,9 @@ fn is_anchor_expr(e: &Expr) -> bool {
         Expr::Call(name, args) => {
             spill::is_spill_function(name)
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
+                || (matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER")
+                    && (args.first().is_some_and(contains_array)
+                        || args.get(5).is_some_and(contains_array)))
                 || (is_elementwise_function(name) && args.iter().any(contains_array))
                 || (matches!(
                     name.as_str(),
@@ -7053,6 +7207,41 @@ impl Sheet {
                     },
                 }
             }
+            "TEXTBEFORE" | "TEXTAFTER" => {
+                // Broadcast over the text array (and an array
+                // if_not_found); the delimiter argument keeps
+                // its list meaning and the scalar options are
+                // re-evaluated per element by the scalar path.
+                if args.len() < 2 || args.len() > 6 {
+                    return Err("#VALUE!".into());
+                }
+                let texts = self.eval_array(&args[0], visiting)?;
+                let fallback = match args.get(5) {
+                    Some(e) if contains_array(e) => Some(self.eval_array(e, visiting)?),
+                    _ => None,
+                };
+                let (rows, cols) = match &fallback {
+                    Some(grid) => broadcast_dims(&texts, grid)?,
+                    None => (texts.height(), texts.width()),
+                };
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut line = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let mut literal_args: Vec<Expr> = args.to_vec();
+                        literal_args[0] = literal_expr(&broadcast_get(&texts, r, c));
+                        if let Some(grid) = &fallback {
+                            literal_args[5] = literal_expr(&broadcast_get(grid, r, c));
+                        }
+                        line.push(match self.eval_call(name, &literal_args, visiting) {
+                            Ok(v) => v,
+                            Err(e) => CellValue::Error(e),
+                        });
+                    }
+                    out.push(line);
+                }
+                ArrayGrid::new(out)
+            }
             _ => {
                 // Elementwise scalar functions broadcast over
                 // their array arguments: ABS(A1:A3),
@@ -7208,6 +7397,85 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 return Ok(CellValue::Text(joined));
+            }
+            "TEXTBEFORE" | "TEXTAFTER" => {
+                // TEXTBEFORE/TEXTAFTER(text, delimiter,
+                // [instance_num], [match_mode], [match_end],
+                // [if_not_found]): delimiter may be a scalar,
+                // range or array constant (a delimiter list);
+                // if_not_found is lazy and may return any
+                // type. Empty text returns empty text.
+                if args.len() < 2 || args.len() > 6 {
+                    return Err("#VALUE!".into());
+                }
+                let text_value = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &text_value {
+                    return Err(e.clone());
+                }
+                let text = text_value.display();
+                let mut delimiters = Vec::new();
+                for v in self.arg_values(&args[1], visiting)? {
+                    if let CellValue::Error(e) = &v {
+                        return Err(e.clone());
+                    }
+                    delimiters.push(v.display());
+                }
+                let instance = self.scalar_num_arg(args, 2, 1.0, visiting)? as i64;
+                let match_mode = self.scalar_num_arg(args, 3, 0.0, visiting)? as i64;
+                let match_end = self.scalar_num_arg(args, 4, 0.0, visiting)? as i64;
+                if instance == 0 || !matches!(match_mode, 0 | 1) || !matches!(match_end, 0 | 1) {
+                    return Err("#VALUE!".into());
+                }
+                if text.is_empty() {
+                    return Ok(CellValue::Text(String::new()));
+                }
+                if instance.unsigned_abs() > text.chars().count() as u64 {
+                    return Err("#VALUE!".into());
+                }
+                return match text_before_after(
+                    name == "TEXTBEFORE",
+                    &text,
+                    &delimiters,
+                    instance,
+                    match_mode == 1,
+                    match_end == 1,
+                ) {
+                    Some(found) => Ok(CellValue::Text(found)),
+                    None => match args.get(5) {
+                        Some(e) if !matches!(e, Expr::Missing) => self.eval(e, visiting),
+                        _ => Err("#N/A".into()),
+                    },
+                };
+            }
+            "VALUETOTEXT" | "ARRAYTOTEXT" => {
+                // VALUETOTEXT(value, [format]) converts one
+                // value (broadcasting over arrays via the
+                // elementwise path); ARRAYTOTEXT(array,
+                // [format]) renders a whole grid into one
+                // cell. Format 0 concise, 1 strict, anything
+                // else #VALUE!. An error value becomes its
+                // code as text; a cycle still propagates.
+                if args.is_empty() || args.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let format = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
+                if !matches!(format, 0 | 1) {
+                    return Err("#VALUE!".into());
+                }
+                if name == "VALUETOTEXT" {
+                    let value = match self.eval(&args[0], visiting) {
+                        Ok(v) => v,
+                        Err(e) if e == "#CYCLE!" => return Err(e),
+                        Err(e) => CellValue::Error(e),
+                    };
+                    return Ok(CellValue::Text(value_to_text(&value, format == 1)));
+                }
+                let grid = match self.eval_array(&args[0], visiting) {
+                    Ok(grid) => grid,
+                    Err(e) if e == "#CYCLE!" => return Err(e),
+                    Err(e) => ArrayGrid::scalar(CellValue::Error(e)),
+                };
+                return Ok(CellValue::Text(array_to_text(&grid, format == 1)?));
             }
             "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "ISLOGICAL" => {
                 // Information functions never propagate the
@@ -16664,6 +16932,199 @@ mod tests {
         assert_eq!(s.display(CellAddr::parse("J2").unwrap()), "20");
         assert_eq!(s.display(CellAddr::parse("J3").unwrap()), "#N/A");
         assert_eq!(s.display(CellAddr::parse("J4").unwrap()), "#N/A");
+    }
+
+    #[test]
+    fn textbefore_textafter_family() {
+        let mut s = Sheet::new("Sheet1");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        // Basics, instance from front and back, multi-char.
+        assert_eq!(
+            put(&mut s, "A1", "=TEXTBEFORE(\"Red-Blue-Green\",\"-\")"),
+            "Red"
+        );
+        assert_eq!(
+            put(&mut s, "A2", "=TEXTAFTER(\"Red-Blue-Green\",\"-\")"),
+            "Blue-Green"
+        );
+        assert_eq!(
+            put(&mut s, "A3", "=TEXTBEFORE(\"Red-Blue-Green\",\"-\",2)"),
+            "Red-Blue"
+        );
+        assert_eq!(
+            put(&mut s, "A4", "=TEXTAFTER(\"Red-Blue-Green\",\"-\",-1)"),
+            "Green"
+        );
+        assert_eq!(
+            put(&mut s, "A5", "=TEXTBEFORE(\"a::b::c\",\"::\",-1)"),
+            "a::b"
+        );
+        // Delimiter list (array constant and range).
+        assert_eq!(
+            put(&mut s, "A6", "=TEXTBEFORE(\"a.b-c\",{\".\",\"-\"},2)"),
+            "a.b"
+        );
+        s.set(CellAddr::parse("H1").unwrap(), ".");
+        s.set(CellAddr::parse("H2").unwrap(), "-");
+        assert_eq!(put(&mut s, "A7", "=TEXTAFTER(\"a.b-c\",H1:H2,-1)"), "c");
+        // Longest delimiter wins at one position.
+        assert_eq!(
+            put(&mut s, "A8", "=TEXTAFTER(\"a--b\",{\"-\";\"--\"})"),
+            "b"
+        );
+        // Overlapping delimiters segment in scan direction.
+        assert_eq!(put(&mut s, "A9", "=TEXTAFTER(\"a---b\",\"--\")"), "-b");
+        assert_eq!(put(&mut s, "A10", "=TEXTBEFORE(\"a---b\",\"--\",-1)"), "a-");
+        // Case sensitivity: default sensitive, match_mode 1 folds.
+        assert_eq!(put(&mut s, "A11", "=TEXTBEFORE(\"aXbXc\",\"x\")"), "#N/A");
+        assert_eq!(put(&mut s, "A12", "=TEXTBEFORE(\"aXbXc\",\"x\",1,1)"), "a");
+        // match_end: end of text is a virtual occurrence.
+        assert_eq!(
+            put(&mut s, "A13", "=TEXTBEFORE(\"a-b\",\"-\",2,0,1)"),
+            "a-b"
+        );
+        assert_eq!(put(&mut s, "A14", "=TEXTAFTER(\"a-b\",\"-\",2,0,1)"), "");
+        assert_eq!(
+            put(&mut s, "A15", "=TEXTBEFORE(\"a-b\",\"-\",-1,0,1)"),
+            "a-b"
+        );
+        assert_eq!(
+            put(&mut s, "A16", "=TEXTBEFORE(\"abc\",\"|\",1,0,1)"),
+            "abc"
+        );
+        // Not found: #N/A, lazy if_not_found of any type.
+        assert_eq!(put(&mut s, "A17", "=TEXTAFTER(\"abc\",\"|\")"), "#N/A");
+        assert_eq!(
+            put(&mut s, "A18", "=TEXTAFTER(\"abc\",\"|\",1,0,0,\"none\")"),
+            "none"
+        );
+        assert_eq!(
+            put(&mut s, "A19", "=TEXTAFTER(\"a|b\",\"|\",1,0,0,1/0)"),
+            "b"
+        );
+        assert_eq!(
+            put(&mut s, "A20", "=TEXTBEFORE(\"abc\",\"|\",,,,\"whole\")"),
+            "whole"
+        );
+        // Empty delimiter matches immediately, both directions.
+        assert_eq!(put(&mut s, "A21", "=TEXTBEFORE(\"abc\",\"\")"), "");
+        assert_eq!(put(&mut s, "A22", "=TEXTAFTER(\"abc\",\"\")"), "abc");
+        assert_eq!(put(&mut s, "A23", "=TEXTBEFORE(\"abc\",\"\",-1)"), "abc");
+        assert_eq!(put(&mut s, "A24", "=TEXTAFTER(\"abc\",\"\",-1)"), "");
+        // Empty text, wildcards are literal, errors propagate.
+        assert_eq!(put(&mut s, "A25", "=TEXTBEFORE(\"\",\"-\")"), "");
+        assert_eq!(put(&mut s, "A26", "=TEXTAFTER(\"a*b\",\"*\")"), "b");
+        assert_eq!(put(&mut s, "A27", "=TEXTBEFORE(1/0,\"-\")"), "#DIV/0!");
+        // Invalid instance / modes.
+        assert_eq!(
+            put(&mut s, "A28", "=TEXTBEFORE(\"a-b\",\"-\",0)"),
+            "#VALUE!"
+        );
+        assert_eq!(
+            put(&mut s, "A29", "=TEXTBEFORE(\"a-b\",\"-\",99)"),
+            "#VALUE!"
+        );
+        assert_eq!(
+            put(&mut s, "A30", "=TEXTBEFORE(\"a-b\",\"-\",1,2)"),
+            "#VALUE!"
+        );
+        assert_eq!(
+            put(&mut s, "A31", "=TEXTBEFORE(\"a-b\",\"-\",1,0,2)"),
+            "#VALUE!"
+        );
+        assert_eq!(put(&mut s, "A32", "=TEXTBEFORE(\"a-b\")"), "#VALUE!");
+        // Unicode text/delimiter never split a scalar.
+        assert_eq!(
+            put(&mut s, "A33", "=TEXTAFTER(\"caf\\u{e9}-x\",\"-\")"),
+            "x"
+        );
+    }
+
+    #[test]
+    fn valuetotext_arraytotext_family() {
+        let mut s = Sheet::new("Sheet1");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        s.set(CellAddr::parse("A1").unwrap(), "Hello");
+        s.set(CellAddr::parse("A2").unwrap(), "1234.5");
+        s.set(CellAddr::parse("B1").unwrap(), "TRUE");
+        // Concise passes text through, converts the rest.
+        assert_eq!(put(&mut s, "C1", "=VALUETOTEXT(A1)"), "Hello");
+        assert_eq!(put(&mut s, "C2", "=VALUETOTEXT(A2)"), "1234.5");
+        assert_eq!(put(&mut s, "C3", "=VALUETOTEXT(B1)"), "TRUE");
+        assert_eq!(put(&mut s, "C4", "=VALUETOTEXT(Z9)"), "0");
+        // Strict quotes text only, doubling embedded quotes.
+        assert_eq!(put(&mut s, "C5", "=VALUETOTEXT(A1,1)"), "\"Hello\"");
+        assert_eq!(put(&mut s, "C6", "=VALUETOTEXT(A2,1)"), "1234.5");
+        assert_eq!(
+            put(&mut s, "C7", "=VALUETOTEXT(\"say \"\"hi\"\"\",1)"),
+            "\"say \"\"hi\"\"\""
+        );
+        // An error value becomes its code as text.
+        assert_eq!(put(&mut s, "C8", "=VALUETOTEXT(1/0)"), "#DIV/0!");
+        assert_eq!(put(&mut s, "C9", "=VALUETOTEXT(NA(),1)"), "#N/A");
+        // Bad format / arity.
+        assert_eq!(put(&mut s, "C10", "=VALUETOTEXT(A1,2)"), "#VALUE!");
+        assert_eq!(put(&mut s, "C11", "=VALUETOTEXT()"), "#VALUE!");
+        // ARRAYTOTEXT concise joins row-major; strict is the
+        // array-constant spelling with row delimiters.
+        assert_eq!(
+            put(&mut s, "C12", "=ARRAYTOTEXT(A1:B2)"),
+            "Hello, TRUE, 1234.5, 0"
+        );
+        assert_eq!(
+            put(&mut s, "C13", "=ARRAYTOTEXT(A1:B2,1)"),
+            "{\"Hello\",TRUE;1234.5,0}"
+        );
+        assert_eq!(put(&mut s, "C14", "=ARRAYTOTEXT(A1,1)"), "{\"Hello\"}");
+        assert_eq!(
+            put(&mut s, "C15", "=ARRAYTOTEXT(SEQUENCE(2,2))"),
+            "1, 2, 3, 4"
+        );
+        assert_eq!(
+            put(&mut s, "C16", "=ARRAYTOTEXT({1,\"x\";TRUE,#N/A},1)"),
+            "{1,\"x\";TRUE,#N/A}"
+        );
+        assert_eq!(put(&mut s, "C17", "=ARRAYTOTEXT(A1:B2,7)"), "#VALUE!");
+        // VALUETOTEXT broadcasts elementwise over a range.
+        s.set(CellAddr::parse("E1").unwrap(), "=VALUETOTEXT(A1:A2,1)");
+        assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "\"Hello\"");
+        assert_eq!(s.display(CellAddr::parse("E2").unwrap()), "1234.5");
+    }
+
+    #[test]
+    fn textbefore_broadcasts_over_text_array() {
+        let mut s = Sheet::new("Sheet1");
+        s.set(CellAddr::parse("A1").unwrap(), "red-blue");
+        s.set(CellAddr::parse("A2").unwrap(), "green.gold");
+        s.set(CellAddr::parse("A3").unwrap(), "plain");
+        // Text array spills; delimiter list stays a list.
+        s.set(
+            CellAddr::parse("C1").unwrap(),
+            "=TEXTBEFORE(A1:A3,{\"-\",\".\"},1,0,0,\"none\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("C1").unwrap()), "red");
+        assert_eq!(s.display(CellAddr::parse("C2").unwrap()), "green");
+        assert_eq!(s.display(CellAddr::parse("C3").unwrap()), "none");
+        // A delimiter array alone is scalar, not a spill.
+        s.set(
+            CellAddr::parse("D1").unwrap(),
+            "=TEXTAFTER(\"a.b-c\",{\".\",\"-\"},-1)",
+        );
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "c");
+        assert_eq!(s.display(CellAddr::parse("D2").unwrap()), "");
+        // Nested inside an aggregate the broadcast flattens.
+        s.set(
+            CellAddr::parse("D3").unwrap(),
+            "=SUM(LEN(TEXTBEFORE(A1:A2,\"-\")))",
+        );
+        // A2 has no '-': #N/A propagates through LEN/SUM.
+        assert_eq!(s.display(CellAddr::parse("D3").unwrap()), "#N/A");
     }
 
     #[test]

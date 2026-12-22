@@ -210,25 +210,44 @@ what is real today; this file is the owed list.
   parse/validate with all diagnostics collected, Chrome
   match patterns + glob matching, and a permission-risk /
   host-access install-consent inventory, over a strict
-  bounded JSON parser (duplicate keys refused). Still owed:
-  everything that makes an extension run -- package
-  install/unpack (`.crx`/zip, signature/ID derivation),
-  content-script injection, background service-worker
-  hosting, the `chrome.*`/`browser.*` API surface, options/
-  popup/action UI, update checks, and per-extension storage
-  isolation. Validating a manifest grants and executes
-  nothing. The declarativeNetRequest static-ruleset model
-  landed on top of it (2026-12-22, `src/declarative_net.rs`):
+  bounded JSON parser (duplicate keys refused). The package
+  layer landed on top of it (2026-12-22,
+  `src/extension_package.rs`): CRX3 header parse with
+  RSA/ECDSA proof verification over the signed data,
+  `crx_id` binding and extension-ID derivation, legacy CRX2
+  (SHA-256 signatures verified; SHA-1-era signatures are
+  reported unverified and not installable), plain-zip
+  sideload packages (ID from the manifest `key` when
+  present), a bounded zip reader (zip64, self-extracting
+  prefix shift, stored/deflate, CRC-32, encrypted/symlink/
+  traversal/duplicate/case-collision refusal, entry/size/
+  ratio caps), manifest cross-checks (root `manifest.json`,
+  every referenced file present, declarativeNetRequest
+  rulesets loaded and validated from the package,
+  `_locales` `__MSG_` name/description resolution), and a
+  contained unpack-to-directory writer. Still owed:
+  everything that makes an extension run -- content-script
+  injection, background service-worker hosting, the
+  `chrome.*`/`browser.*` API surface, options/popup/action
+  UI, update checks, per-extension storage isolation, an
+  install/consent UI driving the package layer, and
+  `_metadata/` verified-contents proof checking (inventoried
+  with a warning today). Inspecting or unpacking a package
+  grants and executes nothing. The declarativeNetRequest
+  static-ruleset model landed on top of the manifest model
+  (2026-12-22, `src/declarative_net.rs`):
   ruleset parse/validate with collected diagnostics, Chrome
   `urlFilter`/`regexFilter` matching, all six actions,
   priority + action-precedence evaluation, redirect
   transform/regex-substitution resolution, and merged
   modifyHeaders ops. Still owed there: wiring into the
   network stack (evaluation returns a decision; nothing is
-  blocked or rewritten yet), loading rulesets from an
-  installed extension, dynamic/session rules and the
-  `updateDynamicRules`/`getMatchedRules` APIs, a compiled
-  rule index (evaluation is a linear scan), and host-access
+  blocked or rewritten yet; rulesets now load from a package
+  via `extension_package`, but no installed-extension
+  registry feeds them to the network stack), dynamic/session
+  rules and the `updateDynamicRules`/`getMatchedRules` APIs,
+  a compiled rule index (evaluation is a linear scan), and
+  host-access
   permission enforcement at request time.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
