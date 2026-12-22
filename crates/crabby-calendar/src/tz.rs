@@ -167,6 +167,30 @@ const fn nz_dst(dst_offset_minutes: i32, dst_abbr: &'static str) -> Option<DstRu
     })
 }
 
+/// Chatham Islands: NZ-shaped dates but the clock changes at
+/// 02:45 standard / 03:45 daylight (the +12:45 base offset),
+/// not 02:00/03:00 like the mainland.
+const fn chatham_dst() -> Option<DstRule> {
+    Some(DstRule {
+        dst_offset_minutes: 825,
+        dst_abbr: "CHADT",
+        start: tr(
+            9,
+            NthWeekday::Last,
+            Weekday::Sun,
+            165,
+            TransitionBasis::StandardWall,
+        ),
+        end: tr(
+            4,
+            NthWeekday::First,
+            Weekday::Sun,
+            225,
+            TransitionBasis::DaylightWall,
+        ),
+    })
+}
+
 /// Lord Howe Island: the world's only half-hour DST shift.
 /// 1st Sun Oct 02:00 std (+10:30) -> 1st Sun Apr 01:30 dst (+11).
 const fn lord_howe_dst() -> Option<DstRule> {
@@ -297,7 +321,7 @@ static ZONES: &[ZoneRule] = &[
     // Kiritimati is the +14 extreme.
     zoned("Pacific/Norfolk", 660, "NFT", au_dst(720, "NFDT")),
     zoned("Pacific/Auckland", 720, "NZST", nz_dst(780, "NZDT")),
-    zoned("Pacific/Chatham", 765, "CHAST", nz_dst(825, "CHADT")),
+    zoned("Pacific/Chatham", 765, "CHAST", chatham_dst()),
     fixed("Pacific/Apia", 780, "WSST"),
     fixed("Pacific/Kiritimati", 840, "LINT"),
 ];
@@ -326,8 +350,70 @@ static ALIASES: &[(&str, &str)] = &[
     ("NZ", "Pacific/Auckland"),
     ("Europe/Kiev", "Europe/Bucharest"), // EET/EEST rules; Kyiv kept DST schedule
     ("Europe/Kyiv", "Europe/Bucharest"),
-    ("GMT", "Europe/London"),
-    ("Etc/GMT", "Europe/London"),
+    // NOTE: "GMT" / "Etc/GMT" are deliberately NOT aliases for
+    // Europe/London: GMT never observes DST, London does.
+    // `TimeZone::named` resolves the whole Etc/GMT family as
+    // fixed offsets (with IANA's inverted sign).
+    // Windows TZIDs (Outlook ICS without a VTIMEZONE, Microsoft
+    // Graph): mapped to the IANA zone with the same current
+    // rules. Only names whose target is in the embedded table
+    // are listed; the rest stay honestly unresolved rather
+    // than borrowing a near-but-wrong zone's DST.
+    ("Eastern Standard Time", "America/New_York"),
+    ("US Eastern Standard Time", "America/New_York"), // Indianapolis: same rules since 2006
+    ("Central Standard Time", "America/Chicago"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("Atlantic Standard Time", "Atlantic/Bermuda"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("SA Western Standard Time", "America/Lima"),
+    ("Paraguay Standard Time", "America/Asuncion"),
+    ("Magallanes Standard Time", "America/Punta_Arenas"),
+    ("GMT Standard Time", "Europe/London"), // Windows name for London/Dublin rules
+    ("Greenwich Standard Time", "Europe/Lisbon"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Central Europe Standard Time", "Europe/Warsaw"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("E. Europe Standard Time", "Europe/Bucharest"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("FLE Standard Time", "Europe/Helsinki"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("Myanmar Standard Time", "Asia/Yangon"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("AUS Central Standard Time", "Australia/Adelaide"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("Lord Howe Standard Time", "Australia/Lord_Howe"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Chatham Islands Standard Time", "Pacific/Chatham"),
+    ("Samoa Standard Time", "Pacific/Apia"),
+    ("Line Islands Standard Time", "Pacific/Kiritimati"),
+    ("Norfolk Standard Time", "Pacific/Norfolk"),
 ];
 
 /// Look up a named zone (canonical id or known alias).

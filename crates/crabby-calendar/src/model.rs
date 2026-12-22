@@ -781,6 +781,14 @@ pub struct Event {
     /// `None` for a master / standalone event.
     pub recurrence_id: Option<DateTime>,
     pub recurrence_id_timezone: TimeZone,
+    /// RFC 5545 `RECURRENCE-ID;RANGE=THISANDFUTURE`: this
+    /// component replaces the named occurrence *and every later
+    /// occurrence* of the series (the "this and following events"
+    /// edit Outlook/Google emit), and may carry its own `RRULE`
+    /// for the replacement tail. `false` is the ordinary
+    /// single-occurrence override. Meaningless (and invalid)
+    /// without `recurrence_id`.
+    pub recurrence_id_range_future: bool,
     pub calendar_id: String,
     pub title: String,
     pub description: String,
@@ -837,6 +845,7 @@ impl Event {
             id,
             recurrence_id: None,
             recurrence_id_timezone: TimeZone::floating(),
+            recurrence_id_range_future: false,
             calendar_id: calendar_id.into(),
             title: title.into(),
             description: String::new(),
@@ -903,8 +912,12 @@ impl Event {
         if self.title.trim().is_empty() {
             problems.push("title is empty".into());
         }
-        if self.is_override() && self.recurrence.is_some() {
-            problems.push("override component must not carry its own RRULE".into());
+        if self.is_override() && self.recurrence.is_some() && !self.recurrence_id_range_future {
+            problems
+                .push("single-occurrence override component must not carry its own RRULE".into());
+        }
+        if self.recurrence_id_range_future && self.recurrence_id.is_none() {
+            problems.push("RECURRENCE-ID RANGE=THISANDFUTURE without a RECURRENCE-ID".into());
         }
         if !self.url.is_empty()
             && !self.url.starts_with("https://")
@@ -1403,22 +1416,7 @@ impl Event {
                         // `year_day_candidate_dates`).
                         year_day_candidate_dates(rule, year)
                     } else {
-                        let months: Vec<u32> = if rule.by_month.is_empty() {
-                            vec![self.start.date.month]
-                        } else {
-                            let mut m: Vec<u32> = rule.by_month.iter().map(|&m| m as u32).collect();
-                            m.sort_unstable();
-                            m.dedup();
-                            m
-                        };
-                        let mut v = Vec::new();
-                        for m in months {
-                            if (1..=12).contains(&m) {
-                                v.extend(month_candidate_dates(rule, self.start.date, year, m));
-                            }
-                        }
-                        v.sort();
-                        v
+                        year_candidate_dates(rule, self.start.date, year)
                     }
                 }
             };
@@ -1837,6 +1835,95 @@ fn weekday_rule_matches_year_day(
 }
 
 /// Candidate days of one month for MONTHLY/YEARLY rules.
+/// Candidate days of one year for a YEARLY rule without
+/// `BYWEEKNO`/`BYYEARDAY`, per the RFC 5545 section 3.3.10
+/// expand/limit table:
+///
+/// * With `BYMONTH`, each named month expands like a MONTHLY
+///   period (ordinal `BYDAY` is the nth weekday *of the month*).
+/// * Without `BYMONTH`, `BYDAY`/`BYMONTHDAY` expand over the
+///   whole year: plain `BYDAY=MO` is every Monday of the year,
+///   `BYMONTHDAY=15` is the 15th of every month, and ordinal
+///   `BYDAY=20MO` / `-1SU` is the nth weekday *of the year*
+///   (53MO occurs only in years with 53 Mondays). `BYDAY` and
+///   `BYMONTHDAY` together intersect, as in MONTHLY.
+/// * With neither, the occurrence is DTSTART's month/day
+///   (Feb 29 simply has no occurrence in non-leap years).
+fn year_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32) -> Vec<Date> {
+    if !rule.by_month.is_empty() {
+        let mut months: Vec<u32> = rule.by_month.iter().map(|&m| m as u32).collect();
+        months.sort_unstable();
+        months.dedup();
+        let mut v = Vec::new();
+        for m in months {
+            if (1..=12).contains(&m) {
+                v.extend(month_candidate_dates(rule, dtstart, year, m));
+            }
+        }
+        v.sort();
+        v.dedup();
+        return v;
+    }
+    if rule.by_weekday.is_empty() && rule.by_month_day.is_empty() {
+        return month_candidate_dates(rule, dtstart, year, dtstart.month);
+    }
+    // Whole-year expansion. Plain BYDAY entries and BYMONTHDAY
+    // expand per month; ordinal BYDAY entries name the nth
+    // weekday of the year and are computed directly.
+    let plain: Vec<WeekdayRule> = rule
+        .by_weekday
+        .iter()
+        .copied()
+        .filter(|w| w.ordinal.is_none())
+        .collect();
+    let mut byday_dates: BTreeSet<Date> = BTreeSet::new();
+    if !plain.is_empty() {
+        let mut sub = rule.clone();
+        sub.by_weekday = plain;
+        sub.by_month_day.clear();
+        for m in 1..=12 {
+            byday_dates.extend(month_candidate_dates(&sub, dtstart, year, m));
+        }
+    }
+    for wr in rule.by_weekday.iter().filter(|w| w.ordinal.is_some()) {
+        if let Some(date) = nth_weekday_of_year(year, wr.weekday, wr.ordinal.unwrap()) {
+            byday_dates.insert(date);
+        }
+    }
+    if rule.by_month_day.is_empty() {
+        return byday_dates.into_iter().collect();
+    }
+    let mut sub = rule.clone();
+    sub.by_weekday.clear();
+    let mut monthday_dates: BTreeSet<Date> = BTreeSet::new();
+    for m in 1..=12 {
+        monthday_dates.extend(month_candidate_dates(&sub, dtstart, year, m));
+    }
+    if rule.by_weekday.is_empty() {
+        return monthday_dates.into_iter().collect();
+    }
+    byday_dates.intersection(&monthday_dates).copied().collect()
+}
+
+/// The nth `weekday` of `year` (`ordinal` 1..=53 from Jan 1,
+/// -1..=-53 from Dec 31), or `None` when the year has fewer
+/// (53MO in a 52-Monday year).
+fn nth_weekday_of_year(year: i32, weekday: Weekday, ordinal: i8) -> Option<Date> {
+    if ordinal > 0 {
+        let jan1 = Date::new(year, 1, 1)?;
+        let first = jan1.add_days((weekday.index() - jan1.weekday().index()).rem_euclid(7));
+        let date = first.add_days(i64::from(ordinal - 1) * 7);
+        (date.year == year).then_some(date)
+    } else if ordinal < 0 {
+        let dec31 = Date::new(year, 12, 31)?;
+        let last = dec31.add_days(-(dec31.weekday().index() - weekday.index()).rem_euclid(7));
+        let date = last.add_days(i64::from(ordinal + 1) * 7);
+        (date.year == year).then_some(date)
+    } else {
+        None
+    }
+}
+
 fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month: u32) -> Vec<Date> {
     let dim = days_in_month(year, month);
     let mut days: BTreeSet<u32> = BTreeSet::new();
@@ -2155,13 +2242,80 @@ impl CalendarStore {
         merged
     }
 
+    /// Master-occurrence starts suppressed by override
+    /// components, keyed by master event id: `(single starts,
+    /// future-from starts)`, in the master's wall-time frame.
+    ///
+    /// Suppression lives here, at store level, not only in the
+    /// synthetic EXDATE ICS import adds: a master and its
+    /// overrides routinely arrive as separate components
+    /// (separate CalDAV resources, iTIP messages, a restored
+    /// store file), and a `STATUS:CANCELLED` override or a
+    /// `RANGE=THISANDFUTURE` tail must hide the master's
+    /// occurrence(s) even when no EXDATE was ever written.
+    /// An override whose RECURRENCE-ID zone cannot be related
+    /// to the master's zone suppresses nothing (import warns
+    /// about that case); an orphan override (no master in the
+    /// store) displays standalone, as before.
+    fn override_suppression(
+        &self,
+    ) -> std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> {
+        let mut map: std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> =
+            std::collections::BTreeMap::new();
+        for over in self.events.iter().filter(|e| {
+            e.is_override()
+                && self
+                    .calendar(&e.calendar_id)
+                    .map(|c| c.visible)
+                    .unwrap_or(true)
+        }) {
+            let Some(rid) = over.recurrence_id else {
+                continue;
+            };
+            for master in self
+                .events
+                .iter()
+                .filter(|e| !e.is_override() && e.uid() == over.uid())
+            {
+                let Some(wall) =
+                    absolute_trigger_wall(rid, &over.recurrence_id_timezone, &master.timezone)
+                else {
+                    continue;
+                };
+                let entry = map.entry(master.id.clone()).or_default();
+                if over.recurrence_id_range_future {
+                    entry.1.push(wall);
+                } else {
+                    entry.0.insert(wall);
+                }
+            }
+        }
+        map
+    }
+
+    /// True when `start` is a master occurrence replaced by an
+    /// override component (see [`CalendarStore::override_suppression`]).
+    fn occurrence_suppressed(
+        suppression: &std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)>,
+        event_id: &str,
+        start: DateTime,
+    ) -> bool {
+        suppression.get(event_id).is_some_and(|(single, future)| {
+            single.contains(&start) || future.iter().any(|from| start >= *from)
+        })
+    }
+
     /// Occurrences from visible calendars overlapping the range,
     /// sorted by start, then all-day first, then title.
+    /// Master occurrences replaced by an override component
+    /// (single, cancelled, or `RANGE=THISANDFUTURE`) are hidden;
+    /// the override component's own occurrence(s) show instead.
     pub fn occurrences_between(
         &self,
         range_start: DateTime,
         range_end: DateTime,
     ) -> Vec<Occurrence> {
+        let suppression = self.override_suppression();
         let mut out: Vec<Occurrence> = self
             .events
             .iter()
@@ -2170,7 +2324,15 @@ impl CalendarStore {
                     .map(|c| c.visible)
                     .unwrap_or(true)
             })
-            .flat_map(|e| e.occurrences_between(range_start, range_end))
+            .flat_map(|e| {
+                e.occurrences_between(range_start, range_end)
+                    .into_iter()
+                    .filter(|o| {
+                        e.is_override()
+                            || !Self::occurrence_suppressed(&suppression, &e.id, o.start)
+                    })
+                    .collect::<Vec<_>>()
+            })
             .collect();
         sort_occurrences(&mut out);
         out.truncate(MAX_OCCURRENCES_PER_STORE_QUERY);
@@ -2271,6 +2433,7 @@ impl CalendarStore {
             .unwrap_or(0)
             .min(0);
         let occ_from = from.add_seconds(min_occ_offset.saturating_sub(86_400));
+        let suppression = self.override_suppression();
         let mut out = Vec::new();
         for event in &self.events {
             if event.reminders.is_empty() || event.status == EventStatus::Cancelled {
@@ -2311,7 +2474,14 @@ impl CalendarStore {
             if event.reminders.iter().all(|r| r.is_absolute()) {
                 continue;
             }
-            for occ in event.occurrences_between(occ_from, occ_end) {
+            for occ in event
+                .occurrences_between(occ_from, occ_end)
+                .into_iter()
+                .filter(|occ| {
+                    event.is_override()
+                        || !Self::occurrence_suppressed(&suppression, &event.id, occ.start)
+                })
+            {
                 for r in &event.reminders {
                     let Some(minutes_before) = r.minutes_before() else {
                         continue;
@@ -4068,6 +4238,24 @@ mod tests {
                 }
                 match w.ordinal {
                     None => true,
+                    // YEARLY without BYMONTH: ordinal is the nth
+                    // weekday of the year (RFC 5545 table);
+                    // otherwise nth of the month.
+                    Some(o) if rule.freq == Frequency::Yearly && rule.by_month.is_empty() => {
+                        let jan1 = Date::new(day.year, 1, 1).unwrap();
+                        let dec31 = Date::new(day.year, 12, 31).unwrap();
+                        if o > 0 {
+                            (day.to_days() - jan1.to_days()) / 7 + 1 == o as i64
+                                && (day.to_days() - jan1.to_days()) % 7
+                                    == (day.weekday().index() - jan1.weekday().index())
+                                        .rem_euclid(7)
+                        } else {
+                            (dec31.to_days() - day.to_days()) / 7 + 1 == -(o as i64)
+                                && (dec31.to_days() - day.to_days()) % 7
+                                    == (dec31.weekday().index() - day.weekday().index())
+                                        .rem_euclid(7)
+                        }
+                    }
                     Some(o) if o > 0 => (day.day as i32 - 1) / 7 + 1 == o as i32,
                     Some(o) => {
                         let dim = crate::datetime::days_in_month(day.year, day.month);
@@ -4104,10 +4292,16 @@ mod tests {
             }
             Frequency::Yearly => {
                 (day.year - start.date.year) % rule.interval as i32 == 0
-                    && if rule.by_month.is_empty() {
+                    && if rule.by_month.is_empty()
+                        && rule.by_month_day.is_empty()
+                        && rule.by_weekday.is_empty()
+                    {
+                        // No BYxxx expansion: DTSTART's month/day.
                         day.month == start.date.month
                     } else {
-                        true // by_month already filtered above
+                        // BYMONTH filtered above; BYDAY/BYMONTHDAY
+                        // without BYMONTH expand over the year.
+                        true
                     }
                     && if rule.by_month_day.is_empty() && rule.by_weekday.is_empty() {
                         day.day == start.date.day
@@ -4265,5 +4459,138 @@ mod tests {
                 "2026-12-05 09:00"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod range_future_tests {
+    use super::*;
+    use crate::datetime::Date;
+
+    fn at(day: u32, h: u32) -> DateTime {
+        DateTime::at(Date::new(2026, 12, day).unwrap(), h, 0)
+    }
+    fn store_with(events: Vec<Event>) -> CalendarStore {
+        let mut store = CalendarStore::new();
+        store
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        store.events = events;
+        store
+    }
+    fn master() -> Event {
+        // Weekly Mondays Dec 7/14/21/28 09:00, no EXDATEs: the
+        // shape a master has when overrides arrive separately.
+        let mut e = Event::new("s1", "cal", "Standup", at(7, 9), at(7, 10));
+        let mut rule = RecurrenceRule::new(Frequency::Weekly);
+        rule.count = Some(4);
+        e.recurrence = Some(rule);
+        e.reminders = vec![Reminder::display(15)];
+        e
+    }
+    fn override_at(rid: DateTime, start: DateTime, future: bool) -> Event {
+        let mut e = Event::new(
+            "s1-over",
+            "cal",
+            "Standup (moved)",
+            start,
+            start.add_seconds(3600),
+        );
+        e.uid = "s1".into();
+        e.recurrence_id = Some(rid);
+        e.recurrence_id_range_future = future;
+        e
+    }
+    fn titles(store: &CalendarStore) -> Vec<String> {
+        store
+            .occurrences_between(at(1, 0), DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0))
+            .iter()
+            .map(|o| format!("{} {}", o.start.iso(), o.title))
+            .collect()
+    }
+
+    #[test]
+    fn single_override_suppresses_master_without_exdate() {
+        let store = store_with(vec![master(), override_at(at(14, 9), at(14, 11), false)]);
+        assert_eq!(
+            titles(&store),
+            vec![
+                "2026-12-07 09:00 Standup",
+                "2026-12-14 11:00 Standup (moved)",
+                "2026-12-21 09:00 Standup",
+                "2026-12-28 09:00 Standup",
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_override_suppresses_master_occurrence() {
+        let mut over = override_at(at(14, 9), at(14, 9), false);
+        over.status = EventStatus::Cancelled;
+        let store = store_with(vec![master(), over]);
+        assert_eq!(
+            titles(&store),
+            vec![
+                "2026-12-07 09:00 Standup",
+                "2026-12-21 09:00 Standup",
+                "2026-12-28 09:00 Standup",
+            ]
+        );
+    }
+
+    #[test]
+    fn future_tail_suppresses_master_from_rid_onward() {
+        // THISANDFUTURE from Dec 14, tail recurs weekly x2 at 11:00.
+        let mut tail = override_at(at(14, 9), at(14, 11), true);
+        let mut rule = RecurrenceRule::new(Frequency::Weekly);
+        rule.count = Some(2);
+        tail.recurrence = Some(rule);
+        assert!(tail.validate().is_empty(), "{:?}", tail.validate());
+        let store = store_with(vec![master(), tail]);
+        assert_eq!(
+            titles(&store),
+            vec![
+                "2026-12-07 09:00 Standup",
+                "2026-12-14 11:00 Standup (moved)",
+                "2026-12-21 11:00 Standup (moved)",
+            ],
+            "Dec 28 master occurrence is replaced by the tail and the tail ended"
+        );
+    }
+
+    #[test]
+    fn cancelled_future_tail_cancels_rest_of_series() {
+        let mut tail = override_at(at(21, 9), at(21, 9), true);
+        tail.status = EventStatus::Cancelled;
+        let store = store_with(vec![master(), tail]);
+        assert_eq!(
+            titles(&store),
+            vec!["2026-12-07 09:00 Standup", "2026-12-14 09:00 Standup"]
+        );
+    }
+
+    #[test]
+    fn suppressed_master_occurrences_do_not_fire_reminders() {
+        let store = store_with(vec![master(), override_at(at(14, 9), at(14, 11), true)]);
+        let due =
+            store.reminders_between(at(1, 0), DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0));
+        let starts: Vec<String> = due.iter().map(|r| r.occurrence_start.iso()).collect();
+        assert_eq!(starts, vec!["2026-12-07 09:00"], "{due:?}");
+    }
+
+    #[test]
+    fn range_future_without_rid_is_invalid_and_single_rrule_still_invalid() {
+        let mut e = master();
+        e.recurrence_id_range_future = true;
+        assert!(e.validate().iter().any(|p| p.contains("THISANDFUTURE")));
+        let mut single = override_at(at(14, 9), at(14, 11), false);
+        single.recurrence = Some(RecurrenceRule::new(Frequency::Weekly));
+        assert!(single.validate().iter().any(|p| p.contains("RRULE")));
+    }
+
+    #[test]
+    fn orphan_future_tail_displays_standalone() {
+        let store = store_with(vec![override_at(at(14, 9), at(14, 11), true)]);
+        assert_eq!(titles(&store), vec!["2026-12-14 11:00 Standup (moved)"]);
     }
 }
