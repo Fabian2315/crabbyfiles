@@ -2827,7 +2827,14 @@ pub fn pca_project(pca: &Pca, point: &[f64], k: usize) -> Option<Vec<f64>> {
     if point.len() != pca.mean.len() || k == 0 || k > pca.components.len() {
         return None;
     }
-    if !all_finite(point) {
+    // Forged Pca: zip silently truncated a short component
+    // and dropped coordinates from the projection.
+    if !all_finite(point)
+        || !all_finite(&pca.mean)
+        || pca.components[..k]
+            .iter()
+            .any(|c| c.len() != pca.mean.len() || !all_finite(c))
+    {
         return None;
     }
     let centred: Vec<f64> = point.iter().zip(&pca.mean).map(|(v, m)| v - m).collect();

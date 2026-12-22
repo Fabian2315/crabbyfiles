@@ -43,6 +43,9 @@ impl ShuffleBag {
     /// (the photo on screen starts the cycle), so the next
     /// `len - 1` draws visit every other photo once.
     pub fn restart(&mut self, len: usize, current: usize) {
+        // A forged gallery length must not size the
+        // permutation allocation; the gallery caps here.
+        let len = len.min(crate::gallery::MAX_GALLERY);
         self.order = (0..len).filter(|&i| i != current).collect();
         // Fisher-Yates with the local PRNG.
         for i in (1..self.order.len()).rev() {
@@ -58,6 +61,7 @@ impl ShuffleBag {
     /// transparently. Returns `current` when there is
     /// nowhere to go.
     pub fn next(&mut self, len: usize, current: usize) -> usize {
+        let len = len.min(crate::gallery::MAX_GALLERY);
         if len < 2 {
             return current.min(len.saturating_sub(1));
         }
@@ -143,7 +147,10 @@ impl SlideshowSettings {
             if line.contains(['\n', '\r'])
                 || line.starts_with('#')
                 || line.len() > 1024
-                || matches!(k.trim(), "interval_secs" | "loop" | "shuffle")
+                || matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "interval_secs" | "loop" | "shuffle"
+                )
             {
                 continue;
             }
@@ -158,6 +165,9 @@ impl SlideshowSettings {
     }
 
     pub fn from_text(text: &str) -> Self {
+        if text.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+            return Self::default();
+        }
         let mut s = Self::default();
         let d = Self::default();
         // Duplicate keys are ambiguous (see ViewerPrefs):
@@ -172,15 +182,29 @@ impl SlideshowSettings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let key = k.trim();
+            let key_owned = k.trim().to_ascii_lowercase();
+            let key = key_owned.as_str();
             let vl0 = v.trim().to_ascii_lowercase();
+            // Canonical spelling: `on`/`true`, `03`/`3` are
+            // one value, not a conflicting duplicate.
+            let canon = match key {
+                "interval_secs" => v
+                    .trim()
+                    .parse::<u64>()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|_| vl0.clone()),
+                "loop" | "shuffle" => parse_on_off(v.trim())
+                    .map(|b| if b { "on" } else { "off" }.to_string())
+                    .unwrap_or_else(|| vl0.clone()),
+                _ => vl0.clone(),
+            };
             let valid = match key {
                 "interval_secs" => v.trim().parse::<u64>().is_ok(),
                 "loop" | "shuffle" => parse_on_off(v.trim()).is_some(),
                 _ => false,
             };
             if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
-                if !(valid && *first != vl0) {
+                if !(valid && *first != canon) {
                     continue;
                 }
                 match key {
@@ -192,7 +216,7 @@ impl SlideshowSettings {
                 continue;
             }
             if valid || !matches!(key, "interval_secs" | "loop" | "shuffle") {
-                seen.push((key.to_string(), vl0));
+                seen.push((key.to_string(), canon));
             }
             match (key, v.trim()) {
                 ("interval_secs", v) => {

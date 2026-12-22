@@ -590,6 +590,12 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                     cell.push(' ');
                 }
             }
+            // Script/style bodies are skipped at any
+            // depth: nesting a table must not turn raw
+            // script text into host-cell content.
+            ("script" | "style", false) => {
+                pos = find_close_tag(input, pos, &tag.name).unwrap_or(input.len());
+            }
             _ if depth > 1 => {
                 // Nested table internals: text already routed
                 // to the host cell; cell boundaries become
@@ -704,10 +710,6 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 if let Some(cell) = &mut cur_cell {
                     cell.push('\n');
                 }
-            }
-            ("script" | "style", false) => {
-                // Skip raw content entirely.
-                pos = find_close_tag(input, pos, &tag.name).unwrap_or(input.len());
             }
             _ => {}
         }

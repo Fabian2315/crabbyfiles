@@ -191,7 +191,10 @@ pub fn rate_from_length_frac18(frac: f64) -> Option<f64> {
     if !finite_in18(frac, -0.99, 1e6) {
         return None;
     }
-    rate_secs_per_day18((1.0 + frac).sqrt())
+    // 86400 * (1/sqrt(1+frac) - 1) via log1p/expm1:
+    // 1 + frac cancels for tiny frac, reading a real
+    // rate change as exactly zero.
+    Some(86_400.0 * (-0.5 * frac.ln_1p()).exp_m1())
 }
 
 /// Thermal rate error (s/day) for a pendulum rod with
@@ -237,9 +240,9 @@ pub fn length_frac_to_correct18(rate_s_per_day: f64) -> Option<f64> {
     }
     // Displayed rate r means period ratio q with
     // r = 86400(1/q - 1); correcting needs period scaled by
-    // 1/q, i.e. length scaled by 1/q^2.
-    let q = 1.0 / (1.0 + rate_s_per_day / 86_400.0);
-    Some(1.0 / (q * q) - 1.0)
+    // 1/q, i.e. length scaled by 1/q^2 = (1 + r/86400)^2.
+    // log1p/expm1 keeps tiny rates from cancelling to 0.
+    Some((2.0 * (rate_s_per_day / 86_400.0).ln_1p()).exp_m1())
 }
 
 /// Rating-nut turns to correct a rate error: positive turns
@@ -266,7 +269,15 @@ pub fn amplitude_decay_q18(a_start: f64, a_end: f64, cycles: f64) -> Option<f64>
     if !positive18(cycles, 1e9) {
         return None;
     }
-    Some(std::f64::consts::PI * cycles / (a_start / a_end).ln())
+    // ln(a_start/a_end) without forming the ratio, which
+    // overflows to inf (Q = 0) for extreme decays;
+    // log1p form when the ratio is near 1.
+    let log_ratio = if a_start <= 2.0 * a_end {
+        ((a_start - a_end) / a_end).ln_1p()
+    } else {
+        a_start.ln() - a_end.ln()
+    };
+    Some(std::f64::consts::PI * cycles / log_ratio)
 }
 
 // ---------- horology: balance & escapement ----------
@@ -386,16 +397,30 @@ pub fn gear_train_ratio18(pairs: &[GearPair18]) -> Option<(i128, i128)> {
     if pairs.is_empty() || pairs.len() > MAX_GEAR_PAIRS18 {
         return None;
     }
-    let (mut num, mut den): (i128, i128) = (1, 1);
-    for p in pairs {
-        if !valid_pair18(p) {
-            return None;
+    if pairs.iter().any(|p| !valid_pair18(p)) {
+        return None;
+    }
+    // Cancel every driver against every driven before
+    // multiplying anything: reducing only the running
+    // fraction made the ordering alone overflow i128 for
+    // an exact 1:1 train (seven 1e6:1 meshes, then seven
+    // 1:1e6). At most 64 pairs, so the pairwise gcd scan
+    // is bounded and small.
+    let mut drivers: Vec<i128> = pairs.iter().map(|p| p.driver as i128).collect();
+    let mut drivens: Vec<i128> = pairs.iter().map(|p| p.driven as i128).collect();
+    for driver in &mut drivers {
+        for driven in &mut drivens {
+            let g = gcd128_18(*driver, *driven).max(1);
+            *driver /= g;
+            *driven /= g;
         }
-        num = num.checked_mul(p.driver as i128)?;
-        den = den.checked_mul(p.driven as i128)?;
-        let g = gcd128_18(num, den).max(1);
-        num /= g;
-        den /= g;
+    }
+    let (mut num, mut den): (i128, i128) = (1, 1);
+    for driver in drivers {
+        num = num.checked_mul(driver)?;
+    }
+    for driven in drivens {
+        den = den.checked_mul(driven)?;
     }
     Some((num, den))
 }
@@ -1485,31 +1510,47 @@ pub fn fit_ephemeris18(timed: &[TimedTransit18]) -> Option<EphemerisFit18> {
     if timed.len() < 2 || timed.len() > MAX_TIMED_TRANSITS18 {
         return None;
     }
+    if timed.iter().any(|t| !valid_timed18(t)) {
+        return None;
+    }
+    // Centre on the first point and scale weights by the
+    // smallest sigma: uncentred normal equations cancel
+    // to denom 0 at epoch ~1e9, and 1/sigma^2 overflows
+    // for tiny sigma. Variances below undo both shifts.
+    let x0 = timed[0].epoch as f64;
+    let y0 = timed[0].unix;
+    let sigma_ref = timed
+        .iter()
+        .map(|t| t.sigma_secs)
+        .fold(f64::INFINITY, f64::min);
     let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for t in timed {
-        if !valid_timed18(t) {
-            return None;
-        }
-        let w = 1.0 / (t.sigma_secs * t.sigma_secs);
-        let x = t.epoch as f64;
+        let ratio = sigma_ref / t.sigma_secs;
+        let w = ratio * ratio;
+        let x = t.epoch as f64 - x0;
+        let y = t.unix - y0;
         sw += w;
         swx += w * x;
-        swy += w * t.unix;
+        swy += w * y;
         swxx += w * x * x;
-        swxy += w * x * t.unix;
+        swxy += w * x * y;
     }
     let denom = sw * swxx - swx * swx;
     if denom <= 0.0 || !denom.is_finite() {
         return None;
     }
     let period = (sw * swxy - swx * swy) / denom;
-    let t0 = (swy - period * swx) / sw;
+    let intercept = (swy - period * swx) / sw;
+    let t0 = y0 + intercept - period * x0;
     if !positive18(period, 1e12) || !t0.is_finite() {
         return None;
     }
-    let var_t0 = swxx / denom;
-    let var_p = sw / denom;
-    let cov = -swx / denom;
+    let ref2 = sigma_ref * sigma_ref;
+    let var_p = ref2 * sw / denom;
+    let var_intercept = ref2 * swxx / denom;
+    let cov_intercept = -ref2 * swx / denom;
+    let var_t0 = (var_intercept + x0 * x0 * var_p - 2.0 * x0 * cov_intercept).max(0.0);
+    let cov = cov_intercept - x0 * var_p;
     let eph = TransitEphemeris18 {
         t0_unix: t0,
         period_secs: period,
@@ -1834,14 +1875,18 @@ fn valid_samples18(samples: &[TimeSample18]) -> Option<(f64, f64)> {
     if samples.len() < 4 || samples.len() > MAX_SPECTRAL_SAMPLES18 {
         return None;
     }
+    // Mean centred on the first sample: a plain sum at
+    // magnitude 1e12 rounds at ulp(offset) and inflates
+    // the variance computed around it.
+    let shift = samples[0].y;
     let mut mean = 0.0;
     for s in samples {
         if !finite_in18(s.t, -1e12, 1e12) || !finite_in18(s.y, -1e12, 1e12) {
             return None;
         }
-        mean += s.y;
+        mean += s.y - shift;
     }
-    mean /= samples.len() as f64;
+    let mean = shift + mean / samples.len() as f64;
     let mut var = 0.0;
     for s in samples {
         var += (s.y - mean) * (s.y - mean);
@@ -2081,14 +2126,35 @@ pub fn binned_fold18(
         return None;
     }
     let folded = phase_fold18(samples, period, epoch)?;
+    let bin_of = |phase: f64| ((phase * n_bins as f64) as usize).min(n_bins - 1);
+    // Two-pass, centred on each bin's first sample:
+    // E[y^2] - mean^2 cancels to sem 0 for tight bins at
+    // a large offset (samples 2^-12 apart at 1e12).
+    let mut shifts = vec![0.0; n_bins];
     let mut sums = vec![0.0; n_bins];
-    let mut sums2 = vec![0.0; n_bins];
     let mut counts = vec![0usize; n_bins];
-    for (phase, y) in folded {
-        let bin = ((phase * n_bins as f64) as usize).min(n_bins - 1);
-        sums[bin] += y;
-        sums2[bin] += y * y;
+    for &(phase, y) in &folded {
+        let bin = bin_of(phase);
+        if counts[bin] == 0 {
+            shifts[bin] = y;
+        }
+        sums[bin] += y - shifts[bin];
         counts[bin] += 1;
+    }
+    let means: Vec<f64> = (0..n_bins)
+        .map(|bin| {
+            if counts[bin] == 0 {
+                0.0
+            } else {
+                shifts[bin] + sums[bin] / counts[bin] as f64
+            }
+        })
+        .collect();
+    let mut m2 = vec![0.0; n_bins];
+    for &(phase, y) in &folded {
+        let bin = bin_of(phase);
+        let d = y - means[bin];
+        m2[bin] += d * d;
     }
     let mut out = Vec::with_capacity(n_bins);
     for bin in 0..n_bins {
@@ -2096,14 +2162,12 @@ pub fn binned_fold18(
         let (mean, sem) = if count == 0 {
             (0.0, 0.0)
         } else {
-            let mean = sums[bin] / count as f64;
             let sem = if count > 1 {
-                let var = (sums2[bin] / count as f64 - mean * mean).max(0.0);
-                (var / count as f64).sqrt()
+                ((m2[bin] / count as f64) / count as f64).sqrt()
             } else {
                 0.0
             };
-            (mean, sem)
+            (means[bin], sem)
         };
         out.push(PhaseBin18 {
             phase_centre: (bin as f64 + 0.5) / n_bins as f64,

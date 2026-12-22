@@ -45,6 +45,7 @@
 //! - [`proof5`]: hostile/false-ready depth round 5.
 //! - [`proof6`]: hostile/false-ready depth round 6.
 //! - [`proof7`]: hostile/false-ready depth round 7.
+//! - [`proof10`]: hostile/false-ready depth round 10.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -73,6 +74,7 @@ pub mod jpeg_encode;
 pub mod library;
 pub mod metadata;
 pub mod prefs;
+pub mod proof10;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;

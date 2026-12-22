@@ -155,11 +155,7 @@ pub fn classify_entry_name(name: &str) -> NameClass {
         return NameClass::Unsafe("name over 4096 bytes");
     }
     if name.chars().any(|c| {
-        matches!(c,
-            '\u{200b}'..='\u{200f}'   // zero-width + directional marks
-            | '\u{2028}'..='\u{202e}' // bidi embeddings/overrides
-            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}' // bidi isolates
-            | '\u{feff}') // BOM / zero-width no-break space
+        crate::is_invisible_format(c) // BOM / zero-width no-break space
     }) {
         return NameClass::Unsafe("bidi/zero-width format control in name");
     }
@@ -171,11 +167,22 @@ pub fn classify_entry_name(name: &str) -> NameClass {
     // `./` naming a file, which callers judge by kind) has
     // no destination component at all.
     if destination_key(name).is_empty() {
-        return if name.ends_with('/') {
+        return if name.ends_with('/') && !name.contains('\\') {
             NameClass::Safe
         } else {
             NameClass::Unsafe("name has no destination component")
         };
+    }
+    // Folder-shaped spellings (`a/.`, `a/./.`): the final
+    // component is `.`, so the destination kind is
+    // ambiguous exactly as health/create judge it.
+    if name
+        .trim_end_matches('/')
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|last| last == ".")
+    {
+        return NameClass::Unsafe("name ends in a dot component");
     }
     let mut depth = 0usize;
     let mut component_too_long = false;
@@ -354,7 +361,16 @@ pub struct DestinationAudit {
 
 impl DestinationAudit {
     pub fn is_shape_clean(&self) -> bool {
-        self.findings.iter().all(|f| f.severity == Severity::Info)
+        // A default/forged audit examined nothing: empty
+        // is not clean, and neither is one whose totals do
+        // not describe a listing or whose duplicate /
+        // collision lists contradict a clean verdict.
+        self.totals.entries > 0
+            && self.totals.files + self.totals.directories == self.totals.entries
+            && self.duplicate_names.is_empty()
+            && self.collisions.is_empty()
+            && self.file_is_parent.is_empty()
+            && self.findings.iter().all(|f| f.severity == Severity::Info)
     }
     pub fn refusals(&self) -> usize {
         self.findings
@@ -366,13 +382,20 @@ impl DestinationAudit {
 
 pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
     let mut f = Findings::default();
-    let mut exact: HashMap<&str, usize> = HashMap::new();
+    // Duplicate directory entries (routine tar shape)
+    // dedupe in health/convert/edit; agree here. A file
+    // sharing the name still duplicates.
+    let mut exact: HashMap<&str, (usize, bool)> = HashMap::new();
     for e in entries {
-        *exact.entry(e.name.trim_end_matches('/')).or_default() += 1;
+        let slot = exact
+            .entry(e.name.trim_end_matches('/'))
+            .or_insert((0, true));
+        slot.0 += 1;
+        slot.1 = slot.1 && e.is_dir && !e.dir_carries_payload();
     }
     let mut duplicate_names: Vec<String> = exact
         .iter()
-        .filter(|(_, n)| **n > 1)
+        .filter(|(_, (n, all_dirs))| *n > 1 && !all_dirs)
         .map(|(name, _)| name.to_string())
         .collect();
     duplicate_names.sort();
@@ -610,7 +633,13 @@ pub struct CreateAudit {
 
 impl CreateAudit {
     pub fn is_ready(&self) -> bool {
-        self.findings.iter().all(|f| f.severity == Severity::Info)
+        // A default/forged audit examined nothing.
+        self.files + self.directories > 0
+            && self.files + self.directories <= crate::MAX_CREATE_ITEMS
+            && self
+                .total_bytes
+                .is_some_and(|total| total <= crate::MAX_CREATE_BYTES)
+            && self.findings.iter().all(|f| f.severity == Severity::Info)
     }
 }
 
@@ -863,7 +892,12 @@ fn judge_extra_singletons(
                 // subfields tiling the rest (tag 1 = the
                 // three FILETIMEs, exactly 24 bytes).
                 let mut sub = 4usize;
-                let mut malformed = body.len() < 4;
+                // Reserved bytes must be zero and subfield
+                // tags are singletons: two FILETIME blocks
+                // are a first-wins/last-wins reader split.
+                let mut malformed =
+                    body.len() < 4 || body.get(..4).is_some_and(|r| r.iter().any(|b| *b != 0));
+                let mut seen_sub: HashSet<u16> = HashSet::new();
                 while !malformed && sub < body.len() {
                     let (Some(sub_tag), Some(sub_len)) = (u16le(body, sub), u16le(body, sub + 2))
                     else {
@@ -871,7 +905,10 @@ fn judge_extra_singletons(
                         break;
                     };
                     let sub_len = sub_len as usize;
-                    if sub + 4 + sub_len > body.len() || (sub_tag == 1 && sub_len != 24) {
+                    if sub + 4 + sub_len > body.len()
+                        || (sub_tag == 1 && sub_len != 24)
+                        || !seen_sub.insert(sub_tag)
+                    {
                         malformed = true;
                         break;
                     }
@@ -918,6 +955,17 @@ fn judge_extra_singletons(
                     f.refusal(
                         "zip.unicode-comment-malformed",
                         format!("entry {name:?} {where_} Unicode-comment extra is malformed"),
+                    );
+                } else if comment_bytes.is_none() {
+                    // A local header has no comment field for
+                    // this twin to describe; readers that
+                    // honour it see a comment no directory
+                    // reader can check.
+                    f.refusal(
+                        "zip.unicode-comment-local",
+                        format!(
+                            "entry {name:?} {where_} Unicode-comment extra has no local comment to twin"
+                        ),
                     );
                 } else if comment_bytes.is_some_and(|c| u32le(body, 1) != Some(crc32(c))) {
                     f.refusal(
@@ -1031,15 +1079,8 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
         // as entry/gzip comments.
         let comment = &data[eocd + 22..];
         if comment.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f)
-            || std::str::from_utf8(comment).is_ok_and(|t| {
-                t.chars().any(|c| {
-                    matches!(c,
-                        '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                        | '\u{feff}')
-                })
-            })
+            || std::str::from_utf8(comment)
+                .is_ok_and(|t| t.chars().any(|c| crate::is_invisible_format(c)))
         {
             f.warning(
                 "zip.comment-control",
@@ -1307,7 +1348,9 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 format!("entry {name:?} saturates a classic field without a ZIP64 extra value"),
             );
         }
-        if flags & 0x0001 != 0 {
+        // Shared classification with probe/listing:
+        // method 99 AES, else strong bit, else bit 0.
+        if method == 99 || flags & 0x0040 != 0 || flags & 0x0001 != 0 {
             audit.encrypted_entries += 1;
         }
         if method == 99 {
@@ -1543,6 +1586,45 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     ),
                 );
             }
+            // Feature minimums: a version claim below the
+            // feature actually used splits readers that
+            // honour the claim from readers that honour
+            // the bytes.
+            let mut minimum: u16 = match method {
+                8 => 20,
+                9 => 21,
+                12 => 46,
+                14 | 93 | 95 => 63,
+                99 => 51,
+                _ => 10,
+            };
+            if flags & 0x0008 != 0 {
+                minimum = minimum.max(20);
+            }
+            if flags & 0x0040 != 0 {
+                minimum = minimum.max(50);
+            }
+            // ZIP64 extra present (tiling judged above).
+            let mut at = 0usize;
+            while at + 4 <= extra.len() {
+                let tag = u16le(extra, at).unwrap_or(0);
+                let len = u16le(extra, at + 2).unwrap_or(0) as usize;
+                if tag == 0x0001 {
+                    minimum = minimum.max(45);
+                }
+                if at + 4 + len > extra.len() {
+                    break;
+                }
+                at += 4 + len;
+            }
+            if version_needed < minimum {
+                f.warning(
+                    "zip.version-needed",
+                    format!(
+                        "entry {name:?} claims ZIP version {version_needed} but uses a feature needing {minimum}"
+                    ),
+                );
+            }
         }
         if let Some(dos_date) = u16le(data, pos + 14) {
             let month = (dos_date >> 5) & 0x0f;
@@ -1579,15 +1661,8 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
         // Entry comment control/format bytes: metadata
         // surfaces may show it verbatim (gzip comment rule).
         if comment.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f)
-            || std::str::from_utf8(comment).is_ok_and(|t| {
-                t.chars().any(|c| {
-                    matches!(c,
-                        '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                        | '\u{feff}')
-                })
-            })
+            || std::str::from_utf8(comment)
+                .is_ok_and(|t| t.chars().any(|c| crate::is_invisible_format(c)))
         {
             f.warning(
                 "zip.comment-control",
@@ -1754,7 +1829,9 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                             }
                             out
                         }
-                        for tag in [0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d] {
+                        for tag in [
+                            0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d, 0x6375, 0x7075,
+                        ] {
                             let central = bodies(extra, tag);
                             let local_b = bodies(local_extra, tag);
                             if let (Some(c), Some(l)) = (central.first(), local_b.first()) {
@@ -1983,6 +2060,35 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
     }
     // Overlapping local data extents (aliased bytes).
     extents.sort_by_key(|&(start, _, _)| start);
+    // A complete local entry in a region no directory
+    // record references (prefix before the first entry,
+    // gaps, tail before the directory) is a smuggled
+    // second payload: streaming readers extract it, the
+    // directory audit otherwise called the file clean
+    // (and probe reported encrypted_entries = 0 beside an
+    // encrypted smuggled entry). A non-ZIP SFX stub has
+    // no parseable local entry and stays unjudged.
+    {
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0u64;
+        for (start, end, _) in &extents {
+            if *start > cursor {
+                regions.push((cursor as usize, *start as usize));
+            }
+            cursor = cursor.max(*end);
+        }
+        if cursor < cd_start as u64 {
+            regions.push((cursor as usize, cd_start));
+        }
+        if let Some((at, name)) = crate::probe::smuggled_local_in(data, &regions, cd_start) {
+            f.refusal(
+                "zip.smuggled-local-entry",
+                format!(
+                    "unreferenced local entry {name:?} at offset {at} (complete entry no directory record names)"
+                ),
+            );
+        }
+    }
     let mut furthest: Option<(u64, &str)> = None;
     for (start, end, name) in &extents {
         if let Some((prev_end, prev_name)) = furthest {
@@ -2260,21 +2366,29 @@ fn tar_octal(field: &[u8]) -> Option<u64> {
         }
         return Some(v);
     }
-    let text: String = field
-        .iter()
-        .take_while(|&&b| b != 0)
-        .map(|&b| b as char)
-        .collect();
-    let text = text.trim();
-    if text.is_empty() {
-        return Some(0);
+    // Exact grammar, no trim/repair: optional leading
+    // spaces, at least one octal digit, then only spaces
+    // and/or NUL terminators. Blank fields, tabs, and
+    // bytes smuggled after the NUL are not values other
+    // readers agree on. (Checksum "%06o\\0 " and size
+    // "%011o\\0" both fit.)
+    let mut i = 0usize;
+    while i < field.len() && field[i] == b' ' {
+        i += 1;
     }
-    // from_str_radix accepts a leading '+', which no tar
-    // writer emits and other readers reject.
-    if !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+    let start = i;
+    while i < field.len() && (b'0'..=b'7').contains(&field[i]) {
+        i += 1;
+    }
+    if i == start {
         return None;
     }
-    u64::from_str_radix(text, 8).ok()
+    if field[i..].iter().any(|&b| b != b' ' && b != 0) {
+        return None;
+    }
+    // A digit after terminator padding is a second value.
+    let digits = std::str::from_utf8(&field[start..i]).ok()?;
+    u64::from_str_radix(digits, 8).ok()
 }
 
 fn tar_cstr(field: &[u8]) -> String {
@@ -2615,9 +2729,17 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             );
                         }
                     }
+                    if records.contains_key("GNU.sparse.map") && sparse.is_none() {
+                        f.refusal(
+                            "tar.sparse-map",
+                            "GNU.sparse.map without a sparse realsize: expanded size is undeclared and the aggregate undercounts it"
+                                .into(),
+                        );
+                    }
                     if let Some(map) = records.get("GNU.sparse.map") {
-                        let nums: Option<Vec<u64>> =
-                            map.split(',').map(|v| pax_u64(v.trim())).collect();
+                        // Exact grammar: whitespace inside the
+                        // map is not trimmed into a clean pair.
+                        let nums: Option<Vec<u64>> = map.split(',').map(pax_u64).collect();
                         match nums {
                             Some(nums) if nums.len() % 2 == 0 => {
                                 let mut prev_end = 0u64;
@@ -2661,7 +2783,29 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             .map(|(_, v)| pax_u64(v))
                             .collect();
                         if !offsets.is_empty() || !numbytes.is_empty() {
-                            let mut bad = offsets.len() != numbytes.len()
+                            // Pairs are ordered adjacent
+                            // offset,numbytes records; reversed
+                            // or interleaved order is not a pair
+                            // however the counts line up, and a
+                            // pair set without realsize leaves
+                            // the expanded size undeclared.
+                            let sequence_ok = {
+                                let keys: Vec<&str> = pairs
+                                    .iter()
+                                    .map(|(k, _)| k.as_str())
+                                    .filter(|k| {
+                                        matches!(*k, "GNU.sparse.offset" | "GNU.sparse.numbytes")
+                                    })
+                                    .collect();
+                                keys.len() % 2 == 0
+                                    && keys.chunks(2).all(|pair| {
+                                        pair[0] == "GNU.sparse.offset"
+                                            && pair[1] == "GNU.sparse.numbytes"
+                                    })
+                            };
+                            let mut bad = !sequence_ok
+                                || sparse.is_none()
+                                || offsets.len() != numbytes.len()
                                 || offsets.iter().any(|v| v.is_none())
                                 || numbytes.iter().any(|v| v.is_none());
                             let mut prev_end = 0u64;
@@ -3092,6 +3236,9 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         );
     }
     let mut pos = 10usize;
+    // BGZF `BC` subfield BSIZE claims, judged once the
+    // member extent is known (first and later members).
+    let mut first_bgzf: Option<u16> = None;
     if flags & 0x04 != 0 {
         match u16le(data, pos) {
             Some(xlen) => {
@@ -3128,6 +3275,16 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                     "extra subfield runs past the extra field".into(),
                                 );
                                 break;
+                            }
+                            if &sub_id == b"BC" {
+                                if sub_len != 2 {
+                                    f.refusal(
+                                        "gzip.bgzf-bsize",
+                                        "BGZF BC subfield length is not 2".into(),
+                                    );
+                                } else {
+                                    first_bgzf = u16le(extra, at + 4);
+                                }
                             }
                             at += 4 + sub_len;
                         }
@@ -3188,15 +3345,9 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         }
         // Bidi/format controls repaint the name/comment
         // exactly as in ZIP comments (judged there).
-        if std::str::from_utf8(&data[start..*pos]).is_ok_and(|text| {
-            text.chars().any(|c| {
-                matches!(c,
-                    '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                    | '\u{feff}')
-            })
-        }) {
+        if std::str::from_utf8(&data[start..*pos])
+            .is_ok_and(|text| text.chars().any(|c| crate::is_invisible_format(c)))
+        {
             f.warning(
                 "gzip.field-control",
                 format!("{what} field contains bidi/format control characters"),
@@ -3248,12 +3399,40 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         }
     }
     audit.header_len = (pos <= data.len()).then_some(pos);
+    if let Some(bsize) = first_bgzf {
+        // BSIZE is the whole member size minus one; a
+        // forged value sends BGZF random-access readers
+        // to the wrong member boundary.
+        let member_len = if pos <= data.len() {
+            crabby_core::archive::inflate_consumed_capped(
+                &data[pos..],
+                crate::wrapper_decode_cap(data.len() as u64),
+            )
+            .ok()
+            .map(|(_, consumed)| pos + consumed + 8)
+        } else {
+            None
+        };
+        match member_len {
+            Some(len) if len != bsize as usize + 1 => f.refusal(
+                "gzip.bgzf-bsize",
+                format!("BGZF BSIZE {bsize} does not describe the {len}-byte member"),
+            ),
+            None if bsize as usize + 1 > data.len() => f.refusal(
+                "gzip.bgzf-bsize",
+                format!("BGZF BSIZE {bsize} runs past the {}-byte file", data.len()),
+            ),
+            _ => {}
+        }
+    }
     // Later members get the same header judging as the
     // first: a concatenated member's stored name/flags are
     // decoded as part of the file, so judging only member
     // one called a forged second header clean.
     {
         let mut member_at = pos;
+        let mut member_start = 0usize;
+        let mut pending_bgzf: Option<u16> = None;
         let mut decoded_total: u64 = 0;
         let mut members_judged = 0usize;
         for _ in 0..1000 {
@@ -3268,6 +3447,17 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                 break;
             };
             decoded_total = decoded_total.saturating_add(decoded.len() as u64);
+            if let Some(bsize) = pending_bgzf.take() {
+                let len = (member_at - member_start) + consumed + 8;
+                if len != bsize as usize + 1 {
+                    f.refusal(
+                        "gzip.bgzf-bsize",
+                        format!(
+                            "later member BGZF BSIZE {bsize} does not describe the {len}-byte member"
+                        ),
+                    );
+                }
+            }
             let next = member_at + consumed + 8;
             if next >= data.len() || data.len() - next < 18 {
                 break;
@@ -3330,6 +3520,17 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                                 .into(),
                                         );
                                         break;
+                                    }
+                                    if &sub_id == b"BC" {
+                                        if sub_len != 2 {
+                                            f.refusal(
+                                                "gzip.bgzf-bsize",
+                                                "later member BGZF BC subfield length is not 2"
+                                                    .into(),
+                                            );
+                                        } else {
+                                            pending_bgzf = u16le(extra, sub_at + 4);
+                                        }
                                     }
                                     sub_at += 4 + sub_len;
                                 }
@@ -3405,6 +3606,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                     None => break,
                 }
             }
+            member_start = next;
             member_at = at;
             members_judged += 1;
         }
@@ -3678,12 +3880,43 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                     {
                         true
                     } else {
+                        // String offsets must land inside the
+                        // string table on a NUL-terminated,
+                        // non-empty symbol; an offset past
+                        // the table is an index linkers
+                        // cannot read, however clean the
+                        // member offsets look.
+                        let strings_at = 4 + ranlib_size + 4;
+                        let strings = &body[strings_at..];
+                        let mut bad = false;
+                        let mut seen_syms: HashSet<&[u8]> = HashSet::new();
                         for i in 0..ranlib_size / 8 {
                             if let Some(off) = read_le(4 + i * 8 + 4) {
                                 symbol_offsets.push(off as u64);
                             }
+                            match read_le(4 + i * 8).and_then(|so| strings.get(so as usize..)) {
+                                Some(rest) => {
+                                    let end = rest.iter().position(|&b| b == 0);
+                                    match end {
+                                        Some(end) if end > 0 => {
+                                            if !seen_syms.insert(&rest[..end]) {
+                                                f.warning(
+                                                    "ar.symbol-duplicate",
+                                                    "BSD symbol table carries a duplicate symbol name; linkers split on which member provides it"
+                                                        .into(),
+                                                );
+                                            }
+                                            if std::str::from_utf8(&rest[..end]).is_err() {
+                                                bad = true;
+                                            }
+                                        }
+                                        _ => bad = true,
+                                    }
+                                }
+                                None => bad = true,
+                            }
                         }
-                        false
+                        bad
                     }
                 }
                 None => true,
@@ -3760,10 +3993,13 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                     "symbol table is shorter than its count field".into(),
                 ),
             }
-        } else if let Some(offset) = raw_name
-            .strip_prefix('/')
-            .and_then(|d| d.parse::<usize>().ok())
-        {
+        } else if let Some(offset) = raw_name.strip_prefix('/').and_then(|d| {
+            // Exact grammar: digits only (`/+0` is not an
+            // offset spelling; parse::<usize> repaired it).
+            (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| d.parse::<usize>().ok())
+                .flatten()
+        }) {
             // Valid offsets land on a table entry boundary
             // (start, or just past a previous entry's
             // newline); a mid-entry offset resolves to a
@@ -3833,10 +4069,11 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                     ),
                 }
             }
-        } else if let Some(n) = raw_name
-            .strip_prefix("#1/")
-            .and_then(|d| d.parse::<usize>().ok())
-        {
+        } else if let Some(n) = raw_name.strip_prefix("#1/").and_then(|d| {
+            (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| d.parse::<usize>().ok())
+                .flatten()
+        }) {
             // BSD style: first n body bytes are the name.
             if n > body.len() {
                 f.refusal(
@@ -4253,6 +4490,14 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
         }
         match mode & 0o170000 {
             0o120000 => {
+                if body.contains(&0) || std::str::from_utf8(body).is_err() {
+                    f.warning(
+                        "cpio.link-target-encoding",
+                        format!(
+                            "symlink {name:?} target contains NUL or non-UTF-8 bytes; readers split on the target"
+                        ),
+                    );
+                }
                 let target = String::from_utf8_lossy(body).into_owned();
                 let class = classify_link_target(&name, Some("symlink"), &target);
                 if class.escapes() {
@@ -4802,15 +5047,12 @@ impl StrictAudit {
         } else {
             ""
         };
+        let kind = crate::sanitize_metadata_line(self.kind);
         if self.findings.is_empty() {
-            format!(
-                "{}: no findings in the structure examined{examined}{capped}{truncated}",
-                self.kind
-            )
+            format!("{kind}: no findings in the structure examined{examined}{capped}{truncated}")
         } else {
             format!(
-                "{}: {} refusal(s), {} warning(s){examined}{capped}{truncated}",
-                self.kind,
+                "{kind}: {} refusal(s), {} warning(s){examined}{capped}{truncated}",
                 self.refusals(),
                 self.warnings()
             )

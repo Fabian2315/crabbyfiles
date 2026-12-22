@@ -293,7 +293,14 @@ pub fn plan_restore(
     for (i, tab) in desired.iter().enumerate() {
         if tab.path.len() > MAX_PATH_BYTES {
             warnings.push(format!("tab {i}: path over cap, skipped"));
-            classes.push(Class::SkipMissing);
+            // Preserve recovery text exactly as on the other
+            // missing/unreadable paths: SkipMissing here
+            // silently discarded unsaved text.
+            classes.push(match tab.recovery_bytes {
+                Some(n) if n > opts.max_recovery_bytes => Class::DropRecovery(n),
+                Some(n) if n > 0 => Class::Recover(n),
+                _ => Class::SkipMissing,
+            });
             continue;
         }
         if tab.path.is_empty() {
@@ -443,10 +450,13 @@ pub fn plan_restore(
         };
         let fits = eager_count < opts.max_eager_tabs
             && eager_bytes.saturating_add(size) <= opts.max_eager_bytes;
-        // Pinned/dirty tabs always load eagerly even past the
-        // byte budget (losing unsaved work is worse); they
-        // still count against it for the rest.
-        let must = desired[i].pinned || matches!(classes[i], Class::Recover(_) | Class::Conflict);
+        // Dirty tabs always load eagerly even past the caps
+        // (losing unsaved work is worse); they still count
+        // against the budget for the rest. Pinned clean tabs
+        // only win priority *within* the caps — exempting them
+        // made "at most max_eager_tabs" false for a session of
+        // pinned tabs.
+        let must = matches!(classes[i], Class::Recover(_) | Class::Conflict);
         if fits || must {
             eager[i] = true;
             eager_count += 1;
@@ -984,5 +994,53 @@ mod tests {
             plan.actions[1],
             RestoreAction::DropRecoveryTooLarge { tab: 1, .. }
         ));
+    }
+
+    #[test]
+    fn proof10_overcap_path_preserves_recovery_and_pinned_within_caps() {
+        // An over-cap path was classified SkipMissing before
+        // recovery handling, silently discarding unsaved text
+        // that every other missing/unreadable path preserves.
+        let tab = DesiredTab {
+            path: "/".to_string() + &"a".repeat(MAX_PATH_BYTES),
+            recovery_bytes: Some(50),
+            ..DesiredTab::untitled(None)
+        };
+        let plan = plan_restore(&[tab], &[], &RestoreOptions::default());
+        assert_eq!(
+            plan.actions,
+            vec![RestoreAction::RecoverDirty {
+                tab: 0,
+                recovery_bytes: 50
+            }]
+        );
+        // Pinned clean tabs bypassed both eager caps ("at most
+        // this many" / byte budget): priority within the caps
+        // is the documented contract, not exemption from them.
+        let tabs: Vec<DesiredTab> = (0..3)
+            .map(|i| DesiredTab {
+                path: format!("/f{i}.rs"),
+                pinned: true,
+                ..DesiredTab::untitled(None)
+            })
+            .collect();
+        let facts: Vec<DiskFact> = (0..3)
+            .map(|i| DiskFact {
+                path: format!("/f{i}.rs"),
+                exists: true,
+                size: 1 << 30,
+                mtime: 0,
+                is_directory: false,
+                readable: true,
+            })
+            .collect();
+        let opts = RestoreOptions {
+            max_eager_tabs: 1,
+            max_eager_bytes: u64::MAX,
+            ..RestoreOptions::default()
+        };
+        let plan = plan_restore(&tabs, &facts, &opts);
+        assert_eq!(plan.count_label("open"), 1, "{plan:?}");
+        assert_eq!(plan.count_label("defer-lazy"), 2, "{plan:?}");
     }
 }

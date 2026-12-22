@@ -59,12 +59,15 @@ impl TextureKind {
         }
     }
 
+    /// Exact label spelling only (proof round 10): the
+    /// preset format writes `label()`, so a case/alias
+    /// variant is a spelling no encoder emitted.
     pub fn from_label(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "none" => Some(TextureKind::None),
             "checker" => Some(TextureKind::Checker),
             "hatch" => Some(TextureKind::Hatch),
-            "cross-hatch" | "crosshatch" => Some(TextureKind::CrossHatch),
+            "cross-hatch" => Some(TextureKind::CrossHatch),
             "dots" => Some(TextureKind::Dots),
             "noise" => Some(TextureKind::Noise),
             "rings" => Some(TextureKind::Rings),
@@ -373,6 +376,19 @@ impl BrushPreset {
                     return Err(format!("line {}: duplicate key {key:?}", i + 1));
                 }
                 seen_keys.push(key);
+            } else if KNOWN_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key.trim_start_matches('\u{feff}')))
+            {
+                // A case/BOM variant of a known key looks
+                // authoritative but would be ignored as
+                // unknown, leaving the default in place
+                // (proof round 10). Genuinely unknown keys
+                // stay forward-compatible.
+                return Err(format!(
+                    "line {}: key {key:?} is not the canonical spelling",
+                    i + 1
+                ));
             }
             match key {
                 "name" => p.name = value.to_string(),

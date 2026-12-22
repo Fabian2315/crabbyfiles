@@ -21,7 +21,7 @@
 //! entry text. Caps throughout; no panics.
 
 use crate::fuzzy::{damerau_levenshtein, edit_budget};
-use crate::model::{looks_sensitive, History};
+use crate::model::{looks_sensitive, History, MAX_ENTRY_BYTES};
 use std::collections::HashMap;
 
 /// Query byte cap.
@@ -105,7 +105,19 @@ impl Bm25Index {
         let mut docs = Vec::new();
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut total_len = 0usize;
+        // Byte budget charged before the sensitivity
+        // scan: doc/token caps alone let maximal entries
+        // push gigabytes through the detector. Entries
+        // over MAX_ENTRY_BYTES are skipped by length.
+        let mut scan_bytes = 0usize;
         for entry in history.entries.iter().take(MAX_BM25_DOCS) {
+            if entry.text.len() > MAX_ENTRY_BYTES {
+                continue;
+            }
+            if scan_bytes.saturating_add(entry.text.len()) > (1 << 20) {
+                break;
+            }
+            scan_bytes += entry.text.len();
             if entry.is_sensitive() {
                 continue; // excluded and uncounted
             }

@@ -529,7 +529,13 @@ pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Optio
         "°F" | "°R" => Some(5.0 / 9.0),
         _ => None,
     };
-    let result = value * scale(from)? / scale(to)?;
+    let (from_scale, to_scale) = (scale(from)?, scale(to)?);
+    // Equal scales are the identity, exactly: routing
+    // f64::MAX through *5/9 / (5/9) landed an ulp short.
+    if from_scale == to_scale {
+        return Some(value);
+    }
+    let result = value * from_scale / to_scale;
     result.is_finite().then_some(result)
 }
 
@@ -542,6 +548,21 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     let f = cat.units.get(from)?;
     let t = cat.units.get(to)?;
     if !value.is_finite() {
+        return None;
+    }
+    // Struct-literal categories bypass the catalogue: a
+    // non-positive/non-finite factor or an unknown temperature
+    // symbol is forged, not a unit. (Fuel symbols are checked
+    // by `fuel_convert` itself.)
+    if cat.name == "Temperature" {
+        if !matches!(f.symbol, "°C" | "°F" | "K" | "°R")
+            || !matches!(t.symbol, "°C" | "°F" | "K" | "°R")
+        {
+            return None;
+        }
+    } else if cat.name != "Fuel economy"
+        && !(f.to_base.is_finite() && f.to_base > 0.0 && t.to_base.is_finite() && t.to_base > 0.0)
+    {
         return None;
     }
     if from == to {
@@ -1262,6 +1283,12 @@ fn group_digits(digits: &str, group: usize, negative: bool) -> String {
 /// Parse an integer literal in a base (spaces/underscores ignored,
 /// optional leading `-` for decimal).
 pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> {
+    // Bound before copying into the cleaned string: the
+    // longest legitimate literal is 64 binary digits plus
+    // grouping separators and a sign.
+    if text.len() > 256 {
+        return Err("value is too long".into());
+    }
     // Separators are grouping only: single spaces/underscores
     // between digits (as format_int emits), never leading,
     // trailing, doubled, after the sign (`- 5` is not -5), or
@@ -1295,6 +1322,15 @@ pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> 
     }
     if cleaned.is_empty() {
         return Err("empty value".into());
+    }
+    // `from_str_radix` accepts a leading `+`; the documented
+    // grammar does not (`+5`, `-+5` are not spellings here).
+    if cleaned.starts_with('+') || cleaned.starts_with("-+") {
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if let Some(rest) = cleaned.strip_prefix('-') {
         if base != Base::Dec {
@@ -1834,12 +1870,16 @@ pub fn db_to_amplitude_ratio(db: f64) -> Option<f64> {
 
 /// dBm (decibels relative to 1 mW) <-> watts.
 pub fn dbm_to_watts(dbm: f64) -> Option<f64> {
-    let v = 1e-3 * 10f64.powf(dbm / 10.0);
+    // Fold the 1e-3 into the exponent: 3100 dBm is 1e307 W,
+    // but forming 10^310 first overflowed to inf.
+    let v = 10f64.powf((dbm - 30.0) / 10.0);
     (dbm.is_finite() && v.is_finite()).then_some(v)
 }
 
 pub fn watts_to_dbm(watts: f64) -> Option<f64> {
-    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts / 1e-3).log10())
+    // Log before scaling: watts / 1e-3 overflows for
+    // watts > ~1.8e305, yielding Some(inf) for a finite dBm.
+    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts.log10() + 3.0))
 }
 
 /// pH <-> hydrogen-ion concentration in mol/L. pH outside

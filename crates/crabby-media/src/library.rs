@@ -219,14 +219,14 @@ impl Library {
     }
 
     pub fn search<'a>(&'a self, query: &Query) -> Vec<&'a Track> {
-        // Lowercase the query tokens once, not once per track.
-        let Some(tokens) = query.tokens() else {
+        // Fold the query tokens/facets once, not once per track.
+        let Some(prepared) = query.prepare() else {
             return Vec::new();
         };
         let mut out: Vec<&Track> = self
             .tracks
             .iter()
-            .filter(|t| query.matches_tokens(t, &tokens))
+            .filter(|t| query.matches_prepared(t, &prepared))
             .collect();
         query.sort.apply(&mut out);
         out
@@ -458,6 +458,13 @@ pub struct Query {
     pub sort: SortOrder,
 }
 
+/// A query with tokens and facets case-folded once.
+struct PreparedQuery {
+    tokens: Vec<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
 impl Query {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
@@ -467,10 +474,32 @@ impl Query {
     }
 
     pub fn matches(&self, track: &Track) -> bool {
-        match self.tokens() {
-            Some(tokens) => self.matches_tokens(track, &tokens),
+        match self.prepare() {
+            Some(prepared) => self.matches_prepared(track, &prepared),
             None => false,
         }
+    }
+
+    /// Tokens plus case-folded artist/album facets, folded
+    /// once per query. Facets carry the same length bound
+    /// as tokens: folding an unbounded facet per track
+    /// multiplied its allocation over the whole library,
+    /// so past the bound the query matches nothing rather
+    /// than silently ignoring the facet.
+    fn prepare(&self) -> Option<PreparedQuery> {
+        const MAX_FACET_CHARS: usize = 4096;
+        let fold_facet = |facet: &Option<String>| -> Option<Option<String>> {
+            match facet {
+                None => Some(None),
+                Some(v) if v.chars().count() > MAX_FACET_CHARS => None,
+                Some(v) => Some(Some(fold_case(v))),
+            }
+        };
+        Some(PreparedQuery {
+            tokens: self.tokens()?,
+            artist: fold_facet(&self.artist)?,
+            album: fold_facet(&self.album)?,
+        })
     }
 
     /// Distinct lowercase tokens, bounded: a flood query
@@ -500,7 +529,7 @@ impl Query {
         Some(tokens)
     }
 
-    fn matches_tokens(&self, track: &Track, tokens: &[String]) -> bool {
+    fn matches_prepared(&self, track: &Track, prepared: &PreparedQuery) -> bool {
         if let Some(kind) = self.kind {
             if track.kind != kind {
                 return false;
@@ -508,18 +537,19 @@ impl Query {
         }
         // Unicode case fold, not ASCII-only: "BJÖRK" must
         // match "Björk", and ß/ss, ligatures and final
-        // sigma fold as in PDF search.
-        let eq_ci = |a: &str, b: &str| fold_case(a) == fold_case(b);
-        if let Some(artist) = &self.artist {
-            if !eq_ci(track.display_artist(), artist) {
+        // sigma fold as in PDF search. The facet side was
+        // folded once in `prepare`.
+        if let Some(artist) = &prepared.artist {
+            if fold_case(track.display_artist()) != *artist {
                 return false;
             }
         }
-        if let Some(album) = &self.album {
-            if !eq_ci(track.display_album(), album) {
+        if let Some(album) = &prepared.album {
+            if fold_case(track.display_album()) != *album {
                 return false;
             }
         }
+        let tokens = &prepared.tokens;
         if tokens.is_empty() {
             return true;
         }
@@ -898,5 +928,38 @@ mod proof24_tests {
             1,
             "final sigma facet"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn proof218b_oversized_facet_matches_nothing() {
+        // Artist/album facets were case-folded per track
+        // with no length bound (unlike query tokens): a
+        // flood facet multiplied allocation over the whole
+        // library, and could match a forged mega-artist.
+        let mut lib = Library::new();
+        let mut track = Track::from_path(0, PathBuf::from("/m/a.mp3"), 1).unwrap();
+        track.artist = "a".repeat(5_000);
+        track.album = "b".repeat(5_000);
+        lib.insert(track);
+        let mut q = Query::default();
+        q.artist = Some("a".repeat(5_000));
+        assert!(lib.search(&q).is_empty(), "flood artist facet matched");
+        let mut q = Query::default();
+        q.album = Some("B".repeat(5_000));
+        assert!(lib.search(&q).is_empty(), "flood album facet matched");
+        // Ordinary facets still match case-insensitively.
+        let mut lib = Library::new();
+        let mut track = Track::from_path(0, PathBuf::from("/m/a.mp3"), 1).unwrap();
+        track.artist = "Björk".into();
+        lib.insert(track);
+        let mut q = Query::default();
+        q.artist = Some("BJÖRK".into());
+        assert_eq!(lib.search(&q).len(), 1);
     }
 }

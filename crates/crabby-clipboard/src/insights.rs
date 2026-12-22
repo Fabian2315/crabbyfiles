@@ -1321,6 +1321,7 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
         QueryTermKind::AfterFilter => crate::model::day_start_unix(&term.value)
             .filter(|start| entry.created_unix >= *start)
             .map(|_| format!("created on or after {}", term.value)),
+        QueryTermKind::MinCopiesFilter if sensitive => None,
         QueryTermKind::MinCopiesFilter => term
             .value
             .parse::<u32>()
@@ -1333,6 +1334,7 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
                     format!("copied {} times", entry.copy_count)
                 }
             }),
+        QueryTermKind::MinBytesFilter if sensitive => None,
         QueryTermKind::MinBytesFilter => term
             .value
             .parse::<usize>()
@@ -1345,6 +1347,7 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
                     format!("{} bytes", entry.text.len())
                 }
             }),
+        QueryTermKind::MaxBytesFilter if sensitive => None,
         QueryTermKind::MaxBytesFilter => term
             .value
             .parse::<usize>()
@@ -1357,6 +1360,7 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
                     format!("{} bytes", entry.text.len())
                 }
             }),
+        QueryTermKind::MinLinesFilter if sensitive => None,
         QueryTermKind::MinLinesFilter => term
             .value
             .parse::<usize>()

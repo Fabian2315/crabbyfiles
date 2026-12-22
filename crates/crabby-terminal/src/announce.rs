@@ -269,13 +269,22 @@ pub fn command_finished(
         Some(ms) => format!(" in {ms}ms"),
         None => String::new(),
     };
-    let name = if command.trim().is_empty() {
+    // Sanitise here, not only in Announcer::announce: direct
+    // speakers of this helper must not voice raw program text.
+    let stripped = crate::vt::strip_sequences(command.as_bytes());
+    let name = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+    let name = if name.is_empty() {
         "Command".to_string()
     } else {
-        command.trim().to_string()
+        name
     };
     match exit_code {
-        Some(0) | None => (format!("{name} finished{duration}"), Politeness::Polite),
+        Some(0) => (format!("{name} finished{duration}"), Politeness::Polite),
+        // Unknown is not success (proof round 10).
+        None => (
+            format!("{name} finished (exit status unknown){duration}"),
+            Politeness::Polite,
+        ),
         Some(code) => (
             format!("{name} failed with exit code {code}{duration}"),
             Politeness::Assertive,
@@ -299,6 +308,13 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
+    let stripped = crate::vt::strip_sequences(title.as_bytes());
+    let title = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+    let title = if title.is_empty() {
+        "untitled".to_string()
+    } else {
+        title
+    };
     if bell {
         (format!("Bell in tab {title}"), Politeness::Assertive)
     } else {
@@ -421,7 +437,7 @@ mod tests {
         assert_eq!(text, "make failed with exit code 2 in 1.5s");
         assert_eq!(politeness, Politeness::Assertive);
         let (text, _) = command_finished("", None, None);
-        assert_eq!(text, "Command finished");
+        assert_eq!(text, "Command finished (exit status unknown)");
         assert_eq!(search_results(Some(2), 12), "3 of 12 matches");
         assert_eq!(search_results(None, 0), "No matches");
         assert_eq!(search_results(None, 4), "4 matches");

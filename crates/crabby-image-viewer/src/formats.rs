@@ -858,6 +858,25 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
             "ICO: declared image size {image_size} disagrees with the bitmaps"
         ));
     }
+    // Reserved/padding bytes are defined zero: nonzero
+    // bytes there are smuggled payload in a "clean" icon.
+    for i in 0..palette_len {
+        let at = palette_at + i * 4 + 3;
+        if d.get(at).is_some_and(|&b| b != 0) {
+            return Err("ICO: palette reserved byte is not zero".into());
+        }
+    }
+    let xor_used = (w as usize * bpp as usize).div_ceil(8);
+    if xor_used < xor_row {
+        for y in 0..h as usize {
+            let row = xor_at + y * xor_row;
+            if d.get(row + xor_used..row + xor_row)
+                .is_some_and(|pad| pad.iter().any(|&b| b != 0))
+            {
+                return Err("ICO: XOR row padding is not zero".into());
+            }
+        }
+    }
     let palette = |idx: usize| -> Result<u32, String> {
         // An index past the declared palette is corrupt data,
         // not a black pixel: silently substituting black is a
@@ -930,6 +949,17 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
     }
     if d.len() > mask_at + mask_row * h as usize {
         return Err("ICO: trailing bytes after AND mask".into());
+    }
+    if d.len() >= mask_at + mask_row * h as usize {
+        let mask_used = (w as usize).div_ceil(8);
+        if mask_used < mask_row {
+            for y in 0..h as usize {
+                let row = mask_at + y * mask_row;
+                if d[row + mask_used..row + mask_row].iter().any(|&b| b != 0) {
+                    return Err("ICO: AND mask row padding is not zero".into());
+                }
+            }
+        }
     }
     if !any_alpha && d.len() >= mask_at + mask_row * h as usize {
         for y in 0..h {
@@ -1169,8 +1199,39 @@ pub fn decode_pfm(data: &[u8]) -> Result<Image, String> {
     } else {
         pos += 1;
     }
-    let w: u32 = tokens[0].parse().map_err(|_| "PFM: bad width")?;
-    let h: u32 = tokens[1].parse().map_err(|_| "PFM: bad height")?;
+    // Exact header grammar (as PAM): unsigned decimal
+    // dimensions, and a scale with digits on both sides
+    // of any decimal point. `+1` / `-.5` are not headers
+    // a PFM writer produced.
+    let dim = |t: &str| -> Result<u32, String> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("PFM: bad dimension".into());
+        }
+        t.parse().map_err(|_| "PFM: bad dimension".to_string())
+    };
+    let w = dim(&tokens[0])?;
+    let h = dim(&tokens[1])?;
+    let scale_token = tokens[2].strip_prefix('-').unwrap_or(&tokens[2]);
+    let (mantissa, exponent) = match scale_token.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (scale_token, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && !frac.is_empty()
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
+    };
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+        !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+    });
+    if !mantissa_ok || !exponent_ok {
+        return Err("PFM: bad scale".into());
+    }
     let scale: f32 = tokens[2].parse().map_err(|_| "PFM: bad scale")?;
     if scale == 0.0 || !scale.is_finite() {
         return Err("PFM: bad scale".into());

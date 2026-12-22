@@ -913,6 +913,29 @@ mod proof4_tests {
 }
 
 #[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_greeter_prefs_junk_prefix_cannot_crowd_out() {
+        let mut text = String::from("crabby-greeter\t1\n");
+        for i in 0..500 {
+            text.push_str(&format!("junk{i}\tx\n"));
+        }
+        text.push_str("user\talice\n");
+        // Exact writer grammar: a junk prefix cannot crowd out
+        // or preselect the remembered user; the file refuses
+        // whole to defaults.
+        assert_eq!(GreeterPrefs::deserialize(&text), GreeterPrefs::default());
+        // The writer-shaped file still remembers alice.
+        let good = "crabby-greeter\t1\nuser\talice\na11y\t0\t0\t0\t0\t0\t0\t0\n";
+        assert_eq!(
+            GreeterPrefs::deserialize(good).last_user.as_deref(),
+            Some("alice")
+        );
+    }
+}
+
+#[cfg(test)]
 mod proof154_tests {
     use super::*;
 

@@ -101,11 +101,14 @@ impl PhotoFacts {
         img: &Image,
     ) -> Self {
         let a = analyze(img);
+        // Mismatched dims/pixels: analysis reports 0x0,
+        // and the facts must not claim the geometry.
+        let consistent = img.pixels.len() as u64 == img.width as u64 * img.height as u64;
         Self {
             index,
             name,
-            width: img.width,
-            height: img.height,
+            width: if consistent { img.width } else { 0 },
+            height: if consistent { img.height } else { 0 },
             bytes,
             dhash: a.dhash,
             ahash: a.ahash,
@@ -166,9 +169,9 @@ pub struct DuplicateGroup {
 fn facts_consistent(f: &PhotoFacts) -> bool {
     f.width > 0
         && f.height > 0
-        && f.sharpness.is_finite()
-        && f.entropy_bits.is_finite()
-        && f.mean_rgb.iter().all(|v| v.is_finite())
+        && (0.0..=1.0).contains(&f.sharpness)
+        && (0.0..=8.0).contains(&f.entropy_bits)
+        && f.mean_rgb.iter().all(|v| (0.0..=255.0).contains(v))
 }
 
 fn exact_match(a: &PhotoFacts, b: &PhotoFacts) -> bool {
@@ -184,6 +187,12 @@ fn exact_match(a: &PhotoFacts, b: &PhotoFacts) -> bool {
         && a.bytes == b.bytes
         && a.exact_hash != 0
         && a.exact_hash == b.exact_hash
+        // Identical bytes imply identical derived stats.
+        && a.dhash == b.dhash
+        && a.ahash == b.ahash
+        && a.sharpness == b.sharpness
+        && a.entropy_bits == b.entropy_bits
+        && a.mean_rgb == b.mean_rgb
 }
 
 fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
@@ -212,11 +221,7 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
             return false;
         }
     }
-    if !a.sharpness.is_finite()
-        || !b.sharpness.is_finite()
-        || !a.entropy_bits.is_finite()
-        || !b.entropy_bits.is_finite()
-    {
+    if !facts_consistent(a) || !facts_consistent(b) {
         return false;
     }
     true
@@ -237,6 +242,20 @@ pub fn find_duplicate_groups_checked(
             "{} photos exceeds the {MAX_TOOL_PHOTOS}-photo duplicate-grouping cap",
             facts.len()
         ));
+    }
+    if max_distance > 64 {
+        return Err(format!(
+            "max_distance {max_distance} exceeds the 64-bit hash width"
+        ));
+    }
+    let mut by_index: std::collections::HashMap<usize, &PhotoFacts> = Default::default();
+    for f in facts {
+        if by_index.insert(f.index, f).is_some_and(|prev| prev != f) {
+            return Err(format!(
+                "duplicate gallery index {} with conflicting facts",
+                f.index
+            ));
+        }
     }
     Ok(find_duplicate_groups(facts, max_distance))
 }
@@ -363,13 +382,28 @@ pub struct DismissedGroups {
 impl DismissedGroups {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer dismissed duplicate groups\n");
-        for sig in &self.signatures {
+        // Forged signatures are not serialized into a
+        // sidecar the strict loader would reject.
+        for sig in self
+            .signatures
+            .iter()
+            .filter(|sig| {
+                sig.len() == 16
+                    && sig
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            })
+            .take(MAX_DISMISSED_GROUPS)
+        {
             out.push_str(&format!("dismissed {sig}\n"));
         }
         out
     }
 
     pub fn from_text(text: &str) -> Self {
+        if text.len() as u64 > safeio::MAX_LIBRARY_SIDECAR_BYTES {
+            return Self::default();
+        }
         let mut signatures = BTreeSet::new();
         for line in text.lines() {
             if let Some(sig) = line.trim().strip_prefix("dismissed ") {
@@ -410,6 +444,9 @@ impl DismissedGroups {
     /// exact header, only `dismissed <16 lowercase hex>` lines,
     /// no duplicates, within the signature cap.
     pub fn from_text_checked(text: &str) -> Result<Self, String> {
+        if text.len() as u64 > safeio::MAX_LIBRARY_SIDECAR_BYTES {
+            return Err("duplicates sidecar: exceeds size cap".into());
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some("# Crabby Image Viewer dismissed duplicate groups") => {}
@@ -452,6 +489,12 @@ impl DismissedGroups {
     /// and the dismissal did not persist (callers must not
     /// report it saved).
     pub fn dismiss(&mut self, names: &[String]) -> bool {
+        // A group has at least two distinct members;
+        // dismissing a non-group must not report success.
+        let distinct: BTreeSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        if distinct.len() < 2 {
+            return false;
+        }
         // Forged existing signatures make save() refuse;
         // reporting this dismissal persisted would be false.
         let valid = |sig: &String| {
@@ -472,7 +515,8 @@ impl DismissedGroups {
     }
 
     pub fn is_dismissed(&self, names: &[String]) -> bool {
-        self.signatures.contains(&group_signature(names))
+        let distinct: BTreeSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        distinct.len() >= 2 && self.signatures.contains(&group_signature(names))
     }
 }
 
@@ -1279,7 +1323,7 @@ mod tests {
         assert_eq!(groups[0].members.len(), MAX_TOOL_PHOTOS);
         let mut d = DismissedGroups::default();
         for i in 0..(MAX_DISMISSED_GROUPS + 5) {
-            d.dismiss(&[format!("p{i}.jpg")]);
+            d.dismiss(&[format!("p{i}.jpg"), format!("q{i}.jpg")]);
         }
         assert_eq!(d.signatures.len(), MAX_DISMISSED_GROUPS);
         // Serialized form stays within the sidecar load cap.

@@ -1664,12 +1664,15 @@ pub fn estimate_drift(samples: &[DriftSample]) -> Option<DriftEstimate> {
     let mut sorted: Vec<DriftSample> = samples.to_vec();
     sorted.sort_by_key(|s| s.reference_unix_ms);
     let epoch = sorted.first()?.reference_unix_ms;
+    // Subtract in i128 before converting: i64 -> f64
+    // first erases sub-ulp offsets at large magnitudes
+    // (a 1000 ms offset at 2^62 read as 1024).
     let points: Vec<(f64, f64)> = sorted
         .iter()
         .map(|s| {
             (
-                s.reference_unix_ms as f64 - epoch as f64,
-                s.local_unix_ms as f64 - s.reference_unix_ms as f64,
+                (s.reference_unix_ms as i128 - epoch as i128) as f64,
+                (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64,
             )
         })
         .collect();
@@ -1714,7 +1717,7 @@ pub fn median_offset_ms(samples: &[DriftSample]) -> Option<f64> {
     let mut offsets: Vec<f64> = samples
         .iter()
         .take(MAX_DRIFT_SAMPLES)
-        .map(|s| s.local_unix_ms as f64 - s.reference_unix_ms as f64)
+        .map(|s| (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64)
         .collect();
     offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = offsets.len();

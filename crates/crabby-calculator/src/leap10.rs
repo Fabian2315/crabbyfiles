@@ -1286,18 +1286,27 @@ pub fn markov_entropy_rate(p: &[Vec<f64>], stationary: &[f64]) -> Option<f64> {
 }
 
 /// Validate a CTMC generator: square, off-diagonal entries
-/// ≥ 0, diagonal ≤ 0, rows summing to 0 within 1e-9.
+/// ≥ 0, diagonal ≤ 0, rows summing to 0 within a tolerance
+/// relative to the row scale. An absolute 1e-9 tolerance
+/// accepted a mass-leaking generator whose entries were
+/// themselves ~1e-12.
 fn generator_ok(q: &[Vec<f64>]) -> bool {
     let n = q.len();
     n >= 1
         && n <= MAX_MARKOV_STATES
         && q.iter().enumerate().all(|(i, row)| {
-            row.len() == n
-                && row
-                    .iter()
-                    .enumerate()
-                    .all(|(j, v)| fin(*v) && if i == j { *v <= 1e-12 } else { *v >= 0.0 })
-                && row.iter().sum::<f64>().abs() <= 1e-9
+            if row.len() != n {
+                return false;
+            }
+            let scale = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            row.iter().enumerate().all(|(j, v)| {
+                fin(*v)
+                    && if i == j {
+                        *v <= 1e-12 * scale
+                    } else {
+                        *v >= 0.0
+                    }
+            }) && row.iter().sum::<f64>().abs() <= 1e-9 * scale
         })
 }
 
@@ -1556,8 +1565,12 @@ pub fn mmc_queue(lambda: f64, mu: f64, servers: u32) -> Option<QueueMetrics> {
         return None;
     }
     let prob_wait = erlang_c(a, servers)?;
-    let mean_wait = prob_wait / (c * mu - lambda);
-    let mean_queue = lambda * mean_wait;
+    // Scale-invariant forms: c*mu overflowed to inf at huge
+    // rates, zeroing the wait/queue of a stable queue.
+    // mean_queue = a*C/(c-a); mean_wait = mean_queue/lambda
+    // formed as (C/(c-a))/mu to avoid the same overflow.
+    let mean_queue = a * prob_wait / (c - a);
+    let mean_wait = (prob_wait / (c - a)) / mu;
     // P(empty): from the normalising sum, computed by recurrence.
     let mut term = 1.0f64;
     let mut sum = 1.0f64;

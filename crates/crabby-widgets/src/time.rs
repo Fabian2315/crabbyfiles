@@ -208,10 +208,12 @@ pub fn format_offset(offset_min: i32) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    // ASCII trim only: NBSP padding is not `date +%z` output.
-    let s = s.trim_ascii();
-    // Sign is required (`date +%z` always emits one); unsigned
-    // `0530` and negative zero are not that writer's output.
+    // Sign is mandatory (`date +%z` always emits one): an
+    // unsigned value must not be guessed positive, and
+    // negative zero is not an offset spelling.
+    if s == "-0000" {
+        return None;
+    }
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
         None => (1, s.strip_prefix('+')?),
@@ -410,6 +412,23 @@ mod tests {
         assert_eq!(parse_offset_hhmm("+1430"), None);
         assert_eq!(parse_offset_hhmm("-1300"), None);
         assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_offset_requires_sign() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+        assert_eq!(
+            parse_offset_hhmm("0530"),
+            None,
+            "unsigned offset guessed positive"
+        );
+        assert_eq!(parse_offset_hhmm(" +0530 "), None);
+        assert_eq!(parse_offset_hhmm("-0000"), None);
     }
 }
 

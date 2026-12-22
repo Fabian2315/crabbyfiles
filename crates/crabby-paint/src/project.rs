@@ -84,6 +84,12 @@ fn magic_version(bytes: &[u8]) -> Option<(u32, usize)> {
     if digits == 0 || rest.get(digits) != Some(&b'\n') {
         return None;
     }
+    // Canonical spelling only (proof round 10):
+    // `CRABBYPAINT03` is not a version any encoder wrote,
+    // and must not be reinterpreted as v3.
+    if digits > 1 && rest[0] == b'0' {
+        return None;
+    }
     // Saturate instead of failing: a version with more
     // digits than u32 holds is still a newer project, not
     // an image for the fallback decoder.
@@ -219,10 +225,11 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
 /// could report success for a project that never opens again
 /// — e.g. more than 512 text objects on one layer, which the
 /// GUI happily accumulates. Values the format stores in a
-/// narrower form (long names/families, opacity milli-units,
-/// clamped text size, sanitized adjustment parameters, an
-/// out-of-range active index) are normalized by the encoder
-/// and are not errors here.
+/// narrower form (opacity milli-units, sanitized adjustment
+/// parameters) are normalized by the encoder and are not
+/// errors here; values it would clamp or truncate into a
+/// different document (opacity outside 0..=1, over-long or
+/// unsanitised names/families) are refused (proof round 10).
 pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
     validate_document(doc)?;
     Ok(encode_project(doc))
@@ -281,6 +288,19 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 layer.name
             ));
         }
+        // The decoder refuses names it would rewrite, and
+        // the encoder truncates past MAX_NAME: refuse here
+        // instead of saving a document that reopens with a
+        // different layer name (proof round 10).
+        if layer.name.is_empty()
+            || layer.name.len() > MAX_NAME
+            || sanitize_layer_name(&layer.name) != layer.name
+        {
+            return Err(format!(
+                "layer name {:?} cannot be saved as a project name",
+                layer.name
+            ));
+        }
         if layer.canvas.width != doc.width
             || layer.canvas.height != doc.height
             || layer.canvas.pixels.len() as u64 != pixels_per_layer
@@ -290,8 +310,11 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 layer.name
             ));
         }
-        if !layer.opacity.is_finite() {
-            return Err(format!("layer {:?} opacity is not finite", layer.name));
+        if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+            return Err(format!(
+                "layer {:?} opacity {} is outside 0..=1 and cannot be saved",
+                layer.name, layer.opacity
+            ));
         }
         if let Some(mask) = &layer.mask {
             if mask.len() as u64 != pixels_per_layer {
@@ -324,6 +347,11 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             max_text_id = max_text_id.max(obj.id);
             if has_forbidden_chars(&obj.text, true) || has_forbidden_chars(&obj.family, false) {
                 return Err("a text object carries control characters and cannot be saved".into());
+            }
+            if obj.family.len() > MAX_FAMILY_BYTES {
+                return Err(
+                    "a text object family name is too long to save without truncation".into(),
+                );
             }
             if !obj.size.is_finite() || obj.size != clamp_text_size(obj.size) {
                 return Err("a text object size is out of range".into());
@@ -641,14 +669,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         }
         let raw_name = String::from_utf8(r.take(name_len)?.to_vec())
             .map_err(|_| "project layer name is not UTF-8".to_string())?;
-        // Same sanitization as rename: control/bidi chars
-        // never reach the GUI status line.
+        // Refuse, never repair (proof round 10): a name
+        // the sanitizer would rewrite (control/bidi chars,
+        // padding, empty) is not a name any encoder wrote;
+        // silently renaming can collide two layers into
+        // one identity, exactly as family names are
+        // already refused below.
         let name = sanitize_layer_name(&raw_name);
-        let name = if name.is_empty() {
-            "Layer".to_string()
-        } else {
-            name
-        };
+        if name.is_empty() || name != raw_name {
+            return Err("project layer name is not in sanitised form".into());
+        }
         let visible = r.bool("layer visibility")?;
         let opacity_milli = r.u16()?;
         if opacity_milli > 1000 {
@@ -698,7 +728,13 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                     ));
                 }
                 let (x, y) = (r.f32()?, r.f32()?);
-                let size = clamp_text_size(r.f32()?);
+                // Refuse a size the clamp would move, as
+                // the checked encoder does; NaN used to
+                // decode as a plausible 32px.
+                let size = r.f32()?;
+                if !size.is_finite() || size != clamp_text_size(size) {
+                    return Err("project text object size is out of range".into());
+                }
                 let (bw, bh) = (r.f32()?, r.f32()?);
                 if ![x, y, bw, bh]
                     .iter()
@@ -823,10 +859,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         // that can never save or take new text.
         return Err("project text-object id counter is exhausted".into());
     }
+    if active >= layers.len() {
+        return Err(format!(
+            "project active layer {active} is out of range for {} layers",
+            layers.len()
+        ));
+    }
     Ok(Document {
         width,
         height,
-        active: active.min(layers.len() - 1),
+        active,
         layers,
         next_text_id: next_text_id.max(max_id + 1).max(1),
     })
@@ -1082,7 +1124,11 @@ mod tests {
         // 255 ASCII bytes + a 3-byte character straddling the
         // 256-byte cap: a byte-wise cut would split it.
         doc.layers[0].name = format!("{}\u{2014}tail", "a".repeat(255));
-        let back = decode_project(&try_encode_project(&doc).unwrap()).unwrap();
+        // Checked encoder refuses (proof round 10: no
+        // silent truncation); the unchecked encoder still
+        // truncates on a char boundary.
+        assert!(try_encode_project(&doc).is_err());
+        let back = decode_project(&encode_project(&doc)).unwrap();
         assert_eq!(back.layers[0].name, "a".repeat(255));
     }
 
@@ -1242,7 +1288,8 @@ mod tests {
             .unwrap_err()
             .contains("dimensions"));
         // Bidi override in a layer name: encoder refuses,
-        // decoder sanitizes a crafted file.
+        // and so does the decoder for a crafted file
+        // (proof round 10: refuse, never repair).
         let mut doc = sample();
         doc.layers[0].name = "Sky\u{202e}line".into();
         assert!(try_encode_project(&doc).is_err());
@@ -1253,8 +1300,7 @@ mod tests {
         // Replace "12" with U+202E (3 bytes) is length-changing;
         // instead patch first char to a control byte.
         let patched = patched(bytes, at, &[0x07]);
-        let back = decode_project(&patched).unwrap();
-        assert_eq!(back.layers[0].name, "kyline12");
+        assert!(decode_project(&patched).is_err());
         // Text size NaN / out of range refused at save.
         let mut doc = Document::new(8, 6, 0xffff_ffff);
         let mut obj = text_object(1);

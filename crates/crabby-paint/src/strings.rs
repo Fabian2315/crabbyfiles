@@ -33,7 +33,8 @@ pub const SUPPORTED_LANGUAGES: [&str; 4] = ["en", "es", "fr", "de"];
 /// (`ja`, `C`, `123`, `fr--FR`, `fr!`) so a typo errors
 /// instead of silently falling back to English.
 pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
-    let tag = tag.trim();
+    // Strict means strict (proof round 10): invisible
+    // padding is not trim-repaired into a supported tag.
     if tag.is_empty() {
         return None;
     }
@@ -578,13 +579,13 @@ mod tests {
             ("fr_FR.UTF-8", "fr"),
             ("de_DE@euro", "de"),
             ("es-ES.UTF-8", "es"),
-            (" en_US ", "en"),
         ] {
             assert_eq!(parse_supported_locale(tag), Some(want), "{tag}");
         }
         for tag in [
             "",
             " ",
+            " en_US ",
             "ja",
             "ja_JP.UTF-8",
             "C",

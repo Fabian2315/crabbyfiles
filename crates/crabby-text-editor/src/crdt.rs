@@ -443,10 +443,17 @@ impl Crdt {
                     .insert(Reverse((ts, id.actor, id.seq)), id);
             }
             Op::Delete { id, target } => {
-                self.delete_targets.insert(id, target);
+                // Record only the delete that actually
+                // tombstones: recording every redundant delete
+                // grew delete_targets without bound (contiguous
+                // seqs advance the frontier, so the seen cap
+                // never trips; pruning waited on GC). Redundant
+                // deletes are unverifiable duplicates, like
+                // GC'd ones. The map is now bounded by elements.
                 if let Some(el) = self.elements.get_mut(&target) {
                     if el.deleted_by.is_none() {
                         el.deleted_by = Some(id);
+                        self.delete_targets.insert(id, target);
                     }
                 }
             }
@@ -547,6 +554,14 @@ impl Crdt {
         // it forever was a false "pending"; refuse honestly.
         // A delete of it is already effected, so it applies
         // as a no-op and advances the frontier.
+        // Admission caps first: the seen-but-absent delete
+        // path below applied before this check, so deletes of
+        // one GC'd element from unbounded distinct actors each
+        // created vector/seen entries past MAX_ACTORS/MAX_SEEN.
+        if self.admission_cap_refused(&op) {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return Integrated::Refused;
+        }
         if let Some(dep) = op.dependency() {
             if !self.elements.contains_key(&dep) && self.is_seen(dep) {
                 if matches!(op, Op::Insert { .. }) {
@@ -558,10 +573,6 @@ impl Crdt {
                 self.drain_pending(Some(applied_id));
                 return Integrated::Applied;
             }
-        }
-        if self.admission_cap_refused(&op) {
-            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
-            return Integrated::Refused;
         }
         if !self.dependency_met(&op) {
             if self.pending.len() >= MAX_PENDING {
@@ -657,6 +668,10 @@ impl Crdt {
         if self.is_seen(op.id()) {
             return;
         }
+        if self.apply_cap_refused(&op) {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return;
+        }
         // Dependency seen but absent as an element (a delete
         // op id, or GC'd): an insert anchored there can never
         // land — refuse it instead of pending forever; a
@@ -672,10 +687,6 @@ impl Crdt {
                 queue.push(id);
                 return;
             }
-        }
-        if self.apply_cap_refused(&op) {
-            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
-            return;
         }
         let id = op.id();
         self.apply(op);
@@ -806,7 +817,11 @@ impl Crdt {
         for op in ops {
             match self.integrate(op) {
                 Integrated::Applied => applied += 1,
-                Integrated::Refused => {
+                // Conflict blocks adoption too: adopting the
+                // frontier over a conflicting insert marked the
+                // legitimate later ops seen, losing them as
+                // duplicates forever.
+                Integrated::Refused | Integrated::Conflict => {
                     refused_actors.insert(op.id().actor);
                 }
                 _ => {}
@@ -884,7 +899,7 @@ impl Crdt {
             .collect();
         for id in orphaned {
             if let Some(op) = self.take_pending(id) {
-                if matches!(op, Op::Insert { .. }) {
+                if matches!(op, Op::Insert { .. }) || self.apply_cap_refused(&op) {
                     self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
                 } else {
                     // Delete of a seen-but-absent target is
@@ -932,44 +947,67 @@ impl Crdt {
     }
 
     /// Decode one [`Crdt::encode_op`] line. `None` on any
-    /// malformation (bad numbers, invalid char, seq 0/MAX).
+    /// malformation or non-canonical spelling (bad numbers,
+    /// invalid char, seq 0/MAX, sign/leading-zero aliases).
     pub fn decode_op(line: &str) -> Option<Op> {
-        let mut it = line.split_whitespace();
-        let kind = it.next()?;
-        let num = |s: Option<&str>| s?.parse::<u64>().ok();
-        let actor = u32::try_from(num(it.next())?).ok()?;
-        let seq = num(it.next())?;
+        // Canonical spelling only, exactly what encode_op
+        // emits: single-space fields, decimal without sign or
+        // leading zeros. Aliases (`+1`, `01`, any negative
+        // anchor with an ignored seq, trim-repaired
+        // whitespace) let one op travel under many spellings.
+        fn canonical_u64(s: &str) -> Option<u64> {
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return None;
+            }
+            s.parse().ok()
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.iter().any(|f| f.is_empty()) {
+            return None;
+        }
+        let num = |i: usize| canonical_u64(fields.get(i)?);
+        let actor = u32::try_from(num(1)?).ok()?;
+        let seq = num(2)?;
         if seq == 0 || seq == u64::MAX {
             return None;
         }
         let id = Id { actor, seq };
-        match kind {
+        match fields[0] {
             "i" => {
-                let after_actor: i64 = it.next()?.parse().ok()?;
-                let after_seq = num(it.next())?;
-                let code = u32::try_from(num(it.next())?).ok()?;
-                let ch = char::from_u32(code)?;
-                let ts = num(it.next())?;
-                let after = if after_actor < 0 {
+                if fields.len() != 7 {
+                    return None;
+                }
+                let after = if fields[3] == "-1" {
+                    if num(4)? != 0 {
+                        return None;
+                    }
                     None
                 } else {
-                    if after_seq == 0 {
+                    let after_actor = u32::try_from(canonical_u64(fields[3])?).ok()?;
+                    let after_seq = num(4)?;
+                    if after_seq == 0 || after_seq == u64::MAX {
                         return None;
                     }
                     Some(Id {
-                        actor: u32::try_from(after_actor).ok()?,
+                        actor: after_actor,
                         seq: after_seq,
                     })
                 };
-                if it.next().is_some() {
-                    return None;
-                }
+                let code = u32::try_from(num(5)?).ok()?;
+                let ch = char::from_u32(code)?;
+                let ts = num(6)?;
                 Some(Op::Insert { id, after, ch, ts })
             }
             "d" => {
-                let t_actor = u32::try_from(num(it.next())?).ok()?;
-                let t_seq = num(it.next())?;
-                if t_seq == 0 || it.next().is_some() {
+                if fields.len() != 5 {
+                    return None;
+                }
+                let t_actor = u32::try_from(num(3)?).ok()?;
+                let t_seq = num(4)?;
+                if t_seq == 0 || t_seq == u64::MAX {
                     return None;
                 }
                 Some(Op::Delete {
@@ -1592,5 +1630,130 @@ mod tests {
         assert_eq!(b.integrate(del), Integrated::Applied);
         assert_eq!(b.stats().pending, 0);
         assert_eq!(b.text(), "b");
+    }
+
+    #[test]
+    fn proof10_delete_of_gcd_target_respects_actor_cap() {
+        // The seen-but-absent (GC'd) delete path applied before
+        // the admission caps were checked, so deletes of one
+        // GC'd element from unbounded distinct actors each
+        // created vector/seen/delete_targets entries.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "x").unwrap();
+        c.delete_local(0).unwrap();
+        let v = c.version_vector();
+        assert_eq!(c.collect_garbage(&[v]), 1);
+        let mut refused = 0;
+        for actor in 2..2100u32 {
+            let op = Op::Delete {
+                id: Id { actor, seq: 100 },
+                target: Id { actor: 1, seq: 1 },
+            };
+            if c.integrate(op) == Integrated::Refused {
+                refused += 1;
+            }
+        }
+        assert!(c.stats().actors <= MAX_ACTORS, "{}", c.stats().actors);
+        assert!(refused > 0);
+    }
+
+    #[test]
+    fn proof10_redundant_deletes_do_not_grow_delete_targets() {
+        // Every applied delete was recorded in delete_targets,
+        // pruned only when its tombstone GC'd: one actor sending
+        // contiguous redundant deletes of the same element grew
+        // the map without bound (frontier advances, so the
+        // seen cap never trips).
+        let mut c = Crdt::new(1);
+        let ins = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'x',
+            ts: 1,
+        };
+        assert_eq!(c.integrate(ins), Integrated::Applied);
+        for seq in 1..=5000u64 {
+            let del = Op::Delete {
+                id: Id { actor: 3, seq },
+                target: Id { actor: 2, seq: 1 },
+            };
+            assert_eq!(c.integrate(del), Integrated::Applied);
+        }
+        assert!(
+            c.delete_targets.len() <= 1,
+            "delete_targets grew to {}",
+            c.delete_targets.len()
+        );
+        assert_eq!(c.text(), "");
+    }
+
+    #[test]
+    fn proof10_merge_state_conflict_does_not_adopt_frontier() {
+        // merge_state excluded only cap-refused actors from
+        // frontier adoption. A conflicting insert still let the
+        // source frontier be adopted, marking the legitimate
+        // later ops seen so they were lost as duplicates.
+        let mut a = Crdt::new(9);
+        a.integrate(Op::Insert {
+            id: Id { actor: 1, seq: 1 },
+            after: None,
+            ch: 'x',
+            ts: 1,
+        });
+        let mut b = Crdt::new(8);
+        b.integrate(Op::Insert {
+            id: Id { actor: 1, seq: 1 },
+            after: None,
+            ch: 'y',
+            ts: 1,
+        });
+        b.integrate(Op::Insert {
+            id: Id { actor: 1, seq: 2 },
+            after: Some(Id { actor: 1, seq: 1 }),
+            ch: 'z',
+            ts: 2,
+        });
+        b.integrate(Op::Delete {
+            id: Id { actor: 1, seq: 3 },
+            target: Id { actor: 1, seq: 2 },
+        });
+        let v = b.version_vector();
+        assert_eq!(b.collect_garbage(&[v]), 1);
+        a.merge_state(&b);
+        assert!(
+            !a.has_seen(Id { actor: 1, seq: 2 }),
+            "conflicting merge adopted the frontier"
+        );
+        let legit = Op::Insert {
+            id: Id { actor: 1, seq: 2 },
+            after: Some(Id { actor: 1, seq: 1 }),
+            ch: 'z',
+            ts: 2,
+        };
+        assert_eq!(a.integrate(legit), Integrated::Applied);
+    }
+
+    #[test]
+    fn proof10_decode_op_canonical_only() {
+        // Non-canonical spellings aliased the same op: any
+        // negative anchor meant root (its seq ignored), `+1` /
+        // `01` parsed as 1, and arbitrary whitespace was
+        // trim-repaired. encode_op emits exactly one spelling.
+        for bad in [
+            "i 1 1 -2 0 97 0",
+            "i 1 1 -1 999 97 0",
+            "i +1 1 -1 0 97 0",
+            "i 01 1 -1 0 97 0",
+            " i 1 1 -1 0 97 0",
+            "i 1 1 -1 0 97 0 ",
+            "i  1 1 -1 0 97 0",
+            "i\t1 1 -1 0 97 0",
+            "d 1 1 1 01",
+            "d 1 1 +1 1",
+        ] {
+            assert_eq!(Crdt::decode_op(bad), None, "{bad:?}");
+        }
+        assert!(Crdt::decode_op("i 1 1 -1 0 97 0").is_some());
+        assert!(Crdt::decode_op("d 1 2 1 1").is_some());
     }
 }

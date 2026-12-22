@@ -57,7 +57,27 @@ impl ColorInfo {
             Conversion::ConvertedToSrgb => "converted to sRGB for display",
             Conversion::NotConverted => "not converted (unsupported ICC profile)",
         };
-        format!("{} ({}) · {}", self.name, self.source, what)
+        // Forged name/source must not inject controls
+        // into the panel/agent summary.
+        let clean = |v: &str| {
+            v.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(
+                            c,
+                            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                        )
+                })
+                .take(512)
+                .collect::<String>()
+        };
+        let name = clean(&self.name);
+        let name = if name.trim().is_empty() {
+            "Unnamed ICC profile".to_string()
+        } else {
+            name
+        };
+        format!("{} ({}) · {}", name, clean(self.source), what)
     }
 }
 

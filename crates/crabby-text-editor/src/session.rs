@@ -439,6 +439,37 @@ impl SessionState {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
+        // Refuse destinations rename would silently destroy
+        // or split (FIFO/device/socket, hardlinked file,
+        // read-only file), as save.rs does. A symlinked
+        // destination is replaced itself (documented above),
+        // so only non-symlink destinations are checked.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "session path exists and is not a regular file",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "session file has multiple hard links; atomic replace would split them",
+                        ));
+                    }
+                }
+                if meta.permissions().readonly() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "session file is read-only",
+                    ));
+                }
+            }
+        }
         let dir = parent.unwrap_or_else(|| Path::new("."));
         let text = self.serialize();
         let mut last_err = None;
@@ -1824,5 +1855,47 @@ mod proof_tests {
         assert_eq!(state.font_size, 16.5);
         assert_eq!(state.tabs[0].cursor, 5);
         assert_eq!(state.tabs[0].folds, vec![(3, 0xabc)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof10_save_to_refuses_fifo_hardlink_readonly() {
+        // save_to renamed over the destination with no metadata
+        // check: a FIFO was destroyed, a hardlink silently
+        // split, a read-only file replaced (save.rs refuses all
+        // three for the same rename).
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir =
+            std::env::temp_dir().join(format!("crabby-session-proof10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = SessionState::default();
+
+        let fifo = dir.join("fifo.txt");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(state.save_to(&fifo).is_err());
+        assert!(std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"old").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        assert!(state.save_to(&a).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        let ro = dir.join("ro.txt");
+        std::fs::write(&ro, b"keep").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(state.save_to(&ro).is_err());
+        assert_eq!(std::fs::read(&ro).unwrap(), b"keep");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

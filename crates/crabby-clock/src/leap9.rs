@@ -2391,13 +2391,12 @@ pub fn habit_days_to_target(
         return None;
     }
     // strength(n) = daily - (daily-current) * r^n,
-    // r = 0.5^(1/half_life). Solve for n.
-    let r = 0.5f64.powf(1.0 / half_life_days);
-    let ratio = (daily_value - target) / (daily_value - current);
-    if !(0.0..1.0).contains(&ratio) {
-        return None;
-    }
-    let n = (ratio.ln() / r.ln()).ceil();
+    // r = 0.5^(1/half_life). Solve for n in log space via
+    // log1p: the ratio itself rounds to 1.0 for a tiny
+    // target gap and was refused as unreachable.
+    let ln_ratio = (-(target - current) / (daily_value - current)).ln_1p();
+    let ln_r = -std::f64::consts::LN_2 / half_life_days;
+    let n = (ln_ratio / ln_r).ceil();
     if n.is_finite() && n >= 0.0 && n <= 36_600.0 {
         Some(n as u32)
     } else {

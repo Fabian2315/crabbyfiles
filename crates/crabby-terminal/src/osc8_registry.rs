@@ -380,6 +380,14 @@ impl Osc8Registry {
     /// Grid hook: the active link wrapped to a new row; record
     /// the finished row's exact end column.
     pub fn row_break(&mut self, row: usize, end_col: usize, next_row: usize) {
+        // Only the exact wrap the grid reports is honoured: the
+        // row the active link currently occupies, advancing one
+        // row. A backwards or duplicate hook (caller mishandled
+        // a scroll) must not fabricate spans (proof round 10).
+        match &self.active {
+            Some(a) if a.start_row == row && next_row == row.saturating_add(1) => {}
+            _ => return,
+        }
         if let Some(a) = &self.active {
             let span = LinkSpan {
                 row,

@@ -86,7 +86,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Entry {
     pub id: u64,
     pub text: String,
@@ -96,6 +96,25 @@ pub struct Entry {
     pub source: Source,
     pub sensitive: bool,
     pub copy_count: u32,
+}
+
+/// Hand-written `Debug`: entry text is clipboard content
+/// and must never ride a `{:?}` into a log line, panic
+/// message or test failure. Metadata only; the text is
+/// represented by its byte length.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.id)
+            .field("text_bytes", &self.text.len())
+            .field("kind", &self.kind)
+            .field("pinned", &self.pinned)
+            .field("created_unix", &self.created_unix)
+            .field("source", &self.source)
+            .field("sensitive", &self.sensitive)
+            .field("copy_count", &self.copy_count)
+            .finish()
+    }
 }
 
 impl Entry {
@@ -995,6 +1014,15 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             | "wepkey"
             | "hmackey"
             | "wifikey"
+            | "presharedkey"
+            | "decryptionkey"
+            | "accountkey"
+            | "authenticationkey"
+            // OpenLDAP / snmpd credential directives.
+            | "rootpw"
+            | "bindpw"
+            | "rocommunity"
+            | "rwcommunity"
             // Separator-split spellings squash to the
             // bare secret word (`p_a_s_s_w_o_r_d`).
             | "password"
@@ -1089,6 +1117,10 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                     | "wep"
                     | "hmac"
                     | "wifi"
+                    | "preshared"
+                    | "decryption"
+                    | "account"
+                    | "authentication"
                     // Azure APIM `Ocp-Apim-Subscription-Key`.
                     | "subscription"
             )
@@ -1101,6 +1133,12 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
         {
             return None;
         }
+        return Some(SecretKeyStrength::Strong);
+    }
+    // `<qualifier>-session` header labels (`X-Session:`)
+    // name a session credential; a bare `session:` label
+    // (agenda prose) does not.
+    if parts.len() > 1 && parts.last().is_some_and(|p| p == "session") {
         return Some(SecretKeyStrength::Strong);
     }
     if parts.iter().any(|p| {
@@ -1252,6 +1290,19 @@ fn placeholder_reference(v: &str) -> bool {
         let rest = rest.trim();
         rest.is_empty() || rest.starts_with(['#', ';', ','])
     };
+    // GitHub Actions references: `${{ secrets.NAME }}`,
+    // `${{ vars.NAME }}` — a reference, not the secret.
+    if let Some(rest) = v.strip_prefix("${{") {
+        if let Some(close) = rest.find("}}") {
+            let inner = rest[..close].trim();
+            if let Some((ns, name)) = inner.split_once('.') {
+                return matches!(ns, "secrets" | "vars")
+                    && ident(name)
+                    && suffix_ok(&rest[close + 2..]);
+            }
+        }
+        return false;
+    }
     if let Some(rest) = v.strip_prefix("${") {
         if let Some(close) = rest.find('}') {
             let inner = &rest[..close];
@@ -1712,7 +1763,7 @@ fn has_secret_key_assignment(text: &str) -> bool {
 /// carrier or tag end, so an empty value cannot borrow
 /// the next pair's.
 fn has_secret_name_value_pair(text: &str) -> bool {
-    if !has_secret_marker(text) {
+    if !has_secret_marker(text) && !contains_ci(text, "\"kty\"") {
         return false;
     }
     let lower = text.to_ascii_lowercase();
@@ -1756,6 +1807,60 @@ fn has_secret_name_value_pair(text: &str) -> bool {
             };
         Some((token, value_at + consumed))
     };
+    // `define('DB_PASSWORD', '…')` (wp-config): the
+    // quoted constant name is the carrier, the second
+    // quoted argument the value. A non-secret constant
+    // name (`DB_HOST`) stays visible.
+    for (pos, _) in lower.match_indices("define(") {
+        let rest = text[pos + "define(".len()..].trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let inner = &rest[quote.len_utf8()..];
+        let Some(close) = inner.find(quote) else {
+            continue;
+        };
+        let name = &inner[..close];
+        if secret_key_strength(name).is_none() {
+            continue;
+        }
+        let after = inner[close + quote.len_utf8()..].trim_start();
+        let Some(after) = after.strip_prefix(',') else {
+            continue;
+        };
+        let after = after.trim_start();
+        let Some(vquote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let value = &after[vquote.len_utf8()..];
+        if let Some(vclose) = value.find(vquote) {
+            let value = &value[..vclose];
+            if !value.is_empty() && !is_placeholder_value(value) {
+                return true;
+            }
+        }
+    }
+    // JWK private/symmetric member: a `kty` object with a
+    // `d` (private exponent) or `k` (symmetric key)
+    // member. The public members (`x`/`y`/`n`/`e`) alone
+    // stay visible.
+    if lower.contains("\"kty\"") {
+        for member in ["\"d\"", "\"k\""] {
+            for (pos, _) in lower.match_indices(member) {
+                let rest = lower[pos + member.len()..].trim_start();
+                if let Some(value) = rest.strip_prefix(':') {
+                    let value = value.trim_start().trim_start_matches('"');
+                    let token: String = value
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .collect();
+                    if token.len() >= 8 && !is_placeholder_value(&token) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     let mut i = 0;
     while i < bytes.len() {
         if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
@@ -1930,6 +2035,52 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "requirepass",
             "addauth",
             "net user",
+            // Round-10 CLI credential shapes.
+            "helm",
+            "cqlsh",
+            "sqlcmd",
+            "osql",
+            "isql",
+            "psexec",
+            "ktpass",
+            "ipmitool",
+            "snmpget",
+            "snmpwalk",
+            "snmpset",
+            "mosquitto_pub",
+            "mosquitto_sub",
+            "x11vnc",
+            "nuget",
+            "cargo",
+            "beeline",
+            "valkey-cli",
+            "wpa_passphrase",
+            "key content",
+            "plink",
+            "pscp",
+            "ssh-keygen",
+            "security",
+            "sqlplus",
+            "openssl",
+            "keyvault",
+            "secretsmanager",
+            "community",
+            "tacacs",
+            "radius-server",
+            "api key",
+            "secret key",
+            "access token",
+            "--api-key",
+            "--access-token",
+            "--secret",
+            "--token",
+            "define(",
+            "kty",
+            ".auth(",
+            "rocommunity",
+            "rootpw",
+            "bindpw",
+            "rocommunity",
             "-auth",
             "-password",
             "login",
@@ -2236,6 +2387,10 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 | "sessionid"
                 | "sessid"
                 | "pwd"
+                | "rootpw"
+                | "bindpw"
+                | "rocommunity"
+                | "rwcommunity"
         ) || ((word(i).contains('_') || word(i).contains('-'))
             // The label token must be a bare identifier:
             // `Environment=API_TOKEN=${…}`,
@@ -2265,7 +2420,19 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                         || (value.bytes().any(|b| b.is_ascii_lowercase())
                             && value.bytes().any(|b| b.is_ascii_uppercase()))
                         || value.len() >= 16);
-                if credential_shaped && !value.starts_with(['$', '-', '<']) && real_value(value) {
+                // A home/relative path value is a file
+                // location, not key material
+                // (`private_key: /home/bob/.ssh/id_ed25519`).
+                let path_shaped = value.starts_with("/home/")
+                    || value.starts_with("/Users/")
+                    || value.starts_with("~/")
+                    || value.starts_with("./")
+                    || value.starts_with("../");
+                if credential_shaped
+                    && !path_shaped
+                    && !value.starts_with(['$', '-', '<'])
+                    && real_value(value)
+                {
                     return true;
                 }
             }
@@ -2397,6 +2564,113 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                         }
                     }
                 }
+            }
+        }
+        // Spaced two-word secret label with no operator
+        // (`api key hunter2xyzabc`): the value must be
+        // credential-shaped, so `api key rotation is on
+        // friday` stays visible.
+        if matches!(
+            (word(i), word(i + 1)),
+            ("api", "key")
+                | ("secret", "key")
+                | ("access", "token")
+                | ("private", "key")
+                | ("session", "id")
+        ) {
+            if let Some(value) = tokens.get(i + 2) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                // A trailing colon makes it another label
+                // (`secret key rotation: enabled`), not a
+                // carried value.
+                let credential_shaped = !value.ends_with(':')
+                    && value.len() >= 8
+                    && !value.contains("://")
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase())));
+                if credential_shaped && !value.starts_with(['$', '-', '<']) && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // SNMP community directives: `rocommunity <v>`,
+        // `snmp-server community <v> RO`.
+        if matches!(word(i), "rocommunity" | "rwcommunity" | "community") {
+            if let Some(value) = tokens.get(i + 1) {
+                let credential_shaped = value.len() >= 6
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase())));
+                if credential_shaped && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // Cisco typed secrets: `secret 5 $1$…`,
+        // `password 7 0822455D0A16` — a type digit
+        // between the label and the hash.
+        if matches!(word(i), "secret" | "password")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.len() == 1 && t.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if let Some(value) = tokens.get(i + 2) {
+                if value.len() >= 8 && real_or_hash(value) {
+                    return true;
+                }
+            }
+        }
+        // AAA key directives: `tacacs-server key <v>`,
+        // `radius-server key <v>`.
+        if matches!(word(i), "tacacs-server" | "radius-server") && word(i + 1) == "key" {
+            if tokens
+                .get(i + 2)
+                .is_some_and(|v| v.len() >= 4 && real_value(v))
+            {
+                return true;
+            }
+        }
+        // Code-call credential pair: `db.auth("bob",
+        // "hunter2xyz")` — an auth/login/authenticate
+        // call with two string arguments.
+        if tok.contains(".auth(")
+            || tok.contains(".login(")
+            || tok.contains(".authenticate(")
+            || matches!(tok, "auth(" | "login(" | "authenticate(")
+        {
+            // Two quoted strings after the call open, in
+            // the raw text (tokens have quotes trimmed).
+            let lower_text = text.to_ascii_lowercase();
+            for marker in [".auth(", ".login(", ".authenticate(", "auth(", "login("] {
+                if let Some(pos) = lower_text.find(marker) {
+                    let rest = &text[pos + marker.len()..];
+                    let quoted: Vec<&str> = rest.split('"').collect();
+                    if quoted.len() >= 5
+                        && !quoted[1].is_empty()
+                        && quoted[3].len() >= 4
+                        && real_value(quoted[3])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Windows Wi-Fi profile dump: `Key Content : <pw>`
+        // (the label netsh prints for the stored key).
+        // Prose mentioning key content has no colon value.
+        if word(i) == "key" && word(i + 1) == "content" {
+            let value = if tokens.get(i + 2).copied() == Some(":") {
+                tokens.get(i + 3)
+            } else if lower.get(i + 1).is_some_and(|t| t.ends_with(':')) {
+                tokens.get(i + 2)
+            } else {
+                None
+            };
+            if value.is_some_and(|v| v.len() >= 4 && real_value(v)) {
+                return true;
             }
         }
         // CLI password flags.
@@ -2743,6 +3017,281 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                     }
                 }
             }
+            // Round-10 tool-specific password flags. Each
+            // arm requires the tool name, so a bare `-p` in
+            // prose or another tool's port flag stays
+            // visible; prompt forms (flag with no value,
+            // `$VAR` references) stay visible via
+            // `real_value`.
+            "helm" | "oc" => {
+                // `helm registry login <reg> -p <pw>`,
+                // `oc login <url> -u bob -p <pw>`: only the
+                // login subcommand takes a password `-p`
+                // (`helm list -n prod` stays visible).
+                if tokens[i + 1..(i + 6).min(tokens.len())]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("login"))
+                {
+                    for j in i + 1..(i + 16).min(tokens.len()) {
+                        if matches!(lower[j].as_str(), "-p" | "--password") {
+                            if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                                return true;
+                            }
+                        } else if let Some(v) = lower[j].strip_prefix("--password=") {
+                            if real_value(v) {
+                                return true;
+                            }
+                        } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                            if v.len() >= 4 && real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "cqlsh" | "beeline" | "psexec" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "sqlcmd" | "osql" | "isql" | "bcp" | "ipmitool" | "mosquitto_pub" | "mosquitto_sub" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-P" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-P") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "ktpass" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if lower[j] == "-pass" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "snmpget" | "snmpwalk" | "snmpset" => {
+                // `-c <community>` (v1/v2c), `-A <auth pass>`
+                // and `-X <priv pass>` (v3) are credentials.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(tokens[j], "-c" | "-A" | "-X") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "x11vnc" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if lower[j] == "-passwd" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "nuget" | "dotnet" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "-apikey" | "--api-key") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("--api-key=") {
+                        if real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "cargo" => {
+                // `cargo publish --token <token>`; a bare
+                // `cargo publish` reads the stored credential.
+                if tokens[i + 1..(i + 6).min(tokens.len())]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("publish"))
+                {
+                    for j in i + 1..(i + 16).min(tokens.len()) {
+                        if lower[j] == "--token" {
+                            if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                                return true;
+                            }
+                        } else if let Some(v) = lower[j].strip_prefix("--token=") {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "valkey-cli" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "-a" | "--pass") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("--pass=") {
+                        if real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // PuTTY family: `plink -pw <pw>`, `pscp -pw …`.
+            "plink" | "pscp" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if lower[j] == "-pw" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // `ssh-keygen -N <new passphrase>`,
+            // `-P <old passphrase>`; the empty `-N ""`
+            // form (tokens trimmed of quotes) stays
+            // visible because no value follows.
+            "ssh-keygen" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(tokens[j], "-N" | "-P") {
+                        if tokens
+                            .get(j + 1)
+                            .is_some_and(|v| !v.starts_with('-') && v.len() >= 4 && real_value(v))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // macOS keychain: `security
+            // add-generic-password … -w <pw>`,
+            // `security unlock-keychain -p <pw>`. The
+            // find/read forms carry no value.
+            "security" => {
+                let writes = tokens[i + 1..(i + 6).min(tokens.len())].iter().any(|t| {
+                    matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "add-generic-password"
+                            | "add-internet-password"
+                            | "unlock-keychain"
+                            | "set-keychain-password"
+                    )
+                });
+                if writes {
+                    for j in i + 1..(i + 16).min(tokens.len()) {
+                        if matches!(tokens[j], "-w" | "-p") {
+                            if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Oracle `sqlplus user/pass@db` (expdp/impdp/
+            // rman share the shape); `user@db` prompts.
+            "sqlplus" | "expdp" | "impdp" | "rman" => {
+                for candidate in &tokens[i + 1..(i + 8).min(tokens.len())] {
+                    if let Some((user_pass, _db)) = candidate.split_once('@') {
+                        if let Some((user, pass)) = user_pass.split_once('/') {
+                            if !user.is_empty() && pass.len() >= 4 && real_value(pass) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // `openssl passwd -6 <pw>` (positional after
+            // the algorithm flag; `-salt <v>` is not the
+            // password) and `openssl enc … -k <pw>`.
+            "openssl" => {
+                if word(i + 1) == "passwd" {
+                    let mut j = i + 2;
+                    while j < (i + 10).min(tokens.len()) {
+                        if matches!(lower[j].as_str(), "-salt" | "-in") {
+                            j += 2;
+                            continue;
+                        }
+                        if !tokens[j].starts_with('-')
+                            && tokens[j].len() >= 4
+                            && real_value(tokens[j])
+                        {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                }
+                if word(i + 1) == "enc" {
+                    for j in i + 1..(i + 16).min(tokens.len()) {
+                        if tokens[j] == "-k" {
+                            if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                                return true;
+                            }
+                        } else if matches!(lower[j].as_str(), "-pass" | "-passin" | "-passout") {
+                            // `-pass pass:<pw>` carries the
+                            // password inline; `env:`/`file:`
+                            // references do not.
+                            if tokens.get(j + 1).is_some_and(|v| {
+                                v.to_ascii_lowercase()
+                                    .strip_prefix("pass:")
+                                    .is_some_and(|pw| pw.len() >= 4 && real_value(pw))
+                            }) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Cloud secret-set CLIs: the secret is named
+            // by `--name` and carried by `--value` /
+            // `--secret-string`; show/get forms and
+            // non-secret names stay visible.
+            "az" | "aws" | "gcloud" => {
+                let mut secret_named = false;
+                let mut carried: Option<&str> = None;
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "--name" | "--secret-id") {
+                        if let Some(name) = tokens.get(j + 1) {
+                            secret_named = secret_key_strength(name).is_some()
+                                || name.to_ascii_lowercase().contains("password")
+                                || name.to_ascii_lowercase().contains("secret")
+                                || name.to_ascii_lowercase().contains("token")
+                                || name.to_ascii_lowercase().contains("key");
+                        }
+                    }
+                    if matches!(
+                        lower[j].as_str(),
+                        "--value" | "--secret-string" | "--secret-value"
+                    ) {
+                        carried = tokens.get(j + 1).copied();
+                    }
+                }
+                if secret_named && carried.is_some_and(|v| real_value(v)) {
+                    return true;
+                }
+            }
+            "wpa_passphrase" => {
+                // `wpa_passphrase <ssid> <passphrase>`; the
+                // one-positional form prompts for the
+                // passphrase and stays visible.
+                if let (Some(_ssid), Some(value)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                    if !value.starts_with('-') && value.len() >= 4 && real_value(value) {
+                        return true;
+                    }
+                }
+            }
             _ => {}
         }
         // Generic `--password=…` / `--http-password …`
@@ -2752,7 +3301,15 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
         // `-keypass X`, `-truststorepass X` (or `=X`).
         if matches!(
             tok,
-            "-storepass" | "-keypass" | "-truststorepass" | "--storepass" | "--keypass"
+            "-storepass"
+                | "-keypass"
+                | "-truststorepass"
+                | "--storepass"
+                | "--keypass"
+                | "-srcstorepass"
+                | "-deststorepass"
+                | "-srckeypass"
+                | "-destkeypass"
         ) && tokens.get(i + 1).is_some_and(|v| real_value(v))
         {
             return true;
@@ -2760,10 +3317,52 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
         if let Some((flag, value)) = tok.split_once('=') {
             if matches!(
                 flag,
-                "-storepass" | "-keypass" | "-truststorepass" | "--storepass" | "--keypass"
+                "-storepass"
+                    | "-keypass"
+                    | "-truststorepass"
+                    | "--storepass"
+                    | "--keypass"
+                    | "-srcstorepass"
+                    | "-deststorepass"
+                    | "-srckeypass"
+                    | "-destkeypass"
             ) && real_value(value)
             {
                 return true;
+            }
+        }
+        // Generic dashed secret flags, any tool:
+        // `--api-key <v>`, `--access-token <v>`,
+        // `--secret <v>`, `--token <v>` (and `=v` forms).
+        // The file/stdin/fd forms carry no secret.
+        {
+            let (flag, inline) = match tok.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (tok, None),
+            };
+            if matches!(
+                flag,
+                "--api-key"
+                    | "--apikey"
+                    | "--access-token"
+                    | "--auth-token"
+                    | "--secret"
+                    | "--token"
+                    | "--client-secret"
+                    | "-api-key"
+                    | "-access-token"
+                    | "-secret"
+                    | "-token"
+            ) {
+                let value_ok = match inline {
+                    Some(value) => real_value(value),
+                    None => tokens
+                        .get(i + 1)
+                        .is_some_and(|v| !v.starts_with('-') && real_value(v)),
+                };
+                if value_ok {
+                    return true;
+                }
             }
         }
         if tok.starts_with("--") && (tok.contains("password") || tok.contains("passphrase")) {
@@ -3075,6 +3674,23 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
                         i = close + 1;
                         continue;
                     }
+                }
+            }
+        }
+        // Octal escapes (`\160\141…` = `pa…`, C/printf
+        // form): three octal digits naming a printable
+        // ASCII byte.
+        if c == '\\'
+            && chars.get(i + 1).is_some_and(|n| ('0'..='3').contains(n))
+            && chars.get(i + 2).is_some_and(|n| ('0'..='7').contains(n))
+            && chars.get(i + 3).is_some_and(|n| ('0'..='7').contains(n))
+        {
+            let octal: String = chars[i + 1..i + 4].iter().collect();
+            if let Ok(byte) = u8::from_str_radix(&octal, 8) {
+                if byte.is_ascii() && !byte.is_ascii_control() {
+                    out.push(byte as char);
+                    i += 4;
+                    continue;
                 }
             }
         }
@@ -3752,8 +4368,11 @@ fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
 fn plain_url_slug(t: &str) -> bool {
     let rest = match t.split_once("://") {
         Some((scheme, rest))
+            // Schemes are case-insensitive (`FILE://…`
+            // is the same plain link); the rest must
+            // still be lowercase slug shape below.
             if !scheme.is_empty()
-                && scheme.bytes().all(|b| b.is_ascii_lowercase())
+                && scheme.bytes().all(|b| b.is_ascii_alphabetic())
                 && scheme.len() <= 12 =>
         {
             rest
@@ -3773,7 +4392,9 @@ fn plain_url_slug(t: &str) -> bool {
         && host
             .split('.')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    if ip_shaped || !host.bytes().any(|b| b.is_ascii_lowercase()) {
+    // Empty host is the `file:///path` form; the
+    // lowercase-slug checks on the rest still apply.
+    if ip_shaped || (!host.is_empty() && !host.bytes().any(|b| b.is_ascii_lowercase())) {
         return false;
     }
     if rest.is_empty()
@@ -3818,9 +4439,31 @@ fn plain_url_slug(t: &str) -> bool {
     }
     // Query values stay short (`?page=2`, `?q=rust`).
     if let Some((_, query)) = rest.split_once('?') {
-        for pair in query.split('&') {
-            if let Some((_, value)) = pair.split_once('=') {
+        for pair in query.split(['&', ';']) {
+            if let Some((key, value)) = pair.split_once('=') {
                 if value.len() > 20 {
+                    return false;
+                }
+                // A credential-named parameter with a
+                // credential-shaped value is not a plain
+                // slug, however short (`?key=abc123def456`,
+                // `?sig=…`); ordinary short values under
+                // those names (`?key=home`) stay links.
+                if matches!(
+                    key,
+                    "key"
+                        | "sig"
+                        | "signature"
+                        | "code"
+                        | "otp"
+                        | "invite"
+                        | "state"
+                        | "nonce"
+                        | "ticket"
+                ) && value.len() >= 8
+                    && value.bytes().any(|b| b.is_ascii_digit())
+                    && value.bytes().any(|b| b.is_ascii_alphabetic())
+                {
                     return false;
                 }
             }
@@ -3843,7 +4486,8 @@ fn looks_sensitive_core(text: &str) -> bool {
     if lower_early.contains("-----begin")
         && (lower_early.contains("private key")
             || lower_early.contains("pgp message")
-            || lower_early.contains("age encrypted file"))
+            || lower_early.contains("age encrypted file")
+            || lower_early.contains("openvpn static key"))
     {
         return true;
     }
@@ -3945,6 +4589,19 @@ fn looks_sensitive_core(text: &str) -> bool {
         "xoxe.",
         "xoxa-",
         "xprv",
+        // Fly.io macaroon tokens (`FlyV1 fm1_…`, `fo1_…`):
+        // the two-token `FlyV1 fm1_…` form evades the
+        // whole-text long-token heuristic.
+        "fm1_",
+        "fo1_",
+        // Google OAuth client secrets, Stripe webhook
+        // signing secrets and test keys, Supabase secret
+        // keys (the publishable form stays visible).
+        "GOCSPX-",
+        "whsec_",
+        "sb_secret_",
+        "sk_test_",
+        "rk_test_",
         "zprv",
         "yprv",
         "tprv",
@@ -4248,7 +4905,33 @@ fn looks_sensitive_core(text: &str) -> bool {
                     .count()
                     >= 4
         };
-    if !slug_shaped && !plain_url_slug(t) && !t.contains(char::is_whitespace) && t.len() >= 20 {
+    // A plain code call with a short plain-word argument
+    // (`db.getSiblingDB("app")`) is code, not a token:
+    // no secret marker in the callee and the argument is
+    // a short lowercase word. A credential-shaped or
+    // secret-named call keeps the rule.
+    let code_call_shaped = {
+        let callee_ok = t.split('(').next().is_some_and(|callee| {
+            !callee.is_empty()
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
+                && !has_secret_marker(callee)
+        });
+        let arg_ok = t
+            .split_once("(\"")
+            .and_then(|(_, rest)| rest.strip_suffix("\")"))
+            .is_some_and(|arg| {
+                !arg.is_empty() && arg.len() <= 16 && arg.bytes().all(|b| b.is_ascii_lowercase())
+            });
+        callee_ok && arg_ok
+    };
+    if !slug_shaped
+        && !plain_url_slug(t)
+        && !code_call_shaped
+        && !t.contains(char::is_whitespace)
+        && t.len() >= 20
+    {
         let classes = [
             t.bytes().any(|b| b.is_ascii_lowercase()),
             t.bytes().any(|b| b.is_ascii_uppercase()),
@@ -4642,7 +5325,7 @@ pub const DEFAULT_CAP: usize = 200;
 /// exactly as they are from the count cap.
 pub const DEFAULT_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct History {
     /// Newest first.
     pub entries: Vec<Entry>,
@@ -4652,6 +5335,19 @@ pub struct History {
     /// are added or loaded, oldest unpinned first.
     pub byte_budget: usize,
     next_id: u64,
+}
+
+/// Hand-written `Debug`: a history dump must not print
+/// every entry's text (see `Entry`'s `Debug`). Counts and
+/// caps only.
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("entries", &self.entries.len())
+            .field("cap", &self.cap)
+            .field("byte_budget", &self.byte_budget)
+            .finish()
+    }
 }
 
 impl Default for History {
@@ -5200,7 +5896,13 @@ impl History {
                 if entry.pinned {
                     score = score.saturating_add(10);
                 }
-                score = score.saturating_add((entry.copy_count as i64).min(10));
+                // No copy-count boost for sensitive
+                // entries: their copy count is not shown
+                // in the masked view, and ordering by it
+                // would leak it comparatively.
+                if !entry.is_sensitive() {
+                    score = score.saturating_add((entry.copy_count as i64).min(10));
+                }
                 scored.push((score, entry));
             }
         }
@@ -5273,12 +5975,17 @@ fn term_score(entry: &Entry, lower_text: &str, term: &str, fuzzy: bool) -> Optio
             None
         };
     }
-    // Metadata filters: like kind:/source: they match
-    // sensitive entries too, since they reveal nothing the
-    // masked list view does not already show (age, size,
-    // copy count). A malformed value matches nothing rather
-    // than being treated as a text term, so a typo cannot
-    // silently widen the result set.
+    // Metadata filters: date filters match sensitive
+    // entries too, since the masked list view already
+    // shows creation time. Copy-count / byte-size /
+    // line-count filters must NOT match sensitive
+    // entries: the masked view shows only a character
+    // count, so `mincopies:N`, `minbytes:N maxbytes:N`
+    // and `minlines:N` would otherwise be exact-metadata
+    // oracles (binary-searchable) on a secret. A
+    // malformed value matches nothing rather than being
+    // treated as a text term, so a typo cannot silently
+    // widen the result set.
     if let Some(date) = term.strip_prefix("before:") {
         return match day_start_unix(date) {
             Some(start) if entry.created_unix < start => Some(5),
@@ -5292,24 +5999,36 @@ fn term_score(entry: &Entry, lower_text: &str, term: &str, fuzzy: bool) -> Optio
         };
     }
     if let Some(n) = term.strip_prefix("mincopies:") {
+        if entry.is_sensitive() {
+            return None;
+        }
         return match n.parse::<u32>() {
             Ok(n) if entry.copy_count >= n => Some(5),
             _ => None,
         };
     }
     if let Some(n) = term.strip_prefix("minbytes:") {
+        if entry.is_sensitive() {
+            return None;
+        }
         return match n.parse::<usize>() {
             Ok(n) if entry.text.len() >= n => Some(5),
             _ => None,
         };
     }
     if let Some(n) = term.strip_prefix("maxbytes:") {
+        if entry.is_sensitive() {
+            return None;
+        }
         return match n.parse::<usize>() {
             Ok(n) if entry.text.len() <= n => Some(5),
             _ => None,
         };
     }
     if let Some(n) = term.strip_prefix("minlines:") {
+        if entry.is_sensitive() {
+            return None;
+        }
         return match n.parse::<usize>() {
             Ok(n) if entry.line_count() >= n => Some(5),
             _ => None,

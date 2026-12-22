@@ -163,41 +163,48 @@ fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
 }
 
 pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
-    // Bounded count (desktop_count itself clamps to 64) and
-    // bounded per-name length; scan is capped too.
-    let mut names: Vec<String> = bytes
-        .iter()
-        .take(64 * 65)
-        .copied()
-        .collect::<Vec<u8>>()
-        .split(|b| *b == 0)
-        .take(65)
-        .map(|part| clean_prop_text(part, 64))
-        .collect();
-    while names.last().is_some_and(|n| n.is_empty()) {
-        names.pop();
+    // Bounded scan/count/length, and an interior empty name
+    // ends the list: names after a hole would shift desktops.
+    // Count cap is the model's workspace cap; per-name cap
+    // and format-char stripping are clean_prop_text's.
+    let mut names: Vec<String> = Vec::new();
+    let capped: Vec<u8> = bytes.iter().take(64 * 65).copied().collect();
+    for part in capped.split(|b| *b == 0) {
+        if part.is_empty() || names.len() >= crate::model::MAX_WORKSPACES {
+            break;
+        }
+        names.push(clean_prop_text(part, 64));
     }
-    names.truncate(64);
+    // A name that cleans to empty (all format chars) is a
+    // hole too: drop it and everything after it would have
+    // shifted, so truncate at the first empty cleaned name.
+    if let Some(pos) = names.iter().position(|n| n.is_empty()) {
+        names.truncate(pos);
+    }
     names
 }
 
 /// `WM_CLASS`: "instance\0class\0". Returns (instance, class).
 pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
-    let mut parts = bytes.split(|b| *b == 0);
-    let instance = parts
-        .next()
-        .map(|p| clean_prop_text(p, 128))
-        .unwrap_or_default();
-    let class = parts
-        .next()
-        .map(|p| clean_prop_text(p, 128))
-        .unwrap_or_default();
-    (instance, class)
+    // Exactly instance\0class\0 (trailing NUL optional in
+    // practice, a third segment is not WM_CLASS shape).
+    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let shape_ok = parts.len() == 2 || (parts.len() == 3 && parts[2].is_empty());
+    if !shape_ok {
+        return (String::new(), String::new());
+    }
+    (
+        clean_prop_text(parts[0], 128),
+        clean_prop_text(parts[1], 128),
+    )
 }
 
 /// `_NET_WORKAREA`: (x, y, width, height) cardinal quads.
 /// A trailing partial quad is dropped, not guessed.
 pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
+    // Coordinates/sizes that wrap negative as i32, or a
+    // zero/oversize extent, are not a workarea: drop the
+    // quad instead of inventing geometry.
     values
         .chunks_exact(4)
         .filter_map(|q| {
@@ -208,7 +215,7 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
             let y = i32::try_from(q[1]).ok()?;
             let w = i32::try_from(q[2]).ok()?;
             let h = i32::try_from(q[3]).ok()?;
-            (w >= 1 && h >= 1).then(|| Geo::new(x, y, w, h))
+            (w >= 1 && h >= 1 && w <= 65_536 && h <= 65_536).then(|| Geo::new(x, y, w, h))
         })
         .collect()
 }
@@ -941,9 +948,15 @@ mod tests {
         assert!(parse_desktop_names(&vec![b'a'; 100_000])
             .iter()
             .all(|n| n.chars().count() <= 64));
+        // Format chars stripped from a well-shaped pair; a
+        // third segment is not WM_CLASS shape and refuses whole.
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0".as_bytes()),
+            ("ab".into(), "Cd".into())
+        );
         assert_eq!(
             parse_wm_class("a\u{200b}b\0C\u{feff}d\0extra\0".as_bytes()),
-            ("ab".into(), "Cd".into())
+            (String::new(), String::new())
         );
     }
 }
@@ -959,6 +972,40 @@ mod proof3_tests {
         // Out of range: current desktop, never sticky.
         assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
         assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_cardinals_no_truncation_alias() {
+        assert_eq!(cardinals(&[1, 0xFFFF_FFFF]), vec![1, 0xFFFF_FFFF]);
+        // A value above u32 must not wrap into another window
+        // id; it maps to the 0 sentinel every consumer filters
+        // (dropping it would shift positional lists).
+        assert_eq!(cardinals(&[0x1_0000_0001]), vec![0]);
+        assert_eq!(cardinals(&[7, 0x1_0000_0000, 9]), vec![7, 0, 9]);
+    }
+    #[test]
+    fn proof10_workareas_and_names_bounded() {
+        // Width/height that wrap negative as i32 are not a workarea.
+        assert!(parse_workareas(&[0, 0, 0xFFFF_FFFF, 1040]).is_empty());
+        assert!(parse_workareas(&[0x8000_0000, 0, 1920, 1040]).is_empty());
+        assert_eq!(parse_workareas(&[0, 0, 1920, 1040]).len(), 1);
+        // Interior empty desktop names and unbounded floods.
+        assert_eq!(
+            parse_desktop_names(b"Code\0\0Web\0"),
+            vec!["Code".to_string()]
+        );
+        let flood = vec![b'x'; 100_000];
+        let names = parse_desktop_names(&flood);
+        assert!(names.iter().all(|n| n.len() <= 256), "unbounded name kept");
+        // WM_CLASS with a third segment is not instance/class.
+        assert_eq!(
+            parse_wm_class(b"a\0B\0evil\0"),
+            (String::new(), String::new())
+        );
     }
 }
 

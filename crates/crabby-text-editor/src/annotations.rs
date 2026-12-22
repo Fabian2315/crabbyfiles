@@ -323,11 +323,26 @@ fn truncate_bytes(s: &str, cap: usize) -> String {
 /// every marker's whole prefix with nine `contains` scans
 /// was quadratic on marker-flood lines.
 fn earliest_comment_opener_end(line: &str) -> usize {
-    ["//", "#", "/*", "<!--", "--", ";", "%", "\"", "'"]
-        .iter()
-        .filter_map(|opener| line.find(opener).map(|at| at + opener.len()))
-        .min()
-        .unwrap_or(usize::MAX)
+    // Multi-char openers count anywhere; single-char openers
+    // (# ; % ") must start a token (line start or after
+    // whitespace) — `100% TODO` and `don't TODO` are prose,
+    // not comments. The apostrophe was never a documented
+    // opener at all.
+    let mut best = usize::MAX;
+    for opener in ["//", "/*", "<!--", "--"] {
+        if let Some(at) = line.find(opener) {
+            best = best.min(at + opener.len());
+        }
+    }
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'#' | b';' | b'%' | b'"') && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            best = best.min(i + 1);
+            break;
+        }
+    }
+    best
 }
 
 /// Does the text before the marker at `start` contain a
@@ -498,6 +513,11 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             let start = i;
             while i < bytes.len() && is_word_byte(bytes[i]) {
                 i += 1;
+            }
+            // Whole word on the left too: `_TODO` / `1TODO`
+            // tokenise starting at the T but are glued.
+            if start > 0 && is_word_byte(bytes[start - 1]) {
+                continue;
             }
             let word = &line[start..i];
             let kind = if options.case_insensitive {
@@ -792,5 +812,21 @@ mod tests {
         );
         assert!(r2.truncated);
         assert_eq!(r2.stats.diagnostics, 50_000);
+    }
+
+    #[test]
+    fn proof10_only_comments_spoof_and_glued_markers() {
+        // Any apostrophe/%/; anywhere before the marker counted
+        // as a comment opener, and markers glued to a preceding
+        // word byte counted as whole words.
+        let text = "don't TODO: x\n100% TODO: x\n// _TODO: x\n// 1TODO: x\n";
+        let report = scan_annotations(text, &AnnotationOptions::default());
+        assert_eq!(report.stats.total, 0, "{:?}", report.annotations);
+        // Real comment markers still count.
+        let report = scan_annotations(
+            "// TODO: x\ncode(); // FIXME: y\n# NOTE: z\n",
+            &AnnotationOptions::default(),
+        );
+        assert_eq!(report.stats.total, 3);
     }
 }

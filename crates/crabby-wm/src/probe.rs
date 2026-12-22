@@ -216,7 +216,7 @@ pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
             return None;
         }
         let n: u32 = v.parse().ok()?;
-        (1..=32768).contains(&n).then_some(n)
+        (1..=16_384).contains(&n).then_some(n)
     };
     Some((dim(w)?, dim(h)?))
 }
@@ -529,5 +529,20 @@ mod tests {
         for bad in ["", "0", "001", "+1", " 1", "1 "] {
             assert!(!canonical_proc_pid(bad), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_mode_canonical() {
+        assert_eq!(parse_mode("1920x1080\n1280x720\n"), Some((1920, 1080)));
+        assert_eq!(parse_mode("+1920x1080"), None);
+        assert_eq!(parse_mode("01920x1080"), None);
+        assert_eq!(parse_mode("1920x01080"), None);
+        assert_eq!(parse_mode("0x1080"), None);
+        assert_eq!(parse_mode("1920x0"), None);
+        assert_eq!(parse_mode("99999x99999"), None);
     }
 }

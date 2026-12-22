@@ -145,7 +145,7 @@ impl AspectPreset {
         match self {
             AspectPreset::Free => None,
             AspectPreset::Original => {
-                if src_h == 0 {
+                if src_w == 0 || src_h == 0 {
                     None
                 } else {
                     Some(src_w as f32 / src_h as f32)
@@ -245,21 +245,24 @@ impl Adjustments {
 
     /// Slider rows for the editor UI: (label, value, min, max).
     pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 14] {
+        // Report the clamped values the renderer applies,
+        // not forged out-of-range fields.
+        let s = self.clamped();
         [
-            ("Exposure", self.exposure_ev, -3.0, 3.0),
-            ("Brightness", self.brightness, -1.0, 1.0),
-            ("Contrast", self.contrast, -1.0, 1.0),
-            ("Highlights", self.highlights, -1.0, 1.0),
-            ("Shadows", self.shadows, -1.0, 1.0),
-            ("Saturation", self.saturation, -1.0, 1.0),
-            ("Temperature", self.temperature, -1.0, 1.0),
-            ("Tint", self.tint, -1.0, 1.0),
-            ("Vignette", self.vignette, 0.0, 1.0),
-            ("Blacks", self.blacks, -1.0, 1.0),
-            ("Whites", self.whites, -1.0, 1.0),
-            ("Hue", self.hue_degrees, -180.0, 180.0),
-            ("Grayscale", self.grayscale, 0.0, 1.0),
-            ("Sepia", self.sepia, 0.0, 1.0),
+            ("Exposure", s.exposure_ev, -3.0, 3.0),
+            ("Brightness", s.brightness, -1.0, 1.0),
+            ("Contrast", s.contrast, -1.0, 1.0),
+            ("Highlights", s.highlights, -1.0, 1.0),
+            ("Shadows", s.shadows, -1.0, 1.0),
+            ("Saturation", s.saturation, -1.0, 1.0),
+            ("Temperature", s.temperature, -1.0, 1.0),
+            ("Tint", s.tint, -1.0, 1.0),
+            ("Vignette", s.vignette, 0.0, 1.0),
+            ("Blacks", s.blacks, -1.0, 1.0),
+            ("Whites", s.whites, -1.0, 1.0),
+            ("Hue", s.hue_degrees, -180.0, 180.0),
+            ("Grayscale", s.grayscale, 0.0, 1.0),
+            ("Sepia", s.sepia, 0.0, 1.0),
         ]
     }
 
@@ -338,15 +341,41 @@ pub(crate) fn is_known_filter_label(label: &str) -> bool {
 /// is whitespace-separated. The export/agent/GUI scans each
 /// looked for the literal `"filter "` prefix, so a tab-form
 /// line parsed as a filter here and silently vanished there.
-pub fn sidecar_filter_label(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("filter")?;
+pub fn sidecar_filter_label(text: &str) -> Option<&'static str> {
+    // Exactly one known label, whitespace-normalized:
+    // duplicate/unknown lines are what `from_sidecar`
+    // rejects, and first-wins here disagreed with it.
+    let mut found: Option<&'static str> = None;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("filter") else {
+            continue;
+        };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let label = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        let canonical = [
+            "None",
+            "Blur",
+            "Gaussian Blur",
+            "Sharpen",
+            "Edge",
+            "Edge Detect",
+            "Emboss",
+            "Median",
+            "Median (denoise)",
+            "Pixelate",
+            "Posterize",
+            "Invert",
+        ]
+        .into_iter()
+        .find(|known| *known == label)?;
+        if found.is_some() {
             return None;
         }
-        let label = rest.trim();
-        (!label.is_empty()).then_some(label)
-    })
+        found = Some(canonical);
+    }
+    found
 }
 
 impl EditStack {
@@ -928,10 +957,18 @@ impl Histogram {
             total: 0,
         };
         for px in &img.pixels {
+            // Transparent pixels have no visible colour
+            // (analysis agrees): counting their RGB payload
+            // made auto-enhance correct an invisible image.
+            // Semi-transparent counts premultiplied.
+            let a = (px >> 24) & 0xff;
+            if a == 0 {
+                continue;
+            }
             let (r, g, b) = (
-                ((px >> 16) & 0xff) as usize,
-                ((px >> 8) & 0xff) as usize,
-                (px & 0xff) as usize,
+                (((px >> 16) & 0xff) * a / 255) as usize,
+                (((px >> 8) & 0xff) * a / 255) as usize,
+                ((px & 0xff) * a / 255) as usize,
             );
             hist.r[r] += 1;
             hist.g[g] += 1;
@@ -1037,9 +1074,8 @@ impl Histogram {
     /// Mean R/G/B values (0..=255) of the histogrammed image,
     /// for the accessible histogram summary.
     pub fn channel_means(&self) -> [f32; 3] {
-        if self.total == 0 {
-            return [0.0; 3];
-        }
+        // Bins are the truth (as in clipped()): a forged
+        // total of 0 must not hide real bins.
         [&self.r, &self.g, &self.b].map(|bins| {
             // Denominator at least the bin sum, so forged
             // bins cannot report a mean past 255.

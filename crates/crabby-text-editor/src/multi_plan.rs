@@ -164,11 +164,52 @@ fn finish(edits: Vec<PlanEdit>, mut errors: Vec<PlanError>) -> EditPlan {
 }
 
 /// Check a plan against a text: sorted, non-overlapping, in
-/// bounds, char boundaries. Returns every violation found.
+/// bounds, char boundaries, and within the plan caps
+/// ([`MAX_PLAN_SELECTIONS`] edits, [`MAX_PLAN_BYTES`] total
+/// replacement bytes, unique selection indices, no duplicate
+/// zero-width inserts at one offset). A forged plan must meet
+/// the same invariants the planners guarantee, or apply_plan
+/// allocates whatever it carries. Returns every violation.
 pub fn validate_plan(text: &str, plan: &EditPlan) -> Vec<PlanError> {
     let mut errors = Vec::new();
+    if plan.edits.len() > MAX_PLAN_SELECTIONS {
+        errors.push(PlanError {
+            selection: usize::MAX,
+            message: format!("plan has too many edits (cap {MAX_PLAN_SELECTIONS})"),
+        });
+    }
+    let total: usize = plan
+        .edits
+        .iter()
+        .map(|e| e.replacement.len())
+        .fold(0usize, usize::saturating_add);
+    if total > MAX_PLAN_BYTES {
+        errors.push(PlanError {
+            selection: usize::MAX,
+            message: format!("plan replacements exceed {MAX_PLAN_BYTES} bytes"),
+        });
+    }
+    let mut seen_selections = std::collections::BTreeSet::new();
     let mut prev_end: Option<usize> = None;
+    let mut prev_caret: Option<usize> = None;
     for edit in &plan.edits {
+        if edit.selection >= MAX_PLAN_SELECTIONS || !seen_selections.insert(edit.selection) {
+            errors.push(PlanError {
+                selection: edit.selection,
+                message: "edit selection index is duplicated or out of range".to_string(),
+            });
+        }
+        if edit.start == edit.end && prev_caret == Some(edit.start) {
+            errors.push(PlanError {
+                selection: edit.selection,
+                message: "duplicate zero-width insert at one offset".to_string(),
+            });
+        }
+        prev_caret = if edit.start == edit.end {
+            Some(edit.start)
+        } else {
+            None
+        };
         if edit.start > edit.end || edit.end > text.len() {
             errors.push(PlanError {
                 selection: edit.selection,
@@ -1184,5 +1225,61 @@ mod tests {
         let plan = plan_increment(&text, &[(0, text.len())], 1);
         assert!(plan.is_valid(), "{plan:?}");
         assert_eq!(plan.edits[0].replacement.len(), 100_001);
+    }
+
+    #[test]
+    fn proof10_forged_plan_caps_and_duplicate_carets_validated() {
+        // validate_plan checked bounds/order only: a forged
+        // plan could carry replacements far past MAX_PLAN_BYTES
+        // (apply_plan then allocated them whole), more edits
+        // than MAX_PLAN_SELECTIONS, and duplicate zero-width
+        // inserts at one offset that prepare() rejects as
+        // undefined-order.
+        let big = EditPlan {
+            edits: (0..4)
+                .map(|i| PlanEdit {
+                    start: 0,
+                    end: 0,
+                    replacement: "x".repeat(MAX_PLAN_BYTES),
+                    selection: i,
+                })
+                .collect(),
+            errors: Vec::new(),
+        };
+        assert!(!validate_plan("", &big).is_empty());
+        assert!(apply_plan("", &big).is_err());
+
+        let dup_carets = EditPlan {
+            edits: vec![
+                PlanEdit {
+                    start: 1,
+                    end: 1,
+                    replacement: "a".into(),
+                    selection: 0,
+                },
+                PlanEdit {
+                    start: 1,
+                    end: 1,
+                    replacement: "b".into(),
+                    selection: 1,
+                },
+            ],
+            errors: Vec::new(),
+        };
+        assert!(!validate_plan("xy", &dup_carets).is_empty());
+        assert!(apply_plan("xy", &dup_carets).is_err());
+
+        let many = EditPlan {
+            edits: (0..=MAX_PLAN_SELECTIONS)
+                .map(|i| PlanEdit {
+                    start: 0,
+                    end: 0,
+                    replacement: String::new(),
+                    selection: i,
+                })
+                .collect(),
+            errors: Vec::new(),
+        };
+        assert!(!validate_plan("", &many).is_empty());
     }
 }

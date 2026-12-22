@@ -1771,7 +1771,10 @@ pub struct IsoInterval {
 
 impl IsoInterval {
     pub fn duration_secs(self) -> i64 {
-        self.end_unix - self.start_unix
+        // Public fields can be forged to the i64 extremes;
+        // saturate like the sibling interval types instead
+        // of overflowing.
+        self.end_unix.saturating_sub(self.start_unix).max(0)
     }
 
     /// Half-open containment: start inclusive, end

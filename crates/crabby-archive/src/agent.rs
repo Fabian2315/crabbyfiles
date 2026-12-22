@@ -193,11 +193,26 @@ fn resolve_lexical(p: &Path) -> PathBuf {
     resolved
 }
 
+/// One component judged as a credential name, with the
+/// spellings other surfaces normalize away judged too:
+/// Windows strips trailing dots/spaces per component, so
+/// `.env ` and `.ssh ` are the credential names there,
+/// and invisible-format characters do not launder them.
+fn sensitive_name(name: &str) -> bool {
+    let stripped: String = name
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .filter(|c| !crate::is_invisible_format(*c))
+        .collect();
+    crabby_agent_types::is_sensitive_file_name(&stripped)
+        || crabby_agent_types::is_sensitive_file_name(name)
+}
+
 /// First credential-named component of `rel`, if any.
 fn sensitive_component(rel: &Path) -> Option<String> {
     rel.components().find_map(|c| {
         let name = c.as_os_str().to_string_lossy();
-        crabby_agent_types::is_sensitive_file_name(&name).then(|| name.into_owned())
+        sensitive_name(&name).then(|| name.into_owned())
     })
 }
 
@@ -642,6 +657,11 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 if !self.permissions.can_overwrite {
                     "permission denied: replacing needs can_overwrite".into()
+                } else if extract_blocked {
+                    "permission denied: sensitive entry names or empty archive refuse agent extract"
+                        .to_string()
+                } else if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
                 } else {
                     control_reason.clone()
                 },
@@ -851,7 +871,7 @@ impl AgentApi {
             }
             if path != canonical {
                 if let Some(name) = path.file_name().map(|n| n.to_string_lossy()) {
-                    if crabby_agent_types::is_sensitive_file_name(&name) {
+                    if sensitive_name(&name) {
                         return Err(refuse(
                             self,
                             format!(

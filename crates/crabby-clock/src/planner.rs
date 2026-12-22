@@ -478,7 +478,10 @@ impl Recurrence {
 // ---------- business days ----------
 
 fn holidays_ok(holidays: &[CivilDate]) -> bool {
-    holidays.len() <= MAX_HOLIDAYS
+    // An invalid hand-built holiday is refused, not
+    // silently dropped: dropping it would leave the day
+    // it meant to block counting as a business day.
+    holidays.len() <= MAX_HOLIDAYS && holidays.iter().all(|d| d.is_valid())
 }
 
 /// Sorted holiday day-numbers for binary-search membership:
@@ -765,8 +768,42 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
         return Err("say how long, like 'in 2 hours'".into());
     }
     if t.contains(':') {
-        let ms = crate::model::parse_duration(t)?;
-        return Ok(ms / 1000);
+        // Same canonical colon shape as the timer parser
+        // (m:ss / h:mm:ss, two-digit minute/second fields),
+        // but the cap is this parser's 366 days, not the
+        // timer parser's 7: "in 200:00:00" is a valid
+        // relative instant just as "in 200 hours" is.
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() > 3 {
+            return Err("use h:mm:ss at most".into());
+        }
+        let mut secs: i64 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (i > 0 && part.len() != 2)
+                || (i == 0 && part.len() > 6)
+            {
+                return Err(format!("{part:?} is not a number"));
+            }
+            let v: i64 = part
+                .parse()
+                .map_err(|_| format!("{part:?} is not a number"))?;
+            if i > 0 && v >= 60 {
+                return Err("minutes/seconds must be under 60".into());
+            }
+            secs = secs
+                .checked_mul(60)
+                .and_then(|s| s.checked_add(v))
+                .ok_or_else(|| "that is over a year away".to_string())?;
+            if secs > 366 * 86_400 {
+                return Err("that is over a year away".into());
+            }
+        }
+        if secs <= 0 {
+            return Err("that is not in the future".into());
+        }
+        return Ok(secs);
     }
     let mut rest = t;
     let mut total_secs: f64 = 0.0;
@@ -1719,7 +1756,7 @@ pub fn alarm_dst_days(
 /// a policy for. Empty for most alarm times (03:30 is usually
 /// safe; 02:30 in US/EU cities is not).
 pub fn alarm_dst_impacts(city: &WorldCity, hour: u32, minute: u32, year: i64) -> Vec<AlarmDstDay> {
-    if hour > 23 || minute > 59 || !(1900..=2200).contains(&year) {
+    if hour > 23 || minute > 59 || !city_is_valid(city) || !(1900..=2200).contains(&year) {
         return Vec::new();
     }
     if let Some(coverage) = analytics_coverage_start(city) {

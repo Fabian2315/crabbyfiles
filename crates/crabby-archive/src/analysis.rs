@@ -91,8 +91,25 @@ pub struct ListingHealth {
 impl ListingHealth {
     pub fn is_clean(&self) -> bool {
         // A default/forged health value examined nothing:
-        // empty is not clean.
+        // empty is not clean, and neither is an internally
+        // inconsistent one (counts past the listing they
+        // claim to describe, NaN savings, a largest entry
+        // bigger than the total).
         (self.files + self.directories > 0)
+            && self.empty_files <= self.files
+            && self.packed_unknown <= self.files
+            && self.encrypted <= self.files + self.directories
+            && self.unknown_encryption <= self.files + self.directories
+            && self.links <= self.files + self.directories
+            && self.special <= self.files + self.directories
+            && self.split <= self.files + self.directories
+            && self.escaping_links.len() <= self.links
+            && self.largest.len() <= 5
+            && self
+                .largest
+                .iter()
+                .all(|(_, size)| *size <= self.total_unpacked)
+            && self.savings_ratio.is_none_or(|r| r.is_finite() && r <= 1.0)
             && self.duplicate_names.is_empty()
             && self.case_collisions.is_empty()
             && self.unsafe_names.is_empty()
@@ -205,14 +222,9 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     // name render as a different name (`evil\u{202e}txt.exe`),
     // which the strict audit already refused while listing
     // health called it clean.
-    if n.chars().any(|c| {
-        c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
-                | '\u{feff}')
-    }) {
+    if n.chars()
+        .any(|c| c.is_control() || crate::is_invisible_format(c))
+    {
         return true;
     }
     if n.starts_with('/') || n.starts_with('\\') {
@@ -354,6 +366,99 @@ fn decompose_latin(c: char, out: &mut String) {
         if let Some(tone) = tone {
             out.push(tone);
         }
+        return;
+    }
+    // Indic nukta / two-part vowel letters and the rest
+    // of Greek Extended: canonical decompositions APFS
+    // unifies exactly as it does Latin.
+    let indic_greek: Option<&str> = match c {
+        '\u{0958}' => Some("\u{0915}\u{093c}"),
+        '\u{0959}' => Some("\u{0916}\u{093c}"),
+        '\u{095a}' => Some("\u{0917}\u{093c}"),
+        '\u{095b}' => Some("\u{091c}\u{093c}"),
+        '\u{095c}' => Some("\u{0921}\u{093c}"),
+        '\u{095d}' => Some("\u{0922}\u{093c}"),
+        '\u{095e}' => Some("\u{092b}\u{093c}"),
+        '\u{095f}' => Some("\u{092f}\u{093c}"),
+        '\u{09dc}' => Some("\u{09a1}\u{09bc}"),
+        '\u{09dd}' => Some("\u{09a2}\u{09bc}"),
+        '\u{09df}' => Some("\u{09af}\u{09bc}"),
+        '\u{0d4a}' => Some("\u{0d46}\u{0d3e}"),
+        '\u{0d4b}' => Some("\u{0d47}\u{0d3e}"),
+        '\u{0d4c}' => Some("\u{0d46}\u{0d57}"),
+        '\u{0cc0}' => Some("\u{0cbf}\u{0cd5}"),
+        '\u{0cc8}' => Some("\u{0cc6}\u{0cd6}"),
+        '\u{1f22}' | '\u{1f2a}' => Some("\u{03b7}\u{0313}\u{0300}"),
+        '\u{1f23}' | '\u{1f2b}' => Some("\u{03b7}\u{0314}\u{0300}"),
+        '\u{1f24}' | '\u{1f2c}' => Some("\u{03b7}\u{0313}\u{0301}"),
+        '\u{1f25}' | '\u{1f2d}' => Some("\u{03b7}\u{0314}\u{0301}"),
+        '\u{1f26}' | '\u{1f2e}' => Some("\u{03b7}\u{0313}\u{0342}"),
+        '\u{1f27}' | '\u{1f2f}' => Some("\u{03b7}\u{0314}\u{0342}"),
+        '\u{1f32}' | '\u{1f3a}' => Some("\u{03b9}\u{0313}\u{0300}"),
+        '\u{1f33}' | '\u{1f3b}' => Some("\u{03b9}\u{0314}\u{0300}"),
+        '\u{1f34}' | '\u{1f3c}' => Some("\u{03b9}\u{0313}\u{0301}"),
+        '\u{1f35}' | '\u{1f3d}' => Some("\u{03b9}\u{0314}\u{0301}"),
+        '\u{1f36}' | '\u{1f3e}' => Some("\u{03b9}\u{0313}\u{0342}"),
+        '\u{1f37}' | '\u{1f3f}' => Some("\u{03b9}\u{0314}\u{0342}"),
+        '\u{1f42}' | '\u{1f4a}' => Some("\u{03bf}\u{0313}\u{0300}"),
+        '\u{1f43}' | '\u{1f4b}' => Some("\u{03bf}\u{0314}\u{0300}"),
+        '\u{1f44}' | '\u{1f4c}' => Some("\u{03bf}\u{0313}\u{0301}"),
+        '\u{1f45}' | '\u{1f4d}' => Some("\u{03bf}\u{0314}\u{0301}"),
+        '\u{1f52}' => Some("\u{03c5}\u{0313}\u{0300}"),
+        '\u{1f53}' | '\u{1f5b}' => Some("\u{03c5}\u{0314}\u{0300}"),
+        '\u{1f54}' => Some("\u{03c5}\u{0313}\u{0301}"),
+        '\u{1f55}' | '\u{1f5d}' => Some("\u{03c5}\u{0314}\u{0301}"),
+        '\u{1f56}' => Some("\u{03c5}\u{0313}\u{0342}"),
+        '\u{1f57}' | '\u{1f5f}' => Some("\u{03c5}\u{0314}\u{0342}"),
+        '\u{1f62}' | '\u{1f6a}' => Some("\u{03c9}\u{0313}\u{0300}"),
+        '\u{1f63}' | '\u{1f6b}' => Some("\u{03c9}\u{0314}\u{0300}"),
+        '\u{1f64}' | '\u{1f6c}' => Some("\u{03c9}\u{0313}\u{0301}"),
+        '\u{1f65}' | '\u{1f6d}' => Some("\u{03c9}\u{0314}\u{0301}"),
+        '\u{1f66}' | '\u{1f6e}' => Some("\u{03c9}\u{0313}\u{0342}"),
+        '\u{1f67}' | '\u{1f6f}' => Some("\u{03c9}\u{0314}\u{0342}"),
+        '\u{1f80}' | '\u{1f88}' => Some("\u{03b1}\u{0313}\u{0345}"),
+        '\u{1f81}' | '\u{1f89}' => Some("\u{03b1}\u{0314}\u{0345}"),
+        '\u{1f82}' | '\u{1f8a}' => Some("\u{03b1}\u{0313}\u{0300}\u{0345}"),
+        '\u{1f83}' | '\u{1f8b}' => Some("\u{03b1}\u{0314}\u{0300}\u{0345}"),
+        '\u{1f84}' | '\u{1f8c}' => Some("\u{03b1}\u{0313}\u{0301}\u{0345}"),
+        '\u{1f85}' | '\u{1f8d}' => Some("\u{03b1}\u{0314}\u{0301}\u{0345}"),
+        '\u{1f86}' | '\u{1f8e}' => Some("\u{03b1}\u{0313}\u{0342}\u{0345}"),
+        '\u{1f87}' | '\u{1f8f}' => Some("\u{03b1}\u{0314}\u{0342}\u{0345}"),
+        '\u{1f90}' | '\u{1f98}' => Some("\u{03b7}\u{0313}\u{0345}"),
+        '\u{1f91}' | '\u{1f99}' => Some("\u{03b7}\u{0314}\u{0345}"),
+        '\u{1f92}' | '\u{1f9a}' => Some("\u{03b7}\u{0313}\u{0300}\u{0345}"),
+        '\u{1f93}' | '\u{1f9b}' => Some("\u{03b7}\u{0314}\u{0300}\u{0345}"),
+        '\u{1f94}' | '\u{1f9c}' => Some("\u{03b7}\u{0313}\u{0301}\u{0345}"),
+        '\u{1f95}' | '\u{1f9d}' => Some("\u{03b7}\u{0314}\u{0301}\u{0345}"),
+        '\u{1f96}' | '\u{1f9e}' => Some("\u{03b7}\u{0313}\u{0342}\u{0345}"),
+        '\u{1f97}' | '\u{1f9f}' => Some("\u{03b7}\u{0314}\u{0342}\u{0345}"),
+        '\u{1fa0}' | '\u{1fa8}' => Some("\u{03c9}\u{0313}\u{0345}"),
+        '\u{1fa1}' | '\u{1fa9}' => Some("\u{03c9}\u{0314}\u{0345}"),
+        '\u{1fa2}' | '\u{1faa}' => Some("\u{03c9}\u{0313}\u{0300}\u{0345}"),
+        '\u{1fa3}' | '\u{1fab}' => Some("\u{03c9}\u{0314}\u{0300}\u{0345}"),
+        '\u{1fa4}' | '\u{1fac}' => Some("\u{03c9}\u{0313}\u{0301}\u{0345}"),
+        '\u{1fa5}' | '\u{1fad}' => Some("\u{03c9}\u{0314}\u{0301}\u{0345}"),
+        '\u{1fa6}' | '\u{1fae}' => Some("\u{03c9}\u{0313}\u{0342}\u{0345}"),
+        '\u{1fa7}' | '\u{1faf}' => Some("\u{03c9}\u{0314}\u{0342}\u{0345}"),
+        '\u{1fb2}' => Some("\u{03b1}\u{0300}\u{0345}"),
+        '\u{1fb3}' | '\u{1fbc}' => Some("\u{03b1}\u{0345}"),
+        '\u{1fb4}' => Some("\u{03b1}\u{0301}\u{0345}"),
+        '\u{1fb6}' => Some("\u{03b1}\u{0342}"),
+        '\u{1fb7}' => Some("\u{03b1}\u{0342}\u{0345}"),
+        '\u{1fc2}' => Some("\u{03b7}\u{0300}\u{0345}"),
+        '\u{1fc3}' | '\u{1fcc}' => Some("\u{03b7}\u{0345}"),
+        '\u{1fc4}' => Some("\u{03b7}\u{0301}\u{0345}"),
+        '\u{1fc6}' => Some("\u{03b7}\u{0342}"),
+        '\u{1fc7}' => Some("\u{03b7}\u{0342}\u{0345}"),
+        '\u{1ff2}' => Some("\u{03c9}\u{0300}\u{0345}"),
+        '\u{1ff3}' | '\u{1ffc}' => Some("\u{03c9}\u{0345}"),
+        '\u{1ff4}' => Some("\u{03c9}\u{0301}\u{0345}"),
+        '\u{1ff6}' => Some("\u{03c9}\u{0342}"),
+        '\u{1ff7}' => Some("\u{03c9}\u{0342}\u{0345}"),
+        _ => None,
+    };
+    if let Some(decomposed) = indic_greek {
+        out.push_str(decomposed);
         return;
     }
     // Greek Extended (polytonic) and Hebrew presentation
@@ -739,13 +844,123 @@ pub(crate) fn destination_fold(name: &str) -> String {
         let class = |c: char| match c {
             '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
             '\u{0316}'..='\u{0333}' => 220,
+            // Hebrew points / Arabic marks carry their own
+            // canonical classes; ordering only the 0300
+            // block left those spellings folding apart.
+            '\u{05bc}' => 21,
+            '\u{05bd}' => 22,
+            '\u{05bf}' => 23,
+            '\u{05c1}' => 24,
+            '\u{05c2}' => 25,
+            '\u{05b0}'..='\u{05bb}' => 10,
+            '\u{064b}'..='\u{0652}' => 27,
+            '\u{0653}'..='\u{0655}' => 230,
+            '\u{0670}' => 35,
             _ => 230,
+        };
+        let is_combining = |c: char| {
+            matches!(c,
+                '\u{0300}'..='\u{036f}'
+                | '\u{0483}'..='\u{0489}'
+                | '\u{0591}'..='\u{05bd}' | '\u{05bf}'
+                | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c7}'
+                | '\u{0610}'..='\u{061a}'
+                | '\u{064b}'..='\u{065f}' | '\u{0670}'
+                | '\u{06d6}'..='\u{06dc}' | '\u{06df}'..='\u{06e4}'
+                | '\u{06e7}'..='\u{06e8}' | '\u{06ea}'..='\u{06ed}'
+                | '\u{0711}' | '\u{0730}'..='\u{074a}'
+                | '\u{07a6}'..='\u{07b0}' | '\u{07eb}'..='\u{07f3}'
+                | '\u{0816}'..='\u{0819}' | '\u{081b}'..='\u{0823}'
+                | '\u{0825}'..='\u{0827}' | '\u{0829}'..='\u{082d}'
+                | '\u{0859}'..='\u{085b}'
+                | '\u{08e3}'..='\u{0902}' | '\u{093a}' | '\u{093c}'
+                | '\u{0941}'..='\u{0948}' | '\u{094d}' | '\u{0951}'..='\u{0957}'
+                | '\u{0962}'..='\u{0963}' | '\u{0981}' | '\u{09bc}'
+                | '\u{09c1}'..='\u{09c4}' | '\u{09cd}' | '\u{09e2}'..='\u{09e3}'
+                | '\u{0a01}'..='\u{0a02}' | '\u{0a3c}' | '\u{0a41}'..='\u{0a42}'
+                | '\u{0a47}'..='\u{0a48}' | '\u{0a4b}'..='\u{0a4d}'
+                | '\u{0a51}' | '\u{0a70}'..='\u{0a71}' | '\u{0a75}'
+                | '\u{0a81}'..='\u{0a82}' | '\u{0abc}' | '\u{0ac1}'..='\u{0ac5}'
+                | '\u{0ac7}'..='\u{0ac8}' | '\u{0acd}' | '\u{0ae2}'..='\u{0ae3}'
+                | '\u{0b01}' | '\u{0b3c}' | '\u{0b3f}' | '\u{0b41}'..='\u{0b44}'
+                | '\u{0b4d}' | '\u{0b56}' | '\u{0b62}'..='\u{0b63}' | '\u{0b82}'
+                | '\u{0bc0}' | '\u{0bcd}'
+                | '\u{0c3e}'..='\u{0c40}' | '\u{0c46}'..='\u{0c48}'
+                | '\u{0c4a}'..='\u{0c4d}' | '\u{0c55}'..='\u{0c56}'
+                | '\u{0c62}'..='\u{0c63}' | '\u{0c81}' | '\u{0cbc}'
+                | '\u{0cbf}' | '\u{0cc6}' | '\u{0ccc}'..='\u{0ccd}'
+                | '\u{0ce2}'..='\u{0ce3}'
+                | '\u{0d01}' | '\u{0d41}'..='\u{0d44}' | '\u{0d4d}'
+                | '\u{0d62}'..='\u{0d63}' | '\u{0dca}'
+                | '\u{0dd2}'..='\u{0dd4}' | '\u{0dd6}'
+                | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+                | '\u{0eb1}' | '\u{0eb4}'..='\u{0eb9}' | '\u{0ebb}'..='\u{0ebc}'
+                | '\u{0ec8}'..='\u{0ecd}'
+                | '\u{0f18}'..='\u{0f19}' | '\u{0f35}' | '\u{0f37}' | '\u{0f39}'
+                | '\u{0f71}'..='\u{0f7e}' | '\u{0f80}'..='\u{0f84}'
+                | '\u{0f86}'..='\u{0f87}' | '\u{0f8d}'..='\u{0f97}'
+                | '\u{0f99}'..='\u{0fbc}' | '\u{0fbe}'..='\u{0fc5}'
+                | '\u{0fc7}'..='\u{0fcc}' | '\u{0fce}'..='\u{0fcf}'
+                | '\u{0fd3}'..='\u{0fd4}' | '\u{0fd9}'..='\u{0fda}'
+                | '\u{0fe0}'..='\u{0fe9}' | '\u{0feb}'..='\u{0fec}'
+                | '\u{0ff0}'..='\u{0ff1}'
+                | '\u{1039}'..='\u{103a}' | '\u{103d}'..='\u{103e}'
+                | '\u{1058}'..='\u{1059}' | '\u{105e}'..='\u{1060}'
+                | '\u{1071}'..='\u{1074}' | '\u{1082}' | '\u{1085}'..='\u{1086}'
+                | '\u{108d}' | '\u{109d}'
+                | '\u{135d}'..='\u{135f}'
+                | '\u{1712}'..='\u{1714}' | '\u{1732}'..='\u{1734}'
+                | '\u{1752}'..='\u{1753}' | '\u{1772}'..='\u{1773}'
+                | '\u{17b4}'..='\u{17b5}' | '\u{17b7}'..='\u{17bd}'
+                | '\u{17c6}' | '\u{17c9}'..='\u{17d3}' | '\u{17dd}'
+                | '\u{180b}'..='\u{180e}' | '\u{18a9}'
+                | '\u{1920}'..='\u{1922}' | '\u{1927}'..='\u{1928}'
+                | '\u{1932}' | '\u{1939}'..='\u{193b}'
+                | '\u{1a17}'..='\u{1a18}' | '\u{1a1b}' | '\u{1a56}'
+                | '\u{1a58}'..='\u{1a5e}' | '\u{1a60}' | '\u{1a62}'
+                | '\u{1a65}'..='\u{1a6c}' | '\u{1a73}'..='\u{1a7c}' | '\u{1a7f}'
+                | '\u{1ab0}'..='\u{1abe}'
+                | '\u{1b00}'..='\u{1b03}' | '\u{1b34}' | '\u{1b36}'..='\u{1b3a}'
+                | '\u{1b3c}' | '\u{1b42}'
+                | '\u{1b6b}'..='\u{1b73}'
+                | '\u{1b80}'..='\u{1b81}' | '\u{1ba2}'..='\u{1ba5}'
+                | '\u{1ba8}'..='\u{1ba9}' | '\u{1bab}'
+                | '\u{1be6}' | '\u{1be8}'..='\u{1be9}' | '\u{1bed}'
+                | '\u{1bef}'..='\u{1bf1}'
+                | '\u{1c2c}'..='\u{1c33}' | '\u{1c36}'..='\u{1c37}'
+                | '\u{1cd0}'..='\u{1cd2}' | '\u{1cd4}'..='\u{1ce0}'
+                | '\u{1ce2}'..='\u{1ce8}' | '\u{1ced}' | '\u{1cf4}'
+                | '\u{1cf8}'..='\u{1cf9}'
+                | '\u{1dc0}'..='\u{1df5}' | '\u{1dfc}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20f0}'
+                | '\u{2cef}'..='\u{2cf1}'
+                | '\u{2d7f}'
+                | '\u{2de0}'..='\u{2dff}'
+                | '\u{302a}'..='\u{302d}'
+                | '\u{3099}'..='\u{309a}'
+                | '\u{a66f}'..='\u{a672}' | '\u{a674}'..='\u{a67d}'
+                | '\u{a69e}'..='\u{a69f}' | '\u{a6f0}'..='\u{a6f1}'
+                | '\u{a802}' | '\u{a806}' | '\u{a80b}'
+                | '\u{a825}'..='\u{a826}'
+                | '\u{a8c4}' | '\u{a8e0}'..='\u{a8f1}'
+                | '\u{a926}'..='\u{a92d}' | '\u{a947}'..='\u{a951}'
+                | '\u{a980}'..='\u{a982}' | '\u{a9b3}' | '\u{a9b6}'..='\u{a9b9}'
+                | '\u{a9bc}' | '\u{a9e5}'
+                | '\u{aa29}'..='\u{aa2e}' | '\u{aa31}'..='\u{aa32}'
+                | '\u{aa35}'..='\u{aa36}' | '\u{aa43}' | '\u{aa4c}'
+                | '\u{aa7c}'
+                | '\u{aab0}' | '\u{aab2}'..='\u{aab4}' | '\u{aab7}'..='\u{aab8}'
+                | '\u{aabe}'..='\u{aabf}' | '\u{aac1}'
+                | '\u{aaec}'..='\u{aaed}' | '\u{aaf6}'
+                | '\u{abe5}' | '\u{abe8}' | '\u{abed}'
+                | '\u{fb1e}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
         };
         let mut i = 0;
         while i < folded.len() {
-            if ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+            if is_combining(folded[i]) {
                 let start = i;
-                while i < folded.len() && ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+                while i < folded.len() && is_combining(folded[i]) {
                     i += 1;
                 }
                 // Stable sort by class only: marks of one class
@@ -770,6 +985,22 @@ pub(crate) fn destination_fold(name: &str) -> String {
 /// exemption share this so `Docs/` owns `docs/a.txt`
 /// exactly as extraction destinations collide.
 pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
+    // A `..` component (including Windows-stripped
+    // spellings `.. ` / `...`) escapes whatever prefix
+    // precedes it: `docs/../evil.txt` is not inside
+    // `docs/`, and deleting/renaming the folder must not
+    // silently delete or re-root it. Such names are
+    // unsafe destinations judged elsewhere; here they
+    // are simply not owned by any subtree.
+    fn has_dotdot(n: &str) -> bool {
+        n.split(['/', '\\']).any(|c| {
+            let c = c.trim_end_matches(' ');
+            c == ".." || (c.starts_with("..") && c[2..].bytes().all(|b| b == b'.' || b == b' '))
+        })
+    }
+    if has_dotdot(dir_name) || has_dotdot(name) {
+        return None;
+    }
     // Fast path: clean literal prefix (the common shape).
     // The component walk below allocates two vectors and
     // folds every component; over a 20k-entry subtree
@@ -831,6 +1062,9 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
 /// Archive-looking entry name (by extension only; content is
 /// not inspected, so this is a hint, never a verdict).
 pub fn looks_like_nested_archive(name: &str) -> bool {
+    // Windows strips trailing dots/spaces from the final
+    // component: `inner.zip.` extracts as `inner.zip`.
+    let name = name.trim_end_matches(['.', ' ']);
     let lower = name.to_ascii_lowercase();
     const EXTS: [&str; 27] = [
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
@@ -1046,28 +1280,54 @@ pub enum CreateProblem {
 }
 
 impl std::fmt::Display for CreateProblem {
+    // Names are archive/caller-controlled: one bounded
+    // line, never a forged extra line or a flood.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "nothing to archive"),
-            Self::UnsafeName(n) => write!(f, "unsafe entry name: {n}"),
-            Self::DuplicateName(n) => write!(f, "duplicate entry name: {n}"),
+            Self::UnsafeName(n) => {
+                write!(f, "unsafe entry name: {}", crate::sanitize_metadata_line(n))
+            }
+            Self::DuplicateName(n) => write!(
+                f,
+                "duplicate entry name: {}",
+                crate::sanitize_metadata_line(n)
+            ),
             Self::CaseCollision(a, b) => {
                 write!(
                     f,
-                    "names collide on case-insensitive filesystems: {a} / {b}"
+                    "names collide on case-insensitive filesystems: {} / {}",
+                    crate::sanitize_metadata_line(a),
+                    crate::sanitize_metadata_line(b)
                 )
             }
             Self::FileIsParent(n) => {
-                write!(f, "{n} is both a file and a parent directory")
+                write!(
+                    f,
+                    "{} is both a file and a parent directory",
+                    crate::sanitize_metadata_line(n)
+                )
             }
             Self::WindowsHostile(n) => {
-                write!(f, "name Windows cannot extract as-is: {n}")
+                write!(
+                    f,
+                    "name Windows cannot extract as-is: {}",
+                    crate::sanitize_metadata_line(n)
+                )
             }
             Self::DirWithData(n) => {
-                write!(f, "folder {n} carries data that would be dropped")
+                write!(
+                    f,
+                    "folder {} carries data that would be dropped",
+                    crate::sanitize_metadata_line(n)
+                )
             }
             Self::FolderShapedFile(n) => {
-                write!(f, "file {n} is named like a folder")
+                write!(
+                    f,
+                    "file {} is named like a folder",
+                    crate::sanitize_metadata_line(n)
+                )
             }
             Self::TooManyItems => write!(
                 f,
@@ -1096,8 +1356,13 @@ pub struct CreatePreflight {
 
 impl CreatePreflight {
     pub fn is_ready(&self) -> bool {
-        // Default/forged preflight examined nothing.
-        self.problems.is_empty() && self.files + self.directories > 0
+        // Default/forged preflight examined nothing, and an
+        // over-cap or internally inconsistent one is not
+        // ready however empty its problem list claims to be.
+        self.problems.is_empty()
+            && self.files + self.directories > 0
+            && self.files + self.directories <= crate::MAX_CREATE_ITEMS
+            && self.total_bytes <= crate::MAX_CREATE_BYTES
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -1270,6 +1535,15 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
             }
         }
         item_folds.push(fold);
+        if item
+            .modified_unix
+            .is_some_and(|t| !(-62_135_596_800..=253_402_300_799).contains(&t))
+        {
+            push_problem!(CreateProblem::UnsafeName(format!(
+                "{} (modification time outside the representable range)",
+                item.archive_name
+            )));
+        }
         if item.is_dir {
             pf.directories += 1;
             if !item.data.is_empty() {

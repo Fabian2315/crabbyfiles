@@ -44,10 +44,16 @@ pub struct XmpMetadata {
 /// text reached the panel/agent report verbatim.
 fn field_row(value: &str) -> String {
     value
+        .trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
         .take(512)
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn keyword_row(keywords: &[String]) -> String {
@@ -55,13 +61,16 @@ fn keyword_row(keywords: &[String]) -> String {
         .iter()
         .take(64)
         .map(|k| field_row(k))
+        .filter(|k| !k.is_empty())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 impl XmpMetadata {
     pub fn is_empty(&self) -> bool {
-        *self == XmpMetadata::default()
+        // Blank/control-only forged fields are empty
+        // metadata, whatever the struct shape.
+        self.fields().is_empty()
     }
 
     /// Info-panel rows, in display order.
@@ -69,24 +78,31 @@ impl XmpMetadata {
         let mut out = Vec::new();
         for (label, value) in [("Title", &self.title), ("Description", &self.description)] {
             if let Some(v) = value {
-                if !v.is_empty() {
-                    out.push((label.to_string(), field_row(v)));
+                let row = field_row(v);
+                if !row.is_empty() {
+                    out.push((label.to_string(), row));
                 }
             }
         }
-        if !self.keywords.is_empty() {
-            out.push(("Keywords".into(), keyword_row(&self.keywords)));
+        let keywords = keyword_row(&self.keywords);
+        if !keywords.is_empty() {
+            out.push(("Keywords".into(), keywords));
         }
         if let Some(v) = &self.creator {
-            out.push(("Creator".into(), field_row(v)));
+            let row = field_row(v);
+            if !row.is_empty() {
+                out.push(("Creator".into(), row));
+            }
         }
-        if let Some(rating) = self.rating {
+        // Only the documented -1 / 0..=5 range displays;
+        // a forged 99 is not "5 / 5".
+        if let Some(rating) = self.rating.filter(|r| (-1..=5).contains(r)) {
             out.push((
                 "XMP rating".into(),
                 if rating < 0 {
                     "Rejected".to_string()
                 } else {
-                    format!("{} / 5", rating.min(5))
+                    format!("{rating} / 5")
                 },
             ));
         }
@@ -96,8 +112,9 @@ impl XmpMetadata {
             ("Rights", &self.rights),
         ] {
             if let Some(v) = value {
-                if !v.is_empty() {
-                    out.push((label.to_string(), field_row(v)));
+                let row = field_row(v);
+                if !row.is_empty() {
+                    out.push((label.to_string(), row));
                 }
             }
         }
@@ -1272,7 +1289,7 @@ pub struct IptcMetadata {
 
 impl IptcMetadata {
     pub fn is_empty(&self) -> bool {
-        *self == IptcMetadata::default()
+        self.fields().is_empty()
     }
 
     /// Info-panel rows, in display order.
@@ -1280,13 +1297,15 @@ impl IptcMetadata {
         let mut out = Vec::new();
         for (label, value) in [("Headline", &self.headline), ("Caption", &self.caption)] {
             if let Some(v) = value {
-                if !v.is_empty() {
-                    out.push((label.to_string(), field_row(v)));
+                let row = field_row(v);
+                if !row.is_empty() {
+                    out.push((label.to_string(), row));
                 }
             }
         }
-        if !self.keywords.is_empty() {
-            out.push(("IPTC keywords".into(), keyword_row(&self.keywords)));
+        let keywords = keyword_row(&self.keywords);
+        if !keywords.is_empty() {
+            out.push(("IPTC keywords".into(), keywords));
         }
         for (label, value) in [
             ("Byline", &self.byline),
@@ -1297,8 +1316,9 @@ impl IptcMetadata {
             ("Copyright", &self.copyright),
         ] {
             if let Some(v) = value {
-                if !v.is_empty() {
-                    out.push((label.to_string(), field_row(v)));
+                let row = field_row(v);
+                if !row.is_empty() {
+                    out.push((label.to_string(), row));
                 }
             }
         }

@@ -42,7 +42,7 @@ fn push(fields: &mut Fields, label: &str, value: String) {
 
 /// Format name from magic bytes, for the info panel header.
 pub fn format_name(data: &[u8]) -> &'static str {
-    if data.len() >= 3 && data.starts_with(&[0xFF, 0xD8]) {
+    if data.len() >= 3 && data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "JPEG"
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         "PNG"
@@ -50,24 +50,42 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "GIF"
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         "WebP"
-    } else if data.len() >= 14 && data.starts_with(b"BM") {
-        // Two magic bytes alone are not a BMP header.
+    } else if data.len() >= 26 && data.starts_with(b"BM") && data[6..10] == [0, 0, 0, 0] {
+        // Magic plus the reserved-zero header fields; two
+        // magic bytes alone are not a BMP header.
         "BMP"
-    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'1' | b'4') {
+    } else if data.len() >= 3
+        && data[0] == b'P'
+        && matches!(data[1], b'1' | b'4')
+        && data[2].is_ascii_whitespace()
+    {
         "PBM"
-    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'5') {
+    } else if data.len() >= 3
+        && data[0] == b'P'
+        && matches!(data[1], b'2' | b'5')
+        && data[2].is_ascii_whitespace()
+    {
         "PGM"
-    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'3' | b'6') {
+    } else if data.len() >= 3
+        && data[0] == b'P'
+        && matches!(data[1], b'3' | b'6')
+        && data[2].is_ascii_whitespace()
+    {
         "PPM"
+    } else if data.len() >= 6
+        && data[0..4] == [0, 0, 2, 0]
+        && u16::from_le_bytes([data[4], data[5]]) > 0
+    {
+        "CUR"
     } else if crate::formats::is_ico(data) {
         "ICO"
     } else if crate::formats::is_pam(data) {
         "PAM"
     } else if crate::formats::is_pfm(data) {
         "PFM"
-    } else if crate::formats::is_farbfeld(data) {
+    } else if data.len() >= 16 && crate::formats::is_farbfeld(data) {
         "farbfeld"
-    } else if data.starts_with(b"qoif") {
+    } else if data.len() >= 14 && data.starts_with(b"qoif") {
         "QOI"
     } else if crate::formats::is_pcx(data) {
         "PCX"
@@ -77,8 +95,39 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "BigTIFF"
     } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         "TIFF"
+    } else if is_svg(data) {
+        "SVG"
     } else {
         "Image"
+    }
+}
+
+/// SVG is XML: an `<svg` root (optionally after a BOM,
+/// whitespace, XML prolog, comments or doctype), not any
+/// HTML page that embeds one.
+fn is_svg(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let mut rest = text.trim_start_matches('\u{FEFF}').trim_start();
+    loop {
+        if rest.starts_with("<svg")
+            && rest[4..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        {
+            return true;
+        }
+        let stripped = if rest.starts_with("<?") {
+            rest.find("?>").map(|i| &rest[i + 2..])
+        } else if rest.starts_with("<!--") {
+            rest.find("-->").map(|i| &rest[i + 3..])
+        } else if rest.to_ascii_lowercase().starts_with("<!doctype") {
+            rest.find('>').map(|i| &rest[i + 1..])
+        } else {
+            None
+        };
+        match stripped {
+            Some(next) => rest = next.trim_start(),
+            None => return false,
+        }
     }
 }
 
@@ -92,6 +141,9 @@ pub fn human_bytes(n: u64) -> String {
     }
     if u == 0 {
         format!("{n} B")
+    } else if v >= 1023.95 && u < UNITS.len() - 1 {
+        // Rounding would print "1024.0 KB" for 1.0 MB.
+        format!("{:.1} {}", v / 1024.0, UNITS[u + 1])
     } else {
         format!("{v:.1} {}", UNITS[u])
     }
@@ -1257,7 +1309,7 @@ mod tests {
     fn formatting() {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(2048), "2.0 KB");
-        assert_eq!(format_name(&[0xFF, 0xD8, 0]), "JPEG");
+        assert_eq!(format_name(&[0xFF, 0xD8, 0xFF]), "JPEG");
         assert_eq!(shutter(2.0), "2.0 s");
     }
 }

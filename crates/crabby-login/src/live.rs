@@ -1299,6 +1299,25 @@ mod proof9_tests {
 }
 
 #[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_xkb_query_unambiguous() {
+        assert_eq!(parse_xkb_query("layout:     de\n").as_deref(), Some("de"));
+        // Duplicate layout lines: first-wins is a guess.
+        assert_eq!(parse_xkb_query("layout: us\nlayout: de\n"), None);
+        // Multi-layout list is not a single active layout.
+        assert_eq!(parse_xkb_query("layout: us,de\n"), None);
+        // Trailing junk after the value.
+        assert_eq!(parse_xkb_query("layout: us extra\n"), None);
+        // Junk prefix must not crowd out the layout line.
+        let mut text = "junk\n".repeat(500);
+        text.push_str("layout: fr\n");
+        assert_eq!(parse_xkb_query(&text).as_deref(), Some("fr"));
+    }
+}
+
+#[cfg(test)]
 mod proof57_tests {
     use super::*;
     #[test]

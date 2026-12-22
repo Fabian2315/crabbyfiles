@@ -206,7 +206,11 @@ impl Support {
     pub fn merge(self, other: Support) -> Support {
         match (self, other) {
             (Support::Confirmed, _) | (_, Support::Confirmed) => Support::Confirmed,
-            (Support::No, Support::Advertised) | (Support::Advertised, Support::No) => Support::No,
+            // A proven `No` beats advertisement *and* absence of
+            // evidence: merging in `Unknown` (e.g. an
+            // unrecognised DECRQM status) must not resurrect a
+            // feature the terminal disowned (proof round 10).
+            (Support::No, _) | (_, Support::No) => Support::No,
             (a, b) => a.max(b),
         }
     }
@@ -382,7 +386,14 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
     }
 
     let term_lower = term.to_ascii_lowercase();
-    let family = |needle: &str| term_lower.contains(needle);
+    // Family detection is component-wise, never substring:
+    // `notkitty` / `xterm-kittyevil` must not advertise kitty
+    // graphics or OSC 52 clipboard (proof round 10).
+    let family = |needle: &str| {
+        term_lower
+            .split('-')
+            .any(|component| component == needle || (needle == "iterm" && component == "iterm2"))
+    };
 
     if family("256color")
         || family("kitty")
@@ -530,6 +541,11 @@ pub struct SecondaryDa {
 
 pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
     let params = csi_response_params(input, b'c', Some(b'>'))?;
+    if params.len() > 3 {
+        // DA2 is exactly type;version;extra — extra fields are
+        // a different (or hostile) response, not padding.
+        return None;
+    }
     Some(SecondaryDa {
         terminal_type: params.first().copied().flatten(),
         version: params.get(1).copied().flatten(),
@@ -590,8 +606,24 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
     let body = body.strip_suffix("$y")?;
     let body = body.strip_prefix('?').unwrap_or(body);
     let mut parts = body.split(';');
-    let mode: u32 = parts.next()?.parse().ok()?;
-    let status: u32 = parts.next()?.parse().ok()?;
+    // Canonical decimal only, mode in the registry domain:
+    // `+2026`, `02026` and mode 100000 are not DECRQM replies
+    // any terminal sends (proof round 10).
+    let canonical = |raw: &str| -> Option<u32> {
+        if raw.is_empty()
+            || raw.len() > 5
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+            || (raw.len() > 1 && raw.starts_with('0'))
+        {
+            return None;
+        }
+        raw.parse().ok()
+    };
+    let mode: u32 = canonical(parts.next()?)?;
+    if mode > crate::mode_report::MAX_MODE_NUMBER {
+        return None;
+    }
+    let status: u32 = canonical(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -621,14 +653,15 @@ pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
 /// `(name, version)`; either may be empty-string-free `None`.
 pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     let text = String::from_utf8_lossy(input);
+    // The DCS introducer and ST terminator are part of the
+    // response: bare text is not an XTVERSION reply, however
+    // name-shaped it looks (proof round 10).
     let body = text
         .strip_prefix("\x1bP>|")
-        .or_else(|| text.strip_prefix("\x1bP> |"))
-        .unwrap_or(&text);
+        .or_else(|| text.strip_prefix("\x1bP> |"))?;
     let body = body
         .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\u{9c}'))
-        .unwrap_or(body);
+        .or_else(|| body.strip_suffix('\u{9c}'))?;
     let body = sanitize_terminal_text(body);
     if body.is_empty() {
         return None;
@@ -734,9 +767,16 @@ pub fn negotiate(caps: &Capabilities, requirements: &[Requirement]) -> Negotiati
         if caps.usable(requirement.feature) {
             continue;
         }
-        if requirement.fallback.is_empty() {
-            unsupported.push(requirement.feature);
-        } else {
+        // A whitespace-only fallback is no fallback, and a
+        // feature listed twice is still one missing feature.
+        if requirement.fallback.trim().is_empty() {
+            degraded.retain(|(f, _)| *f != requirement.feature);
+            if !unsupported.contains(&requirement.feature) {
+                unsupported.push(requirement.feature);
+            }
+        } else if !unsupported.contains(&requirement.feature)
+            && !degraded.iter().any(|(f, _)| *f == requirement.feature)
+        {
             degraded.push((requirement.feature, requirement.fallback));
         }
     }

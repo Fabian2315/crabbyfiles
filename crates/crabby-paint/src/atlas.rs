@@ -98,11 +98,19 @@ pub fn sanitize_sprite_name(name: &str) -> String {
     while out.starts_with('.') {
         out.remove(0);
     }
-    if out.is_empty() {
-        "sprite".to_string()
-    } else {
-        out
+    // Trailing dots vanish on Windows; a reserved device
+    // stem (`CON`, `COM1`, ...) is not a plain file.
+    while out.ends_with('.') {
+        out.pop();
     }
+    if out.is_empty() {
+        return "sprite".to_string();
+    }
+    let stem_end = out.find('.').unwrap_or(out.len());
+    if crate::analyze::is_reserved_device_name(&out[..stem_end]) {
+        out.insert(stem_end, '_');
+    }
+    out
 }
 
 /// Smallest power of two >= `v` (at least 1), capped at
@@ -432,9 +440,13 @@ pub struct BatchExportItem {
 /// Plan a batch of export variants: `base_name` + per-variant
 /// suffix + extension, sized by the existing [`ExportPreset`]
 /// rules. Filenames are sanitized and de-duplicated with
-/// `-2`, `-3`, … suffixes; variants whose preset cannot size
+/// `-2`, `-3`, … suffixes (case-insensitively, as common
+/// filesystems compare); variants whose preset cannot size
 /// the source are skipped (reported by their absence). The
-/// extension is sanitized to alphanumerics (default `png`).
+/// extension must be a known image extension (empty means
+/// `png`); anything else — `exe`, `png.exe` char-filtered
+/// into a spoof — refuses the whole plan, as does a
+/// variant list past the cap (proof round 10).
 pub fn plan_batch_exports(
     base_name: &str,
     width: u32,
@@ -442,16 +454,37 @@ pub fn plan_batch_exports(
     extension: &str,
     variants: &[(String, ExportPreset)],
 ) -> Vec<BatchExportItem> {
+    if variants.len() > MAX_BATCH_VARIANTS {
+        return Vec::new();
+    }
     let base = sanitize_sprite_name(base_name);
-    let ext: String = extension
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect::<String>()
+    let ext = extension
+        .trim()
+        .trim_start_matches('.')
         .to_ascii_lowercase();
-    let ext = if ext.is_empty() { "png".into() } else { ext };
+    let ext = if ext.is_empty() {
+        "png".to_string()
+    } else if matches!(
+        ext.as_str(),
+        "png"
+            | "bmp"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "qoi"
+            | "tga"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+            | "svg"
+    ) {
+        ext
+    } else {
+        return Vec::new();
+    };
     let mut items: Vec<BatchExportItem> = Vec::new();
-    for (suffix, preset) in variants.iter().take(MAX_BATCH_VARIANTS) {
+    for (suffix, preset) in variants.iter() {
         let Some((w, h)) = export_size(width, height, *preset) else {
             continue;
         };
@@ -463,7 +496,10 @@ pub fn plan_batch_exports(
         };
         let mut filename = format!("{stem}.{ext}");
         let mut n = 2u32;
-        while items.iter().any(|i| i.filename == filename) {
+        while items
+            .iter()
+            .any(|i| i.filename.eq_ignore_ascii_case(&filename))
+        {
             filename = format!("{stem}-{n}.{ext}");
             n += 1;
         }

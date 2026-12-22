@@ -843,7 +843,10 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
     let mut current_playlist_accepted = false;
     let mut seen_playlist = false;
     let mut seen_scalars: Vec<&str> = Vec::new();
-    let mut seen_settings: Vec<String> = Vec::new();
+    // Hash set, not a Vec scan: distinct future-build
+    // setting keys are floodable within the byte cap, and
+    // a linear duplicate scan per line was quadratic.
+    let mut seen_settings: std::collections::HashSet<&str> = Default::default();
     for (idx, line) in lines.enumerate() {
         let lineno = idx + 2;
         let corrupt = |what: &str| format!("corrupt state file: line {lineno}: {what}");
@@ -973,10 +976,9 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                 // One key, one value: a duplicate setting
                 // (known or a future build's) is ambiguous
                 // like a duplicate scalar, never last-wins.
-                if seen_settings.iter().any(|k| k == f[0]) {
+                if !seen_settings.insert(f[0]) {
                     return Err(corrupt("duplicate setting"));
                 }
-                seen_settings.push(f[0].to_string());
                 if MediaSettings::is_known_key(f[0]) {
                     let v = unesc(f[1]).ok_or_else(|| corrupt("invalid escape"))?;
                     if f[0] == "subtitle_lang" {
@@ -1920,5 +1922,36 @@ mod proof174_tests {
         .unwrap();
         assert_eq!(ok.volume, 0.5);
         assert_eq!(ok.position_secs, 12.34);
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    #[test]
+    fn proof218b_distinct_unknown_setting_flood_is_linear() {
+        // Duplicate-setting detection linear-scanned every
+        // seen key per line: a state file flooded with
+        // distinct future-build setting keys (well under
+        // the 4 MiB cap) was quadratic to load.
+        let mut text = String::from(STATE_HEADER);
+        text.push('\n');
+        for i in 0..80_000 {
+            text.push_str(&format!("setting\tfuture_{i:06}\t1\n"));
+        }
+        assert!((text.len() as u64) < MAX_STATE_BYTES);
+        let start = std::time::Instant::now();
+        let state = deserialize(&text).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "setting flood took {elapsed:?}"
+        );
+        // Preserved unknown lines stay capped.
+        assert_eq!(state.unknown_lines.len(), MAX_UNKNOWN_LINES);
+        // A duplicate future setting is still refused.
+        let dup = format!("{STATE_HEADER}\nsetting\tfuture_knob\ta\nsetting\tfuture_knob\tb\n");
+        assert!(deserialize(&dup).is_err());
     }
 }

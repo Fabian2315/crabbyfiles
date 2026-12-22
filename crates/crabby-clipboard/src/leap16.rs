@@ -1420,6 +1420,35 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "x-amz-security-token",
     "private_key",
     "client_secret",
+    // One-time / action-link material and identifiers
+    // that ride in query strings: verification and reset
+    // codes, invites, magic-link and confirmation
+    // tokens, OAuth state/nonce, and the email address a
+    // link was minted for.
+    "code",
+    "otp",
+    "totp",
+    "invite",
+    "invitation",
+    "email",
+    "reset",
+    "verify",
+    "verification",
+    "confirm",
+    "confirmation",
+    "nonce",
+    "state",
+    "ticket",
+    "credential",
+    "credentials",
+    "bearer",
+    "jwt",
+    "magic",
+    "magic_link",
+    "activation",
+    "unsubscribe",
+    "recovery",
+    "login_hint",
 ];
 const SHORTENER_HOSTS: &[&str] = &[
     "bit.ly",
@@ -1446,6 +1475,53 @@ fn is_sensitive_param(key_lower: &str) -> bool {
         || key_lower.ends_with("_token")
         || key_lower.ends_with("_secret")
         || key_lower.ends_with("_password")
+        || key_lower.ends_with("_code")
+        || key_lower.ends_with("_otp")
+        || key_lower.contains("token")
+        || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passwd")
+}
+
+/// Fully percent-decode a query key for comparison, up
+/// to three rounds, so a double-encoded sensitive name
+/// (`%2574oken` -> `%74oken` -> `token`) cannot slip
+/// past the sensitive-parameter list. Comparison only;
+/// the decoded form is never emitted.
+fn percent_decode_key(key: &str) -> String {
+    let mut current = key.to_string();
+    for _ in 0..3 {
+        let bytes = current.as_bytes();
+        let mut out = String::with_capacity(current.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && (bytes[i + 1] as char).is_ascii_hexdigit()
+                && (bytes[i + 2] as char).is_ascii_hexdigit()
+            {
+                if let Ok(byte) = u8::from_str_radix(&current[i + 1..i + 3], 16) {
+                    out.push(byte as char);
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+            let ch_len = current[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            out.push_str(&current[i..i + ch_len]);
+            i += ch_len;
+        }
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
 }
 
 /// Trim prose punctuation glued to the end of a bare URL,
@@ -1863,16 +1939,59 @@ fn canonicalise_link(raw: &str) -> Option<ExtractedLink> {
         flag(LinkFlag::ShortenerHost);
     }
     let path = normalise_path(&percent_normalise(&path));
+    // Action-link path tokens: `/reset/<token>`,
+    // `/invite/<token>`, `/magic-link/<token>` and kin
+    // carry the credential in the path, not the query.
+    // The segment after an action segment is replaced,
+    // so canonical identity never retains it.
+    let path = {
+        const ACTION_SEGMENTS: &[&str] = &[
+            "reset",
+            "invite",
+            "invitation",
+            "verify",
+            "verification",
+            "confirm",
+            "confirmation",
+            "magic",
+            "magic-link",
+            "token",
+            "password",
+            "activate",
+            "activation",
+            "unsubscribe",
+            "recover",
+            "recovery",
+            "auth",
+        ];
+        let mut segments: Vec<String> = path.split('/').map(str::to_string).collect();
+        let mut redacted = false;
+        for idx in 0..segments.len().saturating_sub(1) {
+            if ACTION_SEGMENTS.contains(&segments[idx].to_ascii_lowercase().as_str())
+                && !segments[idx + 1].is_empty()
+            {
+                segments[idx + 1] = "redacted".to_string();
+                redacted = true;
+            }
+        }
+        if redacted {
+            flag(LinkFlag::SensitiveParamsStripped);
+        }
+        segments.join("/")
+    };
     // Query: strip tracking + sensitive params, sort the
     // rest for a stable identity.
     let mut kept: Vec<String> = Vec::new();
     if let Some(query) = query {
-        for pair in query.split('&').take(128) {
+        // `;` is a query separator too (some frameworks
+        // emit `?a=1;token=…`); splitting only on `&`
+        // kept the whole tail as one innocent pair.
+        for pair in query.split(['&', ';']).take(128) {
             if pair.is_empty() {
                 continue;
             }
             let key = pair.split('=').next().unwrap_or(pair);
-            let key_lower = percent_normalise(key).to_ascii_lowercase();
+            let key_lower = percent_decode_key(key).to_ascii_lowercase();
             if is_tracking_param(&key_lower) {
                 flag(LinkFlag::TrackingParamsStripped);
                 continue;

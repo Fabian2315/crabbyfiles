@@ -3378,6 +3378,22 @@ impl App {
         }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
+        // Same two-step overwrite confirm as PNG/BMP
+        // export (proof round 10): Save Project used to
+        // replace an existing project in one click.
+        // symlink_metadata, not exists(): a broken symlink
+        // at the target is still something to destroy.
+        if std::fs::symlink_metadata(&path).is_ok()
+            && self.pending_confirm.as_deref() != Some(&format!("overwrite:{}", path.display()))
+        {
+            self.pending_confirm = Some(format!("overwrite:{}", path.display()));
+            self.status = format!(
+                "{} already exists. Click Save Project again to overwrite it (atomic replace).",
+                path.display()
+            );
+            return;
+        }
+        self.pending_confirm = None;
         // Checked + atomic: an unsavable document or a failed
         // write leaves any previous project file untouched.
         match save_project_file(&path, &self.doc) {
@@ -3474,7 +3490,7 @@ impl App {
         } else {
             encode_bmp(&self.canvas)
         };
-        if path.exists()
+        if std::fs::symlink_metadata(&path).is_ok()
             && self.pending_confirm.as_deref() != Some(&format!("overwrite:{}", path.display()))
         {
             self.pending_confirm = Some(format!("overwrite:{}", path.display()));
@@ -6584,23 +6600,28 @@ fn escape_setting(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn unescape_setting(s: &str) -> String {
+/// Exact inverse of `escape_setting`: only `\\`, `\t`,
+/// `\n`, `\r` escapes exist. Anything else (`\x`, a
+/// trailing backslash) is a spelling the encoder never
+/// emits; the record drops instead of being repaired
+/// into a different value (proof round 10).
+fn unescape_setting(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
+                Some('\\') => out.push('\\'),
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 
 /// Settings file body: header plus escaped `key<TAB>value`
@@ -6723,27 +6744,82 @@ fn encode_settings_full(st: &Settings) -> String {
 
 fn decode_settings_full(text: &str) -> Settings {
     let mut st = Settings::default();
+    // The header is the version gate (proof round 10):
+    // no header, a future version, or a respelled header
+    // must not be reinterpreted as v2 records. A v1 file
+    // carries only the family record.
+    let mut lines = text.lines();
+    let version = match lines.next() {
+        Some("crabby-paint settings v1") => 1,
+        Some("crabby-paint settings v2") => 2,
+        _ => return st,
+    };
     // Canonical spelling only (proof round 9): settings
     // is Paint's own format, so `+1`/`01`/`1e1`/`-0`/`2`/
     // short or upper-case hex are dropped, never
     // reinterpreted as the value they resemble.
     let f32_in =
         |v: &str, lo: f32, hi: f32| parse_canonical_f32(v).filter(|x| *x >= lo && *x <= hi);
-    for line in text.lines() {
+    // Collect records first: a duplicated singleton key
+    // drops the key entirely (last-wins displayed one
+    // value and applied another; an invalid later value
+    // silently erased a valid earlier one).
+    const SINGLETON_KEYS: [&str; 18] = [
+        "text-family",
+        "tool",
+        "color",
+        "color2",
+        "brush-radius",
+        "soft-brush",
+        "fill-shapes",
+        "gradient-radial",
+        "dyn-opacity",
+        "dyn-velocity",
+        "dyn-taper-in",
+        "dyn-taper-out",
+        "dyn-spacing",
+        "stabilizer",
+        "fill-tolerance",
+        "gradient-angle",
+        "text-size",
+        "text-bold",
+    ];
+    let mut records: Vec<(&str, String)> = Vec::new();
+    for line in lines {
         let Some((key, raw)) = line.split_once('\t') else {
             continue;
         };
-        let value = unescape_setting(raw);
-        match key {
+        if version == 1 && key != "text-family" {
+            continue;
+        }
+        let Some(value) = unescape_setting(raw) else {
+            // A malformed escape still counts as the key
+            // being present for duplicate purposes.
+            records.push((key, String::new()));
+            continue;
+        };
+        records.push((key, value));
+    }
+    let duplicated = |key: &str| {
+        SINGLETON_KEYS.contains(&key) && records.iter().filter(|(k, _)| *k == key).count() > 1
+    };
+    for (key, value) in &records {
+        if duplicated(key) {
+            continue;
+        }
+        let value: &str = value;
+        match *key {
             "text-family" => {
-                let family = value.trim().to_string();
-                if !family.is_empty()
-                    && family.chars().count() <= 256
-                    && !family
+                // Exact value: padding is not trim-repaired
+                // into a different family name.
+                if !value.is_empty()
+                    && value.trim() == value
+                    && value.chars().count() <= 256
+                    && !value
                         .chars()
                         .any(|c| c.is_control() || is_invisible_name_char(c))
                 {
-                    st.family = Some(family);
+                    st.family = Some(value.to_string());
                 }
             }
             "tool" => {
@@ -6777,7 +6853,10 @@ fn decode_settings_full(text: &str) -> Settings {
                 }
             }
             "recent-file" => {
-                let path = value.trim().to_string();
+                // Exact path: leading/trailing spaces are
+                // part of the path, never trimmed into a
+                // different file.
+                let path = value.to_string();
                 if !path.is_empty()
                     && path.len() <= 1024
                     && !path.chars().any(|c| c.is_control() || is_format_control(c))
@@ -7034,6 +7113,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
         view,
         locale: None,
     };
+    let mut seen_view = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         // Only `--flag=value` splits on '=': a positional
@@ -7051,8 +7131,27 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
             inline
                 .clone()
                 .or_else(|| it.next())
+                .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("{name} needs a value"))
         };
+        // Boolean flags take no value: `--demo=false`
+        // must not enable the demo (proof round 10).
+        if matches!(key.as_str(), "--help" | "-h" | "--demo") && inline.is_some() {
+            return Err(format!("{key} takes no value (try --help)"));
+        }
+        // Scalar flags do not repeat: last-wins silently
+        // discarded the first value, unlike duplicate
+        // --open which already refuses.
+        let scalar = match key.as_str() {
+            "--theme" => Some(("--theme", a.theme.is_some())),
+            "--render" => Some(("--render", a.render.is_some())),
+            "--view" => Some(("--view", seen_view)),
+            "--locale" => Some(("--locale", a.locale.is_some())),
+            _ => None,
+        };
+        if let Some((name, true)) = scalar {
+            return Err(format!("{name} given more than once (try --help)"));
+        }
         match key.as_str() {
             "--help" | "-h" => a.help = true,
             "--demo" => a.demo = true,
@@ -7076,7 +7175,10 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
                 }
                 a.open = Some(path);
             }
-            "--view" => a.view = value(&mut it, "--view")?,
+            "--view" => {
+                seen_view = true;
+                a.view = value(&mut it, "--view")?;
+            }
             "--locale" => {
                 // Strict: missing value (value() errors) or
                 // an unsupported/malformed tag exits 2 via
@@ -7135,6 +7237,30 @@ mod parse_args_tests {
             let err = parse(&args).err().expect("second file must be refused");
             assert!(err.contains("multiple files"), "{args:?}: {err}");
         }
+    }
+
+    #[test]
+    fn boolean_flags_take_no_value_and_scalars_do_not_repeat() {
+        // Proof round 10: `--demo=false` must not enable
+        // the demo, and a repeated scalar flag must not
+        // silently take the last value (duplicate --open
+        // already refuses).
+        for args in [
+            vec!["--demo=false"],
+            vec!["--demo=true"],
+            vec!["--help=banana"],
+            vec!["-h=x"],
+            vec!["--theme", "dark", "--theme", "light"],
+            vec!["--locale", "fr", "--locale", "de"],
+            vec!["--render", "a.png", "--render", "b.png"],
+            vec!["--view", "font", "--view", "zoom"],
+            vec!["--theme="],
+            vec!["--open="],
+            vec!["--render="],
+        ] {
+            assert!(parse(&args).is_err(), "args accepted: {args:?}");
+        }
+        assert!(parse(&["--demo", "--help"]).is_ok());
     }
 
     #[test]
@@ -8480,7 +8606,7 @@ mod gui_wiring_tests {
         // is not a radius spelling, format chars in a
         // family/path refuse the record).
         let good = decode_settings_full(
-            "tool\t1\ncolor\tffff0000\nsoft-brush\t1\nbrush-radius\t12.5\nfill-tolerance\t7\nrecent-color\tff00ff00\n",
+            "crabby-paint settings v2\ntool\t1\ncolor\tffff0000\nsoft-brush\t1\nbrush-radius\t12.5\nfill-tolerance\t7\nrecent-color\tff00ff00\n",
         );
         assert_eq!(good.tool, Some(1));
         assert_eq!(good.color, Some(0xffff_0000));
@@ -8503,7 +8629,7 @@ mod gui_wiring_tests {
             "fill-tolerance\t07\n",
             "recent-color\tFF00FF00\n",
         ] {
-            let st = decode_settings_full(bad);
+            let st = decode_settings_full(&format!("crabby-paint settings v2\n{bad}"));
             assert_eq!(st, Settings::default(), "settings accepted {bad:?}");
         }
         assert_eq!(
@@ -8516,8 +8642,53 @@ mod gui_wiring_tests {
             None,
             "noncharacter in family"
         );
-        let st = decode_settings_full("recent-file\t/tmp/a\u{fff0}b.png\n");
+        let st =
+            decode_settings_full("crabby-paint settings v2\nrecent-file\t/tmp/a\u{fff0}b.png\n");
         assert!(st.recent_files.is_empty(), "format char in recent file");
+    }
+
+    #[test]
+    fn settings_header_escapes_and_duplicates_are_honest() {
+        // Proof round 10: the header is the version gate.
+        // A future/no header must not be reinterpreted as
+        // v2 records, a v1 file carries only the family,
+        // duplicate singleton keys drop the key instead of
+        // last-wins / invalid-erases-valid, and escapes the
+        // encoder never emits drop the record.
+        for text in [
+            "tool\t1\n",
+            "crabby-paint settings v99\ntool\t1\n",
+            "crabby-paint settings v2 \ntool\t1\n",
+            "crabby-paint settings v02\ntool\t1\n",
+            "\ncrabby-paint settings v2\ntool\t1\n",
+        ] {
+            assert_eq!(
+                decode_settings_full(text),
+                Settings::default(),
+                "settings accepted {text:?}"
+            );
+        }
+        let v1 = decode_settings_full("crabby-paint settings v1\ntext-family\tSerif\ntool\t1\n");
+        assert_eq!(v1.family.as_deref(), Some("Serif"));
+        assert_eq!(v1.tool, None, "v1 file applied a v2 record");
+        for text in [
+            "crabby-paint settings v2\ntool\t1\ntool\t2\n",
+            "crabby-paint settings v2\ncolor\tff000000\ncolor\tjunk\n",
+            "crabby-paint settings v2\ntext-family\tSerif\\x\n",
+            "crabby-paint settings v2\ntext-family\tSerif\\\n",
+            "crabby-paint settings v2\ntext-family\t Serif \n",
+        ] {
+            assert_eq!(
+                decode_settings_full(text),
+                Settings::default(),
+                "settings accepted {text:?}"
+            );
+        }
+        // A recent-file path is exact: leading/trailing
+        // spaces are part of the path, never trimmed into
+        // a different file.
+        let st = decode_settings_full("crabby-paint settings v2\nrecent-file\t /tmp/a.png \n");
+        assert_eq!(st.recent_files, vec![" /tmp/a.png ".to_string()]);
     }
 
     #[test]
@@ -9334,12 +9505,13 @@ mod gui_wiring_tests {
         let v1 = decode_settings_full(&encode_settings("Serif"));
         assert_eq!(v1.family.as_deref(), Some("Serif"));
         assert_eq!(v1.tool, None);
-        // Implausible values dropped individually.
+        // Implausible values dropped individually; a
+        // duplicated key drops entirely (proof round 10).
         let bad = decode_settings_full(
-            "tool\t99\nbrush-radius\tNaN\nbrush-radius\t12\nrecent-file\tbad\u{7}path\n",
+            "crabby-paint settings v2\ntool\t99\nbrush-radius\tNaN\nbrush-radius\t12\nrecent-file\tbad\u{7}path\n",
         );
         assert_eq!(bad.tool, None);
-        assert_eq!(bad.brush_radius, Some(12.0));
+        assert_eq!(bad.brush_radius, None);
         assert!(bad.recent_files.is_empty());
     }
 
@@ -9426,6 +9598,47 @@ mod gui_wiring_tests {
         assert!(err.to_string().contains("at most"), "{err}");
         // Directory refused.
         assert!(read_open_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_project_overwrite_needs_the_same_confirm_as_export() {
+        // Proof round 10: Save Project replaced an existing
+        // project in one click while Save PNG/BMP required
+        // the two-step overwrite confirm; a broken symlink
+        // at the target was likewise replaced silently
+        // (path.exists() follows links).
+        let dir = std::env::temp_dir().join(format!("crabby-paint-proj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("art.crabbypaint");
+        std::fs::write(&target, b"old project").unwrap();
+        let mut app = App::new(ThemeKind::Light, false);
+        app.path = target.display().to_string();
+        app.activate("save-project");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old project",
+            "project overwritten without confirm"
+        );
+        assert!(app.status.contains("already exists"), "{}", app.status);
+        app.activate("save-project");
+        assert_ne!(std::fs::read(&target).unwrap(), b"old project");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(dir.join("missing-target"), &link).unwrap();
+            app.path = link.display().to_string();
+            app.activate("save-png");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "broken symlink replaced without confirm"
+            );
+            assert!(app.status.contains("already exists"), "{}", app.status);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

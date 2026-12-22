@@ -390,17 +390,20 @@ impl Quaternion {
     /// Integrate a constant body-frame angular velocity
     /// (rad/s) for `dt` seconds: `q' = q ⊗ Δq(ω·dt)`.
     pub fn integrate_angular_velocity(self, omega: [f64; 3], dt: f64) -> Option<Self> {
-        if !fin(dt) {
+        if !fin(dt) || !omega.iter().all(|v| fin(*v)) {
             return None;
         }
-        let speed = (omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]).sqrt();
-        if !fin(speed) {
-            return None;
-        }
-        if speed == 0.0 || dt == 0.0 {
+        // Scale before squaring: |omega|^2 underflowed for a
+        // tiny omega over a huge dt (a 1-radian rotation read
+        // as identity) and overflowed for the mirror case.
+        let scale = omega.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || dt == 0.0 {
             return self.normalized();
         }
-        let dq = Self::from_axis_angle(omega, speed * dt)?;
+        let unit = [omega[0] / scale, omega[1] / scale, omega[2] / scale];
+        let speed_unit = (unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]).sqrt();
+        let angle = scale * dt * speed_unit;
+        let dq = Self::from_axis_angle(omega, angle)?;
         self.normalized()?.mul(dq).normalized()
     }
 

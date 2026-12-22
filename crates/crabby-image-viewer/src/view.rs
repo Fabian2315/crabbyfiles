@@ -78,16 +78,23 @@ impl ViewTransform {
 
     pub fn displayed_size(&self, img_w: u32, img_h: u32) -> (f32, f32) {
         let (rw, rh) = self.rotation.dims(img_w, img_h);
-        (rw as f32 * self.scale, rh as f32 * self.scale)
+        // Forged scale reported NaN geometry to layout.
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        (rw as f32 * scale, rh as f32 * scale)
     }
 
     /// Where the rotated image lands on screen (logical px).
     pub fn display_rect(&self, vp: Rect, img_w: u32, img_h: u32) -> Rect {
         let (dw, dh) = self.displayed_size(img_w, img_h);
         let c = vp.center();
+        let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
         Rect::new(
-            c.x + self.pan.x - dw / 2.0,
-            c.y + self.pan.y - dh / 2.0,
+            sane(c.x) + sane(self.pan.x) - dw / 2.0,
+            sane(c.y) + sane(self.pan.y) - dh / 2.0,
             dw,
             dh,
         )
@@ -123,6 +130,12 @@ impl ViewTransform {
     pub fn zoom_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, factor: f32) {
         if img_w == 0
             || img_h == 0
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
+            || vp.width() <= 0.0
+            || vp.height() <= 0.0
             || !factor.is_finite()
             || factor <= 0.0
             || !anchor.x.is_finite()
@@ -158,7 +171,17 @@ impl ViewTransform {
 
     /// Set an absolute scale (1.0 = 100%), zooming around `anchor`.
     pub fn set_scale_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, scale: f32) {
-        if scale.is_finite() && scale > 0.0 {
+        if scale.is_finite()
+            && scale > 0.0
+            && vp.x().is_finite()
+            && vp.y().is_finite()
+            && vp.width().is_finite()
+            && vp.height().is_finite()
+            && vp.width() > 0.0
+            && vp.height() > 0.0
+            && anchor.x.is_finite()
+            && anchor.y.is_finite()
+        {
             // Repair forged scale like zoom_at/clamp_pan do:
             // NaN made this a permanent no-op, and a
             // subnormal scale overflowed the factor to inf.
@@ -285,11 +308,12 @@ pub fn blit_transformed(
     {
         return;
     }
-    let k = if device_scale.is_finite() {
-        device_scale.clamp(0.25, 16.0)
-    } else {
-        1.0
-    };
+    // A non-positive/non-finite device scale is forged
+    // state, not a request to paint at a clamped scale.
+    if !device_scale.is_finite() || device_scale <= 0.0 {
+        return;
+    }
+    let k = device_scale.clamp(0.25, 16.0);
     let rect = t.display_rect(vp, img.width, img.height);
     let clip = match rect.intersect(vp) {
         Some(r) => r,
