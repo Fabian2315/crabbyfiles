@@ -432,6 +432,14 @@ pub fn resolve_channel(
     if offers.is_empty() {
         return Ok(ChannelResolution::NoOffers);
     }
+    // Acceptable = channel accepted AND prerelease admitted
+    // by the device channel (stable never takes a prerelease
+    // candidate, whatever channel the offer claims; a lower
+    // stable release still resolves over a higher prerelease).
+    let acceptable_offer = |offer: &ChannelOffer| {
+        device_channel.accepts(&offer.channel)
+            && (device_channel.accepts_prerelease() || offer.version.prerelease.is_empty())
+    };
     let mut acceptable: Vec<&ChannelOffer> = Vec::new();
     let mut mismatch_channels: BTreeSet<String> = BTreeSet::new();
     let mut newest_seen: Option<&Version> = None;
@@ -439,8 +447,10 @@ pub fn resolve_channel(
         if newest_seen.map(|v| &offer.version > v).unwrap_or(true) {
             newest_seen = Some(&offer.version);
         }
-        if device_channel.accepts(&offer.channel) {
+        if acceptable_offer(offer) {
             acceptable.push(offer);
+        } else if device_channel.accepts(&offer.channel) {
+            mismatch_channels.insert(format!("{} (prerelease)", offer.channel.name()));
         } else {
             mismatch_channels.insert(offer.channel.name().to_string());
         }
@@ -462,9 +472,9 @@ pub fn resolve_channel(
     if newer.is_empty() {
         // Distinguish "newer exists but on a channel we refuse"
         // from "nothing newer anywhere".
-        let newer_elsewhere = offers.iter().any(|o| {
-            !device_channel.accepts(&o.channel) && installed.map(|i| &o.version > i).unwrap_or(true)
-        });
+        let newer_elsewhere = offers
+            .iter()
+            .any(|o| !acceptable_offer(o) && installed.map(|i| &o.version > i).unwrap_or(true));
         if newer_elsewhere {
             return Ok(ChannelResolution::ChannelMismatch {
                 offered_channels: mismatch_channels.into_iter().collect(),
@@ -548,6 +558,12 @@ pub enum UpdateAccessDecision {
         version: Version,
         wave_percent: u8,
     },
+    /// Wave percent over 100 is not a wave: defer fail-closed
+    /// instead of clamping to everyone.
+    DeferInvalidRollout {
+        version: Version,
+        wave_percent: u8,
+    },
     BlockedEntitlement {
         version: Version,
         access: AccessDecision,
@@ -582,6 +598,12 @@ impl UpdateAccessDecision {
                 version,
                 wave_percent,
             } => format!("defer v{version}: {wave_percent}% wave and no install id configured"),
+            UpdateAccessDecision::DeferInvalidRollout {
+                version,
+                wave_percent,
+            } => format!(
+                "defer v{version}: invalid rollout percent {wave_percent}; refusing to bypass staging"
+            ),
             UpdateAccessDecision::BlockedEntitlement { version, access } => {
                 format!("blocked v{version}: {}", access.label())
             }
@@ -675,11 +697,16 @@ pub fn plan_update_access(input: &UpdateAccessInput) -> Result<UpdateAccessPlan,
                         reasons.push(format!("entitlement ends at {ends}"));
                     }
                 }
-                let wave = offer.rollout_percent.min(100);
-                if offer.security_critical && wave < 100 {
+                let wave = offer.rollout_percent;
+                if offer.security_critical && wave != 100 {
                     reasons.push("security-critical update bypasses the rollout wave".into());
                 }
-                if wave >= 100 || offer.security_critical {
+                if wave > 100 && !offer.security_critical {
+                    UpdateAccessDecision::DeferInvalidRollout {
+                        version: offer.version.clone(),
+                        wave_percent: wave,
+                    }
+                } else if wave == 100 || offer.security_critical {
                     UpdateAccessDecision::Offer {
                         version: offer.version.clone(),
                         channel: offer.channel.name().to_string(),
@@ -779,7 +806,8 @@ pub fn plan_update_access_batch(inputs: &[UpdateAccessInput]) -> Result<UpdateAc
         match &plan.decision {
             UpdateAccessDecision::Offer { .. } => batch.offers += 1,
             UpdateAccessDecision::DeferRollout { .. }
-            | UpdateAccessDecision::DeferRolloutUnknownInstall { .. } => batch.deferred += 1,
+            | UpdateAccessDecision::DeferRolloutUnknownInstall { .. }
+            | UpdateAccessDecision::DeferInvalidRollout { .. } => batch.deferred += 1,
             UpdateAccessDecision::BlockedEntitlement { .. } => batch.blocked += 1,
             _ => batch.no_offer += 1,
         }
@@ -1147,6 +1175,37 @@ mod tests {
         }
         assert_eq!(audit.entries().len(), MAX_AUDIT_ENTRIES);
         assert!(audit.entries()[0].1.contains("crabby-notes"));
+    }
+
+    #[test]
+    fn chief2141_stable_prerelease_and_invalid_wave_fail_closed() {
+        // Stable device: a prerelease offer never resolves,
+        // and a lower stable release still wins over a higher
+        // prerelease. Beta device opted into prereleases.
+        let mut i = input(EntitlementState::Owned);
+        i.offers = vec![
+            ChannelOffer::new(Channel::Stable, v("2.0.0-rc1")),
+            ChannelOffer::new(Channel::Stable, v("1.5.0")),
+        ];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("1.5.0"), "{plan:?}");
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("2.0.0-rc1"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(!plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("prerelease"), "{plan:?}");
+        i.device_channel = Channel::Beta;
+        assert!(plan_update_access(&i).unwrap().decision.is_offer());
+        // Invalid wave percent defers fail-closed instead of
+        // clamping to everyone; security-critical still
+        // bypasses the wave (never entitlement).
+        let mut i = input(EntitlementState::Owned);
+        i.offers[0].rollout_percent = 200;
+        let plan = plan_update_access(&i).unwrap();
+        assert!(!plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("200"), "{plan:?}");
+        i.offers[0].security_critical = true;
+        assert!(plan_update_access(&i).unwrap().decision.is_offer());
     }
 
     #[test]
