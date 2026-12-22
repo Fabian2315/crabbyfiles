@@ -117,7 +117,14 @@
 //! parameters, or sending a UTF-8 envelope/header, to a
 //! server that did not advertise the extension is refused
 //! with [`MailError::Unsupported`] before `MAIL FROM`, never
-//! silently dropped or downgraded. All of it is mock-server
+//! silently dropped or downgraded. The remaining standard
+//! submission extensions ride the same options struct:
+//! REQUIRETLS (RFC 8689, refused on plaintext), FUTURERELEASE
+//! (RFC 4865 `HOLDFOR=`/`HOLDUNTIL=`, advertised maximum
+//! enforced), DELIVERBY (RFC 2852 `BY=`, advertised
+//! return-mode minimum enforced) and MT-PRIORITY (RFC 6710,
+//! -9..=9), each gated on its EHLO advertisement and
+//! reported on the receipt. All of it is mock-server
 //! tested.
 //!
 //! Honest limits: BDAT chunks are sent stop-and-wait (each
@@ -125,8 +132,10 @@
 //! pipelined together, so a mid-message rejection can `RSET`
 //! cleanly; BINARYMIME is never negotiated (content is
 //! CRLF-normalized text, so `BODY=BINARYMIME` would be a lie).
-//! DSN/SMTPUTF8 are protocol-layer only: no compose UI or
-//! outbox persistence for the options yet, quoted-string
+//! DSN/SMTPUTF8 and the submission extensions above are
+//! protocol-layer only: no compose UI or
+//! outbox persistence for the options yet, and no
+//! real-provider proof for any of them, quoted-string
 //! local-parts are not accepted, internationalized domain
 //! names are sent as U-labels (no IDNA/punycode conversion —
 //! the receiving server must handle them, which is exactly
@@ -4770,13 +4779,162 @@ impl DsnRet {
     }
 }
 
-/// Per-send DSN (RFC 3461) options. The default requests
-/// nothing, which keeps plain `send` byte-identical to
-/// before. Any field set requires the server to advertise
-/// `DSN`; otherwise the send is refused with
-/// [`MailError::Unsupported`] before `MAIL FROM` — delivery
-/// notifications the caller asked for are never silently
-/// dropped.
+/// RFC 4865 `FUTURERELEASE`: hold the message at the
+/// submission server before delivery. Exactly one form per
+/// send (the enum makes `HOLDFOR` + `HOLDUNTIL` together
+/// unrepresentable, as the RFC requires).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FutureRelease {
+    /// `HOLDFOR=<seconds>` from submission.
+    HoldFor(u64),
+    /// `HOLDUNTIL=<date-time>`: RFC 3339 UTC form only
+    /// (`YYYY-MM-DDTHH:MM:SSZ`), validated as a real
+    /// calendar date/time before anything is sent.
+    HoldUntil(String),
+}
+
+impl FutureRelease {
+    /// Wire form of the `MAIL FROM` parameter.
+    pub fn as_param(&self) -> String {
+        match self {
+            FutureRelease::HoldFor(seconds) => format!("HOLDFOR={seconds}"),
+            FutureRelease::HoldUntil(when) => format!("HOLDUNTIL={when}"),
+        }
+    }
+    fn validate(&self) -> MailResult<()> {
+        match self {
+            FutureRelease::HoldFor(seconds) => {
+                if *seconds == 0 || *seconds > MAX_HOLD_SECONDS {
+                    return invalid(format!(
+                        "FUTURERELEASE HOLDFOR must be 1..={MAX_HOLD_SECONDS} seconds"
+                    ));
+                }
+            }
+            FutureRelease::HoldUntil(when) => {
+                if !is_valid_hold_until(when) {
+                    return invalid(format!(
+                        "FUTURERELEASE HOLDUNTIL {when:?} is not a valid UTC date-time (YYYY-MM-DDTHH:MM:SSZ)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local cap on a requested hold: ten years. The server's
+/// advertised `FUTURERELEASE <max>` (when parseable) is the
+/// tighter, governing limit at send time.
+pub const MAX_HOLD_SECONDS: u64 = 10 * 365 * 24 * 3600;
+
+/// Strict RFC 3339 UTC date-time check for `HOLDUNTIL`:
+/// fixed width, real calendar date (leap years honoured),
+/// no offsets, no fractional seconds, no injection surface.
+pub fn is_valid_hold_until(when: &str) -> bool {
+    let b = when.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let part = &when[from..from + len];
+        if part.bytes().all(|c| c.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        num(0, 4),
+        num(5, 2),
+        num(8, 2),
+        num(11, 2),
+        num(14, 2),
+        num(17, 2),
+    ) else {
+        return false;
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    day >= 1 && day <= days
+}
+
+/// RFC 2852 `DELIVERBY` mode: what happens when the
+/// deadline passes undelivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliverByMode {
+    /// `R`: return the message to the sender.
+    Return,
+    /// `N`: notify the sender, keep trying.
+    Notify,
+}
+
+/// RFC 2852 `BY=` `MAIL FROM` parameter: deliver within
+/// `seconds` of submission (negative means the deadline is
+/// already that far in the past, per the RFC's relative
+/// form), then `mode`; `trace` adds `;T` (trace each relay
+/// that handles it past the deadline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliverBy {
+    pub seconds: i64,
+    pub mode: DeliverByMode,
+    pub trace: bool,
+}
+
+/// Local cap on `|BY=|` seconds: one year either way.
+pub const MAX_DELIVER_BY_SECONDS: i64 = 365 * 24 * 3600;
+
+impl DeliverBy {
+    /// Wire form of the `MAIL FROM` parameter value.
+    pub fn as_param(&self) -> String {
+        let mode = match self.mode {
+            DeliverByMode::Return => "R",
+            DeliverByMode::Notify => "N",
+        };
+        if self.trace {
+            format!("{};{mode};T", self.seconds)
+        } else {
+            format!("{};{mode}", self.seconds)
+        }
+    }
+    fn validate(&self) -> MailResult<()> {
+        if self.seconds.abs() > MAX_DELIVER_BY_SECONDS {
+            return invalid(format!(
+                "DELIVERBY BY seconds must be within +/-{MAX_DELIVER_BY_SECONDS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-send submission options: DSN (RFC 3461),
+/// REQUIRETLS (RFC 8689), FUTURERELEASE (RFC 4865),
+/// DELIVERBY (RFC 2852) and MT-PRIORITY (RFC 6710). The
+/// default requests nothing, which keeps plain `send`
+/// byte-identical to before. Any field set requires the
+/// server to advertise the matching extension; otherwise
+/// the send is refused with [`MailError::Unsupported`]
+/// before `MAIL FROM` — options the caller asked for are
+/// never silently dropped or downgraded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmtpSendOptions {
     /// `NOTIFY=` applied to every `RCPT TO`.
@@ -4791,6 +4949,23 @@ pub struct SmtpSendOptions {
     /// on every `RCPT TO`: `rfc822;` for ASCII recipients,
     /// `utf-8;` (RFC 6533) for UTF-8 ones.
     pub dsn_orcpt: bool,
+    /// RFC 8689 `REQUIRETLS` on `MAIL FROM`: every relay
+    /// must use TLS or the message must not be delivered.
+    /// Refused locally on a plaintext connection and when
+    /// the server does not advertise `REQUIRETLS`.
+    pub require_tls: bool,
+    /// RFC 4865 hold (`HOLDFOR=`/`HOLDUNTIL=`) on
+    /// `MAIL FROM`; refused when `FUTURERELEASE` is not
+    /// advertised or the hold exceeds the advertised max.
+    pub future_release: Option<FutureRelease>,
+    /// RFC 2852 `BY=` on `MAIL FROM`; refused when
+    /// `DELIVERBY` is not advertised, or (return mode)
+    /// below the server's advertised minimum.
+    pub deliver_by: Option<DeliverBy>,
+    /// RFC 6710 `MT-PRIORITY=` on `MAIL FROM`, -9 (lowest)
+    /// to 9 (highest), 0 normal. Envelope only; the
+    /// matching message header is the caller's raw text.
+    pub mt_priority: Option<i8>,
 }
 
 impl SmtpSendOptions {
@@ -4811,6 +4986,17 @@ impl SmtpSendOptions {
             }
             if xtext_encode(envid).len() > 100 {
                 return invalid("DSN ENVID exceeds 100 characters once xtext-encoded");
+            }
+        }
+        if let Some(hold) = &self.future_release {
+            hold.validate()?;
+        }
+        if let Some(by) = &self.deliver_by {
+            by.validate()?;
+        }
+        if let Some(priority) = self.mt_priority {
+            if !(-9..=9).contains(&priority) {
+                return invalid("MT-PRIORITY must be between -9 and 9");
             }
         }
         Ok(())
@@ -4912,6 +5098,15 @@ pub struct SmtpReceipt {
     /// The `SMTPUTF8` MAIL parameter (RFC 6531) was sent
     /// because the envelope or headers carry UTF-8.
     pub smtputf8_used: bool,
+    /// The RFC 8689 `REQUIRETLS` MAIL parameter was sent.
+    pub requiretls_requested: bool,
+    /// RFC 4865 hold parameter actually sent
+    /// (`HOLDFOR=...` / `HOLDUNTIL=...`), when requested.
+    pub future_release_param: Option<String>,
+    /// RFC 2852 `BY=` value actually sent, when requested.
+    pub deliver_by_param: Option<String>,
+    /// RFC 6710 `MT-PRIORITY=` value actually sent.
+    pub mt_priority: Option<i8>,
 }
 
 /// Parse an RFC 3463 enhanced status code (`2.0.0`, `5.7.26`)
@@ -5041,6 +5236,58 @@ impl<T: Transport> SmtpClient<T> {
     pub fn supports_smtputf8(&self) -> bool {
         self.has_ext("SMTPUTF8")
     }
+    /// RFC 8689 REQUIRETLS advertised in the last EHLO.
+    pub fn supports_requiretls(&self) -> bool {
+        self.has_ext("REQUIRETLS")
+    }
+    /// RFC 4865 FUTURERELEASE advertised in the last EHLO.
+    pub fn supports_future_release(&self) -> bool {
+        self.has_ext("FUTURERELEASE")
+    }
+    /// Advertised `FUTURERELEASE <max-seconds>` hold limit.
+    /// `None` when not advertised or the parameter is not a
+    /// plain bounded integer (hostile/garbled EHLO values
+    /// are never guessed at; the extension gate still
+    /// applies, the numeric cap just cannot be enforced
+    /// locally and the server decides).
+    pub fn future_release_max_seconds(&self) -> Option<u64> {
+        self.ext_param_u64("FUTURERELEASE")
+    }
+    /// RFC 2852 DELIVERBY advertised in the last EHLO.
+    pub fn supports_deliverby(&self) -> bool {
+        self.has_ext("DELIVERBY")
+    }
+    /// Advertised `DELIVERBY [<min-seconds>]`: the smallest
+    /// return-mode `BY=` the server accepts. `None` when
+    /// not advertised, advertised without the optional
+    /// parameter, or the parameter is not a plain bounded
+    /// integer.
+    pub fn deliverby_min_seconds(&self) -> Option<u64> {
+        self.ext_param_u64("DELIVERBY")
+    }
+    /// RFC 6710 MT-PRIORITY advertised in the last EHLO.
+    pub fn supports_mt_priority(&self) -> bool {
+        self.has_ext("MT-PRIORITY")
+    }
+    /// First parameter of an EHLO extension as a bounded
+    /// unsigned integer (at most 10 digits, so no overflow
+    /// games from a hostile server).
+    fn ext_param_u64(&self, name: &str) -> Option<u64> {
+        self.extensions.iter().find_map(|e| {
+            let mut parts = e.split_whitespace();
+            if parts.next() == Some(name) {
+                parts.next().and_then(|n| {
+                    if !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()) {
+                        n.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+    }
     /// RFC 1870 SIZE limit in bytes. `None` when SIZE is not
     /// advertised or advertised as `SIZE 0` (no fixed limit).
     pub fn max_message_size(&self) -> Option<u64> {
@@ -5160,6 +5407,10 @@ impl<T: Transport> SmtpClient<T> {
             "SIZE",
             "ENHANCEDSTATUSCODES",
             "BINARYMIME",
+            "REQUIRETLS",
+            "FUTURERELEASE",
+            "DELIVERBY",
+            "MT-PRIORITY",
         ];
         self.extensions = reply
             .lines
@@ -5638,6 +5889,56 @@ impl<T: Transport> SmtpClient<T> {
                 "message envelope or headers carry UTF-8 but the server does not advertise SMTPUTF8".into(),
             ));
         }
+        if options.require_tls {
+            if !self.supports_requiretls() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise REQUIRETLS (RFC 8689); refusing to send without the TLS-required guarantee".into(),
+                ));
+            }
+            if !self.is_encrypted() {
+                return Err(MailError::Unsupported(
+                    "REQUIRETLS requires a TLS connection to the submission server; this connection is plaintext".into(),
+                ));
+            }
+        }
+        if let Some(hold) = &options.future_release {
+            if !self.supports_future_release() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise FUTURERELEASE (RFC 4865); refusing to send without the requested hold".into(),
+                ));
+            }
+            if let (FutureRelease::HoldFor(seconds), Some(max)) =
+                (hold, self.future_release_max_seconds())
+            {
+                if *seconds > max {
+                    return Err(MailError::Unsupported(format!(
+                        "FUTURERELEASE HOLDFOR {seconds}s exceeds the server's advertised maximum of {max}s"
+                    )));
+                }
+            }
+        }
+        if let Some(by) = &options.deliver_by {
+            if !self.supports_deliverby() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise DELIVERBY (RFC 2852); refusing to send without the requested deadline".into(),
+                ));
+            }
+            if by.mode == DeliverByMode::Return {
+                if let Some(min) = self.deliverby_min_seconds() {
+                    if by.seconds < min as i64 {
+                        return Err(MailError::Unsupported(format!(
+                            "DELIVERBY BY={}s return mode is below the server's advertised minimum of {min}s",
+                            by.seconds
+                        )));
+                    }
+                }
+            }
+        }
+        if options.mt_priority.is_some() && !self.supports_mt_priority() {
+            return Err(MailError::Unsupported(
+                "server does not advertise MT-PRIORITY (RFC 6710); refusing to silently drop the requested priority".into(),
+            ));
+        }
         // CRLF-normalize once; both transports send this form.
         // DATA additionally dot-stuffs, BDAT sends it verbatim
         // under exact byte counts.
@@ -5677,6 +5978,22 @@ impl<T: Transport> SmtpClient<T> {
         }
         if smtputf8_used {
             mail_cmd.push_str(" SMTPUTF8");
+        }
+        // Submission-extension MAIL parameters; the gates
+        // above established each was advertised (and, for
+        // REQUIRETLS, that this connection is encrypted).
+        if options.require_tls {
+            mail_cmd.push_str(" REQUIRETLS");
+        }
+        if let Some(hold) = &options.future_release {
+            mail_cmd.push(' ');
+            mail_cmd.push_str(&hold.as_param());
+        }
+        if let Some(by) = &options.deliver_by {
+            mail_cmd.push_str(&format!(" BY={}", by.as_param()));
+        }
+        if let Some(priority) = options.mt_priority {
+            mail_cmd.push_str(&format!(" MT-PRIORITY={priority}"));
         }
         let rcpt_cmd = |rcpt: &str| -> String {
             let mut cmd = format!("RCPT TO:<{rcpt}>");
@@ -5760,6 +6077,10 @@ impl<T: Transport> SmtpClient<T> {
             pipelined_envelope: pipelined,
             dsn_requested: options.wants_dsn(),
             smtputf8_used,
+            requiretls_requested: options.require_tls,
+            future_release_param: options.future_release.as_ref().map(|hold| hold.as_param()),
+            deliver_by_param: options.deliver_by.as_ref().map(|by| by.as_param()),
+            mt_priority: options.mt_priority,
         })
     }
 
@@ -8920,6 +9241,10 @@ mod tests {
                 pipelined_envelope: false,
                 dsn_requested: false,
                 smtputf8_used: false,
+                requiretls_requested: false,
+                future_release_param: None,
+                deliver_by_param: None,
+                mt_priority: None,
             })
         });
         assert_eq!(report.sent_ids, vec!["q1"]);
@@ -12236,6 +12561,7 @@ mod tests {
             dsn_ret: Some(DsnRet::Headers),
             dsn_envid: Some("order 42+ü".into()),
             dsn_orcpt: true,
+            ..Default::default()
         };
         let receipt = client
             .send_with_options(
@@ -12451,6 +12777,380 @@ mod tests {
             &rcpts,
             "Subject: hi\r\n\r\nbody\r\n"
         ));
+    }
+
+    // ---------------- SMTP submission extensions ----------------
+
+    /// Minimal SMTP mock advertising caller-chosen EHLO
+    /// extension lines (after the greeting line), accepting
+    /// every envelope. Sequential replies work with the
+    /// pipelined client too (TCP buffers the group).
+    fn smtp_submit_ext_handler(
+        extensions: &'static str,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    send(
+                        w,
+                        &format!("250-mock.example.com greets you\r\n{extensions}"),
+                    );
+                } else if upper.starts_with("MAIL FROM")
+                    || upper.starts_with("RCPT TO")
+                    || upper == "RSET"
+                {
+                    send(w, "250 2.0.0 ok\r\n");
+                } else if upper == "DATA" {
+                    send(w, "354 end with <CR><LF>.<CR><LF>\r\n");
+                    loop {
+                        let data_line = recv(r, t);
+                        if data_line == "." {
+                            break;
+                        }
+                    }
+                    send(w, "250 2.0.0 queued as EXT1\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 2.0.0 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        }
+    }
+
+    const SUBMIT_EXT_EHLO: &str = "250-PIPELINING\r\n250-REQUIRETLS\r\n\
+        250-FUTURERELEASE 86400\r\n250-DELIVERBY 60\r\n250 MT-PRIORITY\r\n";
+
+    #[test]
+    fn smtp_submit_extensions_params_and_receipt() {
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(SUBMIT_EXT_EHLO));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_requiretls());
+        assert!(client.supports_future_release());
+        assert_eq!(client.future_release_max_seconds(), Some(86_400));
+        assert!(client.supports_deliverby());
+        assert_eq!(client.deliverby_min_seconds(), Some(60));
+        assert!(client.supports_mt_priority());
+        let options = SmtpSendOptions {
+            require_tls: true,
+            future_release: Some(FutureRelease::HoldFor(3600)),
+            deliver_by: Some(DeliverBy {
+                seconds: 7200,
+                mode: DeliverByMode::Return,
+                trace: true,
+            }),
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert!(receipt.requiretls_requested);
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDFOR=3600")
+        );
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("7200;R;T"));
+        assert_eq!(receipt.mt_priority, Some(5));
+        // Second send: HOLDUNTIL form, notify mode with a
+        // negative (already-past) deadline, lowest priority.
+        let options = SmtpSendOptions {
+            future_release: Some(FutureRelease::HoldUntil("2028-02-29T15:04:05Z".into())),
+            deliver_by: Some(DeliverBy {
+                seconds: -30,
+                mode: DeliverByMode::Notify,
+                trace: false,
+            }),
+            mt_priority: Some(-9),
+            ..Default::default()
+        };
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert!(!receipt.requiretls_requested);
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDUNTIL=2028-02-29T15:04:05Z")
+        );
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("-30;N"));
+        assert_eq!(receipt.mt_priority, Some(-9));
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        let mail_lines: Vec<&str> = sent
+            .lines()
+            .filter(|l| l.starts_with("MAIL FROM"))
+            .collect();
+        assert_eq!(mail_lines.len(), 2, "{sent}");
+        for param in ["REQUIRETLS", "HOLDFOR=3600", "BY=7200;R;T", "MT-PRIORITY=5"] {
+            assert!(
+                mail_lines[0].contains(param),
+                "{} missing {param}",
+                mail_lines[0]
+            );
+        }
+        for param in [
+            "HOLDUNTIL=2028-02-29T15:04:05Z",
+            "BY=-30;N",
+            "MT-PRIORITY=-9",
+        ] {
+            assert!(
+                mail_lines[1].contains(param),
+                "{} missing {param}",
+                mail_lines[1]
+            );
+        }
+        assert!(!mail_lines[1].contains("REQUIRETLS"), "{}", mail_lines[1]);
+    }
+
+    #[test]
+    fn smtp_submit_extensions_refused_before_mail() {
+        // No extensions advertised: every option refused by
+        // name before MAIL FROM, session stays in sync.
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler("250 PIPELINING\r\n"));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(!client.supports_requiretls());
+        assert_eq!(client.future_release_max_seconds(), None);
+        assert_eq!(client.deliverby_min_seconds(), None);
+        let cases: Vec<(SmtpSendOptions, &str)> = vec![
+            (
+                SmtpSendOptions {
+                    require_tls: true,
+                    ..Default::default()
+                },
+                "REQUIRETLS",
+            ),
+            (
+                SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(60)),
+                    ..Default::default()
+                },
+                "FUTURERELEASE",
+            ),
+            (
+                SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 3600,
+                        mode: DeliverByMode::Notify,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+                "DELIVERBY",
+            ),
+            (
+                SmtpSendOptions {
+                    mt_priority: Some(1),
+                    ..Default::default()
+                },
+                "MT-PRIORITY",
+            ),
+        ];
+        for (options, name) in &cases {
+            let err = client
+                .send_with_options(
+                    "demo@crabby.local",
+                    &["maya@example.com".into()],
+                    "Subject: hi\r\n\r\nbody\r\n",
+                    options,
+                )
+                .unwrap_err();
+            assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+        // Plain send still succeeds after the refusals.
+        client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("MAIL FROM").count(), 1, "{sent}");
+
+        // Advertised but over the limits / plaintext:
+        // HOLDFOR past the advertised max, return-mode BY
+        // below the advertised minimum, and REQUIRETLS on a
+        // plaintext connection all refuse before MAIL FROM.
+        // Notify-mode BY below the minimum is allowed (the
+        // minimum governs return mode).
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(SUBMIT_EXT_EHLO));
+        let mut client = SmtpClient::new(connect_mock(port, false), "crabby.local").unwrap();
+        for (options, needle) in [
+            (
+                SmtpSendOptions {
+                    require_tls: true,
+                    ..Default::default()
+                },
+                "plaintext",
+            ),
+            (
+                SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(86_401)),
+                    ..Default::default()
+                },
+                "86400",
+            ),
+            (
+                SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 59,
+                        mode: DeliverByMode::Return,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+                "60",
+            ),
+        ] {
+            let err = client
+                .send_with_options(
+                    "demo@crabby.local",
+                    &["maya@example.com".into()],
+                    "Subject: hi\r\n\r\nbody\r\n",
+                    &options,
+                )
+                .unwrap_err();
+            assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 59,
+                        mode: DeliverByMode::Notify,
+                        trace: false,
+                    }),
+                    future_release: Some(FutureRelease::HoldFor(86_400)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("59;N"));
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("MAIL FROM").count(), 1, "{sent}");
+        assert!(sent.contains("HOLDFOR=86400"), "{sent}");
+    }
+
+    #[test]
+    fn smtp_submit_extension_validation_and_hostile_ehlo() {
+        // Intrinsic validation, before any server contact.
+        for options in [
+            SmtpSendOptions {
+                future_release: Some(FutureRelease::HoldFor(0)),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                future_release: Some(FutureRelease::HoldFor(MAX_HOLD_SECONDS + 1)),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                deliver_by: Some(DeliverBy {
+                    seconds: MAX_DELIVER_BY_SECONDS + 1,
+                    mode: DeliverByMode::Return,
+                    trace: false,
+                }),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                mt_priority: Some(10),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                mt_priority: Some(-10),
+                ..Default::default()
+            },
+        ] {
+            assert!(options.validate().is_err(), "{options:?}");
+        }
+        // HOLDUNTIL: real dates only, UTC Z form only.
+        for ok in ["2028-02-29T00:00:00Z", "2026-12-22T23:59:60Z"] {
+            assert!(is_valid_hold_until(ok), "{ok}");
+        }
+        for bad in [
+            "2027-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-22T24:00:00Z",
+            "2026-12-22 10:00:00Z",
+            "2026-12-22T10:00:00+01:00",
+            "2026-12-22T10:00:00z",
+            "2026-12-22T10:00:00Z\r\nRCPT TO:<x@y.example.com>",
+            "",
+        ] {
+            assert!(!is_valid_hold_until(bad), "{bad:?}");
+        }
+        assert_eq!(FutureRelease::HoldFor(60).as_param(), "HOLDFOR=60");
+        assert_eq!(
+            DeliverBy {
+                seconds: 0,
+                mode: DeliverByMode::Return,
+                trace: false,
+            }
+            .as_param(),
+            "0;R"
+        );
+
+        // Hostile/garbled EHLO parameters: extension still
+        // counts as advertised, numeric limit is unknown
+        // (never guessed), send proceeds and server decides.
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(
+            "250-FUTURERELEASE 99999999999999999999\r\n250-DELIVERBY soon\r\n250 MT-PRIORITY\r\n",
+        ));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_future_release());
+        assert_eq!(client.future_release_max_seconds(), None);
+        assert!(client.supports_deliverby());
+        assert_eq!(client.deliverby_min_seconds(), None);
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(999_999)),
+                    deliver_by: Some(DeliverBy {
+                        seconds: 5,
+                        mode: DeliverByMode::Return,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDFOR=999999")
+        );
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("BY=5;R"), "{sent}");
     }
 
     #[test]

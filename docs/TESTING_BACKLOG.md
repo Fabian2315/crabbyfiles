@@ -456,6 +456,17 @@ app, the testing still owed before the app can be called done.
 
 ### Mail (chief)
 
+- [ ] Mail SMTP submission extensions owed proof
+      (2026-12-22, chief lane 3): offline mock-server tests
+      cover REQUIRETLS (RFC 8689, incl. plaintext refusal),
+      FUTURERELEASE (RFC 4865 HOLDFOR/HOLDUNTIL, advertised
+      max), DELIVERBY (RFC 2852 BY modes/trace, advertised
+      return-mode minimum) and MT-PRIORITY (RFC 6710) gates
+      before MAIL FROM plus receipt reporting. Still owed
+      real-provider proof (advertisement variants, refusal
+      codes, REQUIRETLS across a real relay chain) and
+      compose UI/outbox persistence for the options.
+
 - [x] Standard end gate for the completed app — 2026-12-17
       whole-app run: `cargo fmt -p crabby-mail -- --check`
       clean; `cargo test -p crabby-mail` 152 lib + 4 bin

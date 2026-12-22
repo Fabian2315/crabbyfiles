@@ -626,3 +626,27 @@ outbox; POP3 has no server folders, so sent mail stays in
 local Sent and nothing is APPENDed. Honest limits:
 mock-stream tested offline; real-server proof and
 setup-dialog screenshots (Light/Dark/Glass) still owed.
+the default). Autodiscovery wording now says POP3 account
+setup is not wired yet instead of claiming no client
+exists. Honest limits: protocol + sync-executor layer,
+mock-stream tested offline; POP3 account kind in the store,
+account-setup GUI wiring, seen-uidl persistence, and
+real-server proof are still owed.
+## SMTP submission extensions (2026-12-22)
+`SmtpSendOptions` in `src/protocol.rs` now also carries the
+remaining standard `MAIL FROM` submission extensions:
+REQUIRETLS (RFC 8689; refused locally on a plaintext
+connection and when not advertised, never silently dropped),
+FUTURERELEASE (RFC 4865 `HOLDFOR=`/`HOLDUNTIL=` with strict
+UTC date-time validation and the advertised maximum enforced),
+DELIVERBY (RFC 2852 `BY=<seconds>;<R|N>[;T]`, advertised
+return-mode minimum enforced, notify mode exempt), and
+MT-PRIORITY (RFC 6710, -9..=9, envelope only). EHLO parsing
+reads the advertised limits (`FUTURERELEASE <max>`,
+`DELIVERBY [<min>]`); garbled/hostile limit values read as
+unknown rather than guessed. Every option is gated on its
+EHLO advertisement before `MAIL FROM` and reported on
+`SmtpReceipt`. Honest limits: protocol-layer only (no compose
+UI or outbox persistence for these options, same as DSN), the
+REQUIRETLS delivery guarantee belongs to the relay chain, and
+no real-provider proof yet.

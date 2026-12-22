@@ -194,3 +194,15 @@ parts and untagged `[::1]` refused by design; ASCII only in
 this parser (SMTPUTF8 envelope path separate in
 `src/protocol.rs`); account autodiscovery refuses literal
 domains rather than looking them up.
+
+SMTP submission-extension notes (2026-12-22): REQUIRETLS
+(RFC 8689), FUTURERELEASE (RFC 4865), DELIVERBY (RFC 2852)
+and MT-PRIORITY (RFC 6710) are implemented at the protocol
+layer in `src/protocol.rs` (`SmtpSendOptions`, EHLO limit
+parsing, pre-`MAIL FROM` gates, receipt reporting,
+mock-server tests). Still owed/honest: compose UI and outbox
+persistence for these options (same as DSN), real-provider
+proof (advertisement variants, server refusal codes for
+over-limit holds/deadlines, REQUIRETLS behaviour across a
+real relay chain), and the MT-PRIORITY message header is not
+added for the caller (envelope parameter only).

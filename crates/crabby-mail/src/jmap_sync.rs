@@ -2448,6 +2448,10 @@ pub fn submit_jmap_queued(
                 pipelined_envelope: false,
                 dsn_requested: false,
                 smtputf8_used: false,
+                requiretls_requested: false,
+                future_release_param: None,
+                deliver_by_param: None,
+                mt_priority: None,
             });
         }
         let mut submission_args = plan_submission(
@@ -2493,6 +2497,10 @@ pub fn submit_jmap_queued(
                 pipelined_envelope: false,
                 dsn_requested: false,
                 smtputf8_used: false,
+                requiretls_requested: false,
+                future_release_param: None,
+                deliver_by_param: None,
+                mt_priority: None,
             })
         } else {
             let kind = submission_set

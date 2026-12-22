@@ -591,6 +591,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   ToolTip pixmap not rendered, straight-alpha assumed,
   XEmbed out of scope, no live-bus/real-app proof yet (VM
   tests + demo renders).
+### Mail: SMTP submission extensions (2026-12-22)
+- **REQUIRETLS, FUTURERELEASE, DELIVERBY and MT-PRIORITY**
+  (AI-assisted, Roshan-directed; chief lane 3).
+  `SmtpSendOptions` gains RFC 8689 `REQUIRETLS` (refused on
+  plaintext and when unadvertised), RFC 4865
+  `HOLDFOR=`/`HOLDUNTIL=` (strict UTC validation, advertised
+  maximum enforced), RFC 2852 `BY=` (return/notify/trace,
+  advertised return-mode minimum enforced) and RFC 6710
+  `MT-PRIORITY=` (-9..=9). EHLO limit parameters are parsed
+  boundedly (garbled values read as unknown, never guessed),
+  every option is gated before `MAIL FROM` and reported on
+  `SmtpReceipt`, mock-server tested. Honest limits:
+  protocol-layer only (no compose UI/outbox persistence, as
+  with DSN), no real-provider proof yet.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
