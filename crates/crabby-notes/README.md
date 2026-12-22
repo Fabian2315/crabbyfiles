@@ -86,9 +86,22 @@ not an image or emoji.
   snooze 1 day, mark done/not done, clear, and every pending
   reminder click-to-open. Due times are labelled UTC (the app
   has no timezone database; presets are relative to now).
-  Reminders are in-app only — there is no background daemon,
-  so nothing alerts while Notes is closed; overdue reminders
-  wait in the view/badge on next launch. Done reminders stay
+  While Notes is closed, the headless reminder daemon
+  delivers due reminders into the shared Crabby Notifications
+  store: `crabby-notes --store PATH --reminders-daemon`
+  (polls, single instance per store) or `--reminders-once`
+  for cron/systemd timers (`--dry-run` reports only). Each
+  occurrence fires once via a strict `<store>.reminder-ledger`
+  sidecar (delivery failure retries next tick; a notification
+  suppressed by per-app permission/DND/digest rules is
+  recorded, not retried); occurrences overdue past
+  `--catch-up-days` (default 7) are recorded skipped-stale
+  instead of delivered; title-only by default
+  (`--include-excerpt` / `--generic-title` adjust). The
+  daemon never edits the notes store or marks reminders done,
+  and nothing installs/supervises it — without it running,
+  overdue reminders wait in the view/badge on next launch.
+  Done reminders stay
   on the note (visible, reopenable) but leave the view;
   duplicating a note does not copy its reminder.
 - History / Links / Library chips (Ctrl+H/L/E) open inspector
@@ -323,8 +336,12 @@ a network service or MCP endpoint.
 
 ## Not yet (honest stubs)
 
-- Reminders do not fire while the app is closed (no daemon /
-  OS notification integration). Custom instants: since Chunk
+- Reminders fire while the app is closed only while the
+  headless daemon (or a scheduled `--reminders-once`) runs;
+  delivery is into the Crabby Notifications center, not an
+  OS-native toast, and no systemd unit / LaunchAgent / Windows
+  service is installed or supervised yet. Custom instants:
+  since Chunk
   3 (2026-12-18) the Remind panel accepts a typed
   `YYYY-MM-DD HH:MM` UTC time (strict real-calendar parsing)
   beside the presets + snooze; arbitrary instants also via

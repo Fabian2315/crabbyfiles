@@ -33,6 +33,7 @@ pub mod markdown;
 pub mod model;
 pub mod persist;
 pub mod prefs;
+pub mod reminder_daemon;
 pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
@@ -85,6 +86,15 @@ pub use png::encode_png_argb;
 pub use prefs::{
     load_prefs, prefs_path_for, save_prefs, NotesPrefs, PanelPref, ThemePref, WindowSize,
     MAX_LIST_SCROLL, MAX_PREFS_BYTES, MAX_WINDOW_DIMENSION, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
+pub use reminder_daemon::{
+    default_notify_store, ledger_path_for as reminder_ledger_path, load_ledger,
+    lock_path_for as reminder_lock_path, notification_text, overdue_label, plan_tick,
+    run_daemon as run_reminder_daemon, run_tick as run_reminder_tick, save_ledger, DaemonLock,
+    DeliveryKind, DueReminder, FireRecord, LedgerEntry, LedgerOutcome, NotificationsStoreSink,
+    ReminderDaemonConfig, ReminderLedger, ReminderSink, TickPlan, TickReport,
+    DEFAULT_CATCH_UP_SECS, DEFAULT_MAX_PER_TICK, MAX_CATCH_UP_SECS, MAX_INTERVAL_SECS,
+    MAX_LEDGER_BYTES, MAX_LEDGER_ENTRIES, MAX_PER_TICK, MIN_INTERVAL_SECS,
 };
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,
