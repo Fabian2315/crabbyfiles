@@ -22,6 +22,9 @@ use std::collections::HashSet;
 pub const MAX_HANDOFF_ENTRIES: usize = 1_000;
 /// Frames per plan.
 pub const MAX_HANDOFF_FRAMES: usize = 4_096;
+/// Byte budget for entry text charged before the
+/// sensitivity scan when planning over the whole history.
+pub const MAX_HANDOFF_SCAN_BYTES: usize = 4 << 20;
 /// Received-index list length accepted for resume.
 pub const MAX_RECEIVED_INDICES: usize = 8_192;
 /// Largest single frame payload any channel allows.
@@ -145,10 +148,13 @@ pub struct HandoffPlan {
     pub estimated_seconds: f64,
     /// Offer expiry (unix); frames after this are stale.
     pub expires_unix: i64,
-    /// Manifest checksum over the channel, expiry, and
-    /// entry ids/sizes/frame counts/checksums: extending
-    /// the expiry or swapping the channel after planning
-    /// breaks it.
+    /// Manifest checksum over the channel, expiry, entry
+    /// ids/sizes/frame counts/checksums, the skipped list,
+    /// wire bytes, estimate, and truncation flag:
+    /// extending the expiry, swapping the channel, or
+    /// fabricating a skipped entry after planning breaks
+    /// it. (Sensitive entries are never in `skipped`, so
+    /// binding it cannot reveal one.)
     pub manifest_checksum: u64,
     pub truncated: bool,
 }
@@ -188,6 +194,18 @@ fn manifest_checksum(plan: &HandoffPlan) -> u64 {
         material.extend_from_slice(&entry.checksum.to_le_bytes());
         material.push(u8::from(entry.pinned));
     }
+    // The rest of the manifest is bound too: a forged
+    // skipped list could claim a secret was considered
+    // and skipped, and understated wire/estimate figures
+    // mislead the sending UI.
+    material.extend_from_slice(&(plan.skipped.len() as u64).to_le_bytes());
+    for (id, reason) in &plan.skipped {
+        material.extend_from_slice(&id.to_le_bytes());
+        material.extend_from_slice(reason.label().as_bytes());
+    }
+    material.extend_from_slice(&plan.wire_bytes.to_le_bytes());
+    material.extend_from_slice(&plan.estimated_seconds.to_bits().to_le_bytes());
+    material.push(u8::from(plan.truncated));
     fnv1a64(&material)
 }
 
@@ -215,12 +233,31 @@ pub fn plan_handoff(
     }
     let ttl = ttl_secs.clamp(0, 7 * 24 * 3600);
     let mut candidates: Vec<&Entry> = Vec::new();
+    let mut scan_truncated = false;
     if ids.is_empty() {
-        let mut all: Vec<&Entry> = history
-            .entries
-            .iter()
-            .filter(|e| !e.is_sensitive())
-            .collect();
+        // Charge entry text before the sensitivity scan
+        // (flag-set sensitive entries are O(1)): a forged
+        // history must not make planning scan unbounded
+        // text or collect unbounded candidates. Stopping
+        // early is reported as truncation.
+        let mut charged = 0usize;
+        let mut all: Vec<&Entry> = Vec::new();
+        for entry in &history.entries {
+            if entry.sensitive {
+                continue;
+            }
+            if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+                || charged.saturating_add(entry.text.len()) > MAX_HANDOFF_SCAN_BYTES
+                || all.len() >= MAX_HANDOFF_ENTRIES * 5
+            {
+                scan_truncated = true;
+                break;
+            }
+            charged = charged.saturating_add(entry.text.len());
+            if !entry.is_sensitive() {
+                all.push(entry);
+            }
+        }
         // Pinned first (stable), then newest first as stored.
         all.sort_by_key(|e| !e.pinned);
         candidates = all;
@@ -249,7 +286,7 @@ pub fn plan_handoff(
         estimated_seconds: 0.0,
         expires_unix: now_unix.saturating_add(ttl),
         manifest_checksum: 0,
-        truncated: false,
+        truncated: scan_truncated,
     };
     let budget = channel.total_budget_bytes();
     for (index, entry) in candidates.iter().enumerate() {
@@ -340,6 +377,27 @@ fn validate_plan(plan: &HandoffPlan) -> Result<(), String> {
     if bytes > plan.channel.total_budget_bytes() {
         return Err("plan payload exceeds the channel budget".into());
     }
+    if plan.skipped.len() > MAX_HANDOFF_ENTRIES {
+        return Err("plan skipped list exceeds the entry limit".into());
+    }
+    let mut skipped_seen: HashSet<u64> = HashSet::new();
+    for (id, _) in &plan.skipped {
+        if seen.contains(id) || !skipped_seen.insert(*id) {
+            return Err(format!("plan lists entry {id} as both planned and skipped"));
+        }
+    }
+    // Derived figures must be the ones planning computes,
+    // not caller-supplied understatements.
+    let wire = plan
+        .total_payload_bytes
+        .saturating_add((plan.total_frames as u64).saturating_mul(FRAME_OVERHEAD_BYTES as u64));
+    if plan.wire_bytes != wire {
+        return Err("plan wire bytes do not match its entries".into());
+    }
+    let estimated = plan.total_frames as f64 / plan.channel.frames_per_second();
+    if plan.estimated_seconds.to_bits() != estimated.to_bits() {
+        return Err("plan time estimate does not match its entries".into());
+    }
     if plan.manifest_checksum != manifest_checksum(plan) {
         return Err("plan manifest checksum mismatch".into());
     }
@@ -347,7 +405,7 @@ fn validate_plan(plan: &HandoffPlan) -> Result<(), String> {
 }
 
 /// One frame of an entry's payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HandoffFrame {
     /// Global frame index across the whole plan.
     pub index: usize,
@@ -358,6 +416,22 @@ pub struct HandoffFrame {
     pub payload: Vec<u8>,
     /// CRC-32 of the payload (corruption check only).
     pub crc: u32,
+}
+
+/// Hand-written `Debug`: the payload is clipboard content
+/// (a byte list is the same secret in another spelling)
+/// and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for HandoffFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandoffFrame")
+            .field("index", &self.index)
+            .field("entry_id", &self.entry_id)
+            .field("part", &self.part)
+            .field("parts", &self.parts)
+            .field("payload_bytes", &self.payload.len())
+            .field("crc", &self.crc)
+            .finish()
+    }
 }
 
 /// Materialise the frames for a plan. Re-checks every

@@ -21,6 +21,10 @@
 //! flagged, file/folder conflicts and Windows/macOS-equivalent
 //! siblings are flagged in the kind column, and unsafe names
 //! (including control-character names) stay hidden and counted.
+//! Ctrl+F searches the whole archive over that tree (ranked,
+//! multi-term, capped with the true total shown); results show
+//! full in-archive paths, open/navigate/extract like listing
+//! rows, and Esc returns to the folder underneath.
 //!
 //! Honest limits: the whole archive is read into memory (the core
 //! archive API is slice-based). Opening an archive (read +
@@ -570,7 +574,10 @@ impl CompressFormat {
 
 /// Extract the selected rows (files and/or folder subtrees, given by
 /// normalized full path) from virtual directory `dir` into `dest`,
-/// preserving names below `dir`. Returns the extraction report
+/// preserving names below `dir`. Selected paths may sit below
+/// `dir` at any depth (archive search results do): an entry is
+/// chosen when it is a selected path or under one, never merely
+/// for sharing a selected sibling's prefix. Returns the extraction report
 /// (files written plus modification-time accounting); symlink and
 /// unsafe entries are skipped. Existing files are overwritten.
 ///
@@ -623,8 +630,13 @@ pub(crate) fn extract_selected_progress(
         let Some(rest) = norm.strip_prefix(&prefix) else {
             continue;
         };
-        let top = rest.split('/').next().unwrap_or("");
-        if !selected.contains(&format!("{prefix}{top}")) {
+        let chosen_row = selected.iter().any(|sel| {
+            norm == *sel
+                || norm
+                    .strip_prefix(sel.as_str())
+                    .is_some_and(|tail| tail.starts_with('/'))
+        });
+        if !chosen_row {
             continue;
         }
         if is_symlink_mode(entry.mode) {
@@ -784,8 +796,13 @@ pub(crate) struct ArchiveSession {
     /// reads need the password again even when the entry data
     /// is plain, because it is never retained.
     pub header_encrypted: bool,
-    /// Current virtual directory, `""` at the root.
+    /// Current virtual directory, `""` at the root. Search
+    /// results replace `rows` without moving `dir`, so clearing
+    /// the search returns to exactly this folder.
     pub dir: String,
+    /// Active whole-archive search, when `rows` are results
+    /// instead of `dir`'s children.
+    pub search: Option<ArchiveSearch>,
     pub rows: Vec<ArchiveRow>,
     /// Selected rows by normalized full path.
     pub selected: HashSet<String>,
@@ -816,18 +833,83 @@ fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry
         .collect()
 }
 
+/// Whole-archive search state for one session. `query` is
+/// what the user typed (terms are ANDed by core); `editing`
+/// means typed text goes to the query instead of the listing;
+/// `total` counts every match even past the shown cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveSearch {
+    pub query: String,
+    pub editing: bool,
+    pub total: usize,
+}
+
+/// Most search results materialized as rows; the true total
+/// is always reported alongside, never hidden by the cap.
+pub(crate) const ARCHIVE_SEARCH_LIMIT: usize = 500;
+
 impl ArchiveSession {
     fn refresh_rows(&mut self) {
-        self.rows = self
-            .tree
-            .children(&self.dir)
-            .into_iter()
-            .map(map_browse_row)
-            .collect();
+        self.rows = match &self.search {
+            Some(search) if !search.query.trim().is_empty() => {
+                let report = self.tree.search_report(&search.query, ARCHIVE_SEARCH_LIMIT);
+                let total = report.total;
+                let rows: Vec<ArchiveRow> = report
+                    .hits
+                    .into_iter()
+                    .map(|hit| map_browse_row(hit.row))
+                    .collect();
+                if let Some(search) = &mut self.search {
+                    search.total = total;
+                }
+                rows
+            }
+            _ => self
+                .tree
+                .children(&self.dir)
+                .into_iter()
+                .map(map_browse_row)
+                .collect(),
+        };
         let live: HashSet<&str> = self.rows.iter().map(|r| r.full.as_str()).collect();
         self.selected.retain(|s| live.contains(s.as_str()));
         self.anchor = None;
         self.scroll = 0.0;
+    }
+    /// Status line for the active search: shown/total, the cap
+    /// named when truncated, skipped unsafe entries still
+    /// counted (they are never search hits).
+    fn search_status(&self) -> String {
+        let Some(search) = &self.search else {
+            return String::new();
+        };
+        let mut status = if search.query.trim().is_empty() {
+            crate::i18n::t("archive.search_hint")
+        } else if search.total > self.rows.len() {
+            crate::i18n::tf(
+                "archive.search_truncated",
+                &[
+                    ("shown", &crate::i18n::fmt_int(self.rows.len() as i64)),
+                    ("total", &crate::i18n::fmt_int(search.total as i64)),
+                    ("query", &search.query),
+                ],
+            )
+        } else {
+            crate::i18n::tf(
+                "archive.search_results",
+                &[
+                    ("count", &crate::i18n::fmt_int(search.total as i64)),
+                    ("query", &search.query),
+                ],
+            )
+        };
+        if self.skipped > 0 {
+            status.push_str(&crate::i18n::tf(
+                "archive.unsafe_hidden",
+                &[("count", &crate::i18n::fmt_int(self.skipped as i64))],
+            ));
+        }
+        status
     }
     fn parent_dir(&self) -> Option<String> {
         if self.dir.is_empty() {
@@ -1490,7 +1572,7 @@ impl App {
         true
     }
 
-    fn open_archive_session(
+    pub(crate) fn open_archive_session(
         &mut self,
         path: PathBuf,
         display: String,
@@ -1514,6 +1596,7 @@ impl App {
             skipped,
             header_encrypted,
             dir: String::new(),
+            search: None,
             rows: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
@@ -1864,6 +1947,97 @@ impl App {
         );
     }
 
+    /// Start (or resume editing) whole-archive search. The
+    /// folder underneath (`dir`) does not move; clearing the
+    /// search returns to it with its selection restored by
+    /// refresh.
+    pub(crate) fn archive_search_start(&mut self) {
+        if let Some(s) = &mut self.archive.session {
+            match &mut s.search {
+                Some(search) => search.editing = true,
+                None => {
+                    s.search = Some(ArchiveSearch {
+                        query: String::new(),
+                        editing: true,
+                        total: 0,
+                    });
+                }
+            }
+            s.status = s.search_status();
+        }
+    }
+
+    /// Leave search mode, back to the folder underneath.
+    pub(crate) fn archive_search_clear(&mut self) {
+        if let Some(s) = &mut self.archive.session {
+            if s.search.take().is_some() {
+                s.refresh_rows();
+                s.status = if s.skipped > 0 {
+                    crate::i18n::tf(
+                        "archive.unsafe_hidden",
+                        &[("count", &crate::i18n::fmt_int(s.skipped as i64))],
+                    )
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
+
+    /// Typed text while the search query is being edited.
+    /// Returns true when consumed. Control characters never
+    /// enter the query; length is bounded so a paste cannot
+    /// make every keystroke re-rank an unbounded query.
+    pub(crate) fn archive_search_text(&mut self, text: &str) -> bool {
+        let Some(s) = &mut self.archive.session else {
+            return false;
+        };
+        let Some(search) = &mut s.search else {
+            return false;
+        };
+        if !search.editing {
+            return false;
+        }
+        let mut changed = false;
+        for c in text.chars() {
+            if !c.is_control() && search.query.chars().count() < 256 {
+                search.query.push(c);
+                changed = true;
+            }
+        }
+        if changed {
+            s.refresh_rows();
+            s.status = s.search_status();
+        }
+        true
+    }
+
+    /// Navigate to the folder containing row `idx` and select
+    /// the row there (the search-result "where is this" path;
+    /// also works from a plain listing).
+    pub(crate) fn archive_go_parent(&mut self, idx: usize) {
+        let Some(row) = self
+            .archive
+            .session
+            .as_ref()
+            .and_then(|s| s.rows.get(idx).cloned())
+        else {
+            return;
+        };
+        if let Some(s) = &mut self.archive.session {
+            s.search = None;
+            s.dir = row
+                .full
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+            s.refresh_rows();
+            s.selected = HashSet::from([row.full.clone()]);
+            s.anchor = s.rows.iter().position(|r| r.full == row.full);
+            s.status = String::new();
+        }
+    }
+
     pub(crate) fn archive_open_row(&mut self, idx: usize) {
         let Some(session) = &self.archive.session else {
             return;
@@ -1873,6 +2047,7 @@ impl App {
         };
         if row.is_dir {
             if let Some(s) = &mut self.archive.session {
+                s.search = None;
                 s.dir = row.full.clone();
                 s.selected.clear();
                 s.refresh_rows();
@@ -1958,6 +2133,15 @@ impl App {
     }
 
     fn archive_up(&mut self) {
+        if self
+            .archive
+            .session
+            .as_ref()
+            .is_some_and(|s| s.search.is_some())
+        {
+            self.archive_search_clear();
+            return;
+        }
         let parent = self.archive.session.as_ref().and_then(|s| s.parent_dir());
         match parent {
             Some(parent) => {
@@ -2063,7 +2247,16 @@ impl App {
                         dest: dest.clone(),
                         data: session.data.clone(),
                         entries: session.entries.clone(),
-                        dir: session.dir.clone(),
+                        // Search results span folders: extract
+                        // from the archive root so each result
+                        // keeps its full in-archive path instead
+                        // of being flattened or dropped for not
+                        // living under the folder underneath.
+                        dir: if session.search.is_some() {
+                            String::new()
+                        } else {
+                            session.dir.clone()
+                        },
                         selected: session.selected.clone(),
                         rar_set: session.rar_set.clone(),
                     },
@@ -2450,6 +2643,59 @@ impl App {
         if self.archive.session.is_none() || self.focus != Focus::None {
             return None;
         }
+        // While the search query is being edited, editing keys
+        // belong to the query; navigation/open/extract below
+        // still work on the live results.
+        let editing = self
+            .archive
+            .session
+            .as_ref()
+            .and_then(|s| s.search.as_ref())
+            .is_some_and(|search| search.editing);
+        if editing {
+            match key {
+                Key::Backspace => {
+                    if let Some(s) = &mut self.archive.session {
+                        if let Some(search) = &mut s.search {
+                            search.query.pop();
+                        }
+                        s.refresh_rows();
+                        s.status = s.search_status();
+                    }
+                    return Some(false);
+                }
+                Key::Delete => {
+                    if let Some(s) = &mut self.archive.session {
+                        if let Some(search) = &mut s.search {
+                            search.query.clear();
+                        }
+                        s.refresh_rows();
+                        s.status = s.search_status();
+                    }
+                    return Some(false);
+                }
+                Key::Enter => {
+                    // Stop editing and land on the first result;
+                    // a second Enter opens it.
+                    if let Some(s) = &mut self.archive.session {
+                        if let Some(search) = &mut s.search {
+                            search.editing = false;
+                        }
+                        if let Some(first) = s.rows.first() {
+                            s.selected = HashSet::from([first.full.clone()]);
+                            s.anchor = Some(0);
+                        }
+                        s.status = s.search_status();
+                    }
+                    return Some(false);
+                }
+                Key::Escape => {
+                    self.archive_search_clear();
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Up | Key::Down => {
                 if let Some(s) = &mut self.archive.session {
@@ -2484,7 +2730,18 @@ impl App {
                 Some(false)
             }
             Key::Escape => {
-                self.archive_close();
+                // Esc leaves search results first; only a plain
+                // listing Esc closes the archive.
+                if self
+                    .archive
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.search.is_some())
+                {
+                    self.archive_search_clear();
+                } else {
+                    self.archive_close();
+                }
                 Some(false)
             }
             Key::F(5) => {
@@ -2518,6 +2775,10 @@ impl App {
             }
             Key::Char('e' | 'E') if mods.primary() => {
                 self.archive_extract(mods.shift, false);
+                Some(false)
+            }
+            Key::Char('f' | 'F') if mods.primary() => {
+                self.archive_search_start();
                 Some(false)
             }
             _ => None,
@@ -2664,8 +2925,18 @@ impl App {
             .map(|s| archive_stem(&s.display))
             .unwrap_or_default();
         let mut entries = Vec::new();
+        let searching = self
+            .archive
+            .session
+            .as_ref()
+            .is_some_and(|s| s.search.is_some());
         if on_row {
             entries.push(item("arc-open", crate::i18n::t("common.open"), "Enter"));
+            entries.push(item(
+                "arc-go-parent",
+                crate::i18n::t("archive.go_parent"),
+                "",
+            ));
             entries.push(MenuEntry::header(crate::i18n::t("archive.menu_extract")));
             entries.push(item(
                 "arc-extract",
@@ -2694,6 +2965,18 @@ impl App {
             .icon(ui::MenuIcon::Extract),
         ));
         entries.push(MenuEntry::Separator);
+        entries.push(item(
+            "arc-search",
+            crate::i18n::t("archive.search"),
+            "Ctrl+F",
+        ));
+        if searching {
+            entries.push(item(
+                "arc-search-clear",
+                crate::i18n::t("archive.search_clear"),
+                "Esc",
+            ));
+        }
         entries.push(item("arc-up", crate::i18n::t("archive.up"), "Backspace"));
         entries.push(item("arc-close", crate::i18n::t("archive.close"), "Esc"));
         let mut menu = ContextMenu::new(entries);
@@ -2710,8 +2993,17 @@ impl App {
     /// Header line shown above the virtual listing.
     pub(crate) fn archive_header_label(&self) -> Option<String> {
         self.archive.session.as_ref().map(|s| {
-            let mut label =
-                crate::i18n::tf("archive.header", &[("name", &s.display), ("dir", &s.dir)]);
+            let mut label = match &s.search {
+                Some(search) => crate::i18n::tf(
+                    "archive.search_header",
+                    &[
+                        ("name", &s.display),
+                        ("query", &search.query),
+                        ("count", &crate::i18n::fmt_int(search.total as i64)),
+                    ],
+                ),
+                None => crate::i18n::tf("archive.header", &[("name", &s.display), ("dir", &s.dir)]),
+            };
             if s.header_encrypted || s.entries.iter().any(|e| e.encrypted) {
                 label.push_str(&format!(" · {}", crate::i18n::t("common.password")));
             }
@@ -2735,7 +3027,11 @@ impl App {
         let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.rows.is_empty() {
-            let msg = crate::i18n::t("common.empty_folder");
+            let msg = if s.search.is_some() {
+                crate::i18n::t("archive.search_no_results")
+            } else {
+                crate::i18n::t("common.empty_folder")
+            };
             text.draw(
                 p,
                 &msg,
@@ -2779,7 +3075,12 @@ impl App {
             } else {
                 p.rounded_rect(icon_r, 5.0, t.accent.with_alpha(46));
             }
-            let label = if row.is_dir && row.count > 1 {
+            // Search results span folders, so the row shows
+            // its full in-archive path; a plain listing row
+            // already sits in its folder and shows the name.
+            let label = if s.search.is_some() {
+                row.full.clone()
+            } else if row.is_dir && row.count > 1 {
                 crate::i18n::tf(
                     "archive.row_items",
                     &[
@@ -3408,6 +3709,137 @@ mod tests {
             outcome,
             Err(ArchiveFailure::Cancelled { written: 0, .. })
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1241b_archive_search_flow() {
+        let mut app = App::new();
+        app.open_archive_session(
+            PathBuf::from("demo.zip"),
+            "demo.zip".to_string(),
+            "ZIP",
+            Arc::from(&[][..]),
+            vec![
+                entry("docs/2026-report.pdf", 10, false),
+                entry("docs/2025-report.pdf", 10, false),
+                entry("img/report.png", 10, false),
+                entry("../report-evil.txt", 10, false),
+            ],
+            None,
+            false,
+        );
+        // Browse into docs/ first: search must not move it.
+        let docs = app
+            .archive
+            .session
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|r| r.full == "docs")
+            .unwrap();
+        app.archive_open_row(docs);
+        assert_eq!(app.archive.session.as_ref().unwrap().dir, "docs");
+        // Ctrl+F, type, live ranked results across folders;
+        // the unsafe entry is never a hit.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(app.archive_key(Key::Char('f'), ctrl), Some(false));
+        assert!(app.archive_search_text("report"));
+        {
+            let session = app.archive.session.as_ref().unwrap();
+            let paths: Vec<&str> = session.rows.iter().map(|r| r.full.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "img/report.png",
+                    "docs/2025-report.pdf",
+                    "docs/2026-report.pdf"
+                ]
+            );
+            assert_eq!(session.search.as_ref().unwrap().total, 3);
+            assert_eq!(session.dir, "docs");
+            assert!(session.status.contains('3'), "{}", session.status);
+        }
+        // Backspace edits the query, not the folder.
+        assert_eq!(
+            app.archive_key(Key::Backspace, Modifiers::NONE),
+            Some(false)
+        );
+        assert_eq!(
+            app.archive
+                .session
+                .as_ref()
+                .unwrap()
+                .search
+                .as_ref()
+                .unwrap()
+                .query,
+            "repor"
+        );
+        assert!(app.archive_search_text("t 2026"));
+        // Enter stops editing on the first result.
+        assert_eq!(app.archive_key(Key::Enter, Modifiers::NONE), Some(false));
+        {
+            let session = app.archive.session.as_ref().unwrap();
+            assert!(!session.search.as_ref().unwrap().editing);
+            assert_eq!(session.rows.len(), 1);
+            assert!(session.selected.contains("docs/2026-report.pdf"));
+        }
+        // Go-to-containing-folder leaves search in docs/.
+        app.archive_go_parent(0);
+        {
+            let session = app.archive.session.as_ref().unwrap();
+            assert!(session.search.is_none());
+            assert_eq!(session.dir, "docs");
+            assert!(session.selected.contains("docs/2026-report.pdf"));
+        }
+        // Esc from results returns to the folder, not close.
+        app.archive_search_start();
+        assert!(app.archive_search_text("png"));
+        assert_eq!(app.archive_key(Key::Enter, Modifiers::NONE), Some(false));
+        assert_eq!(app.archive_key(Key::Escape, Modifiers::NONE), Some(false));
+        let session = app.archive.session.as_ref().expect("still browsing");
+        assert!(session.search.is_none());
+        assert_eq!(session.dir, "docs");
+    }
+
+    #[test]
+    fn chief1241b_extract_selected_nested_search_paths() {
+        // Search selections live at any depth under the root:
+        // extracting them preserves full paths and does not
+        // sweep in prefix-sharing siblings.
+        let dir = tempdir("extract-nested");
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::create_dir_all(src.join("docs2")).unwrap();
+        std::fs::write(src.join("docs/report.txt"), b"wanted").unwrap();
+        std::fs::write(src.join("docs/other.txt"), b"other").unwrap();
+        std::fs::write(src.join("docs2/report.txt"), b"sibling").unwrap();
+        let zip = dir.join("a.zip");
+        compress_zip(&[src.join("docs"), src.join("docs2")], &zip).unwrap();
+        let data = std::fs::read(&zip).unwrap();
+        let entries = list_archive_with_password(&data, None).unwrap();
+        let selected = HashSet::from(["docs/report.txt".to_string()]);
+        let dest = dir.join("out");
+        let report = extract_selected(
+            &|i| read_archive_entry_with_password(&data, i, None),
+            &entries,
+            "",
+            &selected,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(
+            std::fs::read(dest.join("docs/report.txt")).unwrap(),
+            b"wanted"
+        );
+        assert!(!dest.join("docs/other.txt").exists());
+        assert!(!dest.join("docs2/report.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

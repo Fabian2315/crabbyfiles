@@ -63,11 +63,14 @@ pub use persist::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
-    demo_registry, TrayCategory, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
-    MAX_ID_CHARS, MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS,
-    MAX_TRAY_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    demo_registry, TrayCategory, TrayIcon, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus,
+    ICON_TARGET_DIM, ITEM_INTERFACE, MAX_ICON_BYTES, MAX_ICON_DIM, MAX_ID_CHARS, MAX_MENU_ITEMS,
+    MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MAX_TRAY_ITEMS, MENU_INTERFACE,
+    WATCHER_PATH, WATCHER_SERVICE,
 };
-pub use tray_dbus::{item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole};
+pub use tray_dbus::{
+    decode_icon_value, item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole,
+};
 
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -83,8 +86,12 @@ pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
     // Exact `date +%z` shape (proof175): one optional trailing
     // LF, no trim-repair of padded/CRLF spellings. Real offsets
     // run -12:00..=+14:00 (crabby-auth parity); -13/-14 mint no
-    // false local time.
+    // false local time. Negative zero is not an offset spelling
+    // date emits (proof11).
     let s = s.strip_suffix('\n').unwrap_or(s);
+    if s == "-0000" {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(|c| c.is_ascii_digit())
     {
@@ -203,5 +210,17 @@ mod proof175_tests {
         for bad in ["-43260", "-46800", "-50400"] {
             assert_eq!(parse_offset_secs(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::parse_offset_hhmm;
+    #[test]
+    fn proof11_offset_negative_zero_and_padding_refused() {
+        assert_eq!(parse_offset_hhmm("+0000"), Some(0));
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm(" +0530 "), None);
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
     }
 }

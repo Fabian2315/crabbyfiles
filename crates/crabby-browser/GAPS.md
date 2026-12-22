@@ -294,6 +294,51 @@ what is real today; this file is the owed list.
   (including dispatching it into the storage model),
   options/popup/action UI, update checks, an
   install/consent UI driving the
+  load. The content-script injection planner landed on top
+  of the registry query (2026-12-22,
+  `src/content_script_injection.rs`): deterministic
+  phase/frame/extension ordering over a tab frame tree
+  (`document_start`/`end`/`idle`, CSS before JS per entry),
+  `all_frames` gating, `match_about_blank` /
+  `match_origin_as_fallback` creator-URL inheritance for
+  about:/srcdoc/data:/blob: frames, restricted-scheme and
+  file-access refusal, granted-host-access gating with
+  named skip reasons, ISOLATED/MAIN worlds (manifest
+  `world` + `match_origin_as_fallback` now parsed), the
+  `chrome.scripting` dynamic-registration model
+  (register/update/unregister/get, `persistAcrossSessions`,
+  bounded persistence re-validated on load), one-off
+  `executeScript`/`insertCSS` planning (host-access or
+  `activeTab` gating; function injection refused by name),
+  and navigation lifecycle records (new document re-injects,
+  same-document does not, failed steps release for retry).
+  Still owed: everything that makes an extension run
+  -- executing planned injections in a real isolated-world
+  runtime, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface,
+  load. The background-host lifecycle model landed on top of
+  the manifest `background` declaration (2026-12-22,
+  `src/extension_background.rs`): MV3 service-worker / MV2
+  event-page / MV2 persistent-page state machine with
+  generation-tagged incarnations (stale completions refused),
+  install/update unconditional wake, `runtime.onStartup`
+  wake only for synchronous listeners (persistent pages
+  always start), synchronous-top-level listener registration
+  as the wake rule over a permission-gated known-event
+  catalog (async registration named non-waking), bounded
+  queued delivery while starting, 30s idle termination and
+  5-minute MV3 max lifetime (activity extends idle only,
+  persistent pages exempt), start-timeout/failed-start/crash
+  exponential backoff with crash-loop quarantine lifted by
+  update or reset, enable/disable/uninstall/update/shutdown
+  transitions with named skip reasons, and bounded
+  persistence re-validated on load (running contexts restore
+  stopped). Still owed: everything that makes an extension
+  run -- content-script injection, executing the planned
+  background incarnations in a real runtime, the
+  `chrome.*`/`browser.*` API surface,
+  options/popup/action UI, update checks, per-extension
+  storage isolation, an install/consent UI driving the
   registry, wiring registry decisions into the live fetch
   path (evaluation returns a decision; nothing is blocked
   or rewritten yet), and `_metadata/` verified-contents proof

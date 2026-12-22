@@ -440,7 +440,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
-        Ok(self.tray.ordered().into_iter().cloned().collect())
+        // Icon dimensions only: pixel bytes never cross the
+        // agent boundary.
+        Ok(self
+            .tray
+            .ordered()
+            .into_iter()
+            .map(|i| i.without_pixels())
+            .collect())
     }
 
     /// Bar-visible vs overflow tray items for `capacity`
@@ -451,8 +458,8 @@ impl AgentApi {
         }
         let (visible, overflow) = self.tray.split_visible(capacity);
         Ok((
-            visible.into_iter().cloned().collect(),
-            overflow.into_iter().cloned().collect(),
+            visible.into_iter().map(|i| i.without_pixels()).collect(),
+            overflow.into_iter().map(|i| i.without_pixels()).collect(),
         ))
     }
 

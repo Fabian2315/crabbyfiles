@@ -844,6 +844,11 @@ pub struct ContentScript {
     pub run_at: String,
     pub all_frames: bool,
     pub match_about_blank: bool,
+    /// `match_origin_as_fallback`: match about:/data:/blob:
+    /// frames by their creator origin instead of their URL.
+    pub match_origin_as_fallback: bool,
+    /// `world`: `ISOLATED` (default) or `MAIN`.
+    pub world: String,
     pub include_globs: Vec<String>,
     pub exclude_globs: Vec<String>,
 }
@@ -1695,6 +1700,7 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
                     }
                     let mut cs = ContentScript {
                         run_at: "document_idle".into(),
+                        world: "ISOLATED".into(),
                         ..Default::default()
                     };
                     if entry.get("matches").is_none() {
@@ -1733,6 +1739,19 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
                     cs.match_about_blank = v
                         .bool_field(entry, "match_about_blank", &path)
                         .unwrap_or(false);
+                    cs.match_origin_as_fallback = v
+                        .bool_field(entry, "match_origin_as_fallback", &path)
+                        .unwrap_or(false);
+                    if let Some(world) = v.string_field(entry, "world", &path, false) {
+                        if ["ISOLATED", "MAIN"].contains(&world.as_str()) {
+                            cs.world = world;
+                        } else {
+                            v.error(
+                                &format!("{path}.world"),
+                                format!("world \"{world}\" is not ISOLATED/MAIN"),
+                            );
+                        }
+                    }
                     cs.include_globs = v.string_array(entry, "include_globs", &path, 256);
                     cs.exclude_globs = v.string_array(entry, "exclude_globs", &path, 256);
                     m.content_scripts.push(cs);

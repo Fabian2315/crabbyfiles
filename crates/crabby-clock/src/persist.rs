@@ -206,6 +206,14 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
 
 pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
     validate_alarms(alarms)?;
+    // The legacy v1 alarm file has no snooze record (the v5
+    // store carries it separately): refuse rather than
+    // silently drop a pending snooze on save.
+    if alarms.iter().any(|a| a.snooze_until_unix.is_some()) {
+        return Err(
+            "alarm snooze cannot be stored in the legacy v1 alarm file; refusing to save".into(),
+        );
+    }
     write_store_file(path, &serialize_alarms(alarms))
 }
 
@@ -392,6 +400,31 @@ fn clean_label(label: &str) -> String {
         .to_string()
 }
 
+/// Whether a stopwatch's last lap total is impossible for
+/// its accumulated time plus the current run up to `now_ms`
+/// (a running stopwatch with ~0 elapsed cannot carry a
+/// ten-year lap). A running stopwatch gets the same one-day
+/// clock-skew allowance as its future-start check: a clock
+/// that moved backwards after the lap was recorded must not
+/// make a legitimately recorded lap unloadable. A stopped
+/// stopwatch's accumulated time is exact, so no allowance.
+fn lap_total_exceeds_elapsed(
+    accumulated_ms: i64,
+    started_at_ms: Option<i64>,
+    last_lap_total_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let run_ms = started_at_ms
+        .map(|s| now_ms.saturating_sub(s).max(0))
+        .unwrap_or(0);
+    let skew_ms: i128 = if started_at_ms.is_some() {
+        86_400_000
+    } else {
+        0
+    };
+    last_lap_total_ms as i128 > accumulated_ms as i128 + run_ms as i128 + skew_ms
+}
+
 fn state_key(state: TimerState) -> &'static str {
     match state {
         TimerState::Idle => "idle",
@@ -426,10 +459,17 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
         prefs.hour12 as u8,
         prefs.sort_by_offset as u8,
         prefs.custom_minutes.clamp(1, 24 * 60),
-        if prefs.locale.is_empty() {
-            "-"
-        } else {
-            prefs.locale.as_str()
+        // Only a known locale code is ever written: a hostile
+        // or unknown value (e.g. containing a newline) must
+        // not inject records into the store or make the
+        // serialised text unloadable. It serialises as "-"
+        // (not chosen), exactly what the loader accepts.
+        // `validate_store` still refuses unknown locales on
+        // the fallible save path; this infallible serialiser
+        // sanitises instead of emitting them.
+        match prefs.locale.as_str() {
+            "en" | "es" | "de" | "fr" | "pt" => prefs.locale.as_str(),
+            _ => "-",
         },
         prefs.show_seconds as u8,
         clean_label(prefs.selected_city.as_deref().unwrap_or(""))
@@ -945,13 +985,20 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         }
     }
     if let Some(accumulated) = sw_accumulated {
-        // A stopped stopwatch's accumulated time cannot be
-        // below the last lap's total (proof round 3:
+        // The last lap's total cannot exceed the time the
+        // stopwatch has actually elapsed: accumulated plus
+        // the current run (proof round 3: a stopped
         // stopwatch 0 with a 60s lap loaded and round-tripped
-        // forever). A running one legitimately banks less
-        // than its laps; the current run makes up the rest.
-        if sw_started.is_none() && laps.last().is_some_and(|l| accumulated < l.total_ms) {
-            return Err("stopwatch accumulated below last lap total".into());
+        // forever; proof round 11: a running one with ~0
+        // elapsed carrying a ten-year lap). A running one
+        // legitimately banks less than its laps; the current
+        // run (plus the one-day skew allowance) makes up the
+        // rest.
+        if laps
+            .last()
+            .is_some_and(|l| lap_total_exceeds_elapsed(accumulated, sw_started, l.total_ms, now_ms))
+        {
+            return Err("stopwatch lap total exceeds elapsed time".into());
         }
         store.stopwatch = Some(Stopwatch::restore(accumulated, sw_started, laps));
     }
@@ -1150,11 +1197,16 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
     if let Some(sw) = &store.stopwatch {
         if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms())
             || sw.laps.len() > MAX_LAPS
-            || (sw.started_at_ms().is_none()
-                && sw
-                    .laps
-                    .last()
-                    .is_some_and(|l| sw.accumulated_ms() < l.total_ms))
+            // Mirror the loader's lap/elapsed invariant, so a
+            // save never writes a store the loader refuses.
+            || sw.laps.last().is_some_and(|l| {
+                lap_total_exceeds_elapsed(
+                    sw.accumulated_ms(),
+                    sw.started_at_ms(),
+                    l.total_ms,
+                    now_ms,
+                )
+            })
         {
             return Err("stopwatch out of range; refusing to save".into());
         }

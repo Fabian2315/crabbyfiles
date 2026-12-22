@@ -279,7 +279,10 @@ mod tests {
         let good = BrushPreset::default().to_text();
         assert!(BrushPreset::from_text(&good).is_ok(), "own output refused");
         assert!(BrushPreset::from_text("radius=5\nopacity=0.5\nseed=7\n").is_ok());
-        assert!(BrushPreset::from_text("radius=0\nseed=0\n").is_ok());
+        // Proof round 11 (chief-call): radius=0 is below
+        // the sanitiser floor and now refuses instead of
+        // clamping to 0.5; in-range zeros still parse.
+        assert!(BrushPreset::from_text("opacity=0\nseed=0\n").is_ok());
         for bad in [
             "radius=+5\n",
             "radius=05\n",

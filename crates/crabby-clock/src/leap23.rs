@@ -2268,7 +2268,9 @@ pub fn logistic_inflection_time23(carrying_capacity: f64, initial: f64, rate: f6
     {
         return None;
     }
-    ok23(((carrying_capacity - initial) / initial).ln() / rate)
+    // Log-ratio form: (K - N0)/N0 overflows for tiny N0
+    // although its logarithm is tame.
+    ok23(log_ratio23(carrying_capacity - initial, initial) / rate)
 }
 
 /// Maximum logistic growth rate `r K / 4`, at `N = K/2`.

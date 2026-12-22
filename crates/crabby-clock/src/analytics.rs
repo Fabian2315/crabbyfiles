@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::dst::{effective_offset, next_transition};
+use crate::dst::{analytics_coverage_start, effective_offset, next_transition};
 use crate::model::WorldCity;
 use crate::planner::{CivilDate, MonthEndPolicy};
 use crate::time::{
@@ -219,6 +219,19 @@ pub fn plan_meetings(
     }
     if !unix_in_range(from_unix) {
         return Err("start instant out of supported range".into());
+    }
+    // Before a participant city's modelled era the unchecked
+    // offset is standard time presented as fact (New York in
+    // June 1950 was on daylight time); refuse the whole
+    // horizon rather than plan on invented offsets, matching
+    // `business_overlap`/`conversion_table`. Fixed-offset
+    // cities have no era bound (`analytics_coverage_start`
+    // is `None` for them).
+    if participants
+        .iter()
+        .any(|p| analytics_coverage_start(p.city).is_some_and(|start| from_unix < start))
+    {
+        return Err("start instant is before a participant city's modelled DST era".into());
     }
     let limit = limit.clamp(1, 200);
     let step_secs = step_min as i64 * 60;

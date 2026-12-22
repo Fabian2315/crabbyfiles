@@ -1617,6 +1617,25 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
         return None;
     }
     const TOL: f64 = 1e-9;
+    // Objective pruning tolerance relative to the total
+    // objective variation the bounds allow: an absolute
+    // 1e-9 was ~1000x the whole objective scale of a
+    // 1e-12-coefficient problem and pruned its optimum.
+    // (TOL itself still governs bound feasibility, which
+    // is in variable units.)
+    let obj_tol = {
+        let terms: Vec<f64> = (0..n)
+            .map(|j| p.objective[j].abs() * (p.upper[j] - p.lower[j]))
+            .collect();
+        let term_max = terms.iter().fold(0.0f64, |a, &t| a.max(t));
+        if term_max == 0.0 || !term_max.is_finite() {
+            0.0
+        } else {
+            // Sum in units of the largest term so the
+            // scale itself cannot overflow first.
+            1e-9 * term_max * terms.iter().map(|t| t / term_max).sum::<f64>()
+        }
+    };
     // Node: (bound key for ordering, lower, upper). Best-bound:
     // for maximisation pop the largest relaxation objective.
     #[derive(PartialEq)]
@@ -1640,9 +1659,9 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
     }
     let better = |candidate: f64, incumbent: f64| -> bool {
         if p.maximize {
-            candidate > incumbent + TOL
+            candidate > incumbent + obj_tol
         } else {
-            candidate < incumbent - TOL
+            candidate < incumbent - obj_tol
         }
     };
     let root = milp_relaxation(p, &p.lower, &p.upper)?;
@@ -1684,11 +1703,12 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
             continue;
         };
         if let Some((_, best)) = &incumbent {
-            if !better(bound, *best) && (bound - best).abs() > TOL {
+            if !better(bound, *best) && (bound - best).abs() > obj_tol {
                 continue;
             }
             // Bound cannot beat the incumbent (within tolerance).
-            if (p.maximize && bound <= *best + TOL) || (!p.maximize && bound >= *best - TOL) {
+            if (p.maximize && bound <= *best + obj_tol) || (!p.maximize && bound >= *best - obj_tol)
+            {
                 continue;
             }
         }

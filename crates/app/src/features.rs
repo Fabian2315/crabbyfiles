@@ -5113,6 +5113,9 @@ impl App {
         if self.archive_prompt_text(s) {
             return true;
         }
+        if self.archive_search_text(s) {
+            return true;
+        }
         if self.crash_prompt.is_some()
             || self.update.dialog.is_some()
             || self.update.restart_prompt

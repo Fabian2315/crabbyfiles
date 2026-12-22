@@ -17,7 +17,9 @@
 //! ui-lang en|es|fr|de                   (optional, additive)
 //! ui-unit <cat> <from> <to> <value>     (optional, additive)
 //! ui-prog <hex|dec|oct|bin> <8|16|32|64> <u64>  (optional)
-//! ui-stats <percent-encoded dataset>    (optional, additive)
+//! ui-stats <percent-encoded dataset>    (optional, additive;
+//!                                        bare `ui-stats` is a
+//!                                        cleared, empty dataset)
 //! ui-date <y-m-d> <y-m-d> <add-days>    (optional, additive)
 //! ui-loan <principal> <rate%> <years>   (optional, additive)
 //! ```
@@ -54,7 +56,7 @@
 //!   to the loader's range, an empty graph writes no
 //!   graph records at all, and `ui-*` fields outside the
 //!   loader's accepted ranges (tab/theme/lang/unit indices/
-//!   prog/empty-or-overlong stats/invalid calendar dates or
+//!   prog/overlong stats/invalid calendar dates or
 //!   add-days/loan bounds) are skipped rather than written.
 //! - Compatibility is kept where it is unambiguous: a UTF-8
 //!   BOM, CRLF line endings, blank lines, records in any
@@ -124,6 +126,37 @@ fn valid_ui_unit(cat: usize, from: usize, to: usize) -> bool {
 /// A ui-prog value must fit its word size.
 fn valid_ui_prog(bits: u32, value: u64) -> bool {
     matches!(bits, 8 | 16 | 32 | 64) && (bits == 64 || value < (1u64 << bits))
+}
+
+/// Canonical integer spelling, exactly what the serializer's
+/// `{}` formatting writes: no plus sign, no leading zeros
+/// (`0` itself is fine). Rust's `parse` also accepts `+5`
+/// and `05`; a store carrying those was not written by the
+/// serializer and is refused like any other corruption,
+/// matching the canonical percent-encoding rule. Float
+/// records are not held to this: `memory 42` and
+/// `ui-loan 100 5 10` are legitimate spellings.
+fn canonical_unsigned_spelling(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'))
+}
+
+fn parse_canonical_unsigned<T: std::str::FromStr>(text: &str) -> Option<T> {
+    canonical_unsigned_spelling(text)
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// Signed variant for add-days: `-3` and `0` are canonical,
+/// `+3`, `05` and `-0` are not spellings the serializer
+/// ever writes.
+fn parse_canonical_signed<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if !canonical_unsigned_spelling(digits) || digits == "0" && text.starts_with('-') {
+        return None;
+    }
+    text.parse().ok()
 }
 
 fn angle_key(mode: AngleMode) -> &'static str {
@@ -412,11 +445,18 @@ pub fn serialize_full(
             }
         }
         if let Some(stats) = &ui.stats {
-            // Empty stats would write a bare `ui-stats` record
-            // the loader refuses; skip it like other invalid
-            // ui fields.
-            if !stats.is_empty() && stats.len() <= 400 {
-                out.push_str(&format!("ui-stats {}\n", encode_text(stats)));
+            if stats.len() <= 400 {
+                // A cleared dataset is real state, distinct
+                // from an absent record (GUI default): it
+                // writes as a bare `ui-stats` line, which the
+                // loader reads back as `Some("")`. Skipping
+                // it resurrected the default dataset on
+                // restart.
+                if stats.is_empty() {
+                    out.push_str("ui-stats\n");
+                } else {
+                    out.push_str(&format!("ui-stats {}\n", encode_text(stats)));
+                }
             }
         }
         if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
@@ -607,7 +647,7 @@ pub fn deserialize_full_into(
                 graph_selected = Some(
                     parts
                         .next()
-                        .and_then(|v| v.parse().ok())
+                        .and_then(parse_canonical_unsigned)
                         .ok_or_else(|| bad("graph selection"))?,
                 );
                 if parts.next().is_some() {
@@ -635,7 +675,7 @@ pub fn deserialize_full_into(
                 }
                 let tab: usize = parts
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|t| *t < 6)
                     .ok_or_else(|| bad("ui-tab"))?;
                 if parts.next().is_some() {
@@ -673,7 +713,7 @@ pub fn deserialize_full_into(
                 if fields.len() != 4 {
                     return Err(bad("ui-unit"));
                 }
-                let num = |i: usize| fields[i].parse::<usize>().ok();
+                let num = |i: usize| parse_canonical_unsigned::<usize>(fields[i]);
                 let (cat, from, to) = match (num(0), num(1), num(2)) {
                     (Some(a), Some(b), Some(c)) if valid_ui_unit(a, b, c) => (a, b, c),
                     _ => return Err(bad("ui-unit")),
@@ -692,12 +732,12 @@ pub fn deserialize_full_into(
                 let mut it = tail.split(' ');
                 let bits: u32 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|b| matches!(b, 8 | 16 | 32 | 64))
                     .ok_or_else(|| bad("ui-prog word size"))?;
                 let value: u64 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|v| valid_ui_prog(bits, *v))
                     .ok_or_else(|| bad("ui-prog value"))?;
                 if !matches!(base, "hex" | "dec" | "oct" | "bin") || it.next().is_some() {
@@ -709,7 +749,13 @@ pub fn deserialize_full_into(
                 if parsed_ui.stats.is_some() {
                     return Err(bad("duplicate ui-stats record"));
                 }
-                let encoded = parts.next().ok_or_else(|| bad("ui-stats"))?;
+                // Bare `ui-stats` is the cleared dataset the
+                // serializer writes for `Some("")`; an absent
+                // record stays `None` (GUI default).
+                let Some(encoded) = parts.next() else {
+                    parsed_ui.stats = Some(String::new());
+                    continue;
+                };
                 if parts.next().is_some() {
                     return Err(bad("ui-stats record (trailing data)"));
                 }
@@ -729,7 +775,7 @@ pub fn deserialize_full_into(
                 let b = it.next().ok_or_else(|| bad("ui-date"))?;
                 let add: i64 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_signed)
                     // unsigned_abs: i64::MIN.abs() panics/wraps.
                     .filter(|d: &i64| d.unsigned_abs() <= 3_650_000)
                     .ok_or_else(|| bad("ui-date add-days"))?;
@@ -741,9 +787,20 @@ pub fn deserialize_full_into(
                     // Negative years would split into an empty
                     // first field and fail here, as intended:
                     // the GUI only holds Gregorian CE dates.
-                    let y: i32 = p.next()?.parse().ok()?;
-                    let m: u32 = p.next()?.parse().ok()?;
-                    let d: u32 = p.next()?.parse().ok()?;
+                    // Spellings are the serializer's exactly:
+                    // a canonical year (`2026`, `999`) and
+                    // zero-padded two-digit month/day, so
+                    // `2026-1-5` and `+2026-01-05` refuse.
+                    let y: i32 = parse_canonical_unsigned(p.next()?)?;
+                    let month = p.next()?;
+                    let day = p.next()?;
+                    let two_digits = |v: &str| {
+                        (v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| v.parse::<u32>().ok())
+                            .flatten()
+                    };
+                    let m: u32 = two_digits(month)?;
+                    let d: u32 = two_digits(day)?;
                     if p.next().is_some() || !valid_ui_date((y, m, d)) {
                         return None;
                     }
@@ -773,7 +830,7 @@ pub fn deserialize_full_into(
                     .ok_or_else(|| bad("ui-loan rate"))?;
                 let years: u32 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|y| *y <= 200)
                     .ok_or_else(|| bad("ui-loan years"))?;
                 if it.next().is_some() {

@@ -114,8 +114,9 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
 - Reading-pane actions include Mark read/unread (Ctrl+U),
   Edit draft in Drafts, Archive/To Inbox, and permanent
   Delete in Trash behind a two-click confirmation.
-- Charset decoding covers UTF-8, ISO-8859-1/-2/-5/-7/-9/-15,
-  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16 and UTF-32 in
+- Charset decoding covers UTF-8, the full ISO-8859 family
+  (-1..-11, -13..-16), Windows-874/-1250..-1258, KOI8-R/-U,
+  IBM866, MacRoman, TIS-620, UTF-16 and UTF-32 in
   bodies, encoded-words, and RFC 2231 parameters (Leap-5),
   plus the multi-byte encodings in `src/charset_mb.rs`:
   Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
@@ -224,8 +225,9 @@ interop test.
   `foundation::tls_client`).
 - HTML bodies are not rendered as HTML; HTML-only mail shows
   safe extracted text (no remote content, links not actionable).
-- Charsets beyond the sets above fall back to lossy UTF-8.
-  Multi-byte decoding is read-only (compose stays UTF-8);
+- Charsets beyond the sets above fall back to lossy UTF-8;
+  no registered single-byte MIME charset is in that set any
+  more (2026-12-22). Decoding is read-only (compose stays UTF-8);
   invalid/truncated sequences decode as U+FFFD with
   one-byte resync, never a dropped body.
 - Attachment bodies over 10 MiB are metadata-only locally
@@ -561,6 +563,24 @@ refused rather than reinterpreted as JIS X 0212, CP932
 user-defined gaiji decode to private-use scalars as in
 other clients, and no real-provider Japanese/Chinese/
 Korean mailbox proof yet.
+## Remaining single-byte charsets (2026-12-22)
+
+`decode_charset` in `src/lib.rs` now covers the rest of the
+single-byte family that used to fall back to lossy UTF-8:
+ISO-8859-3/-4/-6/-8/-10/-11/-13/-14/-16, Windows-874 and
+-1253..-1258, IBM866, MacRoman, and TIS-620, with IANA alias
+spellings (`latin3`, `csISOLatinArabic`, `iso-8859-8-i`,
+`cp866`, `x-mac-roman`, ...). Tables were enumerated byte by
+byte against a reference codec and are pinned whole (all 256
+bytes: codepoint sum + replacement count per charset);
+undefined slots and the ISO C1 range decode as U+FFFD in
+sync, never raw controls. Windows-874, ISO-8859-11, and
+TIS-620 keep separate tables because they genuinely differ
+at 0x80..=0xA0. Honest limits: decode-only (compose stays
+UTF-8), ISO-8859-8 visual-ordering mail is decoded as
+written (no bidi reordering), and no real-provider mailbox
+proof for these charsets yet.
+
 ## POP3 client (2026-12-22)
 `src/pop3.rs`: Crabby previously had no POP3 client at all
 (autodiscovery recorded POP3 servers only to refuse them).
@@ -606,3 +626,27 @@ outbox; POP3 has no server folders, so sent mail stays in
 local Sent and nothing is APPENDed. Honest limits:
 mock-stream tested offline; real-server proof and
 setup-dialog screenshots (Light/Dark/Glass) still owed.
+the default). Autodiscovery wording now says POP3 account
+setup is not wired yet instead of claiming no client
+exists. Honest limits: protocol + sync-executor layer,
+mock-stream tested offline; POP3 account kind in the store,
+account-setup GUI wiring, seen-uidl persistence, and
+real-server proof are still owed.
+## SMTP submission extensions (2026-12-22)
+`SmtpSendOptions` in `src/protocol.rs` now also carries the
+remaining standard `MAIL FROM` submission extensions:
+REQUIRETLS (RFC 8689; refused locally on a plaintext
+connection and when not advertised, never silently dropped),
+FUTURERELEASE (RFC 4865 `HOLDFOR=`/`HOLDUNTIL=` with strict
+UTC date-time validation and the advertised maximum enforced),
+DELIVERBY (RFC 2852 `BY=<seconds>;<R|N>[;T]`, advertised
+return-mode minimum enforced, notify mode exempt), and
+MT-PRIORITY (RFC 6710, -9..=9, envelope only). EHLO parsing
+reads the advertised limits (`FUTURERELEASE <max>`,
+`DELIVERBY [<min>]`); garbled/hostile limit values read as
+unknown rather than guessed. Every option is gated on its
+EHLO advertisement before `MAIL FROM` and reported on
+`SmtpReceipt`. Honest limits: protocol-layer only (no compose
+UI or outbox persistence for these options, same as DSN), the
+REQUIRETLS delivery guarantee belongs to the relay chain, and
+no real-provider proof yet.

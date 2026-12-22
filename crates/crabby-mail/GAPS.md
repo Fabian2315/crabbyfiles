@@ -72,7 +72,12 @@ Known gaps / not proven:
 - HTML mail renders as safe extracted text, never HTML; no
   remote content, links not actionable. Charsets beyond
   UTF-8/ASCII, ISO-8859-1/-2/-5/-7/-9/-15,
-  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, and the
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, the
+  remaining single-byte family landed 2026-12-22
+  (ISO-8859-3/-4/-6/-8/-10/-11/-13/-14/-16,
+  Windows-874/-1253..-1258, IBM866, MacRoman, TIS-620;
+  decode-only, undefined slots U+FFFD, tables enumerated
+  against a reference codec), and the
   multi-byte set landed 2026-12-22 (`src/charset_mb.rs`:
   Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
   GB18030 incl. four-byte plane, Big5-HKSCS,
@@ -189,3 +194,15 @@ parts and untagged `[::1]` refused by design; ASCII only in
 this parser (SMTPUTF8 envelope path separate in
 `src/protocol.rs`); account autodiscovery refuses literal
 domains rather than looking them up.
+
+SMTP submission-extension notes (2026-12-22): REQUIRETLS
+(RFC 8689), FUTURERELEASE (RFC 4865), DELIVERBY (RFC 2852)
+and MT-PRIORITY (RFC 6710) are implemented at the protocol
+layer in `src/protocol.rs` (`SmtpSendOptions`, EHLO limit
+parsing, pre-`MAIL FROM` gates, receipt reporting,
+mock-server tests). Still owed/honest: compose UI and outbox
+persistence for these options (same as DSN), real-provider
+proof (advertisement variants, server refusal codes for
+over-limit holds/deadlines, REQUIRETLS behaviour across a
+real relay chain), and the MT-PRIORITY message header is not
+added for the caller (envelope parameter only).

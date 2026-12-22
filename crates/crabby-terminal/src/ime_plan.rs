@@ -77,6 +77,9 @@ pub enum ImeError {
     CursorOutOfBounds { cursor: usize, chars: usize },
     TooManyCandidates { count: usize },
     CandidateTooLong { index: usize },
+    EmptyCandidate { index: usize },
+    SelectionOutOfBounds { selected: usize, count: usize },
+    PageSizeOutOfRange { page_size: usize },
     ControlCharacters,
     NoComposition,
     NoCandidates,
@@ -108,6 +111,18 @@ impl std::fmt::Display for ImeError {
             }
             ImeError::CandidateTooLong { index } => {
                 write!(f, "candidate {index} too long (cap {MAX_CANDIDATE_CHARS})")
+            }
+            ImeError::EmptyCandidate { index } => {
+                write!(f, "candidate {index} is empty")
+            }
+            ImeError::SelectionOutOfBounds { selected, count } => {
+                write!(
+                    f,
+                    "selected candidate {selected} outside {count} candidates"
+                )
+            }
+            ImeError::PageSizeOutOfRange { page_size } => {
+                write!(f, "candidate page size {page_size} outside 1..=26")
             }
             ImeError::ControlCharacters => {
                 write!(f, "text contains control/bidi characters")
@@ -248,16 +263,25 @@ impl CandidateList {
         }
         for (i, item) in items.iter().enumerate() {
             screen(item)?;
+            if item.is_empty() {
+                return Err(ImeError::EmptyCandidate { index: i });
+            }
             if item.chars().count() > MAX_CANDIDATE_CHARS {
                 return Err(ImeError::CandidateTooLong { index: i });
             }
         }
-        let page_size = page_size.clamp(1, 26);
-        let selected = if items.is_empty() {
-            0
-        } else {
-            selected.min(items.len() - 1)
-        };
+        // validate() refuses out-of-domain values; it does not
+        // silently clamp selection/page size into different
+        // ones the IME never asked for.
+        if !(1..=26).contains(&page_size) {
+            return Err(ImeError::PageSizeOutOfRange { page_size });
+        }
+        if selected >= items.len() && !(items.is_empty() && selected == 0) {
+            return Err(ImeError::SelectionOutOfBounds {
+                selected,
+                count: items.len(),
+            });
+        }
         Ok(CandidateList {
             items,
             selected,
@@ -350,6 +374,12 @@ impl CandidateList {
                 _ => return None,
             },
         };
+        // Only labels actually shown on the current page
+        // select: '0' on a 9-per-page list previously jumped
+        // to the first candidate of the next page.
+        if slot >= self.eff_page_size() {
+            return None;
+        }
         let idx = self.page() * self.eff_page_size() + slot;
         (idx < self.items.len()).then_some(idx)
     }
@@ -382,7 +412,9 @@ impl CandidateList {
     }
 
     pub fn selected_text(&self) -> Option<&str> {
-        self.items.get(self.selected).map(|s| s.as_str())
+        // Consistent with page_items' highlighted selection
+        // even for a forged selected index.
+        self.items.get(self.eff_selected()).map(|s| s.as_str())
     }
 }
 
@@ -634,8 +666,34 @@ impl ImeSession {
         })
     }
 
-    /// Enact a previously planned commit.
+    /// Enact a previously planned commit. The plan is
+    /// revalidated whole: a forged CommitPlan (pub fields)
+    /// cannot inject escape/control text into the PTY, end a
+    /// composition that does not exist, or install an invalid
+    /// remaining preedit. Refused plans return "" and leave
+    /// the composition untouched.
     pub fn apply_commit(&mut self, plan: CommitPlan) -> String {
+        let remaining_ok = match &plan.remaining_preedit {
+            None => plan.ends_composition,
+            Some(remaining) => {
+                !plan.ends_composition
+                    && Preedit::validate(
+                        &remaining.text,
+                        remaining.cursor,
+                        remaining.segments.clone(),
+                    )
+                    .is_ok_and(|validated| validated == *remaining)
+            }
+        };
+        if self.preedit.is_none()
+            || plan.send.is_empty()
+            || plan.send.chars().count() > MAX_PREEDIT_CHARS
+            || screen(&plan.send).is_err()
+            || !remaining_ok
+        {
+            self.refused_updates = self.refused_updates.saturating_add(1);
+            return String::new();
+        }
         self.commits = self.commits.saturating_add(1);
         self.candidates = None;
         self.preedit = plan.remaining_preedit;

@@ -95,21 +95,45 @@ impl ListingHealth {
         // inconsistent one (counts past the listing they
         // claim to describe, NaN savings, a largest entry
         // bigger than the total).
-        (self.files + self.directories > 0)
+        // Checked: forged counts near usize::MAX must
+        // not overflow (panic) or wrap past the caps.
+        let entries = self.files.checked_add(self.directories);
+        entries.is_some_and(|n| n > 0)
             && self.empty_files <= self.files
             && self.packed_unknown <= self.files
-            && self.encrypted <= self.files + self.directories
-            && self.unknown_encryption <= self.files + self.directories
-            && self.links <= self.files + self.directories
-            && self.special <= self.files + self.directories
-            && self.split <= self.files + self.directories
+            && entries.is_some_and(|n| {
+                self.encrypted <= n
+                    && self.unknown_encryption <= n
+                    && self.links <= n
+                    && self.special <= n
+                    && self.split <= n
+            })
             && self.escaping_links.len() <= self.links
             && self.largest.len() <= 5
+            && self.largest.len() <= self.files
             && self
                 .largest
                 .iter()
                 .all(|(_, size)| *size <= self.total_unpacked)
-            && self.savings_ratio.is_none_or(|r| r.is_finite() && r <= 1.0)
+            // Largest is descending (ties by name), as
+            // analyze_listing builds it.
+            && self.largest.windows(2).all(|w| {
+                w[0].1 > w[1].1 || (w[0].1 == w[1].1 && w[0].0 <= w[1].0)
+            })
+            && self.savings_ratio.is_none_or(|r| {
+                r.is_finite()
+                    && r <= 1.0
+                    && self.total_unpacked > 0
+                    // With every packed size known the
+                    // ratio must describe the quoted
+                    // totals, not an invented saving.
+                    && (self.packed_unknown > 0
+                        || (r - (1.0
+                            - self.total_packed_known as f64
+                                / self.total_unpacked as f64))
+                            .abs()
+                            < 1e-9)
+            })
             && self.duplicate_names.is_empty()
             && self.case_collisions.is_empty()
             && self.unsafe_names.is_empty()
@@ -129,7 +153,7 @@ impl ListingHealth {
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
-        if self.files + self.directories == 0 {
+        if self.files.checked_add(self.directories) == Some(0) {
             return "Empty listing".into();
         }
         if self.is_clean() {
@@ -199,6 +223,11 @@ impl ListingHealth {
         }
         if self.aggregate_ratio_unknown {
             parts.push("packed size unknown (aggregate ratio unjudged)".to_string());
+        }
+        if parts.is_empty() {
+            // Not clean, but no named cause: the counts
+            // themselves are inconsistent (forged).
+            parts.push("inconsistent listing counts".to_string());
         }
         parts.join(" · ")
     }
@@ -306,6 +335,58 @@ fn decompose_latin(c: char, out: &mut String) {
         if tail != 0 {
             out.push(char::from_u32(0x11A7 + tail).unwrap());
         }
+        return;
+    }
+    // Cyrillic Extended, Latin Extended-B two-mark
+    // letters, and combining-mark canonical singletons:
+    // decompositions APFS/NTFS unify that the tables
+    // below did not reach.
+    let extra11: Option<&str> = match c {
+        '\u{0340}' => Some("\u{0300}"),
+        '\u{0341}' => Some("\u{0301}"),
+        '\u{0343}' => Some("\u{0313}"),
+        '\u{0344}' => Some("\u{0308}\u{0301}"),
+        '\u{01de}' | '\u{01df}' => Some("a\u{0308}\u{0304}"),
+        '\u{01e0}' | '\u{01e1}' => Some("a\u{0304}\u{0307}"),
+        '\u{01e2}' | '\u{01e3}' => Some("\u{00e6}\u{0304}"),
+        '\u{01e4}' | '\u{01e5}' => Some("g\u{0304}"),
+        '\u{01e6}' | '\u{01e7}' => Some("g\u{030c}"),
+        '\u{01e8}' | '\u{01e9}' => Some("k\u{030c}"),
+        '\u{01ea}' | '\u{01eb}' => Some("o\u{0328}"),
+        '\u{01ec}' | '\u{01ed}' => Some("o\u{0328}\u{0304}"),
+        '\u{01ee}' | '\u{01ef}' => Some("\u{0292}\u{030c}"),
+        '\u{01f0}' => Some("j\u{030c}"),
+        '\u{01f4}' | '\u{01f5}' => Some("g\u{0301}"),
+        '\u{01f8}' | '\u{01f9}' => Some("n\u{0300}"),
+        '\u{01fa}' | '\u{01fb}' => Some("a\u{030a}\u{0301}"),
+        '\u{01fc}' | '\u{01fd}' => Some("\u{00e6}\u{0301}"),
+        '\u{01fe}' | '\u{01ff}' => Some("\u{00f8}\u{0301}"),
+        '\u{022a}' | '\u{022b}' => Some("o\u{0308}\u{0304}"),
+        '\u{022c}' | '\u{022d}' => Some("o\u{0303}\u{0304}"),
+        '\u{0230}' | '\u{0231}' => Some("o\u{0307}\u{0304}"),
+        '\u{1e9b}' => Some("\u{017f}\u{0307}"),
+        '\u{0400}' | '\u{0450}' => Some("\u{0435}\u{0300}"),
+        '\u{040d}' | '\u{045d}' => Some("\u{0438}\u{0300}"),
+        '\u{04d0}' | '\u{04d1}' => Some("\u{0430}\u{0306}"),
+        '\u{04d2}' | '\u{04d3}' => Some("\u{0430}\u{0308}"),
+        '\u{04d6}' | '\u{04d7}' => Some("\u{0435}\u{0306}"),
+        '\u{04da}' | '\u{04db}' => Some("\u{04d9}\u{0308}"),
+        '\u{04dc}' | '\u{04dd}' => Some("\u{0436}\u{0308}"),
+        '\u{04de}' | '\u{04df}' => Some("\u{0437}\u{0308}"),
+        '\u{04e2}' | '\u{04e3}' => Some("\u{0438}\u{0304}"),
+        '\u{04e4}' | '\u{04e5}' => Some("\u{0438}\u{0308}"),
+        '\u{04e6}' | '\u{04e7}' => Some("\u{043e}\u{0308}"),
+        '\u{04ea}' | '\u{04eb}' => Some("\u{04e9}\u{0308}"),
+        '\u{04ec}' | '\u{04ed}' => Some("\u{044d}\u{0308}"),
+        '\u{04ee}' | '\u{04ef}' => Some("\u{0443}\u{0304}"),
+        '\u{04f0}' | '\u{04f1}' => Some("\u{0443}\u{0308}"),
+        '\u{04f2}' | '\u{04f3}' => Some("\u{0443}\u{030b}"),
+        '\u{04f4}' | '\u{04f5}' => Some("\u{0447}\u{0308}"),
+        '\u{04f8}' | '\u{04f9}' => Some("\u{044b}\u{0308}"),
+        _ => None,
+    };
+    if let Some(decomposed) = extra11 {
+        out.push_str(decomposed);
         return;
     }
     // Vietnamese / Latin Extended Additional two-mark
@@ -1192,13 +1273,31 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     }
     // Duplicate directory entries (routine tar shape)
     // dedupe everywhere else; health agrees.
+    let dir_only_keys: HashSet<&str> = exact
+        .iter()
+        .filter(|(_, (_, all_dirs))| *all_dirs)
+        .map(|(name, _)| *name)
+        .collect();
     h.duplicate_names = exact
         .into_iter()
         .filter(|(_, (n, all_dirs))| *n > 1 && !all_dirs)
         .map(|(name, _)| name.to_string())
         .collect();
     h.duplicate_names.sort();
-    h.case_collisions = folded.into_values().filter(|g| g.len() > 1).collect();
+    h.case_collisions = folded
+        .into_values()
+        .filter(|g| g.len() > 1)
+        // Spelling variants of one payload-free folder
+        // (`a/` + `a/./`) dedupe like exact duplicate
+        // dirs; they are not a case collision. A file
+        // or a differently-cased folder in the group
+        // still collides.
+        .filter(|g| {
+            let key0 = destination_key(&g[0]);
+            !(g.iter().all(|name| destination_key(name) == key0)
+                && g.iter().all(|name| dir_only_keys.contains(name.as_str())))
+        })
+        .collect();
     // File-is-parent on the destination fold, so `Docs` file
     // + `docs/a.txt` (one destination tree on Windows/macOS)
     // is named here exactly as extraction refuses it.
@@ -1360,8 +1459,10 @@ impl CreatePreflight {
         // over-cap or internally inconsistent one is not
         // ready however empty its problem list claims to be.
         self.problems.is_empty()
-            && self.files + self.directories > 0
-            && self.files + self.directories <= crate::MAX_CREATE_ITEMS
+            && self
+                .files
+                .checked_add(self.directories)
+                .is_some_and(|n| n > 0 && n <= crate::MAX_CREATE_ITEMS)
             && self.total_bytes <= crate::MAX_CREATE_BYTES
     }
     pub fn summary(&self) -> String {
@@ -1372,15 +1473,36 @@ impl CreatePreflight {
                 self.directories,
                 format_size(self.total_bytes)
             )
+        } else if self.problems.is_empty() {
+            // Forged/over-cap with no recorded problem:
+            // state the reason instead of a bare colon.
+            let reason = if self.total_bytes > crate::MAX_CREATE_BYTES {
+                "items exceed the in-memory create limit"
+            } else if self.files.checked_add(self.directories).is_none()
+                || self.files + self.directories > crate::MAX_CREATE_ITEMS
+            {
+                "more items than one archive may hold"
+            } else {
+                "nothing to archive"
+            };
+            format!("Not ready: {reason}")
         } else {
-            format!(
-                "Not ready: {}",
-                self.problems
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
+            // Bounded however long the forged problem
+            // list is; the tail is counted.
+            const SHOWN: usize = 8;
+            let mut parts: Vec<String> = self
+                .problems
+                .iter()
+                .take(SHOWN)
+                .map(|p| p.to_string())
+                .collect();
+            if self.problems.len() > SHOWN {
+                parts.push(format!(
+                    "... and {} more problem(s)",
+                    self.problems.len() - SHOWN
+                ));
+            }
+            format!("Not ready: {}", parts.join("; "))
         }
     }
 }

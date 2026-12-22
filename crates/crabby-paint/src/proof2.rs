@@ -731,6 +731,12 @@ mod tests {
         let mut icc = vec![0u8; 132 + 12 + 16];
         let size = icc.len() as u32;
         icc[0..4].copy_from_slice(&size.to_be_bytes());
+        // Proof round 11 (chief-call): header signatures
+        // must be printable, so the fixture carries real
+        // class/space/PCS signatures like a real profile.
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(b"RGB ");
+        icc[20..24].copy_from_slice(b"XYZ ");
         icc[36..40].copy_from_slice(b"acsp");
         icc[128..132].copy_from_slice(&1u32.to_be_bytes());
         icc[132..136].copy_from_slice(b"desc");

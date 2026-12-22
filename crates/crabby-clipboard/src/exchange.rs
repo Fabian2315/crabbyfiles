@@ -58,6 +58,14 @@ pub const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 /// candidates are counted in [`ImportReport::truncated`]
 /// instead of being applied.
 pub const MAX_IMPORT_ENTRIES: usize = 5_000;
+/// Byte budget for one export: entry text charged before
+/// the sensitivity scan (flag-set sensitive entries are
+/// O(1) and charged nothing), so a forged history cannot
+/// make export scan or materialise unbounded text. Equal
+/// to the import cap so a genuine export round-trips;
+/// entries past the budget are counted in
+/// [`ExportOutcome::truncated`], never silently dropped.
+pub const MAX_EXPORT_BYTES: usize = MAX_IMPORT_BYTES;
 /// JSON nesting cap for import parsing (exports nest 3 deep).
 const JSON_MAX_DEPTH: usize = 64;
 /// Total JSON values accepted in one import, so a small file
@@ -120,12 +128,29 @@ impl ExportFormat {
 
 /// Result of an export: the serialised text plus exactly
 /// what was included and what privacy withheld.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExportOutcome {
     pub text: String,
     pub exported: usize,
     /// Sensitive entries withheld (never exported).
     pub withheld_sensitive: usize,
+    /// Entries not examined/exported because the export
+    /// scan/output byte budget ran out; the export is a
+    /// prefix of the history, never silently partial.
+    pub truncated: usize,
+}
+
+/// Hand-written `Debug`: export text is clipboard content
+/// and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for ExportOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOutcome")
+            .field("text_bytes", &self.text.len())
+            .field("exported", &self.exported)
+            .field("withheld_sensitive", &self.withheld_sensitive)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// Export history newest-first. Sensitive entries are
@@ -133,8 +158,35 @@ pub struct ExportOutcome {
 pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome {
     let mut exported = 0usize;
     let mut withheld_sensitive = 0usize;
+    let mut truncated = 0usize;
+    let mut charged = 0usize;
     let mut visible = Vec::new();
-    for entry in &history.entries {
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            withheld_sensitive += 1;
+            continue;
+        }
+        // Length first: an over-cap hand-built entry is
+        // truncated from its size alone, never scanned.
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            truncated = history.entries.len() - index;
+            break;
+        }
+        // The charge estimates escaped output size so a
+        // history of control characters cannot amplify
+        // past the budget in JSON/CSV form.
+        let escape_extra = entry
+            .text
+            .bytes()
+            .filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\'))
+            .count()
+            .saturating_mul(5);
+        let cost = entry.text.len().saturating_add(escape_extra);
+        if charged.saturating_add(cost) > MAX_EXPORT_BYTES {
+            truncated = history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(cost);
         if entry.is_sensitive() {
             withheld_sensitive += 1;
         } else {
@@ -155,6 +207,7 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
         text,
         exported,
         withheld_sensitive,
+        truncated,
     }
 }
 
@@ -337,7 +390,7 @@ pub fn import_into(
     // before the cap is applied.
     let (mut candidates, counted_truncated) = match format {
         ExportFormat::Json => parse_json_candidates(text)?,
-        ExportFormat::Csv => parse_csv_candidates(text),
+        ExportFormat::Csv => parse_csv_candidates(text)?,
         ExportFormat::Text => parse_text_candidates(text),
     };
     let mut report = ImportReport::default();
@@ -472,7 +525,7 @@ const MAX_CSV_FIELDS_PER_ROW: usize = 1_024;
 // The final `push_field!` increment of the field budget
 // is accounting only; earlier increments gate storage.
 #[allow(unused_assignments)]
-fn parse_csv_rows(text: &str) -> (Vec<Vec<String>>, usize) {
+fn parse_csv_rows(text: &str) -> Result<(Vec<Vec<String>>, usize), String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut extra_rows = 0usize;
     let mut stored_fields = 0usize;
@@ -556,18 +609,23 @@ fn parse_csv_rows(text: &str) -> (Vec<Vec<String>>, usize) {
             }
         }
     }
+    if in_quotes {
+        // EOF inside a quoted field: the file is truncated,
+        // not a candidate with a short tail.
+        return Err("CSV import ends inside a quoted field".into());
+    }
     if field_started || !field.is_empty() || !row.is_empty() {
         push_field!();
         push_row!();
     }
-    (rows, extra_rows)
+    Ok((rows, extra_rows))
 }
 
-fn parse_csv_candidates(text: &str) -> (Vec<Candidate>, usize) {
-    let (rows, extra_rows) = parse_csv_rows(text);
+fn parse_csv_candidates(text: &str) -> Result<(Vec<Candidate>, usize), String> {
+    let (rows, extra_rows) = parse_csv_rows(text)?;
     let mut rows = rows.into_iter();
     let Some(first) = rows.next() else {
-        return (Vec::new(), extra_rows);
+        return Ok((Vec::new(), extra_rows));
     };
     let header: Vec<String> = first
         .iter()
@@ -609,7 +667,7 @@ fn parse_csv_candidates(text: &str) -> (Vec<Candidate>, usize) {
             }
         })
         .collect();
-    (candidates, extra_rows)
+    Ok((candidates, extra_rows))
 }
 
 // ---------- minimal bounded JSON value parser ----------
@@ -671,6 +729,8 @@ impl<'a> JsonParser<'a> {
             b'{' => {
                 self.pos += 1;
                 let mut pairs = Vec::new();
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 self.skip_ws();
                 if self.peek()? == b'}' {
                     self.pos += 1;
@@ -682,6 +742,12 @@ impl<'a> JsonParser<'a> {
                         return Err("JSON object key must be a string".into());
                     }
                     let key = self.string()?;
+                    // Duplicate keys are ambiguous (first-
+                    // vs last-wins differs across parsers);
+                    // refuse rather than pick one.
+                    if !seen_keys.insert(key.clone()) {
+                        return Err("duplicate key in JSON import object".into());
+                    }
                     self.skip_ws();
                     if self.peek()? != b':' {
                         return Err("expected ':' in JSON object".into());
@@ -922,6 +988,23 @@ fn parse_json_candidates(text: &str) -> Result<(Vec<Candidate>, usize), String> 
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err("trailing content after JSON import".into());
+    }
+    if let Json::Obj(_) = &root {
+        // A declared format/version that is not ours is a
+        // different file wearing our shape; refuse it
+        // rather than importing its entries under our
+        // rules. Absent fields stay lenient (bare
+        // `{"entries": [...]}` from other tools).
+        if let Some(format) = root.get("format") {
+            if format.as_str() != Some("crabby-clipboard-export") {
+                return Err("JSON import format is not crabby-clipboard-export".into());
+            }
+        }
+        if let Some(version) = root.get("version") {
+            if !matches!(version, Json::Num(1)) {
+                return Err("unsupported JSON import version".into());
+            }
+        }
     }
     let items = match &root {
         Json::Arr(items) => items,

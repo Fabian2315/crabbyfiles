@@ -1132,3 +1132,52 @@ not callables, optional-parameter ODS spelling and
 Excel/LibreOffice recalculation of all spellings/edge
 semantics unverified (testing backlog), no GUI
 function-picker entry.
+Complex-number family closed (chief lane 4, 2026-12-22):
+Sheets `COMPLEX` and all 25 `IM*` functions
+(`IMABS`/`IMAGINARY`/`IMARGUMENT`/`IMCONJUGATE`/`IMCOS`/
+`IMCOSH`/`IMCOT`/`IMCSC`/`IMCSCH`/`IMDIV`/`IMEXP`/`IMLN`/
+`IMLOG10`/`IMLOG2`/`IMPOWER`/`IMPRODUCT`/`IMREAL`/`IMSEC`/
+`IMSECH`/`IMSIN`/`IMSINH`/`IMSQRT`/`IMSUB`/`IMSUM`/`IMTAN`)
+as real evaluated functions (previously entirely absent,
+so engineering workbooks imported them as dead names).
+Excel `a+bi`/`a+bj` text parse/format in
+`src/complex_funcs.rs` (pure-real/pure-imaginary spellings,
+scientific coefficients, suffix preserved, mixed suffixes
+`#VALUE!`), principal-branch roots/logs/powers, poles and
+overflow `#NUM!`, `IMARGUMENT(0)` `#DIV/0!`, logicals
+refused, elementwise array broadcast/spill. Pre-2007
+built-in names, so bare spelling in both .xlsx and .ods,
+round-tripped on import/export. Still open: lowercase
+`i`/`j` suffixes only, interior spaces refused,
+coefficients print at 15 significant digits (last-bit
+round-trip loss), `IMABS` via `hypot` can return finite
+where Excel might overflow at ~1e308 components,
+Excel/LibreOffice recalculation unverified (testing
+backlog), no GUI function-picker entry.
+Engineering base-conversion + CONVERT family closed
+(chief lane 4 NEXT, 2026-12-22): Sheets `BIN2DEC`/
+`BIN2HEX`/`BIN2OCT`, `DEC2BIN`/`DEC2HEX`/`DEC2OCT`,
+`HEX2BIN`/`HEX2DEC`/`HEX2OCT`, `OCT2BIN`/`OCT2DEC`/
+`OCT2HEX` and `CONVERT` as real evaluated functions
+(previously entirely absent, so engineering workbooks
+imported them as dead names). Excel fixed-width model in
+`src/convert_funcs.rs`: 10-character spellings with the
+sign bit at 10/30/40 bits, two's-complement negatives,
+result constrained to the destination signed range
+(`HEX2BIN` only -512..=511), `places` padding 1..=10
+ignored for negatives, invalid digits/over-long
+spellings `#NUM!`, decimal input truncated toward zero.
+`CONVERT` covers the Excel unit table (mass, distance,
+time with a 365.25-day year, pressure, force, energy,
+power, magnetism, temperature incl. Rankine/Reaumur
+with below-absolute-zero `#NUM!`, volume, area,
+information, speed), case-sensitive codes with aliases,
+SI prefixes on metric units (squared/cubed for
+`m2`/`m3`), binary prefixes on `bit`/`byte`, unknown or
+cross-category units `#N/A`, elementwise broadcast.
+Pre-2007 built-ins, bare spelling in both .xlsx and
+.ods. Still open: Excel/LibreOffice recalculation of
+edge semantics unverified (places error precedence,
+exact prefixable-unit set, mmHg factor, `ms`-style
+prefix readings), no GUI function-picker entry, no
+real Windows/macOS proof.

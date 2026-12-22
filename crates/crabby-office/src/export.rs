@@ -6798,6 +6798,24 @@ mod tests {
             crabby_formula_to_odf("GROUPBY(A1:A6,C1:C6,SUM,3)"),
             "COM.MICROSOFT.GROUPBY([.A1:.A6];[.C1:.C6];SUM;3)"
         );
+        // Complex family: pre-2007 built-ins, bare in both
+        // .xlsx and .ods (no _xlfn. / COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("IMABS(COMPLEX(3,4))+IMREAL(A1)"),
+            "IMABS(COMPLEX(3,4))+IMREAL(A1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("IMSUM(A1,\"1+i\")"),
+            "IMSUM([.A1];\"1+i\")"
+        );
+        // Engineering convert family: pre-2007 built-ins,
+        // bare in both .xlsx and .ods (no _xlfn. /
+        // COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")"),
+            "BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")"
+        );
+        assert_eq!(crabby_formula_to_odf("DEC2HEX(A1,4)"), "DEC2HEX([.A1];4)");
         assert_eq!(
             crabby_formula_to_odf("REGEXEXTRACT(A1,\"\\d+\")"),
             "COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\")"

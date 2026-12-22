@@ -1613,55 +1613,67 @@ pub fn mmck_queue(lambda: f64, mu: f64, servers: u32, capacity: u32) -> Option<Q
     }
     let a = lambda / mu;
     // Unnormalised weights w_n = a^n / n! (n <= c),
-    // a^n / (c! c^(n-c)) (n > c), rescaled periodically.
-    let mut weights = Vec::with_capacity(capacity as usize + 1);
+    // a^n / (c! c^(n-c)) (n > c), built relative to the peak
+    // weight. The ratios w_n / w_{n-1} = a / min(n, c) fall
+    // monotonically, so the peak is at capacity when a >= c
+    // and near n = a otherwise; walking outward from it
+    // every weight is <= 1 and the aggregates accumulate in
+    // one O(K) pass. (Rescaling the stored weights whenever
+    // w overflowed rescanned all of them per step at high
+    // load: O(K^2), and w stayed infinite anyway.)
+    let servers = servers as usize;
+    let capacity = capacity as usize;
+    let peak = if a >= servers as f64 {
+        capacity
+    } else {
+        (a.floor() as usize).min(capacity)
+    };
+    let (mut total, mut system_sum, mut busy_sum, mut wait_sum) = (0.0, 0.0, 0.0, 0.0);
+    let (mut empty_weight, mut blocked_weight) = (0.0, 0.0);
+    let mut add = |n: usize, w: f64| {
+        total += w;
+        system_sum += n as f64 * w;
+        busy_sum += n.min(servers) as f64 * w;
+        if n >= servers {
+            wait_sum += w;
+        }
+        if n == 0 {
+            empty_weight = w;
+        }
+        if n == capacity {
+            blocked_weight = w;
+        }
+    };
     let mut w = 1.0f64;
-    weights.push(w);
-    for n in 1..=capacity {
-        let denom = (n.min(servers)) as f64;
-        w *= a / denom;
-        if !fin(w) || w > 1e250 {
-            // Rescale everything so far; ratios are preserved.
-            for x in weights.iter_mut() {
-                *x *= 1e-250;
-            }
-            w *= 1e-250;
+    for n in (0..=peak).rev() {
+        add(n, w);
+        if n > 0 {
+            w *= n.min(servers) as f64 / a;
         }
-        if w == 0.0 && a > 0.0 {
-            // Underflowed tail: remaining weights are negligible
-            // only if the ratio a/c < 1 keeps shrinking them.
-            if a >= servers as f64 {
-                return None;
-            }
-            weights.resize(capacity as usize + 1, 0.0);
-            break;
-        }
-        weights.push(w);
     }
-    let total: f64 = weights.iter().sum();
+    let mut w = 1.0f64;
+    for n in (peak + 1)..=capacity {
+        w *= a / n.min(servers) as f64;
+        add(n, w);
+    }
     if !fin(total) || total <= 0.0 {
         return None;
     }
-    let probs: Vec<f64> = weights.iter().map(|x| x / total).collect();
-    let prob_blocked = probs[capacity as usize];
-    let mean_system: f64 = probs.iter().enumerate().map(|(n, p)| n as f64 * p).sum();
-    let mean_busy: f64 = probs
-        .iter()
-        .enumerate()
-        .map(|(n, p)| (n.min(servers as usize)) as f64 * p)
-        .sum();
+    let prob_blocked = blocked_weight / total;
+    let mean_system = system_sum / total;
+    let mean_busy = busy_sum / total;
     // Throughput = mu * mean busy servers. The textbook
     // lambda * (1 - prob_blocked) cancels to exactly 0
     // when blocking rounds to 1 at high load, reporting
     // zero sojourn/wait for a permanently full system.
     let lambda_eff = mu * mean_busy;
     let mean_queue = mean_system - mean_busy;
-    let prob_wait: f64 = probs[servers as usize..].iter().sum();
+    let prob_wait = wait_sum / total;
     let m = QueueMetrics {
         utilization: a / servers as f64,
         prob_wait,
         prob_blocked,
-        prob_empty: probs[0],
+        prob_empty: empty_weight / total,
         mean_in_system: mean_system,
         mean_in_queue: mean_queue,
         mean_sojourn: if lambda_eff > 0.0 {

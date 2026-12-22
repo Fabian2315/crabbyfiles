@@ -46,6 +46,7 @@
 //! - [`proof6`]: hostile/false-ready depth round 6.
 //! - [`proof7`]: hostile/false-ready depth round 7.
 //! - [`proof10`]: hostile/false-ready depth round 10.
+//! - [`proof11`]: hostile/false-ready depth round 11.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -75,6 +76,7 @@ pub mod library;
 pub mod metadata;
 pub mod prefs;
 pub mod proof10;
+pub mod proof11;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;
@@ -168,20 +170,64 @@ pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
 /// codecs are a hard wall): an explicit open says so instead of a
 /// generic unknown-format error, and the gallery never lists them.
 pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
+    // JPEG XL container signature box, and the raw
+    // codestream signature: named like AVIF/HEIC instead
+    // of a generic unknown-format error.
+    if data.starts_with(&[0xFF, 0x0A]) || data.starts_with(b"\x00\x00\x00\x0cJXL \r\n\x87\n") {
+        return Some("JPEG XL");
+    }
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
     }
-    match &data[8..12] {
-        b"avif" | b"avis" => Some("AVIF"),
-        b"heic" | b"heix" | b"hevc" | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
-        _ => None,
+    // The declared box shape decides where the brands
+    // live: size 1 is the 64-bit largesize form (brands
+    // after it), size 0 extends to EOF, and a box too
+    // small to hold major+minor contains no brand at all,
+    // whatever bytes follow it.
+    let size32 = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let (brand_at, box_end) = match size32 {
+        0 => (8usize, data.len()),
+        1 => {
+            if data.len() < 24 {
+                return None;
+            }
+            let largesize = u64::from_be_bytes(data[8..16].try_into().ok()?);
+            if largesize < 24 {
+                return None;
+            }
+            (16usize, (largesize as usize).min(data.len()))
+        }
+        size if size < 16 => return None,
+        size => (8usize, (size as usize).min(data.len())),
+    };
+    let brand_name = |brand: &[u8]| -> Option<&'static str> {
+        match brand {
+            b"avif" | b"avis" | b"avci" => Some("AVIF"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+            | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
+            b"jxl " => Some("JPEG XL"),
+            _ => None,
+        }
+    };
+    // Major brand first, then compatible brands: an isom
+    // file declaring avif compatibility is still an AVIF
+    // this viewer cannot decode.
+    let mut at = brand_at;
+    while at + 4 <= box_end {
+        if let Some(kind) = brand_name(&data[at..at + 4]) {
+            return Some(kind);
+        }
+        // Skip the minor version between major and
+        // compatible brands.
+        at += if at == brand_at { 8 } else { 4 };
     }
+    None
 }
 
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
     if let Some(kind) = unsupported_bmff_brand(data) {
         return Err(format!(
-            "{kind} is not supported yet (no AV1/HEVC decoder); convert to JPEG/PNG to view"
+            "{kind} is not supported yet (no decoder for it); convert to JPEG/PNG to view"
         ));
     }
     if formats::is_ico(data) {

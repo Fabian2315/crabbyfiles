@@ -6744,6 +6744,13 @@ fn encode_settings_full(st: &Settings) -> String {
 
 fn decode_settings_full(text: &str) -> Settings {
     let mut st = Settings::default();
+    // The encoder emits LF only (a literal CR in a value
+    // is escaped as `\r`): a raw CR anywhere is a CRLF
+    // file no encoder wrote, not line endings to repair
+    // (proof round 11).
+    if text.contains('\r') {
+        return st;
+    }
     // The header is the version gate (proof round 10):
     // no header, a future version, or a respelled header
     // must not be reinterpreted as v2 records. A v1 file
@@ -6800,9 +6807,30 @@ fn decode_settings_full(text: &str) -> Settings {
         };
         records.push((key, value));
     }
-    let duplicated = |key: &str| {
-        SINGLETON_KEYS.contains(&key) && records.iter().filter(|(k, _)| *k == key).count() > 1
-    };
+    // Count once (the per-record rescan was quadratic in
+    // record count). A case/space variant of a known key
+    // poisons the key like a duplicate: the file displays
+    // one value and would apply another (proof 11).
+    let mut key_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (k, _) in &records {
+        *key_counts.entry(k).or_insert(0) += 1;
+    }
+    let poisoned: Vec<&str> = SINGLETON_KEYS
+        .iter()
+        .copied()
+        .filter(|key| {
+            key_counts.get(key).copied().unwrap_or(0) > 1
+                || records
+                    .iter()
+                    .any(|(k, _)| *k != *key && k.trim().eq_ignore_ascii_case(key))
+        })
+        .collect();
+    let duplicated = |key: &str| poisoned.contains(&key);
+    // Recents are collected whole and refused whole past
+    // the cap or on duplicates, never truncated/deduped
+    // into a different history (proof round 11).
+    let mut recent_colors: Vec<u32> = Vec::new();
+    let mut recent_files: Vec<String> = Vec::new();
     for (key, value) in &records {
         if duplicated(key) {
             continue;
@@ -6847,9 +6875,7 @@ fn decode_settings_full(text: &str) -> Settings {
             "text-bold" => st.text_bold = parse_canonical_bool(&value),
             "recent-color" => {
                 if let Some(c) = parse_canonical_hex_color(&value) {
-                    if st.recent_colors.len() < 8 && !st.recent_colors.contains(&c) {
-                        st.recent_colors.push(c);
-                    }
+                    recent_colors.push(c);
                 }
             }
             "recent-file" => {
@@ -6860,14 +6886,29 @@ fn decode_settings_full(text: &str) -> Settings {
                 if !path.is_empty()
                     && path.len() <= 1024
                     && !path.chars().any(|c| c.is_control() || is_format_control(c))
-                    && st.recent_files.len() < 8
-                    && !st.recent_files.contains(&path)
                 {
-                    st.recent_files.push(path);
+                    recent_files.push(path);
                 }
             }
             _ => {}
         }
+    }
+    let distinct = |items: &[String]| {
+        items
+            .iter()
+            .enumerate()
+            .all(|(i, x)| !items[..i].contains(x))
+    };
+    if recent_colors.len() <= 8
+        && recent_colors
+            .iter()
+            .enumerate()
+            .all(|(i, c)| !recent_colors[..i].contains(c))
+    {
+        st.recent_colors = recent_colors;
+    }
+    if recent_files.len() <= 8 && distinct(&recent_files) {
+        st.recent_files = recent_files;
     }
     st
 }
@@ -7116,6 +7157,28 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
     let mut seen_view = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
+        // `--` ends flag parsing: the rest are positional
+        // paths even when they look like flags, so a file
+        // named `-odd.png` can be opened (proof 11).
+        if arg == "--" {
+            let mut any = false;
+            for path in it.by_ref() {
+                any = true;
+                if path.is_empty() || a.open.is_some() {
+                    return Err(format!(
+                        "multiple files given ({path:?}); open one at a time (try --help)"
+                    ));
+                }
+                a.open = Some(path);
+            }
+            if !any {
+                return Err("-- needs a file after it (try --help)".into());
+            }
+            break;
+        }
+        if arg.is_empty() {
+            return Err("empty argument (try --help)".into());
+        }
         // Only `--flag=value` splits on '=': a positional
         // path may itself contain '=' (photo=final.png) and
         // must reach the opener whole, not truncated at it.
@@ -7128,11 +7191,24 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
             (arg.clone(), None)
         };
         let value = |it: &mut I::IntoIter, name: &str| -> Result<String, String> {
-            inline
-                .clone()
-                .or_else(|| it.next())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("{name} needs a value"))
+            if let Some(v) = inline.clone() {
+                // Inline values may start with '-' (a real
+                // path); only emptiness refuses.
+                if v.is_empty() {
+                    return Err(format!("{name} needs a value"));
+                }
+                return Ok(v);
+            }
+            match it.next() {
+                // A flag where a value belongs is a missing
+                // value, not a file named "--demo"
+                // (proof round 11).
+                Some(v) if v.len() > 1 && v.starts_with('-') => Err(format!(
+                    "{name} needs a value (got flag {v:?}; use {name}=<value> for a value starting with '-')"
+                )),
+                Some(v) if !v.is_empty() => Ok(v),
+                _ => Err(format!("{name} needs a value")),
+            }
         };
         // Boolean flags take no value: `--demo=false`
         // must not enable the demo (proof round 10).
@@ -7261,6 +7337,33 @@ mod parse_args_tests {
             assert!(parse(&args).is_err(), "args accepted: {args:?}");
         }
         assert!(parse(&["--demo", "--help"]).is_ok());
+    }
+
+    #[test]
+    fn proof11_flag_values_are_not_flags_and_dashdash_works() {
+        // A flag where a value belongs is a missing
+        // value, not a file literally named "--demo"
+        // (proof round 11): `--open --demo` opened a
+        // file called --demo and never enabled the demo.
+        for args in [
+            vec!["--open", "--demo"],
+            vec!["--render", "--demo"],
+            vec!["--view", "--demo"],
+            vec!["--theme", "--demo"],
+            vec!["--locale", "--demo"],
+            vec!["--open", "-h"],
+        ] {
+            assert!(parse(&args).is_err(), "args accepted: {args:?}");
+        }
+        // Inline values may still start with '-' (a real
+        // path), and `--` ends flag parsing so a file
+        // named like a flag can be opened positionally.
+        let a = parse(&["--open=-odd.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("-odd.png"));
+        let a = parse(&["--", "-odd.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("-odd.png"));
+        assert!(parse(&["--"]).is_err(), "bare -- accepted");
+        assert!(parse(&["--", "a.png", "b.png"]).is_err());
     }
 
     #[test]
@@ -8689,6 +8792,44 @@ mod gui_wiring_tests {
         // a different file.
         let st = decode_settings_full("crabby-paint settings v2\nrecent-file\t /tmp/a.png \n");
         assert_eq!(st.recent_files, vec![" /tmp/a.png ".to_string()]);
+    }
+
+    #[test]
+    fn proof11_settings_case_variant_crlf_and_recents_are_honest() {
+        // A case-variant of a known key poisons the key
+        // like a duplicate: the file displays one tool
+        // and would apply another (proof round 11).
+        let st = decode_settings_full("crabby-paint settings v2\ntool\t1\nTool\t2\n");
+        assert_eq!(st.tool, None, "case-variant key ignored beside canonical");
+        let st = decode_settings_full("crabby-paint settings v2\nTOOL\t2\n");
+        assert_eq!(st.tool, None);
+        // The encoder emits LF only; a CRLF file is a
+        // spelling no encoder wrote and must not be
+        // line-ending-repaired into settings.
+        let st = decode_settings_full("crabby-paint settings v2\r\ntool\t1\r\n");
+        assert_eq!(st, Settings::default(), "CRLF settings repaired");
+        // Recents past the cap, or duplicated, refuse the
+        // list whole instead of silently truncating /
+        // deduping into a different history that the
+        // next persist would write back as truth.
+        let mut text = String::from("crabby-paint settings v2\n");
+        for i in 0..9 {
+            text.push_str(&format!("recent-file\t/tmp/f{i}.png\n"));
+        }
+        assert!(
+            decode_settings_full(&text).recent_files.is_empty(),
+            "over-cap recents truncated"
+        );
+        let st = decode_settings_full(
+            "crabby-paint settings v2\nrecent-color\tff000000\nrecent-color\tff000000\n",
+        );
+        assert!(st.recent_colors.is_empty(), "duplicate recents deduped");
+        // Eight distinct recents still load.
+        let mut text = String::from("crabby-paint settings v2\n");
+        for i in 0..8 {
+            text.push_str(&format!("recent-file\t/tmp/f{i}.png\n"));
+        }
+        assert_eq!(decode_settings_full(&text).recent_files.len(), 8);
     }
 
     #[test]

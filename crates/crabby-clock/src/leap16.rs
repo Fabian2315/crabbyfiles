@@ -1985,7 +1985,7 @@ impl QuartzCron16 {
         let Some(date) = CivilDate::from_days(days) else {
             return false;
         };
-        self.day_matches16(date) && self.times_of_day16().contains(&sod)
+        self.day_matches16(date) && self.times_of_day16().binary_search(&sod).is_ok()
     }
 
     /// First fire instant strictly after `after_unix`, at
@@ -2000,6 +2000,7 @@ impl QuartzCron16 {
         let offset_secs = i64::from(offset_min) * 60;
         let local = after_unix.checked_add(offset_secs)?;
         let first_day = local.div_euclid(86_400);
+        let start_sod = local.rem_euclid(86_400) as u32;
         let times = self.times_of_day16();
         for delta in 0..=MAX_QUARTZ_SEARCH_DAYS16 {
             let day = first_day.checked_add(delta)?;
@@ -2009,7 +2010,15 @@ impl QuartzCron16 {
             if !self.day_matches16(date) {
                 continue;
             }
-            for &sod in &times {
+            // Binary-search past today's elapsed times
+            // instead of rescanning from midnight (a
+            // per-second expression has 86,400 of them).
+            let idx = if delta == 0 {
+                times.partition_point(|&sod| sod <= start_sod)
+            } else {
+                0
+            };
+            if let Some(&sod) = times.get(idx) {
                 let candidate = day
                     .checked_mul(86_400)?
                     .checked_add(i64::from(sod))?
@@ -2025,14 +2034,62 @@ impl QuartzCron16 {
     /// The next `count` fire instants after `after_unix`
     /// (capped at [`MAX_QUARTZ_OCCURRENCES16`]).
     pub fn next_n16(&self, after_unix: i64, offset_min: i32, count: usize) -> Vec<i64> {
+        // Walk days once with the times-of-day computed
+        // once. Delegating to `next_after16` per occurrence
+        // rebuilt and re-sorted up to 86,400 times and
+        // rescanned them from midnight each time, which is
+        // quadratic in the occurrence count for dense
+        // expressions. Semantics match repeated
+        // `next_after16`: each next fire may lie up to
+        // `MAX_QUARTZ_SEARCH_DAYS16` days past the previous.
+        let target = count.min(MAX_QUARTZ_OCCURRENCES16);
         let mut out = Vec::new();
-        let mut cursor = after_unix;
-        while out.len() < count.min(MAX_QUARTZ_OCCURRENCES16) {
-            let Some(next) = self.next_after16(cursor, offset_min) else {
+        if target == 0 || !bounded_unix16(after_unix) || !(-12 * 60..=14 * 60).contains(&offset_min)
+        {
+            return out;
+        }
+        let offset_secs = i64::from(offset_min) * 60;
+        let Some(local) = after_unix.checked_add(offset_secs) else {
+            return out;
+        };
+        let first_day = local.div_euclid(86_400);
+        let start_sod = local.rem_euclid(86_400) as u32;
+        let times = self.times_of_day16();
+        if times.is_empty() {
+            return out;
+        }
+        let mut day = first_day;
+        let mut limit_day = first_day.saturating_add(MAX_QUARTZ_SEARCH_DAYS16);
+        while out.len() < target && day <= limit_day {
+            if let Some(date) = CivilDate::from_days(day) {
+                if self.day_matches16(date) {
+                    let idx = if day == first_day {
+                        times.partition_point(|&sod| sod <= start_sod)
+                    } else {
+                        0
+                    };
+                    for &sod in &times[idx..] {
+                        let Some(candidate) = day
+                            .checked_mul(86_400)
+                            .and_then(|v| v.checked_add(i64::from(sod)))
+                            .and_then(|v| v.checked_sub(offset_secs))
+                        else {
+                            return out;
+                        };
+                        if candidate > after_unix {
+                            out.push(candidate);
+                            limit_day = day.saturating_add(MAX_QUARTZ_SEARCH_DAYS16);
+                            if out.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(next_day) = day.checked_add(1) else {
                 break;
             };
-            out.push(next);
-            cursor = next;
+            day = next_day;
         }
         out
     }

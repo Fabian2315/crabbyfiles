@@ -519,9 +519,9 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                         value_start += 1;
                     }
                 }
-                if let Some(end) = value_span(chars, value_start) {
+                if let Some((start, end)) = value_span_quoted(chars, value_start) {
                     out.push(Candidate {
-                        start: value_start,
+                        start,
                         end,
                         kind: SecretKind::CliFlag,
                     });
@@ -561,15 +561,10 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                         value_start = Some(k);
                     }
                 }
-                if let Some(mut vs) = value_start {
-                    // Skip an opening quote; redact inside it.
-                    let quoted = vs < chars.len() && (chars[vs] == '"' || chars[vs] == '\'');
-                    if quoted {
-                        vs += 1;
-                    }
-                    if let Some(end) = value_span(chars, vs) {
+                if let Some(vs) = value_start {
+                    if let Some((start, end)) = value_span_quoted(chars, vs) {
                         out.push(Candidate {
-                            start: vs,
+                            start,
                             end,
                             kind: if name.chars().all(|c| !c.is_ascii_lowercase()) {
                                 SecretKind::EnvAssignment
@@ -586,6 +581,47 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
             continue;
         }
         i += 1;
+    }
+}
+
+/// Value span honouring quotes: `"correct horse battery"`
+/// is one value, spaces included (proof round 11: the
+/// unquoted span stopped at the first space, leaking the
+/// rest of a quoted secret). Returns the span *inside*
+/// the quotes so the quotes themselves survive. An
+/// unterminated quote runs to end of input — over-redact
+/// rather than leak.
+fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    if at < chars.len() && (chars[at] == '"' || chars[at] == '\'') {
+        let quote = chars[at];
+        let start = at + 1;
+        let mut end = start;
+        while end < chars.len() && chars[end] != quote && chars[end] != '\n' {
+            // Backslash escapes the next char inside double
+            // quotes; it does not end the value.
+            if quote == '"' && chars[end] == '\\' && end + 1 < chars.len() {
+                end += 1;
+            }
+            end += 1;
+        }
+        if end - start < MIN_SECRET_CHARS {
+            return None;
+        }
+        let lower: String = chars[start..end]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if matches!(
+            lower.trim(),
+            "null" | "true" | "false" | "none" | "undefined" | "changeme" | "example"
+        ) || starts_with_at(chars, start, "[REDACTED")
+            || starts_with_at(chars, start, "${")
+        {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        value_span(chars, at).map(|end| (at, end))
     }
 }
 

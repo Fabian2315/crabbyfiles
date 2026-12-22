@@ -172,6 +172,24 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
     }
     let version = be_u32(bytes, 8).ok_or("truncated ICC header")?;
     let intent_code = be_u32(bytes, 64).ok_or("truncated ICC header")?;
+    // An out-of-range intent mapped to None was
+    // indistinguishable from absent, and non-printable
+    // signatures collapsed distinct values onto "????"
+    // (proof round 11).
+    if intent_code > 3 {
+        return Err("ICC rendering intent code is outside 0..=3".into());
+    }
+    let printable_sig = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .is_some_and(|b| b.iter().all(|c| (0x20..=0x7e).contains(c)))
+    };
+    if !printable_sig(12) || !printable_sig(16) || !printable_sig(20) {
+        return Err("ICC header signature is not printable ASCII".into());
+    }
+    if !printable_sig(80) && bytes.get(80..84) != Some(&[0, 0, 0, 0]) {
+        return Err("ICC creator signature is not printable ASCII".into());
+    }
 
     let mut tags = Vec::new();
     if bytes.len() >= 132 {
@@ -187,7 +205,15 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
         }
         for i in 0..count {
             let at = 132 + i * 12;
+            if !printable_sig(at) {
+                return Err("ICC tag signature is not printable ASCII".into());
+            }
             let sig = signature(bytes, at).ok_or("truncated ICC tag")?;
+            // Duplicate signatures: readers disagree on
+            // which entry wins (proof round 11).
+            if tags.iter().any(|t: &IccTag| t.signature == sig) {
+                return Err(format!("duplicate ICC tag {sig:?}"));
+            }
             let offset = be_u32(bytes, at + 4).ok_or("truncated ICC tag")?;
             let size = be_u32(bytes, at + 8).ok_or("truncated ICC tag")?;
             let end = (offset as u64)
@@ -515,6 +541,40 @@ pub struct ExifSummary {
     pub little_endian: bool,
 }
 
+/// `YYYY:MM:DD HH:MM:SS` with in-range fields.
+fn valid_exif_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 19
+        || b[4] != b':'
+        || b[7] != b':'
+        || b[10] != b' '
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let num = |at: usize| -> Option<u32> {
+        let (hi, lo) = (b[at], b[at + 1]);
+        if hi.is_ascii_digit() && lo.is_ascii_digit() {
+            Some((hi - b'0') as u32 * 10 + (lo - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    let year_ok = b[..4].iter().all(|c| c.is_ascii_digit());
+    match (num(5), num(8), num(11), num(14), num(17)) {
+        (Some(mo), Some(d), Some(h), Some(mi), Some(sec)) => {
+            year_ok
+                && (1..=12).contains(&mo)
+                && (1..=31).contains(&d)
+                && h <= 23
+                && mi <= 59
+                && sec <= 60
+        }
+        _ => false,
+    }
+}
+
 /// Parse an EXIF TIFF block (the bytes after `Exif\0\0` in a
 /// JPEG APP1, or a raw TIFF header). IFD0 only; every offset
 /// and count is checked against the buffer.
@@ -662,6 +722,43 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
             if u16_at(at + 2) != Some(want) {
                 return Err(format!("EXIF tag {tag:#06x} has the wrong type"));
             }
+            // Counts and termination are part of the
+            // value (proof round 11): orientation/rational
+            // count != 1 was first-wins or absent-looking,
+            // a zero denominator read as absent, and ASCII
+            // junk after an embedded NUL was discarded.
+            let count = u32_at(at + 4).ok_or("truncated EXIF entry")?;
+            let raw = value_bytes(at).ok_or("EXIF value runs past the block")?;
+            match want {
+                2 => {
+                    if count == 0 || raw.len() > MAX_METADATA_STRING_CHARS + 1 {
+                        return Err(format!("EXIF tag {tag:#06x} ASCII count is invalid"));
+                    }
+                    if let Some(nul) = raw.iter().position(|&b| b == 0) {
+                        if raw[nul + 1..].iter().any(|&b| b != 0) {
+                            return Err(format!(
+                                "EXIF tag {tag:#06x} has junk after its NUL terminator"
+                            ));
+                        }
+                    }
+                }
+                3 | 5 => {
+                    if count != 1 {
+                        return Err(format!("EXIF tag {tag:#06x} count is not 1"));
+                    }
+                    if want == 5 {
+                        let den = if little {
+                            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
+                        } else {
+                            u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])
+                        };
+                        if den == 0 {
+                            return Err(format!("EXIF tag {tag:#06x} denominator is zero"));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         match tag {
             0x010F => summary.make = ascii(at),
@@ -685,7 +782,18 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
             0x011A => summary.x_resolution = rational(at),
             0x011B => summary.y_resolution = rational(at),
             0x0131 => summary.software = ascii(at),
-            0x0132 => summary.datetime = ascii(at),
+            0x0132 => {
+                // A DateTime that is not a date is corrupt,
+                // not a string to report verbatim; the
+                // all-zero spelling is the honest "unknown"
+                // and reads as absent (proof round 11).
+                summary.datetime = match ascii(at) {
+                    None => None,
+                    Some(s) if s == "0000:00:00 00:00:00" => None,
+                    Some(s) if valid_exif_datetime(&s) => Some(s),
+                    Some(_) => return Err("EXIF DateTime is not a valid date".into()),
+                };
+            }
             _ => {}
         }
     }

@@ -47,6 +47,15 @@ impl FuzzyMatch {
     /// Indices that do not land in the string are dropped
     /// rather than panicking on a stale candidate.
     pub fn byte_indices(&self, candidate: &str) -> Vec<usize> {
+        // A forged match (duplicate / out-of-order / stale /
+        // over-cap indices) is refused whole: silently
+        // dropping or keeping pieces highlighted the wrong
+        // characters as if the match were real (proof11).
+        if self.char_indices.len() > MAX_QUERY_CHARS
+            || self.char_indices.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Vec::new();
+        }
         // Resolve only the wanted indices in one scan; never
         // materialise a start offset for every char of a
         // (possibly forged, oversized) candidate.
@@ -60,6 +69,9 @@ impl FuzzyMatch {
                     break;
                 }
             }
+        }
+        if found.len() != wanted.len() {
+            return Vec::new();
         }
         self.char_indices
             .iter()
@@ -320,10 +332,54 @@ mod tests {
         let huge_c = "a".repeat(4_000_000);
         assert!(fuzzy_match("a", &huge_c).is_none());
         // byte_indices on a huge candidate with one index.
+        // proof11: a stale index refuses the whole match
+        // instead of silently dropping to a partial highlight.
         let m = FuzzyMatch {
             score: 0,
             char_indices: vec![0, usize::MAX],
         };
-        assert_eq!(m.byte_indices(&huge_c), vec![0]);
+        assert_eq!(m.byte_indices(&huge_c), Vec::<usize>::new());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_forged_match_indices_refused_whole() {
+        let dup = FuzzyMatch {
+            score: 1,
+            char_indices: vec![0, 0, 1],
+        };
+        assert!(
+            dup.byte_indices("abc").is_empty(),
+            "duplicate indices silently kept"
+        );
+        let unsorted = FuzzyMatch {
+            score: 1,
+            char_indices: vec![2, 0],
+        };
+        assert!(
+            unsorted.byte_indices("abc").is_empty(),
+            "out-of-order indices silently kept"
+        );
+        let stale = FuzzyMatch {
+            score: 1,
+            char_indices: vec![0, 99],
+        };
+        assert!(
+            stale.byte_indices("abc").is_empty(),
+            "stale index silently dropped, partial highlight"
+        );
+        let huge = FuzzyMatch {
+            score: 1,
+            char_indices: (0..100_000).collect(),
+        };
+        assert!(huge.byte_indices("abc").is_empty());
+        let ok = FuzzyMatch {
+            score: 1,
+            char_indices: vec![0, 2],
+        };
+        assert_eq!(ok.byte_indices("abc"), vec![0, 2]);
     }
 }

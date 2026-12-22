@@ -2778,14 +2778,20 @@ pub fn combine_saliency(
     if !field_ok(a, width, height, 0.0, 1.0) || !field_ok(b, width, height, 0.0, 1.0) {
         return None;
     }
-    let alpha = sane(alpha, 0.0, 1.0, 0.5);
-    let mut out: Vec<f32> = a
-        .iter()
-        .zip(b.iter())
-        .map(|(x, y)| alpha * x + (1.0 - alpha) * y)
-        .collect();
-    normalise_field(&mut out);
-    Some(out)
+    // A convex combination is the combination: the old
+    // renormalisation fabricated a maximally salient
+    // pixel (max 1.0) out of near-flat fields, and a
+    // non-finite/out-of-range alpha silently became
+    // 0.5 / clamped (proof round 11).
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    Some(
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| alpha * x + (1.0 - alpha) * y)
+            .collect(),
+    )
 }
 
 /// One saliency fixation peak.
@@ -3739,7 +3745,10 @@ mod tests {
             assert!(dist < 18.0, "peak at {argmax:?}");
         }
         let report = saliency_report(&canvas).unwrap();
-        assert!(report.max > 0.9);
+        // Proof round 11 (chief-call): the combined field
+        // is no longer renormalised to a fabricated max
+        // of 1.0; the honest peak still clears 0.5.
+        assert!(report.max > 0.5, "{report:?}");
         assert!(report.peak.is_some());
         assert!(report.centroid.0 > 32.0, "{report:?}");
         let (cx, cy, cw, ch) = report.crop;
@@ -3775,7 +3784,11 @@ mod tests {
         assert!(saliency_best_window(&bad, w, h, 8, 8).is_none());
         assert!(combine_saliency(&field, &bad, w, h, 0.5).is_none());
         assert!(combine_saliency(&field, &field[..16], w, h, 0.5).is_none());
-        let combined = combine_saliency(&field, &field, w, h, f32::NAN).unwrap();
+        // Proof round 11 (chief-call): a non-finite alpha
+        // refuses instead of defaulting to 0.5, and the
+        // combination is not renormalised.
+        assert!(combine_saliency(&field, &field, w, h, f32::NAN).is_none());
+        let combined = combine_saliency(&field, &field, w, h, 0.5).unwrap();
         assert_eq!(combined[5 * w + 5], 1.0);
         let heat = saliency_canvas(&[0.0, 1.0], 2, 1).unwrap();
         assert_eq!(heat.pixels[0], 0xff00_0000);

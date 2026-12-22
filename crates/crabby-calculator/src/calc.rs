@@ -254,7 +254,7 @@ impl Calculator {
     /// (`api`) do not count.
     fn ends_with_constant(&self) -> bool {
         for name in ["catalan", "egamma", "apery", "pi", "tau", "phi"] {
-            if let Some(head) = self.expr.strip_suffix(name) {
+            if let Some(head) = strip_suffix_ci(&self.expr, name) {
                 // A digit before the constant is implicit
                 // multiplication (`2pi` is a complete operand);
                 // a letter/underscore makes it an identifier
@@ -268,8 +268,8 @@ impl Calculator {
                 }
             }
         }
-        self.expr == "e"
-            || (self.expr.ends_with('e')
+        self.expr.eq_ignore_ascii_case("e")
+            || (ends_with_ci(&self.expr, "e")
                 && self
                     .expr
                     .chars()
@@ -346,7 +346,7 @@ impl Calculator {
                         // name, not its argument.
                         Some(None)
                     }
-                    Some((name, name_start)) if is_function(name) => {
+                    Some((name, name_start)) if is_function_ci(name) => {
                         // Typing `sin5` opens the call,
                         // matching the Func key, instead of
                         // manufacturing the unknown identifier
@@ -354,7 +354,9 @@ impl Calculator {
                         // takes a space instead (`5 mod 3`,
                         // not `5 mod(3`).
                         Some(Some(
-                            if name == "mod" && mod_is_infix(&self.expr, name_start) {
+                            if name.eq_ignore_ascii_case("mod")
+                                && mod_is_infix(&self.expr, name_start)
+                            {
                                 ' '
                             } else {
                                 '('
@@ -491,7 +493,7 @@ impl Calculator {
             Key::Func(name) => {
                 // Only real single-argument functions: a bogus
                 // name must not inject arbitrary text.
-                if !is_function(name) || is_multi_arg_function(name) {
+                if !is_function_ci(name) || is_multi_arg_function_ci(name) {
                     return;
                 }
                 if self.ends_with_incomplete_exponent() {
@@ -507,7 +509,7 @@ impl Calculator {
                 }
             }
             Key::MultiFunc(name) => {
-                if !is_multi_arg_function(name) {
+                if !is_multi_arg_function_ci(name) {
                     return;
                 }
                 if self.ends_with_incomplete_exponent() {
@@ -517,8 +519,18 @@ impl Calculator {
                 if self.ends_with_operand() && !self.expr.is_empty() {
                     // Current value becomes the first argument;
                     // the trailing comma readies the next one.
-                    // Covers the just-evaluated result too.
-                    self.expr = format!("{name}({},", self.closed_expr());
+                    // Covers the just-evaluated result too. A
+                    // top-level comma in the current value
+                    // groups thousands (`1,234`); unwrapped it
+                    // would be reinterpreted as an argument
+                    // separator (`min(1,234,`), so parenthesise
+                    // the value to keep its meaning.
+                    let closed = self.closed_expr();
+                    self.expr = if has_top_level_comma(&closed) {
+                        format!("{name}(({closed}),")
+                    } else {
+                        format!("{name}({closed},")
+                    };
                 } else {
                     self.expr.push_str(name);
                     self.expr.push('(');
@@ -533,7 +545,10 @@ impl Calculator {
                 }
             }
             Key::Constant(name) => {
-                if !matches!(name, "pi" | "e" | "tau" | "phi") {
+                if !["pi", "e", "tau", "phi"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+                {
                     return;
                 }
                 if self.ends_with_incomplete_exponent() {
@@ -599,9 +614,11 @@ impl Calculator {
                     // trailing identifier is separated with `*`.
                     let trailing = trailing_identifier(&self.expr)
                         .map(|(name, start)| (name.to_string(), start));
-                    if let Some((name, name_start)) = trailing.filter(|(name, _)| is_function(name))
+                    if let Some((name, name_start)) =
+                        trailing.filter(|(name, _)| is_function_ci(name))
                     {
-                        if name == "mod" && mod_is_infix(&self.expr, name_start) {
+                        if name.eq_ignore_ascii_case("mod") && mod_is_infix(&self.expr, name_start)
+                        {
                             self.expr.push(' ');
                         } else {
                             self.expr.push('(');
@@ -689,7 +706,7 @@ impl Calculator {
         // (`5 mod -3`, typed `5mod-3`); any other operator
         // replaces `mod`. A bare leading `mod` is the
         // function name being typed, not the infix keyword.
-        if trimmed.ends_with("mod")
+        if ends_with_ci(&trimmed, "mod")
             && (mod_is_infix(&trimmed, trimmed.len() - 3)
                 || trimmed[..trimmed.len() - 3]
                     .chars()
@@ -870,13 +887,13 @@ impl Calculator {
                 .map_or(0, |i| i + 1);
             // `2min(` backspaces the call name, keeping the 2.
             let name = head[name_start..].trim_start_matches(|c: char| c.is_ascii_digit());
-            if is_function(name) {
+            if is_function_ci(name) {
                 self.expr.truncate(head.len() - name.len());
                 return;
             }
         }
         for name in ["catalan", "egamma", "apery", "pi", "tau", "phi"] {
-            if let Some(head) = self.expr.strip_suffix(name) {
+            if let Some(head) = strip_suffix_ci(&self.expr, name) {
                 if !head
                     .chars()
                     .last()
@@ -887,11 +904,11 @@ impl Calculator {
                 }
             }
         }
-        if self.expr.ends_with(" mod ") {
+        if ends_with_ci(&self.expr, " mod ") {
             self.expr.truncate(self.expr.len() - 5);
             return;
         }
-        if let Some(head) = self.expr.strip_suffix("mod") {
+        if let Some(head) = strip_suffix_ci(&self.expr, "mod") {
             if head.chars().last().is_some_and(|c| c == ' ') {
                 self.expr.truncate(head.trim_end().len());
                 return;
@@ -949,7 +966,7 @@ impl Calculator {
                 let star = ["catalan", "egamma", "apery", "pi", "tau", "phi"]
                     .iter()
                     .any(|name| {
-                        self.expr.strip_suffix(name).is_some_and(|head| {
+                        strip_suffix_ci(&self.expr, name).is_some_and(|head| {
                             !head
                                 .chars()
                                 .last()
@@ -968,6 +985,49 @@ impl Calculator {
         }
         before != (self.expr.clone(), self.just_evaluated, self.history.len())
     }
+}
+
+/// Case-insensitive name checks: the engine lowercases
+/// identifiers, so `PI`, `SIN` and `MIN(9` are the constant
+/// and functions they spell, and every keypad helper must
+/// agree — a case-sensitive check built `PIpi`, refused the
+/// comma inside `MIN(`, and turned `SIN` + 5 into `SIN*5`.
+fn is_function_ci(name: &str) -> bool {
+    is_function(&name.to_ascii_lowercase())
+}
+
+fn is_multi_arg_function_ci(name: &str) -> bool {
+    is_multi_arg_function(&name.to_ascii_lowercase())
+}
+
+/// `str::strip_suffix` for an ASCII suffix, ignoring case.
+fn strip_suffix_ci<'a>(expr: &'a str, suffix: &str) -> Option<&'a str> {
+    let head_len = expr.len().checked_sub(suffix.len())?;
+    let head = expr.get(..head_len)?;
+    let tail = expr.get(head_len..)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(head)
+}
+
+fn ends_with_ci(expr: &str, suffix: &str) -> bool {
+    strip_suffix_ci(expr, suffix).is_some()
+}
+
+/// Whether the whole expression carries a comma at
+/// parenthesis depth zero. Such a comma groups thousands
+/// (`1,234`); inside a multi-argument call it would be
+/// reinterpreted as an argument separator, so wrapping
+/// that value as a first argument needs parentheses.
+fn has_top_level_comma(expr: &str) -> bool {
+    let mut depth = 0usize;
+    for c in expr.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The identifier at the end of `expr`, with the byte index
@@ -998,8 +1058,11 @@ fn digit_continues_function_name(name: &str, d: u8) -> bool {
         "log2", "log10", "log1p", "exp2", "expm1", "atan2", "besselj0", "besselj1", "besseli0",
         "besseli1", "expinte1",
     ];
+    let name = name.to_ascii_lowercase();
     DIGIT_NAMES.iter().any(|full| {
-        full.len() > name.len() && full.starts_with(name) && full.as_bytes()[name.len()] == b'0' + d
+        full.len() > name.len()
+            && full.starts_with(name.as_str())
+            && full.as_bytes()[name.len()] == b'0' + d
     })
 }
 
@@ -1030,7 +1093,7 @@ fn innermost_open_is_multi_arg(expr: &str) -> bool {
                     j -= 1;
                 }
                 let name = expr[j..i].trim_start_matches(|c: char| c.is_ascii_digit());
-                stack.push(!name.is_empty() && is_multi_arg_function(name));
+                stack.push(!name.is_empty() && is_multi_arg_function_ci(name));
             }
             b')' => {
                 stack.pop();
@@ -1073,7 +1136,7 @@ fn is_unary_minus(expr: &str) -> bool {
             head.chars().last(),
             Some('+' | '-' | '*' | '/' | '^' | '(' | ',')
         )
-        || head.ends_with("mod")
+        || ends_with_ci(head, "mod")
 }
 
 /// `-(...)` with the parenthesis actually spanning the whole
@@ -1104,7 +1167,10 @@ fn is_single_primary(expr: &str) -> bool {
     if is_single_number(expr) && !expr.starts_with('-') {
         return true;
     }
-    if matches!(expr, "pi" | "e" | "tau" | "phi") {
+    if ["pi", "e", "tau", "phi"]
+        .iter()
+        .any(|name| expr.eq_ignore_ascii_case(name))
+    {
         return true;
     }
     // Fully parenthesised, or a single function call whose
@@ -1112,7 +1178,7 @@ fn is_single_primary(expr: &str) -> bool {
     if expr.ends_with(')') {
         if let Some(open) = expr.find('(') {
             let name = &expr[..open];
-            if open == 0 || is_function(name) {
+            if open == 0 || is_function_ci(name) {
                 let mut depth = 0i32;
                 for (i, c) in expr.char_indices() {
                     match c {

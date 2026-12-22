@@ -1675,12 +1675,21 @@ pub fn fit_quadratic_ephemeris18(timed: &[TimedTransit18]) -> Option<QuadraticFi
     }
     let centre = timed.iter().map(|t| t.epoch as f64).sum::<f64>() / timed.len() as f64;
     // Normal equations for basis [1, u, u^2], u = epoch-centre.
+    // Weights are scaled by the smallest sigma: the raw
+    // 1/sigma^2 overflows for sigma below ~1e-154 although
+    // the fit itself is perfectly tame. A common weight
+    // factor does not change the solution.
+    let sigma_min = timed
+        .iter()
+        .map(|t| t.sigma_secs)
+        .fold(f64::INFINITY, f64::min);
     let mut ata = vec![vec![0.0; 3]; 3];
     let mut atb = vec![0.0; 3];
     for t in timed {
         let u = t.epoch as f64 - centre;
         let basis = [1.0, u, u * u];
-        let w = 1.0 / (t.sigma_secs * t.sigma_secs);
+        let ratio = sigma_min / t.sigma_secs;
+        let w = ratio * ratio;
         for i in 0..3 {
             for j in 0..3 {
                 ata[i][j] += w * basis[i] * basis[j];
@@ -2096,10 +2105,17 @@ pub fn phase_fold18(samples: &[TimeSample18], period: f64, epoch: f64) -> Option
     if !positive18(period, 1e12) || !finite_in18(epoch, -1e12, 1e12) {
         return None;
     }
-    let mut out: Vec<(f64, f64)> = samples
-        .iter()
-        .map(|s| (((s.t - epoch) / period).rem_euclid(1.0), s.y))
-        .collect();
+    // A non-finite quotient (tiny period, distant epoch)
+    // has no meaningful phase; refuse rather than emit
+    // NaN phases that sort arbitrarily.
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(samples.len());
+    for s in samples {
+        let quotient = (s.t - epoch) / period;
+        if !quotient.is_finite() {
+            return None;
+        }
+        out.push((quotient.rem_euclid(1.0), s.y));
+    }
     out.sort_by(|a, b| cmp_f64_18(a.0, b.0));
     Some(out)
 }

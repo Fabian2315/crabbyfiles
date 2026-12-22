@@ -105,6 +105,16 @@
 //! periodic/manual check scheduling with backoff and
 //! declined-version suppression); neither fetches, downloads,
 //! or executes extension code.
+//! [`content_script_injection`] adds the content-script
+//! injection planner above the registry query: frame-tree /
+//! `run_at`-phase / world ordering, `all_frames` and
+//! `match_about_blank` / `match_origin_as_fallback`
+//! inheritance, restricted-scheme and file-access refusal,
+//! granted-host-access gating, the `chrome.scripting`
+//! dynamic-registration model with bounded persistence,
+//! one-off `executeScript`/`insertCSS` planning, and
+//! navigation lifecycle records. It plans and tracks; no
+//! script executes until an extension runtime hosts it.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -143,12 +153,14 @@
 pub mod agent;
 pub mod anim_clock;
 pub mod autofill;
+pub mod content_script_injection;
 pub mod css_anim;
 pub mod declarative_net;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_background;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -206,6 +218,13 @@ pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
 };
+pub use content_script_injection::{
+    ContentScriptEngine, ContentScriptStats, ExtensionScriptSource, FrameKind, FrameNode,
+    InjectionOrigin, InjectionPlan, InjectionStep, OneOffInjection, OneOffTarget,
+    RegisteredContentScript, RunAt, ScriptWorld, SkipReason as InjectionSkipReason,
+    SkippedInjection, MAX_DYNAMIC_CONTENT_SCRIPTS, MAX_DYNAMIC_STATE_BYTES, MAX_FRAMES_PER_TAB,
+    MAX_PLAN_STEPS, MAX_REGISTRATION_FILES, MAX_REGISTRATION_ID_CHARS, MAX_REGISTRATION_PATTERNS,
+};
 pub use css_anim::{
     animation_progress, apply_animation_longhand, apply_transition_longhand, find_keyframes,
     parse_anim_value, parse_animation_shorthand, parse_keyframes, parse_time_ms,
@@ -254,6 +273,19 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extension_background::{
+    event_permission as background_event_permission, BackgroundDelivery, BackgroundHost,
+    BackgroundKind, BackgroundListener, BackgroundSnapshot, HostState as BackgroundHostState,
+    SkipReason as BackgroundSkipReason, StopNotice as BackgroundStopNotice,
+    StopReason as BackgroundStopReason, WakeOutcome as BackgroundWakeOutcome, WakeReason,
+    BACKOFF_BASE_MS as BACKGROUND_BACKOFF_BASE_MS, BACKOFF_CAP_MS as BACKGROUND_BACKOFF_CAP_MS,
+    FAILURE_WINDOW_MS as BACKGROUND_FAILURE_WINDOW_MS,
+    IDLE_TIMEOUT_MS as BACKGROUND_IDLE_TIMEOUT_MS,
+    MAX_BACKGROUND_EXTENSIONS, MAX_BACKGROUND_STATE_BYTES, MAX_LIFETIME_MS as BACKGROUND_MAX_LIFETIME_MS,
+    MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
+    QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
+    START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,

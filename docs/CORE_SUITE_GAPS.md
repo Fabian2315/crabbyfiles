@@ -38,6 +38,39 @@ nothing here claims real-Windows/Mac proof.
   eta function names are not callables, Excel/LibreOffice
   recalculation unverified, no GUI function-picker entry,
   no real-hardware proof.
+## Office/Sheets complex-number functions (2026-12-22, chief lane 4)
+- Closed: `COMPLEX` and all 25 `IM*` functions were absent
+  (no evaluation; engineering formulas imported as dead
+  names). Now real evaluated functions (`complex_funcs.rs`):
+  Excel `a+bi`/`a+bj` text arithmetic, suffix preservation
+  and mixed-suffix refusal, principal-branch roots/logs/
+  powers, pole/overflow `#NUM!`, elementwise broadcast,
+  bare .xlsx/.ods spelling round-trip. VM tests only.
+- Still open: lowercase suffixes only, 15-significant-digit
+  coefficient printing, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
+## Shell tray IconPixmap (2026-12-22, chief lane 5)
+- Closed: SNI `IconPixmap` was fetched then discarded
+  (shell README: "IconPixmap decoding is not done");
+  pixmap-only apps showed a generic glyph / initial tile.
+  Icon/Attention/Overlay pixmaps now decode bounded
+  (`a(iiay)` ARGB32, best-size, stored <=64px), composite,
+  and render in Quick Settings + shell taskbar/overflow;
+  agent reads get dimensions only. VM tests only.
+- Still open: ToolTip pixmap not rendered; themed
+  IconName has no icon-theme lookup (glyph family only);
+  no live session-bus proof with a real pixmap-only app
+  (e.g. libappindicator) on Linux, none on Windows/macOS.
+## Office/Sheets engineering convert functions (2026-12-22, chief lane 4 NEXT)
+- Closed: the 12 base conversions (`BIN2DEC`..`OCT2HEX`)
+  and `CONVERT` were absent. Now real evaluated functions
+  (`convert_funcs.rs`): Excel fixed-width two's-complement
+  spellings with destination-range refusal and `places`
+  padding, plus the full unit table with SI/binary
+  prefixes and absolute-zero refusal. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
 
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 
@@ -148,12 +181,26 @@ nothing here claims real-Windows/Mac proof.
   customization files, and writes desktop.ini
   merge-preservingly and atomically. Read-only agent verb
   `files.folder_customization` (catalog 1293). VM tests only.
-- Still open: GUI wiring (listing display names/icons,
-  Properties > Customize tab) not done; `@module,-id`
-  resource strings reported, not resolved; icons classified,
-  not decoded/rendered; Windows hidden/system attributes +
-  folder read-only bit not set on non-Windows hosts; no
-  real-Windows/Dolphin proof yet.
+- Closed (2026-12-22, chief lane 1, same day): GUI wiring.
+  Core gains locale-aware `resolved_display_name` (exact >
+  language-subtag > plain; resource strings never faked) and
+  a bounded `scan_listing_customizations` (512 reads / 8192
+  examined caps); Explorer list/grid/columns/gallery show
+  customized display names with a custom-icon badge (icon
+  files classified, never loaded; real name stays
+  authoritative for operations/sort/search/rename), and
+  Properties gains a Customize tab (display name / info tip
+  / icon reference / folder type, edited-fields-only
+  merge-preserving `desktop.ini` write, restore defaults,
+  resource references shown verbatim and preserved unless
+  edited, a11y nodes/actions, `properties-customize` scene).
+  VM tests only.
+- Still open: `@module,-id` resource strings reported, not
+  resolved; icons classified, not decoded/rendered (badge
+  only); Windows hidden/system attributes + folder
+  read-only bit not set on non-Windows hosts; listing scan
+  caps mean customized children past 8192 examined show
+  real names; no real-Windows/Dolphin proof yet.
 ## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
 - Closed: the filename portability audit compared siblings
   only under Windows equivalence, so NFC/NFD pairs (one name
@@ -208,9 +255,23 @@ nothing here claims real-Windows/Mac proof.
   budgets bound hostile listings. VM tests only.
 - Still open: whole archive still read into memory to
   browse; conflict row's file entry not separately openable
-  (extraction selection reaches it); no search UI over the
-  core `search` yet; equivalence is canonical fold, not
-  NTFS upcase tables. No real-Windows proof yet.
+  (extraction selection reaches it); equivalence is
+  canonical fold, not NTFS upcase tables. No real-Windows
+  proof yet.
+- Closed (2026-12-22, chief lane 1, same day): archive
+  search UI. Core `search_report` ranks hits (exact name >
+  name prefix > name substring > parent-only), ANDs
+  whitespace terms, and always reports the true total past
+  the shown cap; unsafe/skipped entries are never hits.
+  Explorer gains Ctrl+F whole-archive search over the
+  session tree: live results with full in-archive paths,
+  shown/total status (cap named, skipped still counted),
+  Enter lands on the first result, open/navigate/extract
+  (full paths preserved) and go-to-containing-folder from
+  results, Esc/Backspace return to the folder underneath
+  unmoved, 8 new i18n keys x 7 locales, `archive-search`
+  headless scene. VM tests only; no Light/Dark/Glass or
+  real-hardware proof yet (TESTING_BACKLOG).
 
 ## Files/Trash (2026-12-22, chief lane 1)
 

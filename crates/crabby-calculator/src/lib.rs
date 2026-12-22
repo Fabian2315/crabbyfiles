@@ -232,6 +232,8 @@ pub mod persist;
 #[cfg(test)]
 mod proof10;
 #[cfg(test)]
+mod proof11;
+#[cfg(test)]
 mod proof2;
 #[cfg(test)]
 mod proof3;

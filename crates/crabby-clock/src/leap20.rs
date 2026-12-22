@@ -315,11 +315,22 @@ pub fn schwarzschild_rate20(mu: f64, radius_m: f64) -> Option<f64> {
 /// tower on Earth (the Pound-Rebka setup) the weak-field
 /// value is about 2.45e-15.
 pub fn gravitational_redshift20(mu: f64, radius_m: f64) -> Option<f64> {
-    let rate = schwarzschild_rate20(mu, radius_m)?;
+    if !positive20(mu, 1e30) || !positive20(radius_m, 1e18) {
+        return None;
+    }
+    // Sequential division keeps the weak-field term from
+    // under/overflowing in `radius * c^2`, and
+    // z = (1 - rate)/rate = term / (rate (1 + rate))
+    // avoids the `1/rate - 1` cancellation at weak field.
+    let term = 2.0 * mu / radius_m / SPEED_OF_LIGHT20 / SPEED_OF_LIGHT20;
+    if term >= 1.0 {
+        return None;
+    }
+    let rate = (1.0 - term).sqrt();
     if rate <= 0.0 {
         return None;
     }
-    Some(1.0 / rate - 1.0)
+    Some(term / (rate * (1.0 + rate)))
 }
 
 /// Weak-field fractional rate difference between two
@@ -633,7 +644,9 @@ pub fn ingrowth_time20(daughter_half_life: f64, fraction: f64) -> Option<f64> {
         return None;
     }
     let lambda_d = std::f64::consts::LN_2 / daughter_half_life;
-    Some(-(1.0 - fraction).ln() / lambda_d)
+    // ln_1p form: (1 - fraction) rounds to 1 for tiny
+    // fractions and the time collapsed to 0.
+    Some(-(-fraction).ln_1p() / lambda_d)
 }
 
 /// One isochron measurement: `x` is parent/reference-isotope,
@@ -768,7 +781,8 @@ pub fn k_ar_age_years20(ar40_k40: f64) -> Option<f64> {
     }
     const LAMBDA_TOTAL: f64 = 5.543e-10;
     const LAMBDA_E: f64 = 0.581e-10;
-    Some((1.0 + (LAMBDA_TOTAL / LAMBDA_E) * ar40_k40).ln() / LAMBDA_TOTAL)
+    // ln_1p form: 1 + x rounds to 1 for tiny ratios.
+    Some(((LAMBDA_TOTAL / LAMBDA_E) * ar40_k40).ln_1p() / LAMBDA_TOTAL)
 }
 
 /// Radiogenic 40Ar/40K ratio a closed system grows in

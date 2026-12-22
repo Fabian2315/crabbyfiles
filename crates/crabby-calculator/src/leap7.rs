@@ -664,13 +664,20 @@ impl Dual {
     }
 
     pub fn atan2(self, x: Self) -> Option<Self> {
-        let denom = self.v * self.v + x.v * x.v;
-        if denom == 0.0 {
+        // Scale by the larger magnitude first: y^2 + x^2
+        // underflowed at 1e-200 (refusing a representable
+        // derivative) and overflowed at 1e200 (zeroing it).
+        // With ys = y/m, xs = x/m the derivative is
+        // ((xs*y' - ys*x') / (ys^2 + xs^2)) / m.
+        let m = self.v.abs().max(x.v.abs());
+        if m == 0.0 {
             return None;
         }
+        let (ys, xs) = (self.v / m, x.v / m);
+        let denom = ys * ys + xs * xs;
         Self {
             v: self.v.atan2(x.v),
-            d: (x.v * self.d - self.v * x.d) / denom,
+            d: ((xs * self.d - ys * x.d) / denom) / m,
         }
         .ok()
     }

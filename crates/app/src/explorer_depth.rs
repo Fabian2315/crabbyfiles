@@ -3315,6 +3315,38 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 prompt: None,
             });
         }
+        "archive-search" => {
+            // Whole-archive search results over a seeded
+            // listing: ranked hits with full in-archive paths,
+            // the folder underneath untouched.
+            let entry = |name: &str, size: u64| crabby_core::archive::ArchiveEntry {
+                name: name.to_string(),
+                size,
+                is_dir: false,
+                modified_unix: Some(1_700_000_000),
+                mode: None,
+                encrypted: false,
+                decryptable: true,
+            };
+            app.open_archive_session(
+                root.join("Projects.zip"),
+                "Projects.zip".to_string(),
+                "ZIP",
+                std::sync::Arc::from(&[][..]),
+                vec![
+                    entry("docs/2026-report.pdf", 48_000),
+                    entry("docs/2025-report.pdf", 39_000),
+                    entry("reports/summary.txt", 2_400),
+                    entry("img/report-cover.png", 812_000),
+                    entry("src/main.rs", 12_000),
+                ],
+                None,
+                false,
+            );
+            app.archive_search_start();
+            app.archive_search_text("report");
+            app.archive_key(Key::Enter, Modifiers::NONE);
+        }
         "network-job" => {
             // Network download progress dialog over the FTP
             // listing snapshot: seeded worker state (no thread)
@@ -3699,6 +3731,23 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.navigate(dir);
             app.wait_for_load(Duration::from_secs(5));
             app.open_properties(vec![photo], 4);
+            app.tab().status.clear();
+        }
+        "properties-customize" => {
+            // Customize tab over a seeded folder carrying a real
+            // desktop.ini (display name, info tip, icon, type).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-cust-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let folder = dir.join("IMG_2026");
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(
+                folder.join("desktop.ini"),
+                "[.ShellClassInfo]\nLocalizedResourceName=Summer 2026\nInfoTip=Family trip photos\nIconResource=icons\\trip.ico,0\n[ViewState]\nFolderType=Pictures\n",
+            );
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![folder], 5);
             app.tab().status.clear();
         }
         "clipboard-inspector" => {

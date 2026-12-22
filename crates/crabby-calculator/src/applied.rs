@@ -663,6 +663,24 @@ fn positive(v: f64) -> bool {
     v > 0.0 && v.is_finite()
 }
 
+/// Standardised `(x - mu) / scale` for location-scale
+/// families. The subtraction itself overflows for
+/// opposite-signed extremes (`x = 1e308`, `mu = -1e308`)
+/// although dividing by a comparably huge scale gives a
+/// modest z (2 in that example); only then are the terms
+/// divided first, so ordinary inputs keep the exact
+/// subtraction. Overflow of the difference implies x and
+/// mu have opposite signs, so the divided form cannot
+/// produce inf - inf.
+fn location_scale_z(x: f64, mu: f64, scale: f64) -> f64 {
+    let diff = x - mu;
+    if diff.is_finite() {
+        diff / scale
+    } else {
+        x / scale - mu / scale
+    }
+}
+
 /// Beta distribution pdf at x in [0, 1] with shapes a, b > 0.
 pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
     if !(positive(a) && positive(b) && (0.0..=1.0).contains(&x)) {
@@ -686,8 +704,47 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             0.0
         });
     }
-    let ln = (a - 1.0) * x.ln() + (b - 1.0) * (1.0 - x).ln()
-        - (lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?);
+    let ln = if a >= 32.0 && b >= 32.0 {
+        // Stirling form with the huge cancelling terms
+        // combined analytically (the same expansion the
+        // incomplete-beta front factor uses). The direct
+        // lgamma route overflows outright at a = b = 1e308
+        // although the peak density there is ~1.13e154, and
+        // even where lgamma stays finite its rounding at
+        // ~a ln a absolute swamps a moderate log density.
+        // With p = a/(a+b), q = b/(a+b) the shape terms
+        // collapse to -(a+b) * D_KL(p || x), formed through
+        // -ln(1+t)+t brackets so x near the mean (where
+        // the two shape terms nearly cancel) stays
+        // accurate; everything is scaled by max(a, b) so
+        // a + b itself never materialises.
+        let bracket = |t: f64| {
+            if t.abs() < 0.01 {
+                // -ln(1+t) + t = t^2/2 - t^3/3 + t^4/4 - ...
+                t * t * (0.5 + t * (-1.0 / 3.0 + t * (0.25 + t * (-0.2 + t / 6.0))))
+            } else {
+                t - t.ln_1p()
+            }
+        };
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let (p, q) = (as_ / ss, bs / ss);
+        let dx = x - p;
+        let kl = p * bracket(dx / p) + q * bracket(-dx / q);
+        // (a+b) * kl, multiplied in an order that cannot
+        // overflow through a + b when kl is tiny.
+        let shape_term = (m * kl) * ss;
+        -shape_term + 0.5 * (a.ln() + b.ln() - m.ln() - ss.ln() - (2.0 * std::f64::consts::PI).ln())
+            - x.ln()
+            - (1.0 - x).ln()
+            - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+    } else {
+        // ln_beta (not the raw lgamma difference) covers a
+        // single huge shape, where lgamma(a) overflows.
+        (a - 1.0) * x.ln() + (b - 1.0) * (1.0 - x).ln() - ln_beta(a, b)?
+    };
     fin(ln.exp())
 }
 
@@ -731,7 +788,32 @@ pub fn gamma_cdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    regularized_gamma_p(shape, x / scale)
+    let ratio = x / scale;
+    if ratio.is_infinite() {
+        // x/scale past f64 range is also past every
+        // representable shape by an astronomical number of
+        // standard deviations (the relative sd is
+        // 1/sqrt(shape), at most ~1e-154 at that scale),
+        // so the CDF has saturated at 1.
+        return Some(1.0);
+    }
+    if ratio == 0.0 {
+        // x/scale underflowed, but a tiny shape puts
+        // essentially all mass below any positive x:
+        // shape = 1e-300, x = 5e-324, scale = 1e308 has
+        // CDF 1, not 0. The series form
+        // P(a, z) ~ exp(a ln z - lgamma(a+1)) (the series
+        // sum is 1 at underflowed z) in log space covers
+        // it; for shape >= 1 the value underflows to 0.
+        if shape >= 1.0 {
+            return Some(0.0);
+        }
+        let ln_z = x.ln() - scale.ln();
+        return fin((shape * ln_z - lgamma(shape + 1.0).ok()?)
+            .exp()
+            .clamp(0.0, 1.0));
+    }
+    regularized_gamma_p(shape, ratio)
 }
 
 /// Chi-square pdf with df degrees of freedom.
@@ -804,7 +886,7 @@ pub fn cauchy_pdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x.is_finite() && x0.is_finite()) {
         return None;
     }
-    let z = (x - x0) / gamma;
+    let z = location_scale_z(x, x0, gamma);
     fin(1.0 / (std::f64::consts::PI * gamma * (1.0 + z * z)))
 }
 
@@ -812,7 +894,7 @@ pub fn cauchy_cdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x.is_finite() && x0.is_finite()) {
         return None;
     }
-    fin(0.5 + ((x - x0) / gamma).atan() / std::f64::consts::PI)
+    fin(0.5 + location_scale_z(x, x0, gamma).atan() / std::f64::consts::PI)
 }
 
 pub fn cauchy_quantile(p: f64, x0: f64, gamma: f64) -> Option<f64> {
@@ -827,14 +909,14 @@ pub fn laplace_pdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     if !(positive(b) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    fin((-((x - mu).abs() / b)).exp() / (2.0 * b))
+    fin((-location_scale_z(x, mu, b).abs()).exp() / (2.0 * b))
 }
 
 pub fn laplace_cdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     if !(positive(b) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / b;
+    let z = location_scale_z(x, mu, b);
     fin(if z < 0.0 {
         0.5 * z.exp()
     } else {
@@ -859,7 +941,7 @@ pub fn logistic_pdf(x: f64, mu: f64, s: f64) -> Option<f64> {
     if !(positive(s) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / s;
+    let z = location_scale_z(x, mu, s);
     // exp(-|z|) form avoids overflow for large |z|.
     let e = (-z.abs()).exp();
     fin(e / (s * (1.0 + e).powi(2)))
@@ -869,7 +951,7 @@ pub fn logistic_cdf(x: f64, mu: f64, s: f64) -> Option<f64> {
     if !(positive(s) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / s;
+    let z = location_scale_z(x, mu, s);
     fin(if z >= 0.0 {
         1.0 / (1.0 + (-z).exp())
     } else {
@@ -1021,7 +1103,7 @@ pub fn gumbel_pdf(x: f64, mu: f64, beta: f64) -> Option<f64> {
     if !(positive(beta) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / beta;
+    let z = location_scale_z(x, mu, beta);
     if z < -700.0 {
         return Some(0.0);
     }
@@ -1032,7 +1114,7 @@ pub fn gumbel_cdf(x: f64, mu: f64, beta: f64) -> Option<f64> {
     if !(positive(beta) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / beta;
+    let z = location_scale_z(x, mu, beta);
     if z < -700.0 {
         return Some(0.0);
     }
@@ -1406,11 +1488,35 @@ pub fn deming_regression(xs: &[f64], ys: &[f64], lambda: f64) -> Option<(f64, f6
     if sxy == 0.0 || !(sxx.is_finite() && syy.is_finite() && sxy.is_finite()) {
         return None;
     }
-    let slope = (syy - lambda * sxx
-        + ((syy - lambda * sxx).powi(2) + 4.0 * lambda * sxy * sxy).sqrt())
-        / (2.0 * sxy);
-    let intercept = my - slope * mx;
-    fin(slope).zip(fin(intercept))
+    // Scaled arithmetic (lambda * sxx and the squared
+    // discriminant overflow for large lambda) with the
+    // rationalised form when d < 0: there
+    // d + sqrt(d^2 + 4 lambda sxy^2) cancels
+    // catastrophically — at lambda = 1e16 on y = x/2 data
+    // it returned slope 2 instead of the lambda -> infinity
+    // limit sxy/sxx = 0.5 — while the algebraically equal
+    // 2 lambda sxy / (sqrt(d^2 + 4 lambda sxy^2) - d)
+    // adds magnitudes instead. The intercept is likewise
+    // formed in scaled arithmetic so slope * mx cannot
+    // overflow through a cancelling difference.
+    let (sxx_s, syy_s, sxy_s, lambda_s) = (
+        ScaledFloat::from_f64(sxx),
+        ScaledFloat::from_f64(syy),
+        ScaledFloat::from_f64(sxy),
+        ScaledFloat::from_f64(lambda),
+    );
+    let d = syy_s.sub(lambda_s.mul(sxx_s));
+    let root = d
+        .mul(d)
+        .add(lambda_s.mul(sxy_s).mul(sxy_s).mul_f64(4.0))
+        .sqrt();
+    let slope = if d.is_negative() {
+        lambda_s.mul(sxy_s).mul_f64(2.0).div(root.sub(d))
+    } else {
+        d.add(root).div(sxy_s.mul_f64(2.0))
+    };
+    let intercept = ScaledFloat::from_f64(my).sub(slope.mul(ScaledFloat::from_f64(mx)));
+    slope.to_f64().zip(intercept.to_f64())
 }
 
 /// One-sample Kolmogorov-Smirnov statistic against a normal
@@ -1554,18 +1660,52 @@ pub fn bond_yield(
     periods: u32,
     periods_per_year: u32,
 ) -> Option<f64> {
-    if !(positive(price) && coupon_rate >= 0.0 && coupon_rate.is_finite()) {
+    if !(positive(price)
+        && coupon_rate >= 0.0
+        && coupon_rate.is_finite()
+        && (1..=100_000).contains(&periods)
+        && (1..=365).contains(&periods_per_year))
+    {
         return None;
     }
-    let price_at =
-        |y: f64| bond_analytics(coupon_rate, y, periods, periods_per_year).map(|b| b.price);
+    // Compare the price at a yield against the target,
+    // without requiring the price itself to be
+    // representable: at the -99% bracket end a long
+    // zero-coupon bond's price overflows f64, and that
+    // overflow is sign information (price above any
+    // finite target), not a refusal. The analytics route
+    // is used when it succeeds; on overflow the cash
+    // flows are summed in scaled arithmetic and compared
+    // by magnitude (all terms are non-negative here).
+    let price_cmp = |y: f64| -> std::cmp::Ordering {
+        if let Some(b) = bond_analytics(coupon_rate, y, periods, periods_per_year) {
+            return b.price.total_cmp(&price);
+        }
+        let m = periods_per_year as f64;
+        let coupon = ScaledFloat::from_f64(coupon_rate).mul_f64(100.0).div_f64(m);
+        // Per-period discount factor; y >= -0.99 and
+        // m >= 1 keep it in [0, 100], always finite.
+        let factor = 1.0 / (1.0 + y / m);
+        let mut disc = ScaledFloat::from_f64(1.0);
+        let mut total = ScaledFloat::zero();
+        for t in 1..=periods {
+            disc = disc.mul_f64(factor);
+            let cash = if t == periods {
+                coupon.add(ScaledFloat::from_f64(100.0))
+            } else {
+                coupon
+            };
+            total = total.add(cash.mul(disc));
+        }
+        total.cmp_abs(ScaledFloat::from_f64(price))
+    };
     // Price falls as yield rises; bracket [-0.99, hi].
     let mut lo = -0.99f64;
     let mut hi = 1.0f64;
-    if price_at(lo)? < price {
+    if price_cmp(lo) == std::cmp::Ordering::Less {
         return None; // even near -100% the bond is worth less
     }
-    while price_at(hi)? > price {
+    while price_cmp(hi) == std::cmp::Ordering::Greater {
         hi *= 2.0;
         if hi > 1e6 {
             return None;
@@ -1573,7 +1713,7 @@ pub fn bond_yield(
     }
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if price_at(mid)? > price {
+        if price_cmp(mid) == std::cmp::Ordering::Greater {
             lo = mid;
         } else {
             hi = mid;
@@ -3772,9 +3912,24 @@ pub fn power_iteration(matrix: &Matrix, tol: f64) -> Option<(f64, Vec<f64>)> {
     None
 }
 
-/// Steady-state distribution of a row-stochastic Markov matrix
-/// by power iteration from the uniform distribution. Rows must
-/// be non-negative and sum to 1 (within 1e-9).
+/// Steady-state distribution of a row-stochastic Markov matrix.
+/// Rows must be non-negative and sum to 1 (within 1e-9).
+///
+/// Solved as a linear system — flow balance for all but
+/// one state plus sum(pi) = 1 — rather than by power
+/// iteration: an absolute per-step change threshold reads
+/// a slowly mixing chain (transition probabilities ~1e-15)
+/// as converged at the uniform start, far from the true
+/// steady state. The balance equations are written with
+/// off-diagonal outflow, `sum_{r != c} pi_r P[r][c] =
+/// pi_c * sum_{k != c} P[c][k]`, not `(P[c][c] - 1) pi_c`:
+/// a diagonal stored as `1 - 1e-15` has already rounded
+/// the deficit by ~0.1% relative, which would shift the
+/// answer by far more than the equation residual suggests.
+/// When the steady state is not unique (several closed
+/// classes) the system is singular and the power-iteration
+/// limit from the uniform start is returned instead, as
+/// before; it is still a steady distribution.
 pub fn markov_steady_state(matrix: &Matrix) -> Option<Vec<f64>> {
     if matrix.rows() != matrix.cols() || matrix.rows() == 0 {
         return None;
@@ -3793,6 +3948,61 @@ pub fn markov_steady_state(matrix: &Matrix) -> Option<Vec<f64>> {
             return None;
         }
     }
+    // Try each choice of dropped balance equation (the
+    // last first, the usual case); a candidate must be a
+    // distribution whose one-step residual is negligible.
+    for drop in (0..n).rev() {
+        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let mut rhs = vec![0.0; n];
+        for c in 0..n {
+            if c == drop {
+                rows.push(vec![1.0; n]);
+                rhs[c] = 1.0;
+                continue;
+            }
+            let mut row = vec![0.0; n];
+            let mut outflow = 0.0;
+            for r in 0..n {
+                if r != c {
+                    row[r] = matrix.get(r, c)?;
+                    outflow += matrix.get(c, r)?;
+                }
+            }
+            row[c] = -outflow;
+            rows.push(row);
+        }
+        let row_refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+        let Some(candidate) = Matrix::from_rows(&row_refs).and_then(|a| a.solve(&rhs)) else {
+            continue;
+        };
+        if candidate
+            .iter()
+            .any(|v| !v.is_finite() || *v < -1e-9 || *v > 1.0 + 1e-9)
+        {
+            continue;
+        }
+        let mut dist: Vec<f64> = candidate.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+        let total: f64 = dist.iter().sum();
+        if !(total > 0.0) || (total - 1.0).abs() > 1e-7 {
+            continue;
+        }
+        for v in &mut dist {
+            *v /= total;
+        }
+        let residual = (0..n)
+            .map(|c| {
+                let next: f64 = (0..n)
+                    .map(|r| dist[r] * matrix.get(r, c).unwrap_or(0.0))
+                    .sum();
+                (next - dist[c]).abs()
+            })
+            .fold(0.0f64, f64::max);
+        if residual <= 1e-9 {
+            return Some(dist);
+        }
+    }
+    // Non-unique steady state: power iteration from the
+    // uniform distribution.
     let mut dist = vec![1.0 / n as f64; n];
     for _ in 0..MAX_SOLVER_ITERATIONS {
         let mut next = vec![0.0; n];

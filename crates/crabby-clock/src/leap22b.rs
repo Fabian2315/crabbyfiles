@@ -1196,6 +1196,32 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
     if t_secs == 0.0 {
         return Some(0.0);
     }
+    let x = wn_rad_s * t_secs;
+    if x <= 1.0 && zeta * x <= 1.0 {
+        // Taylor series in x = wn t. Every closed form
+        // below cancels to exactly 0 at tiny t (the
+        // response is ~x^2/2, far below the f64 grid at
+        // 1). Coefficients from y'' + 2 zeta y' + y = 1,
+        // y(0) = y'(0) = 0; with x and zeta*x at most 1
+        // the terms decay factorially.
+        let (mut c_n, mut c_next) = (0.0f64, 0.0f64); // c_0, c_1
+        let mut sum = 0.0;
+        let mut x_pow = x * x; // x^(n+2) for n = 0
+        for n in 0..200usize {
+            let nf = n as f64;
+            let rhs = if n == 0 { 1.0 } else { 0.0 };
+            let c_n2 = (rhs - 2.0 * zeta * (nf + 1.0) * c_next - c_n) / ((nf + 2.0) * (nf + 1.0));
+            let term = c_n2 * x_pow;
+            sum += term;
+            if n > 4 && term.abs() <= 1e-18 * sum.abs() {
+                break;
+            }
+            c_n = c_next;
+            c_next = c_n2;
+            x_pow *= x;
+        }
+        return ok22b(sum);
+    }
     if zeta < 1.0 {
         let wd = wn_rad_s * (1.0 - zeta * zeta).sqrt();
         let phi = zeta.acos();
@@ -1210,9 +1236,15 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
     // zeta - root cancels at large zeta; use the product
     // form (zeta - root)(zeta + root) = 1.
     let root = (zeta * zeta - 1.0).sqrt();
-    let s1 = -wn_rad_s / (zeta + root);
-    let s2 = -wn_rad_s * (zeta + root);
-    ok22b(1.0 + (s2 * (s1 * t_secs).exp() - s1 * (s2 * t_secs).exp()) / (s1 - s2))
+    let slow = wn_rad_s / (zeta + root);
+    let fast = wn_rad_s * (zeta + root);
+    // exp_m1 form of 1 - (fast e^{-slow t} - slow
+    // e^{-fast t}) / (fast - slow), accurate when the
+    // fast pole has decayed but the slow one has barely
+    // moved.
+    ok22b(
+        (fast * (-(-slow * t_secs).exp_m1()) - slow * (-(-fast * t_secs).exp_m1())) / (fast - slow),
+    )
 }
 
 /// Poles of the standard second-order system as
@@ -1434,7 +1466,8 @@ pub fn fopdt_step22(process_gain: f64, dead_secs: f64, tau_secs: f64, t_secs: f6
     if t_secs <= dead_secs {
         return Some(0.0);
     }
-    ok22b(process_gain * (1.0 - (-(t_secs - dead_secs) / tau_secs).exp()))
+    // exp_m1 form: 1 - exp(-x) cancels to 0 for tiny x.
+    ok22b(process_gain * (-(-(t_secs - dead_secs) / tau_secs).exp_m1()))
 }
 
 /// Equivalent delay of a zero-order hold: half the sample

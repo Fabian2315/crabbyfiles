@@ -204,6 +204,34 @@ pub fn valid_macro_name(name: &str) -> bool {
 /// Consecutive inserts coalesce into one event and repeated
 /// single deletions into one counted event, so playback is
 /// one undo step per recorded burst, not per keystroke.
+/// Event rules shared by recorder, text parser and library
+/// insert, so a forged `Macro` cannot smuggle counts/names
+/// the other paths refuse.
+fn validate_event(event: &MacroEvent) -> Result<(), String> {
+    let count_ok = |n: usize| (1..=MAX_REPEAT * 10).contains(&n);
+    match event {
+        MacroEvent::Insert(_) => Ok(()),
+        MacroEvent::DeleteBackward(n) | MacroEvent::DeleteForward(n) if count_ok(*n) => Ok(()),
+        MacroEvent::Move { count, .. } if count_ok(*count) => Ok(()),
+        MacroEvent::Command(name)
+            if !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) =>
+        {
+            Ok(())
+        }
+        MacroEvent::Invoke { name, repeat }
+            if valid_macro_name(name) && (1..=MAX_REPEAT).contains(repeat) =>
+        {
+            Ok(())
+        }
+        MacroEvent::KeySequence(keys) if keys.len() <= MAX_MACRO_INSERT_BYTES => Ok(()),
+        _ => Err("invalid macro event".into()),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MacroRecorder {
     recording: Option<Macro>,
@@ -262,11 +290,25 @@ impl MacroRecorder {
                 return Ok(true);
             }
             (MacroEvent::DeleteBackward(n), Some(MacroEvent::DeleteBackward(prev))) => {
-                *prev = prev.saturating_add(*n).min(MAX_REPEAT * 10);
+                // Clamping silently changed what replay does
+                // (proof11); overflow discards like the caps.
+                match prev.checked_add(*n).filter(|v| *v <= MAX_REPEAT * 10) {
+                    Some(v) => *prev = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             (MacroEvent::DeleteForward(n), Some(MacroEvent::DeleteForward(prev))) => {
-                *prev = prev.saturating_add(*n).min(MAX_REPEAT * 10);
+                match prev.checked_add(*n).filter(|v| *v <= MAX_REPEAT * 10) {
+                    Some(v) => *prev = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             (
@@ -276,7 +318,16 @@ impl MacroRecorder {
                     count: prev_count,
                 }),
             ) if kind == prev_kind => {
-                *prev_count = prev_count.saturating_add(*count).min(MAX_REPEAT * 10);
+                match prev_count
+                    .checked_add(*count)
+                    .filter(|v| *v <= MAX_REPEAT * 10)
+                {
+                    Some(v) => *prev_count = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             _ => {}
@@ -292,11 +343,7 @@ impl MacroRecorder {
             }
             self.insert_bytes += text.len();
         }
-        if let MacroEvent::Invoke { repeat, .. } = &event {
-            if *repeat == 0 || *repeat > MAX_REPEAT {
-                return Err(format!("invoke repeat must be 1..={MAX_REPEAT}"));
-            }
-        }
+        validate_event(&event)?;
         macro_.events.push(event);
         Ok(true)
     }
@@ -355,6 +402,11 @@ impl MacroLibrary {
         if macro_.events.len() > MAX_MACRO_EVENTS || macro_.insert_bytes() > MAX_MACRO_INSERT_BYTES
         {
             return Err("macro exceeds size caps".into());
+        }
+        // Forged macros bypass recorder/parser validation;
+        // hold them to the same event rules (proof11).
+        for event in &macro_.events {
+            validate_event(event)?;
         }
         if !self.macros.contains_key(&macro_.name) && self.macros.len() >= MAX_MACROS {
             return Err(format!("macro library full (max {MAX_MACROS})"));
@@ -551,6 +603,12 @@ fn unescape(text: &str) -> Result<String, String> {
                 match (hi, lo) {
                     (Some(hi), Some(lo)) => {
                         let byte = (hi * 16 + lo) as u8;
+                        // escape() only emits \x for controls;
+                        // \x80..=\xff reinterpreted as Latin-1
+                        // was silent corruption (proof11).
+                        if byte >= 0x80 {
+                            return Err("bad \\x escape".into());
+                        }
                         out.push(byte as char);
                     }
                     _ => return Err("bad \\x escape".into()),
@@ -1489,10 +1547,11 @@ mod tests {
         // A modest empty-invoke chain still expands fine.
         let library = library_with("crabby-macro 1\nmacro a\ninvoke b 3\nend\nmacro b\nend\n");
         assert_eq!(expand_macro(&library, "a", 1).unwrap().steps.len(), 0);
-        // Programmatic invoke repeats are validated at expansion,
-        // not only by the recorder / text parser.
+        // Programmatic invoke repeats are validated at
+        // expansion, not only by the recorder / text parser.
+        // proof11: library insert now refuses them up front.
         let mut library = MacroLibrary::new();
-        library
+        assert!(library
             .insert(Macro {
                 name: "a".into(),
                 events: vec![MacroEvent::Invoke {
@@ -1500,7 +1559,7 @@ mod tests {
                     repeat: usize::MAX,
                 }],
             })
-            .unwrap();
+            .is_err());
         library
             .insert(Macro {
                 name: "b".into(),
@@ -1546,5 +1605,66 @@ mod tests {
         ];
         let out = apply_events("", 0, &steps).unwrap();
         assert_eq!(out.text, "hello big world!");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_recorder_clamp_and_forged_events_refused() {
+        // Coalescing must not silently clamp counts (replay would differ).
+        let mut rec = MacroRecorder::new();
+        rec.start("a").unwrap();
+        rec.record(MacroEvent::DeleteBackward(MAX_REPEAT * 10))
+            .unwrap();
+        assert!(
+            rec.record(MacroEvent::DeleteBackward(1)).is_err(),
+            "coalesced count silently clamped"
+        );
+        // Zero / absurd single-event counts refused at record time.
+        let mut rec = MacroRecorder::new();
+        rec.start("a").unwrap();
+        assert!(rec.record(MacroEvent::DeleteBackward(0)).is_err());
+        assert!(rec
+            .record(MacroEvent::Move {
+                kind: MacroMove::Left,
+                count: usize::MAX
+            })
+            .is_err());
+        // Forged macro inserted into the library is validated like parsed text.
+        let mut lib = MacroLibrary::new();
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Invoke {
+                name: "bad name!".into(),
+                repeat: 0,
+            }],
+        };
+        assert!(
+            lib.insert(forged).is_err(),
+            "forged invoke accepted into library"
+        );
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::DeleteForward(usize::MAX)],
+        };
+        assert!(lib.insert(forged).is_err());
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Command("rm -rf".into())],
+        };
+        assert!(lib.insert(forged).is_err());
+        // \x escapes above ASCII are not Latin-1 characters in disguise.
+        let text = "crabby-macro 1\nmacro a\ninsert \\xff\nend\n";
+        assert!(
+            MacroLibrary::from_text(text).is_err(),
+            "bad \\x escape silently reinterpreted"
+        );
+        let ok = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Insert("hi".into())],
+        };
+        assert!(lib.insert(ok).is_ok());
     }
 }

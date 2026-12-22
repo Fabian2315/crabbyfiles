@@ -848,9 +848,40 @@ impl DlaResult {
             seen[a as usize] = true;
         }
         let (count, rg, max_r) = dla_radii(&self.age, w, self.seed_x, self.seed_y);
-        count == self.particle_count
-            && (rg - self.radius_of_gyration).abs() <= 1e-6 + 1e-9 * rg
-            && (max_r - self.max_radius).abs() <= 1e-6 + 1e-9 * max_r
+        if count != self.particle_count
+            || (rg - self.radius_of_gyration).abs() > 1e-6 + 1e-9 * rg
+            || (max_r - self.max_radius).abs() > 1e-6 + 1e-9 * max_r
+        {
+            return false;
+        }
+        // Connectivity to the seed is the defining DLA
+        // invariant: scattered particles with recomputed
+        // radii validated and earned a dimension estimate
+        // while dla_is_connected said false (proof 11).
+        let seed_idx = self.seed_y as usize * w + self.seed_x as usize;
+        let mut visited = vec![false; pixels];
+        let mut stack = vec![seed_idx];
+        visited[seed_idx] = true;
+        let mut reached = 0usize;
+        while let Some(idx) = stack.pop() {
+            reached += 1;
+            let (x, y) = (idx % w, idx / w);
+            for (nx, ny) in [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ] {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    if !visited[nidx] && self.age[nidx] >= 0 {
+                        visited[nidx] = true;
+                        stack.push(nidx);
+                    }
+                }
+            }
+        }
+        reached == self.particle_count
     }
 
     /// Whether `(x, y)` holds a particle; out-of-range or an

@@ -464,6 +464,32 @@ Real today:
   Decides only: nothing fetches, downloads, or installs an
   offer yet, and there is no store client or
   `chrome.runtime.requestUpdateCheck` surface (see GAPS.md).
+- **Content-script injection planner**
+  (`src/content_script_injection.rs`): deterministic
+  `run_at`-phase / frame-tree / extension ordering of
+  manifest + dynamic (`chrome.scripting`) content-script
+  injections, `all_frames`, `match_about_blank` /
+  `match_origin_as_fallback` inheritance, restricted-scheme
+  and file-access refusal, granted-host-access gating with
+  named skip reasons, ISOLATED/MAIN worlds, dynamic
+  registration lifecycle with bounded persistence, one-off
+  `executeScript`/`insertCSS` planning, and navigation
+  lifecycle records. Plans and tracks only: no script
+  executes until an extension runtime hosts it (see
+  GAPS.md).
+- **Extension background-host lifecycle**
+  (`src/extension_background.rs`): when an installed
+  extension's background context (MV3 service worker, MV2
+  event page, MV2 persistent page) starts, wakes, idles out,
+  crashes, backs off, and restarts -- generation-tagged
+  incarnations with stale-completion refusal, install/update
+  unconditional wake, synchronous-listener wake rule over a
+  permission-gated event catalog (async registration named
+  non-waking), bounded queued delivery while starting, 30s
+  idle / 5-minute MV3 max-lifetime termination, crash
+  backoff + quarantine, named skip reasons, and bounded
+  persistence re-validated on load. Lifecycle model only: no
+  extension script executes yet (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -651,6 +677,11 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_update.rs` -- extension update-check
   model: `update_url` planning, `gupdate` XML parsing,
   offer decisions, check scheduling/backoff, persistence.
+- `src/content_script_injection.rs` -- content-script
+  injection planner + dynamic registration model.
+- `src/extension_background.rs` -- background-host lifecycle:
+  service-worker/event-page/persistent-page wake, idle,
+  crash backoff/quarantine, persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.

@@ -2365,15 +2365,22 @@ pub struct EventReadiness {
 pub fn event_readiness(scheduled: &[ScheduledTask], now_unix: i64) -> EventReadiness {
     let tasks = scheduled.len();
     let done = scheduled.iter().filter(|t| t.done).count();
-    let overdue = scheduled.iter().filter(|t| t.overdue).count();
+    // `slack_secs` / `overdue` on a task are snapshots from
+    // when it was scheduled; readiness is asked at
+    // `now_unix`, which may be much later, so recompute
+    // both from the deadlines instead of trusting the
+    // stored snapshot (same definitions as
+    // `schedule_event_tasks`).
+    let is_overdue = |t: &ScheduledTask| !t.done && now_unix > t.deadline_unix;
+    let overdue = scheduled.iter().filter(|t| is_overdue(t)).count();
     let must_start_now = scheduled
         .iter()
-        .filter(|t| !t.done && !t.overdue && now_unix >= t.latest_start_unix)
+        .filter(|t| !t.done && !is_overdue(t) && now_unix >= t.latest_start_unix)
         .count();
     let min_slack = scheduled
         .iter()
         .filter(|t| !t.done)
-        .map(|t| t.slack_secs)
+        .map(|t| t.latest_start_unix.saturating_sub(now_unix))
         .min();
     EventReadiness {
         tasks,

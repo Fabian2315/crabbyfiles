@@ -183,6 +183,92 @@ fn norm2(v: &[f64]) -> Option<f64> {
     fin(m * v.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt())
 }
 
+/// Split a positive finite value into `(mantissa, exponent)`
+/// with `value = mantissa * 2^exponent` and the mantissa in
+/// `[0.5, 1)`, exactly (bit manipulation, subnormals first
+/// scaled into the normal range). Zero maps to `(0, 0)`.
+fn frexp(v: f64) -> (f64, i32) {
+    if v == 0.0 {
+        return (0.0, 0);
+    }
+    let mut v = v;
+    let mut adjust = 0i32;
+    if v < f64::MIN_POSITIVE {
+        v *= 2f64.powi(64);
+        adjust = -64;
+    }
+    let bits = v.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022 + adjust;
+    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1022u64 << 52));
+    (mantissa, exponent)
+}
+
+/// Multiply by `2^e` in chunks, so exponents outside the
+/// range of a single `powi` factor still scale exactly.
+fn scale_pow2(v: f64, e: i32) -> f64 {
+    let mut v = v;
+    let mut e = e;
+    while e > 0 {
+        let step = e.min(512);
+        v *= 2f64.powi(step);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        v /= 2f64.powi(step);
+        e += step;
+    }
+    v
+}
+
+/// Dot product as `(mantissa, exponent)` with
+/// `a·b = mantissa * 2^exponent` and `|mantissa|` in
+/// `[0.5, 1)` (or zero): the value itself may underflow or
+/// overflow f64 (a residual of 1e-200 squares to 0), but
+/// ratios of such dots — CG's α and β — are representable.
+fn scaled_dot(a: &[f64], b: &[f64]) -> Option<(f64, i32)> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let ma = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let mb = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if !ma.is_finite() || !mb.is_finite() {
+        return None;
+    }
+    if ma == 0.0 || mb == 0.0 {
+        return Some((0.0, 0));
+    }
+    let s: f64 = a.iter().zip(b).map(|(x, y)| (x / ma) * (y / mb)).sum();
+    if s == 0.0 {
+        return Some((0.0, 0));
+    }
+    let (fa, ea) = frexp(ma);
+    let (fb, eb) = frexp(mb);
+    let (fs, es) = frexp(s.abs());
+    let mut mantissa = fa * fb * fs;
+    let mut exponent = ea + eb + es;
+    while mantissa < 0.5 {
+        mantissa *= 2.0;
+        exponent -= 1;
+    }
+    Some((s.signum() * mantissa, exponent))
+}
+
+/// Ratio of two `scaled_dot` values, refused when the ratio
+/// itself is not representable.
+fn scaled_ratio(num: (f64, i32), den: (f64, i32)) -> Option<f64> {
+    if den.0 == 0.0 {
+        return None;
+    }
+    if num.0 == 0.0 {
+        return Some(0.0);
+    }
+    // Mantissas are in [0.5, 1) in magnitude, so their
+    // quotient is within a factor of two of 1 and only the
+    // exponent difference can overflow the result.
+    fin(scale_pow2(num.0 / den.0, num.1 - den.1))
+}
+
 // ---------------------------------------------------------------------
 // Survival analysis and reliability
 // ---------------------------------------------------------------------
@@ -464,12 +550,32 @@ pub fn log_rank_test(
     if event_times.is_empty() {
         return None;
     }
+    // Sweep the sorted groups once alongside the event
+    // times: at-risk counts are the tails from the first
+    // subject not yet past t, and each subject is scanned
+    // for its own time's event count at most once. (Four
+    // full filters per event time was O(n^2).)
     let (mut observed, mut expected, mut variance) = (0.0, 0.0, 0.0);
+    let (mut ia, mut ib) = (0usize, 0usize);
     for t in event_times {
-        let na = a.iter().filter(|p| p.0 >= t).count() as f64;
-        let nb = b.iter().filter(|p| p.0 >= t).count() as f64;
-        let da = a.iter().filter(|p| p.0 == t && p.1).count() as f64;
-        let db = b.iter().filter(|p| p.0 == t && p.1).count() as f64;
+        while ia < a.len() && a[ia].0 < t {
+            ia += 1;
+        }
+        while ib < b.len() && b[ib].0 < t {
+            ib += 1;
+        }
+        let na = (a.len() - ia) as f64;
+        let nb = (b.len() - ib) as f64;
+        let da = a[ia..]
+            .iter()
+            .take_while(|p| p.0 == t)
+            .filter(|p| p.1)
+            .count() as f64;
+        let db = b[ib..]
+            .iter()
+            .take_while(|p| p.0 == t)
+            .filter(|p| p.1)
+            .count() as f64;
         let n = na + nb;
         let d = da + db;
         if n <= 0.0 || d <= 0.0 {
@@ -519,21 +625,37 @@ pub fn weibull_mle(times: &[f64], events: &[bool]) -> Option<(f64, f64)> {
     if d < 2.0 || pairs.iter().any(|p| p.0 <= 0.0) {
         return None;
     }
-    let mean_log_event: f64 = pairs.iter().filter(|p| p.1).map(|p| p.0.ln()).sum::<f64>() / d;
+    // Work with log-times shifted by the largest one. The
+    // shape is scale-invariant and the shift cancels in the
+    // score, while the weights exp(k * shifted) stay in
+    // (0, 1] at any time scale: t^k itself overflowed at
+    // 1e200 and underflowed at 1e-200, refusing both.
+    let log_max = pairs
+        .iter()
+        .map(|p| p.0.ln())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let shifted: Vec<f64> = pairs.iter().map(|p| p.0.ln() - log_max).collect();
+    let mean_shifted_event: f64 = pairs
+        .iter()
+        .zip(&shifted)
+        .filter(|(p, _)| p.1)
+        .map(|(_, l)| l)
+        .sum::<f64>()
+        / d;
     // Score g(k) = 1/k + mean(log t_events)
-    //              - Σ t^k log t / Σ t^k  (over all subjects).
-    // g decreases from +∞ to a negative limit when event
-    // times are not all the maximum; bracket and bisect.
+    //              - Σ t^k log t / Σ t^k  (over all subjects),
+    // in shifted logs throughout. g decreases from +∞ to a
+    // negative limit when event times are not all the
+    // maximum; bracket and bisect.
     let score = |k: f64| -> Option<f64> {
         let mut sw = 0.0;
         let mut swl = 0.0;
-        for p in &pairs {
-            // t^k can overflow for large k*t; refuse via fin.
-            let w = fin((k * p.0.ln()).exp())?;
+        for l in &shifted {
+            let w = (k * l).exp();
             sw += w;
-            swl += w * p.0.ln();
+            swl += w * l;
         }
-        fin(1.0 / k + mean_log_event - swl / sw)
+        fin(1.0 / k + mean_shifted_event - swl / sw)
     };
     let (mut lo, mut hi) = (1e-6f64, 1.0f64);
     if score(lo)? <= 0.0 {
@@ -557,11 +679,12 @@ pub fn weibull_mle(times: &[f64], events: &[bool]) -> Option<(f64, f64)> {
         }
     }
     let k = 0.5 * (lo + hi);
-    let mut sw = 0.0;
-    for p in &pairs {
-        sw += fin((k * p.0.ln()).exp())?;
-    }
-    let lambda = fin((sw / d).powf(1.0 / k))?;
+    // λ = (Σ t^k / d)^(1/k), formed in log space from the
+    // shifted weights: log λ = log_max + (log Σ exp(k·l)
+    // - log d) / k, so only a genuinely unrepresentable λ
+    // is refused.
+    let sw: f64 = shifted.iter().map(|l| (k * l).exp()).sum();
+    let lambda = fin((log_max + (sw.ln() - d.ln()) / k).exp())?;
     Some((positive(k)?, positive(lambda)?))
 }
 
@@ -1598,27 +1721,31 @@ pub fn conjugate_gradient_solve(
     let mut x = vec![0.0; n];
     let mut r: Vec<f64> = b.to_vec();
     let mut p: Vec<f64> = b.to_vec();
-    let mut rs = dot(&r, &r)?;
-    if rs.sqrt() <= tol {
+    // Convergence is judged on the scaled norm and α/β are
+    // ratios of exponent-scaled dots: dot(r, r) underflowed
+    // to 0 for ||b|| = 1e-200, reporting x = 0 converged
+    // with residual 0 although tol was 1e-300.
+    let mut rs = scaled_dot(&r, &r)?;
+    if norm2(&r)? <= tol {
         return Some(IterSolution {
             x,
             iterations: 0,
-            residual: rs.sqrt(),
+            residual: norm2(&r)?,
         });
     }
     for iter in 1..=max_iter {
         let ap = matvec(a, &p)?;
-        let pap = dot(&p, &ap)?;
-        if pap <= 0.0 {
+        let pap = scaled_dot(&p, &ap)?;
+        if pap.0 <= 0.0 {
             return None;
         }
-        let alpha = fin(rs / pap)?;
+        let alpha = scaled_ratio(rs, pap)?;
         for i in 0..n {
             x[i] = fin(x[i] + alpha * p[i])?;
             r[i] = fin(r[i] - alpha * ap[i])?;
         }
-        let rs_new = dot(&r, &r)?;
-        if rs_new.sqrt() <= tol {
+        let rs_new = scaled_dot(&r, &r)?;
+        if norm2(&r)? <= tol {
             let residual = residual_norm(a, &x, b)?;
             return Some(IterSolution {
                 x,
@@ -1626,7 +1753,7 @@ pub fn conjugate_gradient_solve(
                 residual,
             });
         }
-        let beta = fin(rs_new / rs)?;
+        let beta = scaled_ratio(rs_new, rs)?;
         for i in 0..n {
             p[i] = fin(r[i] + beta * p[i])?;
         }

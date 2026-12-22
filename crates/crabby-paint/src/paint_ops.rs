@@ -239,7 +239,8 @@ pub fn stroke_dynamic(
     dynamics: BrushDynamics,
 ) -> usize {
     let d = dynamics.clamped();
-    if points.is_empty() || d.opacity <= 0.0 {
+    if points.is_empty() || points.len() > 1_048_576 || d.opacity <= 0.0 || !canvas.is_consistent()
+    {
         return 0;
     }
     // Cumulative arc length for taper fractions. Non-finite
@@ -264,11 +265,15 @@ pub fn stroke_dynamic(
     let mut plan: Vec<(f32, f32, f32, u32)> = Vec::new();
     let mut work = 0u64;
     let over_budget = std::cell::Cell::new(false);
+    // Stamp-cap truncation refuses whole like the work
+    // budget: painting a prefix and returning the cap
+    // reported partial work as success (proof 11).
+    let truncated = std::cell::Cell::new(false);
     let (cw, ch) = (canvas.width as f64, canvas.height as f64);
     // Returns whether a stamp was planned; caller counts.
     let mut stamp_at =
         |x: f32, y: f32, pressure: f32, speed: f32, arc: f64, stamps_so_far: usize| -> bool {
-            if stamps_so_far >= MAX_STROKE_STAMPS || over_budget.get() {
+            if over_budget.get() || truncated.get() {
                 return false;
             }
             let frac = if total > 0.0 {
@@ -289,6 +294,16 @@ pub fn stroke_dynamic(
             let x1 = (x as f64 + radius as f64).ceil().min(cw);
             let y0 = (y as f64 - radius as f64).floor().max(0.0);
             let y1 = (y as f64 + radius as f64).ceil().min(ch);
+            // A stamp whose clipped footprint is empty
+            // paints nothing and must not count (an
+            // off-canvas dot reported 1 stamp laid).
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            if stamps_so_far >= MAX_STROKE_STAMPS {
+                truncated.set(true);
+                return false;
+            }
             let area = ((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64;
             work = work.saturating_add(area);
             if work > MAX_STROKE_WORK {
@@ -333,7 +348,7 @@ pub fn stroke_dynamic(
                 next = (visible_start / step).ceil() * step;
             }
             let visible_end = arc + t1 * len;
-            while next <= visible_end && stamps < MAX_STROKE_STAMPS {
+            while next <= visible_end {
                 let t = (next - arc) / len;
                 let x = (a.x as f64 + (b.x as f64 - a.x as f64) * t) as f32;
                 let y = (a.y as f64 + (b.y as f64 - a.y as f64) * t) as f32;
@@ -344,15 +359,12 @@ pub fn stroke_dynamic(
                     last_stamped_arc = next;
                 }
                 next += step;
-                if over_budget.get() {
+                if over_budget.get() || truncated.get() {
                     return 0;
                 }
             }
         }
         arc += len;
-        if stamps >= MAX_STROKE_STAMPS {
-            break;
-        }
     }
     // Land a final stamp at the exact end point, unless the
     // grid already put one there (or taper erased it).
@@ -372,7 +384,7 @@ pub fn stroke_dynamic(
             }
         }
     }
-    if over_budget.get() {
+    if over_budget.get() || truncated.get() {
         return 0;
     }
     for (x, y, radius, stamp_color) in plan {

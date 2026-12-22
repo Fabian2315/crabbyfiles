@@ -1685,6 +1685,18 @@ mod tests {
 }
 
 #[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_highlight_ranges_original_indices() {
+        // ß folds to ss: ranges must index the original 6-char title.
+        assert_eq!(highlight_ranges("Stra\u{df}e", "strasse"), vec![(0, 6)]);
+        assert_eq!(highlight_ranges("Stra\u{df}e", "ss"), vec![(4, 5)]);
+        assert_eq!(highlight_ranges("Hello", "ell"), vec![(1, 4)]);
+    }
+}
+
+#[cfg(test)]
 mod chief1541_lane5_tests {
     use super::*;
     #[test]

@@ -563,32 +563,36 @@ impl BigDecimal {
         if self.is_zero() {
             return Some(BigDecimal::zero());
         }
+        // Want q ≈ sqrt(coeff · 10^(2·scale - self.scale)).
         // A very negative self.scale (huge integer part)
-        // makes the guard shift exceed the precision cap
-        // even when the root is exact and small-coefficient:
-        // sqrt(1e10000) = 1e5000. Factor an even power of
-        // ten out of the scale first: sqrt(c·10^-s) =
-        // sqrt(c·10^-(s-2t)) · 10^t.
-        if self.scale < -2 {
-            let t = (-self.scale / 2).min(5_000);
-            if t > 0 {
-                let reduced = BigDecimal {
-                    coeff: self.coeff.clone(),
-                    scale: self.scale + 2 * t,
+        // makes q itself huge: past the coefficient digit
+        // cap the root is representable only when it is
+        // exact with a small coefficient, e.g.
+        // sqrt(1e10000) = 1e5000 (coeff 1, scale -5000).
+        // Factoring a power of ten out and rooting the
+        // reduced value at the requested scale instead
+        // discarded integer precision: sqrt(1000) read 30,
+        // because the reduced root needs `scale + t`
+        // fractional digits, not `scale`.
+        let shift = 2 * scale as i64 - self.scale as i64;
+        if shift >= 0 {
+            let q_digits = (decimal_digits(&self.coeff) + shift as usize).div_ceil(2);
+            if q_digits > MAX_DECIMAL_DIGITS {
+                // q = sqrt(coeff)·10^(shift/2) for even
+                // shift, sqrt(10·coeff)·10^((shift-1)/2)
+                // for odd; exact only for a perfect square.
+                let (radicand, half) = if shift % 2 == 0 {
+                    (self.coeff.clone(), shift / 2)
+                } else {
+                    (self.coeff.mul(&BigInt::from_i64(10))?, (shift - 1) / 2)
                 };
-                let root = reduced.sqrt(scale, mode)?;
-                // Multiply by 10^t via the scale, then
-                // re-quantise (the root was computed to
-                // `scale` fractional digits of the reduced
-                // value; scaling up keeps those digits as
-                // integer precision, which is at least as
-                // fine as requested).
-                let scaled = BigDecimal::normalised(root.coeff.clone(), root.scale - t)?;
-                return scaled.quantize(scale as i32, mode);
+                let root = radicand.isqrt()?;
+                if root.mul(&root)? != radicand {
+                    return None; // coefficient would exceed the cap
+                }
+                return BigDecimal::normalised(root, (scale as i64 - half) as i32);
             }
         }
-        // Want q ≈ sqrt(coeff · 10^(2·scale - self.scale)).
-        let shift = 2 * scale as i64 - self.scale as i64;
         // Work with one guard digit, then round down a digit
         // with the requested mode using exact remainder info:
         // compute r = isqrt(coeff · 10^(shift+2)) so the true
@@ -602,8 +606,10 @@ impl BigDecimal {
             // Allow the guard form past the coefficient digit
             // cap so sqrt(2) at the maximum scale works: the
             // scaled integer is an intermediate, and the
-            // result is still digit-capped by `normalised`.
-            if guard_shift > 2 * MAX_DECIMAL_PRECISION as i64 + 2 {
+            // result is still digit-capped below. The
+            // q_digits check above bounds the scaled integer
+            // to about twice the coefficient cap.
+            if decimal_digits(&self.coeff) + guard_shift as usize > 2 * MAX_DECIMAL_DIGITS + 2 {
                 return None;
             }
             (self.coeff.mul(&pow10(guard_shift as u32)?)?, false)
@@ -626,7 +632,11 @@ impl BigDecimal {
         let rem = scaled.sub(&root.mul(&root)?)?;
         let sticky = !rem.is_zero() || dropped;
         let q = round_div_sticky(&root, &BigInt::from_i64(10), mode, sticky, true)?;
-        BigDecimal::normalised(q, scale as i32)
+        // Rounding may carry q to a power of ten one digit
+        // past the cap; normalising strips those zeros, so
+        // cap the stripped coefficient, not the raw q.
+        let result = BigDecimal::normalised_capped(q, scale as i32, MAX_DECIMAL_DIGITS + 1)?;
+        (decimal_digits(&result.coeff) <= MAX_DECIMAL_DIGITS).then_some(result)
     }
 
     pub fn floor(&self) -> Option<BigDecimal> {
@@ -2352,6 +2362,12 @@ impl std::fmt::Display for Expr {
             match e {
                 Expr::Add(..) | Expr::Sub(..) => 1,
                 Expr::Mul(..) | Expr::Div(..) => 2,
+                // A fractional constant prints as `2/3`, a
+                // division, and a negative one as `-2`:
+                // `(2/3)^x` printed bare as `2/3^x` reparsed
+                // to a different function. Give both the
+                // precedence of the operator they print with.
+                Expr::Const(c) if !c.is_integer() || c.numerator() < 0 => 2,
                 Expr::Neg(_) => 3,
                 Expr::Pow(..) => 4,
                 _ => 5,

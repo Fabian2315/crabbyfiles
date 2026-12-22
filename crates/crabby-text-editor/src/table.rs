@@ -384,9 +384,35 @@ pub fn parse_cell_number(cell: &str) -> Option<f64> {
     let mut negative = false;
     if s.starts_with('(') && s.ends_with(')') && s.len() > 2 {
         negative = true;
-        s = &s[1..s.len() - 1];
+        s = s[1..s.len() - 1].trim();
+        // `(-1.5)` is not a double negative to flip into a
+        // positive; it is malformed (proof11).
+        if s.starts_with('-') || s.starts_with('+') {
+            return None;
+        }
     }
     let s = s.strip_suffix('%').unwrap_or(s).trim();
+    // Thousands commas only in valid grouping positions:
+    // `1,2,3` / `,5` / `12,34` are not numbers, and silently
+    // deleting the commas invented a value (proof11).
+    if s.contains(',') {
+        let (int_part, frac_part) = match s.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (s, None),
+        };
+        if frac_part.is_some_and(|f| f.contains(',')) {
+            return None;
+        }
+        let int_digits = int_part.strip_prefix(['-', '+']).unwrap_or(int_part);
+        let mut groups = int_digits.split(',');
+        let first = groups.next().unwrap_or("");
+        let grouped = (1..=3).contains(&first.len())
+            && first.chars().all(|c| c.is_ascii_digit())
+            && groups.all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()));
+        if !grouped {
+            return None;
+        }
+    }
     let cleaned: String = s.chars().filter(|&c| c != ',').collect();
     // Reject things f64::from_str accepts but a table cell
     // should not mean: inf/nan spellings.
@@ -852,5 +878,30 @@ mod tests {
             "render pad amplification: {} bytes",
             rendered.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_cell_number_comma_and_sign_honesty() {
+        assert_eq!(parse_cell_number("1,234.5"), Some(1234.5));
+        assert_eq!(
+            parse_cell_number("1,2,3"),
+            None,
+            "misplaced commas silently removed"
+        );
+        assert_eq!(parse_cell_number(",5"), None);
+        assert_eq!(parse_cell_number("5,"), None);
+        assert_eq!(parse_cell_number("12,34"), None);
+        assert_eq!(
+            parse_cell_number("(-1.5)"),
+            None,
+            "double negative flipped sign"
+        );
+        assert_eq!(parse_cell_number("(+1.5)"), None);
+        assert_eq!(parse_cell_number("(1.5)"), Some(-1.5));
+        assert_eq!(parse_cell_number("1_000"), None);
     }
 }

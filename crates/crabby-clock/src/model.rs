@@ -9,7 +9,9 @@
 //! and alarms only ring while Crabby Clock is running (there
 //! is no system alarm service wired up yet).
 
-use crate::time::{civil_from_unix, days_from_civil, weekday_from_days};
+#[cfg(test)]
+use crate::time::days_from_civil;
+use crate::time::{civil_from_unix, weekday_from_days};
 
 // ---------- stopwatch ----------
 
@@ -1285,15 +1287,23 @@ pub fn relative_day_label(now_unix: i64, viewer_offset_min: i32, city_offset_min
     if !(-720..=840).contains(&viewer_offset_min) || !(-720..=840).contains(&city_offset_min) {
         return "Invalid offset".into();
     }
-    let viewer = civil_from_unix(now_unix, viewer_offset_min);
-    let city = civil_from_unix(now_unix, city_offset_min);
-    let viewer_days = days_from_civil(viewer.year, viewer.month, viewer.day);
-    let city_days = days_from_civil(city.year, city.month, city.day);
+    // Day counts in i128: `civil_from_unix` saturates the
+    // offset shift at the i64 extremes, which collapsed a
+    // 26-hour offset difference at `i64::MAX`/`i64::MIN`
+    // into the same local date ("Today") instead of
+    // Tomorrow/Yesterday.
+    let viewer_days = (now_unix as i128 + viewer_offset_min as i128 * 60).div_euclid(86_400);
+    let city_days = (now_unix as i128 + city_offset_min as i128 * 60).div_euclid(86_400);
     match city_days - viewer_days {
         0 => "Today".into(),
         1 => "Tomorrow".into(),
         -1 => "Yesterday".into(),
-        _ => crate::time::WEEKDAYS_SHORT[city.weekday as usize].into(),
+        _ => {
+            // 1970-01-01 was a Thursday (4), as in
+            // `weekday_from_days`, reduced in i128 first.
+            let weekday = ((city_days.rem_euclid(7) + 4) % 7) as usize;
+            crate::time::WEEKDAYS_SHORT[weekday].into()
+        }
     }
 }
 
@@ -1928,6 +1938,12 @@ impl FocusSession {
         match state {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
+                    // A far-future end (corrupt/forged store, or
+                    // a clock that jumped) must not restore a
+                    // phase longer than its configured length:
+                    // clamp to now + phase, as the store loader
+                    // clamps its clock-skew allowance.
+                    let end = end.min(now_ms.saturating_add(self.phase_duration_ms()));
                     self.state = TimerState::Running;
                     self.ends_at_ms = Some(end);
                     // Keep the paused snapshot consistent if the
@@ -1958,14 +1974,27 @@ impl FocusSession {
         }
     }
 
-    /// Apply new durations; only meaningful while not running, so
-    /// a running phase keeps the length it started with. A paused
-    /// phase keeps its remaining time, clamped to the new length,
-    /// instead of silently resetting to a full phase.
+    /// Apply new durations. The phase in progress (running or
+    /// paused) may shrink but never grow: enlarging it would
+    /// credit the new length for the old phase's elapsed time
+    /// on completion (a 25-minute focus reconfigured to 240
+    /// mid-phase credited 240 focused minutes). Other phases
+    /// take the new lengths immediately. A paused phase keeps
+    /// its remaining time, clamped to the (possibly shrunk)
+    /// length, instead of silently resetting to a full phase.
     pub fn configure(&mut self, focus: i64, short: i64, long: i64, cycles: u32) {
-        self.focus_minutes = focus.clamp(1, 240);
-        self.short_break_minutes = short.clamp(1, 120);
-        self.long_break_minutes = long.clamp(1, 180);
+        let (mut focus, mut short, mut long) =
+            (focus.clamp(1, 240), short.clamp(1, 120), long.clamp(1, 180));
+        if matches!(self.state, TimerState::Running | TimerState::Paused) {
+            match self.phase {
+                FocusPhase::Focus => focus = focus.min(self.focus_minutes.max(1)),
+                FocusPhase::ShortBreak => short = short.min(self.short_break_minutes.max(1)),
+                FocusPhase::LongBreak => long = long.min(self.long_break_minutes.max(1)),
+            }
+        }
+        self.focus_minutes = focus;
+        self.short_break_minutes = short;
+        self.long_break_minutes = long;
         self.cycles_before_long = cycles.clamp(1, 12);
         // Shrinking the set below the completed count must
         // not leave completed_in_set >= cycles_before_long:
@@ -3486,6 +3515,25 @@ fn ics_byday(alarm: &Alarm) -> String {
         .join(",")
 }
 
+/// `BYDAY` for a UTC-anchored `DTSTART`: the alarm's local
+/// weekdays shifted by the UTC/local weekday difference at
+/// the trigger instant (Monday 07:00 at UTC+14 is Sunday
+/// 17:00 UTC, so the weekly rule must say `SU`, or importers
+/// ring on Tuesday local). The offset is fixed for this
+/// export, so the shift is the same every week. The
+/// TZID-anchored export keeps the local days (`ics_byday`).
+fn ics_byday_utc(alarm: &Alarm, trigger_unix: i64, offset_min: i32) -> String {
+    const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+    let utc_weekday = civil_from_unix(trigger_unix, 0).weekday as i64;
+    let local_weekday = civil_from_unix(trigger_unix, offset_min).weekday as i64;
+    let shift = utc_weekday - local_weekday;
+    (0..7i64)
+        .filter(|utc_day| alarm.days[(utc_day - shift).rem_euclid(7) as usize])
+        .map(|utc_day| BYDAY[utc_day as usize])
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// UID for the `occurrence`-th alarm sharing an id in one
 /// export: the first keeps the plain form, duplicates get a
 /// suffix so UIDs stay unique within the calendar.
@@ -3513,7 +3561,10 @@ fn alarm_ics_with_uid(alarm: &Alarm, now_unix: i64, offset_min: i32, uid: &str) 
     out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)?));
     out.push_str(&format!("DTSTART:{}\r\n", ics_utc(trigger)?));
     if alarm.repeats() && !snoozed {
-        out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", ics_byday(alarm)));
+        out.push_str(&format!(
+            "RRULE:FREQ=WEEKLY;BYDAY={}\r\n",
+            ics_byday_utc(alarm, trigger, offset_min)
+        ));
     }
     out.push_str(&format!("SUMMARY:{}\r\n", ics_summary(alarm)));
     out.push_str("END:VEVENT\r\n");

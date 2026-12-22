@@ -235,6 +235,42 @@ impl Node {
     }
 }
 
+/// How a search hit matched, best first. Ordering is the
+/// ranking: exact name beats name prefix beats name substring
+/// beats a match only in a parent path component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchMatchKind {
+    ExactName,
+    NamePrefix,
+    NameSubstring,
+    PathSubstring,
+}
+
+/// One ranked search hit: the same row the folder listing
+/// shows (flags for duplicates/conflicts/encryption intact),
+/// plus how it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub row: BrowseRow,
+    pub kind: SearchMatchKind,
+}
+
+/// A bounded search result that stays honest about its cap:
+/// `total` counts every match even when `hits` was truncated
+/// to the caller's limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchReport {
+    pub hits: Vec<SearchHit>,
+    pub total: usize,
+}
+
+impl SearchReport {
+    /// True when matches exist beyond the returned hits.
+    pub fn truncated(&self) -> bool {
+        self.total > self.hits.len()
+    }
+}
+
 /// The indexed virtual folder tree for one archive listing.
 pub struct ArchiveTree {
     nodes: Vec<Node>,
@@ -471,26 +507,86 @@ impl ArchiveTree {
                 .unwrap_or(false)
     }
 
-    /// Case-insensitive substring search over full paths across
-    /// the whole archive (folders and files), sorted by path,
-    /// capped at `limit` rows. Empty query or zero limit matches
-    /// nothing rather than dumping the listing.
+    /// Ranked search over the whole archive (see
+    /// [`ArchiveTree::search_report`]), rows only.
     pub fn search(&self, query: &str, limit: usize) -> Vec<BrowseRow> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let mut hits: Vec<usize> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, n)| n.full.to_lowercase().contains(&query))
-            .map(|(i, _)| i)
+        self.search_report(query, limit)
+            .hits
+            .into_iter()
+            .map(|hit| hit.row)
+            .collect()
+    }
+
+    /// Case-insensitive search over full paths across the whole
+    /// archive (folders and files, implicit folders included;
+    /// unsafe/skipped entries are never hits because they were
+    /// never indexed). Whitespace-separated terms must all
+    /// match (AND). Hits rank by match quality — exact name,
+    /// then name prefix, then name substring, then a match
+    /// only in a parent component — then shallower depth, then
+    /// path, so the row a user most likely wants is first
+    /// instead of whichever path sorts first. At most `limit`
+    /// hits are returned, but `total` always counts every
+    /// match so a capped result is never presented as complete.
+    /// An empty/whitespace query matches nothing rather than
+    /// dumping the listing.
+    pub fn search_report(&self, query: &str, limit: usize) -> SearchReport {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
             .collect();
-        hits.sort_by(|&a, &b| self.nodes[a].full.cmp(&self.nodes[b].full));
-        hits.truncate(limit);
-        hits.into_iter().map(|i| self.row(i)).collect()
+        if terms.is_empty() {
+            return SearchReport {
+                hits: Vec::new(),
+                total: 0,
+            };
+        }
+        let mut ranked: Vec<(SearchMatchKind, usize, usize)> = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate().skip(1) {
+            let name = node.name.to_lowercase();
+            let full = node.full.to_lowercase();
+            // A hit's kind is its weakest term: every term must
+            // match somewhere, and one parent-only term keeps
+            // the row below rows matching in their own name.
+            let mut kind = SearchMatchKind::ExactName;
+            let mut matched = true;
+            for term in &terms {
+                let term_kind = if &name == term {
+                    SearchMatchKind::ExactName
+                } else if name.starts_with(term.as_str()) {
+                    SearchMatchKind::NamePrefix
+                } else if name.contains(term.as_str()) {
+                    SearchMatchKind::NameSubstring
+                } else if full.contains(term.as_str()) {
+                    SearchMatchKind::PathSubstring
+                } else {
+                    matched = false;
+                    break;
+                };
+                kind = kind.max(term_kind);
+            }
+            if matched {
+                let depth = node.full.matches('/').count();
+                ranked.push((kind, depth, i));
+            }
+        }
+        let total = ranked.len();
+        ranked.sort_by(|&(ka, da, a), &(kb, db, b)| {
+            ka.cmp(&kb)
+                .then_with(|| da.cmp(&db))
+                .then_with(|| self.nodes[a].full.cmp(&self.nodes[b].full))
+        });
+        ranked.truncate(limit);
+        SearchReport {
+            hits: ranked
+                .into_iter()
+                .map(|(kind, _, i)| SearchHit {
+                    row: self.row(i),
+                    kind,
+                })
+                .collect(),
+            total,
+        }
     }
 }
 
@@ -785,6 +881,55 @@ mod tests {
         assert!(tree.search("  ", 10).is_empty());
         assert!(tree.search("report", 0).is_empty());
         assert!(tree.search("missing", 10).is_empty());
+    }
+
+    #[test]
+    fn chief1241b_search_ranks_and_reports_truncation() {
+        let entries = vec![
+            entry("z/report", 1, false),
+            entry("a/report-final.txt", 1, false),
+            entry("b/final-report.txt", 1, false),
+            entry("report/notes.txt", 1, false),
+            entry("deep/nested/report.txt", 1, false),
+            entry("../report-evil.txt", 1, false),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let report = tree.search_report("REPORT", 3);
+        // Exact names first (the implicit report/ folder is
+        // shallower than z/report), then name prefixes; total
+        // counts every indexed match including the parent-only
+        // one, never the skipped unsafe entry.
+        let paths: Vec<&str> = report.hits.iter().map(|h| h.row.full.as_str()).collect();
+        assert_eq!(paths, ["report", "z/report", "a/report-final.txt"]);
+        assert_eq!(report.hits[0].kind, SearchMatchKind::ExactName);
+        assert_eq!(report.hits[2].kind, SearchMatchKind::NamePrefix);
+        assert_eq!(report.total, 6);
+        assert!(report.truncated());
+        let all = tree.search_report("report", 100);
+        assert_eq!(all.hits[4].kind, SearchMatchKind::NameSubstring);
+        assert_eq!(all.hits[5].kind, SearchMatchKind::PathSubstring);
+        assert_eq!(all.hits[5].row.full, "report/notes.txt");
+        assert!(!all.truncated());
+        // Zero limit returns no hits but keeps the honest total.
+        let none = tree.search_report("report", 0);
+        assert!(none.hits.is_empty());
+        assert_eq!(none.total, 6);
+        assert!(none.truncated());
+    }
+
+    #[test]
+    fn chief1241b_search_terms_are_anded() {
+        let entries = vec![
+            entry("docs/2026-report.pdf", 1, false),
+            entry("docs/2025-report.pdf", 1, false),
+            entry("img/2026.png", 1, false),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let report = tree.search_report("  report   2026 ", 10);
+        assert_eq!(report.total, 1);
+        assert_eq!(report.hits[0].row.full, "docs/2026-report.pdf");
+        assert_eq!(tree.search_report("report missing", 10).total, 0);
+        assert_eq!(tree.search_report("", 10).total, 0);
     }
 
     #[test]

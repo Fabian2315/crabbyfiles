@@ -104,7 +104,12 @@ system font (DejaVu/Noto).
   to browse it as a virtual folder: folders show aggregated sizes,
   Enter/double-click opens a folder or extracts a file to temp and
   opens it (nested archives open in place), Backspace goes up, Esc
-  closes, F5 re-reads the archive. Right-click inside for *Extract
+  closes, F5 re-reads the archive. Ctrl+F searches the whole
+  archive by name/path (space-separated terms must all match;
+  results show full in-archive paths, Enter lands on the first
+  result, Esc returns to the folder you were in). Right-click
+  inside for *Search in Archive*, *Go to Containing Folder*,
+  *Extract
   Selected Here* (Ctrl+E), *Extract Selected to \<name\>/*, and
   *Extract All* variants (Ctrl+Shift+E). In a normal folder,
   right-click an archive for *Open Archive*, *Extract Here*, and
@@ -297,8 +302,9 @@ noted.
 | Alt+letter | Access keys focus controls (see `docs/ACCESSIBILITY.md`) |
 
 Contextual shortcuts: while browsing inside an archive,
-Ctrl+E extracts the selection, Ctrl+Shift+E extracts everything,
-and Esc closes the archive. While connected to a network share,
+Ctrl+F searches the whole archive, Ctrl+E extracts the
+selection, Ctrl+Shift+E extracts everything, Esc leaves
+search results first and otherwise closes the archive. While connected to a network share,
 Esc disconnects. In Quick Look, ←/→/↑/↓ move between items and
 Space/Enter/Esc close it.
 

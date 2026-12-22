@@ -6721,6 +6721,45 @@ fn is_elementwise_function(name: &str) -> bool {
             | "VALUETOTEXT"
             | "REGEXTEST"
             | "REGEXREPLACE"
+            | "COMPLEX"
+            | "IMABS"
+            | "IMAGINARY"
+            | "IMARGUMENT"
+            | "IMCONJUGATE"
+            | "IMCOS"
+            | "IMCOSH"
+            | "IMCOT"
+            | "IMCSC"
+            | "IMCSCH"
+            | "IMDIV"
+            | "IMEXP"
+            | "IMLN"
+            | "IMLOG10"
+            | "IMLOG2"
+            | "IMPOWER"
+            | "IMPRODUCT"
+            | "IMREAL"
+            | "IMSEC"
+            | "IMSECH"
+            | "IMSIN"
+            | "IMSINH"
+            | "IMSQRT"
+            | "IMSUB"
+            | "IMSUM"
+            | "IMTAN"
+            | "BIN2DEC"
+            | "BIN2HEX"
+            | "BIN2OCT"
+            | "DEC2BIN"
+            | "DEC2HEX"
+            | "DEC2OCT"
+            | "HEX2BIN"
+            | "HEX2DEC"
+            | "HEX2OCT"
+            | "OCT2BIN"
+            | "OCT2DEC"
+            | "OCT2HEX"
+            | "CONVERT"
     )
 }
 
@@ -8652,6 +8691,46 @@ impl Sheet {
                         _ => Err("#N/A".into()),
                     },
                 };
+            }
+            "COMPLEX" | "IMABS" | "IMAGINARY" | "IMARGUMENT" | "IMCONJUGATE" | "IMCOS"
+            | "IMCOSH" | "IMCOT" | "IMCSC" | "IMCSCH" | "IMDIV" | "IMEXP" | "IMLN" | "IMLOG10"
+            | "IMLOG2" | "IMPOWER" | "IMPRODUCT" | "IMREAL" | "IMSEC" | "IMSECH" | "IMSIN"
+            | "IMSINH" | "IMSQRT" | "IMSUB" | "IMSUM" | "IMTAN" => {
+                // Complex-number family (chief lane 4,
+                // 2026-12-22): Excel `a+bi` text arithmetic in
+                // `complex_funcs`; every name broadcasts
+                // elementwise over array arguments via the
+                // elementwise path. Missing (,,) arguments
+                // stay missing so arity refuses honestly
+                // instead of coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::complex_funcs::eval_complex(name, &values);
+            }
+            "BIN2DEC" | "BIN2HEX" | "BIN2OCT" | "DEC2BIN" | "DEC2HEX" | "DEC2OCT" | "HEX2BIN"
+            | "HEX2DEC" | "HEX2OCT" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" | "CONVERT" => {
+                // Engineering base-conversion + CONVERT
+                // family (chief lane 4 NEXT, 2026-12-22):
+                // fixed-width two's-complement spellings and
+                // the Excel unit table in `convert_funcs`;
+                // every name broadcasts elementwise over
+                // array arguments via the elementwise path.
+                // Missing (,,) arguments stay missing so
+                // arity refuses honestly instead of
+                // coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::convert_funcs::eval_convert_family(name, &values);
             }
             "REGEXTEST" | "REGEXREPLACE" => {
                 // REGEXTEST(text, pattern, [case_sensitivity])
@@ -18359,6 +18438,76 @@ mod tests {
         s.set(CellAddr::parse("E1").unwrap(), "=VALUETOTEXT(A1:A2,1)");
         assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "\"Hello\"");
         assert_eq!(s.display(CellAddr::parse("E2").unwrap()), "1234.5");
+    }
+
+    #[test]
+    fn complex_number_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        s.set(addr("H1"), "3+4i");
+        s.set(addr("H2"), "1-2j");
+        // Constructor, parts, magnitude, conjugate compose.
+        assert_eq!(put(&mut s, "A1", "=COMPLEX(3,4)"), "3+4i");
+        assert_eq!(put(&mut s, "A2", "=COMPLEX(3,4,\"j\")"), "3+4j");
+        assert_eq!(put(&mut s, "A3", "=IMABS(H1)"), "5");
+        assert_eq!(put(&mut s, "A4", "=IMREAL(H1)+IMAGINARY(H1)"), "7");
+        assert_eq!(put(&mut s, "A5", "=IMCONJUGATE(H2)"), "1+2j");
+        assert_eq!(put(&mut s, "A6", "=IMPRODUCT(H1,IMCONJUGATE(H1))"), "25");
+        assert_eq!(put(&mut s, "A7", "=IMSUM(\"1+i\",\"2-i\")"), "3");
+        assert_eq!(put(&mut s, "A8", "=IMSUM(\"1+i\",\"1+j\")"), "#VALUE!");
+        assert_eq!(put(&mut s, "A9", "=IMDIV(\"1+i\",\"1-i\")"), "i");
+        assert_eq!(put(&mut s, "A10", "=IMDIV(H1,0)"), "#NUM!");
+        assert_eq!(put(&mut s, "A11", "=IMSQRT(-1)"), "i");
+        assert_eq!(put(&mut s, "A12", "=IMPOWER(\"1+i\",2)"), "2i");
+        assert_eq!(put(&mut s, "A13", "=IMARGUMENT(0)"), "#DIV/0!");
+        assert_eq!(put(&mut s, "A14", "=IMLN(0)"), "#NUM!");
+        assert_eq!(put(&mut s, "A15", "=IMABS(\"not complex\")"), "#VALUE!");
+        assert_eq!(put(&mut s, "A16", "=COMPLEX(1,,\"i\")"), "#VALUE!");
+        // Broadcast: IMABS over a column spills magnitudes,
+        // error elements stay error cells in the spill.
+        s.set(addr("H3"), "junk");
+        s.set(addr("C1"), "=IMABS(H1:H3)");
+        assert_eq!(s.display(addr("C1")), "5");
+        assert_eq!(s.display(addr("C2")), "2.2360679775");
+        assert_eq!(s.display(addr("C3")), "#VALUE!");
+        // Nested composition: exp(ln(z)) round-trips.
+        assert_eq!(put(&mut s, "D1", "=IMEXP(IMLN(\"2+3i\"))"), "2+3i");
+    }
+
+    #[test]
+    fn engineering_convert_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(put(&mut s, "A1", "=BIN2DEC(1110)"), "14");
+        assert_eq!(put(&mut s, "A2", "=DEC2HEX(255,4)"), "00FF");
+        assert_eq!(put(&mut s, "A3", "=HEX2DEC(\"FFFFFFFFFF\")"), "-1");
+        assert_eq!(put(&mut s, "A4", "=OCT2BIN(\"777\")"), "111111111");
+        assert_eq!(put(&mut s, "A5", "=HEX2BIN(\"200\")"), "#NUM!");
+        assert_eq!(put(&mut s, "A6", "=DEC2BIN(9,,4)"), "#VALUE!");
+        assert_eq!(put(&mut s, "A7", "=CONVERT(1,\"mi\",\"km\")"), "1.609344");
+        assert_eq!(put(&mut s, "A8", "=CONVERT(32,\"F\",\"C\")"), "0");
+        assert_eq!(put(&mut s, "A9", "=CONVERT(1,\"m\",\"kg\")"), "#N/A");
+        assert_eq!(
+            put(&mut s, "A10", "=CONVERT(1,\"kibyte\",\"byte\")"),
+            "1024"
+        );
+        // Broadcast: DEC2BIN over a column spills spellings,
+        // out-of-range elements stay error cells in the spill.
+        s.set(addr("H1"), "9");
+        s.set(addr("H2"), "-100");
+        s.set(addr("H3"), "512");
+        s.set(addr("C1"), "=DEC2BIN(H1:H3)");
+        assert_eq!(s.display(addr("C1")), "1001");
+        assert_eq!(s.display(addr("C2")), "1110011100");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
+        // Nested composition round-trips.
+        assert_eq!(put(&mut s, "D1", "=BIN2DEC(DEC2BIN(-100))"), "-100");
     }
 
     #[test]

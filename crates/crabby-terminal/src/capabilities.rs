@@ -366,8 +366,32 @@ pub fn sanitize_terminal_text(value: &str) -> String {
 /// conventions. Unknown terminals yield `Unknown`, not `No` —
 /// absence of evidence is not evidence of absence.
 pub fn from_env(env: &[(String, String)]) -> Capabilities {
-    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    // Duplicate keys with different values are ambiguous
+    // evidence (TERM=xterm-kitty + TERM=dumb): the key is
+    // treated as absent rather than first-wins.
+    let get = |key: &str| {
+        let mut values = env
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
+        let first = values.next()?;
+        if values.any(|v| v != first) {
+            None
+        } else {
+            Some(first)
+        }
+    };
     let mut caps = Capabilities::default();
+    let term_ambiguous = {
+        let mut values = env
+            .iter()
+            .filter(|(k, _)| k == "TERM")
+            .map(|(_, v)| v.as_str());
+        match values.next() {
+            Some(first) => values.any(|v| v != first),
+            None => false,
+        }
+    };
     let term = get("TERM").unwrap_or("");
     if is_sane_term(term) {
         caps.term = Some(term.to_string());
@@ -385,7 +409,14 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
         }
     }
 
-    let term_lower = term.to_ascii_lowercase();
+    // Family inference only from a sane TERM: an insane value
+    // (controls/metachars) with a kitty-shaped component must
+    // not advertise kitty graphics/OSC 52.
+    let term_lower = if is_sane_term(term) {
+        term.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     // Family detection is component-wise, never substring:
     // `notkitty` / `xterm-kittyevil` must not advertise kitty
     // graphics or OSC 52 clipboard (proof round 10).
@@ -485,7 +516,7 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
             caps.observe(Feature::Dim, Support::Advertised);
         }
     }
-    if family("dumb") || term.is_empty() {
+    if family("dumb") || (term.is_empty() && !term_ambiguous) {
         // A dumb terminal is a positive statement: no colour, no
         // modes. Record No so negotiation picks fallbacks instead
         // of trying and garbling.
@@ -518,12 +549,24 @@ pub struct DeviceAttributes {
 /// and log replay). Returns `None` when the shape is not a DA
 /// response at all. Bounded: at most 64 feature codes.
 pub fn parse_da1(input: &[u8]) -> Option<DeviceAttributes> {
-    let params = csi_response_params(input, b'c', Some(b'?'))?;
+    let params = csi_response_params(input, b'c', b'?')?;
+    if params.len() > 65 {
+        // Over-cap feature lists refuse whole; truncating to
+        // 64 silently dropped the tail of the response.
+        return None;
+    }
     let mut iter = params.into_iter();
-    let conformance = iter.next().flatten();
-    let features: Vec<u32> = iter.flatten().take(64).collect();
+    let conformance = iter.next()?;
+    let features: Vec<u32> = iter.collect();
+    let mut seen: Vec<u32> = Vec::new();
+    for feature in &features {
+        if seen.contains(feature) {
+            return None;
+        }
+        seen.push(*feature);
+    }
     Some(DeviceAttributes {
-        conformance,
+        conformance: Some(conformance),
         features,
     })
 }
@@ -540,16 +583,16 @@ pub struct SecondaryDa {
 }
 
 pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
-    let params = csi_response_params(input, b'c', Some(b'>'))?;
+    let params = csi_response_params(input, b'c', b'>')?;
     if params.len() > 3 {
         // DA2 is exactly type;version;extra — extra fields are
         // a different (or hostile) response, not padding.
         return None;
     }
     Some(SecondaryDa {
-        terminal_type: params.first().copied().flatten(),
-        version: params.get(1).copied().flatten(),
-        extra: params.get(2).copied().flatten(),
+        terminal_type: params.first().copied(),
+        version: params.get(1).copied(),
+        extra: params.get(2).copied(),
     })
 }
 
@@ -690,52 +733,47 @@ pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     Some((body, None))
 }
 
-/// Extract CSI parameters from a response of the given final byte
-/// and private marker, tolerating a missing introducer. Reuses the
-/// `vt` scanner so caps and saturation match the rest of the
-/// crate.
-fn csi_response_params(
-    input: &[u8],
-    final_byte: u8,
-    marker: Option<u8>,
-) -> Option<Vec<Option<u32>>> {
-    let report = crate::vt::scan(input);
-    for sequence in &report.sequences {
-        if sequence.final_byte == Some(final_byte)
-            && (marker.is_none() || sequence.private_marker == marker)
-        {
-            return Some(sequence.csi_params(input));
-        }
-    }
-    // Bare parameter list, e.g. "?62;4;22" from a log.
-    let text = std::str::from_utf8(input).ok()?.trim();
-    let text = match marker {
-        Some(b'?') => text.strip_prefix('?')?,
-        Some(b'>') => text.strip_prefix('>')?,
-        _ => text,
+/// Extract CSI parameters from a response of the given final
+/// byte and private marker. The input must be exactly one
+/// response — full `ESC [ … c`, C1 `0x9B … c`, or the bare
+/// marker+parameters log form — with canonical decimal fields
+/// in range. Embedded/trailing junk, empty or colon fields,
+/// leading zeros and saturating values refuse: scanning for
+/// a DA-shaped sequence inside arbitrary text let surrounding
+/// output forge a capability response.
+fn csi_response_params(input: &[u8], final_byte: u8, marker: u8) -> Option<Vec<u32>> {
+    let params: &[u8] = if let Some(rest) = input.strip_prefix(&[0x1b, b'[']) {
+        let rest = rest.strip_suffix(&[final_byte])?;
+        rest.strip_prefix(&[marker])?
+    } else if let Some(rest) = input.strip_prefix(&[0x9b]) {
+        let rest = rest.strip_suffix(&[final_byte])?;
+        rest.strip_prefix(&[marker])?
+    } else {
+        // Bare parameter list, e.g. "?62;4;22" from a log.
+        input.strip_prefix(&[marker])?
     };
-    if text.is_empty()
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
-    {
+    if params.is_empty() || params.len() > 512 {
         return None;
     }
-    Some(
-        text.split(';')
-            .take(65)
-            .map(|field| {
-                if field.is_empty() {
-                    None
-                } else {
-                    field
-                        .parse::<u32>()
-                        .ok()
-                        .map(|v| v.min(crate::vt::MAX_PARAM_VALUE))
-                }
-            })
-            .collect(),
-    )
+    let mut out = Vec::new();
+    for field in params.split(|b| *b == b';') {
+        if field.is_empty()
+            || field.len() > 5
+            || !field.iter().all(|b| b.is_ascii_digit())
+            || (field.len() > 1 && field[0] == b'0')
+        {
+            return None;
+        }
+        let value: u32 = std::str::from_utf8(field).ok()?.parse().ok()?;
+        if value > crate::vt::MAX_PARAM_VALUE {
+            return None;
+        }
+        out.push(value);
+        if out.len() > 65 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// What a caller wants, and what to do without it. Negotiation is

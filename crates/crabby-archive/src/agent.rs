@@ -204,7 +204,12 @@ fn sensitive_name(name: &str) -> bool {
         .chars()
         .filter(|c| !crate::is_invisible_format(*c))
         .collect();
+    // An NTFS alternate-data-stream spelling
+    // (`.env:evil`) names a stream of the credential
+    // file itself; judge the stem too.
+    let stem = stripped.split(':').next().unwrap_or(&stripped);
     crabby_agent_types::is_sensitive_file_name(&stripped)
+        || crabby_agent_types::is_sensitive_file_name(stem)
         || crabby_agent_types::is_sensitive_file_name(name)
 }
 

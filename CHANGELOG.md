@@ -460,6 +460,181 @@ version (currently 0.2.0, pre-release; packaging prep on
   Honest limits: only the canonical store-home roots
   are measured/cleared (apps writing elsewhere are not
   seen), and no real Windows/macOS proof yet.
+### Files: folder customization GUI wiring (2026-12-22)
+- **Explorer now shows and edits `desktop.ini` / `.directory`
+  folder customization** (AI-assisted, Roshan-directed; chief
+  lane 1), closing the GUI half of the folder-customization
+  gap. Core `folder_custom` gains locale-aware
+  `resolved_display_name` (exact localized name >
+  language-subtag > plain; `@module,-id` resource strings
+  reported, never faked as a label) and a bounded
+  `scan_listing_customizations` (at most 512 customization
+  files read / 8192 child folders examined per listing).
+  List/grid/columns/gallery rows show the customized display
+  name with a custom-icon badge (icon files are classified,
+  never loaded; the real folder name stays authoritative for
+  operations, sort, search, and rename). Properties gains a
+  sixth Customize tab: display name, info tip, icon
+  reference, and folder type over the merge-preserving
+  `desktop.ini` writer, edited-fields-only (resource
+  references and unknown keys survive unrelated edits),
+  restore defaults, honest source/icon-kind/localized-name/
+  diagnostic notes, keyboard + a11y wiring, 7 locales, and a
+  `properties-customize` headless scene. Honest limits: icons
+  are a badge, not rendered; resource strings unresolved;
+  Windows hidden/system attributes and the folder read-only
+  bit are still not set on non-Windows hosts; no
+  real-Windows/Dolphin proof yet (VM tests only).
+### Browser: content-script injection planner (2026-12-22)
+- **Content scripts now have an injection planner**
+  `crates/crabby-browser/src/content_script_injection.rs`
+  sits above the registry's match query: deterministic
+  `run_at`-phase / frame-tree / extension ordering (CSS
+  before JS per entry), `all_frames` gating,
+  `match_about_blank` / `match_origin_as_fallback`
+  creator-URL inheritance for about:/srcdoc/data:/blob:
+  frames, restricted-scheme and per-extension file-access
+  refusal, granted-host-access gating with named skip
+  reasons, ISOLATED/MAIN worlds (manifest `world` and
+  `match_origin_as_fallback` now parsed in `extensions.rs`),
+  the `chrome.scripting` dynamic-registration model
+  (register/update/unregister/get, `persistAcrossSessions`,
+  bounded persistence re-validated whole on load), one-off
+  `executeScript`/`insertCSS` planning (host-access or
+  `activeTab` gating; function injection refused by name),
+  and navigation lifecycle records (new document re-injects,
+  same-document navigation does not, failed steps release
+  for retry). Honest limit: plans and tracks only -- no
+  script executes until an extension runtime hosts it, and
+  identical file injections from two entries of one
+  extension dedup per document (labelled subset choice).
+### Files: archive-as-folder search (2026-12-22)
+- **Ctrl+F searches the whole archive** while browsing it as a
+  virtual folder (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented "no search UI over the core `search`"
+  gap. Core `archive_browse::search_report` ranks hits (exact
+  name, name prefix, name substring, parent-only), ANDs
+  whitespace-separated terms, and always reports the true
+  total past the 500-row shown cap; unsafe/skipped entries
+  are never hits and stay counted in the status line. Results
+  show full in-archive paths and open, navigate,
+  go-to-containing-folder, and extract (full paths preserved,
+  prefix-sharing siblings never swept in) like listing rows;
+  Esc returns to the folder underneath, which never moved.
+  8 new i18n keys x 7 locales and an `archive-search`
+  headless scene. Honest limits: name/path search only (no
+  content search inside entries), VM tests only, no
+  Light/Dark/Glass or real-hardware proof yet.
+### Browser: extension background-host lifecycle model (2026-12-22)
+- **Extension background contexts now have a hosting
+  lifecycle** (AI-assisted, Roshan-directed; chief lane 2).
+  New `crates/crabby-browser/src/extension_background.rs`
+  sits above the manifest `background` declaration: MV3
+  service-worker / MV2 event-page / MV2 persistent-page
+  state machine with generation-tagged incarnations (stale
+  completions, activity, and crashes refused by name),
+  install/update unconditional wake, `runtime.onStartup`
+  wake only for synchronous listeners (persistent pages
+  always start with the browser), synchronous top-level
+  listener registration as the wake rule over a
+  permission-gated known-event catalog (async registration
+  recorded but named non-waking, MV2 action aliases
+  honoured), bounded queued delivery while starting flushed
+  in order on start completion, 30s idle termination and
+  5-minute MV3 maximum lifetime (activity extends idle only;
+  persistent pages exempt), start-timeout/failed-start/crash
+  exponential backoff (1s doubling, 60s cap) with crash-loop
+  quarantine after 5 failures in 10 minutes (lifted by
+  update or explicit reset), enable/disable/uninstall/
+  update/browser-shutdown transitions, named skip reasons
+  for every non-wake, a shell-timer deadline query, and
+  bounded length-prefixed persistence that re-validates on
+  load (running contexts restore stopped; listeners,
+  generations, queue, backoff, and quarantine survive).
+- Honest limits: lifecycle/planning model only -- no
+  extension script executes until a runtime hosts the
+  planned incarnations; backoff/quarantine numbers and caps
+  are labelled subset policy, not Chrome guarantees; no
+  `chrome.*` API surface, options/popup/action UI, or
+  real-Windows proof claimed.
+### Mail: remaining single-byte charsets (2026-12-22)
+- **No registered single-byte MIME charset falls back to
+  lossy UTF-8 any more** (AI-assisted, Roshan-directed;
+  chief lane 3). `decode_charset` gains ISO-8859-3/-4/-6/-8/
+  -10/-11/-13/-14/-16, Windows-874/-1253..-1258, IBM866,
+  MacRoman, and TIS-620 with IANA alias spellings, in
+  bodies, RFC 2047 encoded-words, and RFC 2231 parameters.
+  Tables enumerated byte by byte against a reference codec
+  and pinned whole in tests (all 256 bytes per charset);
+  undefined slots and the ISO C1 range are U+FFFD in sync.
+  Windows-874 / ISO-8859-11 / TIS-620 keep separate tables
+  (they differ at 0x80..=0xA0). Honest limits: decode-only,
+  ISO-8859-8 visual order decoded as written, no
+  real-provider mailbox proof yet.
+### Shell/Quick Settings: SNI tray IconPixmap decoding (2026-12-22)
+- **Tray icons render their real pixmaps** (AI-assisted,
+  "IconPixmap decoding is not done" gap. `IconPixmap`,
+  `AttentionIconPixmap` and `OverlayIconPixmap` (`a(iiay)`,
+  ARGB32 network byte order) decode in
+  `crabby-quicksettings` with hostile-input caps (16
+  candidates, 256px dimension cap, exact byte length,
+  fully-transparent refused, differing duplicates poison);
+  the best candidate for a 48px target is kept, stored at
+  most 64px, and the generic property-clone cap no longer
+  truncates pixmaps because only the chosen candidate is
+  retained. Attention pixmap shows while NeedsAttention,
+  overlay composites alpha-over, downscale is alpha-weighted
+  box average. Quick Settings tray and the shell
+  taskbar/overflow render the decoded icon; themed glyph /
+  initial tile remain fallbacks only. Agent tray reads keep
+  icon dimensions but never pixel bytes. Honest limits:
+  ToolTip pixmap not rendered, straight-alpha assumed,
+  XEmbed out of scope, no live-bus/real-app proof yet (VM
+  tests + demo renders).
+### Mail: SMTP submission extensions (2026-12-22)
+- **REQUIRETLS, FUTURERELEASE, DELIVERBY and MT-PRIORITY**
+  (AI-assisted, Roshan-directed; chief lane 3).
+  `SmtpSendOptions` gains RFC 8689 `REQUIRETLS` (refused on
+  plaintext and when unadvertised), RFC 4865
+  `HOLDFOR=`/`HOLDUNTIL=` (strict UTC validation, advertised
+  maximum enforced), RFC 2852 `BY=` (return/notify/trace,
+  advertised return-mode minimum enforced) and RFC 6710
+  `MT-PRIORITY=` (-9..=9). EHLO limit parameters are parsed
+  boundedly (garbled values read as unknown, never guessed),
+  every option is gated before `MAIL FROM` and reported on
+  `SmtpReceipt`, mock-server tested. Honest limits:
+  protocol-layer only (no compose UI/outbox persistence, as
+  with DSN), no real-provider proof yet.
+### Office: Sheets engineering base-conversion + CONVERT family (2026-12-22)
+- **Sheets gains `BIN2DEC`/`BIN2HEX`/`BIN2OCT`,
+  `DEC2BIN`/`DEC2HEX`/`DEC2OCT`, `HEX2BIN`/`HEX2DEC`/
+  `HEX2OCT`, `OCT2BIN`/`OCT2DEC`/`OCT2HEX` and `CONVERT`**
+  (AI-assisted, Roshan-directed; chief lane 4 NEXT),
+  previously entirely absent so engineering workbooks
+  imported them as dead names. New
+  `crates/crabby-office/src/convert_funcs.rs`: Excel
+  fixed-width model (10-character spellings, sign bit at
+  10/30/40 bits, two's-complement negatives, result must
+  fit the destination signed range, `places` padding
+  1..=10 ignored for negatives, invalid digits `#NUM!`)
+  and the full Excel `CONVERT` unit table (mass, distance,
+  time, pressure, force, energy, power, magnetism,
+  temperature incl. Rankine/Reaumur and absolute-zero
+  `#NUM!`, volume, area, information, speed) with
+  case-sensitive codes, SI prefixes on metric units
+  (squared/cubed for `m2`/`m3`) and binary prefixes on
+  `bit`/`byte`; unknown or cross-category units `#N/A`.
+  Every name broadcasts elementwise over array arguments.
+  Pre-2007 built-ins: bare spelling in .xlsx and .ods,
+  round-tripped on import/export. Honest limits:
+  Excel/LibreOffice recalculation of edge semantics
+  (places precedence, prefixable-unit set, mmHg factor)
+  unverified, no GUI function-picker entry, VM tests only.
+- Notes content near-duplicate detection + merge (chief lane 5,
+  AI-assisted): new `crabby-notes::dedup` — normalised exact
+  groups, bounded shingle/Jaccard near pairs + clusters via an
+  inverted index, survivor/tag/attachment/reminder merge plan,
+  confirmed apply that trashes merged notes (never deletes).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
@@ -540,6 +715,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   than reinterpreted as JIS X 0212, no real-provider
   Japanese mailbox corpus proof yet, Mail real-Windows
   launch retest still owed.
+### Office: Sheets COMPLEX/IM* complex-number family (2026-12-22)
+- **Excel's complex-number functions are real evaluated
+  functions** (AI-assisted, Roshan-directed; chief lane 4),
+  previously absent entirely. `COMPLEX` plus all 25 `IM*`
+  functions (`IMABS`, `IMAGINARY`, `IMARGUMENT`,
+  `IMCONJUGATE`, `IMCOS`/`IMCOSH`/`IMCOT`/`IMCSC`/`IMCSCH`,
+  `IMDIV`, `IMEXP`, `IMLN`/`IMLOG10`/`IMLOG2`, `IMPOWER`,
+  `IMPRODUCT`, `IMREAL`, `IMSEC`/`IMSECH`, `IMSIN`/`IMSINH`,
+  `IMSQRT`, `IMSUB`, `IMSUM`, `IMTAN`) over Excel `a+bi` /
+  `a+bj` text (`crates/crabby-office/src/complex_funcs.rs`,
+  no new deps): suffix preserved, mixed suffixes `#VALUE!`,
+  principal-branch roots/logs/powers, poles and overflow
+  `#NUM!`, `IMARGUMENT(0)` `#DIV/0!`, logical arguments
+  refused, elementwise array broadcast/spill, bare pre-2007
+  spelling in .xlsx and .ods round-tripping on import.
+  Honest limits: lowercase `i`/`j` only, coefficients print
+  at 15 significant digits, Excel/LibreOffice recalculation
+  unverified (testing backlog), no GUI function-picker
+  entry yet.
 ### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
 - **Excel's regex functions are real evaluated functions**
   (AI-assisted, Roshan-directed; chief lane 4), previously

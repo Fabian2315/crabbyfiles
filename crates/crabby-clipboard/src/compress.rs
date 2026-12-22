@@ -722,6 +722,13 @@ pub fn decompress_bytes(container: &[u8]) -> Result<Vec<u8>, String> {
 /// Compress text; refuses text that looks sensitive so the
 /// container can never become a secret-export path.
 pub fn compress_text(text: &str) -> Result<(Vec<u8>, CompressReport), String> {
+    // Length refusal precedes the sensitivity scan: the
+    // error must not be a sensitivity oracle for text too
+    // large to compress at all, and the scan itself is
+    // unbounded work on oversize input.
+    if text.len() > MAX_COMPRESS_INPUT_BYTES {
+        return Err("input exceeds compression cap".into());
+    }
     if looks_sensitive(text) {
         return Err("refused: sensitive content is never compressed for export".into());
     }
@@ -741,6 +748,11 @@ pub fn decompress_to_text(container: &[u8]) -> Result<String, String> {
 
 /// Compress one entry; sensitive entries are refused.
 pub fn compress_entry(entry: &Entry) -> Result<(Vec<u8>, CompressReport), String> {
+    // Length first, as in `compress_text`: no sensitivity
+    // oracle (or unbounded scan) for oversize entries.
+    if entry.text.len() > MAX_COMPRESS_INPUT_BYTES {
+        return Err("input exceeds compression cap".into());
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are never compressed".into());
     }

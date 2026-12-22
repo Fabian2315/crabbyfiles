@@ -46,6 +46,18 @@ app, the testing still owed before the app can be called done.
       honest lower bounds marked `60+` when capped) if a
       counted-search API lands in the engine.
 
+## Shell tray IconPixmap (2026-12-22, chief lane 5)
+- [ ] Live session-bus proof: a real pixmap-only SNI app
+  (libappindicator/Qt) registers, icon renders on shell
+  taskbar + Quick Settings, NewIcon/NewAttentionIcon
+  refresh swaps it, NeedsAttention shows attention pixmap.
+- [ ] Premultiplied-alpha producers: verify straight-alpha
+  assumption against Qt/KDE tray icons; un-premultiply if
+  a producer is found to send premultiplied ARGB32.
+- [x] VM: crabby-quicksettings 155 lib + 4 bin tests
+  (decode/choose/scale/overlay/hostile/agent-redaction);
+  demo Light/Dark/Glass renders inspected.
+
 ## Search clipboard store refresh owed (2026-12-22 08:41 EST, chief/0841-lane5)
 - [ ] Real-host proof: run the overlay with
       `--clipboard-store` against a store the Crabby
@@ -103,10 +115,15 @@ app, the testing still owed before the app can be called done.
       Offline chief0511 tests cover parse/merge/write,
       hostile truncation/mutation, symlink refusal, and the
       agent verb on Linux.
-- [ ] GUI wiring proof: listing display names/icons and a
-      Properties > Customize surface (Light/Dark/Glass),
-      including escaping/UNC/env-var icon gating for
-      untrusted folders.
+- [ ] GUI wiring proof: listing display names + custom-icon
+      badge and the Properties > Customize tab landed
+      2026-12-22 (chief 1241 lane1; offline chief1241 core/app
+      tests + `properties-customize` scene); still owed:
+      Light/Dark/Glass live-UI screenshots on real
+      Windows/macOS/Linux, a Dolphin-written `.directory`
+      folder showing its localized name in the listing, and
+      escaping/UNC/env-var icon references staying
+      badge-only (never loaded) for untrusted folders.
 ## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
 - [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
       `Disabled` toggle on a real Mac (plutil-written and
@@ -439,6 +456,17 @@ app, the testing still owed before the app can be called done.
 
 ### Mail (chief)
 
+- [ ] Mail SMTP submission extensions owed proof
+      (2026-12-22, chief lane 3): offline mock-server tests
+      cover REQUIRETLS (RFC 8689, incl. plaintext refusal),
+      FUTURERELEASE (RFC 4865 HOLDFOR/HOLDUNTIL, advertised
+      max), DELIVERBY (RFC 2852 BY modes/trace, advertised
+      return-mode minimum) and MT-PRIORITY (RFC 6710) gates
+      before MAIL FROM plus receipt reporting. Still owed
+      real-provider proof (advertisement variants, refusal
+      codes, REQUIRETLS across a real relay chain) and
+      compose UI/outbox persistence for the options.
+
 - [x] Standard end gate for the completed app — 2026-12-17
       whole-app run: `cargo fmt -p crabby-mail -- --check`
       clean; `cargo test -p crabby-mail` 152 lib + 4 bin
@@ -536,6 +564,15 @@ app, the testing still owed before the app can be called done.
       IMAP account sync landing new mail with the reply
       draining via SMTP exactly once per sender per window,
       and restart-mid-window no-double-reply on real hardware.
+- [ ] Mail single-byte charset owed proof (2026-12-22,
+      chief lane 3): offline whole-table pins cover
+      ISO-8859-3/-4/-6/-8/-10/-11/-13/-14/-16,
+      Windows-874/-1253..-1258, IBM866, MacRoman, TIS-620
+      (enumerated against a reference codec); still owed a
+      real mailbox corpus in these charsets (Arabic/Hebrew/
+      Thai/Vietnamese .eml from real clients, incl.
+      ISO-8859-8 visual vs logical ordering) and the Mail
+      real-Windows launch retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
@@ -851,6 +888,12 @@ app, the testing still owed before the app can be called done.
       edge semantics (omitted-initial REDUCE/SCAN seeding,
       unused error LET bindings, MAP shape mismatch,
       recursive-LAMBDA limits) against real Excel
+- [ ] COMPLEX/IM* complex-number family (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the bare
+      .xlsx/.ods spellings and edge semantics (mixed i/j
+      suffix refusal, IMARGUMENT(0) #DIV/0!, pole/overflow
+      #NUM!, 15-digit coefficient printing, IMABS near
+      1e308) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 
@@ -2796,6 +2839,21 @@ app, the testing still owed before the app can be called done.
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+
+## Explorer archive search (2026-12-22, chief lane 1)
+- [x] Offline tests: core ranked/multi-term/truncation-honest
+      `search_report` (unsafe entries never hits), app search
+      flow (Ctrl+F, live results, query editing, Enter to
+      first result, go-to-containing-folder, Esc back to the
+      unmoved folder), nested search-path extraction
+      preserving full paths without sweeping prefix siblings
+- [ ] Light/Dark/Glass renders of the `archive-search` scene
+      visually verified; real-Windows/macOS proof of Ctrl+F
+      routing, IME text entry into the query, and high-DPI
+      header geometry
+- [ ] Very-large-archive search latency on real hardware
+      (ranking is O(nodes) per keystroke over the in-memory
+      listing, by design)
 
 ## Explorer archive worker + details columns (2026-12-18, chief lane 1)
 - [x] Offline unit/e2e tests: core extract-progress cancel
@@ -5944,3 +6002,54 @@ app, the testing still owed before the app can be called done.
       installed through package inspection + registry
       consent, store/Omaha client, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
+## Browser content-script injection planner (2026-12-22, chief/1241-lane2)
+      --offline -j2 --lib content_script_injection` --
+      11 passed, 0 failed (phase/frame/file
+      ordering + re-plan dedup, host-access/exclude gating,
+      inherited-frame flags, restricted/file refusal,
+      dynamic registration lifecycle, persistence round-trip
+      + tamper refusal, navigation lifecycle, one-off
+      gating, hostile frame trees, 2,000-case seeded
+      differential vs the registry query rule, caps/worlds).
+      826 (815 base + 11 new) passed, 0 failed; `rustfmt` clean on
+      touched modules.
+- [ ] Real-host proof still owed: an extension runtime
+      executing planned injections in isolated worlds on
+      Windows/macOS/Linux, shell frame-tree reporting wired
+      to the planner, and Roshan's real-Windows Browser TLS
+      ROOT-store retest (not claimed by this bundle).
+## Browser extension background-host lifecycle (2026-12-22, chief/1241-lane2b)
+      --offline -j2 --lib extension_background` -- 11 passed,
+      0 failed (install wake + queued flush + async-listener
+      non-wake + permission/unknown-event skips, idle/activity/
+      max-lifetime/start-timeout backoff, persistent-page
+      startup/idle-exemption/enable-disable, crash backoff +
+      quarantine + reset, stale-generation refusal + clock
+      regression, dispatch skip naming in ID order + MV2 action
+      alias, update clearing listeners/quarantine, registration
+      + listener validation warnings, queue cap + failed-start
+      queue drop, persistence round-trip + tamper/truncation/
+      mutation refusal, 2,000-step seeded invariant sweep with
+      per-step state round-trip); `rustfmt` clean on the new
+      module, no new warnings in touched files.
+      826 passed, 0 failed (815 base + 11 new).
+      extension management UI (no UI in this bundle).
+- [ ] Real-host proof still owed: extension runtime executing
+      background scripts under sandbox on Windows/macOS/Linux,
+      and Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed by this bundle).
+- [ ] Office engineering convert family (chief lane 4
+      NEXT, 2026-12-22): verify against real Excel and
+      LibreOffice recalculation -- base-conversion
+      `places` error precedence (negative value with
+      out-of-range places), number-input spellings with
+      fractions, `CONVERT` prefixable-unit set (incl.
+      `ms`/`kWh` readings), mmHg factor, year length,
+      below-absolute-zero error code, and bare .xlsx/.ods
+      spelling round-trip in both apps. VM unit tests
+      only so far; no GUI function-picker entry.
+## Notes content dedup merge (2026-12-22, chief lane 5b)
+- [ ] GUI Light/Dark/Glass screenshots owed with the future
+      duplicate-review/merge UI (no UI in this bundle).
+- [ ] Real-library proof: large real note corpus scan timing
+      and threshold tuning on real duplicates (fixtures only).

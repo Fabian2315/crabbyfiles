@@ -818,6 +818,19 @@ struct App {
     address_history_path: PathBuf,
     completion_cycle: Option<crabby_core::CompletionCycle>,
     properties: Option<PropertiesDlg>,
+    /// Folder customization (desktop.ini / .directory) for
+    /// child folders of recently loaded listings, keyed by
+    /// folder path: listing display names + custom-icon
+    /// badge. Bounded core scan on load completion; the real
+    /// folder name stays authoritative for operations, sort,
+    /// search, and rename.
+    folder_custom_cache:
+        std::collections::HashMap<PathBuf, crabby_core::folder_custom::FolderCustomization>,
+    /// Parents already scanned into `folder_custom_cache`
+    /// (listing loads + column ancestors), so column syncs do
+    /// not re-stat customization files every frame. Reloading
+    /// a folder as the current listing rescans it.
+    folder_custom_scanned: std::collections::HashSet<PathBuf>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
     /// Eased hover highlights keyed by surface (rows, buttons,
@@ -1056,6 +1069,8 @@ impl App {
             address_history_path: settings::address_history_path(),
             completion_cycle: None,
             properties: None,
+            folder_custom_cache: std::collections::HashMap::new(),
+            folder_custom_scanned: std::collections::HashSet::new(),
             last_click: None,
             hover: Point::ZERO,
             hover_anim: RefCell::new(HoverMap::new(settings.reduce_motion)),
@@ -1502,6 +1517,53 @@ impl App {
         changed
     }
 
+    /// Refresh the folder-customization cache for one loaded
+    /// listing: drop stale children of `parent`, insert the
+    /// bounded core scan of its child folders.
+    pub(crate) fn refresh_folder_custom_cache(&mut self, parent: &Path, child_dirs: &[PathBuf]) {
+        self.folder_custom_scanned.insert(parent.to_path_buf());
+        self.folder_custom_cache
+            .retain(|path, _| path.parent() != Some(parent));
+        for (path, custom) in crabby_core::folder_custom::scan_listing_customizations(child_dirs) {
+            self.folder_custom_cache.insert(path, custom);
+        }
+    }
+
+    /// Listing label for an entry: the folder's customized
+    /// display name (localized for the UI locale) when it has
+    /// a usable literal one, else the real name. Resource
+    /// references are never faked into a label.
+    pub(crate) fn entry_display_name(&self, entry: &Entry) -> String {
+        if entry.is_dir {
+            if let Some(custom) = self.folder_custom_cache.get(&entry.path) {
+                if let Some(name) = custom.resolved_display_name(&i18n::locale().tag()) {
+                    return name.to_string();
+                }
+            }
+        }
+        entry.name.clone()
+    }
+
+    /// Whether the folder carries a custom icon reference.
+    /// Presence only: icon files are classified in Properties,
+    /// never loaded for the listing badge.
+    pub(crate) fn entry_has_custom_icon(&self, entry: &Entry) -> bool {
+        entry.is_dir
+            && self
+                .folder_custom_cache
+                .get(&entry.path)
+                .is_some_and(|custom| custom.icon.is_some())
+    }
+
+    /// Small accent dot marking a custom icon reference,
+    /// drawn at the icon's lower-right corner.
+    pub(crate) fn draw_custom_icon_badge(&self, p: &mut Painter, entry: &Entry, cx: f32, cy: f32) {
+        if self.entry_has_custom_icon(entry) {
+            p.circle(Point::new(cx, cy), 4.0, self.theme.accent);
+            p.circle(Point::new(cx, cy), 1.8, self.theme.accent_text);
+        }
+    }
+
     /// Queue an async streaming load of the active tab/pane folder.
     /// Entries arrive in batches via poll_loader(); the UI thread
     /// never enumerates. A newer reload supersedes any in-flight one
@@ -1586,6 +1648,13 @@ impl App {
                     let _ = total;
                     state.load_error = None;
                     state.status = String::new();
+                    let child_dirs: Vec<PathBuf> = state
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .collect();
+                    self.refresh_folder_custom_cache(&path, &child_dirs);
                     self.load_done = true;
                     changed = true;
                     if is_active {
@@ -2036,6 +2105,9 @@ impl App {
             return;
         }
         if self.archive_prompt_text(text) {
+            return;
+        }
+        if self.archive_search_text(text) {
             return;
         }
         if self.network_paste(text) {
@@ -3382,11 +3454,17 @@ impl App {
                 entry.is_dir,
                 t,
             );
+            self.draw_custom_icon_badge(
+                p,
+                entry,
+                icon_x + 22.0,
+                y + (self.row_h() - 24.0) / 2.0 + 22.0,
+            );
             let spans = self.column_spans(list_x, w, rtl);
             let name_span = spans[0];
             // Keep the name clear of the next column.
             let name_avail = (name_span.width - 64.0).max(40.0);
-            let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
+            let fitted_name = text.fit(&self.entry_display_name(entry), t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
@@ -3657,6 +3735,12 @@ impl App {
                         t,
                     );
                 }
+                self.draw_custom_icon_badge(
+                    p,
+                    entry,
+                    thumb_rect.right() - 6.0,
+                    thumb_rect.bottom() - 6.0,
+                );
                 let name_y = thumb_rect.bottom() + 16.0;
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                     let field = &self.rename.as_ref().unwrap().1;
@@ -3668,7 +3752,11 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
+                    let name = text.fit(
+                        &self.entry_display_name(entry),
+                        t.font_size - 1.5,
+                        CELL_W - 18.0,
+                    );
                     let tw = text.width(&name, t.font_size - 1.5);
                     text.draw(p, &name, cell.center().x - tw / 2.0, name_y, 12.5, t.text);
                     if name_y + 12.0 <= cell.bottom() + 4.0 {
@@ -4256,6 +4344,17 @@ impl App {
             "arc-extract-folder" => self.archive_extract(false, true),
             "arc-extract-all" => self.archive_extract(true, false),
             "arc-extract-all-folder" => self.archive_extract(true, true),
+            "arc-search" => self.archive_search_start(),
+            "arc-search-clear" => self.archive_search_clear(),
+            "arc-go-parent" => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_go_parent(idx);
+                }
+            }
             "arc-up" => {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }

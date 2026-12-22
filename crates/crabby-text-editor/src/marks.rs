@@ -23,8 +23,12 @@ pub const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
 pub const MAX_JUMP_HISTORY: usize = 256;
 
 fn sanitise_label(label: &str) -> String {
+    // Bound the scan before filtering: `.filter(..).take(80)`
+    // scanned an unbounded hostile prefix looking for 80
+    // keepers (proof11).
     label
         .chars()
+        .take(MAX_BOOKMARK_LABEL_CHARS * 16)
         .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
         .take(MAX_BOOKMARK_LABEL_CHARS)
         .collect::<String>()
@@ -407,5 +411,26 @@ mod tests {
     #[test]
     fn proof9_bookmark_label_strips_format_spoofing() {
         assert_eq!(sanitise_label("a\u{202e}b\u{e0041}c"), "abc");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_label_scan_bounded_before_filtering() {
+        // Hostile chars are filtered, but the scan must be bounded:
+        // valid text after a huge hostile prefix is not reached.
+        let label = format!("{}hello", "\u{202e}".repeat(100_000));
+        let mut marks = Bookmarks::new();
+        assert!(marks.add(0, &label));
+        assert_eq!(
+            marks.get(0).unwrap().label,
+            "",
+            "unbounded scan reached text past hostile flood"
+        );
+        let mut marks = Bookmarks::new();
+        assert!(marks.add(0, "  hello\u{202e}world  "));
+        assert_eq!(marks.get(0).unwrap().label, "helloworld");
     }
 }
