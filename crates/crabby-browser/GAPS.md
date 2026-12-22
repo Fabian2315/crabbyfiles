@@ -168,8 +168,21 @@ what is real today; this file is the owed list.
   holes clone as `undefined`, and some host objects without
   a type marker clone as plain objects instead of throwing.
   No push, periodic sync or notifications (absent APIs).
-  No WebRTC/media capture, no extensions, no sync account,
+  No WebRTC/media capture, no sync account,
   no password manager.
+- Extensions: the manifest model landed (2026-12-22,
+  `src/extensions.rs`): MV2/MV3 `manifest.json`
+  parse/validate with all diagnostics collected, Chrome
+  match patterns + glob matching, and a permission-risk /
+  host-access install-consent inventory, over a strict
+  bounded JSON parser (duplicate keys refused). Still owed:
+  everything that makes an extension run -- package
+  install/unpack (`.crx`/zip, signature/ID derivation),
+  content-script injection, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface, options/
+  popup/action UI, update checks, and per-extension storage
+  isolation. Validating a manifest grants and executes
+  nothing.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

@@ -301,42 +301,67 @@ pub fn resolve_install(
     }
 
     // Index inputs, refusing duplicates instead of picking one.
+    // Validation blockers are deferred until the closure is
+    // known (#823): relations of an app that is neither in
+    // the required closure nor installed (a self-dependency
+    // declared by some unrelated catalog app, say) must not
+    // block an unrelated request. Structural problems
+    // (malformed/over-large/duplicate rows) also block for
+    // installed apps, whose conflict declarations this
+    // planner relies on; self-relations only block inside
+    // the closure.
+    let mut pending_validation: Vec<(&str, bool, String)> = Vec::new();
     let mut rel_map: HashMap<&str, &AppRelations> = HashMap::new();
     for rel in relations {
         if !id_ok(&rel.app_id)
             || rel.depends_on.len() > MAX_DEPS_PER_APP
             || rel.conflicts_with.len() > MAX_DEPS_PER_APP
         {
-            blocker(
-                &mut plan,
+            pending_validation.push((
+                rel.app_id.as_str(),
+                true,
                 format!("relations for {:?} are malformed or over-large", rel.app_id),
-            );
+            ));
             continue;
         }
         if rel_map.insert(rel.app_id.as_str(), rel).is_some() {
-            blocker(&mut plan, format!("duplicate relations for {}", rel.app_id));
+            pending_validation.push((
+                rel.app_id.as_str(),
+                true,
+                format!("duplicate relations for {}", rel.app_id),
+            ));
         }
         for dep in &rel.depends_on {
             if dep.app_id == rel.app_id {
-                blocker(&mut plan, format!("{} depends on itself", rel.app_id));
+                pending_validation.push((
+                    rel.app_id.as_str(),
+                    false,
+                    format!("{} depends on itself", rel.app_id),
+                ));
             } else if !id_ok(&dep.app_id) {
-                blocker(
-                    &mut plan,
+                pending_validation.push((
+                    rel.app_id.as_str(),
+                    false,
                     format!("{} has a malformed dependency id", rel.app_id),
-                );
+                ));
             }
         }
         if rel.conflicts_with.iter().any(|c| c == &rel.app_id) {
-            blocker(&mut plan, format!("{} conflicts with itself", rel.app_id));
+            pending_validation.push((
+                rel.app_id.as_str(),
+                false,
+                format!("{} conflicts with itself", rel.app_id),
+            ));
         }
     }
     let mut offered_map: HashMap<&str, &ManifestEntry> = HashMap::new();
     for entry in offered {
         if offered_map.insert(entry.app_id.as_str(), entry).is_some() {
-            blocker(
-                &mut plan,
+            pending_validation.push((
+                entry.app_id.as_str(),
+                false,
                 format!("duplicate offered entry for {}", entry.app_id),
-            );
+            ));
         }
     }
     // Duplicate installed records (case-insensitively, as in
@@ -413,6 +438,12 @@ pub fn resolve_install(
         }
     }
 
+    for (app_id, structural, msg) in pending_validation {
+        if required_min.contains_key(app_id) || (structural && installed_map.contains_key(app_id)) {
+            blocker(&mut plan, msg);
+        }
+    }
+
     // Conflicts: inside the closure, or against an installed app
     // that is not itself being replaced by this plan. Conflicts
     // are symmetric (#823): a declaration by an installed app
@@ -482,12 +513,15 @@ pub fn resolve_install(
         match marks.get(app) {
             Some(Mark::Done) => return,
             Some(Mark::Visiting) => {
-                let start = stack.iter().position(|s| s == app).unwrap_or(0);
-                let mut cycle: Vec<&str> = stack[start..].iter().map(String::as_str).collect();
-                cycle.push(app);
-                let msg = format!("dependency cycle: {}", cycle.join(" -> "));
-                if !blockers.contains(&msg) {
-                    blockers.push(msg);
+                // One named cycle is the blocker; reporting
+                // every back edge would make blocker output
+                // quadratic in a dense cyclic graph (#823
+                // bounded-output/termination discipline).
+                if !blockers.iter().any(|b| b.starts_with("dependency cycle:")) {
+                    let start = stack.iter().position(|s| s == app).unwrap_or(0);
+                    let mut cycle: Vec<&str> = stack[start..].iter().map(String::as_str).collect();
+                    cycle.push(app);
+                    blockers.push(format!("dependency cycle: {}", cycle.join(" -> ")));
                 }
                 return;
             }
@@ -1001,6 +1035,58 @@ pub fn resolve_install_full(
         for blocker in blockers.into_iter().chain(range_blockers) {
             if !plan.blockers.contains(&blocker) {
                 plan.blockers.push(blocker);
+            }
+        }
+        // Conflict naming over the whole required closure
+        // (#823): a required target that cannot be included
+        // at all (revoked, out of range, not offered) never
+        // reaches the batch resolver's plain closure, so a
+        // conflict between two required apps — or between a
+        // required app and an installed app outside the
+        // closure — would go unnamed even though it is one
+        // of the reasons the set cannot coexist. Name each
+        // clashing pair once, from declared relations and
+        // from signed offered-entry conflicts alike.
+        {
+            let seed_set: HashSet<&str> = seed.iter().map(String::as_str).collect();
+            let installed_set: HashSet<&str> =
+                installed.iter().map(|(id, _)| id.as_str()).collect();
+            let mut declared: Vec<(&str, &str)> = Vec::new();
+            for row in relations {
+                for conflict in &row.conflicts_with {
+                    declared.push((row.app_id.as_str(), conflict.as_str()));
+                }
+            }
+            for entry in offered {
+                for conflict in &entry.conflicts_with {
+                    declared.push((entry.app_id.as_str(), conflict.as_str()));
+                }
+            }
+            for (a, b) in declared {
+                if a == b {
+                    continue; // self-conflict already named
+                }
+                let msg = if seed_set.contains(a) && seed_set.contains(b) {
+                    format!("{a} conflicts with {b}, both in this plan")
+                } else if seed_set.contains(a) && installed_set.contains(b) {
+                    format!(
+                        "{a} conflicts with installed {b}; uninstall it first (this planner never removes apps)"
+                    )
+                } else if seed_set.contains(b) && installed_set.contains(a) {
+                    format!(
+                        "{b} conflicts with installed {a}; uninstall it first (this planner never removes apps)"
+                    )
+                } else {
+                    continue;
+                };
+                let already_named = plan.blockers.iter().any(|existing| {
+                    existing.contains("conflicts with")
+                        && existing.contains(a)
+                        && existing.contains(b)
+                });
+                if !already_named && !plan.blockers.contains(&msg) {
+                    plan.blockers.push(msg);
+                }
             }
         }
         // Structural cycle check over the required closure
@@ -1977,9 +2063,12 @@ mod tests {
     // per-version), so the required closure is fixed by the
     // requested set; brute force enumerates every candidate
     // assignment over that closure and checks plain minimums,
-    // required ranges, conflicts (either direction, including
-    // against installed apps outside the closure), revocation,
-    // the no-downgrade rule, the requested-app rule (a request
+    // required ranges (including an empty range admitting no
+    // version), conflicts (either direction, including
+    // against installed apps outside the closure and
+    // self-conflicts), self-dependencies, revocation of the
+    // offered and/or installed build, the no-downgrade rule,
+    // the requested-app rule (a request
     // must install/update: offered newer than installed, or
     // offered with nothing installed), and acyclicity (a
     // dependency cycle has no dependencies-first order).
@@ -2007,7 +2096,7 @@ mod tests {
     #[test]
     fn issue823_resolver_matches_brute_force_on_generated_catalogs() {
         const VERSIONS: [&str; 6] = ["0.9.0", "1.0.0", "1.5.0", "2.0.0-beta.1", "2.0.0", "2.5.0"];
-        const RANGES: [&str; 8] = [
+        const RANGES: [&str; 9] = [
             "*",
             ">=1.0.0 <2.0.0",
             ">=1.5.0",
@@ -2016,17 +2105,24 @@ mod tests {
             ">=1.0.0 <1.5.0",
             "=1.5.0",
             "^1.0.0",
+            // Admits no version at all: brute force must call
+            // every catalog carrying it unsatisfiable.
+            ">=2.0.0 <1.0.0",
         ];
         let mut rng = Rng(0x8230_2026_1221);
         let (mut sat, mut unsat, mut cycles, mut conflicts, mut prerelease_sat) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut revoked_installed_cases, mut self_edge_cases) = (0usize, 0usize);
         for case in 0..400usize {
             let n = 2 + rng.below(4) as usize; // 2..=5 apps
             let ids: Vec<String> = (0..n).map(|i| format!("app{i}")).collect();
             // Offered / installed facts per app.
             let mut offered: Vec<ManifestEntry> = Vec::new();
             let mut offered_v: Vec<Option<Version>> = vec![None; n];
-            let mut revoked: Vec<bool> = vec![false; n];
+            // Versions the offered entry's revocation list
+            // names (the only revocation facts the resolver
+            // can know; no offered entry = no known revocation).
+            let mut revoked: Vec<Vec<Version>> = vec![Vec::new(); n];
             let mut installed: Vec<(String, Version)> = Vec::new();
             let mut installed_v: Vec<Option<Version>> = vec![None; n];
             for i in 0..n {
@@ -2034,7 +2130,7 @@ mod tests {
                     let version = *rng.pick(&VERSIONS);
                     let mut e = entry(&ids[i], version, 10);
                     if rng.chance(8) {
-                        revoked[i] = true;
+                        revoked[i].push(v(version));
                         e.revoked.push(crate::RevokedVersion {
                             version: v(version),
                             reason: "bad build".into(),
@@ -2047,7 +2143,33 @@ mod tests {
                     let version = *rng.pick(&VERSIONS);
                     installed_v[i] = Some(v(version));
                     installed.push((ids[i].clone(), v(version)));
+                    // The installed build itself may be the
+                    // revoked one (known via the offered
+                    // entry): it must not count as satisfying,
+                    // and an offered build equal to it is
+                    // revoked too. The model below excludes
+                    // both candidates.
+                    if offered_v[i].is_some() && rng.chance(12) {
+                        if !revoked[i].contains(&v(version)) {
+                            revoked[i].push(v(version));
+                        }
+                        if let Some(e) = offered.iter_mut().find(|e| e.app_id == ids[i]) {
+                            if !e.revoked.iter().any(|r| r.version == v(version)) {
+                                e.revoked.push(crate::RevokedVersion {
+                                    version: v(version),
+                                    reason: "bad build".into(),
+                                });
+                            }
+                        }
+                    }
                 }
+            }
+            if (0..n).any(|i| {
+                installed_v[i]
+                    .as_ref()
+                    .is_some_and(|have| revoked[i].contains(have))
+            }) {
+                revoked_installed_cases += 1;
             }
             // Relations: plain deps, required ranges, conflicts.
             let mut relations: Vec<AppRelations> = Vec::new();
@@ -2064,10 +2186,12 @@ mod tests {
                     conflicts_with: Vec::new(),
                 };
                 for j in 0..n {
-                    if i == j {
-                        continue;
-                    }
-                    if rng.chance(18) {
+                    // Self-relations are generated too (rarer):
+                    // a plain/ranged self-dependency is a cycle
+                    // with no install order, a self-conflict
+                    // clashes with itself.
+                    let self_edge = i == j;
+                    if rng.chance(if self_edge { 4 } else { 18 }) {
                         let min = if rng.chance(50) {
                             Some(v(rng.pick(&VERSIONS)))
                         } else {
@@ -2082,7 +2206,7 @@ mod tests {
                             edges[i].push(j);
                         }
                     }
-                    if rng.chance(18) {
+                    if rng.chance(if self_edge { 4 } else { 18 }) {
                         let range = rng.pick(&RANGES).to_string();
                         ranged_rels.push(ranged(&ids[i], &ids[j], RelationKind::Required, &range));
                         ranges.push((i, j, range));
@@ -2090,12 +2214,18 @@ mod tests {
                             edges[i].push(j);
                         }
                     }
-                    if rng.chance(7) {
+                    if rng.chance(if self_edge { 3 } else { 7 }) {
                         row.conflicts_with.push(ids[j].clone());
                         conflict_pairs.push((i, j));
                     }
                 }
                 relations.push(row);
+            }
+            if mins.iter().any(|&(i, j, _)| i == j)
+                || ranges.iter().any(|&(i, j, _)| i == j)
+                || conflict_pairs.iter().any(|&(i, j)| i == j)
+            {
+                self_edge_cases += 1;
             }
             // Signed entries carry the same conflicts, as a real
             // manifest would.
@@ -2163,16 +2293,24 @@ mod tests {
                 let mut out = Vec::new();
                 if requested_idx.contains(&i) {
                     if let Some(offer) = &offered_v[i] {
-                        if !revoked[i] && installed_v[i].as_ref().is_none_or(|have| offer > have) {
+                        if !revoked[i].contains(offer)
+                            && installed_v[i].as_ref().is_none_or(|have| offer > have)
+                        {
                             out.push(offer.clone());
                         }
                     }
                 } else {
+                    // A known-revoked installed build is never
+                    // a satisfying candidate.
                     if let Some(have) = &installed_v[i] {
-                        out.push(have.clone());
+                        if !revoked[i].contains(have) {
+                            out.push(have.clone());
+                        }
                     }
                     if let Some(offer) = &offered_v[i] {
-                        if !revoked[i] && installed_v[i].as_ref().is_none_or(|have| offer > have) {
+                        if !revoked[i].contains(offer)
+                            && installed_v[i].as_ref().is_none_or(|have| offer > have)
+                        {
                             out.push(offer.clone());
                         }
                     }
@@ -2315,8 +2453,26 @@ mod tests {
                 assert!(!full.plan.blockers.is_empty(), "{dump}");
                 if has_cycle {
                     cycles += 1;
+                    // A self-dependency is named as such; any
+                    // longer cycle is named as a cycle. Either
+                    // way a cycle member is named, and blocker
+                    // output stays bounded (one cycle report,
+                    // not one per back edge).
                     assert!(
-                        full.plan.blockers.iter().any(|b| b.contains("cycle")),
+                        full.plan
+                            .blockers
+                            .iter()
+                            .any(|b| b.contains("cycle") || b.contains("itself")),
+                        "{dump}\nblockers={:?}",
+                        full.plan.blockers
+                    );
+                    assert!(
+                        full.plan
+                            .blockers
+                            .iter()
+                            .filter(|b| b.starts_with("dependency cycle:"))
+                            .count()
+                            <= 1,
                         "{dump}\nblockers={:?}",
                         full.plan.blockers
                     );
@@ -2342,6 +2498,14 @@ mod tests {
         assert!(cycles >= 5, "only {cycles} cyclic catalogs");
         assert!(conflicts >= 5, "only {conflicts} clashing catalogs");
         assert!(prerelease_sat >= 1, "no prerelease satisfier exercised");
+        assert!(
+            revoked_installed_cases >= 5,
+            "only {revoked_installed_cases} revoked-installed catalogs"
+        );
+        assert!(
+            self_edge_cases >= 5,
+            "only {self_edge_cases} self-edge catalogs"
+        );
     }
 
     #[test]
@@ -2512,6 +2676,53 @@ mod tests {
     }
 
     #[test]
+    fn issue823_unrelated_self_relations_do_not_block_and_clash_is_named() {
+        // A self-dependency/self-conflict declared by an app
+        // outside the required closure (and not installed) is
+        // not this request's problem.
+        let relations = vec![
+            rel("other", &[("other", None)], &["other"]),
+            rel("app", &[], &[]),
+        ];
+        let plan = resolve_install(
+            &["app".into()],
+            &relations,
+            &[entry("app", "1.0.0", 10), entry("other", "1.0.0", 10)],
+            &[],
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        // A conflict between two required apps is named even
+        // when one of them cannot be included at all (here:
+        // its only offered build is revoked and out of the
+        // required range), so it never reaches the batch
+        // resolver's plain closure.
+        let mut lib = entry("lib", "2.5.0", 10);
+        lib.revoked.push(crate::RevokedVersion {
+            version: v("2.5.0"),
+            reason: "bad build".into(),
+        });
+        let relations = vec![rel("app", &[], &["lib"])];
+        let ranged = vec![ranged("app", "lib", RelationKind::Required, "=1.5.0")];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &ranged,
+            &[entry("app", "1.0.0", 10), lib],
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!full.can_proceed());
+        assert!(
+            full.plan
+                .blockers
+                .iter()
+                .any(|b| b.contains("app") && b.contains("lib") && b.contains("conflicts")),
+            "{:?}",
+            full.plan.blockers
+        );
+    }
+
+    #[test]
     fn issue823_cyclic_and_deep_graphs_terminate_with_named_blockers() {
         // Self-cycle, ring, and diamond-closing cycle through
         // required ranges: each returns (bounded work) with a
@@ -2586,7 +2797,51 @@ mod tests {
                 "ring={ring}: {:?}",
                 full.plan.blockers
             );
+            // Bounded work, asserted on output size: a
+            // 600-app graph yields a handful of blockers and
+            // never more ordered apps than exist, however the
+            // walk terminates.
+            assert!(
+                full.plan.blockers.len() <= 8,
+                "ring={ring}: {:?}",
+                full.plan.blockers
+            );
+            assert!(full.plan.ordered.len() <= depth, "ring={ring}");
         }
+        // Dense cyclic graph: every app plain-depends on
+        // every other (16 apps, 240 edges, 120 distinct
+        // simple cycles through the DFS tree). Exactly one
+        // cycle blocker is reported — blocker output is
+        // bounded by a constant, not by the back-edge count.
+        let n = 16usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("dense{i}")).collect();
+        let relations: Vec<AppRelations> = (0..n)
+            .map(|i| AppRelations {
+                app_id: ids[i].clone(),
+                depends_on: (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| Dependency {
+                        app_id: ids[j].clone(),
+                        min_version: None,
+                    })
+                    .collect(),
+                conflicts_with: Vec::new(),
+            })
+            .collect();
+        let offered: Vec<ManifestEntry> = ids.iter().map(|id| entry(id, "1.0.0", 10)).collect();
+        let plan = resolve_install(&[ids[0].clone()], &relations, &offered, &[]);
+        assert!(!plan.can_proceed());
+        assert_eq!(
+            plan.blockers
+                .iter()
+                .filter(|b| b.starts_with("dependency cycle:"))
+                .count(),
+            1,
+            "{:?}",
+            plan.blockers
+        );
+        assert!(plan.blockers.len() <= 2, "{:?}", plan.blockers);
+        assert!(plan.ordered.len() <= n);
     }
 
     #[test]

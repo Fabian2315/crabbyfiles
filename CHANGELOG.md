@@ -7,6 +7,141 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
+- **Per-volume trash actually resolves now.** `Trash::for_path`
+  was a stub that always returned the home trash; it now
+  canonicalizes the file's parent, compares its device with
+  the home volume's, finds the mount point from
+  `/proc/self/mountinfo` (longest component-wise prefix, later
+  overmount wins, octal escapes decoded) or a Unix
+  device-boundary walk, and probes the candidates: a sticky
+  shared `.Trash` (root/own uid) wins even before
+  `.Trash/<uid>` exists, else `.Trash-<uid>`. A planted
+  symlink, plain file, or other user's directory at either
+  candidate is refused — both unsafe means home trash, never
+  writing through the plant. New pure surface:
+  `mount_point_for_path`, `decide_volume_trash_root`,
+  `probe_volume_trash`, `parse_proc_status_uid` (real uid,
+  not effective), `current_uid`, `Trash::for_path_current`.
+- **`.trashinfo` parsing is strict.** The info file decides
+  where restore writes, so missing `[Trash Info]` header,
+  duplicate `Path=`/`DeletionDate=` keys, invalid UTF-8 or
+  percent escapes, literal spaces, decoded control
+  characters (NUL/newline), `..` components, and symlinked
+  info files are all malformed and never list; orphaned info
+  files (payload gone) are no longer phantom items either
+  (`health()` still reports them by name).
+- **Trash refuses itself**: trashing the trash root, anything
+  inside it, or an ancestor containing it is refused on
+  normalized absolute forms. Name allocation retries the
+  next counter when another process wins the exclusive
+  `.trashinfo` create instead of failing the delete.
+  Relative/empty `XDG_DATA_HOME` is ignored per the XDG spec.
+- **`empty()` is honest**: it sweeps orphaned payloads,
+  orphaned/malformed info files, and the stale
+  `directorysizes` cache, attempts every entry, and returns
+  one error naming what remains instead of reporting success
+  over silently leftover items.
+- Honest limits: the Trash browser and the app's delete
+  paths still use the home trash only — per-volume items
+  trashed via `for_path` are not yet listed/restored in the
+  UI, and Windows/macOS still route through the OS bin.
+  Non-UTF-8 file names are still lossy in `.trashinfo`
+  (percent-encoding is over the lossy string), and
+  `DeletionDate` is UTC rather than local time.
+### Browser: extension manifest model (2026-12-22)
+- **Web-extension `manifest.json` parsing/validation landed**
+  (`crates/crabby-browser/src/extensions.rs`): strict bounded
+  RFC 8259 JSON parser (depth/node/string caps, duplicate keys
+  are an error with the first value winning, lone surrogates
+  and control characters refused), MV2/MV3 validation that
+  collects every path-annotated diagnostic instead of failing
+  on the first (version format 1-4 parts/0-65535/no leading
+  zeros, `__MSG_` placeholders require `default_locale`,
+  background/action/web-accessible-resources/CSP cross-version
+  forms, MV3 `unsafe-eval`/remote-code CSP refusal, resource
+  paths cannot escape the package root), Chrome match-pattern
+  grammar and matching (`<all_urls>`, `*` scheme = http/https,
+  `*.host` = host + subdomains, port/fragment refused,
+  non-exponential glob DP), and an install-consent inventory
+  (curated permission risk tiers, unknown permissions kept
+  with a warning, host-access breadth, plain-language
+  warnings; a host pattern misplaced in MV3 `permissions` is
+  counted, never hidden). Honest limit: parse/validate layer
+  only -- no extension runtime, install/unpack, content-script
+  injection, or `chrome.*` API yet.
+### Mail: Sieve no-silent-drops depth (#820, 2026-12-22)
+- **Vacation tags retained**: RFC 5230 `:from`/`:handle`/
+  `:addresses`/`:mime` were parsed and silently dropped; they
+  now live in the AST, are described, encoded-character
+  decoded, and validated (`:from`/`:addresses` must be valid
+  emails, `:handle` non-empty). RFC 6131 `:seconds` is refused
+  by name.
+- **`ereject` kept distinct from `reject`** (RFC 5429): each
+  needs its own `require` capability; previously either
+  capability satisfied both and the action was downgraded.
+- **Body transform retained** (RFC 5173): `:raw`/`:text` is in
+  the AST (default `:text`); `:content` is refused by name;
+  `:raw` local preview states in diagnostics that it searches
+  extracted text, not raw body octets.
+- **Grammar/name strictness**: a bracketed string-list where
+  one bare string belongs (`fileinto ["Folder"]`) is an error,
+  envelope parts other than `from`/`to` (RFC 5228 5.4) and
+  invalid header field names are validation errors instead of
+  silent never-matches, the variables two-string flag form is
+  refused by name, and a single leading BOM is accepted.
+- Corpus/hostile: pinned AST shapes for the above plus
+  every-prefix truncation and seeded mutation sweeps through
+  parse+validate+evaluate. Honest limits: still no real
+  ManageSieve server proof; vacation execution/sending remains
+  a host/server concern (mock/local preview only).
+
+### Store: resolver brute-force corpus extended, clash naming (#823, 2026-12-22)
+- The 400-catalog seeded brute-force sweep now also generates
+  revoked installed builds, plain/ranged self-dependencies,
+  self-conflicts, and an empty range admitting no version;
+  the model excludes known-revoked installed candidates
+  (previously it could count one as satisfying). Two real
+  gaps found and fixed: a conflict between two required
+  apps went unnamed when one could not be included at all
+  (revoked/out-of-range, so it never reached the batch
+  closure) — clashing pairs over the whole required closure
+  are now named once; and self-relations/malformed rows
+  declared by apps outside the required closure blocked
+  unrelated requests — validation is now scoped to the
+  closure (structural row problems still block for
+  installed apps). Cycle reporting is bounded to one named
+  cycle instead of one blocker per back edge (dense cyclic
+  graph asserted). Honest limits: one offered + one
+  installed build per app (manifest shape), required
+  relations only in the model (recommended/optional covered
+  by hand cases), no install/download/signing changes,
+  `version_range.rs` semantics unchanged.
+### Search: query diagnostics + zero-result recovery (2026-12-22, Chief lane 5)
+- **Empty results now say why.** New `crabby-search`
+  `query_recovery` module validates a query against the
+  operator grammar the file index really implements: invalid
+  or empty operator values (`size:garbage`, `ext:`,
+  `dm:2026-02-30`) that fail closed to zero matches,
+  near-miss operator names (`exts:pdf`, `modifed:week`) with
+  a rewritten-query fix, marker-with-value (`empty:yes`),
+  contradictory filters (disjoint `ext:` sets,
+  `kind:file kind:folder`, empty size/date intersections),
+  and the index term caps — each with a display-safe message
+  and a usage hint.
+- **Zero-result recovery planner**: ordered, strictly
+  widening rewrites built only from the user's own tokens
+  (fix/drop broken operators, drop negations, drop date/size
+  then kind/ext/path filters, phrase to terms, OR-ify plain
+  terms, words only, first word only), de-duplicated and
+  bounded; relaxations are offered only on zero results.
+- Honest limits: tested model only — overlay rendering of
+  diagnostic/relaxation chips is integrator wiring, like
+  `explain`; no synonym expansion or invented terms (typo
+  suggestions remain `explain::suggest_corrections` over
+  candidate titles); relative-date contradiction checks are
+  shape-only, absolute dates only. AI-assisted (Muse).
+
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus
