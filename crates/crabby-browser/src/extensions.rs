@@ -93,7 +93,7 @@ impl ManifestReport {
 // ---------------------------------------------------------------- JSON
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Num(String),
@@ -103,31 +103,37 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
         }
     }
-    fn as_arr(&self) -> Option<&[Json]> {
+    pub(crate) fn as_arr(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn kind(&self) -> &'static str {
+    pub(crate) fn as_obj(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(pairs) => Some(pairs),
+            _ => None,
+        }
+    }
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Json::Null => "null",
             Json::Bool(_) => "boolean",
@@ -146,6 +152,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    max_nodes: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -166,7 +173,7 @@ impl<'a> JsonParser<'a> {
             return Err(self.err("JSON nesting past the depth cap"));
         }
         self.nodes += 1;
-        if self.nodes > MAX_JSON_NODES {
+        if self.nodes > self.max_nodes {
             return Err(self.err("JSON node count past the cap"));
         }
         self.skip_ws();
@@ -396,10 +403,23 @@ impl<'a> JsonParser<'a> {
 }
 
 fn parse_json(input: &str) -> Result<(Json, Vec<Diagnostic>), String> {
+    parse_json_capped(input, MAX_JSON_NODES)
+}
+
+/// Same strict parser with a caller-chosen node cap, for
+/// documents legitimately larger than a manifest (a
+/// declarativeNetRequest static ruleset may hold 30,000 rules).
+/// Every other cap (depth, string length, duplicate keys) is
+/// identical.
+pub(crate) fn parse_json_capped(
+    input: &str,
+    max_nodes: usize,
+) -> Result<(Json, Vec<Diagnostic>), String> {
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
+        max_nodes,
         diagnostics: Vec::new(),
     };
     let value = parser.value(0, "$")?;
