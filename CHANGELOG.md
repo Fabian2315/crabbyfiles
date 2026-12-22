@@ -204,6 +204,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   Crabby Notifications center (not an OS-native toast),
   reminder times remain UTC, no GUI daemon surface, VM tests
   only.
+### Notifications: headless digest daemon (2026-12-22)
+- **Digest summaries now deliver while the GUI is closed**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented no-background-daemon gap in
+  `crates/crabby-notifications`: `--digest-daemon`
+  (single-instance per store, bounded poll waking early for
+  a due digest, capped error backoff, counts-only logging)
+  and `--digest-once` (one tick for cron/systemd timers,
+  `--digest-dry-run` writes nothing) run the GUI tick's
+  expire/wake/non-forced-deliver order against the shared
+  store under its lock, honouring focus deferral, per-app
+  opt-outs, blocked/disabled states and max-age pruning;
+  idle ticks never rewrite the store, a missing store
+  creates nothing, a corrupt store is refused untouched.
+  Honest limits: nothing installs/supervises the daemon,
+  delivery is into the Crabby store not an OS toast, no
+  real-session proof yet.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

@@ -48,6 +48,30 @@ nothing here claims real-Windows/Mac proof.
   OS-native toast, reminder times are UTC (no local-DST
   following), no GUI daemon status/start-stop surface, no
   real-hardware proof.
+## Notifications digest daemon (2026-12-22, chief lane 5)
+
+- Closed: the digest no longer waits for a running GUI.
+  `crates/crabby-notifications/src/digest_daemon.rs` adds
+  `--digest-daemon` (single-instance advisory lock beside
+  the store, bounded poll 5..=3600s waking early for a due
+  digest, capped exponential error backoff, clock
+  re-resolved per tick for DST, counts-only logging) and
+  `--digest-once` (one tick for cron/systemd timers,
+  `--digest-dry-run` reports without writing). A tick runs
+  the GUI tick's exact order (expire, wake snoozes,
+  non-forced `deliver_due_digest`) under the shared store
+  lock with fingerprint re-check: focus/DND deferral,
+  per-app opt-outs, blocked digest app, disabled policy
+  and max-age pruning honoured; the store is rewritten
+  only when a tick changed it, a missing store creates
+  nothing, a corrupt store is refused untouched.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery
+  is into the Crabby store not an OS-native toast, the
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue. No real-session proof yet
+  (backlogged).
 ## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
 
 - Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)

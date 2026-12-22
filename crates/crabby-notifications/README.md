@@ -169,7 +169,9 @@ Mouse wheel scrolls lists.
   under focus/DND rather than banner-ing into it), from the
   Inbox digest card's "Show digest now", from the CLI
   (`--digest status|flush|on|off`, `--digest-interval`,
-  `--digest-threshold`, `--digest-max-age`), and from the
+  `--digest-threshold`, `--digest-max-age`), headlessly
+  (`--digest-daemon` / `--digest-once`, see Honest limits),
+  and from the
   agent facade (`digest_status` counts-only,
   `set_digest_policy`, `flush_digest`). The summary obeys
   its own Apps row (banners-off delivers silently, blocked
@@ -226,14 +228,20 @@ library facade, not a network endpoint.
   casual impersonation and privilege inheritance, it does
   not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
-- The digest delivers only while a Crabby process runs the
-  GUI tick or a flush is invoked (`--digest flush`, agent
-  `flush_digest`); there is no background daemon, so a
-  summary due while everything is closed waits (ageing out
-  at the policy max age) until the next run. The suite
-  agent bus does not yet expose the facade digest verbs,
-  and the shell scheduled-digest planner is not unified
-  with this queue.
+- The digest delivers on the GUI tick, on an explicit flush
+  (`--digest flush`, agent `flush_digest`), or headlessly:
+  `--digest-daemon` (single-instance per store, bounded
+  poll, wakes for a due digest, error backoff, counts-only
+  logging) and `--digest-once` (one tick for cron/systemd
+  timers, `--digest-dry-run` reports without writing) run
+  the same expire/wake/non-forced-deliver tick against the
+  shared store, so a summary due while the GUI is closed
+  still lands. Nothing installs or supervises the daemon
+  (no systemd unit / LaunchAgent / Windows service) and
+  delivery is into the Crabby store, not an OS toast. The
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue.
 - Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
   pure-Rust TZif v1-v4 reader + POSIX footer rules over the
   host zoneinfo, resolved `--tz NAME` > `--offset-min` >
