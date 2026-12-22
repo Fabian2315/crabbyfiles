@@ -842,19 +842,26 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        // Refuse a symlinked parent component: create_dir_all
-        // + rename through it writes the session wherever the
-        // link points, not where the caller named.
-        let mut acc = std::path::PathBuf::new();
-        for comp in parent.components() {
-            acc.push(comp.as_os_str());
-            if let Ok(md) = std::fs::symlink_metadata(&acc) {
-                if md.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("session parent {} is a symlink; refusing", acc.display()),
-                    ));
-                }
+        // Refuse a symlinked config dir: the session file's
+        // parent is our data dir, and create_dir_all + rename
+        // through a link there writes the session wherever it
+        // points, not where the caller named. Ancestors above
+        // the config dir may legitimately be symlinks (macOS
+        // /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share), so the check is scoped to the
+        // config dir itself; anything below it is the parent
+        // of a deeper session path and is checked the same
+        // way. Residual TOCTOU: the config dir could still be
+        // swapped for a symlink between this check and the
+        // rename by someone with write access to its parent;
+        // the create-new temp + rename below at least never
+        // follows a symlinked final file.
+        if let Ok(md) = std::fs::symlink_metadata(parent) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("session parent {} is a symlink; refusing", parent.display()),
+                ));
             }
         }
         std::fs::create_dir_all(parent)?;
@@ -1349,6 +1356,31 @@ mod proof9_tests {
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         let wm = crate::model::demo_wm();
         assert!(save_wm(&wm, &link.join("session.txt")).is_err());
+        assert!(!victim.join("session.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9r_save_allows_symlinked_ancestor_above_config_dir() {
+        // Legit setups symlink ancestors above our data dir
+        // (macOS /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share): only the config dir itself (the
+        // session file's parent) and below are checked.
+        let dir = tmpdir("linkancestor");
+        let real = dir.join("real");
+        let config = real.join("crabby-shell");
+        std::fs::create_dir_all(&config).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let wm = crate::model::demo_wm();
+        save_wm(&wm, &link.join("crabby-shell").join("session.txt")).unwrap();
+        assert!(config.join("session.txt").exists());
+        // A symlinked component at/below the config dir (here
+        // the session's immediate parent inside it) refuses.
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, config.join("sub")).unwrap();
+        assert!(save_wm(&wm, &config.join("sub").join("session.txt")).is_err());
         assert!(!victim.join("session.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
