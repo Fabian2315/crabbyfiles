@@ -6104,3 +6104,32 @@ app, the testing still owed before the app can be called done.
       update plans, owed namespaces' backing models, and
       Roshan's real-Windows Browser TLS ROOT-store retest
       (not claimed here).
+
+## Browser extension action/popup/options/side-panel UI model (2026-12-22, chief/1341-lane2b)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_action` -- 16 passed,
+      0 failed (manifest defaults + retained
+      options_ui.open_in_tab/side_panel.default_path,
+      per-tab-over-global-over-manifest resolution with
+      explicit popup clearing, hostile setter refusals,
+      badge color hex/named parsing, icon size pick, click
+      order popup/onClicked/disabled/hidden, popup bounds/
+      replacement/focus-loss, navigation reset vs panel
+      option survival, options embedded/tab/focus-existing,
+      side-panel permission/options/behavior/window session,
+      toolbar pinning/order, persistence round-trip +
+      tamper refusal, remove-extension cleanup, bounded
+      change records, no-action refusals, per-tab cap).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      870 passed, 0 failed (854 base + 16 new);
+      `cargo check -p crabby-browser --all-targets` clean
+      apart from pre-existing warnings (foundation TLS
+      roots, anim_clock/extension_registry/import_export
+      mut, js.rs unreachable patterns); rustfmt clean on
+      the new module (crate-wide fmt drift in untouched
+      files left alone).
+- [ ] Real-host proof still owed: shell rendering of
+      toolbar buttons/popups/options/side panels in
+      Light/Dark/Glass, executing those pages, `chrome.*`
+      dispatch into the model, and Roshan's real-Windows
+      Browser TLS ROOT-store retest (not claimed here).
