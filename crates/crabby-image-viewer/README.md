@@ -52,7 +52,12 @@ DIB 1/4/8/24/32bpp + AND mask), Netpbm PAM (P7, up to
 and farbfeld. PCX photos open too (own decoder: mono/CGA/EGA
 planar, 256-colour trailer palette, 24-bit planar RGB) and
 PCX joins the export cycle (24-bit, alpha flattened on
-white). XMP can be written, not just read: `embed_xmp`
+white). PNG, JPEG and WebP stills, BMP, PPM/PGM/PBM and SVG
+open through the engine's sniffing decoder; PDF first pages
+render too. The extension only decides gallery listing, never
+decoding: magic bytes always win, so an extension that
+disagrees with the bytes is opened as what the bytes say,
+never refused for the mismatch. XMP can be written, not just read: `embed_xmp`
 replaces/inserts the packet in a JPEG/PNG/WebP copy (a
 simple WebP is promoted with a synthesized VP8X canvas)
 preserving image data/EXIF/ICC, exposed to agents as the
