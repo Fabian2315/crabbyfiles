@@ -1063,6 +1063,14 @@ app, the testing still owed before the app can be called done.
 
 ### Notes (Tejaswi)
 
+- [ ] Notes graphical date picker (2026-12-22, chief lane 5):
+      real-host click/keyboard/AT pass over the Remind-panel
+      calendar (month/year nav, spill-day pick, Today, time
+      steppers) on Windows/macOS/Wayland, screen reader
+      announcement of day cells; VM unit + headless
+      Light/Dark/Glass render proof only so far. Picker is
+      UTC and English-chrome like the typed field it feeds.
+
 - [ ] Notes window/scroll prefs (2026-12-22, chief lane 5):
       real-host resize-drag then relaunch restores size and
       list scroll on Windows/macOS/Wayland (VM unit + headless

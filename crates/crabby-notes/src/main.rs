@@ -62,9 +62,9 @@ use crabby_notes::{
     outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
     restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
     save_sync_state, slugify, sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey,
-    EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq, ReminderRepeat,
-    ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref, View, WindowSize,
-    MAX_ENEX_BYTES,
+    DatePicker, EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq,
+    ReminderRepeat, ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref,
+    View, WindowSize, MAX_ENEX_BYTES, WEEKDAY_HEADERS,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -848,6 +848,9 @@ struct App {
     import_path: String,
     sync_path: String,
     reminder_input: String,
+    /// Graphical date picker state (Remind panel); picking a
+    /// day/time writes `reminder_input`, the typed field's value.
+    picker: DatePicker,
     store: Store,
     index: SearchIndex,
     view: View,
@@ -936,6 +939,7 @@ impl App {
             import_path: String::new(),
             sync_path: String::new(),
             reminder_input: String::new(),
+            picker: DatePicker::default_for(now_unix()),
             store,
             index,
             view: View::All,
@@ -1405,6 +1409,13 @@ impl App {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
             }
+            Some("date-picker") => {
+                self.seed_picker();
+                self.panel = Some(Panel::Remind);
+                self.status =
+                    "Remind panel: pick a day on the calendar, step the time, Set applies it (UTC)."
+                        .into();
+            }
             Some("health") => {
                 self.panel = Some(Panel::Health);
                 self.status =
@@ -1588,6 +1599,7 @@ impl App {
                 self.query.clear();
                 self.selected = self.visible_ids().first().copied();
                 self.sync_buffers();
+                self.seed_picker();
                 self.panel = Some(Panel::Remind);
                 let (overdue, soon, upcoming) = self.store.reminder_counts(now_unix());
                 self.status = format!(
@@ -1794,6 +1806,22 @@ impl App {
         }
     }
 
+    /// (Re)seed the date picker from the selected note's
+    /// reminder, or tomorrow 09:00 UTC when it has none, and
+    /// mirror the value into the typed custom-time field.
+    fn seed_picker(&mut self) {
+        let existing = self
+            .selected
+            .and_then(|id| self.store.note(id))
+            .and_then(|n| n.reminder)
+            .map(|r| r.at);
+        self.picker = match existing {
+            Some(at) => DatePicker::from_unix(at),
+            None => DatePicker::default_for(now_unix()),
+        };
+        self.reminder_input = self.picker.format_input();
+    }
+
     fn panel_action(&mut self, id: &str) {
         let now = now_unix();
         match id {
@@ -1801,7 +1829,10 @@ impl App {
             "panel:links" => self.panel = Some(Panel::Links),
             "panel:library" => self.panel = Some(Panel::Library),
             "panel:organize" => self.panel = Some(Panel::Organize),
-            "panel:remind" => self.panel = Some(Panel::Remind),
+            "panel:remind" => {
+                self.seed_picker();
+                self.panel = Some(Panel::Remind);
+            }
             "reminder-at" => {
                 self.focus = Focus::ReminderAt;
                 self.status =
@@ -1857,6 +1888,60 @@ impl App {
                         self.panel = Some(Panel::Health);
                     }
                 }
+            }
+            _ if id.starts_with("picker:") => {
+                let verb = &id["picker:".len()..];
+                let changed = match verb {
+                    "prev-month" => self.picker.shift_months(-1),
+                    "next-month" => self.picker.shift_months(1),
+                    "prev-year" => self.picker.shift_months(-12),
+                    "next-year" => self.picker.shift_months(12),
+                    "today" => self.picker.go_today(now),
+                    "hour-down" => {
+                        self.picker.step_hour(-1);
+                        true
+                    }
+                    "hour-up" => {
+                        self.picker.step_hour(1);
+                        true
+                    }
+                    "minute-down" => {
+                        self.picker.step_minute(-15);
+                        true
+                    }
+                    "minute-up" => {
+                        self.picker.step_minute(15);
+                        true
+                    }
+                    _ => match verb.strip_prefix("day:") {
+                        Some(date) => {
+                            let mut parts = date.split('-');
+                            let parsed = (
+                                parts.next().and_then(|v| v.parse::<i64>().ok()),
+                                parts.next().and_then(|v| v.parse::<u32>().ok()),
+                                parts.next().and_then(|v| v.parse::<u32>().ok()),
+                                parts.next(),
+                            );
+                            match parsed {
+                                (Some(y), Some(m), Some(d), None) => self.picker.select(y, m, d),
+                                _ => false,
+                            }
+                        }
+                        None => false,
+                    },
+                };
+                if changed {
+                    // One source of truth: the typed field and
+                    // the Set button consume this same value.
+                    self.reminder_input = self.picker.format_input();
+                    self.status = format!(
+                        "Picked {} UTC. Set custom reminder applies it.",
+                        self.reminder_input
+                    );
+                } else {
+                    self.status = "That date is outside the reminder range (1970 to 2100).".into();
+                }
+                self.panel = Some(Panel::Remind);
             }
             _ if id.starts_with("reminder:") => {
                 if let Some(note_id) = self.selected {
@@ -3061,6 +3146,15 @@ fn panel_label(app: &App, id: &str) -> String {
             app.reminder_input
         ),
         "reminder:custom" => "Set custom reminder time".into(),
+        "picker:prev-month" => "Previous month".into(),
+        "picker:next-month" => "Next month".into(),
+        "picker:prev-year" => "Previous year".into(),
+        "picker:next-year" => "Next year".into(),
+        "picker:today" => "Pick today".into(),
+        "picker:hour-down" => "One hour earlier".into(),
+        "picker:hour-up" => "One hour later".into(),
+        "picker:minute-down" => "15 minutes earlier".into(),
+        "picker:minute-up" => "15 minutes later".into(),
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
@@ -3071,6 +3165,9 @@ fn panel_label(app: &App, id: &str) -> String {
         "sync-path" => format!("Sync folder path, {}", app.sync_path),
         "sync-folder" => "Sync with folder".into(),
         _ => {
+            if let Some(date) = id.strip_prefix("picker:day:") {
+                return format!("Pick {date} for the reminder");
+            }
             if let Some(rest) = id.strip_prefix("rev-") {
                 if let Some((action, n)) = rest.split_once(':') {
                     let rev = n.parse::<Id>().ok().and_then(|rid| app.store.revision(rid));
@@ -5083,6 +5180,188 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
             }
             y += 88.0;
+            // Graphical date picker: month grid + time steppers.
+            // Picking writes the typed field below (one value).
+            {
+                let nav_w = 34.0;
+                let title_w = inner_w - nav_w * 4.0 - 24.0;
+                for (i, (label, id)) in [("<<", "picker:prev-year"), ("<", "picker:prev-month")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x + i as f32 * (nav_w + 4.0), y, nav_w, 28.0),
+                        label,
+                        id.into(),
+                        pal,
+                        false,
+                    );
+                }
+                let title = app.picker.title();
+                let tw = text.width(&title, 13.0);
+                text.draw_styled(
+                    p,
+                    &title,
+                    x + nav_w * 2.0 + 8.0 + (title_w - tw).max(0.0) / 2.0,
+                    y + 19.0,
+                    13.0,
+                    pal.ink,
+                    true,
+                );
+                for (i, (label, id)) in [(">", "picker:next-month"), (">>", "picker:next-year")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(
+                            x + inner_w - nav_w * (2 - i) as f32 - (1 - i) as f32 * 4.0,
+                            y,
+                            nav_w,
+                            28.0,
+                        ),
+                        label,
+                        id.into(),
+                        pal,
+                        false,
+                    );
+                }
+                y += 34.0;
+                let cell_w = inner_w / 7.0;
+                for (i, header) in WEEKDAY_HEADERS.into_iter().enumerate() {
+                    let hw = text.width(header, 10.5);
+                    text.draw(
+                        p,
+                        header,
+                        x + i as f32 * cell_w + (cell_w - hw) / 2.0,
+                        y + 11.0,
+                        10.5,
+                        pal.muted,
+                    );
+                }
+                y += 16.0;
+                for (i, cell) in app.picker.grid(now).into_iter().enumerate() {
+                    let rect = Rect::new(
+                        x + (i % 7) as f32 * cell_w + 1.5,
+                        y + (i / 7) as f32 * 27.0,
+                        cell_w - 3.0,
+                        24.0,
+                    );
+                    if cell.is_selected {
+                        p.rounded_rect(rect, 7.0, CRAB);
+                    } else if cell.selectable && rect.contains(app.hover) {
+                        p.rounded_rect(rect, 7.0, pal.chip);
+                    }
+                    if cell.is_today && !cell.is_selected {
+                        p.border(rect, 7.0, 1.4, CRAB);
+                    }
+                    let label = cell.day.to_string();
+                    let lw = text.width(&label, 12.0);
+                    text.draw_styled(
+                        p,
+                        &label,
+                        rect.x() + (rect.width() - lw) / 2.0,
+                        rect.y() + 16.5,
+                        12.0,
+                        if cell.is_selected {
+                            Color::WHITE
+                        } else if !cell.selectable {
+                            pal.faint
+                        } else if cell.in_month {
+                            pal.ink
+                        } else {
+                            pal.muted
+                        },
+                        cell.is_selected || cell.is_today,
+                    );
+                    if cell.selectable {
+                        app.panel_rects.push((
+                            rect,
+                            format!(
+                                "picker:day:{:04}-{:02}-{:02}",
+                                cell.year, cell.month, cell.day
+                            ),
+                        ));
+                    }
+                }
+                y += 6.0 * 27.0 + 4.0;
+                // Time of day (UTC) + Today jump.
+                let step_w = 30.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, 58.0, 30.0),
+                    "Today",
+                    "picker:today".into(),
+                    pal,
+                    false,
+                );
+                let mut tx = x + 66.0;
+                for (label, id) in [("-", "picker:hour-down"), ("+", "picker:hour-up")] {
+                    if id == "picker:hour-up" {
+                        let shown = format!("{:02}", app.picker.hour);
+                        let sw = text.width(&shown, 13.0);
+                        text.draw_styled(
+                            p,
+                            &shown,
+                            tx + (34.0 - sw) / 2.0,
+                            y + 20.0,
+                            13.0,
+                            pal.ink,
+                            true,
+                        );
+                        tx += 34.0;
+                    }
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(tx, y, step_w, 30.0),
+                        label,
+                        id.into(),
+                        pal,
+                        false,
+                    );
+                    tx += step_w + 4.0;
+                }
+                text.draw_styled(p, ":", tx, y + 20.0, 13.0, pal.ink, true);
+                tx += 12.0;
+                for (label, id) in [("-", "picker:minute-down"), ("+", "picker:minute-up")] {
+                    if id == "picker:minute-up" {
+                        let shown = format!("{:02}", app.picker.minute);
+                        let sw = text.width(&shown, 13.0);
+                        text.draw_styled(
+                            p,
+                            &shown,
+                            tx + (34.0 - sw) / 2.0,
+                            y + 20.0,
+                            13.0,
+                            pal.ink,
+                            true,
+                        );
+                        tx += 34.0;
+                    }
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(tx, y, step_w, 30.0),
+                        label,
+                        id.into(),
+                        pal,
+                        false,
+                    );
+                    tx += step_w + 4.0;
+                }
+                text.draw(p, "UTC", tx + 2.0, y + 19.0, 11.0, pal.muted);
+                y += 38.0;
+            }
             // Custom instant (Chunk 3): typed YYYY-MM-DD HH:MM
             // UTC, closing the presets-only gap.
             text.draw(p, "Custom time (UTC)", x, y + 12.0, 11.5, pal.muted);
@@ -5254,15 +5533,17 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             }
             // Honest limit, in the panel where it matters.
             let note = "In-app only: no background alert while Notes is closed; overdue reminders wait here and in the sidebar.";
-            for (i, line) in text.wrap_plain(note, 11.0, inner_w, 3).iter().enumerate() {
-                text.draw(
-                    p,
-                    line,
-                    x,
-                    (r.bottom() - 40.0 + i as f32 * 15.0).max(y + 12.0),
-                    11.0,
-                    pal.faint,
-                );
+            let lines = text.wrap_plain(note, 11.0, inner_w, 3);
+            let start = (r.bottom() - 40.0).max(y + 12.0);
+            // Only when every line fits inside the panel: with
+            // the date picker above, a full pending list leaves
+            // no room, and overlapping the last row (or spilling
+            // past the panel) is worse than omitting the note
+            // the sidebar/status already state.
+            if start + lines.len() as f32 * 15.0 <= r.bottom() - 4.0 {
+                for (i, line) in lines.iter().enumerate() {
+                    text.draw(p, line, x, start + i as f32 * 15.0, 11.0, pal.faint);
+                }
             }
         }
         Panel::Organize => {
@@ -6509,6 +6790,7 @@ fn main() {
                             app.panel = Some(Panel::Organize)
                         }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'r') => {
+                            app.seed_picker();
                             app.panel = Some(Panel::Remind)
                         }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
@@ -7211,6 +7493,69 @@ mod gui_wiring_tests {
         assert!(dir.join("crabby-notes-export (2).enex").is_file());
         assert_eq!(std::fs::read_to_string(&exported).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_picker_picks_into_typed_field_and_sets_reminder() {
+        let mut app = demo_app();
+        let note_id = app.selected.unwrap();
+        app.panel_action("panel:remind");
+        assert_eq!(app.panel, Some(Panel::Remind));
+        // Seeded value is mirrored into the typed field.
+        assert_eq!(app.reminder_input, app.picker.format_input());
+        assert!(parse_reminder_at(&app.reminder_input).is_some());
+        // Drawn grid exposes day/nav/time actions.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let ids: Vec<&str> = app.panel_rects.iter().map(|(_, id)| id.as_str()).collect();
+        for want in [
+            "picker:prev-month",
+            "picker:next-year",
+            "picker:today",
+            "picker:hour-up",
+            "picker:minute-down",
+        ] {
+            assert!(ids.contains(&want), "{want} missing from {ids:?}");
+        }
+        assert_eq!(
+            ids.iter()
+                .filter(|id| id.starts_with("picker:day:"))
+                .count(),
+            42
+        );
+        // Pick a fixed future date + time, then Set applies it.
+        app.panel_action("picker:day:2027-03-15");
+        app.panel_action("picker:hour-up");
+        app.panel_action("picker:minute-up");
+        assert_eq!(app.picker.selected, (2027, 3, 15));
+        assert_eq!(app.reminder_input, app.picker.format_input());
+        assert!(app.reminder_input.starts_with("2027-03-15 "));
+        app.panel_action("reminder:custom");
+        let at = app.store.note(note_id).unwrap().reminder.unwrap().at;
+        assert_eq!(Some(at), parse_reminder_at(&app.reminder_input));
+        // Navigation moves the viewed month, not the selection.
+        app.panel_action("picker:next-month");
+        assert_eq!(app.picker.title(), "April 2027");
+        assert_eq!(app.picker.selected, (2027, 3, 15));
+        // Impossible / out-of-range picks are refused by name.
+        app.panel_action("picker:day:2027-02-30");
+        assert!(
+            app.status.contains("outside the reminder range"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.picker.selected, (2027, 3, 15));
+        app.panel_action("picker:day:not-a-date");
+        assert_eq!(app.picker.selected, (2027, 3, 15));
+        // Reopening reseeds from the note's reminder.
+        app.panel_action("panel:close");
+        app.panel_action("panel:remind");
+        assert_eq!(app.picker.selected, (2027, 3, 15));
+        assert_eq!(
+            panel_label(&app, "picker:day:2027-03-15"),
+            "Pick 2027-03-15 for the reminder"
+        );
     }
 
     #[test]

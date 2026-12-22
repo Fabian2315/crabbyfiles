@@ -82,8 +82,14 @@ not an image or emoji.
   Reminders sidebar view lists pending reminders soonest-due
   first with overdue/due-soon counts; cards show the due time
   (red when overdue). The Remind chip (Ctrl+R) opens the
-  inspector: presets (in 1 hour / tomorrow / next week),
-  snooze 1 day, mark done/not done, clear, and every pending
+  inspector: presets (in 1 hour / tomorrow / next week), a
+  graphical date picker (Monday-first month grid with
+  adjacent-month days, prev/next month and year, Today jump,
+  hour/minute steppers; picking writes the same
+  `YYYY-MM-DD HH:MM` UTC value the typed custom-time field
+  below it consumes, so typed entry still works and there is
+  one source of truth), snooze 1 day, mark done/not done,
+  clear, and every pending
   reminder click-to-open. Due times are labelled UTC (the app
   has no timezone database; presets are relative to now).
   Reminders are in-app only — there is no background daemon,
