@@ -126,6 +126,9 @@ pub mod edit;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]
+#[allow(dead_code)]
+mod i18n;
+#[cfg(test)]
 mod password_sweep;
 #[cfg(test)]
 mod proof;
@@ -143,6 +146,8 @@ mod proof6;
 mod proof7;
 #[cfg(test)]
 mod proof8;
+#[cfg(test)]
+mod proof9;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -180,6 +185,10 @@ pub const MAX_LISTED_ENTRIES: usize = 100_000;
 /// memory, so queueing a whole disk must fail loudly, not OOM.
 pub const MAX_CREATE_ITEMS: usize = 100_000;
 pub const MAX_CREATE_BYTES: u64 = 512 * 1024 * 1024;
+/// Cap on aggregate entry-name bytes in one create set:
+/// names are stored at least twice in ZIP, so an unbounded
+/// name total builds an archive open_bytes itself refuses.
+pub const MAX_CREATE_NAME_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_CREATE_DEPTH: usize = 32;
 /// Preview in-memory cap: preview decodes the whole entry to
 /// classify a head, so entries declaring more than this are
@@ -1082,6 +1091,35 @@ pub(crate) fn link_refusal(entry: &EntryView) -> ArchiveError {
     }
 }
 
+/// Judge a tar entry by its listed kind, not the (public,
+/// forgeable) EntryView copy: links/specials refuse even
+/// when forged as files, and a payload-free directory
+/// reads as empty (convert/edit verify dirs this way)
+/// while a payload-carrying one refuses.
+fn tar_read_guard(
+    listed: &crabby_core::tar::TarEntry,
+    entry: &EntryView,
+) -> Result<Option<Vec<u8>>> {
+    use crabby_core::tar::TarKind;
+    match listed.kind {
+        TarKind::File => Ok(None),
+        TarKind::Dir => {
+            if listed.size > 0 || listed.stored_size > 0 {
+                Err(ArchiveError::Invalid(
+                    "directory entry carries data; reading it would hide the payload",
+                ))
+            } else {
+                Ok(Some(Vec::new()))
+            }
+        }
+        TarKind::Symlink | TarKind::Hardlink => Err(link_refusal(entry)),
+        _ => Err(ArchiveError::UnsafePath(format!(
+            "{} (special tar entry; special files list only)",
+            entry.name
+        ))),
+    }
+}
+
 pub fn format_label(format: ArchiveFormat) -> &'static str {
     match format {
         ArchiveFormat::Zip => "ZIP",
@@ -1530,6 +1568,20 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
         });
         if let Some(i) = eocd {
             let u16at = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+            // Disk fields claiming disks beyond this set are
+            // not normalization fodder: a 2-volume set whose
+            // directory claims disk 99 is missing 97 volumes,
+            // however complete the joined bytes look.
+            let max_disk = (paths.len() - 1) as u32;
+            let classic_disk = u16at(&data, i + 4) as u32;
+            let classic_cd_disk = u16at(&data, i + 6) as u32;
+            if (classic_disk != 0xFFFF && classic_disk > max_disk)
+                || (classic_cd_disk != 0xFFFF && classic_cd_disk > max_disk)
+            {
+                return Err(ArchiveError::Invalid(
+                    "split set directory claims disks beyond the volumes present",
+                ));
+            }
             let u32at = |d: &[u8], o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
             let u64at = |d: &[u8], o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
             // ZIP64 locator/record immediately before EOCD.
@@ -1558,6 +1610,24 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                     && at.checked_add(56).is_some_and(|end| end <= data.len())
                 {
                     record = Some(at);
+                }
+                let locator_disk = u32::from_le_bytes(data[loc + 4..loc + 8].try_into().unwrap());
+                let locator_total =
+                    u32::from_le_bytes(data[loc + 16..loc + 20].try_into().unwrap());
+                if locator_disk > max_disk || locator_total > paths.len() as u32 {
+                    return Err(ArchiveError::Invalid(
+                        "split set ZIP64 locator claims disks beyond the volumes present",
+                    ));
+                }
+                if let Some(rec) = record {
+                    let rec_disk = u32::from_le_bytes(data[rec + 16..rec + 20].try_into().unwrap());
+                    let rec_cd_disk =
+                        u32::from_le_bytes(data[rec + 20..rec + 24].try_into().unwrap());
+                    if rec_disk > max_disk || rec_cd_disk > max_disk {
+                        return Err(ArchiveError::Invalid(
+                            "split set ZIP64 record claims disks beyond the volumes present",
+                        ));
+                    }
                 }
                 data[loc + 4..loc + 8].copy_from_slice(&0u32.to_le_bytes());
                 data[loc + 16..loc + 20].copy_from_slice(&1u32.to_le_bytes());
@@ -1644,6 +1714,11 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                             }
                             off += 4 + size;
                         }
+                    }
+                    if disk_start != 0xFFFF && disk_start as u32 > max_disk {
+                        return Err(ArchiveError::Invalid(
+                            "split set entry claims a disk beyond the volumes present",
+                        ));
                     }
                     data[pos + 34..pos + 36].copy_from_slice(&0u16.to_le_bytes());
                     let Some(next) = pos
@@ -2228,7 +2303,8 @@ impl ArchiveDoc {
     pub fn has_decryptable_encrypted(&self) -> bool {
         let zip_kinds = self.zip_encryptions();
         self.entries.iter().enumerate().any(|(pos, e)| {
-            e.encryption.is_encrypted()
+            !e.is_dir
+                && e.encryption.is_encrypted()
                 && match self.format {
                     ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => {
                         e.decryptable
@@ -2673,6 +2749,12 @@ impl ArchiveDoc {
                 ));
             }
             crabby_core::sevenzip::read_7z_entry_index_with_password(&self.data, index, password)?
+        } else if entry.encryption.is_encrypted() && entry.is_dir {
+            // Encrypted empty directory: no data to decrypt,
+            // agreeing with extract/convert/preview/integrity.
+            // A payload-carrying encrypted dir still refuses
+            // via the size check below (decoded empty != size).
+            Vec::new()
         } else if entry.encryption.is_encrypted() {
             if self.format != ArchiveKind::Core(ArchiveFormat::Zip) {
                 return Err(ArchiveError::Unsupported(
@@ -2733,6 +2815,9 @@ impl ArchiveDoc {
             let listed = listed
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if let Some(bytes) = tar_read_guard(listed, entry)? {
+                return Ok(bytes);
+            }
             crabby_core::tar::read_tar_entry(&inner, listed)?
         } else if self.format == ArchiveKind::Rpm {
             let inner = self.cached_inner(cache)?;
@@ -2754,6 +2839,9 @@ impl ArchiveDoc {
                 let listed = listed
                     .get(index)
                     .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                if let Some(bytes) = tar_read_guard(listed, entry)? {
+                    return Ok(bytes);
+                }
                 crabby_core::tar::read_tar_entry(&inner, listed)?
             } else if index == 0 {
                 (*inner).clone()
@@ -2767,6 +2855,9 @@ impl ArchiveDoc {
             let listed = listed
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if let Some(bytes) = tar_read_guard(listed, entry)? {
+                return Ok(bytes);
+            }
             crabby_core::tar::read_tar_entry(&self.data, listed)?
         } else if matches!(
             self.format,
@@ -2786,6 +2877,9 @@ impl ArchiveDoc {
                 let listed = listed
                     .get(index)
                     .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                if let Some(bytes) = tar_read_guard(listed, entry)? {
+                    return Ok(bytes);
+                }
                 crabby_core::tar::read_tar_entry(&inner, listed)?
             } else if index == 0 {
                 (*inner).clone()
@@ -2801,6 +2895,18 @@ impl ArchiveDoc {
             let listed = listed
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            // Judge the directory's declared sizes, not the
+            // (public, forgeable) EntryView copy: shrinking
+            // entry.size/packed_size must not launder a bomb
+            // past the budget, and a payload-carrying dir
+            // forged empty must not read as empty.
+            ExtractionBudget::default()
+                .check_single(listed.uncompressed_size, Some(listed.compressed_size))?;
+            if listed.is_dir && listed.uncompressed_size > 0 {
+                return Err(ArchiveError::Invalid(
+                    "directory entry carries data; reading it would hide the payload",
+                ));
+            }
             if listed.method == 8 {
                 // Deflate must fill its declared packed
                 // size exactly: trailing padding inside the
@@ -2812,6 +2918,9 @@ impl ArchiveDoc {
                     .map_err(|_| ArchiveError::Invalid("local header offset"))?;
                 if self.data.get(pos..pos + 4) != Some(b"PK\x03\x04".as_slice()) {
                     return Err(ArchiveError::Invalid("bad local header signature"));
+                }
+                if pos.checked_add(30).is_none_or(|end| end > self.data.len()) {
+                    return Err(ArchiveError::Invalid("truncated local header"));
                 }
                 let name_len =
                     u16::from_le_bytes([self.data[pos + 26], self.data[pos + 27]]) as usize;
@@ -2841,6 +2950,33 @@ impl ArchiveDoc {
                 }
                 out
             } else {
+                // Validate the data extent with checked
+                // arithmetic before delegating: a ZIP64
+                // compressed size near u64::MAX overflowed
+                // core's start+size addition (panic).
+                let pos = usize::try_from(listed.local_header_offset)
+                    .map_err(|_| ArchiveError::Invalid("local header offset"))?;
+                if self.data.get(pos..pos + 4) != Some(b"PK\x03\x04".as_slice())
+                    || pos.checked_add(30).is_none_or(|end| end > self.data.len())
+                {
+                    return Err(ArchiveError::Invalid("truncated local header"));
+                }
+                let name_len =
+                    u16::from_le_bytes([self.data[pos + 26], self.data[pos + 27]]) as usize;
+                let extra_len =
+                    u16::from_le_bytes([self.data[pos + 28], self.data[pos + 29]]) as usize;
+                let start = pos
+                    .checked_add(30 + name_len + extra_len)
+                    .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+                let end = start
+                    .checked_add(
+                        usize::try_from(listed.compressed_size)
+                            .map_err(|_| ArchiveError::Invalid("compressed size"))?,
+                    )
+                    .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+                if end > self.data.len() {
+                    return Err(ArchiveError::Invalid("truncated entry data"));
+                }
                 read_zip_entry(&self.data, listed)?
             }
         } else {
@@ -3500,6 +3636,27 @@ impl ArchiveDoc {
         let (restored, warnings) = mtimes.finish();
         report.mtimes_restored = restored;
         report.mtime_warnings = warnings;
+        // Stored modes are never applied: name entries
+        // whose stored mode is private/executable/setuid so
+        // the widening (or exec loss) is not silent.
+        for (_, entry, _, _) in &plan {
+            if entry.is_dir || report.mode_warnings.len() >= 64 {
+                continue;
+            }
+            if let Some(mode) = entry
+                .detail
+                .strip_prefix("mode ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|oct| u32::from_str_radix(oct, 8).ok())
+            {
+                if mode & 0o6000 != 0 || mode & 0o111 != 0 || mode & 0o044 != 0o044 {
+                    report.mode_warnings.push(format!(
+                        "{}: stored mode {mode:04o} not applied (extracted with default permissions)",
+                        entry.name
+                    ));
+                }
+            }
+        }
         dest_guard.armed = false;
         Ok(report)
     }
@@ -3549,6 +3706,11 @@ pub struct ExtractReport {
     /// what the filesystem actually holds. Empty only when every
     /// stored time landed exactly or none was stored.
     pub mtime_warnings: Vec<MtimeWarning>,
+    /// Entries whose stored mode is more private (or
+    /// executable) than extraction applies: stored modes
+    /// are never applied, so a 0600 entry extracted under a
+    /// typical umask is widened unless named here.
+    pub mode_warnings: Vec<String>,
 }
 
 impl ExtractReport {
@@ -4598,7 +4760,8 @@ pub struct ConvertPlan {
 
 impl ConvertPlan {
     pub fn is_ready(&self) -> bool {
-        self.problems.is_empty()
+        // A default/forged plan selected nothing.
+        self.problems.is_empty() && !self.indices.is_empty()
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -4889,6 +5052,15 @@ impl ArchiveDoc {
             );
             return plan;
         }
+        if indices.is_some_and(|idxs| idxs.len() > MAX_LISTED_ENTRIES) {
+            // A selection cannot name more distinct entries
+            // than a listing can hold; refuse the flood
+            // before sorting/hashing millions of indices.
+            plan.problems.push(format!(
+                "too many indices selected (cap {MAX_LISTED_ENTRIES}); split the conversion"
+            ));
+            return plan;
+        }
         // Archive order, duplicates dropped: the plan's
         // indices are documented that way, and caller order
         // silently reordered the converted archive.
@@ -4909,12 +5081,19 @@ impl ArchiveDoc {
         // in read_entry. Plan and writer must never disagree.
         let mut budget = ExtractionBudget::default();
         let mut budget_problem: Option<String> = None;
+        let mut invalid_indices = 0usize;
         for index in wanted {
             if !seen.insert(index) {
                 continue;
             }
             let Some(entry) = self.entries.get(index) else {
-                plan.problems.push(format!("no entry with index {index}"));
+                // Cap retained problems during the walk: a
+                // flood of invalid indices materialized one
+                // formatted string each before cap_problems.
+                invalid_indices += 1;
+                if invalid_indices <= 64 {
+                    plan.problems.push(format!("no entry with index {index}"));
+                }
                 continue;
             };
             // Duplicate directory entries (routine in tar)
@@ -4975,6 +5154,10 @@ impl ArchiveDoc {
                         ));
                     }
                 }
+                // Unknown-encryption empty directory: no
+                // data whose protection could be stripped,
+                // agreeing with read/extract/preview.
+                Encryption::Unknown(_) if entry.is_dir => {}
                 Encryption::Unknown(why) => {
                     plan.problems.push(format!(
                         "{}: encryption state unknown ({why}); refusing to guess",
@@ -4996,6 +5179,12 @@ impl ArchiveDoc {
                 is_dir: entry.is_dir,
                 modified_unix: entry.modified_unix,
             });
+        }
+        if invalid_indices > 64 {
+            plan.problems.push(format!(
+                "... and {} more invalid indices (truncated)",
+                invalid_indices - 64
+            ));
         }
         if plan.indices.is_empty() && plan.problems.is_empty() {
             plan.problems.push("nothing selected to convert".into());
@@ -5077,6 +5266,15 @@ impl ArchiveDoc {
         for &index in &plan.indices {
             let entry = &self.entries[index];
             let data = if entry.is_dir {
+                // Verify the directory really carries no
+                // payload: a forged size=0 on a payload dir
+                // silently dropped its bytes here.
+                let carried = self.read_entry_cached(index, password, &mut cache)?;
+                if !carried.is_empty() {
+                    return Err(ArchiveError::Invalid(
+                        "directory entry carries data; conversion would drop it",
+                    ));
+                }
                 Vec::new()
             } else {
                 self.read_entry_cached(index, password, &mut cache)?
@@ -5610,6 +5808,15 @@ impl DropQueue {
             .filter(|i| i.state == QueueState::Ready)
             .map(|i| crate::analysis::destination_fold(&i.archive_name))
             .collect();
+        // Canonical Ready paths: an ancestor/descendant of
+        // a Ready item would duplicate its subtree under
+        // two names (agent create already refuses this).
+        let mut ready_canonical: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|i| i.state == QueueState::Ready)
+            .filter_map(|i| fs::canonicalize(&i.path).ok())
+            .collect();
         let mut added = 0;
         for path in paths {
             if self.items.len() >= MAX_CREATE_ITEMS {
@@ -5639,8 +5846,14 @@ impl DropQueue {
             // Case/normalization-insensitive: `A.txt` +
             // `a.txt` both Ready was false-ready (create
             // preflight then refused the whole queue).
-            let duplicate_name =
-                ready_names.contains(&crate::analysis::destination_fold(&archive_name));
+            let canonical = fs::canonicalize(path).ok();
+            let overlaps_ready = canonical.as_ref().is_some_and(|c| {
+                ready_canonical
+                    .iter()
+                    .any(|r| c != r && (c.starts_with(r) || r.starts_with(c)))
+            });
+            let duplicate_name = overlaps_ready
+                || ready_names.contains(&crate::analysis::destination_fold(&archive_name));
             let unsupported = meta.as_ref().is_some_and(|m| !m.is_dir() && !m.is_file())
                 || archive_name.contains('\\')
                 || unsafe_entry_name(&archive_name)
@@ -5658,6 +5871,9 @@ impl DropQueue {
             };
             if state == QueueState::Ready {
                 ready_names.insert(crate::analysis::destination_fold(&archive_name));
+                if let Some(c) = canonical {
+                    ready_canonical.push(c);
+                }
             }
             self.items.push(QueueItem {
                 path: path.clone(),

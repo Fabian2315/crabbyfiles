@@ -244,18 +244,26 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         // before the locator. A signature with a bogus size
         // is a forged record; its counts are not trusted
         // (the saturated branch then reports unknown).
-        let record = [record_offset, loc.saturating_sub(56)]
-            .into_iter()
-            .find(|&o| {
-                o.checked_add(4).and_then(|end| data.get(o..end)) == Some(b"PK\x06\x06".as_slice())
-                    && u64le(data, o + 4).is_some_and(|size| {
-                        size >= 44
-                            && (o as u64)
-                                .checked_add(12)
-                                .and_then(|start| start.checked_add(size))
-                                .is_some_and(|end| end <= loc as u64)
-                    })
-            });
+        // A shaped record merely adjacent to the locator
+        // while the locator points elsewhere is a decoy:
+        // locator-honouring readers follow the declared
+        // offset and fail, so the substitution is reported
+        // as disagreement (encryption unknown), never a
+        // silent repair.
+        let adjacent = loc.saturating_sub(56);
+        let record = [record_offset, adjacent].into_iter().find(|&o| {
+            o.checked_add(4).and_then(|end| data.get(o..end)) == Some(b"PK\x06\x06".as_slice())
+                && u64le(data, o + 4).is_some_and(|size| {
+                    size >= 44
+                        && (o as u64)
+                            .checked_add(12)
+                            .and_then(|start| start.checked_add(size))
+                            .is_some_and(|end| end <= loc as u64)
+                })
+        });
+        if record.is_some_and(|rec| rec != record_offset) {
+            directory_disagreement = true;
+        }
         if record.is_none() {
             // Locator present but no shaped ZIP64 record
             // where it points (or adjacent): the directory
@@ -788,8 +796,7 @@ impl ArchiveProbe {
     /// True when this file alone cannot be extracted because other
     /// volumes are required.
     pub fn needs_other_volumes(&self) -> bool {
-        self.zip.as_ref().map(|z| z.multi_disk).unwrap_or(false)
-            || self.split.as_ref().map(|s| !s.is_first).unwrap_or(false)
+        self.zip.as_ref().map(|z| z.multi_disk).unwrap_or(false) || self.split.is_some()
     }
 
     /// Short suffix for the status bar, empty when nothing notable.
@@ -805,6 +812,12 @@ impl ArchiveProbe {
             if z.strong_encryption {
                 parts.push("strong encryption".to_string());
             }
+            if z.directory_disagreement {
+                parts.push("ZIP directory disagreement".to_string());
+            }
+            if z.encrypted_entries.is_none() {
+                parts.push("encryption unknown".to_string());
+            }
         }
         if let Some(s) = &self.split {
             parts.push(match s.index {
@@ -817,6 +830,12 @@ impl ArchiveProbe {
         }
         if let Some(t) = &self.tar {
             parts.push(t.variant.label().to_string());
+            if t.malformed_pax_headers > 0 {
+                parts.push(format!(
+                    "{} malformed pax header(s)",
+                    t.malformed_pax_headers
+                ));
+            }
             if t.bad_checksums > 0 {
                 parts.push(format!("{} bad header checksum(s)", t.bad_checksums));
             }
@@ -855,8 +874,21 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
     {
         probe.zip = probe_zip(data);
     }
-    if probe.zip.is_none() {
-        probe.tar = probe_tar(data);
+    // A forged EOCD inside tar payload must not suppress
+    // the tar verdict: probe tar whenever the first block
+    // is a plausible tar header, ZIP finding or not.
+    probe.tar = probe_tar(data);
+    if probe.zip.is_some() && probe.tar.is_some() {
+        probe.warnings.push(
+            "both a ZIP end-of-directory and a TAR header are present;              the file is ambiguous/forged and neither verdict is clean"
+                .into(),
+        );
+        if let Some(z) = &mut probe.zip {
+            z.directory_disagreement = true;
+            z.encrypted_entries = None;
+            z.aes_entries = None;
+            z.strong_encryption_unknown = true;
+        }
     }
     probe.gzip = probe_gzip(data);
     probe.container = if crabby_core::deb::is_deb(data) {
@@ -1168,7 +1200,7 @@ mod tests {
         assert_eq!(z.entries_total, 70_000);
         let probe = probe_archive("big.zip", &data);
         assert!(probe.warnings.iter().any(|w| w.contains("ZIP64")));
-        assert_eq!(probe.notable_summary(), "ZIP64");
+        assert_eq!(probe.notable_summary(), "ZIP64, encryption unknown");
     }
 
     #[test]

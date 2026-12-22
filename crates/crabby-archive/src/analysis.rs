@@ -90,7 +90,10 @@ pub struct ListingHealth {
 
 impl ListingHealth {
     pub fn is_clean(&self) -> bool {
-        self.duplicate_names.is_empty()
+        // A default/forged health value examined nothing:
+        // empty is not clean.
+        (self.files + self.directories > 0)
+            && self.duplicate_names.is_empty()
             && self.case_collisions.is_empty()
             && self.unsafe_names.is_empty()
             && self.links == 0
@@ -109,7 +112,15 @@ impl ListingHealth {
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
+        if self.files + self.directories == 0 {
+            return "Empty listing".into();
+        }
         if self.is_clean() {
+            if self.packed_unknown > 0 {
+                // Savings over the known-packed subset is
+                // not a whole-archive verdict.
+                return "Clean listing (packed size unknown for some entries)".into();
+            }
             return match self.savings_ratio {
                 Some(r) if self.total_unpacked > 0 && r >= 0.0 => {
                     format!("Clean · {:.0}% smaller packed", r * 100.0)
@@ -343,6 +354,85 @@ fn decompose_latin(c: char, out: &mut String) {
         if let Some(tone) = tone {
             out.push(tone);
         }
+        return;
+    }
+    // Greek Extended (polytonic) and Hebrew presentation
+    // forms: canonical decompositions APFS unifies.
+    let greek_hebrew: Option<&str> = match c {
+        '\u{1f00}' | '\u{1f08}' => Some("\u{03b1}\u{0313}"),
+        '\u{1f01}' | '\u{1f09}' => Some("\u{03b1}\u{0314}"),
+        '\u{1f02}' | '\u{1f0a}' => Some("\u{03b1}\u{0313}\u{0300}"),
+        '\u{1f03}' | '\u{1f0b}' => Some("\u{03b1}\u{0314}\u{0300}"),
+        '\u{1f04}' | '\u{1f0c}' => Some("\u{03b1}\u{0313}\u{0301}"),
+        '\u{1f05}' | '\u{1f0d}' => Some("\u{03b1}\u{0314}\u{0301}"),
+        '\u{1f06}' | '\u{1f0e}' => Some("\u{03b1}\u{0313}\u{0342}"),
+        '\u{1f07}' | '\u{1f0f}' => Some("\u{03b1}\u{0314}\u{0342}"),
+        '\u{1f10}' | '\u{1f18}' => Some("\u{03b5}\u{0313}"),
+        '\u{1f11}' | '\u{1f19}' => Some("\u{03b5}\u{0314}"),
+        '\u{1f12}' | '\u{1f1a}' => Some("\u{03b5}\u{0313}\u{0300}"),
+        '\u{1f13}' | '\u{1f1b}' => Some("\u{03b5}\u{0314}\u{0300}"),
+        '\u{1f14}' | '\u{1f1c}' => Some("\u{03b5}\u{0313}\u{0301}"),
+        '\u{1f15}' | '\u{1f1d}' => Some("\u{03b5}\u{0314}\u{0301}"),
+        '\u{1f20}' | '\u{1f28}' => Some("\u{03b7}\u{0313}"),
+        '\u{1f21}' | '\u{1f29}' => Some("\u{03b7}\u{0314}"),
+        '\u{1f30}' | '\u{1f38}' => Some("\u{03b9}\u{0313}"),
+        '\u{1f31}' | '\u{1f39}' => Some("\u{03b9}\u{0314}"),
+        '\u{1f40}' | '\u{1f48}' => Some("\u{03bf}\u{0313}"),
+        '\u{1f41}' | '\u{1f49}' => Some("\u{03bf}\u{0314}"),
+        '\u{1f50}' | '\u{1f58}' => Some("\u{03c5}\u{0313}"),
+        '\u{1f51}' | '\u{1f59}' => Some("\u{03c5}\u{0314}"),
+        '\u{1f60}' | '\u{1f68}' => Some("\u{03c9}\u{0313}"),
+        '\u{1f61}' | '\u{1f69}' => Some("\u{03c9}\u{0314}"),
+        '\u{1f70}' => Some("\u{03b1}\u{0300}"),
+        '\u{1f71}' => Some("\u{03b1}\u{0301}"),
+        '\u{1f72}' => Some("\u{03b5}\u{0300}"),
+        '\u{1f73}' => Some("\u{03b5}\u{0301}"),
+        '\u{1f74}' => Some("\u{03b7}\u{0300}"),
+        '\u{1f75}' => Some("\u{03b7}\u{0301}"),
+        '\u{1f76}' => Some("\u{03b9}\u{0300}"),
+        '\u{1f77}' => Some("\u{03b9}\u{0301}"),
+        '\u{1f78}' => Some("\u{03bf}\u{0300}"),
+        '\u{1f79}' => Some("\u{03bf}\u{0301}"),
+        '\u{1f7a}' => Some("\u{03c5}\u{0300}"),
+        '\u{1f7b}' => Some("\u{03c5}\u{0301}"),
+        '\u{1f7c}' => Some("\u{03c9}\u{0300}"),
+        '\u{1f7d}' => Some("\u{03c9}\u{0301}"),
+        '\u{fb2a}' => Some("\u{05e9}\u{05c1}"),
+        '\u{fb2b}' => Some("\u{05e9}\u{05c2}"),
+        '\u{fb2c}' => Some("\u{05e9}\u{05bc}\u{05c1}"),
+        '\u{fb2d}' => Some("\u{05e9}\u{05bc}\u{05c2}"),
+        '\u{fb2e}' => Some("\u{05d0}\u{05b7}"),
+        '\u{fb2f}' => Some("\u{05d0}\u{05b8}"),
+        '\u{fb30}' => Some("\u{05d0}\u{05bc}"),
+        '\u{fb31}' => Some("\u{05d1}\u{05bc}"),
+        '\u{fb32}' => Some("\u{05d2}\u{05bc}"),
+        '\u{fb33}' => Some("\u{05d3}\u{05bc}"),
+        '\u{fb34}' => Some("\u{05d4}\u{05bc}"),
+        '\u{fb35}' => Some("\u{05d5}\u{05bc}"),
+        '\u{fb36}' => Some("\u{05d6}\u{05bc}"),
+        '\u{fb38}' => Some("\u{05d8}\u{05bc}"),
+        '\u{fb39}' => Some("\u{05d9}\u{05bc}"),
+        '\u{fb3a}' => Some("\u{05da}\u{05bc}"),
+        '\u{fb3b}' => Some("\u{05db}\u{05bc}"),
+        '\u{fb3c}' => Some("\u{05dc}\u{05bc}"),
+        '\u{fb3e}' => Some("\u{05de}\u{05bc}"),
+        '\u{fb40}' => Some("\u{05e0}\u{05bc}"),
+        '\u{fb41}' => Some("\u{05e1}\u{05bc}"),
+        '\u{fb43}' => Some("\u{05e3}\u{05bc}"),
+        '\u{fb44}' => Some("\u{05e4}\u{05bc}"),
+        '\u{fb46}' => Some("\u{05e6}\u{05bc}"),
+        '\u{fb47}' => Some("\u{05e7}\u{05bc}"),
+        '\u{fb48}' => Some("\u{05e8}\u{05bc}"),
+        '\u{fb49}' => Some("\u{05e9}\u{05bc}"),
+        '\u{fb4a}' => Some("\u{05ea}\u{05bc}"),
+        '\u{fb4b}' => Some("\u{05d5}\u{05b9}"),
+        '\u{fb4c}' => Some("\u{05d1}\u{05bf}"),
+        '\u{fb4d}' => Some("\u{05db}\u{05bf}"),
+        '\u{fb4e}' => Some("\u{05e4}\u{05bf}"),
+        _ => None,
+    };
+    if let Some(decomposed) = greek_hebrew {
+        out.push_str(decomposed);
         return;
     }
     // Two-mark decompositions (Greek dialytika+tonos).
@@ -680,6 +770,41 @@ pub(crate) fn destination_fold(name: &str) -> String {
 /// exemption share this so `Docs/` owns `docs/a.txt`
 /// exactly as extraction destinations collide.
 pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
+    // Fast path: clean literal prefix (the common shape).
+    // The component walk below allocates two vectors and
+    // folds every component; over a 20k-entry subtree
+    // renamed by several ancestors that was quadratic
+    // allocation, not judging.
+    let dir_trim = dir_name.trim_end_matches('/');
+    if !dir_trim.is_empty()
+        && dir_trim != "."
+        && !dir_trim.contains('\\')
+        && !dir_trim.contains("//")
+        && !dir_trim.contains("/./")
+        && !dir_trim.starts_with("./")
+        && !dir_trim.ends_with("/.")
+    {
+        if let Some(rest) = name
+            .strip_prefix(dir_trim)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            let rest = rest.trim_end_matches('/');
+            if !rest.is_empty()
+                && rest != "."
+                && !rest.contains('\\')
+                && !rest.contains("//")
+                && !rest.contains("/./")
+                && !rest.starts_with("./")
+                && !rest.ends_with("/.")
+            {
+                return Some(rest.to_string());
+            }
+            if rest.is_empty() {
+                return None;
+            }
+            // Noisy remainder: fall through to component walk.
+        }
+    }
     fn comps(n: &str) -> Vec<&str> {
         n.split(['/', '\\'])
             .filter(|c| !c.is_empty() && *c != ".")
@@ -699,7 +824,7 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
     let owns = dir
         .iter()
         .zip(entry.iter())
-        .all(|(d, e)| destination_fold(d) == destination_fold(e));
+        .all(|(d, e)| d == e || destination_fold(d) == destination_fold(e));
     owns.then(|| entry[dir.len()..].join("/"))
 }
 
@@ -717,7 +842,8 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
 
 pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut h = ListingHealth::default();
-    let mut exact: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut exact: std::collections::HashMap<&str, (usize, bool)> =
+        std::collections::HashMap::new();
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut folded_seen: HashSet<&str> = HashSet::new();
     // Per-name verdict cache: repeating a 4 KB deep name
@@ -727,7 +853,9 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut known_unpacked: u64 = 0;
     for e in entries {
         let key = e.name.trim_end_matches('/');
-        *exact.entry(key).or_default() += 1;
+        let slot = exact.entry(key).or_insert((0, true));
+        slot.0 += 1;
+        slot.1 = slot.1 && e.is_dir && !e.dir_carries_payload();
         // Collision fold is destination-equivalence + case:
         // `./a`, `a//b`-style spellings and `A` all denote the
         // destination `a`/`a/b` (see `destination_key`), so
@@ -828,9 +956,11 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             None => {}
         }
     }
+    // Duplicate directory entries (routine tar shape)
+    // dedupe everywhere else; health agrees.
     h.duplicate_names = exact
         .into_iter()
-        .filter(|(_, n)| *n > 1)
+        .filter(|(_, (n, all_dirs))| *n > 1 && !all_dirs)
         .map(|(name, _)| name.to_string())
         .collect();
     h.duplicate_names.sort();
@@ -966,7 +1096,8 @@ pub struct CreatePreflight {
 
 impl CreatePreflight {
     pub fn is_ready(&self) -> bool {
-        self.problems.is_empty()
+        // Default/forged preflight examined nothing.
+        self.problems.is_empty() && self.files + self.directories > 0
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -1091,11 +1222,13 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
             }
         };
     }
+    let mut total_name_bytes: u64 = 0;
     let mut exact: BTreeMap<String, usize> = BTreeMap::new();
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
     let mut item_folds: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
+        total_name_bytes = total_name_bytes.saturating_add(item.archive_name.len() as u64);
         // Destination-equivalence key (see `destination_key`):
         // `./a.txt` and `a.txt` are one destination.
         let key = destination_key(&item.archive_name);
@@ -1172,6 +1305,13 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         }
     }
     if pf.total_bytes > crate::MAX_CREATE_BYTES {
+        push_problem!(CreateProblem::TooLarge);
+    }
+    // Aggregate name bytes: stored at least twice in ZIP
+    // (local + central) and once per tar header block, so
+    // an unbounded name total builds an archive larger
+    // than open_bytes itself accepts, from empty items.
+    if total_name_bytes > crate::MAX_CREATE_NAME_BYTES {
         push_problem!(CreateProblem::TooLarge);
     }
     if suppressed > 0 {
