@@ -607,3 +607,31 @@ mod proof7_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn face(family: &str, style: &str) -> FontFace {
+        FontFace {
+            family: family.into(),
+            style: style.into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source: FontSource::User,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn proof16_font_lookup_case_insensitive_like_install() {
+        let mut inv = FontInventory::default();
+        inv.install(face("Arial", "Regular")).unwrap();
+        assert_eq!(inv.faces_of("arial").len(), 1, "faces_of case-split");
+        inv.set_enabled("arial", "regular", false)
+            .expect("set_enabled case-split");
+        assert!(!inv.faces[0].enabled);
+        inv.remove("ARIAL", "REGULAR").expect("remove case-split");
+        assert!(inv.faces.is_empty());
+    }
+}

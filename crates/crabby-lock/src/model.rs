@@ -2993,3 +2993,72 @@ mod proof15_tests {
         assert!(missed.is_empty(), "not sensitive: {missed:?}");
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_forged_offline_status_never_claims_vpn() {
+        for kind in [NetworkKind::Offline, NetworkKind::AirplaneMode] {
+            let s = NetworkStatus {
+                kind,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: true,
+            };
+            assert!(
+                !s.label().contains("VPN"),
+                "forged {kind:?} status claimed VPN: {}",
+                s.label()
+            );
+        }
+        let wifi = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("Home".into()),
+            signal_bars: 3,
+            vpn_active: true,
+        };
+        assert!(wifi.label().contains("VPN on"), "real wifi VPN claim lost");
+    }
+
+    #[test]
+    fn proof16_sensitivity_macron_long_s_and_digit_separators() {
+        for title in [
+            "p\u{101}ssword: shown",
+            "s\u{113}cret note",
+            "pa\u{17f}\u{17f}word",
+        ] {
+            assert!(
+                notification_is_sensitive("Chat", title, "hello", ""),
+                "accented keyword spelling not sensitive: {title:?}"
+            );
+        }
+        for body in ["123'456", "123+456", "123=456", "123*456", "123#456"] {
+            assert!(
+                notification_is_sensitive("Chat", "hi", body, ""),
+                "separated digit code not sensitive: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_secure_entry_refuses_invisible_format_chars() {
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{e0061}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.char_len() == 0,
+                "invisible U+{:04X} accepted into secure entry",
+                c as u32
+            );
+        }
+    }
+}

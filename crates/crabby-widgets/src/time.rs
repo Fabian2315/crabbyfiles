@@ -408,3 +408,19 @@ mod proof10_tests {
         assert_eq!(parse_offset_hhmm("-0000"), None);
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_offset_hhmm_accepts_date_newline_only() {
+        // `date +%z` output ends with a newline; refusing it
+        // made SystemDate discovery unreachable and silently
+        // fell back to UTC.
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+0530\n\n"), None);
+        assert_eq!(parse_offset_hhmm("+0530 "), None);
+    }
+}

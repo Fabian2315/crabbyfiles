@@ -1856,3 +1856,27 @@ mod tests {
         assert!(!b.is_low());
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_accessibility_never_announces_impossible_percents() {
+        let mut s = QuickState::default();
+        s.brightness = 255;
+        s.volume = 200;
+        s.muted = true;
+        for node in s.accessibility_tree() {
+            assert!(
+                !node.value.contains("255")
+                    && !node.value.contains("200")
+                    && !node.detail.contains("200"),
+                "impossible percent announced: {} = {:?} / {:?}",
+                node.id,
+                node.value,
+                node.detail
+            );
+        }
+    }
+}

@@ -881,3 +881,26 @@ mod proof5_tests {
         assert!(t.icons().is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_tray_prefs_duplicate_first_wins_and_header_required() {
+        let mut s = TrayStore::new();
+        s.load_prefs_text("crabby-tray-prefs\t1\npref\tsecret\thide\npref\tsecret\tshow\n");
+        assert_eq!(
+            s.visibility("secret"),
+            TrayVisibility::Hide,
+            "duplicate pref flipped hide to show"
+        );
+        let mut t = TrayStore::new();
+        t.load_prefs_text("pref\tsecret\tshow\n");
+        assert_eq!(
+            t.visibility("secret"),
+            TrayVisibility::Overflow,
+            "headerless prefs text applied"
+        );
+    }
+}

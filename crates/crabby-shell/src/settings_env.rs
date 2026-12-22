@@ -1007,3 +1007,25 @@ mod proof7b_tests {
         assert!(out.message.contains("LD_PRELOAD"), "{}", out.message);
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_env_text_duplicate_first_wins_and_counted() {
+        let parsed = EnvSet::from_text("user.PATH=/safe\nuser.PATH=/evil\n").unwrap();
+        assert_eq!(parsed.set.get("PATH"), Some("/safe"), "duplicate last-won");
+        assert_eq!(parsed.skipped, 1, "duplicate not counted");
+        let (s, skipped) = EnvSettings::from_text_counted(
+            "env.expand_preview=false\nenv.expand_preview=true\n\
+             env.show_system=false\nenv.show_system=true\n",
+        )
+        .unwrap();
+        assert!(
+            !s.expand_preview && !s.show_system,
+            "duplicate pref last-won"
+        );
+        assert_eq!(skipped, 2, "duplicate prefs not counted");
+    }
+}

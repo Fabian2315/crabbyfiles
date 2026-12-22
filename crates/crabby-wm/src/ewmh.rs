@@ -1043,3 +1043,51 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_sync_duplicate_window_ids_refused_whole() {
+        let mut wm = Wm::default();
+        let before_windows = wm.windows.len();
+        let before_workspaces = wm.workspaces.len();
+        let win = |title: &str| EwmhWindow {
+            id: 0x100,
+            title: title.into(),
+            app: "App".into(),
+            desktop: Some(0),
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec![],
+        };
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: Some("Openbox".into()),
+            active_window: Some(0x100),
+            current_desktop: Some(0),
+            desktop_count: 3,
+            desktop_names: vec!["Code".into()],
+            workareas: vec![],
+            windows: vec![win("First"), win("Second")],
+        };
+        sync_into(&mut wm, &snap);
+        assert_eq!(
+            wm.windows.len(),
+            before_windows,
+            "duplicate-id sync mutated model"
+        );
+        assert_eq!(
+            wm.workspaces.len(),
+            before_workspaces,
+            "duplicate-id sync grew workspaces"
+        );
+    }
+}

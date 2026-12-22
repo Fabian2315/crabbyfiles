@@ -1289,3 +1289,71 @@ mod proof15_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn session(exec: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName=X\nExec={exec}\n")
+    }
+
+    #[test]
+    fn proof16_session_exec_validated_at_discovery() {
+        // A session that can never start (wrapper, field code
+        // only, manufactured option, unterminated quote) must
+        // not be listed as a sign-in target.
+        for exec in [
+            "env LD_PRELOAD=/tmp/x.so crabby-shell",
+            "sudo crabby-shell",
+            "%f",
+            "--force",
+            "\"unterminated",
+        ] {
+            assert!(
+                parse_desktop_session("x", &session(exec), SessionKind::Wayland, "test").is_none(),
+                "unstartable Exec listed: {exec:?}"
+            );
+        }
+        assert!(
+            parse_desktop_session("x", &session("crabby-shell"), SessionKind::Wayland, "test")
+                .is_some(),
+            "plain session lost"
+        );
+    }
+
+    #[test]
+    fn proof16_malformed_desktop_line_does_not_hide_singleton() {
+        for content in [
+            "[Desktop Entry]\nType=Application\nName=X\nHidden\nHidden=false\nExec=crabby-shell\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec\nExec=crabby-shell\n",
+            "[Desktop Entry]\nType\nType=Application\nName=X\nExec=crabby-shell\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", content, SessionKind::Wayland, "test").is_none(),
+                "malformed singleton line bypassed duplicate refusal: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_overlong_first_passwd_row_still_claims_name_and_uid() {
+        let pad = "x".repeat(5000);
+        let by_uid = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd(&by_uid).is_empty(),
+            "overlong locked first row let a later uid row list"
+        );
+        let by_name = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             alice:x:1001:1001:Alice:/home/alice:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd(&by_name).is_empty(),
+            "overlong first row let a later same-name row list"
+        );
+    }
+}

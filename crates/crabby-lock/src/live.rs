@@ -3150,3 +3150,73 @@ mod proof15_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof16b_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_overlong_first_passwd_row_still_claims_name_and_uid() {
+        // Padding the GECOS past the line cap must not bypass
+        // proof15's first-row claim: NSS still resolves the
+        // first row, so a later row for that name/uid is a
+        // different identity than the credential check uses.
+        let pad = "x".repeat(5000);
+        let by_uid = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd_users(&by_uid, Some(1000)).is_empty(),
+            "overlong locked first row let a later uid row list"
+        );
+        assert_eq!(username_for_uid(&by_uid, 1000), None);
+        let by_name = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             alice:x:1001:1001:Alice:/home/alice:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd_users(&by_name, Some(1001)).is_empty(),
+            "overlong first row let a later same-name row list"
+        );
+    }
+
+    #[test]
+    fn proof16_mpris_artist_junk_cannot_crowd_out_real_artist() {
+        fn dict(pairs: Vec<(&str, Value)>) -> Value {
+            Value::Array {
+                element: "{sv}".into(),
+                items: pairs
+                    .into_iter()
+                    .map(|(k, v)| {
+                        Value::DictEntry(
+                            Box::new(Value::String(k.into())),
+                            Box::new(Value::variant(v).unwrap()),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+        let mut artists: Vec<Value> = (0..16).map(|_| Value::String(String::new())).collect();
+        artists.push(Value::String("Real Artist".into()));
+        let metadata = dict(vec![
+            ("xesam:title", Value::String("Song".into())),
+            (
+                "xesam:artist",
+                Value::Array {
+                    element: "s".into(),
+                    items: artists,
+                },
+            ),
+        ]);
+        let props = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("Metadata", metadata),
+        ])];
+        let m = extract_mpris(&props, Some("Player")).unwrap();
+        assert_eq!(
+            m.artist, "Real Artist",
+            "junk artists crowded out the real one"
+        );
+    }
+}

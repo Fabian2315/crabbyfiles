@@ -702,3 +702,33 @@ mod proof11_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn modem(name: &str, port: &str) -> ModemDevice {
+        ModemDevice {
+            name: name.into(),
+            port: port.into(),
+            max_speed_bps: 0,
+            driver_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof16_same_port_cannot_be_two_modems() {
+        let mut s = PhoneModemSettings::default();
+        s.record_modem(modem("Modem A", "COM3")).unwrap();
+        assert!(
+            s.record_modem(modem("Modem B", "com3")).is_err(),
+            "same port recorded as second modem"
+        );
+        let mut forged = PhoneModemSettings::default();
+        forged.modems = vec![modem("Modem A", "COM3"), modem("Modem B", "com3")];
+        assert!(
+            forged.validate().is_err(),
+            "forged duplicate port validated"
+        );
+    }
+}

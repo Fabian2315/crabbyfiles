@@ -558,3 +558,35 @@ mod proof7_tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_forged_assignment_and_default_revalidated_at_use() {
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "CMYK.icc".into(),
+            description: "CMYK".into(),
+            class: DeviceClass::Printer,
+        })
+        .unwrap();
+        // Forged pub-field state bypassing assign()'s checks.
+        s.assignments
+            .push(("Monitor 1".into(), DeviceClass::Display, "CMYK.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "printer profile served for display"
+        );
+        s.assignments.clear();
+        s.class_defaults
+            .push((DeviceClass::Display, "missing.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "missing default profile served"
+        );
+    }
+}

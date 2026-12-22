@@ -756,3 +756,21 @@ mod proof14_tests {
         assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4294967296"), None);
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_battery_full_at_zero_and_spoof_name_refused() {
+        assert!(
+            parse_battery("BAT0", "Battery", "0", "Full").is_none(),
+            "Full at 0% accepted"
+        );
+        assert!(
+            parse_battery("../BAT\u{202e}0", "Battery", "50", "Discharging").is_none(),
+            "path/bidi battery name accepted"
+        );
+        assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
+    }
+}

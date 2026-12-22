@@ -889,3 +889,41 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_rejected_adapter_fields_do_not_shift_onto_previous() {
+        let long_name = "x".repeat(200);
+        let text = format!(
+            "Display Devices\nCard name: GPU A\nVendor: VendorA\nDriver Version: 1.0\nVRAM MB: 8192\n\
+             Card name: {long_name}\nVendor: EvilCorp\nDriver Version: 9.9\nVRAM MB: 999\n"
+        );
+        let (report, skipped) = GraphicsDiagReport::from_text(&text).unwrap();
+        assert_eq!(report.adapters.len(), 1);
+        let a = &report.adapters[0];
+        assert_eq!(
+            a.vendor, "VendorA",
+            "rejected card vendor overwrote previous"
+        );
+        assert_eq!(a.driver_version, "1.0");
+        assert_eq!(a.vram_mb, 8192);
+        assert!(
+            skipped >= 4,
+            "rejected card + orphan fields not counted: {skipped}"
+        );
+    }
+
+    #[test]
+    fn proof16_duplicate_adapter_field_first_wins() {
+        let text = "Display Devices\nCard name: GPU A\nVendor: VendorA\nVendor: EvilCorp\n";
+        let (report, skipped) = GraphicsDiagReport::from_text(text).unwrap();
+        assert_eq!(
+            report.adapters[0].vendor, "VendorA",
+            "duplicate field last-won"
+        );
+        assert_eq!(skipped, 1);
+    }
+}

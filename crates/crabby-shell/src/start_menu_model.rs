@@ -1123,3 +1123,24 @@ mod proof7c_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_group_padded_id_canonical_single_place() {
+        let mut pins = StartPins::new();
+        pins.pin("files", "Files").unwrap();
+        pins.pin("mail", "Mail").unwrap();
+        pins.group(" files", "mail").unwrap();
+        let grid = pins.grid();
+        assert_eq!(grid.len(), 1, "padded id left a top-level cell: {grid:?}");
+        match &grid[0] {
+            GridCell::Folder(f) => {
+                assert_eq!(f.app_ids, vec!["mail".to_string(), "files".to_string()])
+            }
+            other => panic!("expected folder cell, got {other:?}"),
+        }
+    }
+}

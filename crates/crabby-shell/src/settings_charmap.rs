@@ -676,3 +676,16 @@ mod proof14_tests {
         assert!(s.pick('\u{202e}').is_err() && s.toggle_favorite('\u{0}').is_err());
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_charmap_spoof_codepoints_refused() {
+        for text in ["U+061C", "U+206A", "U+206F", "U+E0001", "U+FFF9", "U+115F"] {
+            assert_eq!(parse_codepoint(text), None, "{text} accepted");
+        }
+        assert_eq!(parse_codepoint("U+2192"), Some('\u{2192}'));
+    }
+}

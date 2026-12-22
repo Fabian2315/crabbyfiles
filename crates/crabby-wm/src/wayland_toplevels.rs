@@ -3639,3 +3639,24 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_cli_spec_canonical_action_and_index_only() {
+        for spec in [
+            "CLOSE:001",
+            "close:001",
+            "focus:0",
+            "restore:0",
+            "fullscreen:0:output:01",
+        ] {
+            assert!(parse_cli_spec(spec).is_err(), "{spec:?} accepted");
+        }
+        assert!(parse_cli_spec("close:1").is_ok());
+        assert!(parse_cli_spec("fullscreen:0:output:1").is_ok());
+        assert!(parse_cli_spec("activate:0").is_ok());
+    }
+}

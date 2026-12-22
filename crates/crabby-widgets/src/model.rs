@@ -1176,3 +1176,14 @@ mod proof7_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_sanitise_title_strips_invisible_spoof_chars() {
+        assert_eq!(sanitise_title("Re\u{115f}al"), "Real");
+        assert_eq!(sanitise_title("A\u{17b4}B\u{fff9}C\u{e0100}D"), "ABCD");
+    }
+}

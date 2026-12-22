@@ -1120,3 +1120,62 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof16_ics_ended_or_invalid_dtend_not_upcoming() {
+        // Started 30 min ago (inside the in-progress grace)
+        // but already ended: not upcoming.
+        let ended = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Done\n\
+            DTSTART:20261215T220000Z\nDTEND:20261215T221500Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ended, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "ended event upcoming: {out:?}");
+        // End before start is incoherent evidence: drop.
+        let invalid = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Bad\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T110000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(invalid, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.is_empty(),
+            "end-before-start upcoming: {out:?}"
+        );
+        // Duplicate DTEND is conflicting evidence: drop.
+        let dup = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Dup\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T130000Z\nDTEND:20261220T140000Z\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "duplicate DTEND upcoming: {out:?}");
+        // A still-running event stays upcoming.
+        let running = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Live\n\
+            DTSTART:20261215T220000Z\nDTEND:20261215T233000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(running, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "running event lost: {out:?}");
+    }
+
+    #[test]
+    fn proof16_notes_store_next_id_and_coherence_validated() {
+        let base = "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t100\t100\t\tTitle\n";
+        for extra in ["next-id\t1\n", "next-id\t0\n"] {
+            assert!(
+                parse_notes_store(&format!("{base}{extra}")).is_err(),
+                "{extra:?} reissues a live id but loaded clean"
+            );
+        }
+        assert!(parse_notes_store(&format!("{base}next-id\t2\n")).is_ok());
+        // Notebook 0, created after updated, bad tag escape.
+        for note in [
+            "note\t2\t0\t0\t0\t0\t100\t100\t\tT\n",
+            "note\t2\t-\t0\t0\t0\t200\t100\t\tT\n",
+            "note\t2\t-\t0\t0\t0\t100\t100\tbad\\qtag\tT\n",
+        ] {
+            assert!(
+                parse_notes_store(&format!("{base}{note}")).is_err(),
+                "{note:?} loaded clean"
+            );
+        }
+    }
+}

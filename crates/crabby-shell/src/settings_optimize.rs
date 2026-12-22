@@ -911,3 +911,21 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_optimize_duplicate_scalars_first_wins() {
+        let (s, skipped) = OptimizeSettings::from_text_counted(
+            "optimize.enabled=true\noptimize.enabled=false\n\
+             optimize.defrag_min_fragmentation_pct=5\n\
+             optimize.defrag_min_fragmentation_pct=100\n",
+        )
+        .unwrap();
+        assert!(s.schedule.enabled, "duplicate enabled last-won");
+        assert_eq!(s.schedule.defrag_min_fragmentation_pct, 5);
+        assert_eq!(skipped, 2, "duplicates not counted");
+    }
+}

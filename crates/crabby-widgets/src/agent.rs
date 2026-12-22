@@ -826,3 +826,71 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn control_api() -> AgentApi {
+        AgentApi::new(
+            Board::starter(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn proof16_configure_irrelevant_or_empty_patch_refused_not_applied() {
+        let mut api = control_api();
+        // Widget 1 is a Clock: location/todos cannot apply to
+        // it, so reporting "configured: location, todos" is
+        // false success.
+        let patch = ConfigPatch {
+            location: Some("Paris".into()),
+            todos: Some(vec![TodoItem {
+                text: "x".into(),
+                done: false,
+            }]),
+            ..ConfigPatch::default()
+        };
+        assert!(
+            api.configure_widget(1, patch, true, NOW).is_err(),
+            "kind-irrelevant patch reported applied"
+        );
+        assert!(!api.audit().last().unwrap().ok, "refusal audited as ok");
+        assert!(
+            api.configure_widget(1, ConfigPatch::default(), true, NOW)
+                .is_err(),
+            "empty patch reported applied"
+        );
+        // Oversized title: refused, not truncated-and-applied.
+        assert!(api
+            .configure_widget(
+                1,
+                ConfigPatch {
+                    title: Some("x".repeat(500)),
+                    ..ConfigPatch::default()
+                },
+                true,
+                NOW
+            )
+            .is_err());
+        // A relevant patch still applies.
+        assert!(api
+            .configure_widget(
+                1,
+                ConfigPatch {
+                    title: Some("Desk".into()),
+                    ..ConfigPatch::default()
+                },
+                true,
+                NOW
+            )
+            .is_ok());
+    }
+}

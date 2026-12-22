@@ -2020,3 +2020,29 @@ mod proof14_tests {
         assert!(parse_forecast(payload, "X", i64::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_humidity_fraction_unit_refused_not_read_as_percent() {
+        let fraction: &[u8] = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"fraction"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"relative_humidity_2m":0.85}}"#;
+        assert!(
+            parse_forecast(fraction, "X", 1000).is_err(),
+            "0.85 fraction read as 1 percent"
+        );
+        let percent: &[u8] = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"relative_humidity_2m":85}}"#;
+        let r = parse_forecast(percent, "X", 1000).expect("percent humidity");
+        assert_eq!(r.humidity_percent, Some(85));
+    }
+
+    #[test]
+    fn proof16_sanitize_weather_text_strips_invisible_spoof_chars() {
+        assert_eq!(
+            sanitize_weather_text("Par\u{200b}is\u{e0041}\u{115f}", 80),
+            "Paris",
+            "invisible payload survived into place label"
+        );
+    }
+}

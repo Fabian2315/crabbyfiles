@@ -1043,3 +1043,34 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_display_recall_comma_monitor_id_round_trips() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1,HDMI-1"],
+                None,
+                vec![MonitorOverride {
+                    monitor_id: "DP-1,HDMI-1".into(),
+                    scale_pct: Some(125),
+                    brightness_pct: None,
+                    night_light: None,
+                    primary: true,
+                }],
+            )
+            .unwrap();
+        let back = DisplayRecallStore::deserialize(&store.serialize());
+        assert_eq!(back.sets().len(), 1);
+        assert_eq!(
+            back.sets()[0].monitors,
+            vec!["DP-1,HDMI-1".to_string()],
+            "comma id split into two monitors"
+        );
+        assert_eq!(back.sets()[0].overrides.len(), 1, "override dropped");
+    }
+}
