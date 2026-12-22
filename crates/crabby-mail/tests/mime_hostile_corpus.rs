@@ -466,3 +466,55 @@ fn eml_export_hostile_fields_round_trip() {
     // The spoofed second Message-ID never materializes.
     assert_ne!(parsed.message_id.as_deref(), Some("spoof@example.com"));
 }
+
+#[test]
+fn quoted_local_and_domain_literal_addresses_survive_lists() {
+    // Quoted local parts carry list/group syntax as data; a
+    // domain literal carries ':' as data. Neither may split
+    // or swallow neighbouring addresses.
+    assert_eq!(
+        emails(r#""a,b"@example.com, maya@[127.0.0.1], sam@[IPv6:2001:db8::1]"#),
+        vec![
+            r#""a,b"@example.com"#,
+            "maya@[127.0.0.1]",
+            "sam@[IPv6:2001:db8::1]"
+        ]
+    );
+    assert_eq!(
+        emails(r#"Team: "a;b"@example.com, maya@[IPv6:::1];, sam@example.com"#),
+        vec![r#""a;b"@example.com"#, "maya@[IPv6:::1]", "sam@example.com"]
+    );
+    // Angle form with brackets inside quoted strings on both
+    // sides of the angle address.
+    let parsed = Address::parse(r#""a<b" <"c>d"@example.com>"#).unwrap();
+    assert_eq!(parsed.name.as_deref(), Some("a<b"));
+    assert_eq!(parsed.email, r#""c>d"@example.com"#);
+    // Bare quoted local part containing '>' is not trailing junk.
+    assert_eq!(
+        Address::parse(r#""c>d"@example.com"#).unwrap().email,
+        r#""c>d"@example.com"#
+    );
+    // Hostile lookalikes stay refused in lists too.
+    assert_eq!(
+        emails("maya@[999.1.1.1], maya@[::1], \"\"@example.com, sam@example.com"),
+        vec!["sam@example.com"]
+    );
+}
+
+#[test]
+fn address_full_round_trips_quoted_mailbox_and_special_name() {
+    // full() must not whitespace-strip a quoted local part
+    // into a different mailbox, and a display name with a
+    // comma must render quoted so it reparses as one address.
+    let addr = Address::new(Some("Doe, John"), r#""a b"@example.com"#);
+    assert_eq!(addr.full(), r#""Doe, John" <"a b"@example.com>"#);
+    let back = Address::parse(&addr.full()).unwrap();
+    assert_eq!(back.name.as_deref(), Some("Doe, John"));
+    assert_eq!(back.email, r#""a b"@example.com"#);
+    // Canonicalisation through full(): quoted dot-atom and an
+    // upper-case domain fold to the plain form.
+    let addr = Address::new(None, r#""maya"@EXAMPLE.com"#);
+    assert_eq!(addr.full(), "maya@example.com");
+    let addr = Address::new(None, "maya@[IPv6:2001:0DB8::1]");
+    assert_eq!(addr.full(), "maya@[IPv6:2001:db8::1]");
+}

@@ -1932,6 +1932,17 @@ fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
         return Some(email.to_string());
     }
     let (local, domain) = email.rsplit_once('@')?;
+    // A mailbox the shared parser accepts (quoted local part,
+    // domain literal) always has address parts; the split at
+    // the last '@' is exact because neither a named domain
+    // nor a literal may contain '@'.
+    if crate::mailbox::is_valid_mailbox(email) {
+        return Some(match part {
+            AddressPart::LocalPart => local.to_string(),
+            AddressPart::Domain => domain.to_string(),
+            AddressPart::All => unreachable!(),
+        });
+    }
     let domain_ok = !domain.is_empty()
         && domain.len() <= 253
         && !domain.starts_with(['.', '-'])

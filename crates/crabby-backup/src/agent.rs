@@ -2668,14 +2668,14 @@ impl AgentApi {
             ),
             mk(
                 "transfer_window_assess",
-                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); assessment only, daemon does not enforce yet",
+                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); the stated-zone daemon tick enforces the gate and runs are paced",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
             ),
             mk(
                 "set_transfer_window",
-                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); assessment only, daemon does not enforce yet",
+                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); enforced by the stated-zone daemon tick gate and run pacing",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),

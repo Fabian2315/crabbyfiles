@@ -839,6 +839,10 @@ pub enum AgentResponse {
         /// True only when every entry verified and the
         /// manifest was non-empty.
         clean: bool,
+        /// Entries that verified OK under a weak algorithm
+        /// (SHA-1/MD5/CRC-32). `weak_ok == ok` means the clean
+        /// result proves only accidental-corruption detection.
+        weak_ok: usize,
         failures: Vec<String>,
     },
     /// Outcome of `DuplicatesFind` (read-only plan preview).
@@ -4052,7 +4056,10 @@ impl Agent {
                 manifest.display()
             ),
         })?;
-        let parse = crate::checksum::parse_manifest(&text);
+        let parse = crate::checksum::parse_manifest_named(
+            &text,
+            manifest.file_name().and_then(|n| n.to_str()),
+        );
         if parse.entries.len() > self.policy.max_search_visited {
             return Err(AgentError::LimitExceeded {
                 reason: format!(
@@ -4106,6 +4113,7 @@ impl Agent {
             failed,
             parse_errors: parse.errors.len(),
             clean: failed == 0 && ok > 0 && !report.cancelled,
+            weak_ok: report.weak_ok_count(),
             failures,
         })
     }
@@ -7447,6 +7455,52 @@ mod tests {
         assert!(!f.root.join("SHA256SUMS").exists());
         agent.execute(AgentRequest::Redo).unwrap();
         assert!(f.root.join("SHA256SUMS").exists());
+    }
+
+    #[test]
+    fn checksum_verify_legacy_manifest_reports_weak_ok() {
+        let f = fixture("agent-checksum-legacy");
+        fs::write(f.root.join("a.txt"), b"abc").unwrap();
+        // MD5SUMS in the folder: folder verify finds it (no
+        // SHA256SUMS present) and reports the clean as weak.
+        fs::write(
+            f.root.join("MD5SUMS"),
+            "900150983cd24fb0d6963f7d28e17f72 *a.txt\n",
+        )
+        .unwrap();
+        let mut agent = rw_agent(&f);
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok,
+                failed,
+                clean,
+                weak_ok,
+                ..
+            } => assert_eq!((ok, failed, clean, weak_ok), (1, 0, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Bare-digest sidecar by manifest path.
+        fs::write(
+            f.root.join("a.txt.md5"),
+            "900150983cd24fb0d6963f7d28e17f72\n",
+        )
+        .unwrap();
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.join("a.txt.md5"),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok, clean, weak_ok, ..
+            } => assert_eq!((ok, clean, weak_ok), (1, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
     }
 
     #[test]

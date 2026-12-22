@@ -20,6 +20,21 @@ nothing here claims real-Windows/Mac proof.
 - Still open: window size/position and list scroll not
   persisted; reminders still do not fire while closed; no
   real-hardware proof.
+## Files/Checksum manifests (2026-12-22, chief lane 1)
+
+- Closed: checksum create/verify was SHA-256-only, so the
+  `MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`/`*.sfv`/sidecar manifests
+  real downloads ship failed to parse or were not recognized.
+  Core `checksum` now carries per-entry `ChecksumAlg`
+  (SHA-256/512/384 + legacy SHA-1/MD5/CRC-32), parses GNU by
+  digest length, BSD tags, SFV, mixed manifests, and
+  bare-digest sidecars by file name; lookup is strongest-first;
+  weak cleans are labelled weak in Explorer status (7 locales)
+  and counted in the agent `weak_ok` field. VM tests only.
+- Still open: no SHA-224/BLAKE2 manifest support; create UI
+  still offers SHA-256 only (core can build the others);
+  no verification against a real-download manifest corpus
+  (Debian/Ubuntu release files) yet.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 
@@ -501,7 +516,7 @@ whole wired surfaces and were NOT rebuilt:
 | Sheets array formulas manager | Partial base (import.rs array-formula handling, spill.rs); no manager — remains unaudited depth, not built |
 | Writer TOC manager | Wired in part (contents/live-contents actions, export TOC); no recorded TOC manager — remains unaudited depth, not built |
 | Slides handout master | Wired (handouts.rs Leap-41 layout/page plan) |
-| Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
+| Backup bandwidth schedule execution | Enforced 2026-12-22 (transfer_enforce.rs: stated-zone tick hours/pause gate + run pacing; OS metered/battery probe still owed, unknown fails closed/slow) |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
 | Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |

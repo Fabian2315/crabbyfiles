@@ -739,6 +739,7 @@ fn response_json(r: &AgentResponse) -> Json {
             failed,
             parse_errors,
             clean,
+            weak_ok,
             failures,
         } => Json::obj(vec![
             ("root", Json::s(root.to_string_lossy())),
@@ -747,6 +748,7 @@ fn response_json(r: &AgentResponse) -> Json {
             ("failed", Json::Num(*failed as f64)),
             ("parse_errors", Json::Num(*parse_errors as f64)),
             ("clean", Json::Bool(*clean)),
+            ("weak_ok", Json::Num(*weak_ok as f64)),
             (
                 "failures",
                 Json::Arr(failures.iter().map(Json::s).collect()),
@@ -2896,7 +2898,18 @@ impl SemanticApp for CalculatorApp {
                 let s = self
                     .api
                     .stats(arg_str(args, "dataset")?, now)
-                    .map_err(classify)?;
+                    .map_err(|e| {
+                        // The calculator facade refuses non-finite
+                        // summaries itself (naming the fields); that
+                        // is a property of the caller's dataset, so
+                        // it is invalid_input on the bus, not a
+                        // generic failure.
+                        if e.contains("statistics overflow") {
+                            BusError::InvalidInput { reason: e }
+                        } else {
+                            classify(e)
+                        }
+                    })?;
                 // JSON has no infinity/NaN: a non-finite field
                 // would serialize as a silent null, indistinct
                 // from a legitimately absent sample statistic.
@@ -7057,6 +7070,7 @@ mod catalog_pin_tests {
         );
         for verb in [
             "search.explain",
+            "search.explain_query",
             "search.facets",
             "search.query_grouped",
             "browser.list_reading_list",
@@ -7849,7 +7863,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1292; // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292
+    const CATALOG_PIN: usize = 1293; // +1 search.explain_query (2026-12-22 lane 5: explain+query_recovery behind the search facade, sensitive like facets) // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292 at that landing
 }
 
 #[cfg(test)]

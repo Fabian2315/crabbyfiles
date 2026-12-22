@@ -119,9 +119,8 @@ comments, CFWS, digest defaults, transport padding, QP
 generation, injection refusal). Still owed/honest: real-server
 IMAP/SMTP interop and other clients importing our .eml/mbox;
 multi-byte charset tables (Shift_JIS/GB18030/EUC-JP) fall back
-to lossy UTF-8; quoted-string local parts (`"a b"@x`) and
-domain literals (`a@[127.0.0.1]`) are refused as invalid;
-duplicate singleton headers read first-wins rather than being
+to lossy UTF-8; duplicate singleton headers read first-wins
+rather than being
 rejected; a multipart with no/invalid boundary is preserved as
 raw body text, not reconstructed.
 
@@ -141,3 +140,16 @@ re-enters the window; a move that landed on the server but
 whose local label rewrite was lost (crash between MOVE and
 persist) can still duplicate on the next destination sync;
 real-server proof for all of the above is still owed.
+
+Mailbox notes (2026-12-22): quoted-string local parts and
+domain literals (IPv4, tagged IPv6, general `[tag:content]`)
+parse and canonicalise in `src/mailbox.rs`, wired through
+address lists, `Address::full()`, SMTP envelope validation,
+contacts, and Sieve address parts. Still owed/honest:
+real-server acceptance of quoted/literal envelope addresses;
+general-literal content restricted to list-safe characters
+(no parentheses/commas/semicolons/spaces); empty quoted local
+parts and untagged `[::1]` refused by design; ASCII only in
+this parser (SMTPUTF8 envelope path separate in
+`src/protocol.rs`); account autodiscovery refuses literal
+domains rather than looking them up.

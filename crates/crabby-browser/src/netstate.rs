@@ -28,17 +28,27 @@
 //!   stale body; the next request gets the refreshed entry),
 //!   rather than on a background thread. `must-revalidate`
 //!   and response `no-cache` forbid serving stale at all.
-//! * SameSite is host/site based, not schemeful: an http
-//!   top-level and https subresource on one registrable domain
-//!   still count as same-site, and the Lax POST grace window
-//!   (cross-site top-level POST within minutes of setting) is
-//!   not modeled.
+//! * SameSite is schemeful (2026-12-22): the site is
+//!   (scheme, registrable domain), so an http top-level and an
+//!   https subresource on one registrable domain are cross-site
+//!   (Strict withheld, third-party block applies), as are an
+//!   https page and an http subresource. A caller that does not
+//!   supply the top-level scheme falls back to the host-only
+//!   comparison (the engine always supplies it). The
+//!   Lax-Allow-Unsafe grace window is modeled: a Lax-by-default
+//!   cookie (no explicit `SameSite` attribute) set within
+//!   [`LAX_ALLOW_UNSAFE_SECS`] is sent on a cross-site top-level
+//!   unsafe-method navigation (the form-POST login flow);
+//!   explicit `SameSite=Lax` never gets the grace. A top-level
+//!   navigation target is first-party for the third-party
+//!   block (its cookies are sent/stored per SameSite against
+//!   the initiator), matching real browsers.
 //! * Cache/cookie persistence is opt-in via a directory the shell
 //!   supplies ([`NetState::open`]); the default process state is
 //!   in-memory only, so nothing is written to disk silently.
 //! * CHIPS partitioned cookies are real: `Partitioned` requires
 //!   `Secure` from a trustworthy origin, the cookie is keyed by
-//!   the top-level site, is stored/sent in third-party contexts
+//!   the schemeful top-level site, is stored/sent in third-party contexts
 //!   despite the third-party block (that is the point of CHIPS),
 //!   and is only ever sent back under the same top-level site.
 //!   Cookie prefixes beyond `__Secure-`/`__Host-` enforcement
@@ -246,7 +256,21 @@ pub struct Cookie {
     pub expires_at: Option<i64>,
     /// Insertion order, for RFC 6265 send-ordering.
     pub seq: u64,
+    /// Unix seconds when this cookie was last set/refreshed by
+    /// its origin. Drives the Lax-Allow-Unsafe grace window.
+    /// `0` = unknown (restored from a pre-v3 profile file),
+    /// which never earns the grace.
+    pub set_at: i64,
+    /// Whether the origin sent an explicit `SameSite`
+    /// attribute. Lax-by-default cookies (`false`) are the
+    /// only ones eligible for the Lax-Allow-Unsafe grace.
+    pub same_site_explicit: bool,
 }
+
+/// Lax-Allow-Unsafe grace window (Chrome: two minutes). A
+/// Lax-by-default cookie younger than this is still sent on a
+/// cross-site top-level unsafe-method navigation.
+pub const LAX_ALLOW_UNSAFE_SECS: i64 = 120;
 
 pub const MAX_COOKIES: usize = 3000;
 pub const MAX_COOKIES_PER_DOMAIN: usize = 180;
@@ -257,12 +281,24 @@ pub const MAX_COOKIE_LIFETIME_SECS: i64 = 400 * 86400;
 /// Context a cookie decision is made in.
 #[derive(Clone, Debug)]
 pub struct CookieContext {
-    /// Host of the top-level document, when known. `None` means
-    /// the request itself is the top level (navigation).
+    /// Host of the top-level document, when known. For a
+    /// top-level navigation this is the *initiator* document's
+    /// host (link click / form submitter), so SameSite compares
+    /// against it; `None` means no initiator is known (typed
+    /// navigation, the request itself is the top level).
     pub top_level_host: Option<String>,
+    /// Scheme of that top-level/initiator document, for
+    /// schemeful same-site. `None` = unknown; the comparison
+    /// then falls back to registrable-domain only.
+    pub top_level_scheme: Option<String>,
     pub top_level_navigation: bool,
-    pub method_is_get: bool,
+    /// Safe method (GET/HEAD/OPTIONS/TRACE). Lax cookies ride
+    /// cross-site top-level navigations only on safe methods;
+    /// unsafe methods need the Lax-Allow-Unsafe grace.
+    pub method_is_safe: bool,
     /// Privacy setting: refuse third-party cookies entirely.
+    /// A top-level navigation target is first-party and is
+    /// never refused by this block (SameSite still applies).
     pub block_third_party: bool,
 }
 
@@ -270,8 +306,9 @@ impl Default for CookieContext {
     fn default() -> Self {
         CookieContext {
             top_level_host: None,
+            top_level_scheme: None,
             top_level_navigation: true,
-            method_is_get: true,
+            method_is_safe: true,
             block_third_party: true,
         }
     }
@@ -282,6 +319,14 @@ impl Default for CookieContext {
 /// single labels are their own site.
 pub fn site_of(host: &str) -> String {
     site_of_host(host)
+}
+
+/// Schemeful site: `(scheme, registrable domain)` serialized
+/// as `scheme://domain`. This is the SameSite comparison unit
+/// and the CHIPS partition key: `http://example.com` and
+/// `https://example.com` are different sites.
+pub fn schemeful_site(scheme: &str, host: &str) -> String {
+    format!("{}://{}", scheme.to_ascii_lowercase(), site_of(host))
 }
 
 fn is_ipv4(host: &str) -> bool {
@@ -364,7 +409,20 @@ fn cookie_applies(
     }
     match c.same_site {
         SameSite::Strict => same_site_request,
-        SameSite::Lax => same_site_request || (ctx.top_level_navigation && ctx.method_is_get),
+        SameSite::Lax => {
+            same_site_request
+                || (ctx.top_level_navigation && ctx.method_is_safe)
+                // Lax-Allow-Unsafe: only Lax-by-default cookies,
+                // only freshly set, only top-level navigation.
+                // A future set_at (crafted profile / clock skew)
+                // earns nothing.
+                || (ctx.top_level_navigation
+                    && !ctx.method_is_safe
+                    && !c.same_site_explicit
+                    && c.set_at > 0
+                    && now >= c.set_at
+                    && now - c.set_at <= LAX_ALLOW_UNSAFE_SECS)
+        }
         SameSite::None => true,
     }
 }
@@ -390,11 +448,30 @@ impl CookieJar {
             .retain(|c| c.expires_at.map(|e| e > now).unwrap_or(true));
     }
 
-    fn is_third_party(&self, request_host: &str, ctx: &CookieContext) -> bool {
+    /// Schemeful cross-site: different registrable domain, or
+    /// same domain under a different scheme than the top-level
+    /// document. Unknown top-level scheme falls back to the
+    /// domain-only comparison.
+    fn is_cross_site(&self, parsed: &ParsedUrl, ctx: &CookieContext) -> bool {
         match &ctx.top_level_host {
-            Some(top) => site_of(top) != site_of(request_host),
+            Some(top) => {
+                site_of(top) != site_of(&parsed.host)
+                    || ctx
+                        .top_level_scheme
+                        .as_deref()
+                        .is_some_and(|scheme| !scheme.eq_ignore_ascii_case(&parsed.scheme))
+            }
             None => false,
         }
+    }
+
+    /// Third-party for the privacy block: cross-site *and* not
+    /// a top-level navigation. The navigation target becomes
+    /// the new top level, so its cookies are first-party --
+    /// sent and stored under SameSite rules against the
+    /// initiator, never refused wholesale by the block.
+    fn is_third_party(&self, parsed: &ParsedUrl, ctx: &CookieContext) -> bool {
+        !ctx.top_level_navigation && self.is_cross_site(parsed, ctx)
     }
 
     /// Store one `Set-Cookie` header value received from `url`.
@@ -544,16 +621,23 @@ impl CookieJar {
         if partitioned && !secure {
             return false;
         }
-        if ctx.block_third_party && !partitioned && self.is_third_party(&parsed.host, ctx) {
+        if ctx.block_third_party && !partitioned && self.is_third_party(&parsed, ctx) {
             return false;
         }
+        // CHIPS partition key is the schemeful top-level site:
+        // the same embed under an http top level and an https
+        // top level on one domain gets separate partitions.
+        // Unknown top-level scheme (legacy caller) keys by the
+        // request's own scheme.
         let partition_key = if partitioned {
-            Some(site_of(
+            Some(schemeful_site(
+                ctx.top_level_scheme.as_deref().unwrap_or(&parsed.scheme),
                 ctx.top_level_host.as_deref().unwrap_or(&parsed.host),
             ))
         } else {
             None
         };
+        let same_site_explicit = same_site.is_some();
         let same_site = same_site.unwrap_or(SameSite::Lax);
         if same_site == SameSite::None && !secure {
             return false;
@@ -661,6 +745,8 @@ impl CookieJar {
             partition_key,
             expires_at,
             seq,
+            set_at: now,
+            same_site_explicit,
         });
         self.enforce_caps(now);
         true
@@ -716,10 +802,14 @@ impl CookieJar {
         now: i64,
         for_script: bool,
     ) -> Vec<&'a Cookie> {
-        let third_party = self.is_third_party(&parsed.host, ctx);
-        // The partition this request runs under: the top-level
-        // site, or the request's own site when it is top-level.
-        let partition = site_of(ctx.top_level_host.as_deref().unwrap_or(&parsed.host));
+        let third_party = self.is_third_party(parsed, ctx);
+        // The partition this request runs under: the schemeful
+        // top-level site, or the request's own when it is
+        // top-level / the initiator scheme is unknown.
+        let partition = schemeful_site(
+            ctx.top_level_scheme.as_deref().unwrap_or(&parsed.scheme),
+            ctx.top_level_host.as_deref().unwrap_or(&parsed.host),
+        );
         if ctx.block_third_party && third_party {
             // Only CHIPS cookies for this partition may pass.
             let mut out: Vec<&Cookie> = self
@@ -733,7 +823,7 @@ impl CookieJar {
             out.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.seq.cmp(&b.seq)));
             return out;
         }
-        let same_site_request = !self.is_third_party(&parsed.host, ctx);
+        let same_site_request = !self.is_cross_site(parsed, ctx);
         let mut out: Vec<&Cookie> = self
             .cookies
             .iter()
@@ -790,7 +880,7 @@ impl CookieJar {
     // -- persistence: tab-separated, percent-escaped fields. Only
     // persistent (non-session) cookies are written.
     pub fn serialize(&self, now: i64) -> String {
-        let mut out = String::from("# crabby-cookies v2\n");
+        let mut out = String::from("# crabby-cookies v3\n");
         for c in &self.cookies {
             let Some(exp) = c.expires_at else { continue };
             if exp <= now {
@@ -817,6 +907,16 @@ impl CookieJar {
                     .as_deref()
                     .map(esc)
                     .unwrap_or_else(|| "-".into()),
+                // v3: set time + explicit-SameSite flag, so the
+                // Lax-Allow-Unsafe grace survives a restart
+                // exactly as long as it should (and no longer).
+                // Older readers skip 12-field lines.
+                c.set_at.to_string(),
+                if c.same_site_explicit {
+                    "1".into()
+                } else {
+                    "0".into()
+                },
             ];
             out.push_str(&fields.join("\t"));
             out.push('\n');
@@ -831,7 +931,7 @@ impl CookieJar {
                 continue;
             }
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 9 && f.len() != 10 {
+            if !matches!(f.len(), 9 | 10 | 12) {
                 continue;
             }
             let (Some(name), Some(value), Some(domain), Some(path)) =
@@ -874,13 +974,24 @@ impl CookieJar {
                     "none" => SameSite::None,
                     _ => SameSite::Lax,
                 },
-                partition_key: if f.len() == 10 && f[9] != "-" {
+                partition_key: if f.len() >= 10 && f[9] != "-" {
                     unesc(f[9])
                 } else {
                     None
                 },
                 expires_at: Some(exp),
                 seq: jar.next_seq,
+                // Pre-v3 lines recorded neither field: unknown
+                // set time + treated as explicit, so a restored
+                // cookie never earns the Lax grace on faith. A
+                // v3 set_at in the future is kept as-is; the
+                // grace check itself refuses future timestamps.
+                set_at: if f.len() == 12 {
+                    f[10].parse::<i64>().unwrap_or(0)
+                } else {
+                    0
+                },
+                same_site_explicit: f.len() != 12 || f[11] == "1",
             });
         }
         jar.enforce_caps(now);
@@ -2200,13 +2311,15 @@ impl NetState {
     pub fn context(
         &self,
         top_level_host: Option<String>,
+        top_level_scheme: Option<String>,
         top_level_navigation: bool,
-        method_is_get: bool,
+        method_is_safe: bool,
     ) -> CookieContext {
         CookieContext {
             top_level_host,
+            top_level_scheme,
             top_level_navigation,
-            method_is_get,
+            method_is_safe,
             block_third_party: self.block_third_party_cookies,
         }
     }
@@ -2224,8 +2337,19 @@ mod tests {
     fn ctx_sub(top: &str) -> CookieContext {
         CookieContext {
             top_level_host: Some(top.into()),
+            top_level_scheme: Some("https".into()),
             top_level_navigation: false,
-            method_is_get: true,
+            method_is_safe: true,
+            block_third_party: true,
+        }
+    }
+    /// Cross-site top-level navigation from an https initiator.
+    fn ctx_nav_from(top: &str, method_is_safe: bool) -> CookieContext {
+        CookieContext {
+            top_level_host: Some(top.into()),
+            top_level_scheme: Some("https".into()),
+            top_level_navigation: true,
+            method_is_safe,
             block_third_party: true,
         }
     }
@@ -2595,6 +2719,318 @@ mod tests {
             .cookie_header("https://tracker.example.net/pixel", &same, NOW)
             .unwrap();
         assert!(header.contains("strict_c=1"), "{header}");
+    }
+
+    #[test]
+    fn schemeful_same_site_strict_and_third_party() {
+        let mut jar = CookieJar::new();
+        for (name, attr) in [
+            ("strict_c", "SameSite=Strict"),
+            ("lax_c", "SameSite=Lax"),
+            ("none_c", "SameSite=None; Secure"),
+        ] {
+            assert!(jar.store_from_header(
+                "https://app.example.com/",
+                &format!("{name}=1; Path=/; {attr}"),
+                &ctx_nav(),
+                NOW
+            ));
+        }
+        // Same registrable domain, same scheme: same-site.
+        let same = ctx_sub("www.example.com");
+        let header = jar
+            .cookie_header("https://app.example.com/x", &same, NOW)
+            .unwrap();
+        assert!(header.contains("strict_c=1"), "{header}");
+        // Same domain, http top level embedding https: schemeful
+        // cross-site, so the third-party block refuses all of it.
+        let mut downgraded_top = ctx_sub("www.example.com");
+        downgraded_top.top_level_scheme = Some("http".into());
+        assert!(jar
+            .cookie_header("https://app.example.com/x", &downgraded_top, NOW)
+            .is_none());
+        // With the block off, only SameSite=None rides along.
+        downgraded_top.block_third_party = false;
+        let header = jar
+            .cookie_header("https://app.example.com/x", &downgraded_top, NOW)
+            .unwrap();
+        assert!(header.contains("none_c=1"), "{header}");
+        assert!(!header.contains("strict_c"), "{header}");
+        assert!(!header.contains("lax_c"), "{header}");
+        // https top level, http subresource on the same domain:
+        // also schemeful cross-site (Strict withheld even though
+        // the cookie itself is not Secure-scoped).
+        let mut open = ctx_sub("www.example.com");
+        open.block_third_party = false;
+        let header = jar
+            .cookie_header("http://app.example.com/x", &open, NOW)
+            .unwrap_or_default();
+        assert!(!header.contains("strict_c"), "{header}");
+        assert!(!header.contains("lax_c"), "{header}");
+        // Unknown top-level scheme (legacy caller) falls back to
+        // the domain-only comparison, documented in module docs.
+        let mut legacy = ctx_sub("www.example.com");
+        legacy.top_level_scheme = None;
+        let header = jar
+            .cookie_header("https://app.example.com/x", &legacy, NOW)
+            .unwrap();
+        assert!(header.contains("strict_c=1"), "{header}");
+        // http initiator navigating to https on the same domain
+        // is a cross-site navigation: Lax rides the GET, Strict
+        // does not, and the third-party block does not refuse
+        // the navigation outright.
+        let mut nav = ctx_nav_from("www.example.com", true);
+        nav.top_level_scheme = Some("http".into());
+        let header = jar
+            .cookie_header("https://app.example.com/", &nav, NOW)
+            .unwrap();
+        assert!(header.contains("lax_c=1"), "{header}");
+        assert!(!header.contains("strict_c"), "{header}");
+    }
+
+    #[test]
+    fn lax_allow_unsafe_grace_window() {
+        let mut jar = CookieJar::new();
+        for (name, attr) in [
+            ("default_c", ""),
+            ("explicit_c", "SameSite=Lax"),
+            ("strict_c", "SameSite=Strict"),
+            ("none_c", "SameSite=None; Secure"),
+        ] {
+            assert!(jar.store_from_header(
+                "https://idp.example.net/",
+                &format!("{name}=1; Path=/; {attr}"),
+                &ctx_nav(),
+                NOW
+            ));
+        }
+        // Cross-site top-level POST one minute after setting:
+        // the Lax-by-default cookie rides (login flow), the
+        // explicit-Lax and Strict cookies do not.
+        let post = ctx_nav_from("news.example.com", false);
+        let header = jar
+            .cookie_header("https://idp.example.net/callback", &post, NOW + 60)
+            .unwrap();
+        assert!(header.contains("default_c=1"), "{header}");
+        assert!(header.contains("none_c=1"), "{header}");
+        assert!(!header.contains("explicit_c"), "{header}");
+        assert!(!header.contains("strict_c"), "{header}");
+        // Boundary: exactly at the window edge still rides, one
+        // second past it does not.
+        let header = jar
+            .cookie_header(
+                "https://idp.example.net/callback",
+                &post,
+                NOW + LAX_ALLOW_UNSAFE_SECS,
+            )
+            .unwrap_or_default();
+        assert!(header.contains("default_c=1"), "{header}");
+        let header = jar
+            .cookie_header(
+                "https://idp.example.net/callback",
+                &post,
+                NOW + LAX_ALLOW_UNSAFE_SECS + 1,
+            )
+            .unwrap_or_default();
+        assert!(!header.contains("default_c"), "{header}");
+        // The grace never applies to subresource POSTs.
+        let mut sub_post = ctx_sub("news.example.com");
+        sub_post.method_is_safe = false;
+        sub_post.block_third_party = false;
+        let header = jar
+            .cookie_header("https://idp.example.net/xhr", &sub_post, NOW + 60)
+            .unwrap_or_default();
+        assert!(!header.contains("default_c"), "{header}");
+        // Safe-method navigation keeps ordinary Lax behaviour
+        // long after the grace window.
+        let get = ctx_nav_from("news.example.com", true);
+        let header = jar
+            .cookie_header("https://idp.example.net/", &get, NOW + 100_000)
+            .unwrap();
+        assert!(header.contains("default_c=1"), "{header}");
+        assert!(header.contains("explicit_c=1"), "{header}");
+        // Same-site POST navigation always sends Lax.
+        let same_post = ctx_nav_from("www.example.net", false);
+        let header = jar
+            .cookie_header(
+                "https://idp.example.net/callback",
+                &same_post,
+                NOW + 100_000,
+            )
+            .unwrap();
+        assert!(header.contains("explicit_c=1"), "{header}");
+        // Refreshing the cookie restarts its grace window.
+        assert!(jar.store_from_header(
+            "https://idp.example.net/",
+            "default_c=2; Path=/",
+            &ctx_nav(),
+            NOW + 100_000
+        ));
+        let header = jar
+            .cookie_header("https://idp.example.net/callback", &post, NOW + 100_060)
+            .unwrap();
+        assert!(header.contains("default_c=2"), "{header}");
+    }
+
+    #[test]
+    fn top_level_navigation_is_first_party_under_third_party_block() {
+        // Regression: with blocking on (the default), a
+        // cross-site top-level navigation used to be treated as
+        // third-party, so Lax cookies never rode the navigation
+        // and the navigation response could not set cookies.
+        let mut jar = CookieJar::new();
+        assert!(jar.store_from_header(
+            "https://shop.example.net/",
+            "lax_c=1; Path=/; SameSite=Lax",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(jar.store_from_header(
+            "https://shop.example.net/",
+            "strict_c=1; Path=/; SameSite=Strict",
+            &ctx_nav(),
+            NOW
+        ));
+        let get = ctx_nav_from("news.example.com", true);
+        assert!(get.block_third_party);
+        let header = jar
+            .cookie_header("https://shop.example.net/", &get, NOW)
+            .unwrap();
+        assert!(header.contains("lax_c=1"), "{header}");
+        assert!(!header.contains("strict_c"), "{header}");
+        // The navigation response may set cookies (first-party),
+        // including on a cross-site POST navigation.
+        assert!(jar.store_from_header(
+            "https://shop.example.net/landing",
+            "landed=1; Path=/",
+            &get,
+            NOW
+        ));
+        let post = ctx_nav_from("news.example.com", false);
+        assert!(jar.store_from_header(
+            "https://shop.example.net/callback",
+            "posted=1; Path=/",
+            &post,
+            NOW
+        ));
+        // A cross-site subresource is still third-party: no
+        // store, no send, under the same block.
+        let sub = ctx_sub("news.example.com");
+        assert!(!jar.store_from_header(
+            "https://shop.example.net/pixel",
+            "tp=1; Path=/",
+            &sub,
+            NOW
+        ));
+        assert!(jar
+            .cookie_header("https://shop.example.net/pixel", &sub, NOW)
+            .is_none());
+    }
+
+    #[test]
+    fn chips_partition_key_is_schemeful() {
+        let mut jar = CookieJar::new();
+        // Partitioned under an https top level.
+        assert!(jar.store_from_header(
+            "https://embed.example.net/",
+            "p=https-part; Path=/; Secure; Partitioned; SameSite=None; Max-Age=3600",
+            &ctx_sub("news.example.com"),
+            NOW
+        ));
+        // Same embed, same top-level domain, http top level:
+        // a different partition, so nothing is sent.
+        let mut http_top = ctx_sub("news.example.com");
+        http_top.top_level_scheme = Some("http".into());
+        assert!(jar
+            .cookie_header("https://embed.example.net/", &http_top, NOW)
+            .is_none());
+        // It can hold its own cookie under that partition.
+        assert!(jar.store_from_header(
+            "https://embed.example.net/",
+            "p=http-part; Path=/; Secure; Partitioned; SameSite=None; Max-Age=3600",
+            &http_top,
+            NOW
+        ));
+        assert_eq!(jar.len(), 2, "schemeful partitions are distinct");
+        assert_eq!(
+            jar.cookie_header(
+                "https://embed.example.net/",
+                &ctx_sub("news.example.com"),
+                NOW
+            )
+            .as_deref(),
+            Some("p=https-part")
+        );
+        assert_eq!(
+            jar.cookie_header("https://embed.example.net/", &http_top, NOW)
+                .as_deref(),
+            Some("p=http-part")
+        );
+    }
+
+    #[test]
+    fn cookie_persistence_v3_grace_and_legacy_lines() {
+        let mut jar = CookieJar::new();
+        assert!(jar.store_from_header(
+            "https://idp.example.net/",
+            "default_c=1; Path=/; Max-Age=100000",
+            &ctx_nav(),
+            NOW
+        ));
+        let text = jar.serialize(NOW);
+        assert!(text.starts_with("# crabby-cookies v3"), "{text}");
+        let restored = CookieJar::deserialize(&text, NOW);
+        let post = ctx_nav_from("news.example.com", false);
+        // Grace survives the restart inside its window only.
+        let header = restored
+            .cookie_header("https://idp.example.net/cb", &post, NOW + 60)
+            .unwrap_or_default();
+        assert!(header.contains("default_c=1"), "{header}");
+        let header = restored
+            .cookie_header(
+                "https://idp.example.net/cb",
+                &post,
+                NOW + LAX_ALLOW_UNSAFE_SECS + 1,
+            )
+            .unwrap_or_default();
+        assert!(!header.contains("default_c"), "{header}");
+        // Legacy v2 (10-field) and v1 (9-field) lines load, but
+        // with no recorded set time / explicitness they never
+        // earn the grace; ordinary Lax GET navigation works.
+        for line in [
+            format!(
+                "old_c\t1\tidp.example.net\t1\t/\t0\t0\tlax\t{}\t-",
+                NOW + 100_000
+            ),
+            format!(
+                "old_c\t1\tidp.example.net\t1\t/\t0\t0\tlax\t{}",
+                NOW + 100_000
+            ),
+        ] {
+            let legacy = CookieJar::deserialize(&line, NOW);
+            let header = legacy
+                .cookie_header("https://idp.example.net/cb", &post, NOW + 60)
+                .unwrap_or_default();
+            assert!(!header.contains("old_c"), "{header}");
+            let get = ctx_nav_from("news.example.com", true);
+            let header = legacy
+                .cookie_header("https://idp.example.net/", &get, NOW + 60)
+                .unwrap_or_default();
+            assert!(header.contains("old_c=1"), "{header}");
+        }
+        // Crafted v3 lines: a future set_at and a garbage set_at
+        // both earn no grace.
+        for set_at in [(NOW + 10_000).to_string(), "notanumber".to_string()] {
+            let line = format!(
+                "craft_c\t1\tidp.example.net\t1\t/\t0\t0\tlax\t{}\t-\t{set_at}\t0",
+                NOW + 100_000
+            );
+            let crafted = CookieJar::deserialize(&line, NOW);
+            let header = crafted
+                .cookie_header("https://idp.example.net/cb", &post, NOW + 60)
+                .unwrap_or_default();
+            assert!(!header.contains("craft_c"), "{header}");
+        }
     }
 
     #[test]

@@ -86,6 +86,164 @@ version (currently 0.2.0, pre-release; packaging prep on
   page + total counts, clamped never wrapping).
 - Honest limits: window size/position and list scroll are not
   persisted; VM tests only, no real-hardware proof.
+### Calculator: stats-overflow error names fields, bus code invalid_input (2026-12-22)
+- **Integrator verdict on a pre-existing main failure**
+  (AI-assisted, Roshan-directed): the calculator facade's
+  non-finite-summary guard (proof round 4) refused overflow
+  datasets before the bus adapter's own guard could run, with
+  a generic message that named no fields and classified as
+  `failed` instead of `invalid_input`, breaking
+  `stats_overflow_is_refused_not_null` on main. The facade
+  error now names the overflowed fields (`sum`,
+  `variance_population`, …) and the bus maps stats overflow
+  to `invalid_input`. Both guards stay (defense in depth);
+  VM tests only.
+
+### Files: multi-algorithm checksum manifests (2026-12-22)
+- **Checksum verify is no longer SHA-256-only.** Real downloads
+  still ship `MD5SUMS`, `SHA1SUMS`, `SHA512SUMS`, `*.sfv`, and
+  single-file sidecars (`ubuntu.iso.md5`); every one of those
+  previously failed to parse or was not even recognized as a
+  manifest. Core `checksum` now carries the algorithm per entry
+  (`ChecksumAlg`: SHA-256 default, SHA-512, SHA-384, legacy
+  SHA-1/MD5/CRC-32), parses GNU lines by digest length, BSD
+  tags (`MD5 (...) = ...`), SFV lines with `;` comments,
+  mixed-algorithm manifests (same path under two algorithms is
+  legitimate; a repeated pair is the duplicate), and -- via
+  `parse_manifest_named` -- bare-digest sidecars whose file
+  name names target + algorithm (length disagreement is
+  malformed, conventional stems name no target, traversal in
+  the stem is refused). Hostile lines are errors, never
+  reinterpreted under another format.
+- **Weak algorithms are labelled weak.** SHA-1/MD5/CRC-32 are
+  collision-broken; `VerifyReport::weak_ok_count` and the agent
+  response's new `weak_ok` field count them separately, and
+  the Explorer status line says a weak clean is a corruption
+  check only, not authenticity (7 locales). Manifest lookup
+  probes strongest-first, so `SHA256SUMS` wins over `MD5SUMS`
+  in the same folder. Create stays SHA-256 by default;
+  `ManifestOptions::algorithm` can build/format any supported
+  algorithm (SFV shape for CRC-32). Streaming MD5 added to
+  core `smb` (the existing one-shot now delegates), reusing
+  the audited foundation SHA-1/SHA-2 and own CRC-32; no new
+  dependencies. Honest limits: no SHA-224/BLAKE2 manifests,
+  SFV paths with trailing spaces cannot round-trip, VM tests
+  only (no real-download corpus proof yet).
+
+### Browser: schemeful SameSite, Lax-Allow-Unsafe grace, navigation first-party cookies (2026-12-22)
+- **Schemeful same-site end to end** (AI-assisted, Roshan-directed):
+  the cookie site is now (scheme, registrable domain). The engine
+  plumbs the initiator/client scheme through `RequestContext` into
+  the jar, so an http top level embedding https on one domain (and
+  vice versa) is cross-site: `SameSite=Strict` is withheld and the
+  third-party block applies. CHIPS partition keys are schemeful
+  top-level sites too. A caller with no top-level scheme falls back
+  to the domain-only comparison (the engine always supplies it).
+- **Lax-Allow-Unsafe grace**: a Lax-by-default cookie (no explicit
+  `SameSite` attribute) set or refreshed within 2 minutes is sent on
+  a cross-site top-level unsafe-method navigation, matching the
+  form-POST login flow in Chrome; explicit `SameSite=Lax` never gets
+  the grace, subresource POSTs never do, and a future/garbage set
+  time in a crafted profile earns nothing. Cookie persistence is v3
+  (set time + explicit-SameSite flag) with v1/v2 read compat;
+  pre-v3 cookies fail closed on the grace.
+- **Two navigation bugs fixed**: with third-party blocking on (the
+  default), a cross-site top-level navigation was treated as
+  third-party, so Lax navigation cookies were never sent and the
+  navigation response could not set cookies; the navigation target
+  is now first-party for the block while SameSite still compares
+  against the initiator. Form POSTs (shell and `forms::submit_form`)
+  now go through the new `fetch_request_from`, carrying the
+  submitting document as initiator -- previously a cross-site form
+  POST looked like a typed navigation and `SameSite=Strict` rode
+  along. Lax top-level navigation now keys on safe methods
+  (GET/HEAD/OPTIONS/TRACE), not GET alone.
+- **Honest limits**: no trustworthy-localhost scheme exception yet
+  (http vs https on localhost counts cross-site); pre-schemeful
+  CHIPS partitions stop matching until re-set; full upstream PSL
+  refresh and partitioned `document.cookie` in cross-site iframes
+  remain owed; VM tests only, no real-Windows proof (Browser TLS
+  retest still owed from the Dec 21 Windows P0).
+### Mail: quoted-string local parts and domain literals (2026-12-22)
+- **New `crates/crabby-mail/src/mailbox.rs`** (AI-assisted,
+  Roshan-directed): one RFC 5321/5322 addr-spec parser and
+  canonicaliser. Quoted-string local parts (`"a b"@example.com`,
+  `"a@b"@example.com`) and domain literals (`maya@[127.0.0.1]`,
+  `maya@[IPv6:2001:db8::1]`, general `[tag:content]`) were
+  refused as invalid (named in `crates/crabby-mail/GAPS.md`);
+  they now parse, canonicalise (quoted dot-atom unquotes,
+  domains/tags case-fold, IPv6 compresses), and compare by
+  identity key. Hostile shapes stay refused by name: empty
+  quoted local, tab/control anywhere, leading-zero or
+  out-of-range IPv4 octets, untagged `[::1]`, IPv6 zone ids,
+  list/comment syntax inside a general literal, single-label
+  or numeric-TLD named domains, over-64-octet local parts.
+- **Wired through**: `is_valid_email` delegates to the parser;
+  `Address::parse` treats angle brackets inside quoted strings
+  as data; `Address::full()` renders the canonical mailbox
+  (a quoted local part is no longer whitespace-stripped into
+  a different mailbox) and quotes display names carrying
+  specials; `parse_address_list` is domain-literal aware
+  (`:`/`;`/`,` inside `[...]` are data, not group syntax);
+  SMTP envelope validation and the contacts typo-guard accept
+  the new shapes (previous accepts unchanged, SMTPUTF8 path
+  untouched); Sieve `:localpart`/`:domain` now match
+  literal-domain addresses. Autodiscovery still refuses
+  literal domains (no DNS lookup of a literal).
+- **Honest limits**: ASCII addr-specs only here (SMTPUTF8
+  stays in `protocol`); general-literal content is restricted
+  to list-safe characters; no real-server or real-Windows
+  proof (Mail retest still owed). Offline unit + hostile
+  corpus tests only.
+### Backup: transfer-window enforcement (2026-12-22)
+- **The recorded bandwidth/window policy is now enforced,
+  not just assessed** (AI-assisted, Roshan-directed; chief
+  lane 4). New `transfer_enforce` module: the stated-zone
+  daemon tick gates due jobs on allowed hours and
+  metered/battery pause policies (`ZoneDecision::WindowPaused`,
+  deferred with the reason and next allowed hour named, no
+  failure backoff recorded), and `run_backup` paces newly
+  ingested chunk bytes through a token bucket at the recorded
+  throttle (one-second burst, debt carried, idle banks at
+  most the burst; deduped/reused bytes are not charged).
+- **Unknown environment fails closed or slow, never fast.**
+  Metered/battery state is caller-supplied (`EnvState`);
+  there is no host probe yet, so the zone tick passes
+  unknown/unknown: pause policies defer with that named,
+  the throttle policy paces at the metered rate. A corrupt
+  or job-id-mismatched `transfer-window.txt` defers the tick
+  and refuses a run before ingest instead of running
+  unpaced against recorded intent.
+- **Honest limits**: hours are local wall-clock, so the gate
+  lives in the stated-zone tick only (the UTC tick never
+  guesses a zone); a manual run is paced but not
+  hours-gated; pacing sleeps between files, so one huge
+  file ingests to completion before the next wait; OS
+  metered/battery detection and real-target timing proof
+  remain in TESTING_BACKLOG. VM tests only.
+### Search: explain + query-recovery wired into the agent facade (2026-12-22)
+- **New `search.explain_query` verb** (AI-assisted,
+  Roshan-directed; catalog 1292 -> 1293, pins/docs updated,
+  `check-release-facts.py` green). The `explain` and
+  `query_recovery` models were library-only with agent
+  wiring owed; `AgentApi::explain_query` now wires both
+  behind the facade's permission/quota/query-cap gates:
+  parse summary/scope/terms/phrases/exclusions/operators,
+  facet + group counts over visible results (capped counts
+  flagged, never presented as totals), operator diagnostics
+  always, and zero-result relaxations + typo suggestions
+  only when nothing visible matched.
+- **No leakage through the new surface.** Clipboard counts
+  as 0 without `can_read_clipboard` (an exact clipboard
+  match reads as zero results), and suggestion words are
+  drawn only from titles the caller may already see:
+  clipboard titles need `can_read_clipboard`, sensitive
+  titles need `can_read_sensitive`. Bus classification is
+  sensitive like `search.facets`, so `readonly` refuses it.
+- Honest limits: overlay diagnostics/relaxation chips are
+  still not rendered (no UI surface changed, no screenshot
+  claim); suggestions remain edit-distance over visible
+  titles, not synonyms. VM tests only.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual

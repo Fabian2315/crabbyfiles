@@ -209,7 +209,8 @@ pub use engine::{
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
-    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
+    fetch_from_with_policy, fetch_range, fetch_request, fetch_request_from, fetch_subresource,
+    fetch_subresource_from,
     fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
     hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
@@ -291,8 +292,8 @@ pub use mirror::{
     PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
 pub use netstate::{
-    CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext, CookieJar,
-    HttpCache, NetState, RequestCacheDirectives, SameSite,
+    schemeful_site, CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext,
+    CookieJar, HttpCache, NetState, RequestCacheDirectives, SameSite, LAX_ALLOW_UNSAFE_SECS,
 };
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{

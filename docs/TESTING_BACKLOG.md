@@ -30,6 +30,20 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
+- [ ] Real-corpus proof: verify against producer manifests from
+      real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
+      Ubuntu SHA256SUMS + .gpg-adjacent sidecars, an SFV from a
+      Windows tool, BSD `shasum -a 512` output from macOS) and
+      cross-check Crabby-written MD5/SHA1/SHA512/SFV manifests
+      with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
+      Offline chief0411 tests cover known vectors, mixed/BSD/
+      SFV/sidecar parsing, hostile lines, and weak accounting
+      on Linux only.
+- [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
+      and a selected `.sfv`/`.md5` sidecar verify from the
+      Explorer menu on real Windows/macOS.
+
 ## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
 - [ ] Real-host proof: Replace staging/undo/redo on Windows
       (case-insensitive volume name spellings, folder onto
@@ -3724,11 +3738,18 @@ app, the testing still owed before the app can be called done.
       for office.writer_tracked_changes_*; Excel/Word
       interop generally; real pointer/screen reader/
       high-DPI, native-speaker review of es/fr/de
-- [ ] Backup transfer windows: daemon enforcement of
-      throttle/allowed hours during real runs, OS
-      metered/battery detection, stated-zone daemon tick;
-      real backup targets/restores on Windows/macOS/
-      Linux; live-host bus grant/confirmation for
+- [x] Backup transfer windows: daemon enforcement landed
+      2026-12-22 (chief lane 4): stated-zone tick hours/pause
+      gate (deferred, no backoff), run pacing of newly
+      ingested bytes, unknown metered/battery fails
+      closed/slow, corrupt/mismatched policy fails closed;
+      VM unit/integration tests only
+- [ ] Backup transfer windows remainder: OS metered/battery
+      detection (host probe feeding EnvState; until then
+      pause policies defer in the zone tick), pacing
+      timing on real backup targets/restores on Windows/
+      macOS/Linux, mid-file pacing for one huge file;
+      live-host bus grant/confirmation for
       set_transfer_window; real pointer/screen reader/
       high-DPI, native review
 - [ ] Store sharing + bundles: production Store server/

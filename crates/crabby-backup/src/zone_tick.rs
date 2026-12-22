@@ -22,6 +22,8 @@ use crate::daemon::{
 };
 use crate::planning::{last_success_from_history, CatchUpPolicy, DueAssessment, DueState};
 use crate::service::{assess_job_local, local_schedule_label, TimeZone};
+use crate::transfer_enforce::{window_gate, EnvState};
+use crate::transfer_window::clock_label;
 use crate::{load_history, BackupJob};
 
 /// What one job would do in a stated-zone tick.
@@ -35,6 +37,14 @@ pub enum ZoneDecision {
     BackedOff { until_unix: u64, failures: u32 },
     /// Daemon state file malformed: fail this job closed.
     StateError { error: String },
+    /// Due, but the recorded transfer window gates it now
+    /// (outside allowed hours, a pause policy, or an
+    /// unreadable/mismatched policy file). Deferred, not
+    /// failed: no backoff is recorded.
+    WindowPaused {
+        reason: String,
+        next_allowed_minute: Option<u32>,
+    },
 }
 
 impl ZoneDecision {
@@ -44,6 +54,7 @@ impl ZoneDecision {
             ZoneDecision::Skip { .. } => "skip",
             ZoneDecision::BackedOff { .. } => "backed-off",
             ZoneDecision::StateError { .. } => "state-error",
+            ZoneDecision::WindowPaused { .. } => "window-paused",
         }
     }
 }
@@ -76,6 +87,16 @@ impl ZoneTickEntry {
                 zone.format_unix(*until_unix)
             ),
             ZoneDecision::StateError { error } => format!("FAILED: daemon state: {error}"),
+            ZoneDecision::WindowPaused {
+                reason,
+                next_allowed_minute,
+            } => match next_allowed_minute {
+                Some(m) => format!(
+                    "deferred by transfer window ({reason}); hours next allow {}",
+                    clock_label(*m)
+                ),
+                None => format!("deferred by transfer window ({reason})"),
+            },
         };
         format!(
             "{}: {} — {}; {}",
@@ -174,7 +195,31 @@ pub fn plan_zone_tick(
                                 failures: state.consecutive_failures,
                             }
                         }
-                        _ => ZoneDecision::Run,
+                        _ => {
+                            // Transfer-window gate (local
+                            // wall-clock minute in the stated
+                            // zone; metered/battery unknown
+                            // until a host probe exists, which
+                            // fails pause policies closed).
+                            let (_, _, _, h, mi, _) = zone.local_civil(now_unix);
+                            match window_gate(
+                                &job.job_dir(),
+                                &job.id,
+                                h * 60 + mi,
+                                EnvState::UNKNOWN,
+                            ) {
+                                Ok(None) => ZoneDecision::Run,
+                                Ok(Some(a)) if a.allowed => ZoneDecision::Run,
+                                Ok(Some(a)) => ZoneDecision::WindowPaused {
+                                    reason: a.reasons.join("; "),
+                                    next_allowed_minute: a.next_allowed_minute,
+                                },
+                                Err(e) => ZoneDecision::WindowPaused {
+                                    reason: e,
+                                    next_allowed_minute: None,
+                                },
+                            }
+                        }
                     },
                     Err(e) => ZoneDecision::StateError {
                         error: e.to_string(),
@@ -268,6 +313,18 @@ pub fn run_zone_tick(
                 },
                 ZoneDecision::StateError { error } => JobOutcome::Failed {
                     error: format!("daemon state: {error}"),
+                },
+                ZoneDecision::WindowPaused {
+                    reason,
+                    next_allowed_minute,
+                } => JobOutcome::Deferred {
+                    reason: match next_allowed_minute {
+                        Some(m) => format!(
+                            "transfer window: {reason}; hours next allow {}",
+                            clock_label(*m)
+                        ),
+                        None => format!("transfer window: {reason}"),
+                    },
                 },
             };
             JobTickReport {
@@ -403,6 +460,51 @@ mod tests {
         let plan = plan_zone_tick(&[fresh], zone, 1_800_000_000, CatchUpPolicy::SkipMissed);
         assert_eq!(plan.run_count(), 1);
         assert!(plan.confirm_text().contains("exactly: fresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_window_gates_due_job_without_backoff() {
+        let dir = temp_dir("window");
+        let j = job("windowed", &dir, Schedule::Daily { hour: 2, minute: 0 });
+        std::fs::create_dir_all(j.job_dir()).unwrap();
+        // Allowed 22:00-06:00 only; tick at 12:00 UTC.
+        let w = crate::TransferWindow::parse_spec("windowed", "start=22:00,end=06:00", 1).unwrap();
+        crate::save_window(&j.job_dir(), &w).unwrap();
+        let zone = TimeZone::parse("utc").unwrap();
+        let noon = 1_800_014_400; // 2027-01-15 12:00 UTC
+        let plan = plan_zone_tick(&[j.clone()], zone, noon, CatchUpPolicy::RunOnceNow);
+        assert_eq!(plan.run_count(), 0, "{:?}", plan.lines());
+        assert!(matches!(
+            plan.entries[0].decision,
+            ZoneDecision::WindowPaused {
+                next_allowed_minute: Some(1320),
+                ..
+            }
+        ));
+        let tick = run_zone_tick(&[j.clone()], zone, noon, CatchUpPolicy::RunOnceNow);
+        assert_eq!(tick.ran(), 0);
+        assert_eq!(tick.failed(), 0, "{:?}", tick.lines());
+        assert!(matches!(
+            tick.reports[0].outcome,
+            JobOutcome::Deferred { .. }
+        ));
+        // No backoff recorded for a deferral.
+        assert!(!j.job_dir().join("daemon-state.txt").exists());
+        // Inside the window the same job runs.
+        let night = noon + 11 * 3600; // 23:00 UTC
+        let tick = run_zone_tick(&[j.clone()], zone, night, CatchUpPolicy::RunOnceNow);
+        assert_eq!(tick.ran(), 1, "{:?}", tick.lines());
+        // Corrupt policy defers (fail closed), never runs.
+        std::fs::write(j.job_dir().join("transfer-window.txt"), "junk\n").unwrap();
+        let later = night + 86_400;
+        let tick = run_zone_tick(&[j], zone, later, CatchUpPolicy::RunOnceNow);
+        assert_eq!(tick.ran(), 0);
+        assert!(
+            matches!(tick.reports[0].outcome, JobOutcome::Deferred { .. }),
+            "{:?}",
+            tick.lines()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
