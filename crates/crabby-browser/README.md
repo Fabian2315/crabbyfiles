@@ -398,6 +398,17 @@ Real today:
   host-access breadth, plain-language warnings). Parse/
   validate layer only: no extension runtime, install, or
   `chrome.*` API yet (see GAPS.md).
+- **declarativeNetRequest ruleset model**
+  (`src/declarative_net.rs`): static-ruleset parse/validate
+  (collected diagnostics, invalid rules dropped + reported),
+  Chrome `urlFilter` anchors/separator and `regexFilter`
+  (RE2-incompatible constructs refused), block/allow/
+  allowAllRequests/upgradeScheme/redirect/modifyHeaders
+  actions, domain/initiator/method/tab/resource-type
+  conditions, priority + action-precedence evaluation with
+  redirect resolution. Model only: not wired into the network
+  stack, no dynamic/session rules or compiled index yet (see
+  GAPS.md).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -538,6 +549,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   (handshake, frame codec, reassembly, state machine).
 - `src/extensions.rs` -- MV2/MV3 extension manifest
   parse/validate, match patterns, consent inventory.
+- `src/declarative_net.rs` -- declarativeNetRequest static
+  ruleset parse/validate + request evaluation model.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
