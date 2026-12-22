@@ -1790,13 +1790,30 @@ fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
 
 /// Student-t CDF at `t` with `df` degrees of freedom
 /// (df need not be an integer, as Welch's test requires).
-/// `None` for non-finite `t` or df outside (0, 1e6].
+/// `None` for non-finite `t` or non-positive/non-finite df.
 pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
-    if !t.is_finite() || !(df > 0.0 && df <= 1e6) {
+    if !t.is_finite() || !(df > 0.0 && df.is_finite()) {
         return None;
     }
     if t == 0.0 {
         return Some(0.5);
+    }
+    if df >= 1e6 && t * t <= 0.01 * df {
+        // Large-df expansion around the normal:
+        // F(t) = Phi(t) - phi(t) [g1/df + g2/df^2 + g3/df^3]
+        // with g1 = (t^3+t)/4, g2 = (5t^5+16t^3+3t)/96,
+        // g3 = (3t^7+19t^5+17t^3-15t)/384. The beta route
+        // loses this regime: x = 1/(1+t^2/df) rounds near 1
+        // and a * ln x (a = df/2) amplifies the rounding to
+        // ~1e-5 in the log front factor at df = 1e12, and
+        // the old df cap refused it outright.
+        let t2 = t * t;
+        let g1 = (t2 * t + t) / 4.0;
+        let g2 = (5.0 * t2 * t2 * t + 16.0 * t2 * t + 3.0 * t) / 96.0;
+        let g3 = (3.0 * t2 * t2 * t2 * t + 19.0 * t2 * t2 * t + 17.0 * t2 * t - 15.0 * t) / 384.0;
+        let value =
+            normal_cdf(t) - normal_pdf(t) * (g1 / df + g2 / (df * df) + g3 / (df * df * df));
+        return Some(value.clamp(0.0, 1.0));
     }
     // x = 1 / (1 + (t/sqrt(df))^2) in log form: t*t
     // overflowed at |t| > 1e154, zeroing representable
@@ -1817,7 +1834,9 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
         } else {
             -log_ratio.exp().ln_1p()
         };
-        let ln_beta = ln_gamma(a)? + ln_gamma(0.5)? - ln_gamma(a + 0.5)?;
+        // ln_beta's expansions, not the raw lgamma
+        // difference: lgamma(a) overflows at huge df.
+        let ln_beta = crate::applied::ln_beta(a, 0.5)?;
         (a * ln_x - a.ln() - ln_beta).exp()
     } else {
         regularized_beta(x, df / 2.0, 0.5)?
@@ -1827,9 +1846,9 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
 
 /// Inverse Student-t CDF by bisection on [`student_t_cdf`]
 /// with an expanding bracket. `None` outside p in (0, 1) or
-/// the df range of the CDF.
+/// non-positive/non-finite df.
 pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
-    if !(p > 0.0 && p < 1.0) || !(df > 0.0 && df <= 1e6) {
+    if !(p > 0.0 && p < 1.0) || !(df > 0.0 && df.is_finite()) {
         return None;
     }
     if p == 0.5 {
@@ -1844,10 +1863,14 @@ pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     while student_t_cdf(-hi, df)? > q {
         lo = hi;
-        hi *= 2.0;
-        if !hi.is_finite() {
-            return None;
+        if hi > f64::MAX / 2.0 {
+            hi = f64::MAX;
+            if student_t_cdf(-hi, df)? > q {
+                return None;
+            }
+            break;
         }
+        hi *= 2.0;
     }
     for _ in 0..200 {
         let mid = lo + 0.5 * (hi - lo);
@@ -1861,13 +1884,30 @@ pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
 }
 
 /// Chi-square CDF at `x` with `df` degrees of freedom.
+/// `None` for non-finite `x`/`df`, `x < 0`, or `df <= 0`.
 pub fn chi_square_cdf(x: f64, df: f64) -> Option<f64> {
-    if !x.is_finite() || x < 0.0 || !(df > 0.0 && df <= 1e6) {
+    if !x.is_finite() || x < 0.0 || !(df > 0.0 && df.is_finite()) {
         return None;
+    }
+    if x == 0.0 {
+        return Some(0.0);
+    }
+    if df / 2.0 == 0.0 || x / 2.0 == 0.0 {
+        // A halved argument underflowed: P(a, z) with
+        // a = df/2, z = x/2 in log form,
+        // exp(a ln z - lgamma(a+1)), covers subnormal df
+        // (CDF ~1 at any positive x) and subnormal x with
+        // tiny df, where the kernel would see a zero
+        // argument and report the wrong endpoint.
+        let a = df / 2.0;
+        let ln_z = x.ln() - std::f64::consts::LN_2;
+        return Some((a * ln_z - ln_gamma(a + 1.0)?).exp().clamp(0.0, 1.0));
     }
     // Delegate to the hardened applied kernel: the local
     // copy's 1000-term series truncated at large df
-    // (chi_square_cdf(999998, 1e6) read 0.4213 for 0.4996).
+    // (chi_square_cdf(999998, 1e6) read 0.4213 for 0.4996),
+    // and its Wilson-Hilferty path covers df past the old
+    // 1e6 cap.
     crate::applied::regularized_gamma_p(df / 2.0, x / 2.0)
 }
 

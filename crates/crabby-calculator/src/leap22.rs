@@ -105,6 +105,60 @@ fn exp_sf(log_value: f64) -> Option<crate::numeric::ScaledFloat> {
     Some(crate::numeric::ScaledFloat::from_f64(mantissa).shifted(k as i64))
 }
 
+/// `exp(log_value)` for a scaled log: rate * years and
+/// log-CDF terms can each pass f64 range while their sum
+/// (the log of a representable price term) does not.
+fn exp_sf_scaled(log_value: crate::numeric::ScaledFloat) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if !log_value.is_finite() {
+        return None;
+    }
+    if log_value.cmp_abs(ScaledFloat::from_f64(1e6)) == std::cmp::Ordering::Less {
+        return exp_sf(log_value.to_f64()?);
+    }
+    if log_value.is_negative() {
+        Some(ScaledFloat::zero())
+    } else {
+        Some(ScaledFloat::from_f64(1.0).shifted(2_000_000))
+    }
+}
+
+/// `ln Phi(z)` as a scaled float. For z <= -10 the Mills
+/// asymptotic series (alternating, terms decreasing until
+/// far past f64 resolution at |z| >= 10) in scaled
+/// arithmetic: Phi(-40) ~ 3.7e-350 underflows f64, but a
+/// compensating discounted face e^800 makes the product
+/// an ordinary price term.
+fn log_normal_cdf_scaled(z: crate::numeric::ScaledFloat) -> crate::numeric::ScaledFloat {
+    use crate::numeric::ScaledFloat;
+    let z_f64 = z.to_f64().unwrap_or(if z.is_negative() {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    });
+    if z_f64 > -10.0 {
+        return ScaledFloat::from_f64(normal_cdf(z_f64.min(40.0)).ln());
+    }
+    // ln Phi(z) = -z^2/2 - ln|z| - (1/2) ln(2 pi)
+    //             + ln(1 - 1/z^2 + 3/z^4 - 15/z^6 + ...)
+    let inv2 = ScaledFloat::from_f64(1.0)
+        .div(z.mul(z))
+        .to_f64()
+        .unwrap_or(0.0);
+    let mut series = 1.0;
+    let mut term = 1.0;
+    for k in 1..100usize {
+        term *= -((2 * k - 1) as f64) * inv2;
+        series += term;
+        if term.abs() < 1e-18 {
+            break;
+        }
+    }
+    z.mul(z).mul_f64(-0.5).sub(ScaledFloat::from_f64(
+        z.ln_abs() + 0.5 * std::f64::consts::TAU.ln() - series.ln(),
+    ))
+}
+
 fn all_finite(xs: &[f64]) -> bool {
     xs.iter().all(|v| v.is_finite())
 }
@@ -1967,6 +2021,10 @@ pub fn swaption_price(
 /// Geometric-average Asian option with `fixings` equally spaced
 /// fixings over `[0, years]` (fixing at each period end), exact
 /// lognormal formula. `rate`/`div_yield` are continuous.
+/// Mean/var of the log average and `rate * years` are scaled
+/// floats: each overflowed f64 (rate = 1e308, years = 2, or
+/// rate * years past f64 in the huge-vol limit) although the
+/// discounted forward mean and the price are ordinary.
 pub fn geometric_asian_option(
     kind: ExoticKind,
     spot: f64,
@@ -1981,30 +2039,31 @@ pub fn geometric_asian_option(
     if !fin(rate) || !fin(div_yield) || fixings == 0 || fixings > MAX_ASIAN_FIXINGS {
         return None;
     }
+    use crate::numeric::ScaledFloat;
+    let sf = ScaledFloat::from_f64;
     let n = fixings as f64;
-    if vol * years.sqrt() > 50.0 {
-        // Huge total volatility: vol^2 overflows the mean/var
-        // below. d1 -> +inf and d2 -> -inf, so the call tends
-        // to the discounted forward mean of the geometric
-        // average and the put to the discounted strike. E[G] = spot * exp((rate-div)*T*a + vol^2*T*c)
-        // with a = (n+1)/(2n) and c = (n+1)(1-n)/(12n^2) <= 0
-        // (c = 0 for a single fixing, the vanilla limit).
+    let rate_years = sf(rate).mul(sf(years));
+    let total_vol = sf(vol).mul(sf(years.sqrt()));
+    if total_vol.cmp_abs(sf(50.0)) == std::cmp::Ordering::Greater {
+        // Huge total volatility: d1 -> +inf and d2 -> -inf,
+        // so the call tends to the discounted forward mean
+        // of the geometric average and the put to the
+        // discounted strike. E[G] = spot * exp((rate-div)*T*a
+        // + vol^2*T*c) with a = (n+1)/(2n) and
+        // c = (n+1)(1-n)/(12n^2) <= 0 (c = 0 for a single
+        // fixing, the vanilla limit).
         let a = (n + 1.0) / (2.0 * n);
         let c = (n + 1.0) * (1.0 - n) / (12.0 * n * n);
-        let log_mean = if c == 0.0 {
-            spot.ln() + (rate - div_yield) * years * a
-        } else {
-            // vol^2 * years may overflow to inf; c < 0 makes
-            // the term -inf and the mean 0, which is the limit.
-            spot.ln() + (rate - div_yield) * years * a + vol * vol * years * c
-        };
-        // disc * forward_mean / disc * strike in log form:
-        // each factor separately over/underflows at extreme
-        // rates although the products are ordinary.
-        let disc_forward = exp_sf(log_mean - rate * years)?;
+        let log_mean = sf(spot.ln())
+            .add(sf(rate).sub(sf(div_yield)).mul(sf(years)).mul_f64(a))
+            .add(sf(vol).mul(sf(vol)).mul(sf(years)).mul_f64(c));
+        let disc_forward = exp_sf_scaled(log_mean.sub(rate_years))?;
         let (price, delta) = match kind {
             ExoticKind::Call => (disc_forward.to_f64()?, disc_forward.div_f64(spot).to_f64()?),
-            ExoticKind::Put => (exp_sf(strike.ln() - rate * years)?.to_f64()?, 0.0),
+            ExoticKind::Put => (
+                exp_sf_scaled(sf(strike.ln()).sub(rate_years))?.to_f64()?,
+                0.0,
+            ),
         };
         return if fin(price) && fin(delta) {
             Some(ExoticQuote {
@@ -2016,13 +2075,19 @@ pub fn geometric_asian_option(
             None
         };
     }
-    // Mean and variance of log geometric average.
-    let mean_log = spot.ln() + (rate - div_yield - 0.5 * vol * vol) * years * (n + 1.0) / (2.0 * n);
-    let var_log = vol * vol * years * (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
+    // Mean and variance of log geometric average, scaled.
     let a = (n + 1.0) / (2.0 * n);
     let b = (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
+    let mean_log = sf(spot.ln()).add(
+        sf(rate)
+            .sub(sf(div_yield))
+            .sub(sf(vol).mul(sf(vol)).mul_f64(0.5))
+            .mul(sf(years))
+            .mul_f64(a),
+    );
+    let var_log = sf(vol).mul(sf(vol)).mul(sf(years)).mul_f64(b);
     lognormal_payoff(
-        kind, mean_log, var_log, strike, rate, years, spot, a, b, vol,
+        kind, mean_log, var_log, strike, rate_years, years, spot, a, b, vol,
     )
 }
 
@@ -2032,28 +2097,33 @@ pub fn geometric_asian_option(
 /// `var_log = vol^2 * years * b` (a = b = 1 vanilla; the
 /// geometric-Asian coefficients otherwise). Delta/vega by
 /// the chain rule through both, so vega is per unit vol.
+/// Logs are scaled floats and price terms are formed as
+/// exp(log term + ln Phi(d)) so a CDF tail past f64
+/// underflow can still compensate a huge discounted
+/// forward/strike.
 #[allow(clippy::too_many_arguments)]
 fn lognormal_payoff(
     kind: ExoticKind,
-    mean_log: f64,
-    var_log: f64,
+    mean_log: crate::numeric::ScaledFloat,
+    var_log: crate::numeric::ScaledFloat,
     strike: f64,
-    rate: f64,
+    rate_years: crate::numeric::ScaledFloat,
     years: f64,
     spot: f64,
     a: f64,
     b: f64,
     vol: f64,
 ) -> Option<ExoticQuote> {
-    if !fin(mean_log) || !fin(var_log) || var_log < 0.0 {
+    use crate::numeric::ScaledFloat;
+    let sf = ScaledFloat::from_f64;
+    if !mean_log.is_finite() || !var_log.is_finite() || var_log.is_negative() {
         return None;
     }
-    // Discounted forward/strike in log form (exp_sf): disc
-    // and forward_mean separately over/underflow at extreme
-    // rates although every price term is ordinary.
-    let disc_forward = exp_sf(mean_log + 0.5 * var_log - rate * years)?;
-    let disc_strike = exp_sf(strike.ln() - rate * years)?;
-    if var_log == 0.0 {
+    let ln_disc_forward = mean_log.add(var_log.mul_f64(0.5)).sub(rate_years);
+    let ln_disc_strike = sf(strike.ln()).sub(rate_years);
+    let disc_forward = exp_sf_scaled(ln_disc_forward)?;
+    let disc_strike = exp_sf_scaled(ln_disc_strike)?;
+    if var_log.is_zero() {
         let intrinsic = match kind {
             ExoticKind::Call => disc_forward.sub(disc_strike),
             ExoticKind::Put => disc_strike.sub(disc_forward),
@@ -2079,22 +2149,30 @@ fn lognormal_payoff(
         });
     }
     let sd = var_log.sqrt();
-    let d1 = (mean_log - strike.ln() + var_log) / sd;
-    let d2 = d1 - sd;
+    let d1_sf = mean_log.sub(sf(strike.ln())).add(var_log).div(sd);
+    let d2_sf = d1_sf.sub(sd);
+    let clamp40 = |z: ScaledFloat| {
+        z.to_f64()
+            .unwrap_or(if z.is_negative() { -40.0 } else { 40.0 })
+            .clamp(-40.0, 40.0)
+    };
+    let d1 = clamp40(d1_sf);
+    // Price/delta terms in log form (CDF tails past f64
+    // underflow compensate huge discounted terms).
+    let term =
+        |ln_disc: ScaledFloat, z: ScaledFloat| exp_sf_scaled(ln_disc.add(log_normal_cdf_scaled(z)));
     let (price, delta) = match kind {
         ExoticKind::Call => (
-            disc_forward
-                .mul_f64(normal_cdf(d1))
-                .sub(disc_strike.mul_f64(normal_cdf(d2)))
+            term(ln_disc_forward, d1_sf)?
+                .sub(term(ln_disc_strike, d2_sf)?)
                 .to_f64()?,
-            disc_forward.mul_f64(normal_cdf(d1) / spot).to_f64()?,
+            term(ln_disc_forward.sub(sf(spot.ln())), d1_sf)?.to_f64()?,
         ),
         ExoticKind::Put => (
-            disc_strike
-                .mul_f64(normal_cdf(-d2))
-                .sub(disc_forward.mul_f64(normal_cdf(-d1)))
+            term(ln_disc_strike, d2_sf.neg())?
+                .sub(term(ln_disc_forward, d1_sf.neg())?)
                 .to_f64()?,
-            -disc_forward.mul_f64(normal_cdf(-d1) / spot).to_f64()?,
+            -term(ln_disc_forward.sub(sf(spot.ln())), d1_sf.neg())?.to_f64()?,
         ),
     };
     // Chain rule through mean_log(vol) and var_log(vol):
@@ -2102,15 +2180,21 @@ fn lognormal_payoff(
     //   +/- N(+/-d1) * vol * years * (b - a)] with the sign
     // and CDF argument by kind. (Per-unit-sd vega, the old
     // value, overstates a one-fixing Asian by 1/sqrt(years).)
-    let vega = disc_forward
-        .mul_f64(
-            norm_pdf(d1) * (years * b).sqrt()
-                + match kind {
-                    ExoticKind::Call => normal_cdf(d1) * vol * years * (b - a),
-                    ExoticKind::Put => normal_cdf(-d1) * vol * years * (a - b),
-                },
-        )
-        .to_f64()?;
+    // The bracket is scaled: vol * years overflowed although
+    // the discounted forward brings vega back into range.
+    let bracket = sf(norm_pdf(d1))
+        .mul(sf(years).mul_f64(b).sqrt())
+        .add(match kind {
+            ExoticKind::Call => sf(normal_cdf(d1))
+                .mul(sf(vol))
+                .mul(sf(years))
+                .mul_f64(b - a),
+            ExoticKind::Put => sf(normal_cdf(-d1))
+                .mul(sf(vol))
+                .mul(sf(years))
+                .mul_f64(a - b),
+        });
+    let vega = disc_forward.mul(bracket).to_f64()?;
     if fin(price) && fin(delta) && fin(vega) {
         Some(ExoticQuote { price, delta, vega })
     } else {
@@ -2276,19 +2360,28 @@ pub fn barrier_option_price(
     {
         return None;
     }
-    let vanilla = lognormal_payoff(
-        kind,
-        spot.ln() + (rate - div_yield - 0.5 * vol * vol) * years,
-        vol * vol * years,
-        strike,
-        rate,
-        years,
-        spot,
-        1.0,
-        1.0,
-        vol,
-    )?
-    .price;
+    let vanilla = {
+        use crate::numeric::ScaledFloat;
+        let sf = ScaledFloat::from_f64;
+        lognormal_payoff(
+            kind,
+            sf(spot.ln()).add(
+                sf(rate)
+                    .sub(sf(div_yield))
+                    .sub(sf(vol).mul(sf(vol)).mul_f64(0.5))
+                    .mul(sf(years)),
+            ),
+            sf(vol).mul(sf(vol)).mul(sf(years)),
+            strike,
+            sf(rate).mul(sf(years)),
+            years,
+            spot,
+            1.0,
+            1.0,
+            vol,
+        )?
+        .price
+    };
     let down = matches!(
         barrier_kind,
         BarrierKind::DownAndOut | BarrierKind::DownAndIn
@@ -2691,17 +2784,22 @@ pub fn merton_credit(
         )
         .sub(s.mul_f64(0.5));
     let d2 = d2_sf.to_f64()?;
-    let d1 = d2_sf.add(s).to_f64().unwrap_or(f64::INFINITY);
-    // CDFs saturate far inside +-40 in f64.
-    let (d1c, d2c) = (d1.clamp(-40.0, 40.0), d2.clamp(-40.0, 40.0));
-    let disc_face = exp_sf(debt_face.ln() - rate * years)?;
-    let asset = ScaledFloat::from_f64(asset_value);
-    let debt_sf = asset
-        .mul_f64(normal_cdf(-d1c))
-        .add(disc_face.mul_f64(normal_cdf(d2c)));
-    let equity_sf = asset
-        .mul_f64(normal_cdf(d1c))
-        .sub(disc_face.mul_f64(normal_cdf(d2c)));
+    let d1_sf = d2_sf.add(s);
+    // Terms in log form: N(d2) underflows f64 at d2 = -40
+    // (and the old +-40 clamp zeroed it), but disc_face =
+    // e^800 compensates in scaled arithmetic, so
+    // disc_face * N(d2) is an ordinary term whose loss
+    // doubled the equity. ln disc_face is likewise scaled
+    // (rate * years itself can pass f64 range).
+    let sf = ScaledFloat::from_f64;
+    let ln_asset = sf(asset_value.ln());
+    let ln_disc_face = sf(debt_face.ln()).sub(sf(rate).mul(sf(years)));
+    let asset = sf(asset_value);
+    let term = |ln_coeff: ScaledFloat, z: ScaledFloat| {
+        exp_sf_scaled(ln_coeff.add(log_normal_cdf_scaled(z)))
+    };
+    let debt_sf = term(ln_asset, d1_sf.neg())?.add(term(ln_disc_face, d2_sf)?);
+    let equity_sf = term(ln_asset, d1_sf)?.sub(term(ln_disc_face, d2_sf)?);
     let debt = debt_sf.to_f64()?;
     if !(debt > 0.0) {
         return None;
@@ -2717,13 +2815,19 @@ pub fn merton_credit(
         equity_sf.to_f64()?
     };
     // spread = -(ln debt - ln disc_face) / years, formed
-    // from scaled logs so it does not cancel against rate.
-    let credit_spread = -(debt_sf.ln_abs() - disc_face.ln_abs()) / years;
+    // from scaled logs so it does not cancel against rate
+    // (and ln disc_face can itself pass f64 range).
+    let credit_spread = sf(debt_sf.ln_abs())
+        .sub(ln_disc_face)
+        .neg()
+        .div(sf(years))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     let result = MertonCredit {
         equity,
         debt,
         credit_spread,
-        default_probability: normal_cdf(-d2c),
+        default_probability: normal_cdf(-d2.clamp(-40.0, 40.0)),
         distance_to_default: d2,
     };
     if fin(result.credit_spread)

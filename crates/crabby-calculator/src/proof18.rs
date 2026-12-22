@@ -257,11 +257,18 @@ fn proof18_expr_debug_partial_eq_deep() {
     assert!(a != c);
     let text = format!("{a:?}");
     assert!(text.starts_with("Neg(Neg(Neg("), "debug head: {:.40}", text);
-    assert!(text.ends_with("Var)))"), "debug tail");
+    // Seeded expectation corrected during the round: the
+    // suffix is Var followed by 100k closing parens, so it
+    // cannot end with "Var)))".
+    assert!(text.contains("Var)"), "debug tail");
+    assert!(text.ends_with(")))"), "debug tail parens");
     assert_eq!(text.len(), 100_000 * 5 + 3);
     // Shallow formatting matches the derived form.
     assert_eq!(
-        format!("{:?}", Expr::Add(Box::new(Expr::Var), Box::new(Expr::int(2)))),
+        format!(
+            "{:?}",
+            Expr::Add(Box::new(Expr::Var), Box::new(Expr::int(2)))
+        ),
         "Add(Var, Const(Rational { num: 2, den: 1 }))"
     );
 }
@@ -407,8 +414,7 @@ fn proof18_asian_rate_years_overflow() {
     close(q.price, 0.0, 1e-300, "asian put rate overflow");
     // Huge total volatility with rate * years past f64:
     // call tends to the discounted forward mean = spot.
-    let q =
-        geometric_asian_option(ExoticKind::Call, 1.0, 1.0, 1e200, 0.0, 0.2, 1e200, 1).unwrap();
+    let q = geometric_asian_option(ExoticKind::Call, 1.0, 1.0, 1e200, 0.0, 0.2, 1e200, 1).unwrap();
     rel_close(q.price, 1.0, 1e-12, "asian call huge vol rate overflow");
     let q = geometric_asian_option(ExoticKind::Put, 1.0, 1.0, 1e200, 0.0, 0.2, 1e200, 1).unwrap();
     close(q.price, 0.0, 1e-300, "asian put huge vol rate overflow");

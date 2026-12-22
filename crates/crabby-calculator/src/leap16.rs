@@ -276,6 +276,283 @@ fn root_starts(coeffs: &[Complex], degree: usize) -> Option<Vec<Complex>> {
     Some(starts)
 }
 
+/// Scaled-complex simultaneous iteration for polynomials
+/// whose coefficient exponent range defeats every single
+/// variable rescaling (roots at disparate magnitudes, e.g.
+/// x^2 - 1e300 x + 1 with roots 1e300 and 1e-300: endpoint
+/// balancing is a no-op and normalisation flushes both
+/// endpoints). Coefficients, iterates and corrections are
+/// pairs of `ScaledFloat`s, so no intermediate flushes or
+/// overflows; starting magnitudes come from the Newton
+/// polygon (upper hull of (i, log2|a_i|): a segment of
+/// slope s and horizontal length L gives L roots of
+/// magnitude 2^-s). Zero roots are factored out first.
+/// The reported residual is term-scaled,
+/// max |p(r)| / max_j |a_j r^j|, since the plain residual
+/// of the unnormalised polynomial is not representable.
+fn scaled_simultaneous_roots(
+    coeffs: &[Complex],
+    max_iterations: usize,
+    aberth: bool,
+) -> Option<ComplexRootSet> {
+    use crate::numeric::ScaledFloat;
+    #[derive(Clone, Copy)]
+    struct Sc {
+        re: ScaledFloat,
+        im: ScaledFloat,
+    }
+    impl Sc {
+        fn zero() -> Sc {
+            Sc {
+                re: ScaledFloat::zero(),
+                im: ScaledFloat::zero(),
+            }
+        }
+        fn is_zero(self) -> bool {
+            self.re.is_zero() && self.im.is_zero()
+        }
+        fn add(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.add(o.re),
+                im: self.im.add(o.im),
+            }
+        }
+        fn sub(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.sub(o.re),
+                im: self.im.sub(o.im),
+            }
+        }
+        fn mul(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.mul(o.re).sub(self.im.mul(o.im)),
+                im: self.re.mul(o.im).add(self.im.mul(o.re)),
+            }
+        }
+        fn div(self, o: Sc) -> Option<Sc> {
+            let denom = o.re.mul(o.re).add(o.im.mul(o.im));
+            if denom.is_zero() {
+                return None;
+            }
+            let num = self.mul(Sc {
+                re: o.re,
+                im: o.im.neg(),
+            });
+            Some(Sc {
+                re: num.re.div(denom),
+                im: num.im.div(denom),
+            })
+        }
+        fn abs_sq(self) -> ScaledFloat {
+            self.re.mul(self.re).add(self.im.mul(self.im))
+        }
+    }
+    let first = coeffs.iter().position(|c| c.abs() > 0.0)?;
+    let zero_roots = first;
+    let poly: Vec<Sc> = coeffs[first..]
+        .iter()
+        .map(|c| Sc {
+            re: ScaledFloat::from_f64(c.re),
+            im: ScaledFloat::from_f64(c.im),
+        })
+        .collect();
+    let degree = poly.len() - 1;
+    if degree == 0 {
+        let roots = vec![Complex::new(0.0, 0.0)?; zero_roots];
+        return Some(ComplexRootSet {
+            roots,
+            iterations: 0,
+            max_residual: 0.0,
+            converged: true,
+        });
+    }
+    // Newton polygon upper hull of (i, log2|a_i|).
+    let points: Vec<(i64, f64)> = poly
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_zero())
+        .map(|(i, c)| {
+            (
+                i as i64,
+                c.abs_sq().sqrt().ln_abs() / std::f64::consts::LN_2,
+            )
+        })
+        .collect();
+    let mut hull: Vec<(i64, f64)> = Vec::new();
+    for pt in points {
+        while hull.len() >= 2 {
+            let (x1, y1) = hull[hull.len() - 2];
+            let (x2, y2) = hull[hull.len() - 1];
+            // Pop the middle point when slope(x1,x2) <=
+            // slope(x2,pt): upper-hull slopes must decrease.
+            if (y2 - y1) * (pt.0 - x2) as f64 <= (pt.1 - y2) * (x2 - x1) as f64 {
+                hull.pop();
+            } else {
+                break;
+            }
+        }
+        hull.push(pt);
+    }
+    let mut starts: Vec<Sc> = Vec::with_capacity(degree);
+    for seg in hull.windows(2) {
+        let (x1, y1) = seg[0];
+        let (x2, y2) = seg[1];
+        let slope = (y2 - y1) / (x2 - x1) as f64;
+        let log_mag = -slope;
+        for _ in 0..(x2 - x1) {
+            let k = starts.len();
+            let angle = 0.7 + 2.399_963_229_728_653 * k as f64;
+            let int_part = log_mag.floor();
+            let frac = log_mag - int_part;
+            let mag = ScaledFloat::from_f64(frac.exp2()).shifted(int_part as i64);
+            starts.push(Sc {
+                re: mag.mul_f64(angle.cos()),
+                im: mag.mul_f64(angle.sin()),
+            });
+        }
+    }
+    if starts.len() != degree {
+        return None;
+    }
+    let eval = |coeffs: &[Sc], z: Sc| {
+        let mut acc = Sc::zero();
+        for c in coeffs.iter().rev() {
+            acc = acc.mul(z).add(*c);
+        }
+        acc
+    };
+    let derivative: Vec<Sc> = poly
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, c)| Sc {
+            re: c.re.mul_f64(i as f64),
+            im: c.im.mul_f64(i as f64),
+        })
+        .collect();
+    let lead = poly[degree];
+    let mut z = starts;
+    let mut converged = false;
+    let mut iterations = 0usize;
+    for sweep in 0..max_iterations {
+        iterations = sweep + 1;
+        let mut next = z.clone();
+        let mut max_correction = 0.0f64;
+        for i in 0..degree {
+            let p = eval(&poly, z[i]);
+            if p.is_zero() {
+                continue;
+            }
+            let correction = if aberth {
+                let dp = eval(&derivative, z[i]);
+                if dp.is_zero() {
+                    // Perturb off the critical point,
+                    // relative to the iterate magnitude.
+                    Sc {
+                        re: z[i].re.mul_f64(1e-8),
+                        im: z[i].im.mul_f64(-1e-8),
+                    }
+                } else {
+                    let w = p.div(dp)?;
+                    let mut sum = Sc::zero();
+                    for (j, zj) in z.iter().enumerate() {
+                        if j != i {
+                            let diff = z[i].sub(*zj);
+                            if diff.is_zero() {
+                                return None;
+                            }
+                            sum = sum.add(
+                                Sc {
+                                    re: ScaledFloat::from_f64(1.0),
+                                    im: ScaledFloat::zero(),
+                                }
+                                .div(diff)?,
+                            );
+                        }
+                    }
+                    let denom = Sc {
+                        re: ScaledFloat::from_f64(1.0),
+                        im: ScaledFloat::zero(),
+                    }
+                    .sub(w.mul(sum));
+                    if denom.is_zero() {
+                        w
+                    } else {
+                        w.div(denom)?
+                    }
+                }
+            } else {
+                let mut denom = lead;
+                for (j, zj) in z.iter().enumerate() {
+                    if j != i {
+                        let diff = z[i].sub(*zj);
+                        if diff.is_zero() {
+                            return None;
+                        }
+                        denom = denom.mul(diff);
+                    }
+                }
+                p.div(denom)?
+            };
+            next[i] = z[i].sub(correction);
+            let ratio = correction
+                .abs_sq()
+                .div(z[i].abs_sq())
+                .sqrt()
+                .to_f64()
+                .unwrap_or(f64::INFINITY);
+            max_correction = max_correction.max(ratio);
+        }
+        z = next;
+        if max_correction < 1e-13 {
+            converged = true;
+            break;
+        }
+    }
+    // Term-scaled residual and f64 roots.
+    let mut max_residual = 0.0f64;
+    let mut roots: Vec<Complex> = Vec::with_capacity(degree + zero_roots);
+    for _ in 0..zero_roots {
+        roots.push(Complex::new(0.0, 0.0)?);
+    }
+    for r in &z {
+        let p = eval(&poly, *r);
+        let mut term_max = ScaledFloat::zero();
+        let mut power = Sc {
+            re: ScaledFloat::from_f64(1.0),
+            im: ScaledFloat::zero(),
+        };
+        for c in &poly {
+            let term = c.mul(power).abs_sq().sqrt();
+            if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
+                term_max = term;
+            }
+            power = power.mul(*r);
+        }
+        let residual = if term_max.is_zero() {
+            0.0
+        } else {
+            p.abs_sq()
+                .sqrt()
+                .div(term_max)
+                .to_f64()
+                .unwrap_or(f64::INFINITY)
+        };
+        if !finite(residual) {
+            return None;
+        }
+        max_residual = max_residual.max(residual);
+        roots.push(Complex::new(r.re.to_f64()?, r.im.to_f64()?)?);
+    }
+    sort_roots(&mut roots);
+    Some(ComplexRootSet {
+        roots,
+        iterations,
+        max_residual,
+        converged,
+    })
+}
+
 /// Shared driver: `step` computes one simultaneous correction
 /// per root from the current approximations.
 fn simultaneous_roots(
@@ -306,9 +583,31 @@ fn simultaneous_roots(
     // x = 2^t y with t balancing the endpoint coefficients
     // (b_i = a_i 2^(i t)); roots are scaled back at the end.
     // A nonzero coefficient that still flushes after both
-    // scalings refuses rather than solving a different
-    // polynomial.
-    let (coeffs, var_exp) = {
+    // scalings (roots at disparate magnitudes, where no
+    // single variable rescaling helps) goes to the
+    // scaled-arithmetic iteration rather than solving a
+    // different polynomial or refusing representable roots.
+    // Wide exponent ranges go straight to the scaled
+    // iteration: even when nothing flushes, the Cauchy
+    // starting radius is ~the largest root magnitude and
+    // Horner evaluation there overflows f64 (cubic with
+    // roots 1e300, 1, 1e-300 refused). The scaled path's
+    // residual is term-scaled (see its doc comment).
+    {
+        use crate::numeric::ScaledFloat;
+        let exps: Vec<i64> = coeffs
+            .iter()
+            .filter(|c| c.abs() > 0.0)
+            .map(|c| ScaledFloat::from_f64(c.abs()).exponent())
+            .collect();
+        let lo = exps.iter().min().copied().unwrap_or(0);
+        let hi = exps.iter().max().copied().unwrap_or(0);
+        if hi - lo > 200 {
+            return scaled_simultaneous_roots(&coeffs, max_iterations, aberth);
+        }
+    }
+    let original = coeffs.clone();
+    let scaled_attempt = {
         use crate::numeric::ScaledFloat;
         let mag_exp = |c: &Complex| ScaledFloat::from_f64(c.abs()).exponent();
         let exps: Vec<Option<i64>> = coeffs
@@ -345,15 +644,25 @@ fn simultaneous_roots(
             .max()
             .unwrap_or(0);
         let mut scaled = Vec::with_capacity(coeffs.len());
+        let mut flushed = false;
         for (i, (re, im)) in shifted.into_iter().enumerate() {
             let re = re.shifted(-max_exp).to_f64()?;
             let im = im.shifted(-max_exp).to_f64()?;
             if coeffs[i].abs() > 0.0 && re == 0.0 && im == 0.0 {
-                return None;
+                flushed = true;
+                break;
             }
             scaled.push(Complex::new(re, im)?);
         }
-        (scaled, var_exp)
+        if flushed {
+            None
+        } else {
+            Some((scaled, var_exp))
+        }
+    };
+    let (coeffs, var_exp) = match scaled_attempt {
+        Some(pair) => pair,
+        None => return scaled_simultaneous_roots(&original, max_iterations, aberth),
     };
     let lead = coeffs[degree];
     let derivative = cpoly_derivative(&coeffs)?;
@@ -2389,7 +2698,44 @@ impl GaussianProcess {
                 .sum::<f64>();
         let v = forward_solve(&self.chol, &k_star);
         let k_self = gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
-        let variance = (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0);
+        // At an exact training point the latent variance is
+        // sigma_eff^2 (1 - sigma_eff^2 (A^-1)_ii) with
+        // A = K + sigma_eff^2 I, sigma_eff^2 = noise^2 +
+        // jitter (from K - K A^-1 K = sigma_eff^2 K A^-1).
+        // The direct k_self - ||L^-1 k*||^2 cancelled to 0
+        // or dust when noise << signal (variance ~1e-16
+        // against k_self ~1). The identity is used only
+        // when sigma_eff^2 < k_self, the regime where the
+        // direct form cancels; otherwise the direct form
+        // is the accurate one.
+        use crate::numeric::ScaledFloat;
+        let sigma2 = ScaledFloat::from_f64(self.hyper.noise_sd)
+            .mul(ScaledFloat::from_f64(self.hyper.noise_sd))
+            .add(ScaledFloat::from_f64(self.jitter));
+        let training = self.xs.iter().position(|xi| xi.as_slice() == x);
+        let variance = match training {
+            Some(i)
+                if sigma2.cmp_abs(ScaledFloat::from_f64(k_self)) == std::cmp::Ordering::Less =>
+            {
+                let mut e = vec![0.0; self.xs.len()];
+                e[i] = 1.0;
+                let inv_diag = back_solve(&self.chol, &forward_solve(&self.chol, &e))[i];
+                if inv_diag > 0.0 && finite(inv_diag) {
+                    let bracket =
+                        ScaledFloat::from_f64(1.0).sub(sigma2.mul(ScaledFloat::from_f64(inv_diag)));
+                    if bracket.is_negative() {
+                        // Rounding dust past the identity's
+                        // range; the direct form is no worse.
+                        (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0)
+                    } else {
+                        sigma2.mul(bracket).to_f64()?
+                    }
+                } else {
+                    (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0)
+                }
+            }
+            _ => (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0),
+        };
         (finite(mean) && finite(variance)).then_some((mean, variance))
     }
 
