@@ -763,6 +763,9 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
             }
             b"acTL" => {
+                if chunks.iter().any(|c| &c.kind == b"acTL") {
+                    report.error("png-duplicate-actl", "second acTL chunk");
+                }
                 if seen_idat {
                     report.error("png-actl-after-idat", "acTL must precede IDAT");
                 }
@@ -779,6 +782,9 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
             }
             b"fcTL" => {
+                if actl_frames.is_none() && !chunks.iter().any(|c| &c.kind == b"acTL") {
+                    report.error("png-fctl-without-actl", "fcTL without acTL");
+                }
                 fctl_count += 1;
                 if len == 26 {
                     let seq = be_u32(body, 0).unwrap_or(0);
@@ -1155,6 +1161,8 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
     }
     let mut images = 0usize;
     let mut trailer = false;
+    let mut seen_netscape = false;
+    let mut gce_pending = false;
     while pos < data.len() {
         match data[pos] {
             0x3B => {
@@ -1172,6 +1180,27 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
                 };
                 if label == 0xFE {
                     report.info("gif-comment-present", "comment extension present");
+                }
+                if label == 0xFF
+                    && data.get(pos + 2) == Some(&11)
+                    && data.get(pos + 3..pos + 14) == Some(b"NETSCAPE2.0".as_slice())
+                {
+                    if seen_netscape {
+                        report.error(
+                            "gif-duplicate-loop-extension",
+                            "second NETSCAPE2.0 loop block (ambiguous loop count)",
+                        );
+                    }
+                    seen_netscape = true;
+                }
+                if label == 0xF9 {
+                    if gce_pending {
+                        report.error(
+                            "gif-duplicate-gce",
+                            "second graphic control extension before one frame",
+                        );
+                    }
+                    gce_pending = true;
                 }
                 if label == 0xF9 {
                     // Graphic Control Extension: one 4-byte
@@ -1211,6 +1240,7 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
                 }
             }
             0x2C => {
+                gce_pending = false;
                 images += 1;
                 if pos + 10 > data.len() {
                     report.error(
@@ -1718,8 +1748,72 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
 /// Strict TIFF/BigTIFF structural audit: IFD chain and
 /// sub-IFD cycles, entry/value bounds, duplicate and
 /// out-of-order tags.
+/// Does IFD0 claim to be an image (geometry/strip tags, or
+/// no tags at all)? A metadata-only EXIF TIFF blob is not
+/// an image claim and audits on structure alone.
+fn tiff_claims_image(data: &[u8]) -> bool {
+    let le = data.starts_with(b"II");
+    let u16v = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = data.get(at..at + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32v = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64v = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = data.get(at..at + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    let (ifd0, big) = match u16v(2) {
+        Some(42) => (u32v(4).unwrap_or(0) as usize, false),
+        Some(43) => (
+            usize::try_from(u64v(8).unwrap_or(0)).unwrap_or(usize::MAX),
+            true,
+        ),
+        _ => return true,
+    };
+    let (count, header, entry) = if big {
+        (u64v(ifd0).unwrap_or(0) as usize, 8usize, 20usize)
+    } else {
+        (u16v(ifd0).unwrap_or(0) as usize, 2usize, 12usize)
+    };
+    if count == 0 || count > 512 {
+        return true;
+    }
+    (0..count).any(|i| {
+        matches!(
+            u16v(ifd0 + header + i * entry),
+            Some(256 | 257 | 262 | 273 | 324)
+        )
+    })
+}
+
 pub fn audit_tiff(data: &[u8]) -> AuditReport {
-    audit_tiff_like(data, "TIFF")
+    let mut report = audit_tiff_like(data, "TIFF");
+    // Structural walk alone called an imageless IFD and a
+    // strip past EOF clean. Audit must agree with the
+    // decoder/info path on whether an image exists.
+    if !report.has_errors() && tiff_claims_image(data) {
+        if let Err(e) = crate::tiff::tiff_info(data) {
+            report.error("tiff-no-decodable-image", e);
+        } else if let Err(e) = crate::tiff::decode_tiff(data) {
+            report.error("tiff-no-decodable-image", e);
+        }
+    }
+    report
 }
 
 /// Audit a raw EXIF TIFF blob (the payload after `Exif\0\0`,
@@ -2099,9 +2193,18 @@ pub fn audit_tga(data: &[u8]) -> AuditReport {
         );
     }
     // TGA 2.0 footer signature, when present, must be exact.
-    if data.len() >= 26 && &data[data.len() - 18..data.len() - 1] == b"TRUEVISION-XFILE" {
+    // (The old 17-byte slice vs 16-byte literal never matched.)
+    if data.len() >= 26 && &data[data.len() - 18..data.len() - 2] == b"TRUEVISION-XFILE." {
         if data[data.len() - 1] != 0 {
             report.warning("tga-bad-footer", "footer signature not NUL-terminated");
+        }
+    }
+    // Audit/decoder agreement: trailing junk, scanline-
+    // crossing RLE and out-of-range colormap indices all
+    // audited clean while the decoder refused them.
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_tga(data) {
+            report.error("tga-decoder-rejects", e);
         }
     }
     report
@@ -2230,6 +2333,13 @@ pub fn audit_ico(data: &[u8]) -> AuditReport {
                     format!("entry {i}: pixel index past the {palette_len}-entry palette"),
                 );
             }
+        }
+    }
+    // Audit/decoder agreement: trailing bytes, PNG-entry
+    // dimension mismatch and DIB compression audited clean.
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_ico(data) {
+            report.error("ico-decoder-rejects", e);
         }
     }
     report
@@ -2577,6 +2687,13 @@ pub fn audit_pcx(data: &[u8]) -> AuditReport {
                 "pcx-trailing-bytes",
                 format!("{} byte(s) after scanline data", data.len() - pos - trailer),
             );
+        }
+    }
+    // Audit/decoder agreement: palette-info, reserved
+    // filler and plane-crossing runs audited clean.
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_pcx(data) {
+            report.error("pcx-decoder-rejects", e);
         }
     }
     report

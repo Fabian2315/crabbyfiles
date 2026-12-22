@@ -163,8 +163,27 @@ pub struct DuplicateGroup {
     pub reclaimable_bytes: u64,
 }
 
+fn facts_consistent(f: &PhotoFacts) -> bool {
+    f.width > 0
+        && f.height > 0
+        && f.sharpness.is_finite()
+        && f.entropy_bits.is_finite()
+        && f.mean_rgb.iter().all(|v| v.is_finite())
+}
+
 fn exact_match(a: &PhotoFacts, b: &PhotoFacts) -> bool {
-    a.bytes > 0 && a.bytes == b.bytes && a.exact_hash != 0 && a.exact_hash == b.exact_hash
+    // Forged facts (0x0 dims, NaN stats) grouped as "exact
+    // copies" with reclaimable bytes, bypassing near-match's
+    // finite checks; identical bytes also imply identical
+    // dimensions.
+    facts_consistent(a)
+        && facts_consistent(b)
+        && a.width == b.width
+        && a.height == b.height
+        && a.bytes > 0
+        && a.bytes == b.bytes
+        && a.exact_hash != 0
+        && a.exact_hash == b.exact_hash
 }
 
 fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
@@ -319,6 +338,7 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
 pub fn group_signature(names: &[String]) -> String {
     let mut sorted: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     sorted.sort_unstable();
+    sorted.dedup();
     // Length-framed: joining with "\n" made ["a\nb","c"]
     // and ["a","b\nc"] the same group, so dismissing one
     // dismissed the other. (Signatures change vs the old
@@ -432,6 +452,17 @@ impl DismissedGroups {
     /// and the dismissal did not persist (callers must not
     /// report it saved).
     pub fn dismiss(&mut self, names: &[String]) -> bool {
+        // Forged existing signatures make save() refuse;
+        // reporting this dismissal persisted would be false.
+        let valid = |sig: &String| {
+            sig.len() == 16
+                && sig
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        };
+        if !self.signatures.iter().all(valid) {
+            return false;
+        }
         if self.signatures.len() < MAX_DISMISSED_GROUPS {
             self.signatures.insert(group_signature(names));
             true
@@ -1008,6 +1039,19 @@ pub fn contact_sheet_capacity(cols: u32) -> usize {
 /// Like [`contact_sheet`], but an error when entries would
 /// be silently dropped past the sheet capacity.
 pub fn contact_sheet_checked(entries: &[(String, Image)], cols: u32) -> Result<Image, String> {
+    // A sheet of blank labelled cells is not a successful
+    // contact sheet: inconsistent/empty entry images are an
+    // error on the checked path (the unchecked painter
+    // still blanks them rather than panicking).
+    if let Some((name, _)) = entries.iter().find(|(_, img)| {
+        img.width == 0
+            || img.height == 0
+            || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    }) {
+        return Err(format!(
+            "contact-sheet entry {name:?} has no consistent image data"
+        ));
+    }
     let capacity = contact_sheet_capacity(cols);
     if entries.len() > capacity {
         return Err(format!(

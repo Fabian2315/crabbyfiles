@@ -169,6 +169,22 @@ pub fn similarity_label(distance: u32) -> &'static str {
 /// other (union-find, so chains group together). Only groups of
 /// 2+ are returned, each sorted, groups ordered by first id.
 /// Input is capped by the caller; this is O(n^2) pairwise.
+/// Like [`duplicate_groups`], but an error past the pairwise
+/// cap instead of silently grouping only the first 5000
+/// pairs ("0 groups" was false past the cap).
+pub fn duplicate_groups_checked(
+    ids_hashes: &[(u64, u64)],
+    max_distance: u32,
+) -> Result<Vec<Vec<u64>>, String> {
+    if ids_hashes.len() > 5_000 {
+        return Err(format!(
+            "{} pairs exceeds the 5000-pair duplicate-grouping cap",
+            ids_hashes.len()
+        ));
+    }
+    Ok(duplicate_groups(ids_hashes, max_distance))
+}
+
 pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec<u64>> {
     // O(n^2) pairwise: enforce the cap here, not just in
     // callers, so a direct call cannot force unbounded work.
@@ -406,6 +422,12 @@ impl ImageAnalysis {
     pub fn summary(&self) -> String {
         if self.orientation == "empty" {
             return "No image to analyse".to_string();
+        }
+        if self.transparent_fraction >= 1.0 {
+            return format!(
+                "{} {}x{} ({:.1} MP), fully transparent",
+                self.orientation, self.width, self.height, self.megapixels
+            );
         }
         let palette = self
             .palette
