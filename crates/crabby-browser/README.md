@@ -389,6 +389,15 @@ Real today:
   `WebSocket` constructor or live socket yet, no
   `permessage-deflate`, handshake redirects not followed
   (see GAPS.md).
+- **Extension manifest model** (`src/extensions.rs`):
+  MV2/MV3 `manifest.json` parse/validate (strict bounded
+  JSON, duplicate keys refused, every diagnostic collected
+  with its JSON path), Chrome match-pattern grammar and
+  matching (`<all_urls>`, `*.host`, include/exclude globs),
+  and an install-consent inventory (permission risk tiers,
+  host-access breadth, plain-language warnings). Parse/
+  validate layer only: no extension runtime, install, or
+  `chrome.*` API yet (see GAPS.md).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -527,6 +536,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/forms.rs` -- form model, encoding, submission.
 - `src/websocket.rs` -- RFC 6455 client protocol model
   (handshake, frame codec, reassembly, state machine).
+- `src/extensions.rs` -- MV2/MV3 extension manifest
+  parse/validate, match patterns, consent inventory.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,

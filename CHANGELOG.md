@@ -49,6 +49,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   Non-UTF-8 file names are still lossy in `.trashinfo`
   (percent-encoding is over the lossy string), and
   `DeletionDate` is UTC rather than local time.
+### Browser: extension manifest model (2026-12-22)
+- **Web-extension `manifest.json` parsing/validation landed**
+  (`crates/crabby-browser/src/extensions.rs`): strict bounded
+  RFC 8259 JSON parser (depth/node/string caps, duplicate keys
+  are an error with the first value winning, lone surrogates
+  and control characters refused), MV2/MV3 validation that
+  collects every path-annotated diagnostic instead of failing
+  on the first (version format 1-4 parts/0-65535/no leading
+  zeros, `__MSG_` placeholders require `default_locale`,
+  background/action/web-accessible-resources/CSP cross-version
+  forms, MV3 `unsafe-eval`/remote-code CSP refusal, resource
+  paths cannot escape the package root), Chrome match-pattern
+  grammar and matching (`<all_urls>`, `*` scheme = http/https,
+  `*.host` = host + subdomains, port/fragment refused,
+  non-exponential glob DP), and an install-consent inventory
+  (curated permission risk tiers, unknown permissions kept
+  with a warning, host-access breadth, plain-language
+  warnings; a host pattern misplaced in MV3 `permissions` is
+  counted, never hidden). Honest limit: parse/validate layer
+  only -- no extension runtime, install/unpack, content-script
+  injection, or `chrome.*` API yet.
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus

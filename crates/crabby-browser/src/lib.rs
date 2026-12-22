@@ -78,6 +78,11 @@
 //! (handshake, frame codec, message reassembly, connection
 //! state machine); the JS `WebSocket` constructor and live
 //! socket wiring are still owed (see GAPS.md).
+//! [`extensions`] adds the web-extension manifest model
+//! (MV2/MV3 `manifest.json` parse/validate, Chrome match
+//! patterns, permission-risk/install-consent inventory);
+//! there is no extension runtime, install, or `chrome.*` API
+//! yet (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -121,6 +126,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extensions;
 pub mod favicon;
 pub mod forms;
 pub mod gzip;
@@ -219,6 +225,17 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extensions::{
+    glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
+    parse_match_pattern, Action as ExtensionAction, Background as ExtensionBackground,
+    ContentScript, Diagnostic as ManifestDiagnostic, ExtensionManifest, HostAccess,
+    HostPattern, ManifestReport, MatchPattern, Permission as ExtensionPermission,
+    Risk as PermissionRisk, SchemePattern, Severity as ManifestSeverity,
+    WebAccessibleResource, MAX_CONTENT_SCRIPTS,
+    MAX_DIAGNOSTICS as MAX_MANIFEST_DIAGNOSTICS,
+    MAX_JSON_DEPTH as MAX_MANIFEST_JSON_DEPTH, MAX_MANIFEST_BYTES, MAX_MATCH_PATTERNS,
+    MAX_PERMISSIONS as MAX_EXTENSION_PERMISSIONS,
 };
 pub use favicon::{
     capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
