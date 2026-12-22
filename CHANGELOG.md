@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office: Sheets securities/bond financial family (2026-12-22)
+- **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
+  DISC/TBILL* and AMORLINC are real evaluated functions**
+  (AI-assisted, Roshan-directed; chief lane 4), closing the
+  absent fixed-income surface (zero occurrences before, so
+  bond workbooks imported them as dead names). New
+  `crates/crabby-office/src/bond_funcs.rs`: day-count bases
+  0-4 (US/European 30/360 month-end and February rules,
+  actual/360, actual/365, ISDA actual/actual), coupon
+  schedules anchored on maturity (frequency 1/2/4,
+  month-end anchoring), quasi-coupon accrued interest,
+  clean price with Excel's one-coupon-period formula, yield
+  by bisection, Macaulay/modified duration, discount and
+  T-bill formulas, prorated linear depreciation, elementwise
+  broadcast/spill, bare .xlsx/.ods spelling round-trip.
+  Honest limits: odd-coupon ODDF*/ODDL* and AMORDEGRC still
+  absent; Excel/LibreOffice recalculation of edge semantics
+  unverified (testing backlog); no GUI function-picker entry.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

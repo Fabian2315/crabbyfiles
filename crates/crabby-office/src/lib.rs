@@ -40,6 +40,7 @@ pub mod agent;
 pub mod array_formulas;
 pub mod autocorrect;
 pub mod bibliography;
+pub mod bond_funcs;
 pub mod cf_manager;
 pub mod chart;
 pub mod compare;

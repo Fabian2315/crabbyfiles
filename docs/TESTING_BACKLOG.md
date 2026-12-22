@@ -5944,3 +5944,15 @@ app, the testing still owed before the app can be called done.
       installed through package inspection + registry
       consent, store/Omaha client, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
+
+## Office securities/bond family (2026-12-22, chief lane 4)
+- [ ] Excel/LibreOffice recalculation check for the new
+      DAYS360/YEARFRAC/COUP*/ACCRINT/PRICE/YIELD/DURATION/
+      DISC/TBILL*/AMORLINC family, especially basis-1
+      (actual/actual) denominators vs Excel's quirks,
+      TBILLEQ beyond 182 days, February 30/360 corners,
+      ACCRINT calc_method=FALSE before first interest, and
+      YEARFRAC with reversed dates (refused #NUM! here).
+- [ ] Real Windows/macOS proof and GUI function-picker
+      entry for the family; ODDF*/ODDL*/AMORDEGRC still
+      absent.

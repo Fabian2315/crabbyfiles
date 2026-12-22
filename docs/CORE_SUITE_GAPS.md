@@ -8,6 +8,21 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
+
+- Closed: `DAYS360`/`YEARFRAC`, `COUP*`, `ACCRINT`/
+  `ACCRINTM`, `PRICE`/`PRICEDISC`/`PRICEMAT`, `YIELD`/
+  `YIELDDISC`/`YIELDMAT`, `DURATION`/`MDURATION`, `DISC`/
+  `INTRATE`/`RECEIVED`, `TBILL*` and `AMORLINC` were absent
+  (zero occurrences). Now real evaluated functions
+  (`bond_funcs.rs`): day-count bases 0-4, maturity-anchored
+  coupon schedules, accrued interest, price/yield/duration,
+  discount and T-bill formulas, elementwise broadcast, bare
+  .xlsx/.ods spellings. VM tests only.
+- Still open: odd-coupon `ODDF*`/`ODDL*` and `AMORDEGRC`
+  absent, Excel/LibreOffice recalculation of edge semantics
+  unverified, no GUI function-picker entry, no
+  real-hardware proof.
 ## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
 
 - Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)

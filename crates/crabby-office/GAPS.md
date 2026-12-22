@@ -1132,3 +1132,30 @@ not callables, optional-parameter ODS spelling and
 Excel/LibreOffice recalculation of all spellings/edge
 semantics unverified (testing backlog), no GUI
 function-picker entry.
+
+Securities/bond family closed (chief lane 4, 2026-12-22):
+`DAYS360`, `YEARFRAC`, `COUPDAYBS`/`COUPDAYS`/`COUPDAYSNC`/
+`COUPNCD`/`COUPNUM`/`COUPPCD`, `ACCRINT`/`ACCRINTM`,
+`PRICE`/`PRICEDISC`/`PRICEMAT`, `YIELD`/`YIELDDISC`/
+`YIELDMAT`, `DURATION`/`MDURATION`, `DISC`/`INTRATE`/
+`RECEIVED`, `TBILLEQ`/`TBILLPRICE`/`TBILLYIELD` and
+`AMORLINC` as real evaluated functions (previously absent:
+zero occurrences, so fixed-income workbooks imported them
+as dead names). New `src/bond_funcs.rs`: day-count bases
+0-4 (US/European 30/360 with their distinct month-end and
+February rules, actual/360, actual/365, ISDA actual/actual
+split by calendar year), coupon schedules anchored on
+maturity at frequency 1/2/4 with month-end anchoring,
+quasi-coupon accrued interest incl. calc_method, clean
+price with Excel's one-coupon-period special formula,
+yield by bisection inversion, Macaulay/modified duration,
+discount-security and T-bill formulas (TBILLEQ
+semiannual form beyond 182 days), linear depreciation
+prorated over the first period, elementwise broadcast,
+bare .xlsx/.ods spelling round-trip. Still open:
+`ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/`ODDLYIELD` and
+`AMORDEGRC` absent; Excel/LibreOffice recalculation of
+edge semantics (basis-1 denominators, TBILLEQ beyond 182
+days, February 30/360 corners, ACCRINT calc-method
+corners, YEARFRAC reversed dates) unverified (testing
+backlog); no GUI function-picker entry.

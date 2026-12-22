@@ -6788,6 +6788,17 @@ mod tests {
             "_xlfn.REGEXTEST(A1,\"\\d+\")&_xlfn.REGEXEXTRACT(A1,\"\\d+\",1)&_xlfn.REGEXREPLACE(A1,\"\\d\",\"#\")"
         );
         assert_eq!(xlsx_formula_text("MYREGEXTEST(A1)"), "MYREGEXTEST(A1)");
+        // Securities/bond family: pre-2007 built-ins, bare
+        // in both .xlsx and .ods (no _xlfn. /
+        // COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"),
+            "PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("COUPNUM(A1,B1,2,1)"),
+            "COUPNUM([.A1];[.B1];2;1)"
+        );
         // GROUPBY/PIVOTBY/PERCENTOF family (Leap-50).
         assert_eq!(
             xlsx_formula_text("GROUPBY(A1:A6,C1:C6,SUM,3)+PIVOTBY(A1:A6,B1:B6,C1:C6,SUM)+PERCENTOF(C2,C2:C6)"),
