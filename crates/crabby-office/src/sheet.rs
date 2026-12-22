@@ -6784,7 +6784,12 @@ fn is_elementwise_function(name: &str) -> bool {
             | "TBILLEQ"
             | "TBILLPRICE"
             | "TBILLYIELD"
+            | "ODDFPRICE"
+            | "ODDFYIELD"
+            | "ODDLPRICE"
+            | "ODDLYIELD"
             | "AMORLINC"
+            | "AMORDEGRC"
     )
 }
 
@@ -8491,9 +8496,7 @@ impl Sheet {
                     if args.iter().any(contains_array) {
                         return Err("#VALUE!".into());
                     }
-                    return Ok(ArrayGrid::scalar(
-                        self.eval_call(name, args, visiting)?,
-                    ));
+                    return Ok(ArrayGrid::scalar(self.eval_call(name, args, visiting)?));
                 }
                 let mut grids = Vec::new();
                 for arg in args {
@@ -9990,7 +9993,7 @@ impl Sheet {
             | "COUPNUM" | "COUPPCD" | "ACCRINT" | "ACCRINTM" | "PRICE" | "PRICEDISC"
             | "PRICEMAT" | "YIELD" | "YIELDDISC" | "YIELDMAT" | "DURATION" | "MDURATION"
             | "DISC" | "INTRATE" | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD"
-            | "AMORLINC" => {
+            | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "AMORLINC" | "AMORDEGRC" => {
                 // Securities/bond family (chief lane 4,
                 // 2026-12-22): day-count bases, coupon
                 // schedules, accrued interest, price/yield/
@@ -18631,6 +18634,52 @@ mod tests {
             ),
             "0.065"
         );
+        // Odd-coupon family + AMORDEGRC (chief lane 4,
+        // 2026-12-22): Microsoft's documented examples.
+        assert_eq!(
+            put(
+                &mut s,
+                "E1",
+                "=ROUND(ODDFPRICE(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0785,0.0625,100,2,1),2)"
+            ),
+            "113.6"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "E2",
+                "=ROUND(ODDLPRICE(DATE(2008,2,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,0),2)"
+            ),
+            "99.88"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "E3",
+                "=AMORDEGRC(2400,DATE(2008,8,19),DATE(2008,12,31),300,1,0.15,1)"
+            ),
+            "776"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "E4",
+                "=AMORDEGRC(2400,DATE(2008,8,19),DATE(2008,12,31),300,1,0.15,2)"
+            ),
+            "#NUM!"
+        );
+        // Broadcast: AMORDEGRC over a column of periods
+        // spills the schedule.
+        s.set(addr("H5"), "0");
+        s.set(addr("H6"), "1");
+        s.set(addr("H7"), "20");
+        s.set(
+            addr("F1"),
+            "=AMORDEGRC(2400,DATE(2008,8,19),DATE(2008,12,31),300,H5:H7,0.15,1)",
+        );
+        assert_eq!(s.display(addr("F1")), "330");
+        assert_eq!(s.display(addr("F2")), "776");
+        assert_eq!(s.display(addr("F3")), "0");
     }
 
     #[test]
