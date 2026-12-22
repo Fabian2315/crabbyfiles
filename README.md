@@ -34,7 +34,7 @@ all **19 core suite apps** as standalone portable zips plus the full suite,
 for **Windows x64 and Linux x86_64** — **unsigned** (SmartScreen will warn;
 verify the SHA-256 first) and **macOS is not in v0.2.0** yet. Download the
 suite or any single app at [crabbyfiles.com/download](https://crabbyfiles.com/download).
-The agent API catalog carries **1,294 typed actions**; there are
+The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
 **3,117 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
@@ -421,7 +421,7 @@ development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **1,294 typed actions** — semantic operations
+Agents operate Crabby through **1,295 typed actions** — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and

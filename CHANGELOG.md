@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Clipboard proof round 9 + Media playlist tests (2026-12-22)
+- **Clipboard hostile/false-ready depth** (Remy, PR #878,
+  AI-assisted): proof round 9 across bundle/crdtmerge/exchange/
+  handoff/model/persist/share/storage/syncproto/vault with
+  runtime-constructed synthetic fixtures.
+- **Media playlist round trips pinned** (KBVKarthik, PR #879
+  fixing #821, AI:W disclosed): M3U/PLS/XSPF Unicode round-trip
+  corpus, 10,000-entry cap exact count, truncation sweep, and
+  hostile/traversal policy tests; tests only, no source change.
 ### Browser: HTTP cache directives depth (2026-12-22)
 - **RFC 5861 stale windows, request directives and fetch()
   cache modes are real** (AI-assisted, Roshan-directed):

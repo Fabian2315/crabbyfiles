@@ -7783,6 +7783,7 @@ mod catalog_pin_tests {
             "office.sheets_array_formulas_record",
             "backup.catalog_search_plan",
             "backup.catalog_search_record",
+            "backup.catalog_search_all",
             "store.ratings_histogram_list",
             "store.ratings_histogram_record",
             // Union with chief/shell-next37: 161 shell/settings
@@ -7997,7 +7998,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1294; // 1292 measured 2026-12-19 +1 search.explain_query (2026-12-22 chief 0411 lane5) +1 files.folder_customization (2026-12-22 chief 0511 lane1)
+    const CATALOG_PIN: usize = 1295; // 1292 measured 2026-12-19 +1 search.explain_query (2026-12-22 chief 0411 lane5) +1 files.folder_customization (2026-12-22 chief 0511 lane1) +1 backup.catalog_search_all wired at chief 0611 integration (facade landed 0511 lane4 unwired)
 }
 
 #[cfg(test)]
