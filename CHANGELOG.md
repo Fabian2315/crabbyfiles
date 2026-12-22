@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Search: query diagnostics + zero-result recovery (2026-12-22, Chief lane 5)
+- **Empty results now say why.** New `crabby-search`
+  `query_recovery` module validates a query against the
+  operator grammar the file index really implements: invalid
+  or empty operator values (`size:garbage`, `ext:`,
+  `dm:2026-02-30`) that fail closed to zero matches,
+  near-miss operator names (`exts:pdf`, `modifed:week`) with
+  a rewritten-query fix, marker-with-value (`empty:yes`),
+  contradictory filters (disjoint `ext:` sets,
+  `kind:file kind:folder`, empty size/date intersections),
+  and the index term caps — each with a display-safe message
+  and a usage hint.
+- **Zero-result recovery planner**: ordered, strictly
+  widening rewrites built only from the user's own tokens
+  (fix/drop broken operators, drop negations, drop date/size
+  then kind/ext/path filters, phrase to terms, OR-ify plain
+  terms, words only, first word only), de-duplicated and
+  bounded; relaxations are offered only on zero results.
+- Honest limits: tested model only — overlay rendering of
+  diagnostic/relaxation chips is integrator wiring, like
+  `explain`; no synonym expansion or invented terms (typo
+  suggestions remain `explain::suggest_corrections` over
+  candidate titles); relative-date contradiction checks are
+  shape-only, absolute dates only. AI-assisted (Muse).
+
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus
