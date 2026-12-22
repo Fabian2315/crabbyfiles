@@ -30,6 +30,20 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
+- [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
+      `Disabled` toggle on a real Mac (plutil-written and
+      installer-written agents, launchd honouring the rewritten
+      file at next login), and `.lnk` target resolution against
+      Explorer-written Startup shortcuts on real Windows (local,
+      UNC/mapped-drive, environment-block, relative-only).
+      Offline: startup/startup_binary tests incl. a Python
+      plistlib interop fixture and truncation/mutation sweeps.
+- [ ] Producer corpus: `.lnk` files from third-party installers
+      (property-store / tracker / shim extra blocks in the wild)
+      and binary plists from `plutil`/Xcode, checked in as
+      fixtures if licensing allows.
+
 ## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
 - [ ] Real-host proof: Replace staging/undo/redo on Windows
       (case-insensitive volume name spellings, folder onto
