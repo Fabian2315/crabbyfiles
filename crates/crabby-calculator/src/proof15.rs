@@ -340,3 +340,104 @@ fn proof15_biquad_magnitude_extreme_coefficients() {
         "biquad gain tiny",
     );
 }
+
+// ---------------------------------------------------------------------
+// Supplement: leap12-16 hunter tranche
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof15_lu_elimination_factor_underflow() {
+    use crate::leap13::lu_factor;
+    // Factor 1e-308/1e308 underflowed to 0, so row 1 was
+    // never eliminated: solve read [1, 0], det -1, for
+    // x + y = 1, x - y = 0 (x = y = 1/2, det -2).
+    let lu = lu_factor(&[vec![1e308, 1e308], vec![1e-308, -1e-308]]).unwrap();
+    let x = lu.solve(&[1e308, 0.0]).unwrap();
+    rel_close(x[0], 0.5, 1e-12, "lu x0");
+    rel_close(x[1], 0.5, 1e-12, "lu x1");
+    rel_close(lu.determinant().unwrap(), -2.0, 1e-12, "lu det");
+}
+
+#[test]
+fn proof15_lasso_lipschitz_underflow() {
+    use crate::leap15::lasso_ista_fista;
+    // L = (1e-200)^2 underflowed to 0 and was read as
+    // "A = 0": x = [0] certified optimal for min |a x - y|^2
+    // with a = y = 1e-200 (optimum x = 1).
+    let sol = lasso_ista_fista(&[vec![1e-200]], &[1e-200], 0.0, 100, false).unwrap();
+    rel_close(sol.x[0], 1.0, 1e-9, "lasso x");
+}
+
+#[test]
+fn proof15_tape_gradient_cancellation() {
+    use crate::leap14::Tape;
+    // Adjoint accumulation 1 - 1e308 + 1e308 read 0 for
+    // d/da (1e308 a - 1e308 a + a) = 1.
+    let mut tape = Tape::new();
+    let a = tape.var(1.0).unwrap();
+    let b = tape.scale(a, 1e308).unwrap();
+    let c = tape.scale(a, -1e308).unwrap();
+    let d = tape.add(b, c).unwrap();
+    let e = tape.add(d, a).unwrap();
+    let g = tape.gradient(e, &[a]).unwrap();
+    rel_close(g[0], 1.0, 1e-12, "tape gradient");
+}
+
+#[test]
+fn proof15_weighted_mean_cancellation() {
+    use crate::leap16::weighted_mean_variance;
+    // Scaled sum 1e-154 + 1 - 1 read 0: mean of
+    // [1, 1e154, -1e154] is 1/3.
+    let (mean, _var) = weighted_mean_variance(&[1.0, 1e154, -1e154], &[1.0, 1.0, 1.0]).unwrap();
+    rel_close(mean, 1.0 / 3.0, 1e-12, "weighted mean");
+}
+
+#[test]
+fn proof15_yield_curve_par_rate_overflow() {
+    use crate::leap14::YieldCurve;
+    // Annuity 1e308 + 1e308 overflowed: par rate read -0
+    // instead of (1 - 1e308)/(2e308) ~ -1/2.
+    let curve = YieldCurve::from_discounts(&[(1.0, 1e308), (2.0, 1e308)]).unwrap();
+    rel_close(curve.par_rate(2).unwrap(), -0.5, 1e-12, "par rate");
+}
+
+#[test]
+fn proof15_hmm_posterior_subnormal_scale() {
+    use crate::leap12::Hmm;
+    // Forward scale 1e-320: posterior refused because the
+    // internal backward pass formed 1/scale = inf, although
+    // gamma for the single state is trivially [[1]].
+    let hmm = Hmm::new(vec![1.0], vec![vec![1.0]], vec![vec![1e-320, 1.0]]).unwrap();
+    let gamma = hmm.posterior(&[0]).unwrap();
+    rel_close(gamma[0][0], 1.0, 1e-12, "hmm gamma");
+}
+
+#[test]
+fn proof15_stiff_bdf2_constant_huge() {
+    use crate::leap13::stiff_bdf2;
+    // rhs (4/3) y - (1/3) y and guess 2y - y overflowed at
+    // y = 1.7e308, refusing a constant trajectory.
+    let sol = stiff_bdf2(&|_, _| Some(vec![0.0]), 0.0, &[1.7e308], 1.0, 2, 1e-9, 1e-9).unwrap();
+    assert!(
+        sol.ys.iter().all(|y| y[0] == 1.7e308),
+        "ys {:?}",
+        sol.ys
+    );
+}
+
+#[test]
+fn proof15_bspline_derivative_difference_overflow() {
+    use crate::leap16::BSpline;
+    // Control difference 1e308 - (-1e308) overflowed before
+    // dividing by the 1e308 knot span: derivative (2, 0)
+    // was refused.
+    let spline = BSpline::new(
+        1,
+        vec![0.0, 0.0, 1e308, 1e308],
+        vec![(-1e308, 0.0), (1e308, 0.0)],
+    )
+    .unwrap();
+    let (dx, dy) = spline.eval_derivative(0.0).unwrap();
+    rel_close(dx, 2.0, 1e-12, "bspline deriv x");
+    close(dy, 0.0, 0.0, "bspline deriv y");
+}
