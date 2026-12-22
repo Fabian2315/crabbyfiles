@@ -64,6 +64,29 @@ version (currently 0.2.0, pre-release; packaging prep on
   live fetch path (see `crates/crabby-browser/GAPS.md`). VM
   tests only; the Browser TLS ROOT-store fix still awaits
   Roshan's real-Windows retest.
+### Mail: JIS X 0213 charsets (2026-12-22)
+- **JIS X 0213 mail decodes in all three of its forms**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  GAPS-owed ISO-2022-JP states: ISO-2022-JP-3/2004
+  designations `ESC $ ( O` (plane 1, 2000 revision),
+  `ESC $ ( P` (plane 2), and `ESC $ ( Q` (plane 1, 2004)
+  were refused as unknown escapes and now decode, as do the
+  sibling EUC-JISX0213/EUC-JIS-2004 (0x8F plane-2) and
+  Shift_JISX0213/Shift_JIS-2004 encodings (the
+  `shift-jisx0213` label previously mis-decoded as CP932).
+  Generated plane-1 (8,772 single-scalar + 25 two-scalar
+  sequences) and plane-2 (2,436) tables, astral scalars
+  included; the ten code points added by the 2004 revision
+  are refused under the 2000-revision labels/states, and
+  plane-2 93-27 reads U+9B1D (2000) vs U+9B1C (2004) in the
+  EUC/Shift_JIS forms. Wired through `decode_charset`, so
+  bodies, RFC 2047 encoded-words, and RFC 2231 parameters
+  all gain it. Honest limits: decode-only, 0x8F codes
+  outside the assigned plane-2 rows are refused rather
+  than reinterpreted as JIS X 0212, no real-provider
+  Japanese mailbox corpus proof yet, Mail real-Windows
+  launch retest still owed.
+
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,
   AI-assisted): proof round 9 across bundle/crdtmerge/exchange/
