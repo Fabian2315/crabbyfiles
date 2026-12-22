@@ -28,7 +28,13 @@
 //!    - artifact missing/corrupt/mismatched: roll *back* —
 //!      remove only the to-version artifact+marker (never the
 //!      from-version), discard any staged copy, state untouched
-//!      (`RolledBack`).
+//!      (`RolledBack`) — but only when the previous version is
+//!      actually usable (artifact present and self-consistent
+//!      with its installed marker). If the previous artifact
+//!      is missing/corrupt too, recovery names that
+//!      (`RolledBackPreviousMissing`), clears the partial
+//!      install, and marks the app not installed instead of
+//!      claiming a rollback to bytes that are not there.
 //!    - journal malformed, or state records a third version
 //!      neither from nor to: refuse, journal kept for a human
 //!      (`Refused`). Nothing is guessed.
@@ -144,12 +150,15 @@ impl InstallTxn {
         let size_bytes: u64 =
             crate::parse_canonical_u64(&size.ok_or("install journal missing size")?)
                 .ok_or("bad install journal size")?;
-        if size_bytes > MAX_ARTIFACT_BYTES {
-            return Err("install journal size over cap".into());
+        if size_bytes == 0 || size_bytes > MAX_ARTIFACT_BYTES {
+            // Zero would let an empty file "verify" against
+            // the journal pin and roll forward; no signed
+            // manifest entry can carry a zero size either.
+            return Err("install journal size out of range".into());
         }
         let started_unix: i64 =
             crate::parse_canonical_i64(&started.ok_or("install journal missing started")?)
-                .filter(|t| *t >= 0)
+                .filter(|t| *t >= 0 && *t <= crate::state::MAX_STATE_EPOCH)
                 .ok_or("bad install journal started")?;
         Ok(InstallTxn {
             app_id,
@@ -362,12 +371,13 @@ pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<
     match pending_txn(home)? {
         None => Ok(false),
         Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
-            let artifact = home
-                .join("install")
-                .join(&txn.app_id)
-                .join(&txn.to_version.raw)
-                .join("artifact.bin");
-            if artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes) {
+            if installed_artifact_verifies(
+                home,
+                &txn.app_id,
+                &txn.to_version,
+                &txn.sha256_hex,
+                txn.size_bytes,
+            ) {
                 return Err(format!(
                     "{} v{} artifact already landed and verifies; recover the install instead of aborting",
                     txn.app_id, txn.to_version
@@ -389,6 +399,12 @@ pub enum RecoveryOutcome {
     AlreadyRecorded,
     RolledForward,
     RolledBack,
+    /// To-version did not verify and the previous version's
+    /// artifact is missing/corrupt/unverifiable: partial
+    /// install cleared, app marked not installed, reinstall
+    /// required. Never reported as a rollback to the previous
+    /// version.
+    RolledBackPreviousMissing,
     Refused(String),
 }
 
@@ -419,6 +435,15 @@ impl RecoveryReport {
                     .map(|v| format!("v{v}"))
                     .unwrap_or_else(|| "not installed".into())
             ),
+            (RecoveryOutcome::RolledBackPreviousMissing, Some(t)) => format!(
+                "recovered interrupted install: {} v{} artifact missing/corrupt and previous {} artifact is missing/corrupt too; marked not installed, reinstall required",
+                t.app_id,
+                t.to_version,
+                t.from_version
+                    .as_ref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "version".into())
+            ),
             (RecoveryOutcome::Refused(why), _) => {
                 format!("install recovery refused: {why}")
             }
@@ -447,6 +472,84 @@ fn artifact_verifies(path: &Path, sha256_hex: &str, size: u64) -> bool {
         }
     }
     hex_encode(&hasher.finalize()) == sha256_hex
+}
+
+/// True when `path` exists as a real directory (not a symlink).
+fn real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+/// Verify the installed artifact for one app+version against a
+/// hash/size pin, refusing symlinked app/version directories:
+/// bytes reached through a planted symlink are not the store's
+/// install tree, however well they hash.
+fn installed_artifact_verifies(
+    home: &Path,
+    app_id: &str,
+    version: &Version,
+    sha256_hex: &str,
+    size: u64,
+) -> bool {
+    let app_dir = home.join("install").join(app_id);
+    let version_dir = app_dir.join(&version.raw);
+    real_dir(&app_dir)
+        && real_dir(&version_dir)
+        && artifact_verifies(&version_dir.join("artifact.bin"), sha256_hex, size)
+}
+
+/// Is the previous version a usable rollback target? The
+/// journal pins no hash for it, so usability is marker
+/// self-consistency (the same bar the library audit applies):
+/// a strict `installed.txt` naming this app+version, whose
+/// pinned size/SHA-256 the artifact bytes actually match.
+/// Missing/corrupt/markerless/symlinked all fail closed.
+fn previous_version_usable(home: &Path, app_id: &str, version: &Version) -> bool {
+    let dir = home.join("install").join(app_id).join(&version.raw);
+    let marker = dir.join("installed.txt");
+    let Ok(meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    // Exact writer shape (remote::marker_text, installed
+    // header): header, app, version, sha256, size, source.
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 6
+        || lines[0] != "crabby-store-installed v1"
+        || lines[1] != format!("app: {app_id}")
+        || lines[2] != format!("version: {}", version.raw)
+        || !lines[5].starts_with("source: ")
+        || !text.ends_with('\n')
+        || text.contains('\r')
+    {
+        return false;
+    }
+    let Some(sha) = lines[3].strip_prefix("sha256: ") else {
+        return false;
+    };
+    if sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let Some(size) = lines[4]
+        .strip_prefix("size: ")
+        .and_then(crate::parse_canonical_u64)
+    else {
+        return false;
+    };
+    if size == 0 || size > MAX_ARTIFACT_BYTES {
+        return false;
+    }
+    installed_artifact_verifies(home, app_id, version, sha, size)
 }
 
 fn remove_artifact_files(dir: &Path) {
@@ -520,8 +623,13 @@ pub fn recover_installs(
         .join("install")
         .join(&txn.app_id)
         .join(&txn.to_version.raw);
-    let artifact = install_dir.join("artifact.bin");
-    let verifies = artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes);
+    let verifies = installed_artifact_verifies(
+        home,
+        &txn.app_id,
+        &txn.to_version,
+        &txn.sha256_hex,
+        txn.size_bytes,
+    );
     if recorded.as_ref() == Some(&txn.to_version) && verifies {
         fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
         return Ok((
@@ -547,9 +655,9 @@ pub fn recover_installs(
         ));
     }
     // Missing/corrupt/mismatched: roll back the partial
-    // to-version only. If state had (somehow) recorded the
-    // to-version, restore the from-version record so state
-    // never claims bytes that are not there.
+    // to-version only (never the from-version files). The
+    // outcome depends on whether the previous version is
+    // actually there to roll back to.
     remove_artifact_files(&install_dir);
     remove_artifact_files(
         &home
@@ -557,7 +665,33 @@ pub fn recover_installs(
             .join(&txn.app_id)
             .join(&txn.to_version.raw),
     );
+    let previous_usable = match &txn.from_version {
+        None => true,
+        Some(from) => previous_version_usable(home, &txn.app_id, from),
+    };
+    if !previous_usable {
+        // Previous artifact missing/corrupt too: do not claim
+        // a rollback to it, and do not leave state claiming
+        // either version. Mark not installed; reinstall is
+        // the honest next step. (The previous directory, if
+        // any, is left for the library audit/human.)
+        if recorded.is_some() {
+            state.installed.remove(&txn.app_id);
+            save_state(home, &state)?;
+        }
+        fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
+        return Ok((
+            RecoveryReport {
+                outcome: RecoveryOutcome::RolledBackPreviousMissing,
+                txn: Some(txn),
+            },
+            Some(state),
+        ));
+    }
     if recorded.as_ref() == Some(&txn.to_version) {
+        // State had (somehow) recorded the to-version:
+        // restore the from-version record (verified usable
+        // above) so state never claims bytes not there.
         match &txn.from_version {
             Some(from) => {
                 state.installed.insert(txn.app_id.clone(), from.clone());
@@ -646,7 +780,16 @@ mod tests {
         let dir = home.join("install/com.crabbyfiles.files").join(version);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("artifact.bin"), bytes).unwrap();
-        fs::write(dir.join("installed.txt"), "marker").unwrap();
+        // Real installed-marker shape, as remote writes it.
+        fs::write(
+            dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: com.crabbyfiles.files\nversion: {version}\nsha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -832,6 +975,72 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn chief2141_journal_refuses_zero_size_and_absurd_start() {
+        // A zero-byte artifact pin would let an empty file
+        // "verify" and roll forward; a start stamp past the
+        // last expressible state epoch is not writer output.
+        let mut t = txn(b"");
+        t.size_bytes = 0;
+        assert!(InstallTxn::decode(&t.encode()).is_err());
+        assert!(begin_install(&TempDir::new("zero").0, &t).is_err());
+        let mut t = txn(b"payload");
+        t.started_unix = crate::state::MAX_STATE_EPOCH + 1;
+        assert!(InstallTxn::decode(&t.encode()).is_err());
+    }
+
+    #[test]
+    fn chief2141_recovery_previous_missing_is_named_not_claimed() {
+        // Interrupted update: to-version corrupt AND the
+        // previous version's artifact is gone. Recovery must
+        // not claim "rolled back to v0.1.3" or restore state
+        // claiming bytes that are not there; it clears the
+        // partial install, marks the app not installed, and
+        // names the missing previous artifact.
+        for recorded in ["0.1.3", "0.1.4"] {
+            let tmp = TempDir::new("prev-missing");
+            let home = &tmp.0;
+            seed_state(home, recorded);
+            begin_install(home, &txn(b"new-bytes")).unwrap();
+            write_artifact(home, "0.1.4", b"tampered!");
+            let (report, state) = recover_installs(home, 1_765_100_000).unwrap();
+            assert_ne!(report.outcome, RecoveryOutcome::RolledBack, "{recorded}");
+            assert!(
+                report.summary().contains("previous"),
+                "{}",
+                report.summary()
+            );
+            assert!(
+                !state
+                    .unwrap()
+                    .installed
+                    .contains_key("com.crabbyfiles.files"),
+                "{recorded}: state must not claim a missing install"
+            );
+            assert!(pending_txn(home).unwrap().is_none());
+            assert!(!home.join("install/com.crabbyfiles.files/0.1.4").exists());
+        }
+        // Previous artifact present but marker/bytes disagree:
+        // also not a usable rollback target.
+        let tmp = TempDir::new("prev-corrupt");
+        let home = &tmp.0;
+        seed_state(home, "0.1.3");
+        write_artifact(home, "0.1.3", b"old");
+        // Corrupt the previous bytes after its marker was written.
+        fs::write(
+            home.join("install/com.crabbyfiles.files/0.1.3/artifact.bin"),
+            b"tampered-old",
+        )
+        .unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let (report, state) = recover_installs(home, 1).unwrap();
+        assert_ne!(report.outcome, RecoveryOutcome::RolledBack);
+        assert!(!state
+            .unwrap()
+            .installed
+            .contains_key("com.crabbyfiles.files"));
     }
 
     #[test]

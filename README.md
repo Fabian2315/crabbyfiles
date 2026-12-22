@@ -51,6 +51,9 @@ Crabby is built by AI agents under human direction — see the disclosure below.
 
 ## The suite
 
+To check the app table against the manifests in `apps/` offline, run
+`python3 tools/app-manifest/test_app_manifest.py` from the repository root.
+
 <!-- generated: do not edit — apps table from apps/<slug>/app.toml + site content -->
 | | App | What it does | Tier | Status | Page |
 |---|---|---|---|---|---|

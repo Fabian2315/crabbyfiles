@@ -385,8 +385,9 @@ pub use rename::{
     RenamePlan, RenamePreview, RenameSpec, RenameStatus, RenameSummary,
 };
 pub use search::{
-    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
-    SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
+    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, RefreshStats, SearchFilters,
+    SearchIndex, SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES, MAX_CONTENT_PHRASE_TOKENS,
+    MAX_QUERY_TERMS, MAX_QUERY_TERM_CHARS,
 };
 pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,

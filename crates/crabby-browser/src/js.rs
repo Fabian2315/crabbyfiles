@@ -8377,51 +8377,90 @@ impl<'d> Interp<'d> {
         }
     }
 
-    /// All element paths matching a CSS selector (comma groups
-    /// supported), optionally scoped under a subtree path.
-    fn query_all(&self, scope: Option<&[usize]>, selector_text: &str) -> Vec<Vec<usize>> {
-        let selectors: Vec<Selector> = crate::engine::split_top_level(selector_text, ',')
-            .into_iter()
-            .filter_map(|part| crate::engine::parse_selector(part.trim()))
-            .collect();
-        if selectors.is_empty() {
-            return Vec::new();
+    /// All element paths matching a CSS selector list,
+    /// optionally scoped under a subtree path. An invalid
+    /// selector anywhere in the list is a SyntaxError (DOM
+    /// querySelector semantics), never a partial match. A
+    /// document query includes the root element; a scoped
+    /// query returns descendants only, but matching still
+    /// sees the full ancestor chain and `:scope` binds to
+    /// the scope element.
+    fn query_all(
+        &self,
+        scope: Option<&[usize]>,
+        selector_text: &str,
+    ) -> Result<Vec<Vec<usize>>, Flow> {
+        let mut selectors: Vec<Selector> = Vec::new();
+        for part in crate::engine::split_top_level(selector_text, ',') {
+            match crate::engine::parse_selector(part.trim()) {
+                Some(selector) => selectors.push(selector),
+                None => {
+                    return Err(throw_error(
+                        "SyntaxError",
+                        format!("'{selector_text}' is not a valid selector"),
+                    ));
+                }
+            }
         }
+        // Build the ancestor chain (root first) for the scope.
+        let scope_path: &[usize] = scope.unwrap_or(&[]);
+        let mut chain: Vec<&Element> = vec![&self.doc.root];
+        let mut el = &self.doc.root;
+        for &index in scope_path {
+            match el.children.get(index) {
+                Some(Node::Element(child)) => {
+                    el = child;
+                    chain.push(child);
+                }
+                _ => return Ok(Vec::new()),
+            }
+        }
+        // Document scope is the root element, past the
+        // #document wrapper; the wrapper itself is never a
+        // query candidate.
+        let scope_index = if scope.is_none() && chain[0].tag == "#document" {
+            1
+        } else {
+            chain.len() - 1
+        };
         let mut out = Vec::new();
-        // Ancestors are real references into the cloned tree so
-        // sibling/structural selector matching sees true sibling
-        // identity and position.
         fn walk<'a>(
             el: &'a Element,
             path: &mut Vec<usize>,
-            ancestors: &mut Vec<&'a Element>,
+            chain: &mut Vec<&'a Element>,
             selectors: &[Selector],
+            scope_index: usize,
+            include_self: bool,
             out: &mut Vec<Vec<usize>>,
         ) {
+            if include_self
+                && el.tag != "#document"
+                && selectors
+                    .iter()
+                    .any(|s| s.matches_scoped(chain, scope_index))
+            {
+                out.push(path.clone());
+            }
             for (index, child) in el.children.iter().enumerate() {
                 if let Node::Element(child_el) = child {
                     path.push(index);
-                    let mut chain: Vec<&Element> = ancestors.clone();
                     chain.push(child_el);
-                    if selectors.iter().any(|s| s.matches(&chain)) {
-                        out.push(path.clone());
-                    }
-                    ancestors.push(child_el);
-                    walk(child_el, path, ancestors, selectors, out);
-                    ancestors.pop();
+                    walk(child_el, path, chain, selectors, scope_index, true, out);
+                    chain.pop();
                     path.pop();
                 }
             }
         }
-        let (root, mut path) = match scope {
-            Some(scope) => match element_at(&self.doc.root, scope) {
-                Some(el) => (el.clone(), scope.to_vec()),
-                None => return Vec::new(),
-            },
-            None => (self.doc.root.clone(), Vec::new()),
-        };
-        walk(&root, &mut path, &mut Vec::new(), &selectors, &mut out);
-        out
+        walk(
+            el,
+            &mut scope_path.to_vec(),
+            &mut chain,
+            &selectors,
+            scope_index,
+            scope.is_none(),
+            &mut out,
+        );
+        Ok(out)
     }
 
     fn find_by_id(&self, id: &str) -> Option<Vec<usize>> {
@@ -8444,7 +8483,7 @@ impl<'d> Interp<'d> {
     }
 
     fn body_path(&self) -> Option<Vec<usize>> {
-        self.query_all(None, "body").into_iter().next()
+        self.query_all(None, "body").ok()?.into_iter().next()
     }
 
     // ---------------------------------------------------------- props
@@ -8803,7 +8842,11 @@ impl<'d> Interp<'d> {
                 if name == "title" {
                     let title = value.to_js_string();
                     self.doc.title = title.clone();
-                    if let Some(path) = self.query_all(None, "title").into_iter().next() {
+                    if let Some(path) = self
+                        .query_all(None, "title")
+                        .ok()
+                        .and_then(|v| v.into_iter().next())
+                    {
                         if let Some(el) = element_at_mut(&mut self.doc.root, &path) {
                             el.children = vec![Node::Text(title)];
                         }
@@ -8897,12 +8940,14 @@ impl<'d> Interp<'d> {
             "body" => self.body_path().map(Value::Element).unwrap_or(Value::Null),
             "head" => self
                 .query_all(None, "head")
+                .unwrap_or_default()
                 .into_iter()
                 .next()
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
             "documentElement" => self
                 .query_all(None, "html")
+                .unwrap_or_default()
                 .into_iter()
                 .next()
                 .map(Value::Element)
@@ -8926,7 +8971,7 @@ impl<'d> Interp<'d> {
             "querySelector" => Value::native("querySelector", |interp, _t, args| {
                 let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 Ok(interp
-                    .query_all(None, &selector)
+                    .query_all(None, &selector)?
                     .into_iter()
                     .next()
                     .map(Value::Element)
@@ -8934,12 +8979,12 @@ impl<'d> Interp<'d> {
             }),
             "querySelectorAll" => Value::native("querySelectorAll", |interp, _t, args| {
                 let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                let found = interp.query_all(None, &selector);
+                let found = interp.query_all(None, &selector)?;
                 Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
             }),
             "getElementsByTagName" => Value::native("getElementsByTagName", |interp, _t, args| {
                 let tag = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                let found = interp.query_all(None, &tag);
+                let found = interp.query_all(None, &tag).unwrap_or_default();
                 Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
             }),
             "getElementsByClassName" => {
@@ -8947,10 +8992,10 @@ impl<'d> Interp<'d> {
                     let class = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                     let selector = class
                         .split_whitespace()
-                        .map(|c| format!(".{c}"))
+                        .map(|c| format!(".{}", crate::engine::css_escape(c)))
                         .collect::<Vec<_>>()
                         .join("");
-                    let found = interp.query_all(None, &selector);
+                    let found = interp.query_all(None, &selector).unwrap_or_default();
                     Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
                 })
             }
@@ -9361,7 +9406,7 @@ impl<'d> Interp<'d> {
                 let scope = path.clone();
                 Value::native(name, move |interp, _t, args| {
                     let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                    let found = interp.query_all(scope.as_deref(), &selector);
+                    let found = interp.query_all(scope.as_deref(), &selector)?;
                     if all {
                         Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
                     } else {
@@ -23114,6 +23159,37 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("1|2|1|1|2|0|i3|1|1|2|0"), "{text}");
+    }
+
+    #[test]
+    fn query_selector_scope_root_and_invalid_list() {
+        let html = r#"<html><body>
+            <div id="wrap"><p class="a">one</p><section><p class="a">two</p></section></div>
+            <h1 id="h">before</h1>
+            <script>
+              const wrap = document.getElementById("wrap");
+              const out = [
+                document.querySelector(":root").tagName,
+                document.querySelector("html > body") !== null,
+                document.querySelectorAll("*").length > 0,
+                wrap.querySelectorAll(":scope > p").length,
+                wrap.querySelectorAll(":scope p").length,
+                wrap.querySelectorAll("body p").length,
+                wrap.querySelector(":scope") === null,
+              ];
+              try { document.querySelectorAll("p, :bogus-pseudo"); out.push("no-throw"); }
+              catch (e) { out.push(e.name); }
+              try { wrap.querySelector("div >> p"); out.push("no-throw"); }
+              catch (e) { out.push(e.name); }
+              document.getElementById("h").textContent = out.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("HTML|true|true|1|2|2|true|SyntaxError|SyntaxError"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -7,6 +7,169 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Contributor docs: app-table drift check (2026-12-21)
+- Removed 18 closed seed-issue links from
+  `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
+  README/manifest checker to reject duplicate or renamed
+  app-table rows with specific errors. Thanks to
+  Affan0786isOP (PR #857, LLM-only contribution as disclosed).
+### Explorer search: query language, ranking, index freshness depth (2026-12-21)
+- Negation now applies to every term kind (`!ext:pdf`, `!*.tmp`,
+  `!content:x`, `!(a|b)`; `!a|b` negates one alternative), quoted
+  phrases keep literal pipes and survive an unterminated quote,
+  matching is Unicode case-insensitive, and empty/invalid operator
+  values (`content:`, `ext:`, reversed ranges) match nothing
+  instead of silently widening the query. Queries are capped
+  (64 terms / 4096 chars per term / 64 phrase tokens) and duplicate
+  terms collapse; the wildcard matcher is iterative, so hostile
+  patterns like `*a*a*a*...b` no longer backtrack exponentially.
+  Content inside an OR group never matches rather than reading as
+  always-true; negated content excludes matching bodies in the
+  in-memory index, the persistent index, and the agent search verb
+  (same content-search permission gate).
+- Ranking: OR groups score their best alternative, duplicate terms
+  no longer double-count, prefix wildcards outrank contains
+  wildcards, and far-future mtimes decay instead of pinning recency
+  at the maximum.
+- Freshness: the in-memory `SearchIndex` replaces same-path entries
+  instead of duplicating them and gains `refresh_tree` (added /
+  updated / removed reconciliation for changed, deleted, and
+  renamed-away entries) plus `remove_path`/`remove_subtree`; a
+  pruned incremental `FileIndex::update` now honours a changed
+  junk-dir exclusion instead of resurrecting skipped subtrees.
+### Browser: CSS selector/cascade depth (2026-12-21)
+- Cascade layers are real: `@layer` named/anonymous/nested/
+  dotted layers and order statements order the cascade before
+  specificity (unlayered beats layered for normal style,
+  `!important` reverses layer order, inline tiers preserved),
+  including `@import ... layer(...)`/`supports(...)`/media
+  conditions and layers inside style rules. CSS nesting works
+  (`&` as `:is(parent)`, implicit descendant, leading
+  combinators, nested `@media`/`@layer`/`@supports`, chunk
+  order around nested rules).
+- Selectors: full ident/string escape decoding (hex escapes,
+  ident-start validation), namespace prefixes, repeated `#id`,
+  forgiving `:is`/`:where` lists (an invalid selector still
+  drops a whole style rule / throws in querySelector),
+  pseudo-element placement/arity validation, strict An+B
+  grammar plus `:nth-child(an+b of S)`, `:lang`, `:dir`,
+  `:scope`, `:read-write`, `:defined`, `:open`,
+  `:placeholder-shown`, fieldset/optgroup-aware
+  `:disabled`/`:enabled`, whitespace-aware `:empty`, HTML's
+  case-insensitive attribute-value list, and the column
+  combinator (parses, never matches without column context).
+  `:root` now matches the root element, not the `#document`
+  wrapper; scoped querySelector binds `:scope` and sees
+  ancestors, and document queries include the root element.
+- Hostile stylesheets recover per spec: EOF closes blocks,
+  stray `}`/`;`/CDO/CDC are skipped, comments are token
+  boundaries (not whitespace), lookalike at-rules are skipped
+  whole, `!important` spacing/escape variants parse and
+  trailing junk drops the declaration, and at-rule/selector
+  nesting stays capped without stack overflow.
+- Honest limits: `@scope` and `@starting-style` blocks are
+  skipped, named namespaces never match (no `@namespace`
+  registry), `revert-layer` still approximates as `inherit`,
+  and layers declared inside a false `@supports` do not
+  register their order.
+### Mail: local filter/rules engine depth (2026-12-21)
+- Case-insensitive matching is Unicode case folding (`ß`/`ss`,
+  final sigma, ligatures) across contains/is/starts/ends/glob
+  and tag identity; filter regex folds per character (Sieve
+  keeps `i;ascii-casemap`). Glob gains `\*`/`\?`/`\\`
+  escapes for literal metacharacters.
+- Stop-processing action truncates the rest of its own rule
+  (validation warns the tail is unreachable); recipient
+  conditions see To/Cc/Bcc; body conditions scan safe text
+  from HTML-only bodies; `AttachmentSizeAtLeast(0)` requires
+  an attachment; sender-domain matching rejects no-`@`/empty-
+  local/empty-label addresses and accepts a trailing root dot.
+- Dry-run/apply consistency: moves to Sent/Outbox are refused
+  in both, tagging at the 64-label cap reports failure instead
+  of fake success, an over-limit (>256) rule set runs nothing,
+  and only later duplicates of a rule id are skipped.
+- Conflict analysis covers any priority (later rule wins,
+  named), folded duplicates, boolean/auth/attachment/negation
+  contradictions, and reachability that ignores invalid or
+  disabled stop rules and recognises Any-mode always-true
+  conditions. JSON import refuses wrong-typed fields instead
+  of silent defaults and round-trips extreme integers.
+  Explanation details are sanitised/bounded against bidi and
+  control-character spoofing in attachment names and labels.
+- Honest limits: header conditions still see only stored
+  headers; regex folding cannot expand `ß` to `ss`; conflict
+  overlap is a labelled heuristic, not a proof.
+
+### Store: update/rollback depth — channels, rollout, recovery (2026-12-21)
+- Stable-channel devices are never offered a prerelease
+  candidate (`PrereleaseOnStable`), whatever channel the
+  manifest claims; beta/nightly/custom opted in. Entitlement
+  channel resolution likewise filters prereleases for stable
+  (a lower stable release still resolves over a higher
+  prerelease). Version-ordering hostile chain pinned by test
+  (semver precedence, numeric-vs-alphanumeric identifiers,
+  build-metadata/leading-zero/overflow spellings refused).
+- Staged rollout fails closed at every evaluator: partial
+  wave with no device/install id defers by name (never
+  bucket-the-empty-id), and a rollout percent over 100 defers
+  instead of clamping to everyone. Security/revocation
+  escapes still bypass the wave, never entitlement/channel.
+- Rollback planning re-validates even a "verified" manifest
+  (zero size, malformed hash, plain-http URL, rollout over
+  100, duplicate app ids refuse as `ManifestInvalid` before
+  any download), canonicalizes the pinned hash to lowercase,
+  and names a prerelease rollback target in warnings. The
+  unified update plan likewise blocks on an invalid manifest,
+  an invalid policy wave, or duplicate installed rows.
+  Detailed rollback names signature refusal before the
+  downgrade-across-schema block (both fail closed).
+- Interrupted-update recovery: journal refuses zero-size pins
+  and absurd start stamps; artifact verification refuses
+  symlinked app/version directories; when the new artifact
+  is corrupt and the previous version's artifact is
+  missing/corrupt/markerless too, recovery reports
+  `RolledBackPreviousMissing`, clears the partial install,
+  and marks the app not installed (reinstall required)
+  instead of claiming a rollback to bytes that are not there.
+- Honest limits: planning/policy/recovery only — no real
+  signing, store submission, or hardware proof in this slice;
+  previous-version usability is marker self-consistency
+  (unsigned), the same bar as the library audit.
+  AI-assisted (Muse, chief lane 4).
+### Shell: window/taskbar model depth, hostile snapshots (2026-12-21)
+- Window grouping: app ids canonicalize like pin ids across
+  taskbar groups, Alt-Tab ByApp tiles and the pinned/running
+  merge (padded reports fold into their pin, no second
+  button); windows with no app id are separate orphan groups
+  instead of one phantom app. Exactly one focused
+  window/button wins (first MRU report), a focused-but-
+  minimized report restores on click instead of minimizing,
+  and the focused window/button is never also urgent.
+- Alt-Tab/MRU: duplicate window ids are one window (first
+  report) in every order/grouping, duplicate/closed MRU ids
+  collapse, live windows missing from the MRU append in
+  snapshot order, minimized windows stay reachable and
+  commit restores them, grouped quick-switch skips the tile
+  containing the focused window, and committing an orphan
+  window (missing monitor/workspace) refuses instead of
+  focusing an invisible window. Orphan tiles no longer claim
+  to be on all workspaces.
+- Virtual desktops: moving the focused window to a hidden
+  workspace repairs focus to the most recent visible window
+  (the user stays; sticky windows keep focus); deleting a
+  workspace re-homes sticky windows and gives each affected
+  monitor a distinct unshown workspace when one exists;
+  switching to a workspace shown on several monitors swaps
+  one and re-homes extras instead of duplicating; a monitor
+  added with a stale workspace id falls back to a real one.
+- Pinning persistence: pin records use strict escapes
+  (foreign escapes drop the line, trailing fields ignored
+  for forward compatibility),
+  duplicate/junk prefixes cannot hide later pins within a
+  bounded scan, first occurrence fixes order, and prune
+  canonicalizes installed ids. AI-assisted (Muse, chief
+  lane 5). Real compositor/hardware proof still owed.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both

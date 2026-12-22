@@ -29,6 +29,18 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
+
+- [ ] Explorer search query/ranking/freshness depth (negation of
+  every term kind, negated content, Unicode case folding, query
+  caps, iterative wildcard, OR/dedup ranking, future-mtime
+  recency, SearchIndex refresh_tree, junk-toggle prune): model and
+  hostile tests are in `crates/core/src/search.rs` +
+  `crates/core/src/index.rs`; still owed a real Windows/macOS pass
+  for Unicode case folding against NTFS/APFS filename casing and
+  a GUI pass that invalid-operator queries (`content:`, `ext:`)
+  read as "no results" rather than a broken search box while typing.
+
 ## Chief 22:11 EST cycle owed (2026-12-17 night)
 
 - [x] crabby-agent catalog recount: stale pins (bus 422, ttev

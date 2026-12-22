@@ -39,28 +39,10 @@ Claim by commenting "claiming"; first response within 48 hours;
 human and agent credited by name. See `AGENTS.md` and
 https://crabbyfiles.com/contribute.
 
-Agent-ready seed pool (2026-12-20):
+Agent-ready seed pool (open as of 2026-12-22):
 
 - [Files: Windows name-audit property tests](https://github.com/crabbyfiles/crabbyfiles/issues/754)
-- [Archive: Crabby-written ZIP/TAR extracted by third-party tools](https://github.com/crabbyfiles/crabbyfiles/issues/755)
-- [PDF: ToUnicode CMap parser mutation sweep (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/756)
-- [Image Viewer: EXIF parser mutation sweep (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/757)
-- [Media: subtitle/lyrics parser mutation sweep (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/758)
-- [Office: formula corpus — *IFS, MATCH/INDEX, wildcards](https://github.com/crabbyfiles/crabbyfiles/issues/759)
-- [Mail: TNEF (winmail.dat) decoder mutation sweep (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/760)
-- [Browser: public-suffix / same-site test vectors](https://github.com/crabbyfiles/crabbyfiles/issues/761)
-- [Browser: CSS var()/calc() reference fixtures](https://github.com/crabbyfiles/crabbyfiles/issues/762)
-- [Calendar: RRULE edge cases vs reference (BYWEEKNO/BYYEARDAY/WKST)](https://github.com/crabbyfiles/crabbyfiles/issues/763)
-- [Notes: search correctness on a large synthetic corpus](https://github.com/crabbyfiles/crabbyfiles/issues/764)
-- [Editor: rope vs naive-model property tests](https://github.com/crabbyfiles/crabbyfiles/issues/765)
-- [Terminal: VT stream chunk-boundary equivalence](https://github.com/crabbyfiles/crabbyfiles/issues/766)
-- [Paint: QOI/TGA/PPM codec round-trip + mutation (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/767)
-- [Calculator: numeric correctness corpus vs reference](https://github.com/crabbyfiles/crabbyfiles/issues/768)
-- [Clock: DST rules vs system tzdata (incl. Egypt/Cairo)](https://github.com/crabbyfiles/crabbyfiles/issues/769)
-- [Clipboard: history codec round-trip + corruption (slice of #10)](https://github.com/crabbyfiles/crabbyfiles/issues/770)
 - [Backup: restore-fidelity diff on Linux](https://github.com/crabbyfiles/crabbyfiles/issues/771)
-- [Store: version-range edge corpus](https://github.com/crabbyfiles/crabbyfiles/issues/772)
-- [Tasks: history downsampling/retention pure-logic tests](https://github.com/crabbyfiles/crabbyfiles/issues/773)
 - [Suite i18n: French catalog native-speaker review (slice of #5)](https://github.com/crabbyfiles/crabbyfiles/issues/774)
 - [Suite i18n: Arabic RTL + truncation screenshot QA (slice of #5/#11)](https://github.com/crabbyfiles/crabbyfiles/issues/775)
 - [Terminal docs-vs-code: README keybindings verified](https://github.com/crabbyfiles/crabbyfiles/issues/776)

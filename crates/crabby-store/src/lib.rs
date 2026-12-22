@@ -3226,6 +3226,53 @@ mod tests {
     }
 
     #[test]
+    fn chief2141_version_ordering_hostile_chain() {
+        // Semver precedence chain, including numeric vs
+        // alphanumeric identifiers and identifier-count order:
+        // a downgrade must never sort as an update.
+        let chain = [
+            "1.0.0-1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1",
+            "1.1.0",
+            "2.0.0",
+            "10.0.0",
+        ];
+        for pair in chain.windows(2) {
+            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+            assert!(v(pair[1]) > v(pair[0]));
+        }
+        // Hostile spellings never parse as a version.
+        for bad in [
+            "1.0.0+build",
+            "1.0.0-",
+            "1.0.0-alpha..1",
+            "-1.0.0",
+            "+1.0.0",
+            "1.0.0-alpha_1",
+            "1.0.0-alpha/beta",
+            "18446744073709551616.0.0",
+            "1.0.0-\u{200b}rc1",
+            "V1.0.0",
+            "1.0.0-rc.01",
+            "01.0.0",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad:?}");
+        }
+        // Equal versions compare equal across accepted
+        // spellings, so neither is offered over the other.
+        assert_eq!(v("1.2"), v("1.2.0"));
+        assert_eq!(v("v1.2.0"), v("1.2.0"));
+    }
+
+    #[test]
     fn generated_at_epoch_rejects_impossible_dates() {
         assert!(generated_at_epoch("2026-02-31T00:00:00Z").is_none());
         assert!(generated_at_epoch("2025-02-29T00:00:00Z").is_none());
