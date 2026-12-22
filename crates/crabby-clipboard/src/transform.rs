@@ -848,7 +848,8 @@ fn strip_ansi(text: &str) -> String {
             '\u{1b}' => {
                 match chars.get(i + 1) {
                     Some('[') => i = skip_csi(&chars, i + 2),
-                    Some(']') => i = skip_osc(&chars, i + 2),
+                    // OSC/DCS/SOS/PM/APC string sequences.
+                    Some(']' | 'P' | 'X' | '^' | '_') => i = skip_osc(&chars, i + 2),
                     // nF sequences: intermediates 0x20..=0x2F
                     // then a final 0x30..=0x7E (e.g. ESC ( B
                     // charset select); Fe/Fs: one byte
@@ -870,7 +871,7 @@ fn strip_ansi(text: &str) -> String {
                 }
             }
             '\u{9b}' => i = skip_csi(&chars, i + 1),
-            '\u{9d}' => i = skip_osc(&chars, i + 1),
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => i = skip_osc(&chars, i + 1),
             c => {
                 out.push(c);
                 i += 1;
@@ -1776,6 +1777,9 @@ pub fn hex_encode(data: &[u8]) -> String {
 /// trimmed; embedded whitespace, separators, and `0x` prefixes
 /// are refused as ambiguous rather than guessed at.
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err("hex input exceeds the transform cap".into());
+    }
     let t = text.trim();
     if t.is_empty() {
         return Err("empty hex input".into());
@@ -1861,6 +1865,9 @@ fn b64_val(b: u8, url_safe: bool) -> Result<u32, String> {
 /// (canonical encoding), so "Zg=a", "=Zg=" and "Zh==" are
 /// refused instead of silently reinterpreted.
 fn base64_decode_inner(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err("base64 input exceeds the transform cap".into());
+    }
     // Strict: embedded whitespace is refused, not
     // filtered (hex_decode refuses "12 34" the same way);
     // callers trim outer whitespace before decoding.

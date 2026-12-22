@@ -668,7 +668,9 @@ pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
     let minute = digits(&body[11..13])? as u32;
     let second = digits(&body[13..15])? as u32;
     validate_date(year, month, day)?;
-    if hour > 23 || minute > 59 || second > 60 {
+    // A leap second (60) is refused, not clamped to 59:
+    // silently moving the instant is false-ready.
+    if hour > 23 || minute > 59 || second > 59 {
         return Err("time of day out of range".into());
     }
     Ok(CardDateTime {
@@ -677,7 +679,7 @@ pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
         day,
         hour,
         minute,
-        second: second.min(59),
+        second,
         utc,
         date_only: false,
     })
@@ -698,7 +700,7 @@ impl CardDateTime {
     /// invalid; render/duration paths validate first.
     pub fn validate(&self) -> Result<(), String> {
         validate_date(self.year, self.month, self.day)?;
-        if self.hour > 23 || self.minute > 59 || self.second > 60 {
+        if self.hour > 23 || self.minute > 59 || self.second > 59 {
             return Err("time of day out of range".into());
         }
         Ok(())
@@ -948,10 +950,27 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut closed_calendar = false;
     let mut properties = 0usize;
     let mut seen_dtstamp = false;
+    // Nested components (VALARM) inside the VEVENT:
+    // their properties are not event properties and
+    // must not claim singletons (DESCRIPTION above all).
+    let mut nested_depth = 0usize;
     let mut calendar_version: Option<String> = None;
     let mut seen_singletons: Vec<&'static str> = Vec::new();
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
+        if nested_depth > 0 {
+            if upper.starts_with("BEGIN:") {
+                nested_depth += 1;
+            } else if upper.starts_with("END:") {
+                nested_depth -= 1;
+            }
+            continue;
+        }
+        if in_event && upper.starts_with("BEGIN:") && upper != "BEGIN:VEVENT" {
+            nested_depth = 1;
+            event.other_properties += 1;
+            continue;
+        }
         match upper.as_str() {
             "BEGIN:VCALENDAR" => {
                 in_calendar = true;
@@ -1119,7 +1138,10 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         lines.push(format!("STATUS:{status}"));
     }
     if let Some(rrule) = &event.recurrence {
-        let mut value = format!("FREQ={};INTERVAL={}", rrule.freq, rrule.interval.max(1));
+        if rrule.interval == 0 {
+            return Err("RRULE INTERVAL must be at least 1".into());
+        }
+        let mut value = format!("FREQ={};INTERVAL={}", rrule.freq, rrule.interval);
         if let Some(count) = rrule.count {
             value.push_str(&format!(";COUNT={count}"));
         }

@@ -1556,6 +1556,11 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 /// with its reason and the next preference is tried; if
 /// nothing fits, that is an error listing why.
 pub fn negotiate_format(entry: &Entry, caps: TargetCaps) -> Result<NegotiatedPayload, String> {
+    // Length first: an over-cap forged entry is refused
+    // from its size alone, never scanned or rendered.
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err("refused: entry exceeds the size limit".into());
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are never shared".into());
     }
@@ -1674,8 +1679,9 @@ pub enum NearDuplicateAction {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImportConflictPolicy {
     pub near_duplicates: NearDuplicateAction,
-    /// Similarity threshold, clamped to `0.5..=1.0`;
-    /// non-finite uses the insights default.
+    /// Similarity threshold, `0.5..=1.0`; anything else
+    /// (including non-finite) is refused, not clamped or
+    /// defaulted.
     pub similarity_threshold: f64,
 }
 
@@ -1808,11 +1814,12 @@ pub fn plan_import_conflicts(
             candidates.len()
         ));
     }
-    let threshold = if policy.similarity_threshold.is_finite() {
-        policy.similarity_threshold.clamp(0.5, 1.0)
-    } else {
-        crate::insights::DEFAULT_SIMILARITY_THRESHOLD
-    };
+    if !policy.similarity_threshold.is_finite()
+        || !(0.5..=1.0).contains(&policy.similarity_threshold)
+    {
+        return Err("similarity threshold must be within 0.5..=1.0".into());
+    }
+    let threshold = policy.similarity_threshold;
     // Non-sensitive history view for near matching, capped.
     let mut examined_entries: Vec<&Entry> = Vec::new();
     let mut unexamined = 0usize;
@@ -2063,11 +2070,12 @@ pub fn apply_import_plan(
                 // duplicates the candidate: a forged plan
                 // must not merge metadata (pin, copy count)
                 // into an arbitrary unrelated entry.
-                let threshold = if plan.policy.similarity_threshold.is_finite() {
-                    plan.policy.similarity_threshold.clamp(0.5, 1.0)
-                } else {
-                    crate::insights::DEFAULT_SIMILARITY_THRESHOLD
-                };
+                if !plan.policy.similarity_threshold.is_finite()
+                    || !(0.5..=1.0).contains(&plan.policy.similarity_threshold)
+                {
+                    return Err("similarity threshold must be within 0.5..=1.0".into());
+                }
+                let threshold = plan.policy.similarity_threshold;
                 let merged = target_id
                     .and_then(|id| history.entries.iter_mut().find(|e| e.id == id))
                     .filter(|e| !e.is_sensitive())

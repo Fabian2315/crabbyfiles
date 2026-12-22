@@ -698,6 +698,33 @@ fn escaped_punct(rest: &str) -> Option<char> {
     chars.next().filter(|c| c.is_ascii_punctuation())
 }
 
+/// A code span at the start of `rest`: a run of
+/// backticks closed by a run of exactly the same
+/// length (`` ``code`` ``). Returns (content, bytes
+/// consumed). Agrees with `scan_links`, so a link
+/// inside a double-backtick span is literal in the
+/// audit and in both renderers.
+fn code_span(rest: &str) -> Option<(&str, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'`') {
+        return None;
+    }
+    let run = bytes.iter().take_while(|&&b| b == b'`').count();
+    let mut j = run;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let r = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if r == run {
+                return Some((&rest[run..j], j + r));
+            }
+            j += r;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
 /// Render inline Markdown (code spans, strong, emphasis,
 /// strikethrough, links, images, autolinks) to HTML.
 /// Everything else is escaped.
@@ -720,14 +747,12 @@ fn inline_html(text: &str) -> String {
             continue;
         }
         // Code span first: contents are literal.
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`') {
-                out.push_str("<code>");
-                out.push_str(&escape_html(&after[..end]));
-                out.push_str("</code>");
-                rest = &after[end + 1..];
-                continue;
-            }
+        if let Some((content, consumed)) = code_span(rest) {
+            out.push_str("<code>");
+            out.push_str(&escape_html(content));
+            out.push_str("</code>");
+            rest = &rest[consumed..];
+            continue;
         }
         // Image / link.
         if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
@@ -843,12 +868,10 @@ fn inline_plain(text: &str) -> String {
             rest = &rest[2..];
             continue;
         }
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`') {
-                out.push_str(&clean(&after[..end]));
-                rest = &after[end + 1..];
-                continue;
-            }
+        if let Some((content, consumed)) = code_span(rest) {
+            out.push_str(&clean(content));
+            rest = &rest[consumed..];
+            continue;
         }
         if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
             match parse_link_at(rest) {

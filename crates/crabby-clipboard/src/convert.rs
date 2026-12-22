@@ -378,8 +378,25 @@ impl Rgba {
 }
 
 /// WCAG contrast ratio between two colours, 1.0 to 21.0.
+/// Alpha is composited over the other colour first: a
+/// transparent colour has the contrast of its backdrop,
+/// never the AAA of its (invisible) RGB channels.
 pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
+    fn over(fg: Rgba, backdrop: Rgba) -> Rgba {
+        let alpha = f64::from(fg.a) / 255.0;
+        let blend =
+            |f: u8, b: u8| (f64::from(f) * alpha + f64::from(b) * (1.0 - alpha)).round() as u8;
+        Rgba {
+            r: blend(fg.r, backdrop.r),
+            g: blend(fg.g, backdrop.g),
+            b: blend(fg.b, backdrop.b),
+            a: 255,
+        }
+    }
+    let (la, lb) = (
+        over(a, b).relative_luminance(),
+        over(b, a).relative_luminance(),
+    );
     let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
     (lighter + 0.05) / (darker + 0.05)
 }
@@ -684,7 +701,11 @@ fn parse_offset(time: &str) -> Result<(&str, i64), String> {
 
 /// Format unix seconds as ISO-8601 in a fixed UTC offset.
 pub fn format_iso8601(unix: i64, utc_offset_secs: i64) -> String {
-    let offset = utc_offset_secs.clamp(-14 * 3600, 14 * 3600);
+    // The requested offset is rendered as requested:
+    // clamping it to the civil range (or truncating a
+    // seconds remainder) would label the instant with a
+    // different offset than the one applied.
+    let offset = utc_offset_secs;
     let local = unix.saturating_add(offset);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -693,8 +714,17 @@ pub fn format_iso8601(unix: i64, utc_offset_secs: i64) -> String {
         "Z".to_string()
     } else {
         let sign = if offset < 0 { '-' } else { '+' };
-        let abs = offset.abs();
-        format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+        let abs = offset.unsigned_abs();
+        if abs % 60 == 0 {
+            format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+        } else {
+            format!(
+                "{sign}{:02}:{:02}:{:02}",
+                abs / 3600,
+                (abs % 3600) / 60,
+                abs % 60
+            )
+        }
     };
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{suffix}",
@@ -706,7 +736,7 @@ pub fn format_iso8601(unix: i64, utc_offset_secs: i64) -> String {
 
 /// `Monday, 5 January 2026` in a fixed UTC offset.
 pub fn format_long_date(unix: i64, utc_offset_secs: i64) -> String {
-    let offset = utc_offset_secs.clamp(-14 * 3600, 14 * 3600);
+    let offset = utc_offset_secs;
     let days = unix.saturating_add(offset).div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
@@ -1215,10 +1245,18 @@ impl UrlParts {
     pub fn rebuild(&self, strip_tracking: bool, sort_query: bool) -> String {
         let mut query: Vec<(String, String)> = self.query.clone();
         if strip_tracking {
+            // Bracket an IPv6 host in the probe too:
+            // unbracketed, the re-parse fails and the
+            // whole query was silently dropped.
+            let probe_host = if self.host.contains(':') {
+                format!("[{}]", self.host)
+            } else {
+                self.host.clone()
+            };
             let raw = format!(
                 "{}://{}{}",
                 self.scheme,
-                self.host,
+                probe_host,
                 if query.is_empty() {
                     String::new()
                 } else {
@@ -1532,13 +1570,13 @@ pub fn parse_quantity(text: &str) -> Result<Quantity, String> {
     if dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
         return Err(format!("{t:?} is below absolute zero"));
     }
-    // Negative mass/data/volume do not exist either.
-    if matches!(
-        dimension,
-        Dimension::Mass | Dimension::Data | Dimension::Volume
-    ) && value < 0.0
-    {
+    // Negative length/mass/data/volume/time do not
+    // exist either (temperature alone is signed).
+    if dimension != Dimension::Temperature && value < 0.0 {
         return Err(format!("{t:?} is negative"));
+    }
+    if dimension == Dimension::Data && to_base(quantity).fract().abs() > 1e-9 {
+        return Err(format!("{t:?} is a fractional byte count"));
     }
     Ok(quantity)
 }
@@ -1597,12 +1635,11 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
     if quantity.dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
         return Err("quantity is below absolute zero".into());
     }
-    if matches!(
-        quantity.dimension,
-        Dimension::Mass | Dimension::Data | Dimension::Volume
-    ) && quantity.value < 0.0
-    {
+    if quantity.dimension != Dimension::Temperature && quantity.value < 0.0 {
         return Err("quantity is negative".into());
+    }
+    if quantity.dimension == Dimension::Data && to_base(quantity).fract().abs() > 1e-9 {
+        return Err("quantity is a fractional byte count".into());
     }
     let value = from_base(to_base(quantity), unit, dimension);
     if !value.is_finite() {

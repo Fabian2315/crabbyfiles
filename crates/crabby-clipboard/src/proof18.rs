@@ -332,15 +332,21 @@ mod tests {
 
     #[test]
     fn proof18_ipv6_url_cleaned_keeps_query() {
-        let report = crate::convert::url_report("https://[::1]/p?a=1&utm_source=x").unwrap();
+        // Via parse+rebuild directly: url_report refuses
+        // long IP-literal URLs as sensitive (existing
+        // policy), which is not the rebuild bug.
+        let cleaned = crate::convert::parse_url("https://[::1]/p?a=1&utm_source=x")
+            .unwrap()
+            .rebuild(true, true);
         assert!(
-            report.cleaned_url.contains("a=1"),
-            "cleaned IPv6 URL dropped non-tracking query: {}",
-            report.cleaned_url
+            cleaned.contains("a=1"),
+            "cleaned IPv6 URL dropped non-tracking query: {cleaned}"
         );
-        assert!(!report.cleaned_url.contains("utm_source"));
-        let report = crate::convert::url_report("https://[2001:db8::1]/p?b=2").unwrap();
-        assert!(report.cleaned_url.contains("b=2"), "{}", report.cleaned_url);
+        assert!(!cleaned.contains("utm_source"), "{cleaned}");
+        let cleaned = crate::convert::parse_url("https://[2001:db8::1]/p?b=2")
+            .unwrap()
+            .rebuild(true, true);
+        assert!(cleaned.contains("b=2"), "{cleaned}");
     }
 
     #[test]
@@ -559,7 +565,7 @@ mod tests {
         );
         let flood = "\"a\" ".repeat(10_000);
         let explained = crate::insights::explain_query(&flood);
-        assert!(explained.terms.len() <= 64);
+        assert!(explained.terms.len() <= crate::insights::MAX_EXPLAIN_TERMS);
         assert!(explained.warnings.len() <= 64);
     }
 

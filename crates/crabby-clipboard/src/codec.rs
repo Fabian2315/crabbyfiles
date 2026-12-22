@@ -306,6 +306,11 @@ pub fn ascii85_decode(text: &str) -> Result<Vec<u8>, String> {
         if n > u32::MAX as u64 {
             return Err("ascii85 group overflows 32 bits".into());
         }
+        if group == 5 && n == 0 {
+            // A full zero group encodes as `z`; `!!!!!`
+            // is a second spelling of the same payload.
+            return Err("non-canonical ascii85 zero group (use z)".into());
+        }
         let full = (n as u32).to_be_bytes();
         if group < 5 {
             // A short final group is canonical only when
@@ -432,6 +437,14 @@ pub fn quoted_printable_decode(text: &str) -> Result<Vec<u8>, String> {
                         .get(i + 1..i + 3)
                         .ok_or("truncated quoted-printable escape")?;
                     let s = std::str::from_utf8(hex).map_err(|_| "bad quoted-printable escape")?;
+                    // The encoder emits uppercase hex; a
+                    // lowercase escape is a second spelling.
+                    if !s
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+                    {
+                        return Err(format!("invalid quoted-printable escape ={s}"));
+                    }
                     let v = u8::from_str_radix(s, 16)
                         .map_err(|_| format!("invalid quoted-printable escape ={s}"))?;
                     out.push(v);
@@ -446,10 +459,17 @@ pub fn quoted_printable_decode(text: &str) -> Result<Vec<u8>, String> {
                 out.extend_from_slice(b"\r\n");
                 i += 2;
             }
-            b if (33..=60).contains(&b)
-                || (62..=126).contains(&b)
-                || matches!(b, b' ' | b'\t' | b'\n') =>
-            {
+            b @ (b' ' | b'\t') => {
+                // Trailing whitespace must be =XX-encoded:
+                // transports strip it, so a raw spelling
+                // cannot round-trip.
+                if matches!(bytes.get(i + 1), None | Some(b'\r') | Some(b'\n')) {
+                    return Err("trailing whitespace in quoted-printable must be encoded".into());
+                }
+                out.push(b);
+                i += 1;
+            }
+            b if (33..=60).contains(&b) || (62..=126).contains(&b) || b == b'\n' => {
                 out.push(b);
                 i += 1;
             }
@@ -1049,8 +1069,17 @@ pub fn html_entities_decode(text: &str) -> Result<String, String> {
             if value == 0 {
                 return Err("HTML entity for NUL is not allowed".into());
             }
-            char::from_u32(value)
-                .ok_or_else(|| format!("HTML entity &{body}; is not a scalar value"))?
+            let c = char::from_u32(value)
+                .ok_or_else(|| format!("HTML entity &{body}; is not a scalar value"))?;
+            // Decoding must not manufacture terminal/bidi
+            // controls the literal text could not carry
+            // safely (ESC, BEL, bidi overrides/isolates).
+            if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                return Err(format!("HTML entity &{body}; is a control character"));
+            }
+            c
         } else {
             NAMED_ENTITIES
                 .iter()

@@ -214,10 +214,23 @@ impl QueryNode {
                         return Err("query looks sensitive; refusing to evaluate or echo it".into());
                     }
                 }
-                QueryNode::Field(_) => {
+                QueryNode::Field(field) => {
                     clauses += 1;
                     if clauses > MAX_QUERY_CLAUSES {
                         return Err(format!("query has more than {MAX_QUERY_CLAUSES} clauses"));
+                    }
+                    // Field values validate against the
+                    // parser's ranges, so a hand-built tree
+                    // cannot carry semantics the grammar
+                    // forbids (and render() round-trips).
+                    let in_range = match field {
+                        FieldFilter::MinChars(n)
+                        | FieldFilter::MaxChars(n)
+                        | FieldFilter::MinLines(n) => (1..=10_000_000).contains(n),
+                        _ => true,
+                    };
+                    if !in_range {
+                        return Err("query field value out of range".into());
                     }
                 }
                 QueryNode::Not(inner) => stack.push((inner, depth + 1)),
@@ -521,8 +534,8 @@ fn parse_usize(field: &str, value: &str) -> Result<usize, String> {
     let n: usize = value
         .parse()
         .map_err(|_| format!("{field}: takes a non-negative number, not '{value}'"))?;
-    if n > 10_000_000 {
-        return Err(format!("{field}: value {n} is implausibly large"));
+    if n == 0 || n > 10_000_000 {
+        return Err(format!("{field}: value {n} is out of range"));
     }
     Ok(n)
 }

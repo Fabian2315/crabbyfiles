@@ -246,7 +246,16 @@ pub fn to_braille(text: &str, grade2: bool) -> Result<Transcription, String> {
                         out.push(cell_char(LETTER_SIGN));
                         in_number = false;
                     }
-                    if chars[i].is_ascii_uppercase() {
+                    // An all-caps contraction takes the
+                    // double capital sign, so back-
+                    // translation restores the whole word
+                    // (`THE`, not `The`).
+                    let matched_text = &chars[i..i + word.len()];
+                    if matched_text.len() > 1 && matched_text.iter().all(|c| c.is_ascii_uppercase())
+                    {
+                        out.push(cell_char(CAPITAL_SIGN));
+                        out.push(cell_char(CAPITAL_SIGN));
+                    } else if chars[i].is_ascii_uppercase() {
                         out.push(cell_char(CAPITAL_SIGN));
                     }
                     out.push(cell_char(dots(spec)));
@@ -359,7 +368,7 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
             if in_number {
                 in_number = false;
             }
-            push_cased(&mut out, word, capital_next || capital_word);
+            push_cased(&mut out, word, capital_next, capital_word);
             capital_next = false;
             i += 1;
             continue;
@@ -375,7 +384,7 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
                 out.push(digit);
             } else {
                 in_number = false;
-                push_cased(&mut out, &letter.to_string(), capital_next || capital_word);
+                push_cased(&mut out, &letter.to_string(), capital_next, capital_word);
             }
             capital_next = false;
             i += 1;
@@ -389,6 +398,9 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
                 out.push(p);
                 in_number = false;
                 capital_next = false;
+                // Capital-word state ends at punctuation:
+                // the next word is a new word.
+                capital_word = false;
             }
             None => {
                 unsupported += 1;
@@ -402,7 +414,11 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
     finish(TranscribeMode::Unbraille, text, out, unsupported, positions)
 }
 
-fn push_cased(out: &mut String, word: &str, capitalise: bool) {
+fn push_cased(out: &mut String, word: &str, capitalise: bool, all_caps: bool) {
+    if all_caps {
+        out.extend(word.chars().flat_map(|c| c.to_uppercase()));
+        return;
+    }
     if capitalise {
         let mut chars = word.chars();
         if let Some(first) = chars.next() {
