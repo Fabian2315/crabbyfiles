@@ -888,8 +888,9 @@ fn judge_extra_singletons(
     where_: &str,
     f: &mut Findings,
 ) {
-    const SINGLETONS: [u16; 11] = [
+    const SINGLETONS: [u16; 12] = [
         0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855, 0x756e, 0x000d, 0x5855, 0x2605, 0x554e,
+        0x0017,
     ];
     // Set membership, not a linear scan per tag, and a
     // capped display name: formatting a 60 KB name into
@@ -972,6 +973,23 @@ fn judge_extra_singletons(
                         malformed = true;
                         break;
                     }
+                    if sub_tag == 1 && sub_len == 24 {
+                        // FILETIME range: past year 9999 the
+                        // value clamps/wraps in readers that
+                        // apply it (zero is unset).
+                        const MAX_FILETIME: u64 = (253_402_300_799 + 11_644_473_600) * 10_000_000;
+                        for i in 0..3 {
+                            if u64le(body, sub + 4 + i * 8).is_some_and(|t| t > MAX_FILETIME) {
+                                f.warning(
+                                    "zip.ntfs-filetime-range",
+                                    format!(
+                                        "entry {name:?} {where_} NTFS extra FILETIME is past year 9999; readers clamp or wrap it"
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     sub += 4 + sub_len;
                 }
                 if malformed {
@@ -994,6 +1012,20 @@ fn judge_extra_singletons(
                     }
                     match body.get(off) {
                         Some(&size) if size <= 8 && off + 1 + size as usize <= body.len() => {
+                            let bytes = &body[off + 1..off + 1 + size as usize];
+                            let value = bytes
+                                .iter()
+                                .rev()
+                                .fold(0u64, |acc, &b| (acc << 8) | b as u64);
+                            // -1 sentinel and non-canonical
+                            // leading-zero encodings are
+                            // identity claims readers split on.
+                            if value == u32::MAX as u64
+                                || (size > 1 && bytes[size as usize - 1] == 0)
+                            {
+                                malformed = true;
+                                break;
+                            }
                             off += 1 + size as usize;
                         }
                         _ => malformed = true,
@@ -1055,8 +1087,12 @@ fn judge_extra_singletons(
                 }
             }
             0x7855 => {
-                // Old Unix UID/GID: exactly two 2-byte ids.
-                if body.len() != 4 {
+                // Old Unix UID/GID: exactly two 2-byte ids;
+                // 0xffff is the -1 sentinel in either.
+                if body.len() != 4
+                    || u16le(body, 0) == Some(0xffff)
+                    || u16le(body, 2) == Some(0xffff)
+                {
                     f.refusal(
                         "zip.extra-malformed",
                         format!("entry {name:?} {where_} Unix UID/GID (0x7855) extra is malformed"),
@@ -1112,6 +1148,18 @@ fn judge_extra_singletons(
                         ),
                     );
                 } else {
+                    // Stored CRC over the rest: a forged CRC
+                    // is ignored by ASi readers and honoured
+                    // by others, a kind/identity split.
+                    let stored_crc = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                    if stored_crc != crc32(&body[4..]) {
+                        f.refusal(
+                            "zip.asi-crc",
+                            format!(
+                                "entry {name:?} {where_} ASi Unix extra CRC does not match its body; readers split on honouring it"
+                            ),
+                        );
+                    }
                     let mode = u16::from_be_bytes([body[4], body[5]]) as u32;
                     let target = String::from_utf8_lossy(&body[14..]).into_owned();
                     match mode & 0o170000 {
@@ -1181,6 +1229,18 @@ fn judge_extra_singletons(
                         );
                     }
                 }
+            }
+            0x0017 => {
+                // Strong-encryption header: its presence is
+                // an encryption claim flag-keyed classification
+                // missed when bit 6 was clear, and strong
+                // decryption is unsupported here either way.
+                f.warning(
+                    "zip.strong-encryption-extra",
+                    format!(
+                        "entry {name:?} {where_} carries a strong-encryption header extra (0x0017); strong encryption is not supported and flag-only readers call it plain"
+                    ),
+                );
             }
             0x2605 | 0x554e => {
                 // Alternate-filename extras (ZipIt Macintosh,
@@ -2178,7 +2238,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                         }
                         for tag in [
                             0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d, 0x6375, 0x7075,
-                            0x5855, 0x2605, 0x554e,
+                            0x5855, 0x2605, 0x554e, 0x0017,
                         ] {
                             let central = bodies(extra, tag);
                             let local_b = bodies(local_extra, tag);
@@ -2855,6 +2915,12 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     let mut global_pax_size: Option<u64> = None;
     let mut global_sparse_realsize: Option<u64> = None;
     let mut global_applied = false;
+    // Pax owner overrides supersede the header uname/gname
+    // for the next entry (x) or every following entry (g):
+    // header-owner judging must not fire on a superseded
+    // header identity.
+    let mut pending_owner_override = false;
+    let mut global_owner_override = false;
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     let mut aggregate: Option<u64> = Some(0);
@@ -3189,8 +3255,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
             // bounded: uid/gid are u32 fields (a wider
             // base-256 value truncates, 2^32 to root) and
             // mtime past year 9999 overflowed/clamped.
-            if tar_octal(&block[108..116]).is_some_and(|v| v > u32::MAX as u64)
-                || tar_octal(&block[116..124]).is_some_and(|v| v > u32::MAX as u64)
+            if tar_octal(&block[108..116]).is_some_and(|v| v >= u32::MAX as u64)
+                || tar_octal(&block[116..124]).is_some_and(|v| v >= u32::MAX as u64)
                 || tar_octal(&block[136..148]).is_some_and(|v| v > 253_402_300_799)
             {
                 f.warning(
@@ -3333,7 +3399,9 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             // ids/dev numbers are u32 fields
                             // in every reader; a wider value
                             // overflowed/clamped there.
-                            if pax_u64(value).is_none_or(|v| v > u32::MAX as u64) {
+                            let sentinel = matches!(key, "uid" | "gid")
+                                && pax_u64(value) == Some(u32::MAX as u64);
+                            if sentinel || pax_u64(value).is_none_or(|v| v > u32::MAX as u64) {
                                 f.refusal(
                                     "tar.pax-bad-id",
                                     format!("pax {key} override {value:?} is not a number"),
@@ -3404,6 +3472,14 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             );
                         }
                     }
+                    if let Some(filetype) = records.get("SCHILY.filetype") {
+                        f.warning(
+                            "tar.pax-filetype",
+                            format!(
+                                "pax SCHILY.filetype={filetype:?} is a kind claim honouring extractors apply over the typeflag"
+                            ),
+                        );
+                    }
                     if records.contains_key("GNU.sparse.map") && sparse.is_none() {
                         f.refusal(
                             "tar.sparse-map",
@@ -3457,6 +3533,17 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             .filter(|(k, _)| k == "GNU.sparse.numbytes")
                             .map(|(_, v)| pax_u64(v))
                             .collect();
+                        if let Some(numblocks) = records.get("GNU.sparse.numblocks") {
+                            if pax_u64(numblocks) != Some(offsets.len() as u64) {
+                                f.refusal(
+                                    "tar.sparse-map",
+                                    format!(
+                                        "GNU.sparse.numblocks={numblocks:?} does not match the {} sparse pair(s) carried",
+                                        offsets.len()
+                                    ),
+                                );
+                            }
+                        }
                         if !offsets.is_empty() || !numbytes.is_empty() {
                             // Pairs are ordered adjacent
                             // offset,numbytes records; reversed
@@ -3509,7 +3596,11 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             }
                         }
                     }
+                    let owner_override = ["uname", "gname", "uid", "gid"]
+                        .iter()
+                        .any(|key| records.contains_key(*key));
                     if typeflag == b'x' {
+                        pending_owner_override = owner_override;
                         // Replacement x clears the prior pax
                         // set whole; stale size/name slots
                         // walked/judged by overrides core
@@ -3520,6 +3611,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         pending_pax_size = size;
                         pending_sparse_realsize = sparse;
                     } else {
+                        global_owner_override = owner_override;
                         global_name = cap_override(name.take(), &mut f);
                         global_link = cap_override(link.take(), &mut f);
                         global_pax_size = size;
@@ -3708,20 +3800,73 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 // are not "mode 0": setuid detection and
                 // ownership claims read them as something.
                 match tar_octal(&block[100..108]) {
-                    Some(mode) if mode & 0o6000 != 0 => {
-                        f.warning(
-                            "tar.setuid-mode",
-                            format!(
-                                "entry {name:?} stores setuid/setgid mode bits (never applied)"
-                            ),
-                        );
+                    Some(mode) => {
+                        if mode & 0o6000 != 0 {
+                            f.warning(
+                                "tar.setuid-mode",
+                                format!(
+                                    "entry {name:?} stores setuid/setgid mode bits (never applied)"
+                                ),
+                            );
+                        }
+                        // Mode type bits contradicting the
+                        // typeflag: kind readers split on
+                        // which claim counts. Permission-only
+                        // mode (type 0) is the usual spelling.
+                        let expected = match typeflag {
+                            b'0' | 0 | b'7' | b'1' | b'S' => Some(0o100000),
+                            b'5' | b'D' => Some(0o040000),
+                            b'2' => Some(0o120000),
+                            b'3' => Some(0o020000),
+                            b'4' => Some(0o060000),
+                            b'6' => Some(0o010000),
+                            _ => None,
+                        };
+                        let mode_type = mode & 0o170000;
+                        if mode > 0o177777
+                            || expected.is_some_and(|e| mode_type != 0 && mode_type != e)
+                        {
+                            f.warning(
+                                "tar.mode-type-mismatch",
+                                format!(
+                                    "entry {name:?} mode {mode:o} type bits contradict its typeflag; readers split on its kind"
+                                ),
+                            );
+                        }
                     }
-                    Some(_) => {}
                     None => f.refusal(
                         "tar.bad-mode",
                         format!("entry {name:?} mode field does not parse"),
                     ),
                 }
+                // Header owner names (pax spelling judged in
+                // the pax arm): uname=root beside a non-zero
+                // uid is resolved to 0 by owner-name-lookup
+                // extractors, unless a pax owner override
+                // supersedes the header identity.
+                if block[257..263].starts_with(b"ustar")
+                    && typeflag != b'S'
+                    && !pending_owner_override
+                    && !global_owner_override
+                {
+                    for (field, id_field, what) in [
+                        (&block[265..297], &block[108..116], "uname"),
+                        (&block[297..329], &block[116..124], "gname"),
+                    ] {
+                        let owner = tar_cstr(field);
+                        if matches!(owner.as_str(), "root" | "wheel")
+                            && tar_octal(id_field).is_some_and(|v| v != 0)
+                        {
+                            f.warning(
+                                "tar.owner-mismatch",
+                                format!(
+                                    "entry {name:?} header {what}={owner:?} beside a non-zero id; owner-name-lookup extractors resolve it to 0"
+                                ),
+                            );
+                        }
+                    }
+                }
+                pending_owner_override = false;
                 if tar_octal(&block[108..116]).is_none()
                     || tar_octal(&block[116..124]).is_none()
                     || tar_octal(&block[136..148]).is_none()
@@ -3731,8 +3876,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         format!("entry {name:?} uid/gid/mtime field does not parse"),
                     );
                 }
-                if tar_octal(&block[108..116]).is_some_and(|v| v > u32::MAX as u64)
-                    || tar_octal(&block[116..124]).is_some_and(|v| v > u32::MAX as u64)
+                if tar_octal(&block[108..116]).is_some_and(|v| v >= u32::MAX as u64)
+                    || tar_octal(&block[116..124]).is_some_and(|v| v >= u32::MAX as u64)
                     || tar_octal(&block[136..148]).is_some_and(|v| v > 253_402_300_799)
                 {
                     f.warning(
@@ -3940,7 +4085,7 @@ fn judge_gzip_subfield(
     body: &[u8],
     where_: &str,
     f: &mut Findings,
-) -> Option<u64> {
+) -> Option<(u16, u16, u64)> {
     if sub_id[1] == 0 {
         f.warning(
             "gzip.reserved-subfield",
@@ -3968,7 +4113,7 @@ fn judge_gzip_subfield(
             }
             sum = sum.checked_add(chunk)?;
         }
-        Some(sum)
+        Some((chlen, chcnt as u16, sum))
     })();
     if shape.is_none() {
         f.refusal(
@@ -4020,7 +4165,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
     // BGZF `BC` subfield BSIZE claims, judged once the
     // member extent is known (first and later members).
     let mut first_bgzf: Option<u16> = None;
-    let mut first_ra: Option<u64> = None;
+    let mut first_ra: Option<(u16, u16, u64)> = None;
     if flags & 0x04 != 0 {
         match u16le(data, pos) {
             Some(xlen) => {
@@ -4068,13 +4213,13 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                     first_bgzf = u16le(extra, at + 4);
                                 }
                             }
-                            if let Some(sum) = judge_gzip_subfield(
+                            if let Some(ra) = judge_gzip_subfield(
                                 sub_id,
                                 &extra[at + 4..at + 4 + sub_len],
                                 "first member",
                                 &mut f,
                             ) {
-                                first_ra = Some(sum);
+                                first_ra = Some(ra);
                             }
                             at += 4 + sub_len;
                         }
@@ -4246,7 +4391,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         let mut member_at = pos;
         let mut member_start = 0usize;
         let mut pending_bgzf: Option<u16> = None;
-        let mut pending_ra: Option<u64> = first_ra;
+        let mut pending_ra: Option<(u16, u16, u64)> = first_ra;
         let mut decoded_total: u64 = 0;
         let mut members_judged = 0usize;
         for _ in 0..1000 {
@@ -4284,7 +4429,21 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             // The RA chunk sizes must sum to the member's
             // actual deflate extent, or random-access
             // readers land at wrong chunk offsets.
-            if let Some(sum) = pending_ra.take() {
+            if let Some((chlen, chcnt, sum)) = pending_ra.take() {
+                // CHLEN is the uncompressed chunk length:
+                // decoded must fill every chunk but the
+                // last, which may be short.
+                let decoded_len = decoded.len() as u64;
+                let capacity = chlen as u64 * chcnt as u64;
+                let floor = chlen as u64 * (chcnt as u64 - 1);
+                if decoded_len > capacity || (decoded_len <= floor && decoded_len > 0) {
+                    f.refusal(
+                        "gzip.dictzip-ra",
+                        format!(
+                            "dictzip RA table (CHLEN {chlen} x CHCNT {chcnt}) does not describe the {decoded_len}-byte decoded member"
+                        ),
+                    );
+                }
                 if sum != consumed as u64 {
                     f.refusal(
                         "gzip.dictzip-ra",
@@ -4380,13 +4539,13 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                             pending_bgzf = u16le(extra, sub_at + 4);
                                         }
                                     }
-                                    if let Some(sum) = judge_gzip_subfield(
+                                    if let Some(ra) = judge_gzip_subfield(
                                         sub_id,
                                         &extra[sub_at + 4..sub_at + 4 + sub_len],
                                         "later member",
                                         &mut f,
                                     ) {
-                                        pending_ra = Some(sum);
+                                        pending_ra = Some(ra);
                                     }
                                     sub_at += 4 + sub_len;
                                 }
@@ -4535,7 +4694,7 @@ pub struct ArAudit {
 }
 
 fn ar_decimal(field: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(field).ok()?.trim();
+    let text = std::str::from_utf8(field).ok()?.trim_matches(' ');
     if text.is_empty() {
         // Blank is not zero: a blank size walked into the
         // next member as if the header were well-formed.
@@ -4604,7 +4763,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             break;
         }
         let raw_name = String::from_utf8_lossy(&header[0..16])
-            .trim_end()
+            .trim_end_matches(' ')
             .to_string();
         let Some(size) = ar_decimal(&header[48..58]) else {
             f.refusal(
@@ -4630,7 +4789,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         let mode_text = String::from_utf8_lossy(&header[40..48]);
         // Digits-only octal: from_str_radix accepts a
         // leading '+', which core's parser rejects.
-        let mode_trimmed = mode_text.trim();
+        let mode_trimmed = mode_text.trim_matches(' ');
         let mode_parsed = if !mode_trimmed.is_empty()
             && mode_trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
         {
@@ -4640,6 +4799,14 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         };
         match mode_parsed {
             Some(mode) => {
+                if mode > 0o177777 {
+                    f.warning(
+                        "ar.mode-range",
+                        format!(
+                            "member {raw_name:?} stores mode {mode:o} past st_mode; readers truncate it"
+                        ),
+                    );
+                }
                 if mode & 0o6000 != 0 {
                     f.warning(
                         "ar.setuid-mode",
@@ -4698,6 +4865,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         ) && !raw_name.starts_with('#')
             && !raw_name.starts_with('/')
             && (raw_name.contains(' ')
+                || raw_name.chars().any(|c| c.is_control())
                 || raw_name
                     .strip_suffix('/')
                     .unwrap_or(&raw_name)
@@ -4877,6 +5045,29 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                         let strings_at = 4 + ranlib_size + 4;
                         let strings = &body[strings_at..];
                         let mut bad = false;
+                        // Whole string table, not only the
+                        // referenced symbols (as GNU/longname
+                        // tables are judged): unreferenced
+                        // empty/control/format symbols are
+                        // still index content linkers read.
+                        {
+                            let mut parts: Vec<&[u8]> = strings.split(|&b| b == 0).collect();
+                            if strings.last() == Some(&0) {
+                                parts.pop();
+                            }
+                            if strings.is_empty()
+                                || parts.iter().any(|part| {
+                                    part.is_empty()
+                                        || part.iter().any(|&b| b < 0x20 || b == 0x7f)
+                                        || std::str::from_utf8(part).is_err()
+                                        || std::str::from_utf8(part).is_ok_and(|t| {
+                                            t.chars().any(|c| crate::is_invisible_format(c))
+                                        })
+                                })
+                            {
+                                bad = true;
+                            }
+                        }
                         let mut seen_syms: HashSet<&[u8]> = HashSet::new();
                         let mut prev_sym: Option<&[u8]> = None;
                         for i in 0..ranlib_size / 8 {
@@ -4917,6 +5108,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                                                 || rest[..end]
                                                     .iter()
                                                     .any(|&b| b < 0x20 || b == 0x7f)
+                                                || std::str::from_utf8(&rest[..end]).is_ok_and(
+                                                    |t| {
+                                                        t.chars()
+                                                            .any(|c| crate::is_invisible_format(c))
+                                                    },
+                                                )
                                             {
                                                 bad = true;
                                             }
@@ -5293,7 +5490,7 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     let octal = |field: &[u8]| -> Option<u64> {
-        let text = std::str::from_utf8(field).ok()?.trim();
+        let text = std::str::from_utf8(field).ok()?.trim_matches(' ');
         if text.is_empty() || !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
             return None;
         }
@@ -5446,6 +5643,22 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                 format!("{trailing} non-zero byte(s) after the cpio trailer"),
             );
             break;
+        }
+        if mtime > u32::MAX as u64 {
+            // 11-digit octal mtime is wider than the u32
+            // field newc readers carry it in: it truncates.
+            f.warning(
+                "cpio.header-field-range",
+                format!("odc entry {name:?} mtime exceeds u32; readers truncate or clamp it"),
+            );
+        }
+        if mode > 0o177777 {
+            f.warning(
+                "cpio.mode-range",
+                format!(
+                    "odc entry {name:?} stores mode {mode:o} past st_mode; readers truncate it"
+                ),
+            );
         }
         if nlink == 0 {
             f.warning(

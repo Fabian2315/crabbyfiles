@@ -113,6 +113,19 @@ impl ListingHealth {
                 && self.total_unpacked > limits.ratio_allowance_bytes)
             // Largest-entry names are judged too: empty
             // problem lists must not contradict them.
+            // Unknown-packed accounting must describe a
+            // real analyze_listing output: when every file's
+            // packed size is unknown the known total is 0
+            // and savings is None; savings can never exceed
+            // what the known-packed bytes allow.
+            && (self.packed_unknown < self.files
+                || (self.total_packed_known == 0 && self.savings_ratio.is_none()))
+            && self.savings_ratio.is_none_or(|r| {
+                self.total_unpacked == 0
+                    || r <= 1.0
+                        - self.total_packed_known as f64 / self.total_unpacked as f64
+                        + 1e-9
+            })
             && self.largest.iter().all(|(name, _)| {
                 let canonical = destination_key(name);
                 !canonical.is_empty()
@@ -544,6 +557,33 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{0fa7}' => Some("\u{0fa6}\u{0fb7}"),
         '\u{0fac}' => Some("\u{0fab}\u{0fb7}"),
         '\u{0fb9}' => Some("\u{0f90}\u{0fb5}"),
+        // Greek capital varia/oxia/macron/vrachy letters,
+        // prosgegrammeni, and Hebrew yod-hiriq: canonical
+        // decompositions the tables below did not reach
+        // (the oxia capitals decompose via the tonos
+        // capitals, e.g. U+1FBB -> U+0386 -> alpha+0301).
+        '\u{1fb8}' => Some("\u{03b1}\u{0306}"),
+        '\u{1fb9}' => Some("\u{03b1}\u{0304}"),
+        '\u{1fba}' => Some("\u{03b1}\u{0300}"),
+        '\u{1fbb}' => Some("\u{03b1}\u{0301}"),
+        '\u{1fbe}' => Some("\u{03b9}"),
+        '\u{1fc8}' => Some("\u{03b5}\u{0300}"),
+        '\u{1fc9}' => Some("\u{03b5}\u{0301}"),
+        '\u{1fca}' => Some("\u{03b7}\u{0300}"),
+        '\u{1fcb}' => Some("\u{03b7}\u{0301}"),
+        '\u{1fd8}' => Some("\u{03b9}\u{0306}"),
+        '\u{1fd9}' => Some("\u{03b9}\u{0304}"),
+        '\u{1fda}' => Some("\u{03b9}\u{0300}"),
+        '\u{1fdb}' => Some("\u{03b9}\u{0301}"),
+        '\u{1fe8}' => Some("\u{03c5}\u{0306}"),
+        '\u{1fe9}' => Some("\u{03c5}\u{0304}"),
+        '\u{1fea}' => Some("\u{03c5}\u{0300}"),
+        '\u{1feb}' => Some("\u{03c5}\u{0301}"),
+        '\u{1ff8}' => Some("\u{03bf}\u{0300}"),
+        '\u{1ff9}' => Some("\u{03bf}\u{0301}"),
+        '\u{1ffa}' => Some("\u{03c9}\u{0300}"),
+        '\u{1ffb}' => Some("\u{03c9}\u{0301}"),
+        '\u{fb1d}' => Some("\u{05d9}\u{05b4}"),
         _ => None,
     };
     if let Some(decomposed) = extra11 {
@@ -1626,6 +1666,9 @@ impl CreatePreflight {
                 .checked_add(self.directories)
                 .is_some_and(|n| n > 0 && n <= crate::MAX_CREATE_ITEMS)
             && self.total_bytes <= crate::MAX_CREATE_BYTES
+            // total_bytes accumulates from files only: a
+            // folder-only preflight quoting bytes is forged.
+            && (self.files > 0 || self.total_bytes == 0)
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -1658,11 +1701,18 @@ impl CreatePreflight {
                 .take(SHOWN)
                 .map(|p| p.to_string())
                 .collect();
-            if self.problems.len() > SHOWN {
-                parts.push(format!(
-                    "... and {} more problem(s)",
-                    self.problems.len() - SHOWN
-                ));
+            // A Truncated(n) marker stands for n suppressed
+            // problems, not one: count it as n in the tail.
+            let total: usize = self
+                .problems
+                .iter()
+                .map(|p| match p {
+                    CreateProblem::Truncated(n) => *n,
+                    _ => 1,
+                })
+                .sum();
+            if total > SHOWN {
+                parts.push(format!("... and {} more problem(s)", total - SHOWN));
             }
             format!("Not ready: {}", parts.join("; "))
         }

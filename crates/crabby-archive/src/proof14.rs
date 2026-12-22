@@ -839,8 +839,8 @@ fn proof14_fold_greek_hebrew_presentation() {
     let pairs = [
         ("\u{1fbb}.txt", "\u{3ac}.txt"),
         ("\u{1fcb}.txt", "\u{3ae}.txt"),
-        ("\u{1fdb}.txt", "\u{3ca}.txt"),
-        ("\u{1feb}.txt", "\u{3cb}.txt"),
+        ("\u{1fdb}.txt", "\u{3af}.txt"),
+        ("\u{1feb}.txt", "\u{3cd}.txt"),
         ("\u{1ffb}.txt", "\u{3ce}.txt"),
         ("\u{1fbe}.txt", "\u{3b9}.txt"),
         ("\u{fb1d}.txt", "\u{5d9}\u{5b4}.txt"),
@@ -1141,7 +1141,7 @@ fn proof14_listing_summary_link_bytes_folders() {
 // ------------------------------------------------------------ agent / edit / misc
 
 fn agent14(doc: ArchiveDoc) -> crate::agent::AgentApi {
-    use crate::agent::{AgentApi, AgentEditOp, AgentPermissions};
+    use crate::agent::{AgentApi, AgentPermissions};
     let perms = AgentPermissions {
         can_read: true,
         can_read_content: true,
@@ -1201,9 +1201,9 @@ fn proof14_agent_sensitive_drive_relative() {
     // `C:.env` / `C:.ssh/config`: the ADS stem split
     // judged only `C`, never the credential remainder.
     for name in ["C:.env", "C:.ssh/config"] {
-        let bytes = create_archive(CreateSpec::default(), &[item(name, b"SECRET")]).unwrap();
-        let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
-        let mut api = agent14(doc);
+        // Forged listing: create_archive itself refuses
+        // the drive spelling, a hostile archive carries it.
+        let mut api = agent14(doc14(vec![forged_entry(0, name, 6)]));
         assert!(
             api.read_entry(0, 0).is_err(),
             "drive-relative sensitive {name:?} read through agent"
@@ -1322,6 +1322,14 @@ fn proof14_queue_unreadable_dir_not_empty_success() {
     std::fs::write(tree.join("a.txt"), b"hi").unwrap();
     std::fs::write(locked.join("secret.txt"), b"hi").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root: mode 000 does not make the
+        // directory unreadable, so the shape cannot be
+        // exercised here.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let mut queue = DropQueue::new();
     queue.add_paths(&[tree.clone()]);
     let expanded = queue.expand();

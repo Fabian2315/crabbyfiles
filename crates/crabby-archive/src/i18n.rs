@@ -28,7 +28,11 @@ impl Locale {
             None => (s, None),
         };
         if modifier.is_some_and(|m| {
+            // Modifier segments start and end alphanumeric:
+            // `@-` / `@_` name no modifier.
             m.is_empty()
+                || !m.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                || !m.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
                 || !m
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -45,7 +49,12 @@ impl Locale {
             None => (main, None),
         };
         if codeset.is_some_and(|cs| {
-            cs.is_empty() || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            // Codesets start/end alphanumeric (`UTF-8`, not
+            // `---` or `UTF-8-`).
+            cs.is_empty()
+                || !cs.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                || !cs.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         }) {
             return None;
         }
@@ -53,8 +62,13 @@ impl Locale {
         let head = parts.next().unwrap_or("").to_ascii_lowercase();
         let territory = parts.next();
         if parts.next().is_some()
-            || territory
-                .is_some_and(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
+            || territory.is_some_and(|t| {
+                // Territory is two ASCII letters or three
+                // digits (ISO 3166 / UN M.49): `fr_1`,
+                // `fr_1234`, and `fr_FRANCE` are not locales.
+                !((t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+                    || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit())))
+            })
         {
             return None;
         }

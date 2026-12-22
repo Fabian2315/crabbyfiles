@@ -993,8 +993,15 @@ impl EntryView {
             // lowercase/padded "stored" folder must not
             // earn the generic overhead allowance and
             // hide its payload under it.
-            let method = self.method.trim();
-            if method.eq_ignore_ascii_case("stored") {
+            // Invisible-format/control suffixes do not
+            // launder the spelling, and Copy is stored.
+            let method: String = self
+                .method
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && !is_invisible_format(*c))
+                .collect();
+            if method.eq_ignore_ascii_case("stored") || method.eq_ignore_ascii_case("copy") {
                 0
             } else if method.eq_ignore_ascii_case("deflate") {
                 8
@@ -1851,9 +1858,24 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                                         v += 8;
                                     }
                                 }
-                                if v + 4 <= data.len() {
-                                    data[v..v + 4].copy_from_slice(&0u32.to_le_bytes());
+                                // The ZIP64 disk value gets the
+                                // same beyond-set check as the
+                                // classic spelling, and the
+                                // zero-write must land inside
+                                // the extra field, not in the
+                                // comment/next header.
+                                if v + 4 > extra_end || v + 4 > data.len() {
+                                    return Err(ArchiveError::Invalid(
+                                        "split set entry ZIP64 extra is truncated before its disk field",
+                                    ));
                                 }
+                                let zip64_disk = u32at(&data, v);
+                                if zip64_disk > max_disk {
+                                    return Err(ArchiveError::Invalid(
+                                        "split set entry claims a disk beyond the volumes present",
+                                    ));
+                                }
+                                data[v..v + 4].copy_from_slice(&0u32.to_le_bytes());
                                 break;
                             }
                             off += 4 + size;
@@ -1913,7 +1935,8 @@ enum QueryToken {
     Glob(Vec<char>),
     Ext(String),
     Kind(&'static str),
-    Size(&'static str, u64),
+    /// (operator, floor bytes, threshold has a fractional remainder)
+    Size(&'static str, u64, bool),
 }
 
 impl PreparedQuery {
@@ -1954,8 +1977,8 @@ impl PreparedQuery {
                     };
                 }
                 if let Some(rest) = token.strip_prefix("size:") {
-                    if let Some((op, threshold)) = parse_size_token(rest) {
-                        return QueryToken::Size(op, threshold);
+                    if let Some((op, threshold, remainder)) = parse_size_token(rest) {
+                        return QueryToken::Size(op, threshold, remainder);
                     }
                     return QueryToken::Substring(token);
                 }
@@ -1984,7 +2007,7 @@ impl PreparedQuery {
                     && entry.file_name().rsplit_once('.').is_some_and(|(stem, e)| {
                         // A hidden file (`.txt`) has no
                         // extension; its whole name is the stem.
-                        !stem.is_empty() && e.eq_ignore_ascii_case(ext)
+                        !stem.is_empty() && e.to_lowercase() == *ext
                     })
             }
             QueryToken::Kind(kind) => match *kind {
@@ -1993,22 +2016,26 @@ impl PreparedQuery {
                 "link" => entry.is_link,
                 _ => entry.special.is_some(),
             },
-            QueryToken::Size(op, threshold) => match *op {
+            QueryToken::Size(op, threshold, remainder) => match *op {
+                // Exact fractional thresholds: 1024.9216 is
+                // not 1024 for =, >=, or <.
                 ">" => entry.size > *threshold,
-                ">=" => entry.size >= *threshold,
-                "<" => entry.size < *threshold,
+                ">=" => entry.size > *threshold || (entry.size == *threshold && !remainder),
+                "<" => entry.size < *threshold || (entry.size == *threshold && *remainder),
                 "<=" => entry.size <= *threshold,
-                _ => entry.size == *threshold,
+                _ => entry.size == *threshold && !remainder,
             },
         })
     }
 }
 
-/// Parse a `size:` token body into (operator, threshold
-/// bytes). Integer forms parse exactly (f64 rounding made
-/// `size:=9007199254740993` match the wrong size); decimal
-/// forms (`1.5mb`) go through f64 with saturation.
-fn parse_size_token(rest: &str) -> Option<(&'static str, u64)> {
+/// Parse a `size:` token body into (operator, floor
+/// threshold bytes, fractional-remainder flag). Integer
+/// and decimal forms parse exactly as rationals: f64
+/// rounding made `size:=9007199254740993` match the wrong
+/// size, saturated a 2^64 decimal threshold to u64::MAX,
+/// and truncated fractional bytes (`1.0009kb` -> 1024).
+fn parse_size_token(rest: &str) -> Option<(&'static str, u64, bool)> {
     let (op, num) = if let Some(n) = rest.strip_prefix(">=") {
         (">=", n)
     } else if let Some(n) = rest.strip_prefix("<=") {
@@ -2046,21 +2073,32 @@ fn parse_size_token(rest: &str) -> Option<(&'static str, u64)> {
     {
         return None;
     }
-    if let Ok(value) = digits.parse::<u64>() {
+    if !digits.contains('.') {
+        let value: u64 = digits.parse().ok()?;
         // Over-range thresholds are malformed tokens, not
         // a saturated u64::MAX equality.
-        return value.checked_mul(mult).map(|v| (op, v));
+        return value.checked_mul(mult).map(|v| (op, v, false));
     }
-    if !digits.contains('.') {
-        // Integer past u64::MAX: exact grammar refuses it
-        // instead of f64-repairing it into MAX.
+    let (int_part, frac_part) = digits.split_once('.')?;
+    let int_value: u128 = int_part.parse().ok()?;
+    // Keep 18 fractional digits exactly; a non-zero tail
+    // past them is remainder, never dropped.
+    let (frac_kept, tail_nonzero) = if frac_part.len() > 18 {
+        (&frac_part[..18], frac_part[18..].bytes().any(|b| b != b'0'))
+    } else {
+        (frac_part, false)
+    };
+    let frac_value: u128 = frac_kept.parse().ok()?;
+    let denom: u128 = 10u128.checked_pow(frac_kept.len() as u32)?;
+    let numer = frac_value.checked_mul(mult as u128)?;
+    let total = int_value
+        .checked_mul(mult as u128)?
+        .checked_add(numer / denom)?;
+    let remainder = numer % denom != 0 || tail_nonzero;
+    if total > u64::MAX as u128 || (total == u64::MAX as u128 && remainder) {
         return None;
     }
-    let value: f64 = digits.parse().ok()?;
-    if !value.is_finite() || value < 0.0 || value * mult as f64 > u64::MAX as f64 {
-        return None;
-    }
-    Some((op, (value * mult as f64) as u64))
+    Some((op, total as u64, remainder))
 }
 
 /// Iterative glob match (`*` any run, `?` one char), no
@@ -2156,7 +2194,7 @@ impl Drop for DestCleanupGuard {
 
 /// Count central-directory entries carrying a comment
 /// (bounded walk; 0 when the directory cannot be walked).
-fn zip_entry_comment_count(data: &[u8]) -> usize {
+fn zip_entry_comment_count(data: &[u8], selected: &[usize]) -> usize {
     let Some(probe) = probe::probe_zip(data) else {
         return 0;
     };
@@ -2167,7 +2205,7 @@ fn zip_entry_comment_count(data: &[u8]) -> usize {
         return 0;
     };
     let mut count = 0usize;
-    for _ in 0..probe.entries_total {
+    for index in 0..probe.entries_total {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
             return 0;
         }
@@ -2178,7 +2216,7 @@ fn zip_entry_comment_count(data: &[u8]) -> usize {
         let (Some(name), Some(extra), Some(comment)) = (u16at(28), u16at(30), u16at(32)) else {
             return 0;
         };
-        if comment > 0 {
+        if comment > 0 && selected.contains(&(index as usize)) {
             count += 1;
         }
         pos += 46 + name + extra + comment;
@@ -2548,12 +2586,26 @@ impl ArchiveDoc {
             .iter()
             .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
             .count();
+        // Unpacked bytes describe the same counted files:
+        // link/special declared sizes are not file bytes.
+        let file_bytes = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
+        let folders = self.entries.iter().filter(|e| e.is_dir).count();
         let mut out = format!(
             "{}: {} files, {} unpacked",
             self.format.label(),
             files,
-            format_size(self.total_unpacked())
+            format_size(file_bytes)
         );
+        if folders > 0 {
+            out.push_str(&format!(
+                ", {folders} folder{}",
+                if folders == 1 { "" } else { "s" }
+            ));
+        }
         let links = self.entries.iter().filter(|e| e.is_link).count();
         if links > 0 {
             out.push_str(&format!(", {links} link(s)"));
@@ -3500,6 +3552,11 @@ impl ArchiveDoc {
             if entry.is_link {
                 return Err(link_refusal(entry));
             }
+            if entry.split && self.volume_count <= 1 {
+                return Err(ArchiveError::Unsupported(
+                    "split entry: this archive does not hold the complete volume set",
+                ));
+            }
             if let Some(kind) = entry.special {
                 return Err(ArchiveError::UnsafePath(format!(
                     "{} ({kind} entry; special files list only)",
@@ -3890,22 +3947,39 @@ impl ArchiveDoc {
         // Stored modes are never applied: name entries
         // whose stored mode is private/executable/setuid so
         // the widening (or exec loss) is not silent.
-        for (_, entry, _, _) in &plan {
-            if entry.is_dir || report.mode_warnings.len() >= 64 {
-                continue;
-            }
-            if let Some(mode) = entry
-                .detail
-                .strip_prefix("mode ")
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|oct| u32::from_str_radix(oct, 8).ok())
-            {
-                if mode & 0o6000 != 0 || mode & 0o111 != 0 || mode & 0o044 != 0o044 {
-                    report.mode_warnings.push(format!(
-                        "{}: stored mode {mode:04o} not applied (extracted with default permissions)",
-                        entry.name
-                    ));
+        {
+            // Only files actually written: a Skip-kept file
+            // was not extracted with default permissions.
+            // The cap counts its tail, never drops it.
+            let written: std::collections::HashSet<&Path> =
+                report.written.iter().map(|p| p.as_path()).collect();
+            let mut suppressed = 0usize;
+            for (_, entry, path, _) in &plan {
+                if entry.is_dir || !written.contains(path.as_path()) {
+                    continue;
                 }
+                if let Some(mode) = entry
+                    .detail
+                    .strip_prefix("mode ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|oct| u32::from_str_radix(oct, 8).ok())
+                {
+                    if mode & 0o6000 != 0 || mode & 0o111 != 0 || mode & 0o044 != 0o044 {
+                        if report.mode_warnings.len() < 64 {
+                            report.mode_warnings.push(format!(
+                                "{}: stored mode {mode:04o} not applied (extracted with default permissions)",
+                                entry.name
+                            ));
+                        } else {
+                            suppressed += 1;
+                        }
+                    }
+                }
+            }
+            if suppressed > 0 {
+                report.mode_warnings.push(format!(
+                    "... and {suppressed} more mode warning(s) (truncated)"
+                ));
             }
         }
         dest_guard.armed = false;
@@ -5064,6 +5138,9 @@ impl ConvertPlan {
             && self.indices.windows(2).all(|w| w[0] < w[1])
             && self.encrypted <= self.files
             && self.indices.len() <= MAX_CREATE_ITEMS
+            && self.indices.iter().all(|&i| i < MAX_LISTED_ENTRIES)
+            // total_unpacked accumulates from files only.
+            && (self.files > 0 || self.total_unpacked == 0)
             && self.total_unpacked <= MAX_CREATE_BYTES
     }
     pub fn summary(&self) -> String {
@@ -5115,8 +5192,10 @@ impl ConvertReport {
         // An empty conversion or zero-byte output cannot
         // have been reopened and verified, however the
         // counts line up.
-        let plausible = expected.is_some_and(|n| n > 0)
+        let plausible = expected.is_some_and(|n| n > 0 && n <= MAX_CREATE_ITEMS)
             && self.bytes_out > 0
+            && self.bytes_out <= MAX_ARCHIVE_BYTES
+            && self.bytes_in <= MAX_CREATE_BYTES
             && (self.files > 0 || self.bytes_in == 0);
         let verified = if plausible
             && expected == Some(self.verified_entries)
@@ -5266,7 +5345,7 @@ impl ArchiveDoc {
     /// entries, so the report must name the loss instead of
     /// presenting the output as the package in another
     /// container. Empty for formats with nothing to drop.
-    pub(crate) fn conversion_warnings(&self) -> Vec<String> {
+    pub(crate) fn conversion_warnings(&self, selected: &[usize]) -> Vec<String> {
         let mut warnings = Vec::new();
         match self.format {
             ArchiveKind::Deb => {
@@ -5336,8 +5415,12 @@ impl ArchiveDoc {
                     }
                 }
                 if let Ok(listed) = list_zip(&self.data) {
-                    let executable = listed
+                    // Per-entry warnings describe the
+                    // selection carried, not entries left
+                    // behind.
+                    let executable = selected
                         .iter()
+                        .filter_map(|&i| listed.get(i))
                         .filter(|e| !e.is_dir && (e.external_attrs >> 16) & 0o111 != 0)
                         .count();
                     if executable > 0 {
@@ -5347,7 +5430,7 @@ impl ArchiveDoc {
                         ));
                     }
                 }
-                let commented = zip_entry_comment_count(&self.data);
+                let commented = zip_entry_comment_count(&self.data, selected);
                 if commented > 0 {
                     warnings.push(format!(
                         "per-entry ZIP comments on {commented} entr{} are not carried into the converted archive",
@@ -5361,9 +5444,9 @@ impl ArchiveDoc {
         // entry detail) drop silently unless named, exactly
         // as ZIP exec bits are named above.
         if self.format != ArchiveKind::Core(ArchiveFormat::Zip) {
-            let executable = self
-                .entries
+            let executable = selected
                 .iter()
+                .filter_map(|&i| self.entries.get(i))
                 .filter(|e| !e.is_dir)
                 .filter(|e| {
                     e.detail
@@ -5487,6 +5570,15 @@ impl ArchiveDoc {
                 plan.problems.push(format!(
                     "{}; links are never carried into a new archive",
                     link_refusal(entry)
+                ));
+            }
+            if entry.split && self.volume_count <= 1 {
+                // A split entry in a doc holding no complete
+                // set is a fragment: health counts it, so
+                // convert must not plan it ready.
+                plan.problems.push(format!(
+                    "{} is split across volumes this archive does not hold",
+                    entry.name
                 ));
             }
             if let Some(kind) = entry.special {
@@ -5673,7 +5765,7 @@ impl ArchiveDoc {
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
             warnings: {
-                let mut warnings = self.conversion_warnings();
+                let mut warnings = self.conversion_warnings(&plan.indices);
                 warnings.extend(mtime_clamp_warnings(&items, &reopened));
                 warnings
             },
@@ -6631,6 +6723,11 @@ fn expand_path(
         return Ok(());
     }
     if meta.is_dir() {
+        // Read the directory before including it: an
+        // unreadable directory included as an empty folder
+        // while the warning said "skipped" was a false
+        // success for its whole subtree.
+        let read_dir = fs::read_dir(path)?;
         out.push(CreateItem {
             archive_name: archive_name.to_string(),
             data: Vec::new(),
@@ -6640,7 +6737,7 @@ fn expand_path(
         // Unreadable children are named in warnings, never
         // silently dropped from the archive.
         let mut children: Vec<PathBuf> = Vec::new();
-        for entry in fs::read_dir(path)? {
+        for entry in read_dir {
             // Bound the child list itself: a directory with
             // millions of entries must hit the item cap
             // before it is materialized, not after.

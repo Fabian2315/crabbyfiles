@@ -292,6 +292,16 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             }) {
                 directory_disagreement = true;
             }
+            // Record version fields: needed must cover
+            // ZIP64 (45) within the assigned spec range,
+            // made-by host/spec within assigned values; a
+            // forged version splits readers honouring the
+            // claim from readers honouring the bytes.
+            let made_by = u16le(data, rec + 12).unwrap_or(0);
+            let needed = u16le(data, rec + 14).unwrap_or(0);
+            if !(45..=63).contains(&needed) || made_by & 0xff > 63 || made_by >> 8 > 30 {
+                directory_disagreement = true;
+            }
             let record_values = (
                 u32le(data, rec + 16)?,
                 u32le(data, rec + 20)?,
@@ -380,6 +390,24 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                     strong = true;
                 } else if flags & 0x0001 != 0 {
                     enc += 1;
+                }
+                // Strong-encryption header extra (0x0017)
+                // is an encryption claim even with bit 6
+                // clear; flag-only counting called it plain.
+                {
+                    let extra_at = pos + 46 + nl as usize;
+                    let extra_end = extra_at + el as usize;
+                    let mut at = extra_at;
+                    while at + 4 <= extra_end {
+                        let (Some(tag), Some(len)) = (u16le(data, at), u16le(data, at + 2)) else {
+                            break;
+                        };
+                        if tag == 0x0017 && method != 99 && flags & 0x0040 == 0 {
+                            enc += 1;
+                            strong = true;
+                        }
+                        at += 4 + len as usize;
+                    }
                 }
                 match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
                     Some(next) => pos = next,
@@ -474,6 +502,10 @@ pub struct TarProbe {
     /// Pax/GNU override headers with no following entry:
     /// the override names nothing (dangling).
     pub dangling_overrides: usize,
+    /// Headers whose magic/version is neither empty (v7)
+    /// nor exact ustar/GNU: layout readers split, and the
+    /// variant label must not read clean.
+    pub bad_magic_headers: usize,
 }
 
 const MAX_PROBE_TAR_HEADERS: usize = 8192;
@@ -573,6 +605,7 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         missing_end_marker: false,
         short_end_marker: false,
         dangling_overrides: 0,
+        bad_magic_headers: 0,
     };
     let mut pending_override = false;
     let mut pos = 0usize;
@@ -611,6 +644,16 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             break;
         }
         probe.headers_scanned += 1;
+        {
+            let magic = &block[257..263];
+            let version = &block[263..265];
+            let honest = (magic == b"ustar\0" && version == b"00")
+                || (magic == b"ustar " && version == b" \0")
+                || block[257..265].iter().all(|&b| b == 0);
+            if !honest {
+                probe.bad_magic_headers += 1;
+            }
+        }
         match block[156] {
             b'x' | b'L' | b'K' | b'N' => pending_override = true,
             b'g' | b'V' => {}
@@ -712,6 +755,10 @@ pub struct GzipProbe {
     pub header_crc_present: bool,
     /// OS byte: 3 = Unix, 7 = Mac, 10 = Windows NTFS, 255 = unknown.
     pub os_byte: u8,
+    /// Stored name/comment bytes were not valid UTF-8
+    /// (the strings above are lossy renderings).
+    pub name_encoding_unknown: bool,
+    pub comment_encoding_unknown: bool,
 }
 
 /// Bitwise CRC-32 (IEEE), bounded by the header sizes probed
@@ -754,7 +801,7 @@ pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
         }
         pos += xlen;
     }
-    let read_cstr = |pos: &mut usize| -> Option<Option<String>> {
+    let read_cstr = |pos: &mut usize| -> Option<Option<(String, bool)>> {
         let start = *pos;
         while *pos < data.len() && data[*pos] != 0 {
             *pos += 1;
@@ -765,19 +812,26 @@ pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
         if *pos >= data.len() {
             return None;
         }
+        let encoding_unknown = std::str::from_utf8(&data[start..*pos]).is_err();
         let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
         *pos += 1;
-        Some(Some(s))
+        Some(Some((s, encoding_unknown)))
     };
-    let original_name = if flags & 0x08 != 0 {
-        read_cstr(&mut pos)?
+    let (original_name, name_encoding_unknown) = if flags & 0x08 != 0 {
+        match read_cstr(&mut pos)? {
+            Some((name, unknown)) => (Some(name), unknown),
+            None => (None, false),
+        }
     } else {
-        None
+        (None, false)
     };
-    let comment = if flags & 0x10 != 0 {
-        read_cstr(&mut pos)?
+    let (comment, comment_encoding_unknown) = if flags & 0x10 != 0 {
+        match read_cstr(&mut pos)? {
+            Some((comment, unknown)) => (Some(comment), unknown),
+            None => (None, false),
+        }
     } else {
-        None
+        (None, false)
     };
     if flags & 0x02 != 0 {
         // Header CRC16 = low half of CRC-32 over the header so
@@ -801,6 +855,8 @@ pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
         has_extra_field: has_extra,
         header_crc_present: flags & 0x02 != 0,
         os_byte: data[9],
+        name_encoding_unknown,
+        comment_encoding_unknown,
     })
 }
 
@@ -890,6 +946,9 @@ impl ArchiveProbe {
             }
             if t.missing_end_marker || t.short_end_marker {
                 parts.push("missing/short end-of-archive marker".to_string());
+            }
+            if t.bad_magic_headers > 0 {
+                parts.push("bad tar header magic/version".to_string());
             }
             if t.sparse_entries > 0 {
                 parts.push(format!(
@@ -1292,6 +1351,12 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .warnings
                 .push("tar end-of-archive marker is a single zero block, not two".into());
         }
+        if t.bad_magic_headers > 0 {
+            probe.warnings.push(
+                "tar header magic/version is neither v7 nor exact ustar/GNU; readers split on the header layout"
+                    .into(),
+            );
+        }
         if t.sparse_entries > 0 {
             probe.warnings.push(format!(
                 "{} GNU sparse entr{}: expanded size exceeds stored size",
@@ -1317,12 +1382,51 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         }
     }
     if let Some(g) = &probe.gzip {
+        // Audit parity: path/Windows-hostile/control/empty/
+        // non-UTF-8 stored name and comment shapes are
+        // probe facts, not only strict-audit findings.
         if let Some(name) = &g.original_name {
-            if crate::unsafe_entry_name(name) {
+            if name.is_empty() {
+                probe
+                    .warnings
+                    .push("gzip original-name flag set but the stored name is empty".into());
+            } else if crate::unsafe_entry_name(name) {
                 probe.warnings.push(format!(
                     "gzip stored original name {name:?} is unsafe; it must not be used as an extraction path"
                 ));
+            } else if name.contains(['/', '\\']) {
+                probe.warnings.push(format!(
+                    "gzip stored original name {name:?} carries directory components"
+                ));
+            } else if crate::analysis::windows_hostile_name(name) {
+                probe.warnings.push(format!(
+                    "gzip stored original name {name:?} is Windows-hostile"
+                ));
             }
+        }
+        if g.name_encoding_unknown {
+            probe
+                .warnings
+                .push("gzip stored original name is not valid UTF-8".into());
+        }
+        if let Some(comment) = &g.comment {
+            if comment.is_empty() {
+                probe
+                    .warnings
+                    .push("gzip comment flag set but the stored comment is empty".into());
+            } else if comment
+                .chars()
+                .any(|c| c.is_control() || crate::is_invisible_format(c))
+            {
+                probe
+                    .warnings
+                    .push("gzip stored comment contains control/format characters".into());
+            }
+        }
+        if g.comment_encoding_unknown {
+            probe
+                .warnings
+                .push("gzip stored comment is not valid UTF-8".into());
         }
     }
     // Recognized-but-truncated/invalid shapes are named,
