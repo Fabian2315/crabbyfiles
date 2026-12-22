@@ -510,7 +510,7 @@ fn huffman_decode(payload: &[u8], max_output: usize) -> Result<Vec<u8>, String> 
     // The bit count must be plausible: at least raw_len bits
     // (min code length 1) and no more than 15 per symbol,
     // plus padding. Rejects absurd declared lengths early.
-    if bits.len() > raw_len.saturating_mul(2).saturating_add(1) && raw_len > 0 {
+    if bits.len() > raw_len.saturating_mul(2).saturating_add(1) {
         return Err("huffman payload larger than declared output allows".into());
     }
     let mut out: Vec<u8> = Vec::with_capacity(raw_len);
@@ -533,6 +533,20 @@ fn huffman_decode(payload: &[u8], max_output: usize) -> Result<Vec<u8>, String> 
             out.push(symbol);
             code = 0;
             len = 0;
+        }
+    }
+    // Exact consumption: no ignored trailing bytes, and
+    // the final byte's padding bits are zero. A container
+    // that decodes "clean" while carrying megabytes of
+    // unread payload is a hidden-data channel.
+    if bit_at.div_ceil(8) != bits.len() {
+        return Err("huffman payload has trailing bytes".into());
+    }
+    if bit_at % 8 != 0 {
+        let padding = 8 - (bit_at % 8);
+        let mask = (1u8 << padding) - 1;
+        if bits[bits.len() - 1] & mask != 0 {
+            return Err("huffman payload padding is not zero".into());
         }
     }
     Ok(out)
@@ -654,6 +668,16 @@ pub fn decompress_bytes(container: &[u8]) -> Result<Vec<u8>, String> {
     let expected_crc = read_u32(container, 16)?;
     if original_len > MAX_DECOMPRESS_OUTPUT_BYTES {
         return Err("declared output exceeds decompression cap".into());
+    }
+    // No legitimate payload exceeds twice the output cap
+    // plus the Huffman table; refuse oversized containers
+    // before slicing into them.
+    if payload_len
+        > MAX_DECOMPRESS_OUTPUT_BYTES
+            .saturating_mul(2)
+            .saturating_add(4096)
+    {
+        return Err("compression payload exceeds container cap".into());
     }
     let payload = container
         .get(HEADER_LEN..HEADER_LEN + payload_len)

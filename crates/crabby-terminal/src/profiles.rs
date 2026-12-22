@@ -166,7 +166,15 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     // whitespace/quote; backslashes before a quote (or at the end
     // of a quoted token) are doubled, quotes are backslash-escaped.
     fn quoted(s: &str) -> String {
-        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        // CommandLineToArgvW splits on any whitespace, not
+        // just space/tab: an unquoted newline in an argument
+        // was argument injection on the ConPTY spawn path.
+        // NUL is stripped outright — it silently truncated
+        // the whole command line at the first embedded NUL,
+        // dropping every later argument (proof round 7).
+        let s: String = s.chars().filter(|&c| c != '\0').collect();
+        let s = s.as_str();
+        if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
             return s.to_string();
         }
         let mut out = String::from("\"");

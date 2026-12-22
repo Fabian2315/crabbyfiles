@@ -91,7 +91,13 @@ pub fn parse_osc52(payload: &str) -> Option<Osc52Request> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
-    let rest = payload.strip_prefix("52;")?;
+    // Same command grammar as the classifier: `052;c;?`
+    // is the clipboard query vt_stream says it is, and must
+    // reach this gate instead of falling through unparsed.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 52 || !payload.contains(';') {
+        return None;
+    }
     let (pc, pd) = rest.split_once(';')?;
     let mut selections: Vec<Selection> = Vec::new();
     if pc.is_empty() {
@@ -164,6 +170,14 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         let b = val(chunk[1])?;
         let c = if pad == 2 { 0 } else { val(chunk[2])? };
         let d = if pad >= 1 { 0 } else { val(chunk[3])? };
+        // Canonical padding: the unused low bits of the
+        // last data character must be zero. `Zh==` and
+        // `Zg==` decoding to the same byte is two spellings
+        // of one clipboard write, which a strict gate
+        // should not have to reason about.
+        if (pad == 2 && b & 0x0f != 0) || (pad == 1 && c & 0x03 != 0) {
+            return None;
+        }
         let triple = (a << 18) | (b << 12) | (c << 6) | d;
         out.push((triple >> 16) as u8);
         if pad < 2 {
@@ -577,5 +591,16 @@ mod tests {
         assert!(rl.try_acquire(1_000_000));
         assert!(rl.try_acquire(1_000_000));
         assert!(!rl.try_acquire(1_000_000));
+    }
+    #[test]
+    fn base64_padding_bits_must_be_canonical() {
+        assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(decode_base64("Zh=="), None);
+        assert_eq!(decode_base64("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(decode_base64("Zm9="), None);
+        assert_eq!(decode_base64("Zm9v"), Some(b"foo".to_vec()));
+        // Leading-zero command reaches the gate.
+        assert!(parse_osc52("052;c;Zg==").is_some());
+        assert!(parse_osc52("52;c;Zh==").is_none());
     }
 }

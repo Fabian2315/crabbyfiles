@@ -542,15 +542,7 @@ pub fn sanitize_title(title: &str) -> String {
         if out.chars().count() >= MAX_TITLE_CHARS {
             break;
         }
-        let hidden = c.is_control()
-            || matches!(
-                c,
-                '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            );
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if !hidden {
             out.push(c);
         }

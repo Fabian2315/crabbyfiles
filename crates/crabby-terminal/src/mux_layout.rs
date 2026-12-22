@@ -1070,7 +1070,10 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') {
         return Err("name must not start with '-'".into());
     }
-    if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == ':' || c == '.' || crate::proof3::is_spoof_format(c))
+    {
         return Err("name must not contain control characters, ':' or '.'".into());
     }
     Ok(())

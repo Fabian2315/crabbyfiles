@@ -111,8 +111,32 @@ pub fn convert_pixels(
     masks: (u32, u32, u32),
     little_endian: bool,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(width as usize * height as usize);
+    // Hostile geometry (broken/hostile X server, direct
+    // caller): absurd dimensions, an unsupported depth, a
+    // stride that cannot hold one row, or a buffer too short
+    // for the claimed image are corrupt — return empty
+    // rather than panicking on shift/offset arithmetic,
+    // reserving width*height up front, or fabricating black
+    // pixels for missing data. 16384x16384 is far beyond any
+    // real framebuffer this converts.
+    const MAX_PIXELS: u64 = 16384 * 16384;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS || !matches!(bits_per_pixel, 8 | 16 | 24 | 32) {
+        return Vec::new();
+    }
     let bytes_pp = (bits_per_pixel / 8).max(1) as usize;
+    let row_bytes = (width as usize).checked_mul(bytes_pp);
+    let needed = match (row_bytes, height) {
+        (Some(row), h) if h > 0 && bytes_per_line >= row => (h as usize - 1)
+            .checked_mul(bytes_per_line)
+            .and_then(|n| n.checked_add(row)),
+        (Some(_), 0) => Some(0),
+        _ => None,
+    };
+    if needed.map_or(true, |n| data.len() < n) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(pixels as usize);
     for y in 0..height as usize {
         for x in 0..width as usize {
             let off = y * bytes_per_line + x * bytes_pp;
@@ -150,13 +174,18 @@ pub fn crop_pixels(
     w: u32,
     h: u32,
 ) -> (Vec<u32>, u32, u32) {
+    // A slice shorter than width*height is corrupt input,
+    // not a smaller image: slicing rows out of it panicked.
+    if (pixels.len() as u64) < u64::from(width) * u64::from(height) {
+        return (Vec::new(), 0, 0);
+    }
     let x = x.min(width);
     let y = y.min(height);
     let w = w.min(width - x);
     let h = h.min(height - y);
     let mut out = Vec::with_capacity(w as usize * h as usize);
     for row in y..y + h {
-        let start = (row * width + x) as usize;
+        let start = (u64::from(row) * u64::from(width) + u64::from(x)) as usize;
         out.extend_from_slice(&pixels[start..start + w as usize]);
     }
     (out, w, h)
@@ -271,8 +300,17 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
             src.display()
         ));
     }
-    let meta = std::fs::metadata(src)
+    // symlink_metadata, not metadata: a portal-returned
+    // shot.png -> ~/.ssh/id_rsa must refuse, not copy the
+    // target into Pictures under an image extension.
+    let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "portal path {} is a symlink; refusing to copy its target",
+            src.display()
+        ));
+    }
     if !meta.is_file() {
         return Err(format!(
             "portal path {} is not a regular file",
@@ -823,6 +861,67 @@ mod integration_tests {
         assert!(outcome.path.exists());
         portal.join().unwrap();
         let _ = bus.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn convert_pixels_hostile_dimensions_never_panic_or_overallocate() {
+        // Absurd dimensions with a tiny buffer: no panic, no
+        // multi-gigabyte reservation, empty result.
+        let out = convert_pixels(
+            &[0u8; 16],
+            u32::MAX,
+            u32::MAX,
+            4,
+            32,
+            (0xff0000, 0xff00, 0xff),
+            true,
+        );
+        assert!(out.is_empty());
+        // 64bpp big-endian shifted >= 32 and panicked; an
+        // unsupported depth is refused, not converted.
+        let out = convert_pixels(&[0xffu8; 64], 2, 2, 16, 64, (0xff0000, 0xff00, 0xff), false);
+        assert!(out.is_empty());
+        // Stride too small for the width is corrupt, not black pixels.
+        let out = convert_pixels(&[0u8; 64], 100, 2, 4, 32, (0xff0000, 0xff00, 0xff), true);
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn crop_pixels_short_slice_never_panics() {
+        let (out, w, h) = crop_pixels(&[1, 2, 3], 100, 100, 0, 0, 50, 50);
+        assert!(out.is_empty() && w == 0 && h == 0);
+        let (out, w, h) = crop_pixels(&[1, 2, 3, 4], 2, 2, 1, 1, 1, 1);
+        assert_eq!((out, w, h), (vec![4], 1, 1));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof6_tests {
+    use super::*;
+
+    #[test]
+    fn proof6_portal_symlink_to_secret_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof6-portal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("id_rsa");
+        std::fs::write(&secret, b"secret").unwrap();
+        let shot = dir.join("shot.png");
+        std::os::unix::fs::symlink(&secret, &shot).unwrap();
+        assert!(
+            validate_portal_image(&shot).is_err(),
+            "symlink copied as screenshot"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
