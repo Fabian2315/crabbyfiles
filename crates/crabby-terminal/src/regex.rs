@@ -413,9 +413,13 @@ impl Parser {
                 _ => return Err(err("unsupported group syntax", start)),
             }
         }
+        // Inline (?i)/(?-i) directives are scoped to the
+        // enclosing group: restore on exit (proof 12).
+        let saved = self.insensitive;
         self.depth += 1;
         let inner = self.parse_alt();
         self.depth -= 1;
+        self.insensitive = saved;
         let inner = inner?;
         if !self.eat(')') {
             return Err(err("unterminated group, expected ')'", start));

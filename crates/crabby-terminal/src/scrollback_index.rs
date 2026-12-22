@@ -186,10 +186,14 @@ pub struct ScrollbackIndex {
     postings: usize,
     next_id: u64,
     oldest_live: u64,
-    lines_indexed: usize,
     lines_overflowed: usize,
     lines_truncated: usize,
-    degraded: bool,
+    /// Inclusive id ranges that are not fully indexed
+    /// (overflow/truncated/partial). Degradation is a
+    /// property of *live* lines: once these ids are evicted
+    /// the index recovers, instead of degrading for the
+    /// pane's lifetime after 200k lines (proof 12).
+    unindexed: Vec<(u64, u64)>,
 }
 
 impl ScrollbackIndex {
@@ -197,16 +201,60 @@ impl ScrollbackIndex {
         ScrollbackIndex::default()
     }
 
+    fn mark_unindexed(&mut self, id: u64) {
+        match self.unindexed.last_mut() {
+            Some((_, end)) if *end + 1 == id => *end = id,
+            Some((_, end)) if *end >= id => {}
+            _ => self.unindexed.push((id, id)),
+        }
+    }
+
+    fn mark_unindexed_range(&mut self, start: u64, end: u64) {
+        if start > end {
+            return;
+        }
+        // Ranges arrive in ascending order from append/merge.
+        match self.unindexed.last_mut() {
+            Some((_, last_end)) if *last_end + 1 >= start => {
+                *last_end = (*last_end).max(end);
+            }
+            _ => self.unindexed.push((start, end)),
+        }
+    }
+
+    fn live_degraded(&self) -> bool {
+        self.unindexed
+            .iter()
+            .any(|&(_, end)| end >= self.oldest_live)
+    }
+
+    fn live_indexed(&self) -> usize {
+        let live = self.next_id.saturating_sub(self.oldest_live);
+        let unindexed: u64 = self
+            .unindexed
+            .iter()
+            .map(|&(start, end)| {
+                let start = start.max(self.oldest_live);
+                if end >= start {
+                    end - start + 1
+                } else {
+                    0
+                }
+            })
+            .sum();
+        live.saturating_sub(unindexed) as usize
+    }
+
     /// Index one newly arrived line; returns its absolute id.
-    /// Past the caps the line is counted as overflow and the
-    /// index marks itself degraded (queries that might need
-    /// the unindexed tail must scan — see [`Self::plan_query`]).
+    /// Past the caps the line is counted as overflow and
+    /// queries degrade to scan-all while it is live.
     pub fn append_line(&mut self, line: &str) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        if self.lines_indexed >= MAX_INDEXED_LINES || self.postings >= MAX_POSTINGS {
+        let live_before = id.saturating_sub(self.oldest_live);
+        if live_before >= MAX_INDEXED_LINES as u64 || self.postings >= MAX_POSTINGS {
             self.lines_overflowed = self.lines_overflowed.saturating_add(1);
-            self.degraded = true;
+            self.mark_unindexed(id);
             return id;
         }
         let mut chars: Vec<char> = Vec::new();
@@ -218,20 +266,17 @@ impl ScrollbackIndex {
             }
             chars.push(fold_char(c));
         }
+        let mut partial = truncated;
         if truncated {
             self.lines_truncated = self.lines_truncated.saturating_add(1);
-            // A match past the indexed prefix would be missed by
-            // narrowing, so truncated lines force honesty: the
-            // index is degraded for substring purposes.
-            self.degraded = true;
         }
         for tri in trigrams_of(&chars) {
             if self.postings >= MAX_POSTINGS {
-                self.degraded = true;
+                partial = true;
                 break;
             }
             if !self.trigrams.contains_key(&tri) && self.trigrams.len() >= MAX_TRIGRAMS {
-                self.degraded = true;
+                partial = true;
                 continue;
             }
             self.trigrams.entry(tri).or_default().push(id);
@@ -239,17 +284,19 @@ impl ScrollbackIndex {
         }
         for tok in tokens_of(&chars) {
             if self.postings >= MAX_POSTINGS {
-                self.degraded = true;
+                partial = true;
                 break;
             }
             if !self.tokens.contains_key(&tok) && self.tokens.len() >= MAX_TOKENS {
-                self.degraded = true;
+                partial = true;
                 continue;
             }
             self.tokens.entry(tok).or_default().push(id);
             self.postings += 1;
         }
-        self.lines_indexed = self.lines_indexed.saturating_add(1);
+        if partial {
+            self.mark_unindexed(id);
+        }
         id
     }
 
@@ -270,6 +317,7 @@ impl ScrollbackIndex {
             .saturating_add(count as u64)
             .min(self.next_id);
         self.oldest_live = target;
+        self.unindexed.retain(|&(_, end)| end >= target);
     }
 
     /// Physically remove postings for evicted lines and empty
@@ -295,7 +343,7 @@ impl ScrollbackIndex {
 
     pub fn stats(&self) -> IndexStats {
         IndexStats {
-            lines_indexed: self.lines_indexed,
+            lines_indexed: self.live_indexed(),
             lines_overflowed: self.lines_overflowed,
             lines_truncated: self.lines_truncated,
             distinct_trigrams: self.trigrams.len(),
@@ -303,7 +351,7 @@ impl ScrollbackIndex {
             postings: self.postings,
             oldest_live_id: self.oldest_live,
             next_id: self.next_id,
-            degraded: self.degraded,
+            degraded: self.live_degraded(),
         }
     }
 
@@ -319,7 +367,7 @@ impl ScrollbackIndex {
     /// except when degraded/truncated, where we refuse to
     /// narrow at all.
     pub fn plan_query(&self, query: &str) -> QueryPlan {
-        if self.degraded {
+        if self.live_degraded() {
             return QueryPlan::ScanAll {
                 reason: "index-degraded",
             };
@@ -330,7 +378,7 @@ impl ScrollbackIndex {
                 reason: "query-too-short",
             };
         }
-        if self.lines_indexed == 0 {
+        if self.live_indexed() == 0 {
             return QueryPlan::Candidates(Vec::new());
         }
         let tris = trigrams_of(&folded);
@@ -353,7 +401,7 @@ impl ScrollbackIndex {
         // If even the rarest trigram is on a large fraction of
         // lines, narrowing buys nothing.
         let rarest = lists.first().map(|s| s.len()).unwrap_or(0);
-        if rarest.saturating_mul(1000) > self.lines_indexed.saturating_mul(COMMON_PER_MILLE)
+        if rarest.saturating_mul(1000) > self.live_indexed().saturating_mul(COMMON_PER_MILLE)
             && rarest > MAX_CANDIDATES
         {
             return QueryPlan::ScanAll {
@@ -388,7 +436,7 @@ impl ScrollbackIndex {
     /// capped. Empty when degraded — caller scans instead; use
     /// [`Self::stats`] to tell "none" from "unknown".
     pub fn token_lines(&self, token: &str) -> Vec<u64> {
-        if self.degraded {
+        if self.live_degraded() {
             return Vec::new();
         }
         if token.chars().count() > MAX_TOKEN_CHARS {
@@ -442,16 +490,17 @@ impl ScrollbackIndex {
     /// postings past the cap are dropped and degrade the index.
     pub fn merge(&mut self, other: &ScrollbackIndex) {
         let base = self.next_id;
+        let mut merge_incomplete = false;
         for (tri, ids) in &other.trigrams {
             for &id in ids {
                 if id < other.oldest_live || self.postings >= MAX_POSTINGS {
-                    if self.postings >= MAX_POSTINGS {
-                        self.degraded = true;
+                    if self.postings >= MAX_POSTINGS && id >= other.oldest_live {
+                        merge_incomplete = true;
                     }
                     continue;
                 }
                 if !self.trigrams.contains_key(tri) && self.trigrams.len() >= MAX_TRIGRAMS {
-                    self.degraded = true;
+                    merge_incomplete = true;
                     continue;
                 }
                 self.trigrams
@@ -464,13 +513,13 @@ impl ScrollbackIndex {
         for (tok, ids) in &other.tokens {
             for &id in ids {
                 if id < other.oldest_live || self.postings >= MAX_POSTINGS {
-                    if self.postings >= MAX_POSTINGS {
-                        self.degraded = true;
+                    if self.postings >= MAX_POSTINGS && id >= other.oldest_live {
+                        merge_incomplete = true;
                     }
                     continue;
                 }
                 if !self.tokens.contains_key(tok) && self.tokens.len() >= MAX_TOKENS {
-                    self.degraded = true;
+                    merge_incomplete = true;
                     continue;
                 }
                 self.tokens
@@ -481,11 +530,24 @@ impl ScrollbackIndex {
             }
         }
         self.next_id = base.saturating_add(other.next_id);
-        self.lines_indexed = self.lines_indexed.saturating_add(other.lines_indexed);
         self.lines_overflowed = self.lines_overflowed.saturating_add(other.lines_overflowed);
         self.lines_truncated = self.lines_truncated.saturating_add(other.lines_truncated);
-        self.degraded = self.degraded || other.degraded;
-        // Keep posting lists ascending after merge.
+        // Only the other index's *live* unindexed ranges
+        // degrade the merge; evicted ones do not (proof 12).
+        for &(start, end) in &other.unindexed {
+            let start = start.max(other.oldest_live);
+            if end >= start {
+                self.mark_unindexed_range(base.saturating_add(start), base.saturating_add(end));
+            }
+        }
+        if merge_incomplete && other.next_id > other.oldest_live {
+            self.mark_unindexed_range(
+                base.saturating_add(other.oldest_live),
+                base.saturating_add(other.next_id - 1),
+            );
+        }
+        // Keep posting lists ascending after merge, and
+        // recount postings after dedup.
         for ids in self.trigrams.values_mut() {
             ids.sort_unstable();
             ids.dedup();
@@ -494,14 +556,25 @@ impl ScrollbackIndex {
             ids.sort_unstable();
             ids.dedup();
         }
+        self.postings = self
+            .trigrams
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_add(self.tokens.values().map(Vec::len).sum::<usize>());
     }
 }
 
 /// Group candidate ids into contiguous runs, so the caller can
 /// fetch/verify ranges instead of single lines.
 pub fn candidate_runs(ids: &[u64]) -> Vec<(u64, u64)> {
+    // Caller order is not trusted: sort/dedup first so
+    // unsorted or duplicate ids cannot mint false runs.
+    let mut sorted: Vec<u64> = ids.iter().copied().take(MAX_CANDIDATES).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
     let mut runs: Vec<(u64, u64)> = Vec::new();
-    for &id in ids {
+    for &id in &sorted {
         match runs.last_mut() {
             Some((_, end)) if *end == id => {}
             Some((_, end)) if end.checked_add(1) == Some(id) => *end = id,
@@ -539,11 +612,41 @@ pub fn verify_candidates<F: Fn(u64) -> Option<String>>(
             .take(MAX_INDEXED_LINE_CHARS)
             .map(fold_char)
             .collect();
-        if hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle.as_slice()) {
+        if contains_kmp(&hay, &needle) {
             out.push(id);
         }
     }
     out
+}
+
+fn contains_kmp(hay: &[char], needle: &[char]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut matched = 0usize;
+    for &c in hay {
+        while matched > 0 && c != needle[matched] {
+            matched = fail[matched - 1];
+        }
+        if c == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Content-free summary for logs/agent reads.

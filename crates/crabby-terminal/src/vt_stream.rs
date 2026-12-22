@@ -175,31 +175,92 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
+    /// Recomputed from the event's own fields: the stored
+    /// `kind` is public data and a forged event must not be
+    /// able to claim Text for a query/clipboard payload
+    /// (proof 12).
     pub fn kind(&self) -> SequenceKind {
         match self {
-            StreamEvent::Text(_) => SequenceKind::Text,
-            // ENQ elicits the answerback: a query, mirroring
-            // the one-shot scanner.
+            StreamEvent::Text(bytes) => {
+                if std::str::from_utf8(bytes).is_ok()
+                    && bytes
+                        .iter()
+                        .all(|&b| b >= 0x20 && b != 0x7F && !(0x80..=0x9F).contains(&b))
+                {
+                    SequenceKind::Text
+                } else {
+                    SequenceKind::Malformed
+                }
+            }
             StreamEvent::Control(0x05) => SequenceKind::Query,
-            StreamEvent::Control(_) => SequenceKind::Control,
+            StreamEvent::Control(b) if *b < 0x20 || *b == 0x7F || (0x80..=0x9F).contains(b) => {
+                SequenceKind::Control
+            }
+            StreamEvent::Control(_) => SequenceKind::Malformed,
+            StreamEvent::InvalidBytes(0) => SequenceKind::Malformed,
             StreamEvent::InvalidBytes(_) => SequenceKind::InvalidBytes,
-            StreamEvent::Csi { kind, .. } => *kind,
-            StreamEvent::Str { kind, .. } => *kind,
-            StreamEvent::Escape { kind, .. } => *kind,
+            StreamEvent::Csi {
+                private_marker,
+                params,
+                intermediates,
+                final_byte,
+                ..
+            } => {
+                let marker = params
+                    .first()
+                    .copied()
+                    .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
+                if marker != *private_marker
+                    || !params.iter().all(|b| (0x30..=0x3F).contains(b))
+                    || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                    || !(0x40..=0x7E).contains(final_byte)
+                {
+                    SequenceKind::Malformed
+                } else {
+                    classify_csi(params, intermediates, *final_byte)
+                }
+            }
+            StreamEvent::Str {
+                string_kind,
+                osc_command,
+                payload,
+                ..
+            } => match string_kind {
+                StringKind::Osc => {
+                    let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+                    if parsed != *osc_command {
+                        SequenceKind::Malformed
+                    } else {
+                        kind
+                    }
+                }
+                other => {
+                    if osc_command.is_some() {
+                        SequenceKind::Malformed
+                    } else {
+                        other.sequence_kind()
+                    }
+                }
+            },
+            StreamEvent::Escape {
+                intermediates,
+                final_byte,
+                ..
+            } => {
+                if !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                    || !(0x30..=0x7E).contains(final_byte)
+                {
+                    SequenceKind::Malformed
+                } else {
+                    crate::vt::classify_escape(intermediates, *final_byte)
+                }
+            }
             StreamEvent::Oversized { .. } | StreamEvent::Aborted { .. } => SequenceKind::Malformed,
         }
     }
     pub fn risk(&self) -> Risk {
         match self {
             StreamEvent::Oversized { .. } | StreamEvent::Aborted { .. } => Risk::Malformed,
-            StreamEvent::Text(_) => Risk::Benign,
-            StreamEvent::Control(0x05) => Risk::Sensitive,
-            StreamEvent::Control(_) => Risk::Benign,
-            StreamEvent::InvalidBytes(_) => Risk::Malformed,
-            // A truncated unit is Malformed-risk however
-            // benign its surviving prefix looks, mirroring
-            // `vt::Sequence::risk`: the dropped tail is
-            // exactly where a hostile payload would hide.
             StreamEvent::Csi {
                 truncated: true, ..
             }
@@ -207,9 +268,7 @@ impl StreamEvent {
                 truncated: true, ..
             } => Risk::Malformed,
             StreamEvent::Str { dropped, .. } if *dropped > 0 => Risk::Malformed,
-            StreamEvent::Csi { kind, .. }
-            | StreamEvent::Str { kind, .. }
-            | StreamEvent::Escape { kind, .. } => kind_risk(*kind),
+            _ => kind_risk(self.kind()),
         }
     }
 }

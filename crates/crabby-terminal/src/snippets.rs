@@ -561,7 +561,7 @@ impl SnippetLibrary {
                     out.push('\n');
                 }
                 let bare = line.trim_start_matches('\\');
-                if bare.trim() == "---" && line.trim() == line {
+                if bare.trim() == "---" {
                     out.push('\\');
                 }
                 out.push_str(line);
@@ -661,7 +661,7 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                 .map(|line| {
                     // Inverse of to_text's separator escape.
                     let bare = line.trim_start_matches('\\');
-                    if line.starts_with('\\') && bare.trim() == "---" && line.trim() == *line {
+                    if line.starts_with('\\') && bare.trim() == "---" {
                         &line[1..]
                     } else {
                         line

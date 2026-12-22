@@ -2740,9 +2740,14 @@ pub mod legacy_keys {
                 format!("\x1b[{code}~").into_bytes()
             });
         }
-        // Keypad.
+        // Keypad. Modified keypad keys have no legacy form:
+        // emitting the bare literal would drop the modifier
+        // (Ctrl+keypad-Enter became plain Enter, proof 12).
         if let Some(final_byte) = keypad_ss3(key) {
-            if modes.application_keypad && !modified {
+            if modified {
+                return None;
+            }
+            if modes.application_keypad {
                 return Some(vec![0x1b, b'O', final_byte]);
             }
             // Numeric keypad (or modified): the literal.

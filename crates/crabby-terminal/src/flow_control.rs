@@ -564,7 +564,26 @@ impl Backpressure {
     /// Decide from the current queued (read but unrendered)
     /// byte depth. Hysteresis: pause at high-water, resume
     /// only at low-water, so the reader does not flap.
+    /// Re-impose constructor invariants: fields are public,
+    /// so a forged value must not turn the chunk size into
+    /// an unbounded read (proof 12).
+    fn sanitise(&mut self) {
+        self.high_water_bytes = self.high_water_bytes.clamp(16 * 1024, MAX_EVENT_BYTES);
+        self.low_water_bytes = self
+            .low_water_bytes
+            .min(self.high_water_bytes / 2)
+            .max(1024);
+        self.min_chunk_bytes = self.min_chunk_bytes.clamp(1024, 1024 * 1024);
+        self.max_chunk_bytes = self
+            .max_chunk_bytes
+            .clamp(self.min_chunk_bytes, 1024 * 1024);
+        self.chunk_bytes = self
+            .chunk_bytes
+            .clamp(self.min_chunk_bytes, self.max_chunk_bytes);
+    }
+
     pub fn on_queue_depth(&mut self, queued_bytes: usize) -> ReaderAction {
+        self.sanitise();
         if !self.paused && queued_bytes >= self.high_water_bytes {
             self.paused = true;
             self.congestion_events += 1;
@@ -584,6 +603,7 @@ impl Backpressure {
     /// A read+drain cycle completed without congestion: AIMD
     /// additive increase (one min-chunk per clean cycle).
     pub fn on_clean_drain(&mut self) {
+        self.sanitise();
         if !self.paused {
             self.chunk_bytes = self
                 .chunk_bytes

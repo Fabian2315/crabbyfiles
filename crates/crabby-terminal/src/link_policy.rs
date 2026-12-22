@@ -553,8 +553,12 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-const EXECUTABLE_EXTS: [&str; 12] = [
+const EXECUTABLE_EXTS: [&str; 28] = [
     "exe", "msi", "bat", "cmd", "ps1", "sh", "com", "scr", "jar", "app", "dmg", "deb",
+    // Shortcuts, script hosts and installer/config payloads
+    // an OS opener executes or honours (proof 12).
+    "lnk", "hta", "js", "jse", "vbs", "vbe", "wsf", "wsh", "url", "psm1", "psc1", "msc", "cpl",
+    "inf", "reg", "desktop",
 ];
 
 fn token_like(query_or_frag: &str) -> bool {
@@ -691,9 +695,13 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
             .to_ascii_lowercase()
             .replace("\\", "/")
             .replace("%5c", "/")
-            .replace("%2e", ".");
+            .replace("%2e", ".")
+            // Windows strips trailing spaces/tabs/dots from a
+            // path component: `evil.exe%20` is the .exe.
+            .replace("%20", " ")
+            .replace("%09", "\t");
         let last_segment = normalised.rsplit('/').next().unwrap_or("");
-        let last_segment = last_segment.trim_end_matches('.');
+        let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
         let stem = last_segment.split(':').next().unwrap_or(last_segment);
         let ext = stem.rsplit('.').next().unwrap_or("");
         let unc_authority = uri.to_ascii_lowercase().starts_with("file://")
