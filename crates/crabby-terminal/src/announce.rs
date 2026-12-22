@@ -284,11 +284,16 @@ pub fn command_finished(
 }
 
 /// Find-bar announcement: `3 of 12 matches`, `No matches`.
+/// An out-of-range `current` (stale find state) claims no
+/// position rather than fabricating `6 of 5` — and never
+/// overflows at `usize::MAX`.
 pub fn search_results(current: Option<usize>, total: usize) -> String {
     match (current, total) {
         (_, 0) => "No matches".to_string(),
-        (Some(current), total) => format!("{} of {total} matches", current + 1),
-        (None, total) => format!("{total} matches"),
+        (Some(current), total) if current < total => {
+            format!("{} of {total} matches", current + 1)
+        }
+        (_, total) => format!("{total} matches"),
     }
 }
 

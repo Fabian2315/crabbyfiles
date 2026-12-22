@@ -28,10 +28,20 @@ impl Locale {
         }
     }
     pub fn from_env() -> Self {
-        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LC_ALL", "LANG"] {
+        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE"] {
             if let Ok(v) = std::env::var(key) {
                 if let Some(l) = Self::parse(&v) {
                     return l;
+                }
+            }
+        }
+        // LC_ALL outranks LANG absolutely: LC_ALL=C with
+        // LANG=fr must be English, not fall through to
+        // French because "C" did not parse.
+        for key in ["LC_ALL", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    return Self::parse(&v).unwrap_or(Self::En);
                 }
             }
         }

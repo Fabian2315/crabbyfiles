@@ -47,10 +47,23 @@ impl FuzzyMatch {
     /// Indices that do not land in the string are dropped
     /// rather than panicking on a stale candidate.
     pub fn byte_indices(&self, candidate: &str) -> Vec<usize> {
-        let starts: Vec<usize> = candidate.char_indices().map(|(i, _)| i).collect();
+        // Resolve only the wanted indices in one scan; never
+        // materialise a start offset for every char of a
+        // (possibly forged, oversized) candidate.
+        let wanted: std::collections::HashSet<usize> = self.char_indices.iter().copied().collect();
+        let mut found: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(wanted.len());
+        for (ci, (byte, _)) in candidate.char_indices().enumerate() {
+            if wanted.contains(&ci) {
+                found.insert(ci, byte);
+                if found.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
         self.char_indices
             .iter()
-            .filter_map(|&ci| starts.get(ci).copied())
+            .filter_map(|ci| found.get(ci).copied())
             .collect()
     }
 }
@@ -72,11 +85,16 @@ fn is_boundary(prev: Option<char>, cur: char) -> bool {
 /// An empty query matches everything with score 0 — the
 /// quick-open "show all" case.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let q: Vec<char> = query.chars().collect();
-    let c: Vec<char> = candidate.chars().collect();
-    if q.len() > MAX_QUERY_CHARS || c.len() > MAX_CANDIDATE_CHARS {
+    // Cap-check with bounded scans first: collecting an
+    // over-cap input would allocate 4 bytes per char before
+    // refusing it.
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS
+        || candidate.chars().take(MAX_CANDIDATE_CHARS + 1).count() > MAX_CANDIDATE_CHARS
+    {
         return None;
     }
+    let q: Vec<char> = query.chars().collect();
+    let c: Vec<char> = candidate.chars().collect();
     if q.is_empty() {
         return Some(FuzzyMatch {
             score: 0,
@@ -291,5 +309,21 @@ mod tests {
             .map(|i| format!("file{i}.rs"))
             .collect();
         assert!(!fuzzy_rank("file", &many, 5).is_empty());
+    }
+
+    #[test]
+    fn proof5_over_cap_inputs_refused_without_collecting() {
+        // Collecting chars before the cap check allocated
+        // 4 bytes/char for arbitrarily large inputs.
+        let huge_q = "a".repeat(4_000_000);
+        assert!(fuzzy_match(&huge_q, "abc").is_none());
+        let huge_c = "a".repeat(4_000_000);
+        assert!(fuzzy_match("a", &huge_c).is_none());
+        // byte_indices on a huge candidate with one index.
+        let m = FuzzyMatch {
+            score: 0,
+            char_indices: vec![0, usize::MAX],
+        };
+        assert_eq!(m.byte_indices(&huge_c), vec![0]);
     }
 }

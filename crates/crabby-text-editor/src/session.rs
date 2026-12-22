@@ -53,6 +53,7 @@
 //!
 //! [`parse`]: SessionState::parse
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -225,13 +226,14 @@ impl SessionState {
         self.recent.retain(|p| p != &path);
         // A hand-built list may hold other duplicates; the
         // invariant is a deduped most-recent-first list.
-        let mut seen: Vec<PathBuf> = Vec::new();
+        // HashSet, not a Vec scan: a hand-built list with many
+        // long paths made this quadratic.
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         self.recent.retain(|p| {
-            if p.as_os_str().is_empty() || path_len(p) > MAX_PATH_BYTES || seen.contains(p) {
+            if p.as_os_str().is_empty() || path_len(p) > MAX_PATH_BYTES {
                 false
             } else {
-                seen.push(p.clone());
-                true
+                seen.insert(p.clone())
             }
         });
         self.recent.insert(0, path);
@@ -361,7 +363,7 @@ impl SessionState {
                 }
             }
         }
-        let mut seen_files: Vec<&PathBuf> = Vec::new();
+        let mut seen_files: HashSet<&PathBuf> = HashSet::new();
         let mut file_count = 0usize;
         for (path, folds) in &self.file_folds {
             if file_count >= MAX_FILE_FOLDS || fold_budget == 0 {
@@ -370,11 +372,11 @@ impl SessionState {
             if folds.is_empty()
                 || path.as_os_str().is_empty()
                 || path_len(path) > MAX_PATH_BYTES
-                || seen_files.contains(&path)
+                || seen_files.contains(path)
             {
                 continue;
             }
-            seen_files.push(path);
+            seen_files.insert(path);
             let (encoded, used) = encode_folds(folds, fold_budget);
             fold_budget -= used;
             if used > 0 {
@@ -387,18 +389,18 @@ impl SessionState {
                 ));
             }
         }
-        let mut seen_recent: Vec<&PathBuf> = Vec::new();
+        let mut seen_recent: HashSet<&PathBuf> = HashSet::new();
         for path in &self.recent {
             if seen_recent.len() >= MAX_RECENT {
                 break;
             }
             if path.as_os_str().is_empty()
                 || path_len(path) > MAX_PATH_BYTES
-                || seen_recent.contains(&path)
+                || seen_recent.contains(path)
             {
                 continue;
             }
-            seen_recent.push(path);
+            seen_recent.insert(path);
             out.push_str(&format!(
                 "recent	{}
 ",
@@ -531,6 +533,13 @@ impl SessionState {
         let mut seen_font = false;
         let mut seen_outline = false;
         let mut seen_active = false;
+        let mut seen_wrap = false;
+        // Hash sets for duplicate detection: comparing each
+        // incoming long path against every stored one made a
+        // crafted file (thousands of duplicate 8 KiB paths)
+        // quadratic in path bytes.
+        let mut seen_recent: HashSet<PathBuf> = HashSet::new();
+        let mut seen_file_folds: HashSet<PathBuf> = HashSet::new();
         let mut recoveries: Vec<(usize, String)> = Vec::new();
         let mut recovery_total = 0usize;
         let mut tab_folds: Vec<(usize, Vec<(usize, u64)>)> = Vec::new();
@@ -538,7 +547,13 @@ impl SessionState {
         let mut tab_cursors: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
         let mut cursor_total = 0usize;
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            // At most 8 fields are ever valid; collecting all
+            // fields of a tab-flooded line allocated a vector
+            // proportional to its tab count.
+            let fields: Vec<&str> = line.split('\t').take(9).collect();
+            if fields.len() > 8 {
+                continue;
+            }
             match fields.as_slice() {
                 ["theme", key] => {
                     if !seen_theme {
@@ -577,7 +592,21 @@ impl SessionState {
                     }
                 }
                 ["wrap", flag] => {
-                    state.wrap = *flag == "1";
+                    // Singleton: first valid wins, like the
+                    // other settings records.
+                    if !seen_wrap {
+                        match *flag {
+                            "0" => {
+                                state.wrap = false;
+                                seen_wrap = true;
+                            }
+                            "1" => {
+                                state.wrap = true;
+                                seen_wrap = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 ["active", idx] => {
                     if !seen_active {
@@ -593,7 +622,15 @@ impl SessionState {
                     // keep referring to the same tab; only the
                     // count is capped.
                     if state.tabs.len() < MAX_TABS {
-                        let path = unescape_path(path);
+                        // Escaping expands at most 4x, so a raw
+                        // field past 4x the cap cannot decode
+                        // to a within-cap path; skip unescaping
+                        // a multi-megabyte field just to drop it.
+                        let path = if path.len() <= 4 * MAX_PATH_BYTES {
+                            unescape_path(path)
+                        } else {
+                            PathBuf::new()
+                        };
                         state.tabs.push(TabState {
                             path: if path.as_os_str().is_empty() || path_len(&path) > MAX_PATH_BYTES
                             {
@@ -612,7 +649,7 @@ impl SessionState {
                 }
                 ["recovery", idx, text] => {
                     if let Ok(idx) = idx.parse::<usize>() {
-                        if idx < MAX_TABS {
+                        if idx < MAX_TABS && text.len() <= 4 * MAX_RECOVERY_BYTES {
                             let text = unescape(text);
                             if text.len() <= MAX_RECOVERY_BYTES {
                                 // Duplicate index: last wins,
@@ -652,18 +689,12 @@ impl SessionState {
                     if let (Ok(idx), Ok(primary)) = (idx.parse::<usize>(), primary.parse::<usize>())
                     {
                         if idx < MAX_TABS {
-                            let selections: Vec<(usize, usize)> = entries
-                                .split(',')
-                                .filter_map(|pair| {
-                                    let (anchor, head) = pair.split_once(':')?;
-                                    Some((anchor.parse().ok()?, head.parse().ok()?))
-                                })
-                                .take(MAX_CURSORS_PER_TAB + 1)
-                                .collect();
-                            // Over-cap or malformed sets skip
-                            // whole; duplicate index: last wins
-                            // with the total budget adjusted.
-                            if selections.len() > 1 && selections.len() <= MAX_CURSORS_PER_TAB {
+                            // Strict: any malformed pair skips
+                            // the whole set. Dropping pairs
+                            // silently shifted the primary
+                            // index onto a different selection.
+                            let selections = parse_cursor_set(entries);
+                            if let Some(selections) = selections.filter(|s| s.len() > 1) {
                                 let old_len = tab_cursors
                                     .iter()
                                     .find(|(i, _, _)| *i == idx)
@@ -683,14 +714,18 @@ impl SessionState {
                     }
                 }
                 ["filefolds", path, entries] => {
-                    if state.file_folds.len() < MAX_FILE_FOLDS && fold_total < MAX_TOTAL_FOLDS {
+                    if state.file_folds.len() < MAX_FILE_FOLDS
+                        && fold_total < MAX_TOTAL_FOLDS
+                        && path.len() <= 4 * MAX_PATH_BYTES
+                    {
                         let path = unescape_path(path);
                         if !path.as_os_str().is_empty()
                             && path_len(&path) <= MAX_PATH_BYTES
-                            && !state.file_folds.iter().any(|(p, _)| *p == path)
+                            && !seen_file_folds.contains(&path)
                         {
                             let folds = decode_folds(entries, MAX_TOTAL_FOLDS - fold_total);
                             if !folds.is_empty() {
+                                seen_file_folds.insert(path.clone());
                                 fold_total += folds.len();
                                 state.file_folds.push((path, folds));
                             }
@@ -718,7 +753,11 @@ impl SessionState {
                     } else {
                         Some(false)
                     };
-                    if let (Some(open), Some(case), Some(whole), Some(regex)) =
+                    if query.len() > 4 * MAX_FIND_TEXT_BYTES
+                        || replace.len() > 4 * MAX_FIND_TEXT_BYTES
+                    {
+                        // Cannot decode within the find caps.
+                    } else if let (Some(open), Some(case), Some(whole), Some(regex)) =
                         (flag(open), flag(case), flag(whole), regex)
                     {
                         let find = FindState {
@@ -736,11 +775,11 @@ impl SessionState {
                     }
                 }
                 ["recent", path] => {
-                    if state.recent.len() < MAX_RECENT {
+                    if state.recent.len() < MAX_RECENT && path.len() <= 4 * MAX_PATH_BYTES {
                         let path = unescape_path(path);
                         if !path.as_os_str().is_empty()
                             && path_len(&path) <= MAX_PATH_BYTES
-                            && !state.recent.contains(&path)
+                            && seen_recent.insert(path.clone())
                         {
                             state.recent.push(path);
                         }
@@ -803,6 +842,31 @@ pub fn default_session_path() -> Option<PathBuf> {
     }
 }
 
+/// Strict `anchor:head,...` cursor set: every pair must be
+/// two plain decimal offsets (no sign, spaces, extra colons
+/// or absurd digit counts), and the count must fit the
+/// per-tab cap. `None` skips the record whole.
+fn parse_cursor_set(entries: &str) -> Option<Vec<(usize, usize)>> {
+    fn offset(text: &str) -> Option<usize> {
+        if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let mut selections = Vec::new();
+    for pair in entries.split(',') {
+        if selections.len() >= MAX_CURSORS_PER_TAB {
+            return None;
+        }
+        let (anchor, head) = pair.split_once(':')?;
+        if head.contains(':') {
+            return None;
+        }
+        selections.push((offset(anchor)?, offset(head)?));
+    }
+    Some(selections)
+}
+
 /// Normalized (sorted by line, first fingerprint wins per
 /// line, per-file and total-budget capped) so serializing a
 /// hand-built state is idempotent under parse. Returns the
@@ -832,9 +896,15 @@ fn encode_folds(folds: &[(usize, u64)], budget: usize) -> (String, usize) {
 fn decode_folds(s: &str, budget: usize) -> Vec<(usize, u64)> {
     let collect_cap = MAX_FOLDS_PER_FILE.saturating_mul(4);
     let mut out: Vec<(usize, u64)> = Vec::new();
-    for entry in s.split(',') {
+    // Bound entries scanned, not just entries collected: a
+    // line of millions of malformed entries otherwise parses
+    // every one. Digit counts are bounded for the same reason.
+    for entry in s.split(',').take(collect_cap.saturating_mul(4)) {
         if out.len() >= collect_cap {
             break;
+        }
+        if entry.len() > 48 {
+            continue;
         }
         let parsed = match entry.split_once(':') {
             Some((line, fp)) => u64::from_str_radix(fp, 16)
@@ -1421,5 +1491,265 @@ mod tests {
         let text = "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t99\t0:1,2:3\n";
         let parsed = SessionState::parse(text).unwrap();
         assert_eq!(parsed.tabs[0].primary_selection, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn parse_ok(text: &str) -> SessionState {
+        SessionState::parse(text).unwrap()
+    }
+
+    #[test]
+    fn proof_cursors_malformed_pair_skips_whole_set() {
+        // Dropping a malformed pair silently shifts the
+        // primary index onto a different selection; the set
+        // must be skipped whole (like an over-cap set).
+        for entries in [
+            "0:1,garbage,2:3",
+            "0:1,2:3:4",
+            "0:1,,2:3",
+            "0:1,2",
+            "0:1,:3",
+            "0:1,2:",
+            "0:1,+2:3",
+            "0:1, 2:3",
+            "0:1,99999999999999999999999999:3",
+            ",",
+            "",
+        ] {
+            let text = format!(
+                "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t1\t{entries}\n"
+            );
+            let parsed = parse_ok(&text);
+            assert!(
+                parsed.tabs[0].selections.is_empty(),
+                "entries {entries:?} partially accepted: {:?}",
+                parsed.tabs[0].selections
+            );
+        }
+        // A clean set still restores with its primary.
+        let parsed = parse_ok(
+            "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t1\t0:1,2:3,9:9\n",
+        );
+        assert_eq!(parsed.tabs[0].selections, vec![(0, 1), (2, 3), (9, 9)]);
+        assert_eq!(parsed.tabs[0].primary_selection, 1);
+    }
+
+    #[test]
+    fn proof_cursors_total_budget_across_tabs() {
+        let mut text = String::from("crabby-text-editor-session 1\n");
+        for i in 0..9 {
+            text.push_str(&format!("tab\t/{i}.rs\t0\t0\n"));
+        }
+        let entries = vec!["0:0"; MAX_CURSORS_PER_TAB].join(",");
+        for i in 0..9 {
+            text.push_str(&format!("cursors\t{i}\t0\t{entries}\n"));
+        }
+        let parsed = parse_ok(&text);
+        let total: usize = parsed.tabs.iter().map(|t| t.selections.len()).sum();
+        assert_eq!(total, MAX_TOTAL_CURSORS);
+        assert!(parsed.tabs[8].selections.is_empty());
+    }
+
+    #[test]
+    fn proof_field_flood_line_is_skipped() {
+        // A line with a million tabs must not allocate a
+        // million-entry field vector; it is skipped and later
+        // records still parse.
+        let mut text = String::from("crabby-text-editor-session 1\n");
+        text.push_str(&"\t".repeat(1_000_000));
+        text.push_str("\ntab\t/a.rs\t3\t0\nrecent\t/a.rs\n");
+        let parsed = parse_ok(&text);
+        assert_eq!(parsed.tabs.len(), 1);
+        assert_eq!(parsed.tabs[0].cursor, 3);
+        assert_eq!(parsed.recent.len(), 1);
+    }
+
+    #[test]
+    fn proof_wrap_record_first_valid_wins() {
+        // Singleton records are first-valid-wins so appended
+        // corruption cannot override settings; wrap included.
+        let parsed = parse_ok("crabby-text-editor-session 1\nwrap\t1\nwrap\t0\n");
+        assert!(parsed.wrap);
+        let parsed = parse_ok("crabby-text-editor-session 1\nwrap\t0\nwrap\t1\n");
+        assert!(!parsed.wrap);
+    }
+
+    #[test]
+    fn proof_duplicate_recent_and_filefolds_stay_capped() {
+        let mut text = String::from("crabby-text-editor-session 1\n");
+        let long = format!("/{}", "a".repeat(4000));
+        for _ in 0..2000 {
+            text.push_str(&format!("recent\t{long}\n"));
+            text.push_str(&format!("filefolds\t{long}\t1:ab\n"));
+        }
+        text.push_str("recent\t/other.rs\n");
+        let parsed = parse_ok(&text);
+        assert_eq!(parsed.recent.len(), 2);
+        assert_eq!(parsed.file_folds.len(), 1);
+    }
+
+    #[test]
+    fn proof_seeded_serialize_parse_idempotent() {
+        let pieces = [
+            "a",
+            "é",
+            "🦀",
+            "\t",
+            "\n",
+            "\r",
+            "\\",
+            "\\x41",
+            "\u{1}",
+            "\u{1b}[31m",
+            " ",
+            "/",
+            "e\u{301}",
+            "\u{202e}",
+        ];
+        let mut rng = Rng(0x5E55_10A);
+        for _round in 0..120 {
+            let mut state = SessionState::default();
+            state.wrap = rng.below(2) == 0;
+            state.font_size = 10.0 + rng.below(18) as f32;
+            let tabs = rng.below(5);
+            for i in 0..tabs {
+                let recovery = if rng.below(2) == 0 {
+                    let mut s = String::new();
+                    for _ in 0..rng.below(40) {
+                        s.push_str(pieces[rng.below(pieces.len())]);
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                let selections: Vec<(usize, usize)> = if rng.below(2) == 0 {
+                    (0..2 + rng.below(5))
+                        .map(|_| (rng.below(10_000), rng.below(10_000)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                state.tabs.push(TabState {
+                    path: if rng.below(3) == 0 {
+                        None
+                    } else {
+                        Some(PathBuf::from(format!("/tmp/t{i}-é.rs")))
+                    },
+                    cursor: rng.below(10_000),
+                    scroll_line: rng.below(1000),
+                    recovery,
+                    folds: (0..rng.below(6))
+                        .map(|_| (rng.below(100), rng.next()))
+                        .collect(),
+                    primary_selection: rng.below(8),
+                    selections,
+                });
+            }
+            state.active = rng.below(8);
+            for i in 0..rng.below(6) {
+                state.recent.push(PathBuf::from(format!("/tmp/r{i}.rs")));
+            }
+            if rng.below(2) == 0 {
+                state.find = FindState {
+                    open: true,
+                    query: "é\\x".into(),
+                    replace: "🦀\t".into(),
+                    case_sensitive: rng.below(2) == 0,
+                    whole_word: rng.below(2) == 0,
+                    regex: rng.below(2) == 0,
+                    current_match_start: Some(rng.below(500)),
+                };
+            }
+            let once = state.serialize();
+            assert!(once.len() <= MAX_SESSION_BYTES);
+            let parsed = parse_ok(&once);
+            let twice = parsed.serialize();
+            assert_eq!(once, twice, "serialize not idempotent");
+            let reparsed = parse_ok(&twice);
+            assert_eq!(parsed, reparsed);
+        }
+    }
+
+    #[test]
+    fn proof_seeded_hostile_lines_never_panic() {
+        let pieces = [
+            "tab",
+            "cursors",
+            "folds",
+            "recovery",
+            "recent",
+            "filefolds",
+            "find",
+            "theme",
+            "font",
+            "active",
+            "wrap",
+            "outline",
+            "\t",
+            "0",
+            "1",
+            "999999999999999999999",
+            ":",
+            ",",
+            "/a.rs",
+            "é",
+            "\\xzz",
+            "\\",
+            "-",
+            "NaN",
+            "inf",
+            "1e9",
+            " ",
+            "garbage",
+        ];
+        let mut rng = Rng(0xBAD5_EED);
+        for _round in 0..200 {
+            let mut text = String::from("crabby-text-editor-session 1\n");
+            for _ in 0..rng.below(40) {
+                for _ in 0..rng.below(10) {
+                    text.push_str(pieces[rng.below(pieces.len())]);
+                }
+                text.push('\n');
+            }
+            let parsed = parse_ok(&text);
+            assert!(parsed.tabs.len() <= MAX_TABS);
+            assert!(parsed.recent.len() <= MAX_RECENT);
+            assert!(parsed.file_folds.len() <= MAX_FILE_FOLDS);
+            let total_cursors: usize = parsed.tabs.iter().map(|t| t.selections.len()).sum();
+            assert!(total_cursors <= MAX_TOTAL_CURSORS);
+            for tab in &parsed.tabs {
+                assert!(tab.selections.len() <= MAX_CURSORS_PER_TAB);
+                if !tab.selections.is_empty() {
+                    assert!(tab.primary_selection < tab.selections.len());
+                }
+                if let Some(recovery) = &tab.recovery {
+                    assert!(recovery.len() <= MAX_RECOVERY_BYTES);
+                }
+            }
+            // Whatever parsed re-serializes within the cap and
+            // re-parses.
+            let serialized = parsed.serialize();
+            assert!(serialized.len() <= MAX_SESSION_BYTES);
+            let _ = parse_ok(&serialized);
+        }
     }
 }

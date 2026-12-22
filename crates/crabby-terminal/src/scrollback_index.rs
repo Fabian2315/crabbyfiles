@@ -90,19 +90,36 @@ fn trigrams_of(folded: &[char]) -> BTreeSet<(char, char, char)> {
     out
 }
 
+/// Longest token indexed/looked up whole. Longer tokens are
+/// not indexed at all: truncating them to a shared prefix
+/// made distinct long tokens collide in whole-token lookup
+/// (proof round 6).
+const MAX_TOKEN_CHARS: usize = 64;
+
 fn tokens_of(folded: &[char]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut overlong = false;
     for &c in folded {
         if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
-            if cur.chars().count() < 64 {
+            cur_len += 1;
+            if cur_len <= MAX_TOKEN_CHARS {
                 cur.push(c);
+            } else {
+                overlong = true;
             }
-        } else if !cur.is_empty() {
-            out.insert(std::mem::take(&mut cur));
+        } else {
+            if !cur.is_empty() && !overlong {
+                out.insert(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            cur_len = 0;
+            overlong = false;
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() && !overlong {
         out.insert(cur);
     }
     out
@@ -374,7 +391,12 @@ impl ScrollbackIndex {
         if self.degraded {
             return Vec::new();
         }
-        let key: String = token.chars().take(64).map(fold_char).collect();
+        if token.chars().count() > MAX_TOKEN_CHARS {
+            // Never indexed whole (see tokens_of); a truncated
+            // lookup would match a different token's prefix.
+            return Vec::new();
+        }
+        let key: String = token.chars().map(fold_char).collect();
         match self.tokens.get(&key) {
             None => Vec::new(),
             Some(ids) => self.live(ids).take(MAX_CANDIDATES).collect(),
@@ -401,7 +423,10 @@ impl ScrollbackIndex {
     /// Distinct-token count per prefix (autocomplete for the
     /// find bar), bounded scan over the token map keys.
     pub fn token_prefix_count(&self, prefix: &str) -> usize {
-        let key: String = prefix.chars().take(64).map(fold_char).collect();
+        if prefix.chars().count() > MAX_TOKEN_CHARS {
+            return 0;
+        }
+        let key: String = prefix.chars().map(fold_char).collect();
         if key.is_empty() {
             return 0;
         }
@@ -495,7 +520,14 @@ pub fn verify_candidates<F: Fn(u64) -> Option<String>>(
     query: &str,
     line_of: F,
 ) -> Vec<u64> {
-    let needle: Vec<char> = query.chars().take(MAX_QUERY_CHARS).map(fold_char).collect();
+    // A query past the cap must not verify against its
+    // truncated prefix: that reports hits for text the line
+    // does not contain. No candidates verify; the caller
+    // scans with the exact matcher instead.
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Vec::new();
+    }
+    let needle: Vec<char> = query.chars().map(fold_char).collect();
     if needle.is_empty() {
         return Vec::new();
     }

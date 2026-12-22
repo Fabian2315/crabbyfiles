@@ -88,6 +88,12 @@ pub(crate) struct Cea708Result {
     pub(crate) other_services: Vec<u8>,
     /// Cues dropped past [`MAX_CAPTION_CUES`], all services.
     pub(crate) dropped_cues: usize,
+    /// Totals including counts only known at finish
+    /// (truncated packet/pending command, delayed-stream
+    /// codes): a counter read before finishing misses them.
+    pub(crate) malformed: usize,
+    pub(crate) unimplemented: usize,
+    pub(crate) skipped_608: usize,
 }
 
 #[derive(Clone, Default)]
@@ -721,17 +727,26 @@ impl Cea708Decoder {
             cues,
             other_services,
             dropped_cues,
+            malformed: self.malformed,
+            unimplemented: self.unimplemented,
+            skipped_608: self.skipped_608,
         }
     }
 }
 
 type Triplet = (bool, u8, u8, u8);
 
-fn parse_triplets(bytes: &[u8]) -> Vec<Triplet> {
-    bytes
+fn parse_triplets(bytes: &[u8]) -> Result<Vec<Triplet>, String> {
+    // The five marker bits must be all ones (as the raw
+    // triplet path already required): accepting a triplet
+    // without them decodes bytes that are not cc_data.
+    if bytes.chunks_exact(3).any(|t| t[0] & 0xF8 != 0xF8) {
+        return Err("cc_data triplet marker bits are not all ones".to_string());
+    }
+    Ok(bytes
         .chunks_exact(3)
         .map(|t| (t[0] & 0x04 != 0, t[0] & 0x03, t[1], t[2]))
-        .collect()
+        .collect())
 }
 
 /// Parse an A/53 `cc_data` structure, returning its
@@ -756,7 +771,7 @@ fn parse_a53_cc_data(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
         return Err("A/53 cc_data marker byte is not 0xFF".to_string());
     }
     let triplets = if process_cc {
-        parse_triplets(&payload[2..2 + cc_count * 3])
+        parse_triplets(&payload[2..2 + cc_count * 3])?
     } else {
         Vec::new()
     };
@@ -789,6 +804,8 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
     }
     let flags = packet[4];
     let ccdata_present = flags & 0x40 != 0;
+    let mut seen_ccdata = false;
+    let mut seen_timecode = false;
     let mut triplets = Vec::new();
     let mut pos = 7usize;
     let sections_end = length - 4;
@@ -796,6 +813,10 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
         let section = packet[pos];
         match section {
             0x71 => {
+                if seen_timecode {
+                    return Err("CDP has duplicate time-code sections".to_string());
+                }
+                seen_timecode = true;
                 // Time-code section: identifier + 4 bytes.
                 if pos + 5 > sections_end {
                     return Err("CDP time-code section overruns the packet".to_string());
@@ -803,6 +824,12 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
                 pos += 5;
             }
             0x72 => {
+                if seen_ccdata {
+                    // A second ccdata section must not
+                    // silently overwrite the first's triplets.
+                    return Err("CDP has duplicate ccdata sections".to_string());
+                }
+                seen_ccdata = true;
                 let Some(&count_byte) = packet.get(pos + 1) else {
                     return Err("CDP ccdata section is truncated".to_string());
                 };
@@ -811,7 +838,7 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
                 if end > sections_end {
                     return Err("CDP ccdata section overruns the packet".to_string());
                 }
-                triplets = parse_triplets(&packet[pos + 2..end]);
+                triplets = parse_triplets(&packet[pos + 2..end])?;
                 pos = end;
             }
             0x73 => {
@@ -828,8 +855,10 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
     if pos != sections_end {
         return Err("CDP sections do not end at the footer".to_string());
     }
-    if !ccdata_present {
-        triplets.clear();
+    if ccdata_present != seen_ccdata {
+        // Header flag and sections disagree: decoding
+        // either reading would guess at the carriage.
+        return Err("CDP ccdata flag disagrees with its sections".to_string());
     }
     Ok((triplets, length))
 }
@@ -1606,13 +1635,7 @@ mod proof2_tests {
             decoder.feed_triplet(true, triplet[0] & 0x03, triplet[1], triplet[2], f64::NAN);
         }
         for triplet in stream_triplets(1, 1, &[0x8A, 0x01]) {
-            decoder.feed_triplet(
-                true,
-                triplet[0] & 0x03,
-                triplet[1],
-                triplet[2],
-                5.0,
-            );
+            decoder.feed_triplet(true, triplet[0] & 0x03, triplet[1], triplet[2], 5.0);
         }
         let result = decoder.finish();
         assert_eq!(result.cues.len(), 1, "{:?}", result.cues);
@@ -1647,5 +1670,61 @@ mod proof3_tests {
         let result = decoder.finish();
         assert_eq!(result.cues.len(), MAX_CAPTION_CUES);
         assert!(result.dropped_cues > 0, "excess cues counted");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    #[test]
+    fn proof14_finish_malformed_counts_are_in_result() {
+        // A DTVCC packet cut off by stream end is only
+        // counted malformed inside finish; the result must
+        // carry it (callers read counters before finish).
+        let mut d = Cea708Decoder::new();
+        // Type-3 start declaring a 10-byte packet, then end.
+        d.feed_triplet(true, 3, 0x05, 0x20, 0.0);
+        let result = d.finish();
+        assert!(result.malformed >= 1, "truncated packet counted");
+    }
+    #[test]
+    fn proof14_cdp_duplicate_ccdata_section_refused() {
+        // Two ccdata sections: the second must not silently
+        // overwrite (lose) the first section's triplets.
+        let triplets = stream_triplets(0, 1, b"Hi");
+        let mut packet = cdp(&triplets);
+        // Rebuild with the ccdata section duplicated.
+        let section_len = 2 + triplets.len() * 3;
+        let section: Vec<u8> = packet[7..7 + section_len].to_vec();
+        let mut rebuilt = packet[..7].to_vec();
+        rebuilt.extend_from_slice(&section);
+        rebuilt.extend_from_slice(&section);
+        rebuilt.extend_from_slice(&[0x74, 0x00, 0x01]);
+        let length = rebuilt.len() + 1;
+        rebuilt[2] = length as u8;
+        let sum = rebuilt.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+        rebuilt.push(0u8.wrapping_sub(sum));
+        packet = rebuilt;
+        let mut d = Cea708Decoder::new();
+        assert!(
+            d.feed_cdp(&packet, 0.0).is_err(),
+            "duplicate ccdata section must refuse, not overwrite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::test_fixtures::{a53, cdp};
+    use super::*;
+    #[test]
+    fn proof30_a53_marker_bits_validated() {
+        let mut d = Cea708Decoder::new();
+        // Triplet marker bits 00000 instead of 11111.
+        let payload = a53(&[[0x07, 0x00, 0x00]]);
+        assert!(d.feed_a53_cc_data(&payload, 0.0).is_err());
+        let mut d = Cea708Decoder::new();
+        assert!(d.feed_cdp(&cdp(&[[0x07, 0x00, 0x00]]), 0.0).is_err());
     }
 }

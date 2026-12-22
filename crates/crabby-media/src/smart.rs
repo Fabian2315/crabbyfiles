@@ -8,7 +8,10 @@
 //! injected for recency rules.
 //!
 //! Rules serialize to a compact text form for persistence; unknown
-//! lines are ignored on parse (forward compatibility).
+//! lines are ignored on parse (forward compatibility), but a
+//! malformed or duplicate known line fails the whole parse:
+//! silently dropping a rule would change the selection, and
+//! dropping the only rule would select the whole library.
 
 use std::collections::HashMap;
 
@@ -34,14 +37,21 @@ pub type StatsMap = HashMap<u64, TrackStats>;
 /// Build stats from recently-played history (play counts + last
 /// played) layered over add order = track id order.
 pub fn stats_from_recent(library: &Library, recent: &RecentlyPlayed) -> StatsMap {
+    // Index recent once: play_count/last_played are linear
+    // scans, so library x recent was quadratic.
+    let mut by_id: std::collections::HashMap<u64, (u32, u64)> = std::collections::HashMap::new();
+    for (id, ts, count) in recent.entries() {
+        by_id.entry(*id).or_insert((*count, *ts));
+    }
     let mut map = StatsMap::new();
     for track in library.tracks() {
+        let (play_count, last_played_secs) = by_id.get(&track.id).copied().unwrap_or((0, 0));
         map.insert(
             track.id,
             TrackStats {
                 rating: 0,
-                play_count: recent.play_count(track.id),
-                last_played_secs: recent.last_played(track.id).unwrap_or(0),
+                play_count,
+                last_played_secs,
                 added_seq: track.id,
             },
         );
@@ -154,10 +164,18 @@ impl Rule {
     }
 
     pub fn between(field: RuleField, lo: f64, hi: f64) -> Rule {
+        // f64::min/max drop NaN, so between(NaN, 2020)
+        // fabricated an exact-2020 range. A non-finite bound
+        // is a rule that matches nothing, kept visibly NaN.
+        let value = if lo.is_finite() && hi.is_finite() {
+            RuleValue::Range(lo.min(hi), lo.max(hi))
+        } else {
+            RuleValue::Range(f64::NAN, f64::NAN)
+        };
         Rule {
             field,
             op: RuleOp::Between,
-            value: RuleValue::Range(lo.min(hi), lo.max(hi)),
+            value,
         }
     }
 
@@ -175,16 +193,24 @@ impl Rule {
     fn number_of(&self, track: &Track, stats: &TrackStats, now_secs: u64) -> Option<f64> {
         match self.field {
             RuleField::Year => track.year.map(|y| y as f64),
-            RuleField::DurationSecs => track.duration_secs,
-            RuleField::Rating => Some(stats.rating.min(5) as f64),
+            // A forged non-finite/negative duration is
+            // unknown, not a value rules can match.
+            RuleField::DurationSecs => track.duration_secs.filter(|d| d.is_finite() && *d >= 0.0),
+            // Rating is 0..=5 by contract; a forged 200 is
+            // unknown, not clamped into a 5-star match.
+            RuleField::Rating => (stats.rating <= 5).then_some(stats.rating as f64),
             RuleField::PlayCount => Some(stats.play_count as f64),
             RuleField::LastPlayedDaysAgo => {
                 if stats.last_played_secs == 0 {
                     // Never played counts as "long ago" so
                     // "not played in 90 days" includes it.
                     Some(f64::INFINITY)
+                } else if stats.last_played_secs > now_secs {
+                    // A future timestamp is forged/clock-skewed
+                    // state, not "played 0 days ago".
+                    None
                 } else {
-                    Some(now_secs.saturating_sub(stats.last_played_secs) as f64 / 86_400.0)
+                    Some((now_secs - stats.last_played_secs) as f64 / 86_400.0)
                 }
             }
             RuleField::AddedWithinDays => {
@@ -193,8 +219,8 @@ impl Rule {
                 // dates. Here: days since epoch of added_seq is
                 // meaningless, so treat added_seq as a Unix time
                 // when it looks like one (> 2001-09-09), else None.
-                if stats.added_seq > 1_000_000_000 {
-                    Some(now_secs.saturating_sub(stats.added_seq) as f64 / 86_400.0)
+                if stats.added_seq > 1_000_000_000 && stats.added_seq <= now_secs {
+                    Some((now_secs - stats.added_seq) as f64 / 86_400.0)
                 } else {
                     None
                 }
@@ -204,17 +230,37 @@ impl Rule {
     }
 
     pub fn matches(&self, track: &Track, stats: &TrackStats, now_secs: u64) -> bool {
+        self.matches_prepared(track, stats, now_secs, None)
+    }
+
+    /// `needle_lower` is the rule's text value lowercased
+    /// once by the evaluator; lowercasing it per track made
+    /// a long needle an allocation multiplier over the
+    /// whole library.
+    fn matches_prepared(
+        &self,
+        track: &Track,
+        stats: &TrackStats,
+        now_secs: u64,
+        needle_lower: Option<&str>,
+    ) -> bool {
         if self.field.is_text() {
             let hay = self.text_of(track).to_ascii_lowercase();
-            let needle = match &self.value {
-                RuleValue::Text(t) if !t.is_empty() => t.to_ascii_lowercase(),
+            let owned;
+            let needle: &str = match (&self.value, needle_lower) {
+                (RuleValue::Text(t), _) if t.is_empty() => return false,
+                (_, Some(n)) => n,
+                (RuleValue::Text(t), None) => {
+                    owned = t.to_ascii_lowercase();
+                    &owned
+                }
                 // Empty text contains/is nothing: an empty
                 // Contains would match the whole library.
                 _ => return false,
             };
             return match self.op {
-                RuleOp::Contains => hay.contains(&needle),
-                RuleOp::DoesNotContain => !hay.contains(&needle),
+                RuleOp::Contains => hay.contains(needle),
+                RuleOp::DoesNotContain => !hay.contains(needle),
                 RuleOp::Is => hay == needle,
                 RuleOp::IsNot => hay != needle,
                 _ => false,
@@ -225,7 +271,14 @@ impl Rule {
             // including negations: we do not claim knowledge we lack.
             return false;
         };
+        // A non-finite rule value matches nothing: IsNot
+        // against infinity otherwise matched every track.
+        // (Actual may be +inf only for never-played
+        // LastPlayedDaysAgo, which GreaterThan/Between
+        // handle deliberately.)
         match (&self.value, self.op) {
+            (RuleValue::Number(n), _) if !n.is_finite() => false,
+            (RuleValue::Range(lo, hi), _) if !lo.is_finite() || !hi.is_finite() => false,
             (RuleValue::Number(n), RuleOp::Is) => (actual - n).abs() < 0.5,
             (RuleValue::Number(n), RuleOp::IsNot) => (actual - n).abs() >= 0.5,
             (RuleValue::Number(n), RuleOp::GreaterThan) => actual > *n,
@@ -244,34 +297,57 @@ impl Rule {
             (RuleValue::Text(t), _) => format!("\"{t}\""),
             (RuleValue::Number(n), RuleField::DurationSecs) => format_duration(Some(*n)),
             (RuleValue::Number(n), RuleField::Rating) if n.is_finite() => {
-                format!("{} stars", n.clamp(0.0, 5.0) as u32)
+                // Preserve fractions: 4.5 stars described as
+                // "4 stars" understates the rule it names.
+                format!("{} stars", fmt_rule_number(n.clamp(0.0, 5.0)))
             }
-            (RuleValue::Number(n), _) => {
-                if !n.is_finite() {
-                    format!("{n}")
-                } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{n:.1}")
-                }
-            }
+            (RuleValue::Number(n), _) => fmt_rule_number(*n),
             (RuleValue::Range(lo, hi), RuleField::DurationSecs) => format!(
                 "{} and {}",
                 format_duration(Some(*lo)),
                 format_duration(Some(*hi))
             ),
             (RuleValue::Range(lo, hi), _) => {
-                let fmt = |n: &f64| {
-                    if n.is_finite() && n.abs() < 9.0e15 {
-                        format!("{}", *n as i64)
-                    } else {
-                        format!("{n}")
-                    }
-                };
-                format!("{} and {}", fmt(lo), fmt(hi))
+                format!("{} and {}", fmt_rule_number(*lo), fmt_rule_number(*hi))
             }
         };
         format!("{} {} {}", self.field.label(), self.op.label(), value)
+    }
+}
+
+/// Exact rule-number rendering: integers without a decimal
+/// point, fractions whole (never truncated/rounded away).
+fn fmt_rule_number(n: f64) -> String {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Field/op/value-kind shape a rule must have to mean
+/// anything: text fields take text ops + a text value,
+/// numeric fields take numeric ops, `Between` a range.
+/// A mismatched rule matches nothing silently, so both
+/// persistence directions refuse/drop it (counted on write).
+fn rule_shape_ok(field: RuleField, op: RuleOp, value: &RuleValue) -> bool {
+    if field.is_text() {
+        matches!(
+            op,
+            RuleOp::Contains | RuleOp::DoesNotContain | RuleOp::Is | RuleOp::IsNot
+        ) && matches!(value, RuleValue::Text(t) if !t.trim().is_empty())
+    } else if op == RuleOp::Between {
+        matches!(value, RuleValue::Range(_, _))
+    } else {
+        matches!(
+            op,
+            RuleOp::Is
+                | RuleOp::IsNot
+                | RuleOp::GreaterThan
+                | RuleOp::LessThan
+                | RuleOp::AtLeast
+                | RuleOp::AtMost
+        ) && matches!(value, RuleValue::Number(_))
     }
 }
 
@@ -360,7 +436,17 @@ impl SmartPlaylist {
     /// sort + limit apply.
     pub fn evaluate(&self, library: &Library, stats: &StatsMap, now_secs: u64) -> Vec<u64> {
         let default_stats = TrackStats::default();
-        let mut hits: Vec<&Track> = library
+        let needles: Vec<Option<String>> = self
+            .rules
+            .iter()
+            .map(|r| match &r.value {
+                RuleValue::Text(t) if r.field.is_text() && !t.is_empty() => {
+                    Some(t.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        let hits: Vec<&Track> = library
             .tracks()
             .iter()
             .filter(|track| {
@@ -369,20 +455,29 @@ impl SmartPlaylist {
                     return true;
                 }
                 match self.mode {
-                    MatchMode::All => self.rules.iter().all(|r| r.matches(track, s, now_secs)),
-                    MatchMode::Any => self.rules.iter().any(|r| r.matches(track, s, now_secs)),
+                    MatchMode::All => self
+                        .rules
+                        .iter()
+                        .zip(&needles)
+                        .all(|(r, n)| r.matches_prepared(track, s, now_secs, n.as_deref())),
+                    MatchMode::Any => self
+                        .rules
+                        .iter()
+                        .zip(&needles)
+                        .any(|(r, n)| r.matches_prepared(track, s, now_secs, n.as_deref())),
                 }
             })
             .collect();
         let stat = |t: &Track| stats.get(&t.id).copied().unwrap_or_default();
-        // Lowercase sort keys once per hit: lowercasing in
-        // the comparator allocates O(n log n) copies of
+        // Lowercase sort keys once per hit, aligned with the
+        // hit (not keyed by id): lowercasing in the
+        // comparator allocates O(n log n) copies of
         // (possibly long) metadata strings.
-        let keys: std::collections::HashMap<u64, (String, String, String)> = hits
-            .iter()
+        let mut hits: Vec<(&Track, (String, String, String))> = hits
+            .into_iter()
             .map(|t| {
                 (
-                    t.id,
+                    t,
                     (
                         if matches!(self.sort, SmartSort::Title | SmartSort::Artist) {
                             t.title.to_ascii_lowercase()
@@ -403,35 +498,52 @@ impl SmartPlaylist {
                 )
             })
             .collect();
-        let key = |t: &Track| keys.get(&t.id);
-        hits.sort_by(|a, b| {
+        // Unknown year/duration sorts last in BOTH
+        // directions: reversing a sentinel-max ordering put
+        // unknown years/durations first in descending sorts,
+        // and NaN durations compared Equal to everything
+        // (not a total order).
+        fn known_last<T: PartialOrd>(
+            a: Option<T>,
+            b: Option<T>,
+            descending: bool,
+        ) -> std::cmp::Ordering {
+            use std::cmp::Ordering;
+            match (a, b) {
+                (Some(x), Some(y)) => {
+                    let ord = x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+                    if descending {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+        }
+        hits.sort_by(|(a, ka), (b, kb)| {
             let ord = match self.sort {
-                SmartSort::Title => key(a).map(|k| &k.0).cmp(&key(b).map(|k| &k.0)),
-                SmartSort::Artist => key(a)
-                    .map(|k| &k.1)
-                    .cmp(&key(b).map(|k| &k.1))
-                    .then(key(a).map(|k| &k.0).cmp(&key(b).map(|k| &k.0))),
-                SmartSort::Album => key(a)
-                    .map(|k| &k.2)
-                    .cmp(&key(b).map(|k| &k.2))
-                    .then(a.track_no.cmp(&b.track_no)),
-                SmartSort::Year => a.year.unwrap_or(u32::MAX).cmp(&b.year.unwrap_or(u32::MAX)),
-                SmartSort::Duration => a
-                    .duration_secs
-                    .unwrap_or(f64::INFINITY)
-                    .partial_cmp(&b.duration_secs.unwrap_or(f64::INFINITY))
-                    .unwrap_or(std::cmp::Ordering::Equal),
+                SmartSort::Title => ka.0.cmp(&kb.0),
+                SmartSort::Artist => ka.1.cmp(&kb.1).then(ka.0.cmp(&kb.0)),
+                SmartSort::Album => ka.2.cmp(&kb.2).then(a.track_no.cmp(&b.track_no)),
+                SmartSort::Year => {
+                    return known_last(a.year, b.year, self.descending).then(a.id.cmp(&b.id));
+                }
+                SmartSort::Duration => {
+                    let dur = |t: &Track| t.duration_secs.filter(|d| d.is_finite() && *d >= 0.0);
+                    return known_last(dur(a), dur(b), self.descending).then(a.id.cmp(&b.id));
+                }
                 SmartSort::PlayCount => stat(a).play_count.cmp(&stat(b).play_count),
                 SmartSort::LastPlayed => stat(a).last_played_secs.cmp(&stat(b).last_played_secs),
                 SmartSort::RecentlyAdded => stat(a).added_seq.cmp(&stat(b).added_seq),
                 SmartSort::Rating => stat(a).rating.cmp(&stat(b).rating),
             };
-            if self.descending {
-                ord.reverse()
-            } else {
-                ord
-            }
+            let ord = if self.descending { ord.reverse() } else { ord };
+            ord.then(a.id.cmp(&b.id))
         });
+        let mut hits: Vec<&Track> = hits.into_iter().map(|(t, _)| t).collect();
         if let Some(limit) = self.limit {
             hits.truncate(limit);
         }
@@ -505,6 +617,14 @@ impl SmartPlaylist {
         };
         let mut report = SmartTextReport::default();
         let (name, name_altered) = one_line(&self.name);
+        // An empty/blank name has no line form that reloads
+        // as itself (the parser trims lines); write the
+        // default name and count the alteration.
+        let (name, name_altered) = if name.trim().is_empty() {
+            ("Smart Playlist".to_string(), true)
+        } else {
+            (name, name_altered)
+        };
         report.texts_altered += usize::from(name_altered);
         let mut out = format!(
             "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
@@ -521,6 +641,13 @@ impl SmartPlaylist {
         }
         report.rules_dropped = self.rules.len().saturating_sub(MAX_SMART_RULES);
         for rule in self.rules.iter().take(MAX_SMART_RULES) {
+            // Mismatched/empty-text rules match nothing and
+            // `from_text` now refuses them: drop whole and
+            // count, so the output still always reloads.
+            if !rule_shape_ok(rule.field, rule.op, &rule.value) {
+                report.rules_dropped += 1;
+                continue;
+            }
             let mut text_altered = false;
             let line = match &rule.value {
                 RuleValue::Text(t) => {
@@ -559,15 +686,56 @@ impl SmartPlaylist {
             return None;
         }
         let mut lines = text.lines();
-        if lines.next()?.trim() != "crabby-smart 1" {
+        // Exact header: a padded header was trim-repaired
+        // into a format identity the file does not state.
+        if lines.next()? != "crabby-smart 1" {
             return None;
         }
         let mut playlist = SmartPlaylist::new("Smart Playlist");
+        // Duplicate scalar lines are ambiguous (which value
+        // did the writer mean?); like malformed known lines
+        // they fail closed instead of last-wins.
+        let mut seen_scalars: Vec<&str> = Vec::new();
+        let mut scalar = |name: &'static str| -> Option<()> {
+            if seen_scalars.contains(&name) {
+                None
+            } else {
+                seen_scalars.push(name);
+                Some(())
+            }
+        };
         for line in lines {
-            let line = line.trim();
+            // A near-miss spelling of a known line (case,
+            // tab separator, leading padding, bare keyword)
+            // is a malformed known line, not a future
+            // extension: ignoring it silently restored the
+            // default mode/limit/name. Lines are not trimmed,
+            // so a name/rule needle keeps its own spacing.
+            let first = line
+                .trim_start()
+                .split(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if ["name", "mode", "limit", "sort", "rule"]
+                .iter()
+                .any(|k| first.eq_ignore_ascii_case(k))
+                && !["name ", "mode ", "limit ", "sort ", "rule "]
+                    .iter()
+                    .any(|k| line.starts_with(k))
+            {
+                return None;
+            }
             if let Some(rest) = line.strip_prefix("name ") {
-                playlist.name = rest.chars().take(MAX_SMART_TEXT_CHARS).collect();
+                scalar("name")?;
+                // Over-cap name fails closed like other
+                // malformed known lines; truncating it (or a
+                // rule needle) silently changes the meaning.
+                if rest.trim().is_empty() || rest.chars().count() > MAX_SMART_TEXT_CHARS {
+                    return None;
+                }
+                playlist.name = rest.to_string();
             } else if let Some(rest) = line.strip_prefix("mode ") {
+                scalar("mode")?;
                 // Known lines with malformed values fail
                 // closed; silently defaulting mode/sort, or
                 // turning a bad limit into "unlimited",
@@ -578,40 +746,60 @@ impl SmartPlaylist {
                     _ => return None,
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
-                playlist.limit = Some(rest.parse::<usize>().ok()?.min(MAX_SMART_LIMIT));
-            } else if let Some(rest) = line.strip_prefix("sort ") {
-                let mut parts = rest.split_whitespace();
-                playlist.sort = match parts.next() {
-                    Some("Title") => SmartSort::Title,
-                    Some("Artist") => SmartSort::Artist,
-                    Some("Album") => SmartSort::Album,
-                    Some("Year") => SmartSort::Year,
-                    Some("Duration") => SmartSort::Duration,
-                    Some("PlayCount") => SmartSort::PlayCount,
-                    Some("LastPlayed") => SmartSort::LastPlayed,
-                    Some("RecentlyAdded") => SmartSort::RecentlyAdded,
-                    Some("Rating") => SmartSort::Rating,
-                    _ => return None,
-                };
-                playlist.descending = match parts.next() {
-                    Some("desc") => true,
-                    Some("asc") => false,
-                    _ => return None,
-                };
-                if parts.next().is_some() {
+                scalar("limit")?;
+                if !plain_uint(rest) {
                     return None;
                 }
+                playlist.limit = Some(rest.parse::<usize>().ok()?.min(MAX_SMART_LIMIT));
+            } else if let Some(rest) = line.strip_prefix("sort ") {
+                scalar("sort")?;
+                // Exactly "<Field> <asc|desc>": tab or extra
+                // spacing is not the writer's grammar.
+                let (field, dir) = rest.split_once(' ')?;
+                playlist.sort = match field {
+                    "Title" => SmartSort::Title,
+                    "Artist" => SmartSort::Artist,
+                    "Album" => SmartSort::Album,
+                    "Year" => SmartSort::Year,
+                    "Duration" => SmartSort::Duration,
+                    "PlayCount" => SmartSort::PlayCount,
+                    "LastPlayed" => SmartSort::LastPlayed,
+                    "RecentlyAdded" => SmartSort::RecentlyAdded,
+                    "Rating" => SmartSort::Rating,
+                    _ => return None,
+                };
+                playlist.descending = match dir {
+                    "desc" => true,
+                    "asc" => false,
+                    _ => return None,
+                };
             } else if let Some(rest) = line.strip_prefix("rule ") {
-                if playlist.rules.len() < MAX_SMART_RULES {
-                    if let Some(rule) = parse_rule(rest) {
-                        playlist.rules.push(rule);
-                    }
+                // A malformed or over-cap rule must not be
+                // silently dropped: dropping the only rule
+                // would select the whole library, and any
+                // drop changes the selection the file states.
+                if playlist.rules.len() >= MAX_SMART_RULES {
+                    return None;
                 }
+                playlist.rules.push(parse_rule(rest)?);
             }
             // Unknown lines ignored (forward compatibility).
         }
         Some(playlist)
     }
+}
+
+fn plain_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
+fn plain_decimal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    plain_uint(int) && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_rule(rest: &str) -> Option<Rule> {
@@ -644,21 +832,31 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     };
     let kind = parts.next()?;
     let value = parts.next().unwrap_or("");
-    let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
+    // Plain decimal only, as the writer emits: exponent,
+    // sign-plus and bare-fraction spellings are not it.
+    let finite = |v: &str| {
+        plain_decimal(v)
+            .then(|| v.parse::<f64>().ok())
+            .flatten()
+            .filter(|n| n.is_finite())
+    };
     let value = match kind {
-        "text" if !value.is_empty() => {
-            RuleValue::Text(value.chars().take(MAX_SMART_TEXT_CHARS).collect())
+        "text" if !value.trim().is_empty() && value.chars().count() <= MAX_SMART_TEXT_CHARS => {
+            RuleValue::Text(value.to_string())
         }
         "num" => RuleValue::Number(finite(value)?),
         "range" => {
-            let mut nums = value.split_whitespace();
-            let (lo, hi) = (finite(nums.next()?)?, finite(nums.next()?)?);
+            let (lo, hi) = value.split_once(' ')?;
+            let (lo, hi) = (finite(lo)?, finite(hi)?);
             // Normalize like Rule::between; a reversed range
             // otherwise silently matches nothing.
             RuleValue::Range(lo.min(hi), lo.max(hi))
         }
         _ => return None,
     };
+    if !rule_shape_ok(field, op, &value) {
+        return None;
+    }
     Some(Rule { field, op, value })
 }
 
@@ -836,15 +1034,19 @@ mod tests {
         let back = SmartPlaylist::from_text(&playlist.to_text()).unwrap();
         assert_eq!(back, playlist);
         assert!(SmartPlaylist::from_text("nope").is_none());
-        // Hostile persistence: NaN rules dropped, rule/limit
-        // caps enforced, name cannot inject records.
+        // Hostile persistence: a NaN rule or rules past the
+        // cap fail closed (proof14: a silently dropped rule
+        // changes the selection); limit clamps, name cannot
+        // inject records.
         let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
         text.push_str("rule Year Is num NaN\n");
+        assert!(SmartPlaylist::from_text(&text).is_none());
+        let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
         for _ in 0..(MAX_SMART_RULES + 10) {
             text.push_str("rule Genre Contains text jazz\n");
         }
-        let back = SmartPlaylist::from_text(&text).unwrap();
-        assert_eq!(back.rules.len(), MAX_SMART_RULES);
+        assert!(SmartPlaylist::from_text(&text).is_none());
+        let back = SmartPlaylist::from_text("crabby-smart 1\nname x\nlimit 999999999\n").unwrap();
         assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
         let evil = SmartPlaylist::new("a\nrule Year Is num 1");
         let back = SmartPlaylist::from_text(&evil.to_text()).unwrap();
@@ -976,9 +1178,9 @@ mod proof2_tests {
         let back = SmartPlaylist::from_text("crabby-smart 1\nrule Year Between range 1969 1950\n")
             .unwrap();
         assert_eq!(back.rules[0].value, RuleValue::Range(1950.0, 1969.0));
-        // Empty text rule is dropped, never matches-everything.
-        let back = SmartPlaylist::from_text("crabby-smart 1\nrule Title Contains text \n").unwrap();
-        assert!(back.rules.is_empty());
+        // Empty text rule fails closed: dropping it would
+        // leave an empty rule set, which matches everything.
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nrule Title Contains text \n").is_none());
         let (lib, _) = demo_library();
         let rule = Rule::text(RuleField::Title, RuleOp::Contains, "");
         assert!(!rule.matches(&lib.tracks()[0], &TrackStats::default(), 0));
@@ -989,5 +1191,225 @@ mod proof2_tests {
         assert!(r.describe().contains("NaN"), "{}", r.describe());
         let r = Rule::number(RuleField::Rating, RuleOp::AtLeast, f64::INFINITY);
         assert!(!r.describe().contains("4294967295"), "{}", r.describe());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_malformed_or_duplicate_known_lines_fail_closed() {
+        // A dropped rule changes the selection; dropping the
+        // only rule would silently select the whole library.
+        for bad in [
+            "crabby-smart 1\nrule Year Is num NaN\n",
+            "crabby-smart 1\nrule Bogus Contains text jazz\n",
+            "crabby-smart 1\nrule Title Contains text \n",
+            "crabby-smart 1\nrule Year Between range 1950 1969 1970\n",
+            "crabby-smart 1\nname one\nname two\n",
+            "crabby-smart 1\nmode all\nmode any\n",
+            "crabby-smart 1\nlimit 5\nlimit 6\n",
+            "crabby-smart 1\nsort Title asc\nsort Year desc\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+        // Unknown future lines still ignored (forward compat).
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nfuture thing\n").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn lib_with(rows: &[(&str, Option<u32>, Option<f64>)]) -> Library {
+        let mut lib = Library::new();
+        for (title, year, dur) in rows {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/{title}.mp3")), 1).unwrap();
+            t.title = (*title).to_string();
+            t.year = *year;
+            t.duration_secs = *dur;
+            lib.insert(t);
+        }
+        lib
+    }
+
+    #[test]
+    fn proof19_descending_sort_keeps_unknown_last() {
+        let lib = lib_with(&[
+            ("old", Some(1960), Some(100.0)),
+            ("unknown", None, None),
+            ("new", Some(2020), Some(300.0)),
+            ("nan", Some(2000), Some(f64::NAN)),
+        ]);
+        let stats = StatsMap::new();
+        let mut by_year = SmartPlaylist::new("y");
+        by_year.sort = SmartSort::Year;
+        by_year.descending = true;
+        let titles: Vec<&str> = by_year
+            .evaluate(&lib, &stats, 0)
+            .iter()
+            .map(|id| lib.get(*id).unwrap().title.as_str())
+            .collect();
+        assert_eq!(titles, ["new", "nan", "old", "unknown"]);
+        let mut by_dur = SmartPlaylist::new("d");
+        by_dur.sort = SmartSort::Duration;
+        by_dur.descending = true;
+        let titles: Vec<&str> = by_dur
+            .evaluate(&lib, &stats, 0)
+            .iter()
+            .map(|id| lib.get(*id).unwrap().title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            ["new", "old", "unknown", "nan"],
+            "unknown/NaN duration sorted first descending"
+        );
+    }
+
+    #[test]
+    fn proof19_forged_stats_and_values_do_not_match() {
+        let lib = lib_with(&[("a", Some(2020), Some(f64::INFINITY))]);
+        let track = &lib.tracks()[0];
+        let forged = TrackStats {
+            rating: 200,
+            play_count: 0,
+            last_played_secs: 9_999_999_999,
+            added_seq: 0,
+        };
+        assert!(
+            !Rule::number(RuleField::Rating, RuleOp::AtLeast, 5.0).matches(
+                track,
+                &forged,
+                1_800_000_000
+            ),
+            "rating 200 clamped to 5 stars"
+        );
+        assert!(
+            !Rule::number(RuleField::DurationSecs, RuleOp::GreaterThan, 60.0).matches(
+                track,
+                &forged,
+                1_800_000_000
+            ),
+            "infinite duration matched"
+        );
+        assert!(
+            !Rule::number(RuleField::LastPlayedDaysAgo, RuleOp::LessThan, 1.0).matches(
+                track,
+                &forged,
+                1_800_000_000
+            ),
+            "future last-played fabricated as 0 days ago"
+        );
+        let nan_range = Rule::between(RuleField::Year, f64::NAN, 2020.0);
+        assert!(
+            !nan_range.matches(track, &forged, 1_800_000_000),
+            "NaN range fabricated an exact match"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_from_text_fails_closed_not_silent_truncate_or_mismatch() {
+        // Over-cap name/text was silently truncated: a truncated
+        // Contains needle matches MORE tracks than the file states.
+        let long = "x".repeat(MAX_SMART_TEXT_CHARS + 1);
+        assert!(SmartPlaylist::from_text(&format!("crabby-smart 1\nname {long}\n")).is_none());
+        assert!(SmartPlaylist::from_text(&format!(
+            "crabby-smart 1\nrule Title Contains text {long}\n"
+        ))
+        .is_none());
+        // Bare known keywords were ignored as "unknown lines":
+        // a bare limit silently became unlimited.
+        for bad in [
+            "crabby-smart 1\nlimit\n",
+            "crabby-smart 1\nmode\n",
+            "crabby-smart 1\nsort\n",
+            "crabby-smart 1\nrule\n",
+            // Field/op/value-kind mismatches match nothing
+            // silently instead of failing the parse.
+            "crabby-smart 1\nrule Title Contains num 3\n",
+            "crabby-smart 1\nrule Year GreaterThan text jazz\n",
+            "crabby-smart 1\nrule Year Between num 3\n",
+            "crabby-smart 1\nrule Title GreaterThan text jazz\n",
+            "crabby-smart 1\nrule Year Contains num 3\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+    }
+    #[test]
+    fn proof21_to_text_empty_and_blank_always_reloads_counted() {
+        // Doc contract: output always reloads, no silent loss.
+        // Empty/blank name and empty/blank text rules broke it.
+        for playlist in [
+            SmartPlaylist::new(""),
+            SmartPlaylist::new("   "),
+            SmartPlaylist::new("x").with_rule(Rule::text(RuleField::Title, RuleOp::Contains, "")),
+            SmartPlaylist::new("x").with_rule(Rule::text(
+                RuleField::Title,
+                RuleOp::Contains,
+                "   ",
+            )),
+        ] {
+            let (text, report) = playlist.to_text_with_report();
+            assert!(
+                SmartPlaylist::from_text(&text).is_some(),
+                "own output does not reload: {text:?}"
+            );
+            assert!(report.total() > 0, "loss not counted for {playlist:?}");
+        }
+    }
+    #[test]
+    fn proof21_describe_does_not_truncate_fractions() {
+        let d = Rule::between(RuleField::Year, 1950.5, 1969.5).describe();
+        assert!(d.contains("1950.5") && d.contains("1969.5"), "{d}");
+        let d = Rule::number(RuleField::Rating, RuleOp::AtLeast, 4.5).describe();
+        assert!(d.contains("4.5"), "{d}");
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    #[test]
+    fn proof174_smart_near_miss_known_lines_fail_closed() {
+        // Unknown lines are forward compatibility, but a
+        // near-miss spelling of a known line (case, tab
+        // separator, leading padding) was silently ignored,
+        // restoring the default mode/limit/name instead of
+        // the selection the file states.
+        for bad in [
+            " crabby-smart 1\n",
+            "crabby-smart 1 \n",
+            "crabby-smart 1\nMODE any\n",
+            "crabby-smart 1\nmode\tany\n",
+            "crabby-smart 1\n mode any\n",
+            "crabby-smart 1\nlimit\t5\n",
+            "crabby-smart 1\nLimit 5\n",
+            "crabby-smart 1\nname\tMine\n",
+            "crabby-smart 1\nsort Title\tasc\n",
+            "crabby-smart 1\nlimit +5\n",
+            "crabby-smart 1\nlimit 005\n",
+            "crabby-smart 1\nrule Year Is num 1e3\n",
+            "crabby-smart 1\nrule Year Is num .5\n",
+            "crabby-smart 1\nrule Year Is num +5\n",
+            "crabby-smart 1\nrule Year Between range 1950\t1969\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+        // Genuinely unknown future lines and the writer's own
+        // grammar still load.
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nfuture thing\n").is_some());
+        let ok = SmartPlaylist::from_text(
+            "crabby-smart 1\nname Mine\nmode any\nsort Year desc\nlimit 5\nrule Year Between range 1950 1969\n",
+        )
+        .unwrap();
+        assert_eq!(ok.mode, MatchMode::Any);
+        assert_eq!(ok.limit, Some(5));
     }
 }

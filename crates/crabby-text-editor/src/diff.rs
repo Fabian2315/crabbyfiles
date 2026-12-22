@@ -142,10 +142,13 @@ fn myers_middle<T: PartialEq>(a: &[T], b: &[T], offset: usize) -> Vec<(u8, usize
     let width = (2 * max + 1) as usize;
     let idx = |k: i32| (k + max) as usize;
     let mut v = vec![0i32; width];
+    // Trace snapshots trimmed to the k-range live at each d
+    // (k in -d..=d): cloning the whole width-(2max+1) array
+    // per d was O(max^2) memory traffic (~32 MiB at the cap).
     let mut trace: Vec<Vec<i32>> = Vec::new();
     let mut found_d: Option<i32> = None;
     'outer: for d in 0..=max {
-        trace.push(v.clone());
+        trace.push(v[idx(-d)..=idx(d)].to_vec());
         let mut k = -d;
         while k <= d {
             let mut x = if k == -d || (k != d && v[idx(k - 1)] < v[idx(k + 1)]) {
@@ -171,15 +174,24 @@ fn myers_middle<T: PartialEq>(a: &[T], b: &[T], offset: usize) -> Vec<(u8, usize
     let mut rev: Vec<(u8, usize, usize)> = Vec::new();
     let (mut x, mut y) = (n, m);
     for d in (0..=total_d).rev() {
+        // trace[d] holds v for k in -d..=d, offset by d.
         let vprev = &trace[d as usize];
+        let at = |k: i32| vprev[(k + d) as usize];
         let k = x - y;
-        let prev_k = if k == -d || (k != d && vprev[idx(k - 1)] < vprev[idx(k + 1)]) {
-            k + 1
+        // d == 0 has no predecessor: the snake runs from the
+        // origin. (The untrimmed trace read a zeroed slot at
+        // k = 1 here; the trimmed snapshot has no such slot.)
+        let (prev_x, prev_y) = if d == 0 {
+            (0, 0)
         } else {
-            k - 1
+            let prev_k = if k == -d || (k != d && at(k - 1) < at(k + 1)) {
+                k + 1
+            } else {
+                k - 1
+            };
+            let prev_x = at(prev_k);
+            (prev_x, prev_x - prev_k)
         };
-        let prev_x = vprev[idx(prev_k)];
-        let prev_y = prev_x - prev_k;
         while x > prev_x && y > prev_y {
             rev.push((b'=', offset + (x - 1) as usize, offset + (y - 1) as usize));
             x -= 1;
@@ -254,6 +266,24 @@ pub fn diff_texts(old: &str, new: &str) -> Diff {
             (ops, true)
         }
     };
+    let mut ops = ops;
+    // A trailing-newline-only change ("a" -> "a\n") must not
+    // diff as identical: stats/hunks/render all derive from
+    // ops, so rewrite the final Equal into Delete+Insert of
+    // the same line, which the renderer marks with the
+    // no-newline note on the side that lacks it. (When the
+    // last lines already differ, ops already carry a change
+    // and the markers apply there.)
+    if old_trailing_newline != new_trailing_newline {
+        if let Some(pos) = ops.iter().rposition(|op| {
+            matches!(op, DiffOp::Equal { old, new }
+                if *old + 1 == old_lines.len() && *new + 1 == new_lines.len())
+        }) {
+            if let DiffOp::Equal { old, new } = ops[pos] {
+                ops.splice(pos..=pos, [DiffOp::Delete { old }, DiffOp::Insert { new }]);
+            }
+        }
+    }
     Diff {
         old_lines,
         new_lines,
@@ -294,9 +324,11 @@ impl Diff {
         let mut out = String::new();
         let mut first = true;
         for op in &self.ops {
+            // `get`, not indexing: Diff's fields are public
+            // and a forged op index must not panic a host.
             let line = match op {
-                DiffOp::Equal { new, .. } => Some(&self.new_lines[*new]),
-                DiffOp::Insert { new } => Some(&self.new_lines[*new]),
+                DiffOp::Equal { new, .. } => self.new_lines.get(*new),
+                DiffOp::Insert { new } => self.new_lines.get(*new),
                 DiffOp::Delete { .. } => None,
             };
             if let Some(line) = line {
@@ -330,16 +362,42 @@ impl Diff {
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for &i in &change_at {
             let start = i.saturating_sub(context);
-            let end = (i + context + 1).min(self.ops.len());
+            let end = i
+                .saturating_add(context)
+                .saturating_add(1)
+                .min(self.ops.len());
             match ranges.last_mut() {
                 Some(last) if start <= last.1 => last.1 = last.1.max(end),
                 _ => ranges.push((start, end)),
             }
         }
+        // Prefix cursors: (old, new) line counts before each
+        // op, computed once — rescanning per hunk would be
+        // quadratic in hunks x ops.
+        let mut prefix_cursors: Vec<(usize, usize)> = Vec::with_capacity(self.ops.len() + 1);
+        let (mut oc, mut nc) = (0usize, 0usize);
+        prefix_cursors.push((0, 0));
+        for op in &self.ops {
+            match op {
+                DiffOp::Equal { .. } => {
+                    oc += 1;
+                    nc += 1;
+                }
+                DiffOp::Delete { .. } => oc += 1,
+                DiffOp::Insert { .. } => nc += 1,
+            }
+            prefix_cursors.push((oc, nc));
+        }
         ranges
             .into_iter()
             .map(|(start, end)| {
                 let ops = self.ops[start..end].to_vec();
+                // Exact old/new cursors at the hunk start,
+                // from the ops before it. Deriving a pure-
+                // insertion hunk's old_start from new_start
+                // (the old code) was wrong whenever earlier
+                // hunks had shifted the two sides apart.
+                let (old_cursor, new_cursor) = prefix_cursors[start];
                 let mut old_start = None;
                 let mut new_start = None;
                 let mut old_count = 0usize;
@@ -365,11 +423,11 @@ impl Diff {
                         }
                     }
                 }
-                // For a hunk with no old lines, unified format
-                // uses the line number before the insertion.
-                let old_start = old_start
-                    .unwrap_or_else(|| new_start.map(|n| n.min(self.old_lines.len())).unwrap_or(0));
-                let new_start = new_start.unwrap_or_else(|| old_start.min(self.new_lines.len()));
+                // For a hunk with no old/new lines, unified
+                // format uses the line number before the
+                // insertion/deletion: the exact cursor.
+                let old_start = old_start.unwrap_or(old_cursor);
+                let new_start = new_start.unwrap_or(new_cursor);
                 Hunk {
                     old_start,
                     old_count,
@@ -396,12 +454,12 @@ impl Diff {
             let old_disp = if hunk.old_count == 0 {
                 hunk.old_start
             } else {
-                hunk.old_start + 1
+                hunk.old_start.saturating_add(1)
             };
             let new_disp = if hunk.new_count == 0 {
                 hunk.new_start
             } else {
-                hunk.new_start + 1
+                hunk.new_start.saturating_add(1)
             };
             out.push_str(&format!(
                 "@@ -{},{} +{},{} @@\n",
@@ -411,25 +469,31 @@ impl Diff {
                 match *op {
                     DiffOp::Equal { old, .. } => {
                         out.push(' ');
-                        out.push_str(&self.old_lines[old]);
+                        out.push_str(self.old_lines.get(old).map_or("", String::as_str));
                         out.push('\n');
-                        if old + 1 == self.old_lines.len() && !self.old_trailing_newline {
+                        if old.checked_add(1) == Some(self.old_lines.len())
+                            && !self.old_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
                     DiffOp::Delete { old } => {
                         out.push('-');
-                        out.push_str(&self.old_lines[old]);
+                        out.push_str(self.old_lines.get(old).map_or("", String::as_str));
                         out.push('\n');
-                        if old + 1 == self.old_lines.len() && !self.old_trailing_newline {
+                        if old.checked_add(1) == Some(self.old_lines.len())
+                            && !self.old_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
                     DiffOp::Insert { new } => {
                         out.push('+');
-                        out.push_str(&self.new_lines[new]);
+                        out.push_str(self.new_lines.get(new).map_or("", String::as_str));
                         out.push('\n');
-                        if new + 1 == self.new_lines.len() && !self.new_trailing_newline {
+                        if new.checked_add(1) == Some(self.new_lines.len())
+                            && !self.new_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
@@ -463,7 +527,12 @@ pub struct WordSpan {
 /// maximal runs of alphanumeric/`_` or single other chars;
 /// whitespace runs are their own tokens. Concatenating the
 /// tokens reproduces the line exactly.
-fn tokenize(line: &str) -> Vec<(usize, &str)> {
+/// Token cap for word diff: tokenising a multi-megabyte
+/// single line into millions of tokens before the Myers cap
+/// could refuse was itself the unbounded allocation.
+pub const MAX_WORD_TOKENS: usize = 100_000;
+
+fn tokenize(line: &str) -> Option<Vec<(usize, &str)>> {
     let mut out = Vec::new();
     let mut chars = line.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
@@ -487,8 +556,11 @@ fn tokenize(line: &str) -> Vec<(usize, &str)> {
             }
         }
         out.push((start, &line[start..end]));
+        if out.len() > MAX_WORD_TOKENS {
+            return None;
+        }
     }
-    out
+    Some(out)
 }
 
 /// Word-level changed spans between two versions of a line:
@@ -500,8 +572,18 @@ pub fn word_diff_spans(old: &str, new: &str) -> (Vec<WordSpan>, Vec<WordSpan>) {
     if old == new {
         return (Vec::new(), Vec::new());
     }
-    let a = tokenize(old);
-    let b = tokenize(new);
+    let (Some(a), Some(b)) = (tokenize(old), tokenize(new)) else {
+        return (
+            vec![WordSpan {
+                start: 0,
+                end: old.len(),
+            }],
+            vec![WordSpan {
+                start: 0,
+                end: new.len(),
+            }],
+        );
+    };
     let a_toks: Vec<&str> = a.iter().map(|(_, t)| *t).collect();
     let b_toks: Vec<&str> = b.iter().map(|(_, t)| *t).collect();
     let Some(ops) = myers(&a_toks, &b_toks, MAX_MYERS_LINES) else {
@@ -663,5 +745,27 @@ mod tests {
             // Reconstruction matches b up to CRLF normalisation.
             assert_eq!(d.reconstruct_new(), b.replace("\r\n", "\n"));
         }
+    }
+    #[test]
+    fn proof7_forged_diff_render_does_not_panic() {
+        // render_unified did old+1/new+1 on forged op indices:
+        // overflow panic in debug, wrap in release.
+        let d = Diff {
+            old_lines: vec![],
+            new_lines: vec![],
+            ops: vec![
+                DiffOp::Delete { old: usize::MAX },
+                DiffOp::Insert { new: usize::MAX },
+                DiffOp::Equal {
+                    old: usize::MAX,
+                    new: usize::MAX,
+                },
+            ],
+            coarse: false,
+            old_trailing_newline: false,
+            new_trailing_newline: false,
+        };
+        let out = d.render_unified("a", "b", 0);
+        assert!(out.contains("@@"));
     }
 }

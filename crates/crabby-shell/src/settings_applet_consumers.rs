@@ -780,6 +780,148 @@ pub fn sync_consumers(
                 .push("trim/defrag not run (needs privileged helper); state only (eligibility plan in settings_applet_plans)".into());
             Ok(())
         }
+        // Shell-next17 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "sound" => {
+            report.notes.push(
+                "sound prefs stored; PulseAudio/PipeWire host leg applies volume/mute/spatial, mic privacy enforcement is the portal/backend leg"
+                    .into(),
+            );
+            Ok(())
+        }
+        "power" => {
+            report.notes.push(
+                "power prefs stored; profile/timeout/button host legs (power-profiles-daemon, logind) not driven from here, nothing sleeps or shuts down"
+                    .into(),
+            );
+            Ok(())
+        }
+        "notifications" => {
+            report.notes.push(
+                "notification/focus prefs stored; delivery decision is the shared model, daemon enforcement leg still owed"
+                    .into(),
+            );
+            Ok(())
+        }
+        "devices" => {
+            report.notes.push(
+                "device prefs stored; no pairing/connecting/printing/scanning is performed, inventory is sysfs read-only"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next18 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "update" => {
+            report.notes.push(
+                "update/recovery prefs stored; package-manager/update backend leg not driven from here, nothing is checked, installed, restarted or reset"
+                    .into(),
+            );
+            Ok(())
+        }
+        "apps" => {
+            report.notes.push(
+                "apps/defaults records stored; default-apps registry/xdg-mime host leg not driven from here, nothing is installed or uninstalled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "display" => {
+            report.notes.push(
+                "display/graphics prefs stored; compositor/display host leg not driven from here, nothing is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accounts" => {
+            report.notes.push(
+                "accounts/sign-in prefs stored; accountsservice/logind host leg not driven from here, no account or credential is changed"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next19 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "personalization" => {
+            report.notes.push(
+                "personalization prefs stored; compositor/theming host leg not driven from here, nothing is repainted"
+                    .into(),
+            );
+            Ok(())
+        }
+        "network" => {
+            report.notes.push(
+                "network prefs stored; NetworkManager/wpa_supplicant host leg not driven from here, nothing is connected or broadcast and no password is stored"
+                    .into(),
+            );
+            Ok(())
+        }
+        "time_language" => {
+            report.notes.push(
+                "time/language prefs stored; timedate/locale/keyboard host legs not driven from here, the clock and layouts are unchanged"
+                    .into(),
+            );
+            Ok(())
+        }
+        "privacy_security" => {
+            report.notes.push(
+                "privacy prefs stored; privacy-portal enforcement host leg not driven from here, no permission is enforced and no telemetry is collected"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next20 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "gaming" => {
+            report.notes.push(
+                "gaming prefs stored; game-mode/overlay/capture/controller host legs not driven from here, nothing is launched or recorded"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accessibility" => {
+            report.notes.push(
+                "accessibility prefs stored; magnifier/filter/narrator/caption host legs not driven from here, nothing is magnified, filtered or spoken"
+                    .into(),
+            );
+            Ok(())
+        }
+        "multitasking" => {
+            report.notes.push(
+                "multitasking prefs stored; compositor snap/tiling/desktop host leg not driven from here, no window is moved"
+                    .into(),
+            );
+            Ok(())
+        }
+        "input" => {
+            report.notes.push(
+                "input prefs stored; libinput/compositor input host leg not driven from here, no device is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next21 grouped surfaces: state only here; the
+        // surface outcome names the owed host leg. Cleanup,
+        // remote and casting never execute from settings.
+        "storage" => {
+            report.notes.push(
+                "storage prefs stored; cleanup is preview only and nothing was deleted, trimmed or pooled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "fonts_text"
+        | "colour_effects"
+        | "speech_typing"
+        | "remote_casting"
+        | "storage_maintenance"
+        | "advanced_system" => {
+            report.notes.push(
+                "grouped surface prefs stored; host legs not driven from here, nothing was installed, spoken, connected, cast or deleted"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
