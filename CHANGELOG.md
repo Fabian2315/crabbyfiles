@@ -7,6 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: multi-algorithm checksum manifests (2026-12-22)
+- **Checksum verify is no longer SHA-256-only.** Real downloads
+  still ship `MD5SUMS`, `SHA1SUMS`, `SHA512SUMS`, `*.sfv`, and
+  single-file sidecars (`ubuntu.iso.md5`); every one of those
+  previously failed to parse or was not even recognized as a
+  manifest. Core `checksum` now carries the algorithm per entry
+  (`ChecksumAlg`: SHA-256 default, SHA-512, SHA-384, legacy
+  SHA-1/MD5/CRC-32), parses GNU lines by digest length, BSD
+  tags (`MD5 (...) = ...`), SFV lines with `;` comments,
+  mixed-algorithm manifests (same path under two algorithms is
+  legitimate; a repeated pair is the duplicate), and -- via
+  `parse_manifest_named` -- bare-digest sidecars whose file
+  name names target + algorithm (length disagreement is
+  malformed, conventional stems name no target, traversal in
+  the stem is refused). Hostile lines are errors, never
+  reinterpreted under another format.
+- **Weak algorithms are labelled weak.** SHA-1/MD5/CRC-32 are
+  collision-broken; `VerifyReport::weak_ok_count` and the agent
+  response's new `weak_ok` field count them separately, and
+  the Explorer status line says a weak clean is a corruption
+  check only, not authenticity (7 locales). Manifest lookup
+  probes strongest-first, so `SHA256SUMS` wins over `MD5SUMS`
+  in the same folder. Create stays SHA-256 by default;
+  `ManifestOptions::algorithm` can build/format any supported
+  algorithm (SFV shape for CRC-32). Streaming MD5 added to
+  core `smb` (the existing one-shot now delegates), reusing
+  the audited foundation SHA-1/SHA-2 and own CRC-32; no new
+  dependencies. Honest limits: no SHA-224/BLAKE2 manifests,
+  SFV paths with trailing spaces cannot round-trip, VM tests
+  only (no real-download corpus proof yet).
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

@@ -8,6 +8,22 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/Checksum manifests (2026-12-22, chief lane 1)
+
+- Closed: checksum create/verify was SHA-256-only, so the
+  `MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`/`*.sfv`/sidecar manifests
+  real downloads ship failed to parse or were not recognized.
+  Core `checksum` now carries per-entry `ChecksumAlg`
+  (SHA-256/512/384 + legacy SHA-1/MD5/CRC-32), parses GNU by
+  digest length, BSD tags, SFV, mixed manifests, and
+  bare-digest sidecars by file name; lookup is strongest-first;
+  weak cleans are labelled weak in Explorer status (7 locales)
+  and counted in the agent `weak_ok` field. VM tests only.
+- Still open: no SHA-224/BLAKE2 manifest support; create UI
+  still offers SHA-256 only (core can build the others);
+  no verification against a real-download manifest corpus
+  (Debian/Ubuntu release files) yet.
+
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 
 - Closed: archive-as-folder rows were rebuilt per navigation
