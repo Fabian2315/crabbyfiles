@@ -3724,11 +3724,18 @@ app, the testing still owed before the app can be called done.
       for office.writer_tracked_changes_*; Excel/Word
       interop generally; real pointer/screen reader/
       high-DPI, native-speaker review of es/fr/de
-- [ ] Backup transfer windows: daemon enforcement of
-      throttle/allowed hours during real runs, OS
-      metered/battery detection, stated-zone daemon tick;
-      real backup targets/restores on Windows/macOS/
-      Linux; live-host bus grant/confirmation for
+- [x] Backup transfer windows: daemon enforcement landed
+      2026-12-22 (chief lane 4): stated-zone tick hours/pause
+      gate (deferred, no backoff), run pacing of newly
+      ingested bytes, unknown metered/battery fails
+      closed/slow, corrupt/mismatched policy fails closed;
+      VM unit/integration tests only
+- [ ] Backup transfer windows remainder: OS metered/battery
+      detection (host probe feeding EnvState; until then
+      pause policies defer in the zone tick), pacing
+      timing on real backup targets/restores on Windows/
+      macOS/Linux, mid-file pacing for one huge file;
+      live-host bus grant/confirmation for
       set_transfer_window; real pointer/screen reader/
       high-DPI, native review
 - [ ] Store sharing + bundles: production Store server/
