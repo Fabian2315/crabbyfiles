@@ -18508,6 +18508,7 @@ mod tests {
         assert_eq!(s.display(addr("C3")), "#NUM!");
         // Nested composition round-trips.
         assert_eq!(put(&mut s, "D1", "=BIN2DEC(DEC2BIN(-100))"), "-100");
+    }
 
     #[test]
     fn regex_test_extract_replace_family() {
