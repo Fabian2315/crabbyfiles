@@ -24,9 +24,11 @@
 //! (`digest`) delivers on the GUI tick, `--digest flush`, or
 //! headlessly via the digest daemon / one-shot tick
 //! (`digest_daemon`; automatic delivery defers under focus,
-//! per-app opt-out on the permission row), and there is no
-//! sound engine, so
-//! per-app sound preferences do not exist yet.
+//! per-app opt-out on the permission row). Per-app sound
+//! preferences exist and gate a recorded sound decision at
+//! post time (freedesktop `suppress-sound`/`sound-name`
+//! honoured), but there is no sound engine yet, so nothing
+//! is actually played.
 
 pub mod a11y;
 pub mod agent;
@@ -66,7 +68,8 @@ pub use i18n::Locale;
 pub use model::{
     future_label, relative_label, seed_demo, AppPermission, Center, CloseReason, Delivery,
     DigestOutcome, FocusMode, Group, HistoryEntry, NewNotification, Notification,
-    NotificationAction, PostOutcome, QuietHours, Source, Urgency, DIGEST_APP_ID, DIGEST_APP_NAME,
+    NotificationAction, PostOutcome, QuietHours, SoundDecision, Source, Urgency, DIGEST_APP_ID,
+    DIGEST_APP_NAME,
 };
 pub use persist::{
     acquire_store_lock, acquire_store_lock_with_timeout, deserialize, load, merge_centers, save,
@@ -78,8 +81,8 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use post::{
     default_store_path, default_store_path_from, digest_status_in_store, flush_digest_in_store,
     post_coalescing, post_to_store, post_to_store_with_clock, post_to_store_with_offset,
-    set_app_digest_in_store, set_digest_policy_in_store, store_summary_line,
-    store_summary_line_with_clock, store_summary_line_with_offset, Poster,
+    set_app_digest_in_store, set_app_sound_in_store, set_digest_policy_in_store,
+    store_summary_line, store_summary_line_with_clock, store_summary_line_with_offset, Poster,
 };
 pub use schedule::{
     days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,

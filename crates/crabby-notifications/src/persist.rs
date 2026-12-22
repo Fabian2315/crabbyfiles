@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     clamp_timestamp, sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry,
-    Notification, NotificationAction, QuietHours, Source, Urgency, DEFAULT_MAX_HISTORY,
-    DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_BODY_CHARS, MAX_NOTIFICATION_ID, MAX_PERMISSIONS,
-    MAX_TITLE_CHARS,
+    Notification, NotificationAction, QuietHours, SoundDecision, Source, Urgency,
+    DEFAULT_MAX_HISTORY, DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_BODY_CHARS, MAX_NOTIFICATION_ID,
+    MAX_PERMISSIONS, MAX_TITLE_CHARS,
 };
 
 /// Hard cap on the shared store file; a hostile/corrupt store
@@ -315,6 +315,17 @@ pub fn serialize(center: &Center) -> String {
             ));
         }
     }
+    // Per-app sound-off rows, same own-line-kind pattern as
+    // digest opt-outs: older binaries skip them and keep the
+    // permission row (a downgrade loses only the sound-off).
+    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+        if !p.sound {
+            out.push_str(&format!(
+                "soundoff\t{}\n",
+                esc(&sanitize_text(&p.app_id, 128, false))
+            ));
+        }
+    }
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
@@ -360,6 +371,30 @@ pub fn serialize(center: &Center) -> String {
             n.source.tag()
         ));
     }
+    // Recorded sound decisions for live items, own line kind
+    // so the `item` row shape older binaries parse is
+    // unchanged. Transient items are never written, sound
+    // included. A decision nobody recorded (restored from a
+    // pre-sound store) is not re-emitted as if it were real.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
+        let (play, reason) = match &n.sound {
+            SoundDecision::Play(_) => (1, String::new()),
+            SoundDecision::Silent(why) if why == "no sound decision recorded" => continue,
+            SoundDecision::Silent(why) => (0, esc(&sanitize_text(why, 128, false))),
+        };
+        out.push_str(&format!(
+            "itemsound\t{}\t{}\t{}\t{}\n",
+            n.id,
+            play,
+            opt(&n.sound_name),
+            reason
+        ));
+    }
     for h in center.history().iter().take(DEFAULT_MAX_HISTORY) {
         out.push_str(&format!(
             "hist\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -403,6 +438,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut seen_digestcfg = false;
     let mut digest_entries: Vec<DigestEntry> = Vec::new();
     let mut digest_optouts: Vec<String> = Vec::new();
+    let mut sound_offs: Vec<String> = Vec::new();
+    let mut item_sounds: Vec<(u64, SoundDecision, Option<String>)> = Vec::new();
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -541,6 +578,48 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     }
                 }
             }
+            Some("soundoff") if f.len() == 2 && sound_offs.len() < MAX_PERMISSIONS => {
+                // Same rules as digestoptout: existing rows
+                // only, duplicates collapse, restrictive only
+                // (a forged row can only silence an app).
+                if let Some(app_id) = clean_exact(f[1], 512, 128) {
+                    if !app_id.is_empty() && !sound_offs.contains(&app_id) {
+                        sound_offs.push(app_id);
+                    }
+                }
+            }
+            Some("itemsound") if f.len() == 5 && item_sounds.len() < DEFAULT_MAX_ITEMS => {
+                // Applied to existing live items only, first
+                // row per id wins; malformed rows are skipped
+                // and the item keeps the honest unrecorded
+                // default. Play rows carry no reason, silent
+                // rows must carry one: anything else is not
+                // writer output.
+                let parsed = (|| {
+                    let id: u64 = parse_canon(f[1])?;
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || item_sounds.iter().any(|(seen, _, _)| *seen == id)
+                    {
+                        return None;
+                    }
+                    // parse_opt already unescapes and bounds
+                    // the name exactly like category/group.
+                    let name = parse_opt(f[3])?.filter(|n| !n.is_empty());
+                    let decision = match (parse_bool(f[2])?, f[4].is_empty()) {
+                        (true, true) => SoundDecision::Play(name.clone()),
+                        (false, false) => SoundDecision::Silent(clean_exact(f[4], 512, 128)?),
+                        _ => return None,
+                    };
+                    if matches!(&decision, SoundDecision::Silent(why) if why.is_empty()) {
+                        return None;
+                    }
+                    Some((id, decision, name))
+                })();
+                if let Some(row) = parsed {
+                    item_sounds.push(row);
+                }
+            }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
                 let (Some(app_id), Some(app_name)) =
                     (clean_exact(f[1], 512, 128), clean_exact(f[2], 256, 60))
@@ -574,6 +653,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     allow_in_focus,
                     keep_history,
                     digest: true,
+                    sound: true,
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
@@ -669,6 +749,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         source,
                         // Stored items are by definition not transient.
                         transient: false,
+                        sound_name: None,
+                        sound: SoundDecision::Silent("no sound decision recorded".into()),
                     });
                 }
             }
@@ -732,6 +814,15 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     for perm in permissions.iter_mut() {
         if digest_optouts.contains(&perm.app_id) {
             perm.digest = false;
+        }
+        if sound_offs.contains(&perm.app_id) {
+            perm.sound = false;
+        }
+    }
+    for item in items.iter_mut() {
+        if let Some((_, decision, name)) = item_sounds.iter().find(|(id, _, _)| *id == item.id) {
+            item.sound = decision.clone();
+            item.sound_name = name.clone();
         }
     }
     let mut center = Center::default();
@@ -1372,12 +1463,15 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
             // a merge must never re-include an app's titles
             // in a summary the user opted it out of.
             digest: l.digest && d.digest,
+            // Sound off on either side wins a true conflict:
+            // a merge must never un-silence an app.
+            sound: l.sound && d.sound,
         },
     );
     if permissions.len() > MAX_PERMISSIONS {
         // Keep the most restrictive rows: dropping a blocked
         // row would silently unblock that app.
-        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus, p.digest));
+        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus, p.digest, p.sound));
         permissions.truncate(MAX_PERMISSIONS);
     }
     permissions.sort_by(|a, b| {
@@ -2056,6 +2150,8 @@ mod tests {
             snoozed_until_unix: snoozed,
             source: Source::Local,
             transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         let center = |n: Notification| {
             let mut c = Center::default();
@@ -2244,6 +2340,81 @@ mod proof141_tests {
     }
 
     #[test]
+    fn sound_roundtrip_hostile_rows_and_merge() {
+        use crate::model::SoundDecision;
+        let mut c = Center::default();
+        let loud = c
+            .post(
+                crate::model::NewNotification::new("mail", "Mail", "Hi", "b")
+                    .sound_name("message-new-instant"),
+                NOW,
+            )
+            .unwrap();
+        c.set_app_sound("chat", "Chat", false).unwrap();
+        let quiet = c
+            .post(
+                crate::model::NewNotification::new("chat", "Chat", "Yo", "b"),
+                NOW,
+            )
+            .unwrap();
+        let text = serialize(&c);
+        assert!(text.contains("soundoff\tchat\n"), "{text}");
+        assert!(!text.contains("soundoff\tmail\n"));
+        assert!(text.contains(&format!(
+            "itemsound\t{}\t1\tmessage-new-instant\t\n",
+            loud.id.unwrap()
+        )));
+        let back = deserialize(&text).unwrap();
+        assert!(!back.permission("chat").unwrap().sound);
+        assert!(back.permission("mail").unwrap().sound);
+        assert_eq!(
+            back.get(loud.id.unwrap()).unwrap().sound,
+            SoundDecision::Play(Some("message-new-instant".into()))
+        );
+        assert!(matches!(
+            back.get(quiet.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent(_)
+        ));
+        // Hostile rows: ghost/duplicate soundoff, duplicate
+        // itemsound, play-with-reason, silent-without-reason,
+        // unknown id, bad bool — all skipped, first wins.
+        let hostile = format!(
+            "{text}soundoff\tghost\nsoundoff\tchat\n\
+             itemsound\t{}\t0\t\tforged\n\
+             itemsound\t999\t1\tbell\t\n\
+             itemsound\t{}\t1\tbell\treason\n",
+            loud.id.unwrap(),
+            quiet.id.unwrap()
+        );
+        let back = deserialize(&hostile).unwrap();
+        assert!(back.permission("ghost").is_none());
+        assert!(back.get(loud.id.unwrap()).unwrap().sound.should_play());
+        assert!(matches!(
+            back.get(quiet.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent(_)
+        ));
+        // Pre-sound store: items load unrecorded, never Play,
+        // and re-serializing does not invent a decision row.
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("itemsound\t") && !l.starts_with("soundoff\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let back = deserialize(&old).unwrap();
+        assert_eq!(
+            back.get(loud.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent("no sound decision recorded".into())
+        );
+        assert!(!serialize(&back).contains("itemsound\t"));
+        // Merge conflict: sound off on either side wins.
+        let base = deserialize(&text).unwrap();
+        let mut local = base.clone();
+        local.set_app_sound("mail", "Mail", false).unwrap();
+        let disk = base.clone();
+        let merged = merge_centers(&base, &local, &disk);
+        assert!(!merged.permission("mail").unwrap().sound);
+    }
+
     #[test]
     fn digest_optout_roundtrip_hostile_rows_and_merge() {
         let mut c = Center::default();

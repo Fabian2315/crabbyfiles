@@ -404,6 +404,8 @@ mod tests {
             snoozed_until_unix: None,
             source: Source::Local,
             transient: false,
+            sound_name: None,
+            sound: crate::model::SoundDecision::Silent("test".into()),
         }
     }
 

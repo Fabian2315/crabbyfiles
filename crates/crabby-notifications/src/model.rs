@@ -184,6 +184,15 @@ pub struct NewNotification {
     /// after close/suppression (senders use it for content
     /// that must not linger, e.g. one-time codes).
     pub transient: bool,
+    /// freedesktop `suppress-sound` hint: the sender asks for
+    /// no sound even if the app's sound setting is on. The
+    /// user's per-app setting and focus silencing still win
+    /// over a sender that does *not* suppress.
+    pub suppress_sound: bool,
+    /// freedesktop `sound-name` hint: requested theme sound
+    /// name (bounded/sanitised at post). Recorded with the
+    /// sound decision; no sound engine plays it yet.
+    pub sound_name: Option<String>,
 }
 
 impl NewNotification {
@@ -206,10 +215,20 @@ impl NewNotification {
             source: Source::Local,
             replaces_id: None,
             transient: false,
+            suppress_sound: false,
+            sound_name: None,
         }
     }
     pub fn transient(mut self, transient: bool) -> Self {
         self.transient = transient;
+        self
+    }
+    pub fn suppress_sound(mut self, suppress: bool) -> Self {
+        self.suppress_sound = suppress;
+        self
+    }
+    pub fn sound_name(mut self, name: &str) -> Self {
+        self.sound_name = Some(name.into());
         self
     }
     pub fn urgency(mut self, u: Urgency) -> Self {
@@ -253,6 +272,47 @@ pub struct Notification {
     /// Live-only (freedesktop `transient`): excluded from the
     /// persisted store and from history on close.
     pub transient: bool,
+    /// Requested theme sound name, if the sender named one.
+    pub sound_name: Option<String>,
+    /// Sound decision recorded at post time (see
+    /// [`SoundDecision`]). Restored items from a store written
+    /// before sound decisions existed carry
+    /// `Silent("no sound decision recorded")`, never a
+    /// fabricated play.
+    pub sound: SoundDecision,
+}
+
+/// What the center decided about sound for one post. There
+/// is no sound engine yet, so `Play` means "this post was
+/// allowed to make sound and a future engine / OS bridge
+/// should honour that", not that anything was heard. The UI
+/// and docs say so; nothing claims playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoundDecision {
+    /// Bannered, per-app sound on, sender did not suppress.
+    /// Carries the requested theme sound name, if any.
+    Play(Option<String>),
+    /// No sound, with the reason (blocked, banners off,
+    /// focus/quiet silencing, per-app sound off, or sender
+    /// `suppress-sound`).
+    Silent(String),
+}
+
+impl SoundDecision {
+    pub fn should_play(&self) -> bool {
+        matches!(self, SoundDecision::Play(_))
+    }
+    pub fn label(&self) -> String {
+        match self {
+            SoundDecision::Play(Some(name)) => {
+                format!("Sound allowed ({name}); no sound engine yet, nothing played")
+            }
+            SoundDecision::Play(None) => {
+                "Sound allowed; no sound engine yet, nothing played".into()
+            }
+            SoundDecision::Silent(why) => format!("No sound ({why})"),
+        }
+    }
 }
 
 impl Notification {
@@ -394,6 +454,12 @@ pub struct AppPermission {
     /// the inbox only and are never summarized (titles of an
     /// app the user silenced need not reappear in a banner).
     pub digest: bool,
+    /// May make sound when a notification banners. Off =
+    /// banner/inbox only, never sound, critical included
+    /// (the user's explicit per-app choice beats urgency).
+    /// No sound engine plays anything yet; this gates the
+    /// recorded [`SoundDecision`] a future engine honours.
+    pub sound: bool,
 }
 
 impl AppPermission {
@@ -406,6 +472,7 @@ impl AppPermission {
             allow_in_focus: false,
             keep_history: true,
             digest: true,
+            sound: true,
         }
     }
 }
@@ -440,6 +507,9 @@ pub struct PostOutcome {
     pub id: Option<u64>,
     pub delivery: Delivery,
     pub replaced: bool,
+    /// Sound decision for this post (same value stored on
+    /// the live item; suppressed posts are always silent).
+    pub sound: SoundDecision,
 }
 
 /// Result of [`Center::deliver_due_digest`]. Non-delivered
@@ -929,6 +999,38 @@ impl Center {
         }
     }
 
+    /// Sound decision for one post, from the delivery the
+    /// banner rules already chose. Only a banner may make
+    /// sound: anything focus/quiet/banners-off silenced is
+    /// silent too (a digest summary is the one later chance
+    /// to be noticed, and it posts as its own app with its
+    /// own sound setting). Critical urgency banners through
+    /// focus but never overrides the user's per-app sound
+    /// off or the sender's `suppress-sound`.
+    fn decide_sound(
+        &self,
+        perm: &AppPermission,
+        delivery: &Delivery,
+        suppress_sound: bool,
+        sound_name: &Option<String>,
+    ) -> SoundDecision {
+        match delivery {
+            Delivery::Suppressed(_) => {
+                SoundDecision::Silent(format!("{} is blocked in Apps", perm.app_name))
+            }
+            Delivery::Silent(why) => SoundDecision::Silent(why.clone()),
+            Delivery::Banner => {
+                if !perm.sound {
+                    SoundDecision::Silent(format!("sound off for {}", perm.app_name))
+                } else if suppress_sound {
+                    SoundDecision::Silent("sender asked for no sound".into())
+                } else {
+                    SoundDecision::Play(sound_name.clone())
+                }
+            }
+        }
+    }
+
     /// Post a notification. Returns an error only for invalid
     /// input (empty title/app); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
@@ -952,6 +1054,12 @@ impl Center {
             AppPermission::new(&app_id, &app_name)
         };
         let delivery = self.decide(&perm, new.urgency);
+        let sound_name = new
+            .sound_name
+            .as_deref()
+            .map(|n| sanitize_text(n, 128, false))
+            .filter(|n| !n.is_empty());
+        let sound = self.decide_sound(&perm, &delivery, new.suppress_sound, &sound_name);
         let expires_unix = match new.expires_in_secs {
             None => Some(clamp_timestamp(now_unix.saturating_add(DEFAULT_TTL_SECS))),
             // Cap at a year and at the sane timestamp ceiling.
@@ -983,6 +1091,7 @@ impl Center {
                     id: None,
                     delivery,
                     replaced: false,
+                    sound,
                 });
             }
             let id = self.alloc_id();
@@ -1002,6 +1111,7 @@ impl Center {
                 id: None,
                 delivery,
                 replaced: false,
+                sound,
             });
         }
 
@@ -1029,11 +1139,14 @@ impl Center {
                 existing.snoozed_until_unix = None;
                 existing.source = new.source;
                 existing.transient = new.transient;
+                existing.sound_name = sound_name;
+                existing.sound = sound.clone();
                 self.sync_digest(rid, &delivery, new.transient, now_unix);
                 return Ok(PostOutcome {
                     id: Some(rid),
                     delivery,
                     replaced: true,
+                    sound,
                 });
             }
         }
@@ -1084,6 +1197,9 @@ impl Center {
                         id: None,
                         delivery: Delivery::Suppressed(why),
                         replaced: false,
+                        sound: SoundDecision::Silent(
+                            "inbox is full of critical notifications".into(),
+                        ),
                     });
                 }
             }
@@ -1107,6 +1223,8 @@ impl Center {
                 snoozed_until_unix: None,
                 source: new.source,
                 transient: new.transient,
+                sound_name,
+                sound: sound.clone(),
             },
         );
         self.enforce_cap(now_unix);
@@ -1115,6 +1233,7 @@ impl Center {
             id: Some(id),
             delivery,
             replaced: false,
+            sound,
         })
     }
 
@@ -1208,6 +1327,28 @@ impl Center {
         } else {
             self.digest.remove_app(&app_id)
         })
+    }
+
+    /// Set one app's sound on/off. Applies to future posts
+    /// only: live items keep the decision recorded when they
+    /// posted (rewriting it would falsify what the user was
+    /// or was not alerted with). Errors, changing nothing,
+    /// on an empty id or a full permission table.
+    pub fn set_app_sound(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            return Err("app id is empty".into());
+        }
+        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+            return Err("permission table is full".into());
+        }
+        self.permission_mut(&app_id, app_name).sound = enabled;
+        Ok(())
     }
 
     /// Deliver a due digest as one summary notification
@@ -1914,6 +2055,64 @@ mod tests {
     }
 
     #[test]
+    fn sound_decision_matrix() {
+        let mut c = Center::default();
+        // Default: banner + sound allowed, name recorded.
+        let out = c
+            .post(note("mail", "Hi").sound_name("message-new-instant"), NOW)
+            .unwrap();
+        assert_eq!(
+            out.sound,
+            SoundDecision::Play(Some("message-new-instant".into()))
+        );
+        assert_eq!(c.get(out.id.unwrap()).unwrap().sound, out.sound);
+        assert!(out.sound.label().contains("nothing played"));
+        // Sender suppress-sound silences even a critical.
+        let out = c
+            .post(
+                note("sec", "Alert")
+                    .urgency(Urgency::Critical)
+                    .suppress_sound(true),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(out.delivery, Delivery::Banner);
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        // Per-app sound off beats critical urgency, applies
+        // to future posts only.
+        c.set_app_sound("sec", "Sec", false).unwrap();
+        let out = c
+            .post(note("sec", "Alert 2").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert_eq!(out.delivery, Delivery::Banner);
+        assert_eq!(out.sound, SoundDecision::Silent("sound off for sec".into()));
+        assert!(c.set_app_sound("  ", "X", true).is_err());
+        // Focus silencing is silent; critical through DND
+        // may sound when the app allows it.
+        c.focus = FocusMode::DoNotDisturb;
+        let out = c.post(note("mail", "Quiet"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        let out = c
+            .post(note("mail", "Loud").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert!(out.sound.should_play());
+        // Banners off and blocked are silent.
+        c.focus = FocusMode::Off;
+        c.permission_mut("chat", "Chat").banners = false;
+        let out = c.post(note("chat", "Hi"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        c.permission_mut("spam", "Spam").allowed = false;
+        let out = c.post(note("spam", "Hi"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        assert!(out.id.is_none());
+        // Hostile sound name is bounded/sanitised, empty drops.
+        let out = c
+            .post(note("mail", "Named").sound_name("  \u{202e}bell\n"), NOW)
+            .unwrap();
+        assert_eq!(out.sound, SoundDecision::Play(Some("bell".into())));
+    }
+
+    #[test]
     fn empty_title_rejected() {
         let mut c = Center::default();
         assert!(c.post(note("mail", "  "), NOW).is_err());
@@ -2291,6 +2490,8 @@ mod tests {
             snoozed_until_unix: None,
             source: Source::Local,
             transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         let mut c = Center::default();
         c.max_items = usize::MAX; // public field cannot unbound us
@@ -2333,6 +2534,8 @@ mod tests {
             snoozed_until_unix: None,
             source: Source::Local,
             transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         assert_eq!(c.restore_items(vec![snap]), 1);
         let out = c.post(note("mail", "New"), NOW).unwrap();
@@ -2452,6 +2655,8 @@ mod tests {
             snoozed_until_unix: None,
             source: Source::Local,
             transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         let hist = |id: u64| HistoryEntry {
             id,

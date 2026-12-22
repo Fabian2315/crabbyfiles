@@ -29,6 +29,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   layer only — sync/GUI still IDLE+poll, no
   NOTIFY-driven resync or GUI surface yet, no
   real-server proof; mock-stream tests only.
+### Notifications: per-app sound settings + recorded sound decision (2026-12-22)
+- **Apps can be silenced individually, and every post records
+  whether it was allowed to make sound** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "no per-app sound settings" gap. `AppPermission::sound`
+  (default on; Apps-tab Sound toggle with localized chrome,
+  `--sound-off`/`--sound-on <app-id>`, agent
+  `set_app_permission` field `sound`) gates a pure
+  `SoundDecision` at post time: only banners may sound,
+  sound-off beats critical urgency, focus/quiet/banners-off
+  silencing stays silent, and freedesktop `suppress-sound` /
+  `sound-name` hints are consumed (wrong-typed/duplicated
+  refused, name bounded/sanitised). The decision is stored
+  on the item, shown in the details dialog, and persists as
+  `soundoff`/`itemsound` store lines older binaries skip
+  (pre-sound stores load as "no sound decision recorded");
+  merge conflicts resolve to sound off. Honest limit: there
+  is still no sound engine, nothing is played, and the D-Bus
+  `sound` capability is not advertised.
 
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**

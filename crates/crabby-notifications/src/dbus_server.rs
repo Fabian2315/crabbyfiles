@@ -19,6 +19,9 @@
 //!   instead of stealing notifications from the user's desktop.
 //! - Icons/image-data hints are accepted and ignored; capabilities
 //!   do not advertise `icon-static`/`body-markup`/sound.
+//!   `suppress-sound`/`sound-name` hints are consumed into
+//!   the recorded per-app sound decision, but with no sound
+//!   engine the `sound` capability is still not advertised.
 //! - A suppressed notification (per-app permission) returns id 0;
 //!   there is no live notification to close or invoke.
 //! - `resident` notifications stay live after a non-default action
@@ -673,12 +676,14 @@ impl NotificationServer {
         // consumed hints are scanned past the old cap so one
         // buried after many unknown hints is honored, never
         // silently defaulted.
-        const CONSUMED_HINTS: [&str; 5] = [
+        const CONSUMED_HINTS: [&str; 7] = [
             "urgency",
             "category",
             "desktop-entry",
             "transient",
             "resident",
+            "suppress-sound",
+            "sound-name",
         ];
         let mut seen_consumed: Vec<&str> = Vec::new();
         for item in hints {
@@ -718,6 +723,14 @@ impl NotificationServer {
             (
                 "resident",
                 matches!(hint(hints, "resident"), None | Some(Value::Bool(_))),
+            ),
+            (
+                "suppress-sound",
+                matches!(hint(hints, "suppress-sound"), None | Some(Value::Bool(_))),
+            ),
+            (
+                "sound-name",
+                matches!(hint(hints, "sound-name"), None | Some(Value::String(_))),
             ),
         ] {
             if !ok {
@@ -764,6 +777,14 @@ impl NotificationServer {
         // Actually honor it: live only, never store/history.
         new.transient = transient;
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
+        // Sound hints are consumed into the recorded sound
+        // decision (no engine plays anything yet): the
+        // sender may ask for silence or name a theme sound,
+        // the per-app setting and focus still win.
+        new.suppress_sound = matches!(hint(hints, "suppress-sound"), Some(Value::Bool(true)));
+        new.sound_name = hint(hints, "sound-name")
+            .and_then(as_str)
+            .map(|n| crate::platform_bridge::bounded(n, 256));
         // Only the creating connection may replace its live
         // notification. A replaces_id naming another sender's
         // (or an ownerless store-loaded) notification is
@@ -1442,6 +1463,52 @@ mod tests {
             "{}",
             err.len()
         );
+    }
+
+    #[test]
+    fn sound_hints_consumed_and_wrong_typed_refused() {
+        use crate::model::SoundDecision;
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![
+                        hint_pair("suppress-sound", Value::Bool(true)),
+                        hint_pair("sound-name", Value::String("bell".into())),
+                    ],
+                ),
+            ),
+            1000,
+        );
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        let item = &server.center.items()[0];
+        assert_eq!(item.sound_name.as_deref(), Some("bell"));
+        assert!(matches!(item.sound, SoundDecision::Silent(_)));
+        // Wrong-typed and duplicate consumed sound hints are
+        // InvalidArgs whole, never silently defaulted.
+        for hints in [
+            vec![hint_pair("suppress-sound", Value::String("yes".into()))],
+            vec![hint_pair("sound-name", Value::Bool(true))],
+            vec![
+                hint_pair("sound-name", Value::String("a".into())),
+                hint_pair("sound-name", Value::String("b".into())),
+            ],
+        ] {
+            let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Error {
+                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(server.center.items().len(), 1);
     }
 
     #[test]
