@@ -292,8 +292,8 @@ pub use mirror::{
     PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
 pub use netstate::{
-    schemeful_site, CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite,
-    LAX_ALLOW_UNSAFE_SECS,
+    schemeful_site, CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext,
+    CookieJar, HttpCache, NetState, RequestCacheDirectives, SameSite, LAX_ALLOW_UNSAFE_SECS,
 };
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{

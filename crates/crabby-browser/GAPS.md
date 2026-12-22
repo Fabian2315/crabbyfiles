@@ -69,13 +69,32 @@ what is real today; this file is the owed list.
   freshness, heuristic cap 24h, authorized GETs neither
   served from nor stored in cache, unsafe-method
   invalidation incl. same-origin Location/Content-Location.
+  Cache directives depth (2026-12-22): RFC 5861
+  `stale-while-revalidate` (serve stale with `Warning: 110`,
+  then revalidate synchronously before returning -- fetch is
+  synchronous, so no background thread; the next request
+  gets the refreshed entry) and `stale-if-error` (transport
+  failure or 500/502/503/504 only, `Warning: 111`, never
+  masking a 4xx), both forbidden by `must-revalidate` /
+  response `no-cache`; request `Cache-Control`
+  (`no-store`/`no-cache`/`max-age`/`max-stale`/`min-fresh`/
+  `only-if-cached`, legacy `Pragma: no-cache`); fetch()
+  cache modes (`default`/`no-store`/`reload`/`no-cache`/
+  `force-cache`/`only-if-cached`) wired through the JS
+  `fetch()` init and `Request`, with GET/HEAD fetch() now
+  using the HTTP cache; RFC 9111 section 3.5 authorized
+  store/reuse exceptions (`public`/`s-maxage`/
+  `must-revalidate`); fresh `immutable` entries survive
+  reload; HEAD responses update/remove the stored GET entry
+  without creating one; cache-entry disk format v2 tail
+  (v1 entries still load, fields re-derived from headers).
   Still owed: multi-variant `Vary` secondary keys (non-
-  Accept-Encoding Vary is not stored), `stale-while-
-  revalidate`/`stale-if-error`, request Cache-Control and
-  fetch() cache modes, authorized-reuse exceptions
-  (`public`/`s-maxage`), HEAD cache updates, and real-
-  Windows proof of the whole network path (TLS root-store
-  fix landed earlier is still not real-Windows-proven).
+  Accept-Encoding Vary is not stored), background (async)
+  stale-while-revalidate revalidation, `Age` header
+  synthesis on cache hits (stored `Age` is replayed as-is),
+  and real-Windows proof of the whole network path (TLS
+  root-store fix landed earlier is still not
+  real-Windows-proven).
 - WebSocket protocol model landed (2026-12-22,
   `src/websocket.rs`): RFC 6455 client handshake (request
   build, accept verification, subprotocol selection, any
