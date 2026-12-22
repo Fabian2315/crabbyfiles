@@ -6053,3 +6053,30 @@ app, the testing still owed before the app can be called done.
       duplicate-review/merge UI (no UI in this bundle).
 - [ ] Real-library proof: large real note corpus scan timing
       and threshold tuning on real duplicates (fixtures only).
+## Browser extension install/consent/management flow (2026-12-22, chief/1511-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_install` -- 14 passed,
+      0 failed (fresh-install acknowledgement inventory,
+      missing/unoffered ack refusal without consuming the
+      proposal, swapped-package consent-binding refusal,
+      cancel/expiry audit, undeclared optional grants,
+      update escalation diff + re-consent, silent-update
+      eligibility + downgrade ack, policy blockers
+      (developer mode/store channel/blocklist/allowlist/
+      contradictory policy), enterprise force-install ack
+      waiver + management lock, disable/enable/uninstall
+      confirmation + cleanup plan, must-disable listing,
+      persistence round-trip + tamper refusal, pending cap +
+      clock regression, 2,000-round seeded hostile decision
+      sweep); `rustfmt` clean on the new module, no new
+      warnings in touched files.
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      890 passed, 0 failed (876 base + 14 new).
+- [ ] GUI Light/Dark/Glass screenshots owed with the future
+      install prompt / extension management page rendering
+      these proposals and plans (no UI in this bundle).
+- [ ] Real-host proof still owed: shell executing uninstall
+      cleanup steps beside the registry removal, extension
+      runtime executing installed code under sandbox on
+      Windows/macOS/Linux, and Roshan's real-Windows Browser
+      TLS ROOT-store retest (not claimed by this bundle).

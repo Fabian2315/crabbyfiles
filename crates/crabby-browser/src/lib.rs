@@ -105,6 +105,16 @@
 //! periodic/manual check scheduling with backoff and
 //! declined-version suppression); neither fetches, downloads,
 //! or executes extension code.
+//! [`extension_install`] adds the install/consent/management
+//! flow model driving the registry: proposal construction
+//! (consent inventory, per-item acknowledgements, update
+//! escalation diff, capability inventory), fingerprint-bound
+//! single-use expiring consent, enterprise policy
+//! (blocklist/allowlist/force-installed/developer mode),
+//! gated enable/disable/uninstall plans with cleanup steps,
+//! and a bounded audit log with re-validated persistence. It
+//! decides what the shell shows and whether consent is valid;
+//! no GUI prompt is drawn and no extension code executes.
 //! [`content_script_injection`] adds the content-script
 //! injection planner above the registry query: frame-tree /
 //! `run_at`-phase / world ordering, `all_frames` and
@@ -161,6 +171,7 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_install;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -286,6 +297,13 @@ pub use extension_background::{
     MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
     QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
     START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
+};
+pub use extension_install::{
+    AckKind, AuditEntry, AuditEvent, CapabilityInventory, CleanupStep, ConsentItem,
+    DecisionOutcome, EscalationDiff, ExtensionInstallFlow, ExtensionPolicy, InstallChannel,
+    InstallDecision, InstallProposal, ManagementAction, ManagementPlan, OptionalChoice,
+    MAX_INSTALL_AUDIT_ENTRIES, MAX_INSTALL_STATE_BYTES, MAX_INSTALL_TEXT_CHARS,
+    MAX_PENDING_PROPOSALS, MAX_POLICY_IDS, PROPOSAL_TTL_MS,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,
