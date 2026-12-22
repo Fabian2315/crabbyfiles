@@ -7,6 +7,51 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: extension API dispatch core (2026-12-22)
+- **The `chrome.*`/`browser.*` API surface now has a
+  dispatch core** (AI-assisted, Roshan-directed; chief
+  lane 2), closing the documented API-surface gap in
+  `crates/crabby-browser` (`src/extension_api.rs`). A
+  120+-entry catalog of known methods/events is gated
+  deterministically by caller extension (installed +
+  enabled), manifest version, caller context (background /
+  extension page / popup / options / content script /
+  devtools / external web page; content scripts restricted
+  to the Chrome subset, external pages only to
+  `externally_connectable` targets), and granted
+  permission, with MV3 promise vs MV2 callback/`lastError`
+  completion shaping. Real dispatch into the existing
+  models: `storage.*` into per-extension storage with
+  `storage.onChanged` deliveries and session access levels,
+  `declarativeNetRequest.*` dynamic/session/static-ruleset/
+  matched-rules into the registry, `permissions.*`
+  contains/getAll/request (user-consent plan the shell
+  resolves, onAdded/onRemoved)/remove, `runtime` identity/
+  manifest/`getURL`/platform info and sendMessage/connect
+  port routing with sender validation and response
+  completion, `alarms.*` scheduling with due-firing and
+  period coalescing, `action.*`/`browserAction.*`/
+  `pageAction.*` per-tab badge/title/popup/enable state
+  with click planning (popup suppresses `onClicked`, tab
+  URL only with `tabs`/host access), `i18n` predefined
+  messages, and `tabs.sendMessage`/`connect`/`getCurrent`.
+  Namespaces without a backing model (cookies, history,
+  bookmarks, downloads, notifications, scripting, tabs/
+  windows inventory, and the rest of the catalog) refuse
+  by name after gating instead of faking success. Alarms
+  and global action state persist in a bounded
+  length-prefixed format re-validated whole on load;
+  listeners, ports, pending messages/requests, and per-tab
+  action state are session-only, with forget/tab-close/
+  restart cleanup.
+- Honest limits: dispatch/planning model only -- no
+  extension script executes, no JS facade is injected into
+  any context, and reload/options/permission-prompt/update
+  plans are returned for the shell; owed namespaces still
+  need backing models, `i18n.getMessage` needs the locale
+  catalog loaded, and real-Windows Browser proof (incl.
+  TLS ROOT-store retest) remains owed by Roshan.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

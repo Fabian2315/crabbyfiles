@@ -337,6 +337,32 @@ what is real today; this file is the owed list.
   matching, all six actions, priority + action-precedence
   evaluation, redirect transform/regex-substitution
   resolution, and merged modifyHeaders ops.
+  The `chrome.*`/`browser.*` API dispatch core landed above
+  those models (2026-12-22, `src/extension_api.rs`): a
+  120+-entry catalog gated by permission, manifest version,
+  and caller context (content scripts restricted to the
+  Chrome subset, external pages only to
+  `externally_connectable` targets), MV3 promise vs MV2
+  callback/`lastError` shaping, real dispatch into storage
+  (with `storage.onChanged` deliveries),
+  declarativeNetRequest dynamic/session/static/matched-rules,
+  permissions contains/getAll/request-plan/remove,
+  runtime identity/manifest/`getURL` plus sendMessage/
+  connect port routing with sender validation, alarms
+  scheduling/firing, action/browserAction/pageAction
+  per-tab state with click planning, i18n predefined
+  messages, and tabs messaging; namespaces without a
+  backing model (cookies, history, bookmarks, downloads,
+  notifications, contextMenus, webNavigation, webRequest,
+  management, identity, scripting, tabs/windows inventory,
+  and the rest of the catalog) refuse by name after gating.
+  Still owed there: a runtime that executes extension code
+  and injects the JS facade into contexts (dispatch is a
+  model; plans for reload/options/permission-prompt/update
+  check are returned for the shell), the owed namespaces'
+  backing models, `i18n.getMessage` locale-catalog loading,
+  `runtime.getContexts`, native messaging, and
+  real-Windows proof.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no
