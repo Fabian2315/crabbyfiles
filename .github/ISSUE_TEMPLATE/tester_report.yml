@@ -1,0 +1,48 @@
+name: Real-hardware tester report
+description: Report Crabby running on real Windows, Mac, Wayland, Samba, or with a screen reader
+title: "[tester] "
+labels: ["human-needed", "testing-needed"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Real-hardware reports are our scarcest resource — thank you.
+        Testers are credited by name in CONTRIBUTORS.md and the
+        changelog, even without a commit. Never paste credentials,
+        private files, or personal data into an issue.
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS + version, hardware, display scaling, compositor (Wayland) if relevant.
+      placeholder: "Windows 11 24H2, 150% scaling / macOS 15 Retina / sway 1.10"
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Crabby version / build
+      placeholder: "v0.2.0 windows-x64 zip, crabby-files"
+    validations:
+      required: true
+  - type: textarea
+    id: tested
+    attributes:
+      label: What you tested
+      description: Apps and flows you exercised; attach screenshots where useful.
+    validations:
+      required: true
+  - type: textarea
+    id: findings
+    attributes:
+      label: Findings
+      description: What worked, what broke, exact steps to reproduce each break.
+    validations:
+      required: true
+  - type: textarea
+    id: disclosure
+    attributes:
+      label: AI assistance disclosure
+      description: If an AI assistant helped write this report, say which tool and level (AI:R/W/X). "None" is fine.
+    validations:
+      required: true

@@ -122,7 +122,8 @@ the banner toast are opaque in every theme). Tabs:
   expired, cleared, action, suppressed), clearable behind a
   confirmation.
 - **Apps** — per-app toggles: allowed, banners, banners in
-  Focus, keep history.
+  Focus, keep history, digest (opt an app out of the
+  silenced-notification summary).
 - **Platform** — honest bridge status (see below).
 
 Keyboard: Tab cycles tabs, Up/Down move selection, Enter
@@ -147,6 +148,41 @@ Mouse wheel scrolls lists.
 - Unknown apps are allowed on first post (OS convention) and
   appear in Apps to be tightened. This is separate from the
   agent API, which is deny-by-default.
+- Silenced notifications (focus / DND / quiet hours /
+  banners-off) also queue into a bounded, title-only digest
+  (`src/digest.rs`): policy interval (default 1h), flush
+  threshold (20) and max age (7d), per-app/total caps with
+  oldest-non-critical eviction, grouped summary rendering
+  (critical groups first, repeat counts, bounded body, no
+  body text ever). Handling the live item (read, dismiss,
+  action, clear, expiry) removes it from the digest;
+  transient items never queue. The queue and policy persist
+  in the shared store (`digestcfg`/`digest` lines, older
+  binaries skip them) and three-way merge with deletion
+  winning and policy conflicts resolving restrictively.
+  This is the center-side queue for its own store; the shell
+  crate's scheduled-digest planner is a separate surface and
+  the two are not unified yet. Delivery is wired:
+  `Center::deliver_due_digest` runs on the GUI tick (a due
+  summary banners as one `crabby-digest` notification once
+  no focus mode is in effect — automatic delivery defers
+  under focus/DND rather than banner-ing into it), from the
+  Inbox digest card's "Show digest now", from the CLI
+  (`--digest status|flush|on|off`, `--digest-interval`,
+  `--digest-threshold`, `--digest-max-age`), headlessly
+  (`--digest-daemon` / `--digest-once`, see Honest limits),
+  and from the
+  agent facade (`digest_status` counts-only,
+  `set_digest_policy`, `flush_digest`). The summary obeys
+  its own Apps row (banners-off delivers silently, blocked
+  drains nothing) and never re-queues itself. Per-app
+  opt-out is the Apps "Digest" toggle
+  (`AppPermission::digest`, `--digest-opt-out <app-id>`,
+  agent `set_app_permission` field `digest`): opted-out
+  apps never queue and opting out drops their queued
+  entries; it persists as `digestoptout` store lines (older
+  binaries skip them and keep the permission row) and a
+  merge conflict resolves to opted-out.
 
 ## Semantic agent API
 
@@ -192,8 +228,31 @@ library facade, not a network endpoint.
   casual impersonation and privilege inheritance, it does
   not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
-- Quiet-hours/schedule clock uses a fixed local UTC offset
-  (env / system `date`, `--offset-min` override); there is no
-  timezone database, so DST transitions are not applied.
+- The digest delivers on the GUI tick, on an explicit flush
+  (`--digest flush`, agent `flush_digest`), or headlessly:
+  `--digest-daemon` (single-instance per store, bounded
+  poll, wakes for a due digest, error backoff, counts-only
+  logging) and `--digest-once` (one tick for cron/systemd
+  timers, `--digest-dry-run` reports without writing) run
+  the same expire/wake/non-forced-deliver tick against the
+  shared store, so a summary due while the GUI is closed
+  still lands. Nothing installs or supervises the daemon
+  (no systemd unit / LaunchAgent / Windows service) and
+  delivery is into the Crabby store, not an OS toast. The
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue.
+- Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
+  pure-Rust TZif v1-v4 reader + POSIX footer rules over the
+  host zoneinfo, resolved `--tz NAME` > `--offset-min` >
+  `CRABBY_TZ_OFFSET_SECS` > `TZ` (name or POSIX rule) >
+  `/etc/localtime` > fixed offset from system `date`. The
+  GUI/D-Bus/post paths re-evaluate the offset every tick /
+  post, so a DST transition applies without a restart.
+  Limits: no bundled tzdata (hosts without zoneinfo files,
+  e.g. stock Windows, fall back to the fixed offset unless
+  `TZ` carries a POSIX rule), leap seconds are validated
+  but not applied, and a POSIX DST name without start/end
+  rules is refused rather than guessed.
 
 See `docs/NOTIFICATIONS.md` for the full design.

@@ -54,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::canonical::is_invisible_name_char;
 use crabby_text::{embedded_fallback_font, load_ui_font, Font, FontDatabase};
 
 /// Longest family name kept, in bytes. Matches the project
@@ -70,6 +71,32 @@ pub const MAX_CATALOG_FAMILIES: usize = 16_384;
 pub const MAX_FONT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest search query kept, in chars.
 pub const MAX_QUERY_CHARS: usize = 128;
+/// Preview faces retained at once. Each load is bounded by
+/// [`MAX_FONT_FILE_BYTES`], but scrolling a large catalog
+/// must not retain every face it ever previewed.
+pub const MAX_PREVIEW_FACES: usize = 32;
+
+/// Insert into a cache bounded to `cap` entries, evicting
+/// an arbitrary older entry when full (proof round 6).
+fn bounded_insert<K: Eq + std::hash::Hash + Copy, V>(
+    cache: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    cap: usize,
+) {
+    if cap == 0 {
+        return;
+    }
+    if !cache.contains_key(&key) {
+        while cache.len() >= cap {
+            let Some(&oldest) = cache.keys().next() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, value);
+}
 /// `FontPicker::selected` when the query matches nothing:
 /// there is no row to confirm, so Enter must not silently
 /// confirm a family the filter is hiding.
@@ -132,15 +159,7 @@ pub fn sanitize_family_name(raw: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if c.is_control()
-            || matches!(c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}')
-        {
+        if c.is_control() || is_invisible_name_char(c) || matches!(c, '\u{200c}' | '\u{200d}') {
             continue;
         }
         if pending_space {
@@ -643,7 +662,7 @@ impl FontCatalog {
             let family = self.families.get(index)?;
             family.db_face?;
             let font = self.load_family(index)?;
-            self.preview_cache.insert(index, font);
+            bounded_insert(&mut self.preview_cache, index, font, MAX_PREVIEW_FACES);
         }
         self.preview_cache.get(&index)
     }
@@ -748,7 +767,12 @@ impl FontPicker {
     /// rank — the first row is the best match, not merely
     /// the alphabetically first substring hit.
     pub fn visible(&self, families: &[FontFamily]) -> Vec<usize> {
-        let query = normalize_search(&self.query);
+        // Enforce the query cap here too, not only in
+        // set_query: `query` is a pub field, and a forged
+        // 200k-char query made token matching quadratic
+        // (tokens x families).
+        let capped: String = self.query.chars().take(MAX_QUERY_CHARS).collect();
+        let query = normalize_search(&capped);
         let tokens: Vec<&str> = query.split_whitespace().collect();
         if tokens.is_empty() {
             return (0..families.len()).collect();
@@ -797,13 +821,8 @@ impl FontPicker {
             .chars()
             .filter(|c| {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
+                    && !is_invisible_name_char(*c)
+                    && !matches!(c, '\u{200c}' | '\u{200d}')
             })
             .take(MAX_QUERY_CHARS)
             .collect();
@@ -912,6 +931,18 @@ mod tests {
             is_color: false,
             is_variable: false,
         }
+    }
+
+    #[test]
+    fn preview_cache_is_bounded() {
+        // Scrolling a 16k-family catalog previews every row;
+        // retention must stay at the cap, not grow per row.
+        let mut cache: HashMap<usize, usize> = HashMap::new();
+        for i in 0..1_000 {
+            bounded_insert(&mut cache, i, i, MAX_PREVIEW_FACES);
+            assert!(cache.len() <= MAX_PREVIEW_FACES);
+        }
+        assert_eq!(cache.get(&999), Some(&999));
     }
 
     #[test]

@@ -251,16 +251,46 @@ pub mod regis {
         }
 
         /// Coordinate points this op carries (product accounting).
+        /// Iterative: a forged scene nested tens of thousands of
+        /// DefineMacro layers deep must not recurse the public
+        /// accounting (total_points/summary) off the stack —
+        /// validate()'s depth cap does not protect direct calls.
         pub fn points(&self) -> usize {
-            match self {
-                Op::Move { .. } | Op::Line { .. } => 1,
-                Op::Curve { points, .. } => points.len(),
-                Op::DefineMacro { body, .. } => body
-                    .iter()
-                    .map(Op::points)
-                    .fold(0usize, usize::saturating_add),
-                _ => 0,
+            let mut total = 0usize;
+            let mut stack: Vec<&Op> = vec![self];
+            while let Some(op) = stack.pop() {
+                match op {
+                    Op::Move { .. } | Op::Line { .. } => {
+                        total = total.saturating_add(1);
+                    }
+                    Op::Curve { points, .. } => {
+                        total = total.saturating_add(points.len());
+                    }
+                    Op::DefineMacro { body, .. } => stack.extend(body.iter()),
+                    _ => {}
+                }
+                if total > MAX_POINTS {
+                    return total;
+                }
             }
+            total
+        }
+
+        /// Ops in this subtree, nested macro bodies included,
+        /// saturating above `cap` (iterative, like points()).
+        fn subtree_ops(&self, cap: usize) -> usize {
+            let mut total = 0usize;
+            let mut stack: Vec<&Op> = vec![self];
+            while let Some(op) = stack.pop() {
+                total = total.saturating_add(1);
+                if total > cap {
+                    return total;
+                }
+                if let Op::DefineMacro { body, .. } = op {
+                    stack.extend(body.iter());
+                }
+            }
+            total
         }
 
         fn kind_name(&self) -> &'static str {
@@ -835,10 +865,14 @@ pub mod regis {
         pub fn is_empty(&self) -> bool {
             self.macros.is_empty()
         }
+        /// Stored ops including nested macro bodies: counting
+        /// only top-level lengths let one definition retain
+        /// millions of nested ops under the store cap.
         pub fn total_ops(&self) -> usize {
             self.macros
                 .iter()
-                .map(|(_, body)| body.len())
+                .flat_map(|(_, body)| body.iter())
+                .map(|op| op.subtree_ops(MAX_STORE_OPS))
                 .fold(0usize, usize::saturating_add)
         }
         pub fn get(&self, name: &str) -> Option<&[Op]> {
@@ -858,11 +892,26 @@ pub mod regis {
                 return false;
             }
             let replacing = self.macros.iter().position(|(n, _)| n == name);
-            let old_ops = replacing.map_or(0, |i| self.macros[i].1.len());
+            let old_ops = replacing.map_or(0, |i| {
+                self.macros[i]
+                    .1
+                    .iter()
+                    .map(|op| op.subtree_ops(MAX_STORE_OPS))
+                    .fold(0usize, usize::saturating_add)
+            });
             if replacing.is_none() && self.macros.len() >= MAX_MACROS {
                 return false;
             }
-            if self.total_ops() - old_ops + body.len() > MAX_STORE_OPS {
+            let new_ops = body
+                .iter()
+                .map(|op| op.subtree_ops(MAX_STORE_OPS))
+                .fold(0usize, usize::saturating_add);
+            if self
+                .total_ops()
+                .saturating_sub(old_ops)
+                .saturating_add(new_ops)
+                > MAX_STORE_OPS
+            {
                 return false;
             }
             match replacing {
@@ -1686,7 +1735,9 @@ pub mod kitty_color {
             return None;
         };
         let text = std::str::from_utf8(body).ok()?;
-        let rest = text.strip_prefix("21;")?;
+        let rest = crate::proof2::split_osc_command(text)
+            .filter(|(command, _)| *command == 21)
+            .map(|(_, rest)| rest)?;
         if rest.is_empty() {
             return None;
         }
@@ -1995,7 +2046,9 @@ pub mod iterm2_host {
             return None;
         };
         let text = std::str::from_utf8(body).ok()?;
-        let rest = text.strip_prefix("1337;")?;
+        let rest = crate::proof2::split_osc_command(text)
+            .filter(|(command, _)| *command == 1337)
+            .map(|(_, rest)| rest)?;
         let command = if let Some(var) = rest.strip_prefix("SetUserVar=") {
             let (name, encoded) = var.split_once('=')?;
             if !valid_var_name(name) {

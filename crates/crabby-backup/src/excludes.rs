@@ -499,7 +499,7 @@ pub fn parse_check_path(spec: &str) -> Result<(String, bool)> {
     if spec.len() > MAX_EXCLUDE_CHECK_PATH_LEN {
         return Err(invalid("path is too long"));
     }
-    if spec.chars().any(|c| c.is_control()) {
+    if spec.chars().any(|c| c.is_control()) || crate::has_invisible_format(spec) {
         return Err(invalid("path contains a control character"));
     }
     if spec.contains('\\') {
@@ -552,7 +552,7 @@ impl ExcludePattern {
                 "pattern is longer than {MAX_EXCLUDE_PATTERN_LEN} bytes"
             ));
         }
-        if raw.chars().any(|c| c.is_control()) {
+        if raw.chars().any(|c| c.is_control()) || crate::has_invisible_format(raw) {
             return Err("pattern contains a control character".into());
         }
         let (negated, body) = if let Some(rest) = raw.strip_prefix("\\!") {
