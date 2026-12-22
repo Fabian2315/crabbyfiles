@@ -5667,3 +5667,27 @@ app, the testing still owed before the app can be called done.
       processes; start-time availability as above
 - [ ] GUI Light/Dark/Glass screenshot: protected-process
       refusal status line (no UI layout change this bundle)
+
+## Browser installed-extension registry (2026-12-22, chief/0841-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_registry` -- 12 passed,
+      0 failed (consent/unsigned/identity refusals, static
+      evaluation + runtime queries, redirect host-access
+      suppression/grant/revoke, WithHostAccess-only and
+      no-permission inertness, cross-extension precedence +
+      modifyHeaders merge, atomic dynamic/session updates,
+      update preservation + downgrade refusal,
+      allowAllRequests frame lifecycle, feedback gating,
+      optional grants + disable/uninstall, persistence
+      round-trip + tamper/truncation/mutation refusal,
+      missing redirect-target warning).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      815 passed, 0 failed (803 base + 12 new);
+      `rustfmt` clean on the new module.
+- [ ] Light/Dark/Glass screenshots owed with the future
+      install/consent + management UI (no UI in this bundle).
+- [ ] Real-host proof still owed: extension runtime
+      executing third-party code under sandbox, registry
+      decisions wired into the live fetch path on
+      Windows/macOS/Linux, and Roshan's real-Windows Browser
+      TLS ROOT-store retest (not claimed by this bundle).

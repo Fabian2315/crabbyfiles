@@ -418,6 +418,20 @@ Real today:
   resolution), with a contained unpack writer. Inspecting
   or unpacking grants and executes nothing: no extension
   runtime or `chrome.*` API yet (see GAPS.md).
+- **Installed-extension registry**
+  (`src/extension_registry.rs`): consent-gated
+  install/update/uninstall over verified packages,
+  enable/disable, optional permission/host grant+revoke,
+  static-ruleset enablement, atomic dynamic/session
+  declarativeNetRequest rule updates, cross-extension
+  request evaluation with per-extension permission and
+  host-access enforcement (suppressed rules reported,
+  modifyHeaders merged, per-tab allowAllRequests grants),
+  permission-gated matched-rule feedback, content-script /
+  web-accessible / `chrome-extension://` queries, and
+  bounded persistence re-validated on load. Decides only:
+  no runtime executes extension code and decisions are not
+  yet wired into the live fetch path (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -426,9 +440,10 @@ Real today:
   allowAllRequests/upgradeScheme/redirect/modifyHeaders
   actions, domain/initiator/method/tab/resource-type
   conditions, priority + action-precedence evaluation with
-  redirect resolution. Model only: not wired into the network
-  stack, no dynamic/session rules or compiled index yet (see
-  GAPS.md).
+  redirect resolution. The registry above owns dynamic/
+  session pools and cross-extension evaluation; still not
+  wired into the live network stack and no compiled index
+  yet (see GAPS.md).
 - **Cross-origin isolation + embedding policies**
   (`src/transport_security.rs`, with HSTS/Referrer-Policy/
   nosniff): COOP/COEP parsed from the document response,
@@ -589,6 +604,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_package.rs` -- CRX3/CRX2/zip extension
   package verification, bounded unpack, manifest
   cross-checks.
+- `src/extension_registry.rs` -- installed-extension
+  registry: consent-gated install/update, grants, DNR
+  dynamic/session rules, cross-extension evaluation,
+  persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate + request evaluation model.
 - `src/transport_security.rs` -- HSTS, Referrer-Policy,

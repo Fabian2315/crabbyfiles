@@ -7,6 +7,42 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: installed-extension registry + DNR enforcement model (2026-12-22)
+- **Installed extensions now have a registry that decides**
+  (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_registry.rs` sits above
+  the manifest/package/declarativeNetRequest models:
+  consent-gated install/update/uninstall (unsigned packages
+  need explicit opt-in, downgrades and vetting-level drops
+  refuse without explicit consent, permission/host escalation
+  on update is named in warnings), enable/disable, optional
+  permission and host-pattern grant/revoke (user-revoked host
+  access stays revoked across updates), static-ruleset
+  enable/disable (`updateEnabledRulesets` model, atomic,
+  Chrome caps), atomic dynamic/session rule updates (JSON
+  add/remove through the same validation as static rulesets,
+  duplicate/unknown/cap refusals apply nothing), and
+  cross-extension request evaluation with per-extension
+  permission + host-access enforcement -- plain
+  `declarativeNetRequest` vs `...WithHostAccess`-only,
+  redirect/modifyHeaders host-access gating, condition-matched
+  but inert rules reported as suppressed, priority + action
+  precedence across extensions, modifyHeaders merged across
+  extensions, per-tab allowAllRequests frame grants, and
+  permission-gated matched-rule feedback (`getMatchedRules`
+  model). Content-script, web-accessible-resource, and
+  `chrome-extension://` URL queries answer from the registry,
+  and the whole registry persists in a bounded
+  length-prefixed state format that re-validates manifests,
+  rulesets, and grants on load (session rules and feedback
+  history excluded by design; tampered state refuses whole).
+- Honest limits: the registry decides, it does not execute --
+  still no extension runtime, content-script injection,
+  background hosting, `chrome.*` API, install/consent UI, or
+  update checks, and evaluation is not yet wired into the
+  live fetch path (see `crates/crabby-browser/GAPS.md`). VM
+  tests only; the Browser TLS ROOT-store fix still awaits
+  Roshan's real-Windows retest.
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,
   AI-assisted): proof round 9 across bundle/crdtmerge/exchange/
