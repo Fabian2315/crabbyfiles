@@ -801,16 +801,35 @@ impl AgentApi {
             .ok_or_else(|| "RRULE expansion out of range".to_string())
     }
 
-    /// Twilight bands for a named city on a local date.
+    /// Twilight bands for a named city on a local date. The
+    /// offset is the one in force on the requested date, not
+    /// at `now_unix` (asking in January about a July date in
+    /// London must still apply BST); `now_unix` is kept for
+    /// call-shape compatibility and no longer affects the
+    /// answer.
     pub fn twilight_bands(
         &self,
         city_name: &str,
         date: CivilDate,
-        now_unix: i64,
+        _now_unix: i64,
     ) -> Result<Option<TwilightBands>, String> {
         self.read_gate()?;
         Ok(self.city_by_name(city_name).and_then(|city| {
-            let (offset, _) = effective_offset(city, now_unix);
+            if !date.is_valid() {
+                return None;
+            }
+            // Probe at local noon on the requested date
+            // (approximated with the standard offset, so the
+            // probe lands at 12:00-13:00 local even under
+            // DST): safely inside the date and past any
+            // early-morning transition that day, so the
+            // offset read there is the date's offset.
+            let probe = date
+                .to_days()
+                .saturating_mul(86_400)
+                .saturating_add(12 * 3600)
+                .saturating_sub(city.offset_min as i64 * 60);
+            let (offset, _) = effective_offset(city, probe);
             twilight_bands(city, date, offset)
         }))
     }

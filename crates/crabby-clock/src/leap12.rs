@@ -3209,15 +3209,30 @@ pub fn autocorrelation(series: &[f64], max_lag: usize) -> Option<Vec<f64>> {
     if y.len() < 8 || max_lag == 0 || max_lag > 366 || max_lag >= y.len() {
         return None;
     }
-    let mean = mean_of(&y);
-    let denom: f64 = y.iter().map(|v| (v - mean) * (v - mean)).sum();
+    // Centre on the first value, then scale deviations by
+    // their largest magnitude before squaring: the ratio
+    // is translation- and scale-invariant, but the raw
+    // squares are not — a subnormal-scale series squared
+    // underflows to a zero denominator (and read as "no
+    // correlation"), and a large common offset would round
+    // the variation away in the mean.
+    let origin = y[0];
+    let centred: Vec<f64> = y.iter().map(|v| v - origin).collect();
+    let mean = mean_of(&centred);
+    let deviations: Vec<f64> = centred.iter().map(|v| v - mean).collect();
+    let scale = deviations.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(vec![0.0; max_lag]);
+    }
+    let scaled: Vec<f64> = deviations.iter().map(|v| v / scale).collect();
+    let denom: f64 = scaled.iter().map(|v| v * v).sum();
     if denom <= 0.0 {
         return Some(vec![0.0; max_lag]);
     }
     let mut out = Vec::with_capacity(max_lag);
     for lag in 1..=max_lag {
-        let numer: f64 = (lag..y.len())
-            .map(|i| (y[i] - mean) * (y[i - lag] - mean))
+        let numer: f64 = (lag..scaled.len())
+            .map(|i| scaled[i] * scaled[i - lag])
             .sum();
         out.push(numer / denom);
     }

@@ -1570,8 +1570,14 @@ impl DriftEstimate {
     /// Predicted offset (local - reference) at a reference
     /// instant.
     pub fn offset_at(&self, reference_unix_ms: i64) -> f64 {
-        self.offset_ms
-            + self.drift_ppm * 1e-6 * (reference_unix_ms as f64 - self.epoch_unix_ms as f64)
+        // Subtract in i128 before converting to f64: at a
+        // large epoch (e.g. 2^62) the f64 spacing is over a
+        // second, so converting each instant first would
+        // round a small elapsed time to that spacing. The
+        // i128 difference also cannot overflow for i64
+        // instants at opposite extremes.
+        let elapsed_ms = reference_unix_ms as i128 - self.epoch_unix_ms as i128;
+        self.offset_ms + self.drift_ppm * 1e-6 * elapsed_ms as f64
     }
 
     /// Correct a local reading to estimated reference time.
