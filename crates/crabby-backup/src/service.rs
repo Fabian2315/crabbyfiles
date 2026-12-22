@@ -32,7 +32,10 @@
 //!   escaped per format so a jobs path cannot inject extra unit
 //!   directives, plist keys, or XML.
 
-use crate::{civil_from_unix, days_in_month, invalid, unix_from_civil, Result, Schedule};
+use crate::planning::{DueAssessment, DueState, MAX_COUNTED_MISSED};
+use crate::{
+    civil_from_unix, days_in_month, invalid, unix_from_civil, BackupJob, Result, Schedule,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -96,7 +99,13 @@ fn parse_offset(text: &str) -> Option<i32> {
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
     let (h, m) = rest.split_once(':')?;
-    if h.len() != 2 || m.len() != 2 {
+    // Digits only inside HH:MM: a second sign (`--1:00`,
+    // `+01:+0`) parsed as a different offset (proof100).
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
@@ -384,6 +393,89 @@ pub fn local_schedule_label(schedule: Schedule, zone: TimeZone) -> String {
     }
 }
 
+/// Due assessment with the schedule template read as local
+/// wall-clock in `zone` (Leap-32): the exact mirror of
+/// [`crate::planning::assess_job`] over
+/// [`next_after_local`] instead of the UTC template, so
+/// Disabled/Manual/NeverRun/Due/Overdue, missed counting
+/// (capped), grace split and next-run semantics cannot
+/// drift between the UTC daemon assessment and a stated-zone
+/// evaluation. This function runs nothing; the stated-zone
+/// daemon tick that executes on this assessment is
+/// [`crate::zone_tick::run_zone_tick`] (Leap-36).
+pub fn assess_job_local(
+    job: &BackupJob,
+    last_success_unix: Option<u64>,
+    zone: TimeZone,
+    now_unix: u64,
+    grace_secs: u64,
+) -> DueAssessment {
+    let base = DueAssessment {
+        job_id: job.id.clone(),
+        state: DueState::NotDue,
+        missed_occurrences: 0,
+        missed_count_capped: false,
+        first_missed_unix: None,
+        latest_missed_unix: None,
+        next_run_unix: next_after_local(job.schedule, zone, now_unix),
+        overdue_secs: 0,
+    };
+    if !job.enabled {
+        return DueAssessment {
+            state: DueState::Disabled,
+            next_run_unix: None,
+            ..base
+        };
+    }
+    if job.schedule == Schedule::Manual {
+        return DueAssessment {
+            state: DueState::Manual,
+            ..base
+        };
+    }
+    let Some(last) = last_success_unix else {
+        return DueAssessment {
+            state: DueState::NeverRun,
+            ..base
+        };
+    };
+    let mut missed = 0u32;
+    let mut first = None;
+    let mut latest = None;
+    let mut capped = false;
+    let mut cursor = last;
+    while let Some(next) = next_after_local(job.schedule, zone, cursor) {
+        if next > now_unix {
+            break;
+        }
+        if missed >= MAX_COUNTED_MISSED {
+            capped = true;
+            break;
+        }
+        missed += 1;
+        first.get_or_insert(next);
+        latest = Some(next);
+        cursor = next;
+    }
+    if missed == 0 {
+        return base;
+    }
+    let overdue_secs = now_unix.saturating_sub(latest.unwrap_or(now_unix));
+    DueAssessment {
+        state: if overdue_secs <= grace_secs {
+            DueState::Due
+        } else {
+            DueState::Overdue
+        },
+        missed_occurrences: missed,
+        missed_count_capped: capped,
+        first_missed_unix: first,
+        latest_missed_unix: latest,
+        overdue_secs,
+        ..base
+    }
+}
+
 // ---------------------------------------------------------- signal stop
 
 /// Shared stop flag the daemon loop polls. Clone the `Arc` into
@@ -534,8 +626,19 @@ impl ServicePlan {
 }
 
 fn clean_path(what: &str, path: &Path) -> Result<String> {
-    let s = path.display().to_string();
-    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+    // display() lossy-mangles non-UTF-8 paths: the generated unit
+    // would point at a different file while looking ready.
+    let Some(s) = path.to_str() else {
+        return invalid(format!(
+            "{what} path is not valid UTF-8; refusing to embed it in a service file"
+        ));
+    };
+    let s = s.to_string();
+    if s.is_empty()
+        || crate::has_invisible_format(&s)
+        || s.chars()
+            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+    {
         return invalid(format!(
             "{what} path {s:?} is empty or contains control characters; refusing to embed it in a service file"
         ));
@@ -544,14 +647,43 @@ fn clean_path(what: &str, path: &Path) -> Result<String> {
 }
 
 /// systemd unit value quoting: wrap in double quotes, escape
-/// backslash/quote, and double `%` (specifier expansion).
+/// backslash/quote, double `%` (specifier expansion) and `$`
+/// (environment-variable expansion, which systemd performs even
+/// inside quotes; `$$` is the literal dollar).
 fn systemd_quote(s: &str) -> String {
     format!(
         "\"{}\"",
         s.replace('%', "%%")
+            .replace('$', "$$")
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
     )
+}
+
+/// Windows C-runtime argument quoting: backslash runs before a
+/// quote (or the closing quote) must be doubled, or a path ending
+/// in `\` escapes the closing quote and merges following args.
+fn windows_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
 }
 
 fn xml_escape(s: &str) -> String {
@@ -666,7 +798,7 @@ pub fn plan_service(
             // password, no elevation requested by the plan).
             let arguments = args
                 .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .map(|a| windows_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
             let xml = format!(
@@ -931,5 +1063,117 @@ mod tests {
             ServiceKind::parse("windows").unwrap(),
             ServiceKind::WindowsTask
         );
+    }
+
+    #[test]
+    fn proof5_service_plan_escaping() {
+        // systemd expands $VAR even inside quotes; $$ is the literal.
+        let plan = plan_service(
+            ServiceKind::SystemdUser,
+            Path::new("/opt/$HOME/crabby-backup"),
+            Path::new("/home/u/${JOBS}/jobs.txt"),
+            60,
+        )
+        .unwrap();
+        let unit = &plan.files[0].contents;
+        assert!(unit.contains("$$HOME"), "{unit}");
+        assert!(unit.contains("$${JOBS}"), "{unit}");
+        // Windows: trailing backslash must not escape the closing quote.
+        let plan = plan_service(
+            ServiceKind::WindowsTask,
+            Path::new(r"C:\Crabby\crabby-backup.exe"),
+            Path::new(r"C:\Users\u\jobs\"),
+            60,
+        )
+        .unwrap();
+        let xml = &plan.files[0].contents;
+        assert!(xml.contains(r"&quot;C:\Users\u\jobs\\&quot;"), "{xml}");
+        // XML-invalid scalars must be refused, not embedded.
+        assert!(plan_service(
+            ServiceKind::LaunchdAgent,
+            Path::new("/opt/\u{fffe}/crabby-backup"),
+            Path::new("/tmp/jobs.txt"),
+            60
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn leap32_local_due_mirrors_utc_assessment_in_zone() {
+        let job = |schedule: Schedule| {
+            let mut j = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dst"));
+            j.schedule = schedule;
+            j
+        };
+        let ist = TimeZone::parse("+05:30").unwrap();
+        let daily = job(Schedule::Daily { hour: 2, minute: 0 });
+        // 2026-12-19 00:00 UTC = 05:30 IST: today's 02:00 IST
+        // occurrence (2026-12-18 20:30 UTC) is 3.5h old.
+        let now = unix(2026, 12, 19, 0, 0);
+        let a = assess_job_local(&daily, Some(unix(2026, 12, 17, 0, 0)), ist, now, 3600);
+        assert_eq!(a.state, DueState::Overdue);
+        assert_eq!(a.missed_occurrences, 2);
+        assert_eq!(a.latest_missed_unix, Some(unix(2026, 12, 18, 20, 30)));
+        assert_eq!(a.next_run_unix, Some(unix(2026, 12, 19, 20, 30)));
+        // Within grace of the latest occurrence: Due.
+        let a = assess_job_local(
+            &daily,
+            Some(unix(2026, 12, 18, 0, 0)),
+            ist,
+            unix(2026, 12, 18, 21, 0),
+            3600,
+        );
+        assert_eq!((a.state, a.missed_occurrences), (DueState::Due, 1));
+        // Ran after the latest local occurrence: NotDue, even
+        // though the UTC template would still be pending.
+        let a = assess_job_local(&daily, Some(unix(2026, 12, 18, 21, 0)), ist, now, 3600);
+        assert_eq!((a.state, a.missed_occurrences), (DueState::NotDue, 0));
+        // NeverRun / Manual / Disabled mirror the UTC states.
+        assert_eq!(
+            assess_job_local(&daily, None, ist, now, 0).state,
+            DueState::NeverRun
+        );
+        assert_eq!(
+            assess_job_local(&job(Schedule::Manual), None, ist, now, 0).state,
+            DueState::Manual
+        );
+        let mut off = daily.clone();
+        off.enabled = false;
+        let a = assess_job_local(&off, None, ist, now, 0);
+        assert_eq!((a.state, a.next_run_unix), (DueState::Disabled, None));
+        // US DST spring-forward: daily 02:30 shifts to 03:30
+        // daylight; assessment counts that shifted occurrence.
+        let us = TimeZone::parse("us:-05:00").unwrap();
+        let gap_job = job(Schedule::Daily {
+            hour: 2,
+            minute: 30,
+        });
+        // 2026-03-08 is US spring-forward; 02:30 local shifts
+        // to 03:30 EDT = 07:30 UTC.
+        let a = assess_job_local(
+            &gap_job,
+            Some(unix(2026, 3, 7, 12, 0)),
+            us,
+            unix(2026, 3, 8, 12, 0),
+            3600,
+        );
+        assert_eq!(a.missed_occurrences, 1);
+        assert_eq!(a.latest_missed_unix, Some(unix(2026, 3, 8, 7, 30)));
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_service_clean_path_refuses_format() {
+        for c in ['\u{202e}', '\u{fe0f}', '\u{e0100}'] {
+            assert!(
+                clean_path("exe", Path::new(&format!("/bin/a{c}b"))).is_err(),
+                "{c:?}"
+            );
+        }
+        assert!(clean_path("exe", Path::new("/bin/crabby-backup")).is_ok());
     }
 }

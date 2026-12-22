@@ -6,7 +6,9 @@
 //! `.pptx`/`.odp` writing lives in `crate::export` (see
 //! `GAPS.md`).
 
-use crate::{esc, split_fields};
+use crate::{
+    esc, own_color, own_decimal, own_flag, own_line_ok, own_seal, own_unseal, split_fields,
+};
 
 pub const CANVAS_W: f32 = 1280.0;
 pub const CANVAS_H: f32 = 720.0;
@@ -775,7 +777,7 @@ impl Deck {
 
     // ---------- IO ----------
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABDECK 1\ntitle|{}\n", esc(&self.title));
+        let mut out = format!("CRABDECK 2\ntitle|{}\n", esc(&self.title));
         for slide in &self.slides {
             out.push_str(&format!(
                 "slide|{}|{}|{}\n",
@@ -812,13 +814,30 @@ impl Deck {
                 }
             }
         }
-        out
+        own_seal(out)
     }
+    /// Strict `CRABDECK 2` reader (legacy unsealed `CRABDECK 1` still read): the grammar is exactly
+    /// what [`Deck::to_own_format`] emits. A missing/duplicated
+    /// title, unknown or blank record, wrong field count,
+    /// unknown layout/shape kind/alignment, non-canonical or
+    /// out-of-range geometry, bad boolean, colour wider than
+    /// `RRGGBB`, orphan shape/chart record, or chart data on a
+    /// non-chart shape is refused whole — never defaulted,
+    /// dropped, or spliced into a different deck than the
+    /// file spells.
     pub fn from_own_format(s: &str) -> Result<Self, String> {
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABDECK 1") {
-            return Err("not a CRABDECK 1 deck".into());
+        fn bad(what: &str) -> String {
+            format!("malformed CRABDECK deck: {what}")
         }
+        // Raw CR is never canonical (the writer escapes it and
+        // terminates records with LF only).
+        if s.contains('\r') {
+            return Err(bad("raw carriage return"));
+        }
+        let (s, _sealed) =
+            own_unseal(s, "CRABDECK 1", "CRABDECK 2").map_err(|e| e.replace("file", "deck"))?;
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let mut deck = Self {
             title: "Untitled deck".into(),
             slides: Vec::new(),
@@ -828,62 +847,101 @@ impl Deck {
             undo: Vec::new(),
             redo: Vec::new(),
         };
+        let mut seen_title = false;
         for line in lines {
+            if !own_line_ok(line) {
+                return Err(bad("bad escape or raw control character"));
+            }
             let f = split_fields(line);
-            match f.first().map(|s| s.as_str()) {
-                Some("title") => deck.title = f.get(1).cloned().unwrap_or_default(),
-                Some("slide") => {
+            match f.first().map(|s| s.as_str()).unwrap_or("") {
+                "title" => {
+                    if seen_title || !deck.slides.is_empty() || f.len() != 2 {
+                        return Err(bad("title must be the single first record"));
+                    }
+                    seen_title = true;
+                    deck.title = f[1].clone();
+                }
+                "slide" => {
+                    if !seen_title || f.len() != 4 {
+                        return Err(bad("slide record"));
+                    }
                     let layout = Layout::ALL
                         .iter()
-                        .find(|l| l.name() == f.get(1).map(|s| s.as_str()).unwrap_or(""))
+                        .find(|l| l.name() == f[1])
                         .copied()
-                        .unwrap_or(Layout::Blank);
+                        .ok_or_else(|| bad("unknown slide layout"))?;
                     let mut slide = Slide::new(layout);
-                    slide.background = f.get(2).and_then(|v| u32::from_str_radix(v, 16).ok());
-                    slide.notes = f.get(3).cloned().unwrap_or_default();
+                    slide.background =
+                        own_color(&f[2]).ok_or_else(|| bad("slide background not RRGGBB"))?;
+                    slide.notes = f[3].clone();
                     deck.slides.push(slide);
                 }
-                Some("shape") => {
-                    let kind = f
-                        .get(1)
-                        .and_then(|v| ShapeKind::from_name(v))
-                        .unwrap_or(ShapeKind::Rect);
-                    let num =
-                        |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                "shape" => {
+                    if f.len() != 14 {
+                        return Err(bad("shape record"));
+                    }
+                    let kind =
+                        ShapeKind::from_name(&f[1]).ok_or_else(|| bad("unknown shape kind"))?;
+                    // Canvas is 1280x720; bounds are generous
+                    // for off-canvas shapes but refuse absurd
+                    // or negative-size geometry outright.
+                    let pos = |i: usize| {
+                        own_decimal(&f[i], -10_000.0, 10_000.0)
+                            .ok_or_else(|| bad("shape position not a plain decimal in range"))
+                    };
+                    let dim = |i: usize| {
+                        own_decimal(&f[i], 0.0, 10_000.0)
+                            .ok_or_else(|| bad("shape size not a plain decimal in range"))
+                    };
                     let shape = Shape {
                         id: deck.alloc_id(),
                         kind,
-                        x: num(2),
-                        y: num(3),
-                        w: num(4),
-                        h: num(5),
-                        fill: f.get(6).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        stroke: f.get(7).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        stroke_w: num(8),
-                        font_pt: num(9),
-                        bold: f.get(10).map(|v| v == "1").unwrap_or(false),
-                        align: match f.get(11).map(|v| v.as_str()) {
-                            Some("C") => TextAlign::Center,
-                            Some("R") => TextAlign::Right,
-                            _ => TextAlign::Left,
+                        x: pos(2)? as f32,
+                        y: pos(3)? as f32,
+                        w: dim(4)? as f32,
+                        h: dim(5)? as f32,
+                        fill: own_color(&f[6]).ok_or_else(|| bad("shape fill not RRGGBB"))?,
+                        stroke: own_color(&f[7]).ok_or_else(|| bad("shape stroke not RRGGBB"))?,
+                        stroke_w: own_decimal(&f[8], 0.0, 100.0)
+                            .ok_or_else(|| bad("stroke width not a plain decimal in range"))?
+                            as f32,
+                        font_pt: own_decimal(&f[9], f64::MIN_POSITIVE, 512.0)
+                            .ok_or_else(|| bad("font size not a plain decimal in range"))?
+                            as f32,
+                        bold: own_flag(&f[10]).ok_or_else(|| bad("shape bold flag not 0/1"))?,
+                        align: match f[11].as_str() {
+                            "L" => TextAlign::Left,
+                            "C" => TextAlign::Center,
+                            "R" => TextAlign::Right,
+                            _ => return Err(bad("unknown shape alignment")),
                         },
-                        ink: f.get(12).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        text: f.get(13).cloned().unwrap_or_default(),
+                        ink: own_color(&f[12]).ok_or_else(|| bad("shape ink not RRGGBB"))?,
+                        text: f[13].clone(),
                         chart: Vec::new(),
                     };
-                    if let Some(slide) = deck.slides.last_mut() {
-                        slide.shapes.push(shape);
+                    match deck.slides.last_mut() {
+                        Some(slide) => slide.shapes.push(shape),
+                        None => return Err(bad("shape without a slide")),
                     }
                 }
-                Some("chart") => {
-                    if let Some(shape) = deck.slides.last_mut().and_then(|s| s.shapes.last_mut()) {
-                        let label = f.get(1).cloned().unwrap_or_default();
-                        let v: f64 = f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                        shape.chart.push((label, v));
+                "chart" => {
+                    if f.len() != 3 {
+                        return Err(bad("chart record"));
+                    }
+                    let value = own_decimal(&f[2], f64::MIN, f64::MAX)
+                        .ok_or_else(|| bad("chart value not a plain finite decimal"))?;
+                    match deck.slides.last_mut().and_then(|s| s.shapes.last_mut()) {
+                        Some(shape) if shape.kind == ShapeKind::BarChart => {
+                            shape.chart.push((f[1].clone(), value));
+                        }
+                        _ => return Err(bad("chart data without a bar-chart shape")),
                     }
                 }
-                _ => {}
+                _ => return Err(bad("unknown or blank record")),
             }
+        }
+        if !seen_title {
+            return Err(bad("missing title record"));
         }
         if deck.slides.is_empty() {
             let first = deck.make_slide(Layout::Title, "Untitled deck", "");
@@ -1107,6 +1165,54 @@ mod tests {
         assert_eq!(chart.chart[1], ("Formulas".to_string(), 2200.0));
         assert!(back.slides[0].notes.contains("webview"));
         assert!(Deck::from_own_format("junk").is_err());
+    }
+
+    #[test]
+    fn chief0107_crabdeck_hostile_records_fail_closed() {
+        let shape = "shape|BarChart|10|10|100|80|ffffff||1.5|18.0|0|L||chart\nchart|Q1|42\n";
+        let good = format!("CRABDECK 1\ntitle|Deck\nslide|Blank||notes\n{shape}");
+        assert!(Deck::from_own_format(&good).is_ok());
+        let bad: Vec<String> = vec![
+            // Title missing / duplicated / extra field / bad escape.
+            format!("CRABDECK 1\nslide|Blank||\n{shape}"),
+            format!("CRABDECK 1\ntitle|Deck\ntitle|Evil\nslide|Blank||\n"),
+            "CRABDECK 1\ntitle|Deck|extra\nslide|Blank||\n".into(),
+            "CRABDECK 1\ntitle|De\\qk\nslide|Blank||\n".into(),
+            // Unknown record, unknown layout, wide colour.
+            "CRABDECK 1\ntitle|D\nmacro|run-me\nslide|Blank||\n".into(),
+            "CRABDECK 1\ntitle|D\nslide|Banana||\n".into(),
+            "CRABDECK 1\ntitle|D\nslide|Blank|1ff0000|\n".into(),
+            "CRABDECK 1\ntitle|D\nslide|Blank||notes|extra\n".into(),
+            // Orphan shape/chart records are dropped today.
+            format!("CRABDECK 1\ntitle|D\n{shape}"),
+            "CRABDECK 1\ntitle|D\nslide|Blank||\nchart|Q1|42\n".into(),
+            // Shape grammar: unknown kind/align, bad boolean,
+            // non-finite or absurd geometry/font/stroke, wide
+            // colour, missing text field.
+            good.replace("BarChart", "Banana"),
+            good.replace("|0|L|", "|0|X|"),
+            good.replace("|0|L|", "|yes|L|"),
+            good.replace("|10|10|", "|NaN|10|"),
+            good.replace("|100|80|", "|-100|80|"),
+            good.replace("|100|80|", "|999999|80|"),
+            good.replace("18.0", "inf"),
+            good.replace("1.5", "-1.5"),
+            good.replace("ffffff", "1ffffff"),
+            "CRABDECK 1\ntitle|D\nslide|Blank||\nshape|Rect|1|2|3|4||||0|L|\n".into(),
+            // Chart data only on a BarChart, value a plain
+            // finite decimal (no NaN/inf/grouping/exponent alias).
+            good.replace("BarChart", "TextBox"),
+            good.replace("chart|Q1|42", "chart|Q1|NaN"),
+            good.replace("chart|Q1|42", "chart|Q1|1,000"),
+            good.replace("chart|Q1|42", "chart|Q1|4.2e1"),
+            good.replace("chart|Q1|42", "chart|Q1|42|extra"),
+        ];
+        for (i, s) in bad.iter().enumerate() {
+            assert!(
+                Deck::from_own_format(s).is_err(),
+                "crabdeck case {i}: {s:?}"
+            );
+        }
     }
 
     #[test]

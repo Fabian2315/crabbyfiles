@@ -379,6 +379,16 @@ impl CronExpr {
         if dom_nearest_weekday.len() > 8 || dow_nth.len() > 8 {
             return Err("too many cron day specials".into());
         }
+        // Restricted means the set actually restricts:
+        // `*/1`, `1-31` and `0-6` select every day and
+        // must not flip the both-restricted OR rule.
+        let dom_restricted = dom_restricted
+            && !(dom_days[1..=31].iter().all(|&d| d)
+                && !dom_last
+                && !dom_last_weekday
+                && dom_nearest_weekday.is_empty());
+        let dow_restricted = dow_restricted
+            && !(dow_days.iter().all(|&d| d) && !dow_last.iter().any(|&d| d) && dow_nth.is_empty());
 
         let mut minute_set = [false; 60];
         for m in minutes {

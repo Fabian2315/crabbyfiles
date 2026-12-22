@@ -354,37 +354,15 @@ fn is_long_hex(token: &str) -> bool {
         && token.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// Phone-shaped: optional leading `+`, then digits with
-/// space/`-`/`.`/`(`/`)` separators, 7–15 digits total,
-/// and at least one separator or `+` (a bare digit run is
-/// a number, not a phone number). Dates (`2026-12-18`,
-/// 8 digits with dashes) are explicitly not phones.
-fn is_phone(token: &str) -> bool {
-    let digits = token.bytes().filter(|b| b.is_ascii_digit()).count();
-    if !(7..=15).contains(&digits) {
-        return false;
-    }
-    if !token.starts_with('+') && !token.contains([' ', '-', '.', '(', ')']) {
-        return false;
-    }
-    if !token
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '.' | '(' | ')'))
-    {
-        return false;
-    }
-    // ISO-date shape YYYY-MM-DD / YYYY/MM/DD is not a phone.
-    let b = token.as_bytes();
-    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    token.starts_with('+') || token.starts_with('(') || token.as_bytes()[0].is_ascii_digit()
-}
-
 /// Collect candidate spans for one whitespace-delimited
 /// token. A token may yield a URL-query span (the query
 /// part only) or a home-path-user span (the user segment
-/// only) rather than masking the whole token.
+/// only) rather than masking the whole token. Embedded
+/// shapes count too: `mailto:alice@example.com`,
+/// `host=10.0.0.1:8080`, `path=/home/alice/notes`, an
+/// email in a URL path, and `addr=[2001:db8::1]:443` must
+/// not leak just because the whole token is not itself
+/// the personal shape.
 fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan>) {
     let (s, e) = trim_token(text, start, end);
     if s >= e {
@@ -392,46 +370,161 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
     }
     let token = &text[s..e];
     let lower = token.to_ascii_lowercase();
+    let push =
+        |category: RedactionCategory, start: usize, end: usize, out: &mut Vec<RedactionSpan>| {
+            if start < end {
+                out.push(RedactionSpan {
+                    category,
+                    start: s + start,
+                    end: s + end,
+                });
+            }
+        };
     if lower.starts_with("http://") || lower.starts_with("https://") {
         if let Some(q) = token.find(['?', '#']) {
             if q + 1 < token.len() {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::UrlQuery,
-                    start: s + q,
-                    end: e,
-                });
+                push(RedactionCategory::UrlQuery, q, token.len(), out);
             }
         }
-        return;
+        // No early return: an email/IP/home-user shape in
+        // the URL path is still personal data.
     }
-    for prefix in ["/home/", "/Users/"] {
-        if let Some(rest) = token.strip_prefix(prefix) {
-            let user_len = rest.find('/').unwrap_or(rest.len());
+    // Home-path user, anywhere in the token.
+    for prefix in ["/home/", "/users/"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(prefix) {
+            let user_start = from + at + prefix.len();
+            let rest = &token[user_start..];
+            let user_len = rest
+                .find(|c: char| matches!(c, '/' | '\\' | '?' | '#' | '"' | '\''))
+                .unwrap_or(rest.len());
             if user_len > 0 {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::HomePathUser,
-                    start: s + prefix.len(),
-                    end: s + prefix.len() + user_len,
-                });
+                push(
+                    RedactionCategory::HomePathUser,
+                    user_start,
+                    user_start + user_len,
+                    out,
+                );
             }
-            return;
+            from = user_start;
         }
     }
-    if token.len() > 9
-        && token.is_char_boundary(1)
-        && token[1..].to_ascii_lowercase().starts_with(":\\users\\")
-    {
-        let rest = &token[9..];
+    if let Some(at) = lower.find(":\\users\\") {
+        let user_start = at + 8;
+        let rest = &token[user_start..];
         let user_len = rest.find('\\').unwrap_or(rest.len());
         if user_len > 0 {
-            out.push(RedactionSpan {
-                category: RedactionCategory::HomePathUser,
-                start: s + 9,
-                end: s + 9 + user_len,
-            });
+            push(
+                RedactionCategory::HomePathUser,
+                user_start,
+                user_start + user_len,
+                out,
+            );
         }
-        return;
     }
+    // Embedded email around each '@'.
+    for (at, _) in token.match_indices('@') {
+        let mut lo = at;
+        while lo > 0 {
+            let c = token[..lo].chars().next_back().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%') {
+                lo -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut hi = at + 1;
+        while hi < token.len() {
+            let c = token[hi..].chars().next().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                hi += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while hi > at + 1 && matches!(&token[hi - 1..hi], "." | "-") {
+            hi -= 1;
+        }
+        if is_email(&token[lo..hi]) {
+            push(RedactionCategory::Email, lo, hi, out);
+        }
+    }
+    // Embedded IPv4: any four consecutive dotted groups in
+    // a digit/dot run (`999.1.1.1` stays: its only
+    // four-group window is invalid).
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let run = &token[run_start..i];
+            let groups: Vec<(usize, &str)> = {
+                let mut v = Vec::new();
+                let mut off = 0;
+                for g in run.split('.') {
+                    v.push((off, g));
+                    off += g.len() + 1;
+                }
+                v
+            };
+            for w in groups.windows(4) {
+                let cand_start = run_start + w[0].0;
+                let cand_end = run_start + w[3].0 + w[3].1.len();
+                if is_ipv4(&token[cand_start..cand_end]) {
+                    push(RedactionCategory::Ipv4, cand_start, cand_end, out);
+                    break;
+                }
+            }
+        }
+    }
+    // Embedded UUID / IPv6 / long-hex segments, split on
+    // delimiters such as `=`, `[`, `]`, `/`.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-')) {
+                i += 1;
+                continue;
+            }
+            let seg_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let mut lo = seg_start;
+            let mut hi = i;
+            while lo < hi && matches!(bytes[lo], b':' | b'.' | b'-') {
+                lo += 1;
+            }
+            while hi > lo && matches!(bytes[hi - 1], b':' | b'.' | b'-') {
+                hi -= 1;
+            }
+            let segment = &token[lo..hi];
+            let category = if is_uuid(segment) {
+                Some(RedactionCategory::Uuid)
+            } else if is_ipv6(segment) {
+                Some(RedactionCategory::Ipv6)
+            } else if is_long_hex(segment) {
+                Some(RedactionCategory::LongHex)
+            } else {
+                None
+            };
+            if let Some(category) = category {
+                push(category, lo, hi, out);
+            }
+        }
+    }
+    // Whole-token shape (covers e.g. `+`-tagged emails the
+    // segment scan splits).
     let category = if is_email(token) {
         Some(RedactionCategory::Email)
     } else if is_uuid(token) {
@@ -446,47 +539,85 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
         None
     };
     if let Some(category) = category {
-        out.push(RedactionSpan {
-            category,
-            start: s,
-            end: e,
-        });
+        push(category, 0, token.len(), out);
     }
 }
 
 /// Phone numbers can contain spaces, so they are scanned
 /// over the whole text rather than per token: maximal runs
 /// of phone characters starting at a digit/`+`/`(` boundary.
+///
+/// Linear time: a digit prefix-count makes each candidate
+/// start O(1). Rescanning the run from every boundary
+/// start was quadratic on phone-character soup (`+ `
+/// repeated to the entry cap took minutes).
 fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     let bytes = text.as_bytes();
+    let is_phone_char =
+        |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'-' | b'.' | b'(' | b')');
+    // Prefix counts make each candidate start O(1):
+    // digit_prefix[i] = digits in text[..i], likewise
+    // separators (space/`-`/`.`/`(`/`)`; a `+` inside the
+    // run is not a separator).
+    let mut digit_prefix = vec![0usize; bytes.len() + 1];
+    let mut sep_prefix = vec![0usize; bytes.len() + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        digit_prefix[i + 1] = digit_prefix[i] + usize::from(b.is_ascii_digit());
+        sep_prefix[i + 1] =
+            sep_prefix[i] + usize::from(matches!(b, b' ' | b'-' | b'.' | b'(' | b')'));
+    }
     let mut i = 0;
     while i < bytes.len() {
-        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric());
-        if boundary && (bytes[i].is_ascii_digit() || bytes[i] == b'+' || bytes[i] == b'(') {
-            let mut j = i;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_digit()
-                    || matches!(bytes[j], b'+' | b' ' | b'-' | b'.' | b'(' | b')'))
+        if !is_phone_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        // Maximal phone-character run [i, j).
+        let mut j = i;
+        while j < bytes.len() && is_phone_char(bytes[j]) {
+            j += 1;
+        }
+        // Trim trailing separators from the run.
+        let mut e = j;
+        while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
+            e -= 1;
+        }
+        // Candidate starts inside the run, in order; the
+        // first phone found consumes the whole run, as
+        // before.
+        for start in i..e {
+            let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if !boundary || !(bytes[start].is_ascii_digit() || matches!(bytes[start], b'+' | b'('))
             {
-                j += 1;
-            }
-            // Trim trailing separators from the run.
-            let mut e = j;
-            while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
-                e -= 1;
-            }
-            if e > i && is_phone(&text[i..e]) {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::Phone,
-                    start: i,
-                    end: e,
-                });
-                i = j;
                 continue;
             }
+            let digits = digit_prefix[e] - digit_prefix[start];
+            if !(7..=15).contains(&digits) {
+                continue;
+            }
+            // Phone shape: a separator (or leading `+`) is
+            // required — a bare digit run is a number, not
+            // a phone — and an ISO date is not a phone.
+            let has_separator = sep_prefix[e] - sep_prefix[start] > 0;
+            if bytes[start] != b'+' && !has_separator {
+                continue;
+            }
+            let token = &bytes[start..e];
+            if token.len() == 10
+                && token[4] == b'-'
+                && token[7] == b'-'
+                && token[..4].iter().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            out.push(RedactionSpan {
+                category: RedactionCategory::Phone,
+                start,
+                end: e,
+            });
+            break;
         }
-        // Advance one UTF-8 char.
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i = j;
     }
 }
 
@@ -922,6 +1053,12 @@ fn escape_html(text: &str) -> String {
 /// sensitive entries.
 fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<String>), String> {
     let text = entry.text.trim_end_matches('\n');
+    // `Entry.kind` is a pub field: a forged kind=Url over
+    // `javascript:…` text must not become a clickable
+    // href or a Markdown link. Reclassify from the text
+    // (classify only calls http/https/ftp/file and bare
+    // domains Url, and only real addresses Email).
+    let kind = crate::model::classify(&entry.text);
     match format {
         ShareFormat::Plain => Ok((entry.text.clone(), None)),
         ShareFormat::Rtf => Ok((
@@ -929,7 +1066,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Some("RTF carries text only; kind-specific structure is flattened".into()),
         )),
         ShareFormat::Html => {
-            let body = match entry.kind {
+            let body = match kind {
                 EntryKind::Url => format!(
                     "<a href=\"{}\">{}</a>",
                     escape_html(text.trim()),
@@ -947,9 +1084,28 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Ok((body, None))
         }
         ShareFormat::Markdown => {
-            let body = match entry.kind {
-                EntryKind::Url => format!("[{}]({})", text.trim(), text.trim()),
-                EntryKind::Email => format!("[{}](mailto:{})", text.trim(), text.trim()),
+            // Escape the label and refuse link rendering
+            // for destinations with Markdown structure:
+            // `[x](evil) [y](…)` injection must not ride
+            // out as a link the user never copied.
+            let linkable = |t: &str| {
+                !t.is_empty()
+                    && !t.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>')
+                    })
+            };
+            let escape_label = |t: &str| {
+                t.replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]")
+            };
+            let body = match kind {
+                EntryKind::Url if linkable(text.trim()) => {
+                    format!("[{}]({})", escape_label(text.trim()), text.trim())
+                }
+                EntryKind::Email if linkable(text.trim()) => {
+                    format!("[{}](mailto:{})", escape_label(text.trim()), text.trim())
+                }
                 EntryKind::Code => {
                     // Fence must outrun any backtick run in
                     // the code itself.
@@ -971,7 +1127,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
 /// Preference order for an entry kind under these caps.
 fn preference(entry: &Entry, caps: &TargetCaps) -> Vec<ShareFormat> {
     use ShareFormat::*;
-    let rich_first: &[ShareFormat] = match entry.kind {
+    let rich_first: &[ShareFormat] = match crate::model::classify(&entry.text) {
         EntryKind::Url | EntryKind::Email => &[Markdown, Html, Plain, Rtf],
         EntryKind::Code => &[Markdown, Html, Rtf, Plain],
         _ if entry.text.contains('\n') => &[Html, Markdown, Rtf, Plain],
@@ -1410,6 +1566,9 @@ pub struct ImportApplyReport {
     /// apply time (history changed between plan and
     /// apply) and were reclassified on the spot.
     pub reclassified: usize,
+    /// Pre-existing entries the history cap evicted while
+    /// applying the plan.
+    pub evicted_existing: usize,
 }
 
 /// Apply a plan built by [`plan_import_conflicts`].
@@ -1435,7 +1594,28 @@ pub fn apply_import_plan(
             candidates.len()
         ));
     }
+    // A forged or stale plan must be refused whole,
+    // before anything is applied: an out-of-range index
+    // panicked, and a duplicate index applied one
+    // candidate twice while ignoring another.
+    {
+        let mut seen = vec![false; candidates.len()];
+        for planned in &plan.candidates {
+            match seen.get_mut(planned.index) {
+                Some(slot) if !*slot => *slot = true,
+                _ => {
+                    return Err(format!(
+                        "plan candidate index {} is duplicated or out of range",
+                        planned.index
+                    ));
+                }
+            }
+        }
+    }
     let mut report = ImportApplyReport::default();
+    let pre_existing_ids: std::collections::HashSet<u64> =
+        history.entries.iter().map(|e| e.id).collect();
+    let mut added_ids: Vec<u64> = Vec::new();
     for planned in plan.candidates.iter().rev() {
         let candidate = &candidates[planned.index];
         // Re-validate: the plan is advice, not authority.
@@ -1461,11 +1641,22 @@ pub fn apply_import_plan(
                     _ => None,
                 };
                 // Resolve by id, but only merge into a
-                // still-non-sensitive entry; if it vanished
-                // or turned sensitive, skip honestly.
+                // still-non-sensitive entry that actually
+                // duplicates the candidate: a forged plan
+                // must not merge metadata (pin, copy count)
+                // into an arbitrary unrelated entry.
+                let threshold = if plan.policy.similarity_threshold.is_finite() {
+                    plan.policy.similarity_threshold.clamp(0.5, 1.0)
+                } else {
+                    crate::insights::DEFAULT_SIMILARITY_THRESHOLD
+                };
                 let merged = target_id
                     .and_then(|id| history.entries.iter_mut().find(|e| e.id == id))
                     .filter(|e| !e.is_sensitive())
+                    .filter(|e| {
+                        e.text == candidate.text
+                            || similarity_score(&candidate.text, &e.text) >= threshold
+                    })
                     .map(|e| {
                         e.pinned |= candidate.pinned;
                         e.copy_count = e.copy_count.max(candidate.copy_count);
@@ -1514,6 +1705,7 @@ pub fn apply_import_plan(
                             e.pinned = candidate.pinned;
                             e.copy_count = candidate.copy_count;
                         }
+                        added_ids.push(id);
                         report.added += 1;
                     }
                     AddOutcome::Deduped(_) => {
@@ -1525,6 +1717,18 @@ pub fn apply_import_plan(
             }
         }
     }
+    // Later candidates can evict earlier ones (and
+    // pre-existing entries) under the cap.
+    let retained = added_ids
+        .iter()
+        .filter(|id| history.get(**id).is_some())
+        .count();
+    report.skipped += report.added - retained;
+    report.added = retained;
+    report.evicted_existing = pre_existing_ids
+        .iter()
+        .filter(|id| history.get(**id).is_none())
+        .count();
     Ok(report)
 }
 

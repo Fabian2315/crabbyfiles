@@ -98,12 +98,127 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+/// Escape Markdown-significant characters in label/alt/
+/// text so content cannot break out of link syntax or
+/// inject a link of its own (`[x](javascript:…)` as plain
+/// text stays plain text).
+fn escape_md_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Percent-encode characters that would break out of a
+/// `(destination)` or change its meaning.
+fn encode_md_destination(dest: &str) -> String {
+    let mut out = String::with_capacity(dest.len());
+    for c in dest.chars() {
+        match c {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            ' ' => out.push_str("%20"),
+            '"' => out.push_str("%22"),
+            '\\' => out.push_str("%5C"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Find a real close tag `</name` (boundary-checked, so
+/// `</scriptx>` does not end a script drop) without
+/// lowercasing the whole remaining input per tag.
+fn find_close_tag(input: &str, name: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let name = name.as_bytes();
+    let mut i = 0usize;
+    while i + 2 + name.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + name.len()].eq_ignore_ascii_case(name)
+            && bytes
+                .get(i + 2 + name.len())
+                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>'))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Is a link destination safe to emit as an href/src?
 /// Relative paths, fragments and a small scheme allowlist;
 /// anything with whitespace/control, a backslash scheme
 /// trick, or another scheme is unsafe.
+/// Decode HTML entities in a destination for the safety
+/// check: CommonMark entity-decodes destinations, so
+/// `javascript&#58;alert(1)` is a `javascript:` URL even
+/// though it contains no literal colon.
+fn decode_destination_entities(dest: &str) -> String {
+    let mut out = String::with_capacity(dest.len());
+    let mut rest = dest;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let decoded = tail.find(';').filter(|semi| *semi <= 10).and_then(|semi| {
+            let body = &tail[1..semi];
+            let ch = if let Some(num) = body.strip_prefix('#') {
+                let value = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    num.parse::<u32>().ok()?
+                };
+                char::from_u32(value)?
+            } else {
+                match body {
+                    "colon" => ':',
+                    "Tab" => '\t',
+                    "NewLine" => '\n',
+                    "sol" => '/',
+                    "bsol" => '\\',
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "nbsp" => ' ',
+                    "lpar" => '(',
+                    "rpar" => ')',
+                    "lsqb" => '[',
+                    "rsqb" => ']',
+                    _ => return None,
+                }
+            };
+            Some((ch, semi + 1))
+        });
+        match decoded {
+            Some((ch, consumed)) => {
+                out.push(ch);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn is_safe_destination(dest: &str) -> bool {
-    let d = dest.trim();
+    let decoded = decode_destination_entities(dest.trim());
+    let d = decoded.trim();
     if d.is_empty() || d.len() > 4096 {
         return false;
     }
@@ -207,6 +322,41 @@ fn scan_links(line: &str) -> Vec<(String, String, bool, usize, usize)> {
     out
 }
 
+enum LinkParse {
+    Link(String, String, bool, usize),
+    /// This bracket is not a link, but a later one may be.
+    NotLink,
+    /// No complete link exists in the remaining text:
+    /// rescanning at every later `[` would be quadratic
+    /// on a bracket flood.
+    NoMoreLinks,
+}
+
+/// Parse a link/image at the very start of `rest`.
+fn parse_link_at(rest: &str) -> LinkParse {
+    let is_image = rest.starts_with("![");
+    let bracket = if is_image { 1 } else { 0 };
+    let Some(close) = rest[bracket + 1..].find(']').map(|p| bracket + 1 + p) else {
+        return LinkParse::NoMoreLinks;
+    };
+    if rest.as_bytes().get(close + 1) != Some(&b'(') {
+        return LinkParse::NotLink;
+    }
+    let Some(paren) = rest[close + 2..].find(')').map(|p| close + 2 + p) else {
+        return LinkParse::NoMoreLinks;
+    };
+    let label = rest[bracket + 1..close].to_string();
+    let raw = rest[close + 2..paren].trim();
+    let dest = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string();
+    LinkParse::Link(label, dest, is_image, paren + 1)
+}
+
 /// Audit every link/image destination in Markdown text.
 pub fn audit_links(markdown: &str) -> Result<LinkReport, String> {
     guard_input(markdown)?;
@@ -257,6 +407,8 @@ fn inline_html(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     let mut guard = 0usize;
+    let mut links_possible = true;
+    let mut gt_possible = true;
     while !rest.is_empty() {
         guard += 1;
         if guard > MAX_MARKDOWN_INPUT_BYTES {
@@ -273,37 +425,39 @@ fn inline_html(text: &str) -> String {
             }
         }
         // Image / link.
-        let is_image = rest.starts_with("![");
-        if is_image || rest.starts_with('[') {
-            let links = scan_links(rest);
-            if let Some((label, dest, img, start, end)) = links.first() {
-                if *start == 0 {
-                    if is_safe_destination(dest) {
-                        if *img {
+        if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
+            match parse_link_at(rest) {
+                LinkParse::Link(label, dest, img, end) => {
+                    if is_safe_destination(&dest) {
+                        if img {
                             out.push_str(&format!(
                                 "<img src=\"{}\" alt=\"{}\">",
-                                escape_html(dest),
-                                escape_html(label)
+                                escape_html(&dest),
+                                escape_html(&label)
                             ));
                         } else {
                             out.push_str(&format!(
                                 "<a href=\"{}\">{}</a>",
-                                escape_html(dest),
-                                inline_html(label)
+                                escape_html(&dest),
+                                inline_html(&label)
                             ));
                         }
                     } else {
                         // Unsafe destination: label only.
-                        out.push_str(&inline_html(label));
+                        out.push_str(&inline_html(&label));
                     }
-                    rest = &rest[*end..];
+                    rest = &rest[end..];
                     continue;
                 }
+                LinkParse::NoMoreLinks => links_possible = false,
+                LinkParse::NotLink => {}
             }
         }
         // Autolink <https://...>.
-        if rest.starts_with('<') {
-            if let Some(end) = rest.find('>') {
+        if gt_possible && rest.starts_with('<') {
+            if rest.find('>').is_none() {
+                gt_possible = false;
+            } else if let Some(end) = rest.find('>') {
                 let inner = &rest[1..end];
                 if is_safe_destination(inner) && inner.contains(':') {
                     out.push_str(&format!(
@@ -371,6 +525,7 @@ fn inline_plain(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     let mut guard = 0usize;
+    let mut links_possible = true;
     while !rest.is_empty() {
         guard += 1;
         if guard > MAX_MARKDOWN_INPUT_BYTES {
@@ -383,17 +538,18 @@ fn inline_plain(text: &str) -> String {
                 continue;
             }
         }
-        if rest.starts_with("![") || rest.starts_with('[') {
-            let links = scan_links(rest);
-            if let Some((label, dest, img, start, end)) = links.first() {
-                if *start == 0 {
-                    out.push_str(&inline_plain(label));
-                    if !img && is_safe_destination(dest) && dest != label {
-                        out.push_str(&format!(" ({})", clean(dest)));
+        if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
+            match parse_link_at(rest) {
+                LinkParse::Link(label, dest, img, end) => {
+                    out.push_str(&inline_plain(&label));
+                    if !img && is_safe_destination(&dest) && dest != label {
+                        out.push_str(&format!(" ({})", clean(&dest)));
                     }
-                    rest = &rest[*end..];
+                    rest = &rest[end..];
                     continue;
                 }
+                LinkParse::NoMoreLinks => links_possible = false,
+                LinkParse::NotLink => {}
             }
         }
         let mut matched = false;
@@ -686,14 +842,40 @@ pub fn markdown_to_plain(markdown: &str) -> Result<String, String> {
     Ok(result)
 }
 
+/// Single-pass entity decode: `&amp;lt;` is the literal
+/// text `&lt;`, never a live `<`. Chained `replace` calls
+/// decoded twice and could resurrect markup the author
+/// had escaped.
 fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let decoded = [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+        ]
+        .iter()
+        .find(|(entity, _)| tail.starts_with(entity));
+        match decoded {
+            Some((entity, replacement)) => {
+                out.push_str(replacement);
+                rest = &tail[entity.len()..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Convert a safe HTML subset back to Markdown. Script/
@@ -705,6 +887,7 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
     let mut rest = html;
     let mut list_depth = 0usize;
     let mut ordered_stack: Vec<usize> = Vec::new();
+    let mut code_depth = 0usize;
     let mut guard = 0usize;
     while !rest.is_empty() {
         guard += 1;
@@ -717,12 +900,18 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
             // Collapse whitespace runs outside code.
             let mut last_space = out.ends_with(' ') || out.ends_with('\n');
             for c in text.chars() {
-                if c.is_whitespace() {
+                if c.is_whitespace() && code_depth == 0 {
                     if !last_space {
                         out.push(' ');
                         last_space = true;
                     }
                 } else {
+                    // Escape Markdown-significant characters
+                    // in text (outside code) so plain text
+                    // cannot inject a link.
+                    if code_depth == 0 && matches!(c, '\\' | '`' | '[' | ']') {
+                        out.push('\\');
+                    }
                     out.push(c);
                     last_space = false;
                 }
@@ -732,7 +921,7 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
         }
         let Some(close) = rest.find('>') else {
             // Unterminated tag: emit as literal text.
-            out.push_str(&clean(&decode_entities(rest)));
+            out.push_str(&escape_md_text(&clean(&decode_entities(rest))));
             break;
         };
         let tag_inner = rest[1..close].trim();
@@ -746,10 +935,9 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
         let after = &rest[close + 1..];
         match name.as_str() {
             "script" | "style" | "iframe" | "object" if !closing => {
-                // Drop through the matching close tag.
-                let needle = format!("</{name}");
-                let lower = after.to_ascii_lowercase();
-                match lower.find(&needle) {
+                // Drop through the matching close tag
+                // (boundary-checked, linear scan).
+                match find_close_tag(after, &name) {
                     Some(pos) => {
                         let tail = &after[pos..];
                         rest = match tail.find('>') {
@@ -799,10 +987,20 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
             }
             "code" => {
                 out.push('`');
+                if closing {
+                    code_depth = code_depth.saturating_sub(1);
+                } else {
+                    code_depth += 1;
+                }
                 rest = after;
             }
             "pre" => {
                 out.push_str(if closing { "\n```\n\n" } else { "\n```\n" });
+                if closing {
+                    code_depth = code_depth.saturating_sub(1);
+                } else {
+                    code_depth += 1;
+                }
                 rest = after;
             }
             "ul" | "ol" => {
@@ -834,14 +1032,17 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
             "a" if !closing => {
                 // Capture href and label up to </a>.
                 let href = extract_attr(tag_inner, "href").unwrap_or_default();
-                let lower = after.to_ascii_lowercase();
-                if let Some(pos) = lower.find("</a") {
+                if let Some(pos) = find_close_tag(after, "a") {
                     let label = strip_tags(&after[..pos]);
                     let label = clean(&decode_entities(label.trim()));
                     if is_safe_destination(&href) && !label.is_empty() {
-                        out.push_str(&format!("[{label}]({href})"));
+                        out.push_str(&format!(
+                            "[{}]({})",
+                            escape_md_text(&label),
+                            encode_md_destination(&href)
+                        ));
                     } else {
-                        out.push_str(&label);
+                        out.push_str(&escape_md_text(&label));
                     }
                     let tail = &after[pos..];
                     rest = match tail.find('>') {
@@ -856,9 +1057,13 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
                 let src = extract_attr(tag_inner, "src").unwrap_or_default();
                 let alt = extract_attr(tag_inner, "alt").unwrap_or_default();
                 if is_safe_destination(&src) {
-                    out.push_str(&format!("![{}]({src})", clean(&alt)));
+                    out.push_str(&format!(
+                        "![{}]({})",
+                        escape_md_text(&clean(&alt)),
+                        encode_md_destination(&src)
+                    ));
                 } else if !alt.is_empty() {
-                    out.push_str(&clean(&alt));
+                    out.push_str(&escape_md_text(&clean(&alt)));
                 }
                 rest = after;
             }

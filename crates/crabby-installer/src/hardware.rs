@@ -155,13 +155,24 @@ pub struct Modalias {
 }
 
 pub fn parse_modalias(text: &str) -> Option<Modalias> {
-    let t = text.trim();
+    // Kernel spelling only, plus its single trailing newline:
+    // trim() repaired padded/NBSP/CRLF text into a device.
+    let t = text.strip_suffix('\n').unwrap_or(text);
     if t.len() > 128 || !t.is_ascii() {
         return None;
     }
     let rest = t.strip_prefix("pci:v")?;
     fn field<'a>(s: &'a str, width: usize) -> Option<(u32, &'a str)> {
         let (head, tail) = s.split_at_checked(width)?;
+        // Lowercase hex only, as the kernel prints it:
+        // from_str_radix also accepts uppercase and a leading
+        // '+' ("+0008086" is not a vendor field).
+        if !head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
         u32::from_str_radix(head, 16).ok().map(|v| (v, tail))
     }
     // Vendor/device are u16 in 8-hex-digit fields: a value
@@ -246,6 +257,8 @@ fn valid_driver_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && !s.starts_with(['.', '-'])
+        && !s.ends_with(['.', '-'])
+        && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
@@ -259,7 +272,11 @@ fn valid_pci_address(s: &str) -> bool {
     else {
         return false;
     };
-    let hex = |v: &str, len: usize| v.len() == len && v.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex = |v: &str, len: usize| {
+        v.len() == len
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
     let Some((slot, function)) = slot_fn.split_once('.') else {
         return false;
     };
@@ -346,8 +363,13 @@ pub fn inventory(devices: &[PciFacts]) -> Vec<Inventoried> {
 /// eight hex digits: a wider spelling is not a sysfs u32
 /// attribute, however small its value.
 pub fn parse_sysfs_hex(text: &str) -> Option<u32> {
-    let t = text.trim().strip_prefix("0x")?;
-    if t.is_empty() || t.len() > 8 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let t = text.strip_suffix('\n').unwrap_or(text).strip_prefix("0x")?;
+    if t.is_empty()
+        || t.len() > 8
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     u32::from_str_radix(t, 16).ok()
@@ -454,7 +476,7 @@ pub fn read_efivar_bool<R: std::io::Read>(reader: R) -> Option<bool> {
 /// Parse `/sys/class/tpm/tpm0/tpm_version_major` ("2\n").
 /// Only 1/2 are real; anything else is unknown, not a TPM.
 pub fn parse_tpm_major(text: &str) -> Option<u8> {
-    match text.trim() {
+    match text.strip_suffix('\n').unwrap_or(text) {
         "1" => Some(1),
         "2" => Some(2),
         _ => None,
@@ -951,5 +973,58 @@ mod tests {
         assert!(v.contains("SecureBoot ENABLED"));
         assert!(v.contains("TPM 2.0"));
         assert!(v.contains("unsigned"));
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_sysfs_canonical_spelling_only() {
+        // trim() repaired padded/NBSP/CRLF sysfs text and
+        // from_str_radix accepted uppercase hex the kernel
+        // never prints: a planted attribute spelling verified
+        // as the real device. Only the kernel spelling (plus
+        // its single trailing newline) is evidence.
+        let good = "pci:v0000144dd0000a808bc01sc08i02";
+        assert!(parse_modalias(good).is_some());
+        assert!(parse_modalias(&format!("{good}\n")).is_some());
+        for bad in [
+            format!(" {good}"),
+            format!("{good} "),
+            format!("\u{a0}{good}"),
+            format!("{good}\r\n"),
+            format!("{good}\n\n"),
+            "pci:v0000144Dd0000A808bc01sc08i02".to_string(),
+        ] {
+            assert_eq!(parse_modalias(&bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_sysfs_hex("0xabcd\n"), Some(0xabcd));
+        for bad in [" 0xabcd", "0xabcd ", "0xabcd\r\n", "0Xabcd", "0xABCD"] {
+            assert_eq!(parse_sysfs_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_tpm_major("2\n"), Some(2));
+        for bad in [" 2", "2 ", "2\r\n", "2\n\n", "\u{a0}2"] {
+            assert_eq!(parse_tpm_major(bad), None, "{bad:?}");
+        }
+        // Uppercase PCI address is not the sysfs spelling.
+        assert!(
+            pci_facts_from_texts("0000:0A:02.0".into(), "0x8086", "0x2723", "0x028000", None)
+                .is_none()
+        );
+        // Driver names ending in '.'/'-' or carrying ".." are
+        // not bound-driver names.
+        for driver in ["nvme.", "nvme-", "a..b"] {
+            let f = pci_facts_from_texts(
+                "0000:01:00.0".into(),
+                "0x144d",
+                "0xa808",
+                "0x010802",
+                Some(driver.into()),
+            )
+            .unwrap();
+            assert_eq!(f.driver, None, "{driver}");
+        }
     }
 }

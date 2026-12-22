@@ -251,7 +251,11 @@ impl Bm25Report {
 
 /// Parse a query into (terms, phrases). `"quoted spans"`
 /// become phrases whose terms also score individually.
-fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
+/// Over-cap queries are refused, never silently truncated:
+/// dropping a term widens the search, and truncating a
+/// phrase awards its bonus for a prefix the user did not
+/// ask for.
+fn parse_query(query: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let mut terms: Vec<String> = Vec::new();
     let mut phrases: Vec<Vec<String>> = Vec::new();
     let mut rest = query;
@@ -262,9 +266,18 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
                 let after = &rest[open + 1..];
                 match after.find('"') {
                     Some(close) => {
-                        let mut phrase = tokenize(&after[..close]);
-                        phrase.truncate(MAX_BM25_PHRASE_TERMS);
-                        if phrase.len() > 1 && phrases.len() < MAX_BM25_PHRASES {
+                        let phrase = tokenize(&after[..close]);
+                        if phrase.len() > MAX_BM25_PHRASE_TERMS {
+                            return Err(format!(
+                                "phrase has more than {MAX_BM25_PHRASE_TERMS} terms"
+                            ));
+                        }
+                        if phrase.len() > 1 {
+                            if phrases.len() >= MAX_BM25_PHRASES {
+                                return Err(format!(
+                                    "query has more than {MAX_BM25_PHRASES} phrases"
+                                ));
+                            }
                             phrases.push(phrase.clone());
                         }
                         terms.extend(phrase);
@@ -282,11 +295,13 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
             }
         }
     }
-    terms.truncate(MAX_BM25_TERMS);
     // Dedupe, preserving order.
     let mut seen = std::collections::HashSet::new();
     terms.retain(|t| seen.insert(t.clone()));
-    (terms, phrases)
+    if terms.len() > MAX_BM25_TERMS {
+        return Err(format!("query has more than {MAX_BM25_TERMS} terms"));
+    }
+    Ok((terms, phrases))
 }
 
 fn phrase_present(stream: &[String], phrase: &[String]) -> bool {
@@ -307,7 +322,7 @@ pub fn bm25_search(history: &History, query: &str, limit: usize) -> Result<Bm25R
         // query must never be reflected in a report.
         return Err("sensitive query is refused".into());
     }
-    let (terms, phrases) = parse_query(query);
+    let (terms, phrases) = parse_query(query)?;
     if terms.is_empty() {
         return Err("query has no searchable terms".into());
     }
@@ -423,7 +438,7 @@ pub fn suggest_terms(history: &History, query: &str) -> Result<Vec<(String, Stri
     if looks_sensitive(query) {
         return Err("sensitive query is refused".into());
     }
-    let (terms, _) = parse_query(query);
+    let (terms, _) = parse_query(query)?;
     let index = Bm25Index::build(history);
     let mut out = Vec::new();
     for term in terms {
@@ -553,16 +568,18 @@ mod tests {
 
     #[test]
     fn phrase_caps_enforced() {
+        // Over-cap queries are refused, not truncated
+        // (proof round 6): a truncated phrase would earn
+        // its bonus for a prefix never asked for.
         let query = (0..50)
             .map(|i| format!("\"alpha{i} beta{i}\""))
             .collect::<Vec<_>>()
             .join(" ");
-        let (_, phrases) = parse_query(&query);
-        assert_eq!(phrases.len(), MAX_BM25_PHRASES);
+        assert!(parse_query(&query).is_err());
         let long_phrase = format!("\"{}\"", "word ".repeat(100));
-        let (_, phrases2) = parse_query(&long_phrase);
-        assert_eq!(phrases2.len(), 1);
-        assert!(phrases2[0].len() <= MAX_BM25_PHRASE_TERMS);
+        assert!(parse_query(&long_phrase).is_err());
+        let (_, phrases) = parse_query("\"alpha beta\" gamma").unwrap();
+        assert_eq!(phrases.len(), 1);
     }
 
     #[test]

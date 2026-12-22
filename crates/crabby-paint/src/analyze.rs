@@ -42,6 +42,15 @@ use crate::imaging::is_consistent_canvas;
 pub const MAX_BATCH_ITEMS: usize = 4096;
 /// Longest batch name template.
 pub const MAX_TEMPLATE_CHARS: usize = 256;
+/// Largest canvas analysis will process (Canny holds
+/// several float planes; 8192x8192 would be >1 GB).
+pub const MAX_ANALYZE_PIXELS: usize = 16_777_216;
+/// Most operations in one batch plan.
+pub const MAX_BATCH_OPS: usize = 64;
+
+fn usable(canvas: &Canvas) -> bool {
+    is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_ANALYZE_PIXELS
+}
 
 fn luma(px: u32) -> f32 {
     let r = ((px >> 16) & 0xff) as f32;
@@ -80,7 +89,7 @@ fn luma_grid(canvas: &Canvas, w: usize, h: usize) -> Vec<f32> {
 
 /// 64-bit average hash: 8x8 luma cells vs their mean.
 pub fn average_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 8, 8);
@@ -97,7 +106,7 @@ pub fn average_hash(canvas: &Canvas) -> Option<u64> {
 /// 64-bit difference hash: horizontal gradients of a 9x8
 /// luma grid (robust to brightness/contrast shifts).
 pub fn difference_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 9, 8);
@@ -118,7 +127,7 @@ pub fn difference_hash(canvas: &Canvas) -> Option<u64> {
 /// 8x8 low frequencies (DC excluded from the median, as
 /// usual) thresholded at their median.
 pub fn perceptual_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 32, 32);
@@ -188,7 +197,7 @@ pub fn hash_similarity(a: u64, b: u64) -> Similarity {
 /// per-channel scale so hue is preserved (grey in = grey
 /// out). Alpha untouched. Flat images are returned as-is.
 pub fn equalize_histogram(canvas: &Canvas) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let mut hist = [0u64; 256];
@@ -220,6 +229,9 @@ fn map_luma_lut(canvas: &Canvas, lut: &[u8; 256]) -> Canvas {
         .pixels
         .iter()
         .map(|&px| {
+            if px >> 24 == 0 {
+                return 0; // canonical transparent
+            }
             let old = luma(px);
             let new = lut[old.round().clamp(0.0, 255.0) as usize] as f32;
             scale_color(px, old, new)
@@ -255,7 +267,7 @@ fn scale_color(px: u32, old_luma: f32, new_luma: f32) -> u32 {
 /// 1..=64, NaN = 4) with excess redistributed evenly.
 /// Tile mappings are bilinearly blended to hide seams.
 pub fn clahe(canvas: &Canvas, tiles: u32, clip_limit: f32) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let tiles = tiles.clamp(1, 32).min(canvas.width).min(canvas.height) as usize;
@@ -314,7 +326,7 @@ pub fn clahe(canvas: &Canvas, tiles: u32, clip_limit: f32) -> Option<Canvas> {
         for x in 0..w {
             let px = canvas.pixels[y * w + x];
             if px >> 24 == 0 {
-                pixels.push(px);
+                pixels.push(0);
                 continue;
             }
             let old = luma(px);
@@ -350,7 +362,15 @@ pub struct EdgeMap {
 
 impl EdgeMap {
     /// Render as a black-on-white canvas (or inverted).
-    pub fn to_canvas(&self, invert: bool) -> Canvas {
+    pub fn to_canvas(&self, invert: bool) -> Option<Canvas> {
+        // Hand-built maps may disagree with their geometry;
+        // never hand back an inconsistent canvas as success.
+        if self.width > MAX_CANVAS_DIM
+            || self.height > MAX_CANVAS_DIM
+            || self.edges.len() > MAX_ANALYZE_PIXELS
+        {
+            return None;
+        }
         let pixels = self
             .edges
             .iter()
@@ -362,11 +382,7 @@ impl EdgeMap {
                 }
             })
             .collect();
-        Canvas {
-            width: self.width,
-            height: self.height,
-            pixels,
-        }
+        Canvas::from_pixels(self.width, self.height, pixels)
     }
 }
 
@@ -375,7 +391,7 @@ impl EdgeMap {
 /// `low`/`high` are clamped to 0..=2040 and ordered.
 /// Images smaller than 3x3 yield an empty map.
 pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -508,7 +524,7 @@ pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
 /// Laplacian zero-crossing-ish edges: |4-neighbour Laplacian|
 /// above `threshold` (0..=1020, NaN = 60).
 pub fn laplacian_edges(canvas: &Canvas, threshold: f32) -> Option<EdgeMap> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let threshold = if threshold.is_nan() {
@@ -651,7 +667,16 @@ pub fn plan_print(
         }
         PrintFit::Stretch => (printable, (0, 0)),
     };
-    let dpi = (iw / (image_mm.0 / 25.4), ih / (image_mm.1 / 25.4));
+    // Fill crops: effective DPI is visible pixels over
+    // printable size (uniform both axes), not full image
+    // pixels over the printable box.
+    let dpi = if fit == PrintFit::Fill {
+        let scale = (printable.0 / iw).max(printable.1 / ih);
+        let d = 25.4 / scale;
+        (d, d)
+    } else {
+        (iw / (image_mm.0 / 25.4), ih / (image_mm.1 / 25.4))
+    };
     let min_dpi = dpi.0.min(dpi.1);
     let quality = if min_dpi >= 300.0 {
         "excellent"
@@ -726,8 +751,13 @@ pub fn plan_poster(
             1 + ((target - printable) / (printable - overlap)).ceil() as u32
         }
     };
-    let cols = sheets_for(target_width_mm, printable.0).min(100);
-    let rows = sheets_for(target_height_mm, printable.1).min(100);
+    let cols = sheets_for(target_width_mm, printable.0);
+    let rows = sheets_for(target_height_mm, printable.1);
+    if cols > 100 || rows > 100 {
+        // A clamped plan would claim the target size at
+        // the target DPI while covering a fraction of it.
+        return None;
+    }
     Some(PosterPlan {
         cols,
         rows,
@@ -811,6 +841,7 @@ fn sanitize_stem(name: &str) -> String {
 /// last Convert wins for the extension.
 pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> BatchPlan {
     let inputs = &inputs[..inputs.len().min(MAX_BATCH_ITEMS)];
+    let ops = &ops[..ops.len().min(MAX_BATCH_OPS)];
     let template: String = template.chars().take(MAX_TEMPLATE_CHARS).collect();
     let mut items = Vec::with_capacity(inputs.len());
     let mut seen: Vec<String> = Vec::new();

@@ -18,6 +18,12 @@
 //!   (FNV-1a of app id + device id) against a rollout percentage,
 //!   so a release can reach 10% of devices first and the same
 //!   device consistently lands in the same bucket for an app.
+//!   A partial wave with no device id, or a percent over 100,
+//!   fails closed here (never bucket-the-empty-id, never clamp
+//!   an invalid wave to everyone). A stable-channel device is
+//!   likewise never offered a prerelease candidate, whatever
+//!   channel the manifest claims: prereleases belong to the
+//!   beta/nightly/custom channels that opted into them.
 //! - **Revocation**: an installed build yanked by a signed
 //!   `revoked:` line is offered its replacement despite
 //!   pin/skip/hold/rollout (like the security floor, but for an
@@ -48,7 +54,12 @@ pub enum Channel {
 
 impl Channel {
     pub fn parse(name: &str) -> Channel {
-        match name.trim().to_ascii_lowercase().as_str() {
+        // Exact spellings only: a folded/padded/spoofed name
+        // (`STABLE`, ` stable`, `beta\u{200b}`) is a custom
+        // channel with its spelling preserved, never the
+        // built-in a device on that channel would accept.
+        // Distinct custom spellings stay distinct.
+        match name {
             "stable" => Channel::Stable,
             "beta" => Channel::Beta,
             "nightly" => Channel::Nightly,
@@ -87,6 +98,13 @@ impl Channel {
         !matches!(self, Channel::Custom(_))
             && !matches!(manifest_channel, Channel::Custom(_))
             && manifest_channel.stability() > self.stability()
+    }
+
+    /// May a device on `self` be offered a prerelease version
+    /// (e.g. `2.0.0-rc1`)? Stable never; beta/nightly/custom
+    /// opted into prerelease trains by choosing the channel.
+    pub fn accepts_prerelease(&self) -> bool {
+        !matches!(self, Channel::Stable)
     }
 }
 
@@ -198,6 +216,14 @@ pub enum OfferDecision {
     ChannelMismatch {
         manifest_channel: String,
     },
+    /// Prerelease candidate offered to a stable-channel
+    /// device. Channel semantics, not a deferral preference:
+    /// it outranks the security/revocation overrides, like
+    /// `ChannelMismatch`, because the fix belongs in a stable
+    /// release (or the user switches channel explicitly).
+    PrereleaseOnStable {
+        available: Version,
+    },
     Pinned {
         pin: Version,
     },
@@ -208,6 +234,17 @@ pub enum OfferDecision {
     /// This device is outside the current rollout wave.
     DeferredRollout {
         bucket: u8,
+        percent: u8,
+    },
+    /// Partial wave but no device id configured: staging
+    /// cannot be evaluated, so it is never bypassed by
+    /// bucketing the empty id.
+    DeferredRolloutNoDevice {
+        percent: u8,
+    },
+    /// Rollout percent over 100 is not a wave; refusing is
+    /// fail-closed where clamping would offer everyone.
+    InvalidRolloutPercent {
         percent: u8,
     },
 }
@@ -233,22 +270,33 @@ impl OfferDecision {
             OfferDecision::ChannelMismatch { manifest_channel } => {
                 format!("Manifest is for the {manifest_channel} channel")
             }
+            OfferDecision::PrereleaseOnStable { available } => format!(
+                "v{available} is a prerelease; the stable channel only offers stable releases"
+            ),
             OfferDecision::Pinned { pin } => format!("Pinned at v{pin}"),
             OfferDecision::SkippedVersion => "This version was skipped".into(),
             OfferDecision::Held { .. } => "Updates held".into(),
             OfferDecision::DeferredRollout { percent, .. } => {
                 format!("Staged rollout ({percent}% of devices so far)")
             }
+            OfferDecision::DeferredRolloutNoDevice { percent } => format!(
+                "Staged rollout ({percent}% of devices so far); no device id configured, refusing to bypass staging"
+            ),
+            OfferDecision::InvalidRolloutPercent { percent } => {
+                format!("Invalid rollout percent {percent}; refusing to bypass staging")
+            }
         }
     }
 }
 
 /// Decide one offer under policy. Check order is deliberate:
-/// channel first (a wrong-channel manifest is not ours to act on),
+/// channel first (a wrong-channel manifest, or a prerelease
+/// candidate on the stable channel, is not ours to act on),
 /// then signed revocation / security floor (a yanked or
 /// below-floor build is not a deferral preference; both override
 /// pin/skip/hold/rollout), then explicit user choices
-/// (pin/skip/hold), then rollout.
+/// (pin/skip/hold), then rollout (fail-closed on a missing
+/// device id or an invalid percent).
 pub fn evaluate_offer(
     offer: &UpdateOffer,
     manifest_channel: &Channel,
@@ -258,6 +306,11 @@ pub fn evaluate_offer(
     if !policy.channel.accepts(manifest_channel) {
         return OfferDecision::ChannelMismatch {
             manifest_channel: manifest_channel.name().to_string(),
+        };
+    }
+    if !policy.channel.accepts_prerelease() && !offer.available.prerelease.is_empty() {
+        return OfferDecision::PrereleaseOnStable {
+            available: offer.available.clone(),
         };
     }
     if let Some(reason) = &offer.installed_revocation {
@@ -286,8 +339,14 @@ pub fn evaluate_offer(
             return OfferDecision::Held { until_unix: until };
         }
     }
-    let percent = policy.rollout_percent.min(100);
+    let percent = policy.rollout_percent;
+    if percent > 100 {
+        return OfferDecision::InvalidRolloutPercent { percent };
+    }
     if percent < 100 {
+        if policy.device_id.is_empty() {
+            return OfferDecision::DeferredRolloutNoDevice { percent };
+        }
         let bucket = rollout_bucket(&offer.app_id, &policy.device_id);
         if bucket >= percent {
             return OfferDecision::DeferredRollout { bucket, percent };
@@ -389,10 +448,20 @@ impl VersionHistory {
             }
             let version = Version::parse(parts[0])
                 .ok_or_else(|| format!("history line {}: bad version", i + 1))?;
+            // Canonical spelling only, like every other
+            // persisted version field: "v1.2.3" and padded
+            // forms are second spellings of one rollback
+            // target the writer never emits.
+            if version.raw != parts[0] {
+                return Err(format!("history line {}: version is not canonical", i + 1));
+            }
             let installed_at_unix: i64 = parts[1]
                 .parse()
                 .map_err(|_| format!("history line {}: bad timestamp", i + 1))?;
-            if installed_at_unix < 0 || installed_at_unix.to_string() != parts[1] {
+            if installed_at_unix < 0
+                || installed_at_unix > crate::state::MAX_STATE_EPOCH
+                || installed_at_unix.to_string() != parts[1]
+            {
                 return Err(format!("history line {}: bad timestamp", i + 1));
             }
             let known_good = match parts[2] {
@@ -427,6 +496,12 @@ pub struct RollbackPlan {
 pub enum RollbackRefusal {
     /// Manifest signature was not verified against a pinned key.
     ManifestNotVerified,
+    /// A "verified" manifest no signed manifest could carry
+    /// (zero/implausible size, malformed hash, plain-http or
+    /// traversing URL, rollout over 100, duplicate app ids):
+    /// re-validated here so rollback fails closed before any
+    /// download, like the install planner.
+    ManifestInvalid(String),
     /// Rollback is destructive-adjacent; it needs explicit consent.
     NotConfirmed,
     /// Older builds may not read newer data; user must acknowledge
@@ -459,6 +534,9 @@ impl RollbackRefusal {
         match self {
             RollbackRefusal::ManifestNotVerified => {
                 "Manifest signature not verified; refusing rollback".into()
+            }
+            RollbackRefusal::ManifestInvalid(why) => {
+                format!("Manifest is invalid ({why}); refusing rollback")
             }
             RollbackRefusal::NotConfirmed => "Rollback needs explicit confirmation".into(),
             RollbackRefusal::DataRiskNotAcknowledged => {
@@ -506,6 +584,12 @@ pub fn plan_rollback(
     if !manifest_verified {
         return Err(RollbackRefusal::ManifestNotVerified);
     }
+    // Re-validate even a verified manifest: a caller-built
+    // value must not plan a rollback to a zero-size, bad-hash,
+    // or plain-http artifact the download path would refuse.
+    manifest
+        .validate()
+        .map_err(|e| RollbackRefusal::ManifestInvalid(e.to_string()))?;
     let manifest_channel = Channel::parse(&manifest.channel);
     if !policy_channel.accepts(&manifest_channel) {
         return Err(RollbackRefusal::ChannelMismatch {
@@ -536,12 +620,24 @@ pub fn plan_rollback(
     if !data_risk_acknowledged {
         return Err(RollbackRefusal::DataRiskNotAcknowledged);
     }
+    let mut warnings = vec![
+        format!("v{target} may not read data written by v{installed}; back up app data first"),
+        "Security fixes in the newer build will be lost until you update again".into(),
+    ];
+    if !target.prerelease.is_empty() {
+        warnings.push(format!(
+            "v{target} is a prerelease build; rolling back onto it is explicit-consent only"
+        ));
+    }
     Ok(RollbackPlan {
         app_id: app_id.to_string(),
         from: installed.clone(),
         to: target.clone(),
         size_bytes: entry.size_bytes,
-        sha256_hex: entry.sha256_hex.clone(),
+        // Canonical lowercase, as the manifest parser emits:
+        // downstream exact comparisons must not see a second
+        // spelling of the same pinned hash.
+        sha256_hex: entry.sha256_hex.to_ascii_lowercase(),
         url: entry.url.clone(),
         steps: vec![
             format!(
@@ -557,10 +653,7 @@ pub fn plan_rollback(
             format!("Stage v{target}; keep v{installed} until the staged build verifies"),
             "Swap versions; record the rollback in version history".into(),
         ],
-        warnings: vec![
-            format!("v{target} may not read data written by v{installed}; back up app data first"),
-            "Security fixes in the newer build will be lost until you update again".into(),
-        ],
+        warnings,
     })
 }
 
@@ -584,6 +677,24 @@ mod tests {
             security_floor: None,
             installed_revocation: None,
         }
+    }
+
+    #[test]
+    fn chief0025_store_history_decode_canonical_version_and_epoch() {
+        // Every other persisted version field requires the
+        // canonical spelling the writer emits; history accepted
+        // "v1.2.3" and padded forms, a second spelling of one
+        // rollback target. Timestamps past the last expressible
+        // manifest stamp are likewise not writer output.
+        for bad in [
+            "v1.2.3|100|1\n",
+            " 1.2.3|100|1\n",
+            "1.2.3 |100|1\n",
+            "1.2.3|253402300800|1\n",
+        ] {
+            assert!(VersionHistory::decode(bad).is_err(), "{bad:?}");
+        }
+        assert!(VersionHistory::decode("1.2.3|100|1\n").is_ok());
     }
 
     #[test]
@@ -892,6 +1003,142 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RollbackRefusal::TargetNotOlder { .. }));
+    }
+
+    #[test]
+    fn chief2141_stable_channel_never_offers_prerelease() {
+        // A prerelease candidate in a stable manifest is a
+        // publisher/channel inconsistency: a stable device must
+        // not be offered it silently, even as a security or
+        // revoked-installed escape (channel semantics outrank
+        // deferral overrides, like ChannelMismatch). Beta,
+        // nightly, and custom devices opted into prereleases.
+        let o = offer("crabby-notes", "1.0.0", "2.0.0-rc1");
+        let policy = UpdatePolicy::default();
+        let d = evaluate_offer(&o, &Channel::Stable, &policy, 100);
+        assert!(!d.is_offer(), "{d:?}");
+        assert!(d.label().contains("prerelease"), "{}", d.label());
+        let mut urgent = o.clone();
+        urgent.security_floor = Some(v("1.5.0"));
+        urgent.installed_revocation = Some("yanked".into());
+        assert!(!evaluate_offer(&urgent, &Channel::Stable, &policy, 100).is_offer());
+        for channel in [Channel::Beta, Channel::Nightly, Channel::parse("internal")] {
+            let p = UpdatePolicy {
+                channel: channel.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_offer(&o, &channel, &p, 100),
+                OfferDecision::Offer,
+                "{channel:?}"
+            );
+        }
+        // The stable release of the same version is offered.
+        assert_eq!(
+            evaluate_offer(
+                &offer("crabby-notes", "1.0.0", "2.0.0"),
+                &Channel::Stable,
+                &policy,
+                100
+            ),
+            OfferDecision::Offer
+        );
+    }
+
+    #[test]
+    fn chief2141_rollout_fails_closed_without_device_or_valid_percent() {
+        // Partial wave + no device id: bucketing the empty id
+        // would silently include/exclude every such device as
+        // one bucket. Fail closed at the evaluator, not only
+        // in build_update_plan. Security escapes still offer.
+        let o = offer("crabby-notes", "1.0.0", "1.2.0");
+        let policy = UpdatePolicy {
+            rollout_percent: 99,
+            device_id: String::new(),
+            ..Default::default()
+        };
+        let d = evaluate_offer(&o, &Channel::Stable, &policy, 100);
+        assert!(!d.is_offer(), "{d:?}");
+        assert!(d.label().contains("device"), "{}", d.label());
+        let mut urgent = o.clone();
+        urgent.security_floor = Some(v("1.1.0"));
+        assert!(evaluate_offer(&urgent, &Channel::Stable, &policy, 100).is_offer());
+        // A percent over 100 is not a wave; clamping it to 100
+        // would silently bypass staging entirely.
+        let policy = UpdatePolicy {
+            rollout_percent: 200,
+            device_id: "device-42".into(),
+            ..Default::default()
+        };
+        let d = evaluate_offer(&o, &Channel::Stable, &policy, 100);
+        assert!(!d.is_offer(), "{d:?}");
+        assert!(d.label().contains("200"), "{}", d.label());
+    }
+
+    #[test]
+    fn chief2141_rollback_refuses_invalid_manifest_artifact() {
+        // manifest_verified=true must not bless a caller-built
+        // manifest no signed manifest could carry: zero size,
+        // malformed hash, or plain-http artifact URL. The
+        // install planner already re-validates; rollback must
+        // fail closed the same way (hash mismatch / missing
+        // artifact surface, before any download).
+        for mutate in [
+            (|m: &mut Manifest| m.entries[0].size_bytes = 0) as fn(&mut Manifest),
+            |m: &mut Manifest| m.entries[0].sha256_hex = "not-a-hash".into(),
+            |m: &mut Manifest| m.entries[0].url = "http://example.invalid/notes.bin".into(),
+            |m: &mut Manifest| m.rollout_percent = Some(200),
+        ] {
+            let mut m = manifest_with("1.1.0");
+            mutate(&mut m);
+            let err = plan_rollback(
+                "crabby-notes",
+                &v("1.2.0"),
+                &v("1.1.0"),
+                &m,
+                true,
+                &Channel::Stable,
+                true,
+                true,
+            )
+            .unwrap_err();
+            assert!(err.label().contains("invalid"), "{}", err.label());
+        }
+        // Uppercase hash spelling is normalized in the plan so
+        // downstream exact comparisons see canonical form.
+        let mut m = manifest_with("1.1.0");
+        m.entries[0].sha256_hex = "AB".repeat(32);
+        let plan = plan_rollback(
+            "crabby-notes",
+            &v("1.2.0"),
+            &v("1.1.0"),
+            &m,
+            true,
+            &Channel::Stable,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.sha256_hex, "ab".repeat(32));
+        // Rolling back onto a prerelease is explicit-consent
+        // territory, but the plan must name it.
+        let m = manifest_with("1.1.0-rc1");
+        let plan = plan_rollback(
+            "crabby-notes",
+            &v("1.2.0"),
+            &v("1.1.0-rc1"),
+            &m,
+            true,
+            &Channel::Stable,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("prerelease")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

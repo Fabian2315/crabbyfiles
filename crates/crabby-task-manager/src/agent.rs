@@ -1558,9 +1558,10 @@ impl AgentApi {
     /// verb, run after the permission and confirmation gates:
     /// re-sample on a live facade, then refuse PID 0/1 and
     /// self ([`kill_guard`]), a pid absent from the latest
-    /// snapshot, an exact-name mismatch, kernel threads
-    /// (ppid 0) and ancestors of this process. Every refusal
-    /// is audited under `action`; success is audited by the
+    /// snapshot, an exact-name mismatch, protected rows
+    /// (kernel/system and Windows critical processes, see
+    /// [`crate::protected_reason`]) and ancestors of this
+    /// process. Every refusal is audited under `action`; success is audited by the
     /// caller once the backend reports.
     fn guard_target(
         &mut self,
@@ -1610,11 +1611,11 @@ impl AgentApi {
                 format!("pid {pid} does not have the expected name; refresh and retry"),
             ));
         }
-        if row.proc.ppid == 0 {
+        if let Some(reason) = crate::protected_reason(row, self.self_pid) {
             return Err(refuse(
                 self,
-                format!("refused {action} of pid {pid} {expected_name:?}: kernel thread"),
-                format!("refusing to act on pid {pid} (kernel thread)"),
+                format!("refused {action} of pid {pid} {expected_name:?}: {reason}"),
+                format!("refusing to act on pid {pid} ({reason})"),
             ));
         }
         if ancestors_of(&self.rows, self.self_pid).contains(&pid) {
@@ -2168,7 +2169,10 @@ mod tests {
         assert!(report.text.contains("crabbyfiles (pid 4242)"));
         assert!(!report.text.contains("secret-token-xyz"));
         assert!(!report.text.contains("command line:"));
-        assert!(api.audit().is_empty(), "redacted report is an ordinary read");
+        assert!(
+            api.audit().is_empty(),
+            "redacted report is an ordinary read"
+        );
         // Unredacted without the cmdline grant: refused, audited.
         assert!(api.process_report(4242, true, now).is_err());
         assert_eq!(api.audit().len(), 1);
