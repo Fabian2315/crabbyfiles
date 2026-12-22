@@ -215,8 +215,9 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 
 Known limits unchanged: no pidfd (check-then-signal window
 narrowed, not eliminated), Windows/macOS start-time not
-mapped, registry Run keys and Login Items not read
-(LaunchDaemons are listed read-only). A state file swapped between the no-clobber check
+mapped, Login Items not read (LaunchDaemons are listed
+read-only; Windows registry Run/RunOnce + `StartupApproved`
+are read, legacy `RunServices` keys are not). A state file swapped between the no-clobber check
 and the atomic rename can still be replaced (rename is
 atomic; there is no compare-and-swap for files).
 
@@ -250,12 +251,25 @@ DEFLATE) is in the crate — no image dependencies.
   source is tracked separately: if one file is unreadable, only
   that half of the Resource Monitor reports unavailable.
 - **Windows**: Startup reads the user and common Startup
-  folders; only the user's own entries toggle, by moving the
-  file into/out of a `Disabled` subfolder (this tab's
-  convention, never overwriting), common entries are
-  read-only. Registry Run keys and `StartupApproved` are not
-  read, so an app Windows itself suppressed may show enabled
-  here. `.lnk` targets are resolved for display by the
+  folders plus the registry Run/RunOnce keys (HKCU, HKLM and
+  the 32-bit HKLM WOW6432Node view), with the
+  `StartupApproved` state Task Manager writes (`Run`/`Run32`/
+  `StartupFolder`) applied to both — an app Windows
+  suppressed shows Disabled with the disable date when the
+  value carries one, and an unrecognised approval marker is
+  labelled unknown, never upgraded. Only the user's own
+  folder entries toggle, by moving the file into/out of a
+  `Disabled` subfolder (this tab's convention, never
+  overwriting; re-enabling a Windows-suppressed file also
+  rewrites its `StartupApproved` value), common entries are
+  read-only. Of the registry entries only HKCU Run toggles,
+  by writing `StartupApproved\Run` exactly as Task Manager
+  does (the Run value itself is never touched); HKLM and
+  RunOnce entries are read-only with the reason on the row.
+  Non-string registry values are counted and skipped, never
+  guessed; a missing key reads as empty and read errors ride
+  in the scan note. Legacy `RunServices` keys are not shown.
+  `.lnk` targets are resolved for display by the
   MS-SHLLINK parser (`src/startup_binary.rs`): LinkInfo
   local-base or network (UNC + mapped device) target plus
   common suffix, environment-block target verbatim when
@@ -321,7 +335,10 @@ DEFLATE) is in the crate — no image dependencies.
 - `src/startup.rs` — Startup tab backend: XDG `.desktop`
   parsing/shadowing/override writes, macOS LaunchAgent XML-plist
   parsing (depth/element-capped, entities/CDATA) and `Disabled`
-  rewriting, honest unsupported/skipped reporting.
+  rewriting, Windows Startup folders + registry Run/RunOnce
+  (pure bounded `REG_SZ`/`REG_EXPAND_SZ` and `StartupApproved`
+  decoders over raw values from the capped `advapi32` FFI
+  reader/writer), honest unsupported/skipped reporting.
 - `src/startup_binary.rs` — binary startup formats: `bplist00`
   reader/writer (budgeted, duplicate-key refusing, round-trip
   verified) for binary LaunchAgents, and the MS-SHLLINK
@@ -365,7 +382,7 @@ per-app usage, names only) and `history_series` (recorded
 system series, gaps counted) are read-only bus verbs, as is
 `list_startup_apps` (Exec lines still need the cmdline
 grant; each row carries its mechanism `kind`, e.g.
-LaunchAgent vs LaunchDaemon). There is no agent verb to clear history or toggle
+LaunchAgent vs LaunchDaemon vs Windows registry Run). There is no agent verb to clear history or toggle
 recording — that stays a human action in the History tab. Suspend/resume and priority set/step are separate
 default-off grants (`can_suspend`/`can_priority`; `can_kill`
 implies both, never the converse), each confirmation-gated

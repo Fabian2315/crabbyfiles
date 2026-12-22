@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Task Manager: Windows registry Run/RunOnce + StartupApproved (2026-12-22)
+- **The Startup tab now reads the Windows registry Run and
+  RunOnce keys** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented gap where Run-key apps were invisible
+  and an app Windows suppressed could show enabled: HKCU, HKLM
+  and the 32-bit HKLM WOW6432Node view, merged with the Startup
+  folders in one deterministic list, with the `StartupApproved`
+  state Task Manager writes (`Run`/`Run32`/`StartupFolder`)
+  applied to registry and folder entries alike (disable date
+  shown when the value carries one; an unrecognised marker is
+  labelled unknown, never upgraded). Pure bounded decoding
+  (`REG_SZ`/`REG_EXPAND_SZ` UTF-16LE; other types counted and
+  skipped, never guessed) over raw values from a capped
+  `advapi32` FFI reader (RAII key close, missing key = empty,
+  errors in the scan note). Only HKCU Run toggles, by writing
+  `StartupApproved\\Run` exactly as Task Manager does with the
+  Run value untouched; HKLM and RunOnce entries are read-only
+  with the reason on the row. Agent `list_startup_apps` rows
+  carry the new "Windows registry Run" kind. Honest limits:
+  never run on real Windows — compile-checked for
+  `x86_64-pc-windows-gnu` with pure-model tests on Linux;
+  legacy `RunServices` keys and macOS Login Items still not
+  shown.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
