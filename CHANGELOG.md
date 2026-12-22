@@ -232,6 +232,41 @@ version (currently 0.2.0, pre-release; packaging prep on
   revalidate/stale-if-error or fetch() cache modes, no
   schemeful same-site or Lax POST grace, real-Windows network
   proof still owed. AI-assisted (Muse, chief lane 2).
+### Calendar: recurrence/timezone hostile depth (2026-12-21)
+- `RECURRENCE-ID;RANGE=THISANDFUTURE` is implemented end to end
+  (previously imported as a single-occurrence override with a
+  warning, so later occurrences kept the old series fields): the
+  tail component replaces the named occurrence and every later
+  one, may carry its own RRULE, round-trips through ICS export
+  and the local store, and a cancelled tail cancels the rest of
+  the series. `THISANDPRIOR`/unknown RANGE values still warn and
+  import as single overrides. Store-level occurrence expansion
+  now suppresses master occurrences replaced by any override
+  component (single, cancelled, or future tail) even when no
+  synthetic EXDATE exists — separate CalDAV resources / iTIP
+  components no longer double-show — and suppressed occurrences
+  do not fire reminders. Detach/cancel/split refuse (fail
+  closed) on occurrences a future tail already covers.
+- Timezone fixes: `GMT`/`Etc/GMT` no longer alias
+  Europe/London (GMT never observes DST; summer times were an
+  hour off); the whole `Etc/GMT±n` family resolves as fixed
+  offsets with IANA's inverted sign, range-bounded. Windows
+  TZIDs (`Eastern Standard Time`, `GMT Standard Time`, ...)
+  resolve through the embedded DST table on ICS import and in
+  Microsoft Graph parsing instead of staying unresolved/floating.
+- Reference-checked hostile corpus (python-dateutil/zoneinfo):
+  Feb 29 / Jan 31 / BYYEARDAY ±366 / 5th-and-53rd weekday rules
+  skip never clamp, BYSETPOS past a short period, COUNT with
+  EXDATE/RDATE interplay, UNTIL inclusive to the second,
+  all-day UNTIL/EXDATE boundaries, and DST gap/overlap in
+  Lord Howe (30-minute), Chatham (+12:45), Sydney, Auckland,
+  and St John's. Invalid dates (Feb 30) are rejected, not
+  clamped. The corpus also caught and fixed: Chatham's
+  transition clock (02:45/03:45, not mainland 02:00/03:00) and
+  YEARLY `BYDAY`/`BYMONTHDAY` without `BYMONTH` expanding only
+  over DTSTART's month instead of the whole year (ordinal
+  `BYDAY=53MO` produced nothing after DTSTART). AI-assisted
+  (Muse, chief lane 3).
 
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite

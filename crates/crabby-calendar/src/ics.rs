@@ -1554,17 +1554,27 @@ pub fn parse_ics(
         ));
     }
     // Duplicate override components for one occurrence (same
-    // UID + RECURRENCE-ID, hence same internal id) would collide
-    // in the store and double-show before it: keep the highest
-    // SEQUENCE revision and say so.
+    // UID + RECURRENCE-ID — a single override and a
+    // RANGE=THISANDFUTURE tail naming the same occurrence are
+    // duplicates too, despite their distinct internal ids)
+    // would double-show: keep the highest SEQUENCE revision
+    // and say so.
     {
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashMap<(String, i64), usize> =
+            std::collections::HashMap::new();
         let mut keep = vec![true; events.len()];
         for (idx, event) in events.iter().enumerate() {
             if !event.is_override() {
                 continue;
             }
-            match seen.get(&event.id) {
+            let key = (
+                event.uid().to_string(),
+                event
+                    .recurrence_id
+                    .map(|rid| rid.epoch_seconds_as_utc())
+                    .unwrap_or(0),
+            );
+            match seen.get(&key) {
                 Some(&prev) => {
                     let (drop, kept) = if revision_supersedes(event, &events[prev]) {
                         (prev, idx)
@@ -1572,14 +1582,14 @@ pub fn parse_ics(
                         (idx, prev)
                     };
                     keep[drop] = false;
-                    seen.insert(event.id.clone(), kept);
+                    seen.insert(key, kept);
                     warnings.push(format!(
                         "duplicate override {:?} for one occurrence; kept the newest SEQUENCE/DTSTAMP revision",
                         event.title
                     ));
                 }
                 None => {
-                    seen.insert(event.id.clone(), idx);
+                    seen.insert(key, idx);
                 }
             }
         }
@@ -1593,7 +1603,7 @@ pub fn parse_ics(
     // Link RECURRENCE-ID overrides to their master: exclude the
     // overridden occurrence on the series so it is not shown
     // both as the series occurrence and as the override.
-    let overrides: Vec<(String, DateTime, TimeZone, String)> = events
+    let overrides: Vec<(String, DateTime, TimeZone, String, bool)> = events
         .iter()
         .filter_map(|e| {
             e.recurrence_id.map(|rid| {
@@ -1602,11 +1612,12 @@ pub fn parse_ics(
                     rid,
                     e.recurrence_id_timezone.clone(),
                     e.title.clone(),
+                    e.recurrence_id_range_future,
                 )
             })
         })
         .collect();
-    for (uid, rid, rid_zone, title) in overrides {
+    for (uid, rid, rid_zone, title, range_future) in overrides {
         match events
             .iter_mut()
             .find(|e| e.uid() == uid && e.recurrence_id.is_none())
@@ -1614,7 +1625,12 @@ pub fn parse_ics(
             Some(master) => {
                 match absolute_trigger_wall(rid, &rid_zone, &master.timezone) {
                     Some(wall) => {
-                        if !master.exdates.contains(&wall) {
+                        // A THISANDFUTURE tail suppresses the
+                        // master from `wall` onward at store
+                        // level; a synthetic single EXDATE would
+                        // misstate it (and would survive as a
+                        // lone exclusion if the tail is removed).
+                        if !range_future && !master.exdates.contains(&wall) {
                             master.exdates.push(wall);
                             master.exdates.sort();
                         }
@@ -1779,8 +1795,17 @@ fn build_event(
     event.timezone = start.zone;
     event.uid = event.id.clone();
     if let Some(p) = get("RECURRENCE-ID") {
+        // RFC 5545 section 3.2.13: RANGE=THISANDFUTURE replaces
+        // the named occurrence and every later one (and the
+        // component may carry its own RRULE for the tail).
+        // THISANDPRIOR was dropped before RFC 5545 and any other
+        // value is undefined; those import as a plain
+        // single-occurrence override with a warning, never
+        // silently as a future tail.
         if let Some(range) = p.param("RANGE") {
-            if !range.eq_ignore_ascii_case("THISANDPRIOR") {
+            if range.eq_ignore_ascii_case("THISANDFUTURE") {
+                event.recurrence_id_range_future = true;
+            } else {
                 warnings.push(format!(
                     "line {}: RECURRENCE-ID;RANGE={range} is not supported; imported as a single-occurrence override, later occurrences keep the series fields",
                     p.line
@@ -1791,7 +1816,17 @@ fn build_event(
         event.recurrence_id = Some(decoded.wall);
         event.recurrence_id_timezone = decoded.zone;
         // Distinct internal id; uid stays the shared series UID.
-        event.id = format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc());
+        // A future tail gets its own suffix so it cannot collide
+        // with a single override naming the same occurrence.
+        event.id = if event.recurrence_id_range_future {
+            format!(
+                "{}#{}#future",
+                event.uid,
+                decoded.wall.epoch_seconds_as_utc()
+            )
+        } else {
+            format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc())
+        };
     }
     if let Some(p) = get("ORGANIZER") {
         let value = strip_mailto(&p.value);
@@ -2705,10 +2740,16 @@ fn write_ics_method(
             format!("DTSTAMP:{}", format_ics_datetime(dtstamp_utc, true)),
         );
         if let Some(rid) = event.recurrence_id {
-            // RECURRENCE-ID in its own preserved zone form.
+            // RECURRENCE-ID in its own preserved zone form,
+            // with RANGE=THISANDFUTURE for a future tail.
             let mut probe = event.clone();
             probe.timezone = event.recurrence_id_timezone.clone();
-            push_prop(&mut out, time_prop("RECURRENCE-ID", rid, &probe));
+            let name = if event.recurrence_id_range_future {
+                "RECURRENCE-ID;RANGE=THISANDFUTURE"
+            } else {
+                "RECURRENCE-ID"
+            };
+            push_prop(&mut out, time_prop(name, rid, &probe));
         }
         push_prop(&mut out, time_prop("DTSTART", event.start, event));
         push_prop(&mut out, time_prop("DTEND", event.end, event));
@@ -4241,7 +4282,7 @@ TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     }
 
     #[test]
-    fn duplicate_override_keeps_highest_sequence_and_range_warns() {
+    fn duplicate_override_keeps_highest_sequence() {
         let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
 BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261214T093000Z\r\nDTEND:20261214T100000Z\r\n\
 SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nCATEGORIES:Work\\, Ops,Team\r\nEND:VEVENT\r\n\
@@ -4255,12 +4296,11 @@ END:VCALENDAR\r\n";
         let over = imp.events.iter().find(|e| e.is_override()).unwrap();
         assert_eq!(over.title, "New revision");
         assert!(
-            imp.warnings
-                .iter()
-                .any(|w| w.contains("RANGE=THISANDFUTURE")),
-            "{:?}",
+            !imp.warnings.iter().any(|w| w.contains("RANGE=")),
+            "THISANDFUTURE is supported now: {:?}",
             imp.warnings
         );
+        assert!(!over.recurrence_id_range_future);
         assert!(
             imp.warnings
                 .iter()
@@ -5425,5 +5465,526 @@ mod proof109_tests {
         );
         assert!(out.contains("UNTIL=20261225"), "{out}");
         assert!(!out.contains("UNTIL=20261225T"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod range_future_ics_tests {
+    use super::*;
+    use crate::model::CalendarStore;
+
+    fn store_titles(imp: &IcsImport) -> Vec<String> {
+        let mut store = CalendarStore::new();
+        store.calendars.push(imp.calendar.clone());
+        store.events = imp.events.clone();
+        store
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 1).unwrap()),
+                DateTime::midnight(Date::new(2027, 2, 1).unwrap()),
+            )
+            .iter()
+            .map(|o| format!("{} {}", o.start.iso(), o.title))
+            .collect()
+    }
+
+    const FUTURE_DOC: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261207T090000Z\r\nDTEND:20261207T100000Z\r\n\
+SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261221T090000Z\r\n\
+DTSTART:20261221T110000Z\r\nDTEND:20261221T120000Z\r\nSUMMARY:Standup (new time)\r\n\
+RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn thisandfuture_tail_replaces_master_tail_and_round_trips() {
+        let imp = parse_ics(FUTURE_DOC, "work", "Work", "#1E3A5F").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let tail = imp.events.iter().find(|e| e.is_override()).unwrap();
+        assert!(tail.recurrence_id_range_future);
+        assert!(tail.recurrence.is_some(), "tail keeps its own RRULE");
+        let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
+        assert!(
+            master.exdates.is_empty(),
+            "no synthetic single EXDATE for a future tail"
+        );
+        assert_eq!(
+            store_titles(&imp),
+            vec![
+                "2026-12-07 09:00 Standup",
+                "2026-12-14 09:00 Standup",
+                "2026-12-21 11:00 Standup (new time)",
+                "2026-12-28 11:00 Standup (new time)",
+            ]
+        );
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(
+            out.contains("RECURRENCE-ID;RANGE=THISANDFUTURE:20261221T090000Z"),
+            "{out}"
+        );
+        let back = parse_ics(&out, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(store_titles(&back), store_titles(&imp));
+    }
+
+    #[test]
+    fn thisandprior_and_unknown_range_warn_as_single_override() {
+        for range in ["THISANDPRIOR", "SOMEDAY"] {
+            let doc = FUTURE_DOC.replace("THISANDFUTURE", range);
+            let imp = parse_ics(&doc, "work", "Work", "#1E3A5F").unwrap();
+            assert!(
+                imp.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("RANGE={range}"))),
+                "{range}: {:?}",
+                imp.warnings
+            );
+            let over = imp.events.iter().find(|e| e.is_override()).unwrap();
+            assert!(!over.recurrence_id_range_future, "{range}");
+        }
+    }
+
+    #[test]
+    fn all_day_thisandfuture() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:a1\r\nDTSTART;VALUE=DATE:20261207\r\nDTEND;VALUE=DATE:20261208\r\n\
+SUMMARY:Market day\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:a1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20261221\r\n\
+DTSTART;VALUE=DATE:20261222\r\nDTEND;VALUE=DATE:20261223\r\nSUMMARY:Market day (Tue)\r\n\
+RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(
+            store_titles(&imp),
+            vec![
+                "2026-12-07 00:00 Market day",
+                "2026-12-14 00:00 Market day",
+                "2026-12-22 00:00 Market day (Tue)",
+                "2026-12-29 00:00 Market day (Tue)",
+            ]
+        );
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("RANGE=THISANDFUTURE"), "{out}");
+        assert!(out.contains("VALUE=DATE:20261221"), "{out}");
+    }
+
+    #[test]
+    fn invalid_dates_are_rejected_not_clamped() {
+        // Feb 30 does not exist in any year; Feb 29 not in 2026.
+        for dtstart in ["20260230T090000", "20260229T090000", "20260431T090000"] {
+            let doc = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:{dtstart}\r\n\
+                 DTEND:20260501T100000\r\nSUMMARY:X\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            assert!(
+                parse_ics(&doc, "work", "Work", "#1E3A5F").is_err(),
+                "{dtstart} must not clamp to a real date"
+            );
+        }
+        let ok = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20240229T090000\r\n\
+                  DTEND:20240229T100000\r\nSUMMARY:X\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(parse_ics(ok, "work", "Work", "#1E3A5F").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod hostile_reference_tests {
+    //! Reference-checked hostile recurrence/timezone cases.
+    //! Expected values generated with python-dateutil 2.8.2
+    //! (`rruleset`/`rrulestr`, `between(..., inc=True)`) and
+    //! `zoneinfo` fold=0 (the RFC 5545 gap/overlap defaults:
+    //! gap read under the pre-transition offset, overlap takes
+    //! the earlier instant), 2026-12-21. DTSTART always matches
+    //! its rule in these cases; a DTSTART that does not match
+    //! is undefined by RFC 5545 section 3.3.10 and Crabby
+    //! counts it as the first instance (dateutil drops it).
+    use super::*;
+
+    fn expand(dtstart: &str, rrule: &str, extra: &str, to_year: i32) -> (Vec<String>, Vec<String>) {
+        let doc = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:h\n{dtstart}\nDURATION:PT1H\nSUMMARY:X\n\
+             RRULE:{rrule}\n{extra}END:VEVENT\nEND:VCALENDAR\n"
+        );
+        let imp = parse_ics(&doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let event = &imp.events[0];
+        let occ = event.occurrences_between(
+            DateTime::midnight(Date::new(2023, 1, 1).unwrap()),
+            DateTime::midnight(Date::new(to_year, 1, 1).unwrap()),
+        );
+        (
+            occ.iter().map(|o| o.start.iso()).collect(),
+            occ.iter()
+                .filter_map(|o| event.occurrence_start_utc(o))
+                .map(|u| u.iso())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn leap_and_invalid_day_rules_skip_never_clamp() {
+        // Feb 29 yearly: only leap years occur (never Feb 28/Mar 1).
+        assert_eq!(
+            expand(
+                "DTSTART:20240229T090000",
+                "FREQ=YEARLY;COUNT=3;BYMONTH=2;BYMONTHDAY=29",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-02-29 09:00", "2028-02-29 09:00", "2032-02-29 09:00"]
+        );
+        // Monthly on the 31st skips short months.
+        assert_eq!(
+            expand("DTSTART:20260131T090000", "FREQ=MONTHLY;COUNT=6", "", 2028).0,
+            vec![
+                "2026-01-31 09:00",
+                "2026-03-31 09:00",
+                "2026-05-31 09:00",
+                "2026-07-31 09:00",
+                "2026-08-31 09:00",
+                "2026-10-31 09:00",
+            ]
+        );
+        // BYYEARDAY=366 / -366 exist only in leap years.
+        assert_eq!(
+            expand(
+                "DTSTART:20241231T090000",
+                "FREQ=YEARLY;COUNT=3;BYYEARDAY=366",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-12-31 09:00", "2028-12-31 09:00", "2032-12-31 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20240101T090000",
+                "FREQ=YEARLY;COUNT=3;BYYEARDAY=-366",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-01-01 09:00", "2028-01-01 09:00", "2032-01-01 09:00"]
+        );
+        // 5th Monday exists only in some months; 53rd Monday of
+        // the year only in some years.
+        assert_eq!(
+            expand(
+                "DTSTART:20260330T090000",
+                "FREQ=MONTHLY;COUNT=4;BYDAY=5MO",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-03-30 09:00",
+                "2026-06-29 09:00",
+                "2026-08-31 09:00",
+                "2026-11-30 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20241230T090000",
+                "FREQ=YEARLY;COUNT=3;BYDAY=53MO",
+                "",
+                2040
+            )
+            .0,
+            vec!["2024-12-30 09:00", "2029-12-31 09:00", "2035-12-31 09:00"]
+        );
+    }
+
+    #[test]
+    fn yearly_byday_bymonthday_expand_over_whole_year() {
+        // Without BYMONTH, YEARLY BYDAY/BYMONTHDAY expand over
+        // the year (RFC 5545 table), and ordinal BYDAY is the
+        // nth weekday of the year — not of DTSTART's month.
+        assert_eq!(
+            expand(
+                "DTSTART:20260105T090000",
+                "FREQ=YEARLY;COUNT=6;BYDAY=MO",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-01-05 09:00",
+                "2026-01-12 09:00",
+                "2026-01-19 09:00",
+                "2026-01-26 09:00",
+                "2026-02-02 09:00",
+                "2026-02-09 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260115T090000",
+                "FREQ=YEARLY;COUNT=6;BYMONTHDAY=15",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-01-15 09:00",
+                "2026-02-15 09:00",
+                "2026-03-15 09:00",
+                "2026-04-15 09:00",
+                "2026-05-15 09:00",
+                "2026-06-15 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260518T090000",
+                "FREQ=YEARLY;COUNT=3;BYDAY=20MO",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-05-18 09:00", "2027-05-17 09:00", "2028-05-15 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20261227T090000",
+                "FREQ=YEARLY;COUNT=2;BYDAY=-1SU",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-12-27 09:00", "2027-12-26 09:00"]
+        );
+        // BYDAY + BYMONTHDAY intersect over the year
+        // (Friday the 13ths).
+        assert_eq!(
+            expand(
+                "DTSTART:20260213T090000",
+                "FREQ=YEARLY;COUNT=4;BYDAY=FR;BYMONTHDAY=13",
+                "",
+                2030
+            )
+            .0,
+            vec![
+                "2026-02-13 09:00",
+                "2026-03-13 09:00",
+                "2026-11-13 09:00",
+                "2027-08-13 09:00",
+            ]
+        );
+        // With BYMONTH, ordinal BYDAY is nth-of-month again.
+        assert_eq!(
+            expand(
+                "DTSTART:20260609T090000",
+                "FREQ=YEARLY;COUNT=2;BYMONTH=6;BYDAY=2TU",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-06-09 09:00", "2027-06-08 09:00"]
+        );
+    }
+
+    #[test]
+    fn bysetpos_past_short_periods_selects_nothing_there() {
+        // 23rd weekday: only months with 23 weekdays contribute.
+        assert_eq!(
+            expand(
+                "DTSTART:20260731T090000",
+                "FREQ=MONTHLY;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=23",
+                "",
+                2028
+            )
+            .0,
+            vec!["2026-07-31 09:00", "2026-12-31 09:00", "2027-03-31 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260701T090000",
+                "FREQ=MONTHLY;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-23",
+                "",
+                2028
+            )
+            .0,
+            vec!["2026-07-01 09:00", "2026-12-01 09:00", "2027-03-01 09:00"]
+        );
+    }
+
+    #[test]
+    fn count_exdate_rdate_interplay() {
+        // COUNT counts generated instances (EXDATE does not
+        // extend the series); RDATE adds without consuming
+        // COUNT; an RDATE duplicating a generated start shows
+        // once.
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;COUNT=3",
+                "EXDATE:20260102T090000\nRDATE:20260110T090000\nRDATE:20260103T090000\n",
+                2027
+            )
+            .0,
+            vec!["2026-01-01 09:00", "2026-01-03 09:00", "2026-01-10 09:00"]
+        );
+        // UNTIL is inclusive to the second.
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;UNTIL=20260103T090000",
+                "",
+                2027
+            )
+            .0
+            .len(),
+            3
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;UNTIL=20260103T085959",
+                "",
+                2027
+            )
+            .0
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn dst_gap_overlap_half_and_quarter_hour_zones() {
+        // Lord Howe: 30-minute DST. Gap 02:00-02:30 on Oct 4,
+        // overlap 01:00-01:30 on Apr 5 (2026).
+        let (wall, utc) = expand(
+            "DTSTART;TZID=Australia/Lord_Howe:20261003T021500",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            wall,
+            vec!["2026-10-03 02:15", "2026-10-04 02:15", "2026-10-05 02:15"]
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-10-02 15:45", "2026-10-03 15:45", "2026-10-04 15:15"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Australia/Lord_Howe:20260404T011500",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-04-03 14:15", "2026-04-04 14:15", "2026-04-05 14:45"]
+        );
+        // Chatham: +12:45/+13:45. Gap Sep 27 02:45-03:45,
+        // overlap Apr 5 02:45-03:45.
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Chatham:20260926T030000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-09-25 14:15", "2026-09-26 14:15", "2026-09-27 13:15"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Chatham:20260404T030000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-04-03 13:15", "2026-04-04 13:15", "2026-04-05 14:15"]
+        );
+        // Southern-hemisphere spring-forward (Sydney, Auckland)
+        // and a half-hour standard offset (St John's).
+        let (_, utc) = expand(
+            "DTSTART;TZID=Australia/Sydney:20261003T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-10-02 16:30", "2026-10-03 16:30", "2026-10-04 15:30"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Auckland:20260926T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-09-25 14:30", "2026-09-26 14:30", "2026-09-27 13:30"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=America/St_Johns:20260307T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-03-07 06:00", "2026-03-08 06:00", "2026-03-09 05:00"]
+        );
+    }
+
+    #[test]
+    fn all_day_until_and_exdate_boundaries() {
+        // All-day series: UNTIL as a DATE includes that whole
+        // day; EXDATE as a DATE removes that day; the end is
+        // exclusive midnight, so occurrences never bleed into
+        // the next day.
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ad\r\n\
+                   DTSTART;VALUE=DATE:20261221\r\nDTEND;VALUE=DATE:20261222\r\n\
+                   SUMMARY:Holiday\r\nRRULE:FREQ=DAILY;UNTIL=20261225\r\n\
+                   EXDATE;VALUE=DATE:20261223\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let occ = imp.events[0].occurrences_between(
+            DateTime::midnight(Date::new(2026, 12, 1).unwrap()),
+            DateTime::midnight(Date::new(2027, 1, 15).unwrap()),
+        );
+        let starts: Vec<String> = occ.iter().map(|o| o.start.iso()).collect();
+        assert_eq!(
+            starts,
+            vec![
+                "2026-12-21 00:00",
+                "2026-12-22 00:00",
+                "2026-12-24 00:00",
+                "2026-12-25 00:00",
+            ]
+        );
+        assert!(occ
+            .iter()
+            .all(|o| o.all_day && o.end == o.start.add_days(1)));
+        // A range ending exactly at an occurrence start
+        // excludes it; a range starting exactly at its end
+        // excludes it too (half-open overlap).
+        let e = &imp.events[0];
+        assert!(e
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 20).unwrap()),
+                DateTime::midnight(Date::new(2026, 12, 21).unwrap()),
+            )
+            .is_empty());
+        assert!(e
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 22).unwrap()),
+                DateTime::midnight(Date::new(2026, 12, 23).unwrap()),
+            )
+            .iter()
+            .all(|o| o.start.date.day == 22));
     }
 }
