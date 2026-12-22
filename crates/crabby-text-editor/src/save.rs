@@ -78,8 +78,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "document".into());
     // Keep the temp name well under NAME_MAX even when the
-    // document name itself is near the limit.
-    let name: String = name.chars().take(64).collect();
+    // document name itself is near the limit. Truncate by
+    // bytes, not chars: 64 four-byte chars is 256 bytes, so
+    // the temp name itself exceeded NAME_MAX and a valid long
+    // multibyte filename could never save.
+    let mut cut = name.len().min(64);
+    while cut > 0 && !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let name = &name[..cut];
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_err = None;
     for _ in 0..16 {
@@ -264,6 +271,22 @@ mod tests {
         let long = d.join("n".repeat(240));
         write_atomic(&long, b"data").unwrap();
         assert_eq!(std::fs::read(&long).unwrap(), b"data");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn proof10_long_multibyte_name_saves() {
+        // The temp name truncated the document name to 64
+        // *chars*: 64 four-byte chars is 256 bytes, so the temp
+        // name itself exceeded NAME_MAX and a valid long
+        // multibyte filename could never save.
+        let d = dir("proof10");
+        let name = "\u{1f600}".repeat(60); // 240 bytes, valid
+        let f = d.join(&name);
+        write_atomic(&f, b"data").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"data");
+        write_atomic(&f, b"data2").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"data2");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
