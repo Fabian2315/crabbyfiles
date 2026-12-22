@@ -2878,6 +2878,8 @@ impl AgentApi {
             ),
             mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
             mk("catalog_search_all", "Search one pattern across every job's snapshot manifests: distinct (job, path, kind) matches with newest snapshot, deleted-since marking, exact totals and bounded hits; malformed or spliced manifests refuse, nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("partial_snapshots", "Interrupted-backup / bundle-import partial snapshots for a job, with checkpoint/resumable state; bounded rows, exact total; read-only, nothing discarded", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_check", "Whole-catalog consistency for a job: chain issues/warnings, partials, unparseable snapshot dirs and non-directory entries named; bounded rows, exact totals; read-only, nothing repaired or deleted", self.permissions.can_read, false, read_reason.clone()),
             mk("envelope_inspect", "Header report for a .crabenc encrypted export (v2 envelope or v1: format, payload kind, plaintext size/digest, recovery-slot presence, authenticated metadata); no credential is accepted and nothing is decrypted", self.permissions.can_read, false, read_reason.clone()),
             mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
@@ -3180,6 +3182,17 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 if !self.permissions.can_prune {
                     "permission denied: shared-store GC needs can_prune".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            mk(
+                "discard_partials",
+                "Explicitly discard interrupted partial snapshots (deletes partial directories under the job lock; needs can_prune; symlinks/malformed names refuse by name, chunks stay in the store)",
+                self.permissions.can_control && self.permissions.can_prune,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_prune {
+                    "permission denied: discarding partials needs can_prune".into()
                 } else {
                     control_reason.clone()
                 },
@@ -4253,6 +4266,100 @@ impl AgentApi {
         );
         Ok(lines)
     }
+    /// Interrupted partial snapshots for a job (Leap-48
+    /// surfaces). Read-only; discarding is the separate
+    /// prune-gated verb below.
+    pub fn partial_snapshots(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("partial_snapshots", now)?;
+        let job = self.job(job_id)?.clone();
+        let lines = crate::partial_report_lines(&job);
+        self.log(
+            now,
+            "partial_snapshots",
+            format!("listed partial snapshots for job {job_id}"),
+            true,
+            "read-only; nothing discarded",
+        );
+        Ok(lines)
+    }
+
+    /// Whole-catalog consistency report for a job.
+    /// Read-only; repairs and deletes nothing.
+    pub fn catalog_check(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_check", now)?;
+        let job = self.job(job_id)?.clone();
+        let report = crate::catalog_consistency(&job);
+        let lines = crate::catalog_report_lines(&job);
+        self.log(
+            now,
+            "catalog_check",
+            format!("catalog check for job {job_id}: {}", report.summary()),
+            true,
+            "read-only; nothing repaired or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Explicitly discard interrupted partial snapshots.
+    /// Deletes directories: needs `can_prune` + control +
+    /// confirmation, runs under the job lock, and refuses
+    /// symlinks/malformed names by name. Ingested chunks
+    /// stay in the store for the resumed run.
+    pub fn discard_partials(
+        &mut self,
+        job_id: &str,
+        min_age_secs: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("discard_partials", confirmed, now)?;
+        if !self.permissions.can_prune {
+            self.log(
+                now,
+                "discard_partials",
+                "refused: can_prune not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: discarding partials needs can_prune".into());
+        }
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match crate::discard_partial_snapshots(&job, now.max(0) as u64, min_age_secs) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {}", report.summary()),
+                    report.refused.is_empty(),
+                    "discarded partials cannot be resumed; chunks stay in the store",
+                );
+                Ok(crate::discard_report_lines(&report))
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "some partials may already have been discarded",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn catalog_search_record(
         &mut self,
         job_id: &str,
@@ -5458,5 +5565,69 @@ mod tests {
         assert!(blind.restore_point_verify_plan(&id, None, 1).is_err());
         assert!(blind.restore_point_prune_guard(&id, &[], 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn partial_and_catalog_verbs_are_gated() {
+        let (root, job) = setup("partial-catalog");
+        let id = job.id.clone();
+        let snapshots = job.snapshots_dir();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots.join(".partial-20231114-221320")).unwrap();
+        let lines = api.partial_snapshots(&id, 1_700_000_100).unwrap();
+        assert!(lines[0].contains("1 partial snapshot(s)"), "{lines:?}");
+        let lines = api.catalog_check(&id, 1_700_000_101).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("partial .partial-20231114-221320")),
+            "{lines:?}"
+        );
+        // Discard needs can_prune on top of control+confirm.
+        assert!(api.discard_partials(&id, 0, true, 1_700_000_102).is_err());
+        assert!(snapshots.join(".partial-20231114-221320").exists());
+        // Catalog advertises the three verbs with honest gates.
+        let actions = api.actions();
+        for name in ["partial_snapshots", "catalog_check", "discard_partials"] {
+            assert!(actions.iter().any(|a| a.name == name), "{name} missing");
+        }
+        let discard = actions
+            .iter()
+            .find(|a| a.name == "discard_partials")
+            .unwrap();
+        assert!(
+            !discard.allowed,
+            "no can_prune, discard must not be allowed"
+        );
+        // With can_prune the discard runs and is audited.
+        let (root2, job2) = setup("partial-catalog-prune");
+        let id2 = job2.id.clone();
+        let snapshots2 = job2.snapshots_dir();
+        let mut api2 = AgentApi::new(
+            vec![job2],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_prune: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api2.run_backup(&id2, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots2.join(".partial-20231114-221320")).unwrap();
+        let lines = api2.discard_partials(&id2, 0, true, 1_700_000_200).unwrap();
+        assert!(
+            lines[0].contains("1 partial snapshot(s) discarded"),
+            "{lines:?}"
+        );
+        assert!(!snapshots2.join(".partial-20231114-221320").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

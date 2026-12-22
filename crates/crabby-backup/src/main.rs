@@ -12406,6 +12406,62 @@ fn main() {
         return;
     }
 
+    if args.partials.is_some() || args.catalog_check.is_some() || args.discard_partials.is_some() {
+        // Leap-48 surfaces: partial listing, whole-catalog
+        // consistency, explicit lock-held discard. The job
+        // directory is validated as a real directory with a
+        // real snapshots/ tree before anything is read or
+        // removed; symlinks are refused, never followed.
+        let dir = args
+            .partials
+            .as_deref()
+            .or(args.catalog_check.as_deref())
+            .or(args.discard_partials.as_deref())
+            .expect("one partial/catalog mode is set");
+        let job = match job_shell_from_dir(std::path::Path::new(dir)) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if args.partials.is_some() {
+            let partials = list_partial_snapshots(&job);
+            for line in partial_report_lines(&job) {
+                println!("{line}");
+            }
+            if !partials.is_empty() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        if args.catalog_check.is_some() {
+            let report = catalog_consistency(&job);
+            for line in catalog_report_lines(&job) {
+                println!("{line}");
+            }
+            if !report.is_sound() || report.has_partials() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        match discard_partial_snapshots(&job, now_unix(), args.min_age_secs.unwrap_or(0)) {
+            Ok(report) => {
+                for line in discard_report_lines(&report) {
+                    println!("{line}");
+                }
+                if !report.refused.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(dir) = &args.catalog_search {
         let dir = std::path::Path::new(dir);
         let mut book = match load_catalog_search(dir) {

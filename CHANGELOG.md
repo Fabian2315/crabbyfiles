@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup: partial-snapshot + catalog-consistency surfaces (2026-12-22)
+- **Interrupted backups are now visible and discardable from
+  real surfaces** (AI-assisted, Roshan-directed; chief lane
+  4), closing the Leap-48 wiring gap: CLI `--partials
+  <job-dir>` (checkpoint/resumable state named),
+  `--catalog-check <job-dir>` (chain issues/warnings,
+  partials, unparseable dirs, non-directory entries all
+  named), and `--discard-partials <job-dir> [--min-age-secs
+  <n>]` (lock-held, symlinks/malformed names refuse by name,
+  chunks stay in the store), plus agent facade
+  `partial_snapshots` / `catalog_check` reads and
+  prune-gated `discard_partials`. Job directories are
+  validated (real dir, real `snapshots/`, plain id) before
+  anything is read or removed; report rows are bounded and
+  sanitized with exact totals; exit codes name partials /
+  unsound catalog / refused discards. Honest limits: GUI
+  dialog and bus registration still owed; no real
+  Windows/macOS proof.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

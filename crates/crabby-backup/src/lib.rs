@@ -189,12 +189,12 @@ pub use encryption::{
 };
 pub mod envelope;
 pub use envelope::{
-    add_or_replace_recovery_slot, generate_recovery_key, inspect_envelope, is_envelope_file,
-    open_envelope_file, open_snapshot_envelope, recovery_key_fingerprint, remove_recovery_slot,
-    combine_recovery_shares, inspect_recovery_share, reseal_envelope, rotate_envelope_password,
-    seal_file_envelope, seal_snapshot_envelope, split_recovery_key,
-    verify_envelope_credential, Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind,
-    SealReport, SnapshotOpenReport, SnapshotSealReport, ENVELOPE_MAGIC,
+    add_or_replace_recovery_slot, combine_recovery_shares, generate_recovery_key, inspect_envelope,
+    inspect_recovery_share, is_envelope_file, open_envelope_file, open_snapshot_envelope,
+    recovery_key_fingerprint, remove_recovery_slot, reseal_envelope, rotate_envelope_password,
+    seal_file_envelope, seal_snapshot_envelope, split_recovery_key, verify_envelope_credential,
+    Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind, SealReport, SnapshotOpenReport,
+    SnapshotSealReport, ENVELOPE_MAGIC,
 };
 pub mod shamir;
 pub use shamir::{combine_shares, split_secret, Share, ShareInfo};
@@ -268,8 +268,9 @@ pub use retention::{
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
 pub use retention_integrity::{
-    catalog_consistency, discard_partial_snapshots, list_partial_snapshots, CatalogReport,
-    DiscardPartialReport, PartialKind, PartialSnapshot,
+    catalog_consistency, catalog_report_lines, discard_partial_snapshots, discard_report_lines,
+    job_shell_from_dir, list_partial_snapshots, partial_report_lines, CatalogReport,
+    DiscardPartialReport, PartialKind, PartialSnapshot, MAX_CATALOG_REPORT_ROWS,
 };
 pub mod service;
 pub mod signing;
@@ -6644,6 +6645,20 @@ pub struct Args {
     /// deleted-since marking. Read-only; nothing restored.
     pub catalog_search_all: Option<String>,
     pub catalog_limit: Option<u64>,
+    /// `--partials <job-dir>`: list interrupted-backup /
+    /// bundle-import partial snapshots (Leap-48 surfaces).
+    /// Read-only.
+    pub partials: Option<String>,
+    /// `--catalog-check <job-dir>`: whole-catalog
+    /// consistency report (chain, partials, unparseable,
+    /// non-directories). Read-only; exits nonzero when the
+    /// catalog is unsound or partials are present.
+    pub catalog_check: Option<String>,
+    /// `--discard-partials <job-dir> [--min-age-secs <n>]`:
+    /// explicitly discard partial snapshots under the job
+    /// lock; symlinks/malformed names refuse by name.
+    pub discard_partials: Option<String>,
+    pub min_age_secs: Option<u64>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -7428,6 +7443,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--catalog-add"
             | "--catalog-search-all"
             | "--catalog-limit"
+            | "--partials"
+            | "--catalog-check"
+            | "--discard-partials"
+            | "--min-age-secs"
             | "--envelope-seal"
             | "--envelope-seal-snapshot"
             | "--envelope-open"
@@ -7521,6 +7540,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
                     "--catalog-search-all" => a.catalog_search_all = Some(v),
+                    "--partials" => a.partials = Some(v),
+                    "--catalog-check" => a.catalog_check = Some(v),
+                    "--discard-partials" => a.discard_partials = Some(v),
                     "--envelope-seal" => a.envelope_seal = Some(v),
                     "--envelope-seal-snapshot" => a.envelope_seal_snapshot = Some(v),
                     "--envelope-open" => a.envelope_open = Some(v),
@@ -7547,6 +7569,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         a.catalog_limit = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
                                 "--catalog-limit needs a count, got {v:?}"
+                            ))
+                        })?)
+                    }
+                    "--min-age-secs" => {
+                        a.min_age_secs = Some(parse_canonical_u64(&v).ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "--min-age-secs needs a second count, got {v:?}"
                             ))
                         })?)
                     }
@@ -7923,6 +7952,24 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--catalog-search-all cannot be combined with --catalog-search/--catalog-add/--catalog-refresh",
         );
     }
+    if a.min_age_secs.is_some() && a.discard_partials.is_none() {
+        return invalid("--min-age-secs needs --discard-partials <job-dir>");
+    }
+    {
+        let modes = [
+            a.partials.is_some(),
+            a.catalog_check.is_some(),
+            a.discard_partials.is_some(),
+        ]
+        .iter()
+        .filter(|on| **on)
+        .count();
+        if modes > 1 {
+            return invalid(
+                "--partials, --catalog-check and --discard-partials cannot be combined; run one at a time",
+            );
+        }
+    }
     if a.catalog_refresh && a.catalog_add.is_some() {
         return invalid(
             "--catalog-refresh and --catalog-add cannot be combined; record first, then refresh",
@@ -8242,9 +8289,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             || a.envelope_recovery
             || a.envelope_keep_recovery
         {
-            return invalid(
-                "recovery share commands take no password or envelope companion flags",
-            );
+            return invalid("recovery share commands take no password or envelope companion flags");
         }
         if a.recovery_key_env.is_some() && a.recovery_key_file.is_some() {
             return invalid("give the recovery key by environment variable or by file, not both");
@@ -8537,6 +8582,27 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    totals with bounded hits
                    (default limit 100). Read-only;
                    nothing is restored
+  --partials <job-dir>
+                   List interrupted-backup / bundle-
+                   import partial snapshots, with
+                   checkpoint/resumable state.
+                   Read-only; exits nonzero when any
+                   partial is present
+  --catalog-check <job-dir>
+                   Whole-catalog consistency: chain
+                   issues/warnings, partials,
+                   unparseable snapshot dirs and
+                   non-directory entries, all named.
+                   Read-only; exits nonzero when
+                   unsound or partials are present
+  --discard-partials <job-dir>
+                   [--min-age-secs <n>]
+                   Explicitly discard partial
+                   snapshots under the job lock.
+                   Symlinks and malformed names
+                   refuse by name and are never
+                   followed; ingested chunks stay
+                   in the store for the resumed run
   --envelope-seal <file> --envelope-out <file.crabenc>
                    [--envelope-label <text>]
                    [--envelope-recovery]
@@ -10504,6 +10570,43 @@ mod tests {
         .is_err());
         assert!(parse_args(
             ["--catalog-search-all", "x", "--catalog-limit", "01"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        // Leap-48 partial/catalog surfaces: one mode at a
+        // time, --min-age-secs scoped to discard, canonical
+        // numbers only.
+        let a = parse_args(
+            ["--discard-partials", "dest/docs", "--min-age-secs", "3600"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.discard_partials.as_deref(), Some("dest/docs"));
+        assert_eq!(a.min_age_secs, Some(3600));
+        assert!(parse_args(["--partials", "dest/docs"].into_iter().map(String::from)).is_ok());
+        assert!(parse_args(
+            ["--catalog-check", "dest/docs"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_ok());
+        assert!(parse_args(["--min-age-secs", "5"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(
+            ["--partials", "d", "--catalog-check", "d"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            ["--discard-partials", "d", "--min-age-secs", "01"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            ["--discard-partials", "d", "--min-age-secs", "-5"]
                 .into_iter()
                 .map(String::from)
         )
