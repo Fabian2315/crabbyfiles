@@ -48,7 +48,7 @@ only, the preview pane stays opaque paper in every theme.
 | Settings | Catalog + host plan | 21 settings pages with keywords (`wifi` → Network); Enter spawns `crabby-shell --open-settings=crabby-settings://<slug>` (allowlisted slugs only) and closes the overlay on success. |
 | Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/screenshot/terminal-here run fixed allowlisted argv chains via the host plan; empty trash and new folder are host filesystem plans behind the destructive confirmation. Demo dry-runs everything. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
-| Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history loaded once at startup via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note). Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. No watcher: restart to refresh. |
+| Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note), refreshed when the store file changes: new copies appear and removed entries stop showing without restarting the overlay. Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. Refresh is stamp-checked on query/note/status (primary + backup file identity/length/mtime), not a filesystem watcher: a store that appears after startup goes live, a deleted store clears its entries, an unreadable primary recovers from the last-good backup with the note saying so, and a store that becomes unreadable keeps the last loaded entries, labelled, until a readable store replaces it. |
 
 The bounded file scan skips credential-named entries
 (`credentials.json`, `*.pem`, ...) and never lists or descends
@@ -124,9 +124,9 @@ files).
    updates so it can become the default without blocking
    overlay startup, and a saved-searches UI surface.
 4. Crabby Clipboard store: done as opt-in (`--clipboard-store`,
-   sensitive entries excluded). Remaining: a canonical default
-   store location shared by Clipboard/Search/shell, and
-   refresh-on-open instead of load-once-at-startup.
+   sensitive entries excluded, refreshes when the store
+   changes, backup recovery labelled). Remaining: a canonical
+   default store location shared by Clipboard/Search/shell.
 5. ~~OS installed-apps enumeration~~ done (Leap 4, see table);
    remaining: real Windows/macOS enumeration proof on hardware,
    binary-plist parsing, and launching via shell integration.

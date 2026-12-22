@@ -51,7 +51,27 @@ Real today:
   (full/compact/icon-only) in stages so narrow windows keep
   every control on-window (caption drops first;
   `--page tabdrag` / `--page tabgroups-narrow --width 760`
-  seeds).
+  seeds). Leap-17 completes the strip: Ctrl/Cmd-click
+  multi-selects tabs and Shift-click selects the visible
+  range from the anchor (pinned tabs excluded, Esc clears,
+  selected tabs paint tinted + ringed with a count status);
+  the selection drags as one block (onto a chip to group
+  them all, onto an edge to reorder, onto the new-tab
+  button to ungroup to the end; mixed-group blocks ungroup
+  on reorder, a whole group selected tab-by-tab keeps its
+  group), the menu gains Group selected / Move to new
+  window / Close selected while a selection exists, and
+  Ctrl+Shift+Left/Right moves the block. Dragging a group
+  chip moves the whole group (click still collapses; a
+  group never nests into or splits another group).
+  Dragging any payload well below the strip -- or menu /
+  Ctrl+Shift+N -- tears it off into a new window: a bounded
+  escaped handoff file (`--tearoff <file>`, read once and
+  deleted) carries URLs, back/forward stacks, zoom/scroll
+  and, for a whole group, its name/color/collapsed state;
+  the source tabs leave only after the new window spawns,
+  so a failed spawn changes nothing. Seeds:
+  `--page tabselect|groupdrag|tearoff`.
 - Site permissions (Leap-9, `src/permissions.rs`,
   `crabby://permissions`, menu + Settings link): per-origin
   camera/microphone/location/notifications/clipboard/autoplay
@@ -130,7 +150,9 @@ Real today:
   real interactive controls: click to toggle/cycle/focus, type
   into focused fields, GET forms submit with a built query
   string, reset restores defaults.
-  2 MiB body cap, 12 s fetch timeout, 5 redirects.
+  2 MiB body cap, 12 s fetch timeout, 20 redirects (fetch-spec cap;
+  303 rewrites non-HEAD to GET, 301/302 only POST, 307/308 preserve
+  method+body, credentials stripped cross-origin, fragment inherited).
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
   DEFLATE inflate (`src/gzip.rs`, checksums verified;
@@ -239,8 +261,13 @@ Real today:
   bars take no layout space, negative (left/top) overflow is
   not scrollable, inline-block baseline is approximated by
   the bottom margin edge, `contain` is not parsed (so it
-  cannot disable body propagation), and `scrollTop` etc.
-  are not exposed to JS yet.
+  cannot disable body propagation). JS sees the boxes:
+  `el.scrollTop/scrollLeft` read/write, `el.scrollTo/
+  scroll/scrollBy`, shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` (0 until first layout sync; no
+  forced layout), and coalesced non-bubbling `scroll`/
+  `scrollend` events for programmatic and wheel/drag
+  scrolls; smooth behavior applies instantly.
 - **Service workers** (Leap-17/18/19, `src/service_worker.rs` +
   `src/js.rs`): wired in secure contexts (https, localhost
   http) -- `navigator.serviceWorker.register/getRegistration(s)/
@@ -302,14 +329,26 @@ Real today:
 - **Cookies + HTTP cache** (`src/netstate.rs`, pure Rust, no new
   dependencies): real cookie jar (Domain/Path scoping, Secure,
   HttpOnly, SameSite Strict/Lax/None with Lax-by-default,
+  schemeful same-site (scheme + registrable domain),
+  Lax-Allow-Unsafe 2-minute grace for Lax-by-default cookies
+  on cross-site top-level POST navigations, CHIPS partitioned
+  cookies under a schemeful top-level-site key,
   `__Secure-`/`__Host-` prefixes, Max-Age/Expires with a 400-day
   cap, per-domain and total caps, third-party blocking enforced
-  from the privacy setting, `document.cookie` on the same jar)
+  from the privacy setting (top-level navigations are
+  first-party), `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
-  must-revalidate, Expires, Last-Modified heuristic freshness,
-  ETag/Last-Modified revalidation with 304 reuse, Vary handling,
-  Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
-  cap). Persistence is opt-in: `open_net_state(dir)` stores
+  must-revalidate incl. repeated header lines and field-name
+  forms, Expires, Age/Date corrected-age, Last-Modified heuristic
+  freshness capped at 24h, ETag/Last-Modified revalidation with
+  304 reuse, cacheable statuses beyond 200 incl. permanent
+  redirects followed from cache, Vary handling, RFC 5861
+  stale-while-revalidate/stale-if-error, request Cache-Control
+  and fetch() cache modes, authorized GETs served/stored only
+  under the RFC 9111 section 3.5 exceptions, HEAD cache
+  updates, unsafe-method
+  invalidation, Set-Cookie never stored or replayed, LRU eviction
+  to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
   directory with containment checks. The shell opens it under
   the profile directory on real runs (never for `--render`/
@@ -344,6 +383,84 @@ Real today:
   and required-file validation is enforced. One file per pick
   even for `multiple` (labeled in the dialog); image inputs
   remain labeled and unsubmitted.
+- **WebSocket protocol model** (`src/websocket.rs`, RFC 6455
+  client): WHATWG constructor URL rules (`http`->`ws`,
+  `https`->`wss`, fragment/credentials refused, https-page
+  `ws://` mixed content blocked except loopback),
+  subprotocol validation, opening-handshake build/verify
+  (accept value, upgrade tokens, unoffered subprotocol and
+  selected extensions refused), frame codec + streaming
+  decoder with hostile-header rejection, message reassembly
+  with UTF-8/close rules, and the ready-state/
+  `bufferedAmount` state machine (automatic pong/close echo,
+  1002/1007/1009 failure codes). Protocol layer only: no JS
+  `WebSocket` constructor or live socket yet, no
+  `permessage-deflate`, handshake redirects not followed
+  (see GAPS.md).
+- **Extension manifest model** (`src/extensions.rs`):
+  MV2/MV3 `manifest.json` parse/validate (strict bounded
+  JSON, duplicate keys refused, every diagnostic collected
+  with its JSON path), Chrome match-pattern grammar and
+  matching (`<all_urls>`, `*.host`, include/exclude globs),
+  and an install-consent inventory (permission risk tiers,
+  host-access breadth, plain-language warnings).
+- **Extension package layer** (`src/extension_package.rs`):
+  opens real `.crx`/`.zip` packages -- CRX3 RSA/ECDSA proof
+  verification over the signed data with `crx_id` binding
+  and extension-ID derivation, legacy CRX2, unsigned zip
+  sideload (ID from the manifest `key` when present) -- over
+  a bounded zip reader (zip64, stored/deflate, CRC-32,
+  encrypted/symlink/traversal/duplicate/case-collision
+  refusal, entry/size/ratio caps), cross-checked against
+  the manifest (root `manifest.json`, referenced files
+  present, declarativeNetRequest rulesets loaded and
+  validated from the package, `_locales` `__MSG_`
+  resolution), with a contained unpack writer. Inspecting
+  or unpacking grants and executes nothing: no extension
+  runtime or `chrome.*` API yet (see GAPS.md).
+- **Installed-extension registry**
+  (`src/extension_registry.rs`): consent-gated
+  install/update/uninstall over verified packages,
+  enable/disable, optional permission/host grant+revoke,
+  static-ruleset enablement, atomic dynamic/session
+  declarativeNetRequest rule updates, cross-extension
+  request evaluation with per-extension permission and
+  host-access enforcement (suppressed rules reported,
+  modifyHeaders merged, per-tab allowAllRequests grants),
+  permission-gated matched-rule feedback, content-script /
+  web-accessible / `chrome-extension://` queries, and
+  bounded persistence re-validated on load. Decides only:
+  no runtime executes extension code and decisions are not
+  yet wired into the live fetch path (see GAPS.md).
+- **declarativeNetRequest ruleset model**
+  (`src/declarative_net.rs`): static-ruleset parse/validate
+  (collected diagnostics, invalid rules dropped + reported),
+  Chrome `urlFilter` anchors/separator and `regexFilter`
+  (RE2-incompatible constructs refused), block/allow/
+  allowAllRequests/upgradeScheme/redirect/modifyHeaders
+  actions, domain/initiator/method/tab/resource-type
+  conditions, priority + action-precedence evaluation with
+  redirect resolution. The registry above owns dynamic/
+  session pools and cross-extension evaluation; still not
+  wired into the live network stack and no compiled index
+  yet (see GAPS.md).
+- **Cross-origin isolation + embedding policies**
+  (`src/transport_security.rs`, with HSTS/Referrer-Policy/
+  nosniff): COOP/COEP parsed from the document response,
+  `window.crossOriginIsolated` (secure context + COOP
+  `same-origin` + COEP `require-corp`/`credentialless`) and
+  `window.isSecureContext` exposed to script; CORP/COEP
+  enforced before a cross-origin stylesheet/`@import`,
+  script, image, or webfont is used (fonts and module
+  scripts are CORS loads: cross-origin needs
+  `Access-Control-Allow-Origin`); `Permissions-Policy`
+  allowlists evaluated (header, else known-feature
+  defaults) as `document.permissionsPolicy`;
+  `X-Frame-Options` evaluated with CSP `frame-ancestors`
+  precedence. Honest limits: no opener severing, COEP
+  `credentialless` credential omission unmodeled, no
+  reporting client, no iframe model to refuse framing in,
+  Permissions-Policy gates no API yet (none exists).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -359,10 +476,14 @@ Real today:
 - **Localization** (`src/i18n.rs`, `foundation::i18n`): main
   chrome catalogs for en/es/fr/de/ar with English fallback for
   deeper strings (labeled partial), pluralized tab counts,
-  Arabic RTL feeding a11y Tab order and (Leap-16) mirroring
+  Arabic RTL feeding a11y Tab order, (Leap-16) mirroring
   the tab strip, toolbar, bookmarks bar, menu, omnibox and
-  status bar (`--page rtl` seed; internal-page bodies and
-  page content are not mirrored), settings language picker
+  status bar (`--page rtl` seed), (Leap-18, `src/mirror.rs`)
+  internal-page bodies, the find bar, reader overlay and
+  dialogs (`--page rtl-internal|rtl-find|rtl-dialog` seeds)
+  and (Leap-19) the start/about bodies and print/autofill
+  panels (`--page rtl-start|rtl-about|rtl-print|rtl-autofill`
+  seeds; page content is never mirrored), settings language picker
   persisted in the profile, `--lang` / `CRABBY_LANG` /
   `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
@@ -476,6 +597,23 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
+- `src/websocket.rs` -- RFC 6455 client protocol model
+  (handshake, frame codec, reassembly, state machine).
+- `src/extensions.rs` -- MV2/MV3 extension manifest
+  parse/validate, match patterns, consent inventory.
+- `src/extension_package.rs` -- CRX3/CRX2/zip extension
+  package verification, bounded unpack, manifest
+  cross-checks.
+- `src/extension_registry.rs` -- installed-extension
+  registry: consent-gated install/update, grants, DNR
+  dynamic/session rules, cross-extension evaluation,
+  persistence.
+- `src/declarative_net.rs` -- declarativeNetRequest static
+  ruleset parse/validate + request evaluation model.
+- `src/transport_security.rs` -- HSTS, Referrer-Policy,
+  nosniff, COOP/COEP/CORP, Permissions-Policy,
+  X-Frame-Options.
+- `src/web_security.rs` -- CSP, mixed content, CORS, SRI.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
@@ -523,7 +661,16 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   name/color) behind the shell dialog.
 - `src/strip.rs` -- Leap-16 tab-strip planner (narrow-window
   chip/tab shrink stages), drag-to-group state machine +
-  drop application, keyboard tab move, RTL mirror geometry.
+  drop application, keyboard tab move, RTL mirror geometry;
+  Leap-17 multi-select model, block/whole-group drag rules,
+  tear-off plan/handoff encode-decode/import.
+- `src/mirror.rs` -- Leap-18/19 RTL logical-layout planner
+  (leading/trailing/flow/text anchors, row + find-bar +
+  dialog-button + start/about/print/autofill layouts)
+  behind internal pages, find bar, reader and dialogs.
+- `src/favicon.rs` -- Leap-19 favicon pipeline (ranked
+  link discovery, engine fetch, own ICO parser, bounded
+  PNG thumbnail storage pinned by SHA-256).
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -626,15 +773,20 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 170 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 189 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
   permissions, the Leap-15 editor/filter labels, and the
-  Leap-16 drag/save-metadata labels. Deeper engine/error
-  text still falls back to English (labeled). Leap-16
-  mirrors the chrome bars for RTL (strip/toolbar/bookmarks/
-  menu/omnibox/status); internal-page bodies stay LTR.
+  Leap-16 drag/save-metadata, Leap-17 selection/group-
+  drag/tear-off, Leap-18 offline-snapshot and Leap-19
+  retry/snapshot-export/delete labels.
+  Deeper engine/error text still falls back to English
+  (labeled). Leap-16 mirrors the chrome bars for RTL
+  (strip/toolbar/bookmarks/menu/omnibox/status),
+  Leap-18 the internal-page bodies, find bar, reader and
+  dialogs, and Leap-19 the start/about bodies and
+  print/autofill panels (`src/mirror.rs`).
 
 - **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
   `reading_list` model — save-for-later with normalized-URL
@@ -685,7 +837,36 @@ transport layer.
   excerpt note, and reports the reading time in the status
   line; an unloaded page saves with the site tag only, and
   auto metadata never overwrites user-edited tags/notes on
-  re-save (`--page reading-meta` seed).
+  re-save (`--page reading-meta` seed). Leap-18 offline
+  snapshots: the same save captures the reader paragraphs
+  (capped, cleaned, SHA-256 pinned; profile format v2, v1
+  still loads; corrupt snapshots drop alone), rows show a
+  generated thumbnail tile (host initial + hue, green dot
+  when a snapshot is held) plus a Read offline button that
+  reopens the capture in the reader overlay with no fetch,
+  and snapshot text joins reading search (`--page
+  reading-snapshot` seed). Leap-19 adds the real favicon
+  pipeline (`src/favicon.rs`: ranked `<link rel=icon>`
+  discovery, engine binary-subresource fetch, origin
+  `/favicon.ico` fallback, own ICO container parser,
+  48px PNG thumbnail SHA-256-pinned in profile format v3;
+  reading rows and start tiles paint it, generated tile
+  is the fallback; `--page favicon` seed), standalone
+  snapshot archive export (row Export button; escaped,
+  script-free, favicon inlined), per-item snapshot
+  delete, and agent verbs `reading_snapshot` /
+  `export_reading_snapshot` / `clear_reading_snapshot`.
+  Leap-18 also adds the streaming
+  download writer (`PartDownload` in `src/downloads.rs`):
+  chunked `.part` append, exact-offset resume with
+  206-append / 200-restart / reject-keeps verdicts,
+  streaming SHA-256 verify and no-clobber publish; the GUI
+  download path writes through it. Leap-19 wires GUI
+  Pause/Resume/Retry through a real ranged request
+  (`engine::fetch_range`, cache/service-worker bypass,
+  verdict applied before append; `--page download-retry`
+  seed; fetch is still whole-body synchronous -- see
+  GAPS).
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

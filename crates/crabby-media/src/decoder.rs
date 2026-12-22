@@ -1670,8 +1670,12 @@ fn decode_ms_block(
                 nibble as i32 - 16
             };
             let (c1, c2) = coeff[ch];
-            let mut pred = ((sample1[ch] * c1 + sample2[ch] * c2) >> 8) + delta[ch] * signed;
-            pred = pred.clamp(-32768, 32767);
+            // Producer coefficients can be i16 extremes:
+            // sample1*c1 + sample2*c2 overflows i32
+            // (panic in debug, wrapped predictor in release).
+            let pred = (((sample1[ch] as i64 * c1 as i64 + sample2[ch] as i64 * c2 as i64) >> 8)
+                + delta[ch] as i64 * signed as i64)
+                .clamp(-32768, 32767) as i32;
             delta[ch] = ((MS_ADAPT[nibble as usize] * delta[ch]) >> 8).max(16);
             sample2[ch] = sample1[ch];
             sample1[ch] = pred;
@@ -2470,5 +2474,19 @@ mod proof8_tests {
             ],
         ))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_ms_adpcm_extreme_coeffs_do_not_overflow() {
+        // pred idx 0, delta 0, sample1 = sample2 = -32768,
+        // one nibble byte: predictor math must widen to i64.
+        let block = [0u8, 0, 0, 0, 0x80, 0, 0x80, 0x00];
+        let out = decode_ms_block(&block, 1, 3, &[(-32768, -32768)]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2], 32767.0 / 32768.0);
     }
 }

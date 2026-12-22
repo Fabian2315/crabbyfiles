@@ -52,20 +52,43 @@ impl SpeedDlg {
     }
 }
 
+/// Canonical debug-hook count: plain decimal in range, or None.
+/// Out-of-range/signed/padded values are refused (default kept),
+/// never silently clamped into a different fixture than asked.
+fn parse_env_count(value: &str, min: usize, max: usize) -> Option<usize> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    let n: usize = value.parse().ok()?;
+    (min..=max).contains(&n).then_some(n)
+}
+
+/// Progress fraction that can never be NaN/inf in the UI.
+fn sane_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Fixture sizes, with debug-hook overrides for screenshots/tests.
 fn speed_config() -> SpeedConfig {
     let mut config = SpeedConfig::default();
     if let Some(entries) = std::env::var("CRABBY_SPEEDTEST_ENTRIES")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| parse_env_count(&v, 100, 500_000))
     {
-        config.entries = entries.clamp(100, 500_000);
+        config.entries = entries;
     }
     if let Some(files) = std::env::var("CRABBY_SPEEDTEST_COPY_FILES")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| parse_env_count(&v, 10, 50_000))
     {
-        config.copy_files = files.clamp(10, 50_000);
+        config.copy_files = files;
     }
     config
 }
@@ -160,7 +183,7 @@ impl App {
                             other => other.to_string(),
                         };
                         dlg.detail = p.detail;
-                        dlg.fraction = p.fraction.clamp(0.0, 1.0);
+                        dlg.fraction = sane_fraction(p.fraction);
                     }
                     SpeedMsg::Done(Ok(report)) => {
                         dlg.running = false;
@@ -592,5 +615,25 @@ impl App {
             11.5,
             t.text_faint,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof67_env_count_and_fraction() {
+        assert_eq!(parse_env_count("1000", 100, 500_000), Some(1000));
+        for bad in [
+            "", "+1000", " 1000", "1000 ", "01000", "99", "500001", "1e3", "-5",
+        ] {
+            assert_eq!(parse_env_count(bad, 100, 500_000), None, "{bad:?}");
+        }
+        assert_eq!(sane_fraction(f32::NAN), 0.0);
+        assert_eq!(sane_fraction(f32::INFINITY), 0.0);
+        assert_eq!(sane_fraction(1.5), 1.0);
+        assert_eq!(sane_fraction(-0.5), 0.0);
+        assert_eq!(sane_fraction(0.25), 0.25);
     }
 }

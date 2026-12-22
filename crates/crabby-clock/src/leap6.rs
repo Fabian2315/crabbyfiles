@@ -267,9 +267,18 @@ impl FiscalCalendar {
         }
     }
 
+    fn is_valid(&self) -> bool {
+        (1..=12).contains(&self.start_month)
+            && self.start_day >= 1
+            && self.start_day <= days_in_month(2024, self.start_month)
+    }
+
     /// First day of the fiscal year that starts in calendar
     /// `start_year`.
     pub fn year_start(&self, start_year: i64) -> Option<CivilDate> {
+        if !self.is_valid() {
+            return None;
+        }
         let day = self
             .start_day
             .min(days_in_month(start_year, self.start_month));
@@ -310,6 +319,9 @@ impl FiscalCalendar {
 
     /// Fiscal position of `date`.
     pub fn position(&self, date: CivilDate) -> Option<FiscalPosition> {
+        if !date.is_valid() {
+            return None;
+        }
         let this_start = self.year_start(date.year)?;
         let start_year = if date >= this_start {
             date.year
@@ -356,9 +368,13 @@ impl FiscalCalendar {
         if !(1..=12).contains(&period) || day == 0 {
             return None;
         }
-        let (start, _) = self.year_bounds(fiscal_year)?;
+        let (start, end) = self.year_bounds(fiscal_year)?;
         let month_anchor = start.add_months((period - 1) as i64, MonthEndPolicy::Clamp)?;
-        CivilDate::new(month_anchor.year, month_anchor.month, day)
+        let result = CivilDate::new(month_anchor.year, month_anchor.month, day)?;
+        // The named day must lie inside this fiscal year; a
+        // mid-month start makes early period-1 days belong
+        // to the previous year.
+        (result >= start && result <= end).then_some(result)
     }
 }
 
@@ -513,7 +529,11 @@ impl TimeInterval {
     }
 
     pub fn len_secs(self) -> i64 {
-        self.end.saturating_sub(self.start)
+        self.end.saturating_sub(self.start).max(0)
+    }
+
+    fn is_valid(self) -> bool {
+        self.start < self.end
     }
 
     pub fn contains(self, unix: i64) -> bool {
@@ -535,14 +555,22 @@ impl TimeInterval {
 
     /// Union when touching/overlapping, else `None`.
     pub fn union(self, other: TimeInterval) -> Option<TimeInterval> {
-        self.touches_or_overlaps(other).then_some(TimeInterval {
-            start: self.start.min(other.start),
-            end: self.end.max(other.end),
-        })
+        (self.is_valid() && other.is_valid() && self.touches_or_overlaps(other)).then_some(
+            TimeInterval {
+                start: self.start.min(other.start),
+                end: self.end.max(other.end),
+            },
+        )
     }
 
     /// `self` minus `other`: 0, 1 or 2 intervals, in order.
     pub fn subtract(self, other: TimeInterval) -> Vec<TimeInterval> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
+        if !other.is_valid() {
+            return vec![self];
+        }
         let mut out = Vec::with_capacity(2);
         if let Some(left) = TimeInterval::new(self.start, self.end.min(other.start)) {
             if other.start > self.start {
@@ -595,13 +623,14 @@ impl TimeInterval {
 
     /// Fraction of this interval elapsed at `unix`, 0..=1.
     pub fn progress(self, unix: i64) -> f64 {
-        if unix <= self.start {
+        if self.start >= self.end || unix <= self.start {
             return 0.0;
         }
         if unix >= self.end {
             return 1.0;
         }
-        (unix - self.start) as f64 / self.len_secs() as f64
+        // i128: a MIN..MAX span overflows i64 subtraction.
+        (unix as i128 - self.start as i128) as f64 / (self.end as i128 - self.start as i128) as f64
     }
 }
 
@@ -610,7 +639,12 @@ impl TimeInterval {
 /// truncated to the first that many (documented cap, never a
 /// panic or unbounded allocation beyond the input itself).
 pub fn merge_intervals(intervals: &[TimeInterval]) -> Vec<TimeInterval> {
-    let mut sorted: Vec<TimeInterval> = intervals.iter().take(MAX_INTERVALS).copied().collect();
+    let mut sorted: Vec<TimeInterval> = intervals
+        .iter()
+        .take(MAX_INTERVALS)
+        .copied()
+        .filter(|iv| iv.is_valid())
+        .collect();
     sorted.sort();
     let mut out: Vec<TimeInterval> = Vec::with_capacity(sorted.len());
     for iv in sorted {
@@ -656,21 +690,40 @@ pub fn interval_gaps(window: TimeInterval, intervals: &[TimeInterval]) -> Vec<Ti
 
 /// `base` with every interval in `cutters` removed.
 pub fn subtract_intervals(base: &[TimeInterval], cutters: &[TimeInterval]) -> Vec<TimeInterval> {
-    let mut current = merge_intervals(base);
-    for cutter in cutters.iter().take(MAX_INTERVALS) {
-        let mut next = Vec::with_capacity(current.len() + 1);
-        for iv in current {
-            next.extend(iv.subtract(*cutter));
-            if next.len() > MAX_INTERVALS {
+    // Two-pointer sweep over the merged (sorted, disjoint)
+    // base and cutter lists: O(n + m), no per-pair
+    // allocation, and no piece is dropped at the cap (the
+    // result can exceed MAX_INTERVALS by at most the number
+    // of cutters, both already capped on input).
+    let bases = merge_intervals(base);
+    let cuts = merge_intervals(cutters);
+    let mut out: Vec<TimeInterval> = Vec::new();
+    let mut ci = 0usize;
+    for iv in bases {
+        let mut cursor = iv.start;
+        while ci < cuts.len() && cuts[ci].end <= cursor {
+            ci += 1;
+        }
+        let mut j = ci;
+        while j < cuts.len() && cuts[j].start < iv.end {
+            if cuts[j].start > cursor {
+                if let Some(piece) = TimeInterval::new(cursor, cuts[j].start.min(iv.end)) {
+                    out.push(piece);
+                }
+            }
+            cursor = cursor.max(cuts[j].end);
+            if cursor >= iv.end {
                 break;
             }
+            j += 1;
         }
-        current = next;
-        if current.is_empty() {
-            break;
+        if cursor < iv.end {
+            if let Some(piece) = TimeInterval::new(cursor, iv.end) {
+                out.push(piece);
+            }
         }
     }
-    current
+    out
 }
 
 /// Longest free gap inside `window` (earliest on ties).
@@ -892,6 +945,9 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                     if item.len() < 2 {
                         return Err(format!("bad BYDAY entry {item:?}"));
                     }
+                    if !item.is_char_boundary(item.len() - 2) {
+                        return Err(format!("bad BYDAY entry {item:?}"));
+                    }
                     let (num, code) = item.split_at(item.len() - 2);
                     let weekday =
                         weekday_code(code).ok_or_else(|| format!("bad BYDAY entry {item:?}"))?;
@@ -1087,9 +1143,16 @@ fn rrule_is_valid(rule: &Rrule) -> bool {
 /// COUNT/UNTIL) round-trip exactly.
 pub fn format_rrule(rule: &Rrule) -> String {
     const CODES: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-    fn dedup_preserve<T: Copy + PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
+    fn dedup_preserve<T: Copy + PartialEq>(items: impl Iterator<Item = T>, limit: usize) -> Vec<T> {
+        // Stop at the output limit: scanning a hostile
+        // million-entry list against every distinct value
+        // seen so far is quadratic amplification for output
+        // that would be truncated away anyway.
         let mut out: Vec<T> = Vec::new();
         for item in items {
+            if out.len() >= limit {
+                break;
+            }
             if !out.contains(&item) {
                 out.push(item);
             }
@@ -1105,23 +1168,28 @@ pub fn format_rrule(rule: &Rrule) -> String {
             .iter()
             .copied()
             .filter(|m| (1..=12).contains(m)),
+        12,
     );
-    let mut by_day: Vec<ByDay> = dedup_preserve(rule.by_day.iter().copied().filter(|d| {
-        d.weekday <= 6
-            && d.ordinal
-                .map(|o| {
-                    o != 0
-                        && (-5..=5).contains(&o)
-                        && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
-                })
-                .unwrap_or(true)
-    }));
+    let mut by_day: Vec<ByDay> = dedup_preserve(
+        rule.by_day.iter().copied().filter(|d| {
+            d.weekday <= 6
+                && d.ordinal
+                    .map(|o| {
+                        o != 0
+                            && (-5..=5).contains(&o)
+                            && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
+                    })
+                    .unwrap_or(true)
+        }),
+        64,
+    );
     by_day.truncate(64);
     let mut by_month_day: Vec<i8> = dedup_preserve(
         rule.by_month_day
             .iter()
             .copied()
             .filter(|d| *d != 0 && (-31..=31).contains(d)),
+        64,
     );
     by_month_day.truncate(64);
     let mut by_set_pos: Vec<i16> = dedup_preserve(
@@ -1129,6 +1197,7 @@ pub fn format_rrule(rule: &Rrule) -> String {
             .iter()
             .copied()
             .filter(|d| *d != 0 && (-366..=366).contains(d)),
+        64,
     );
     by_set_pos.truncate(64);
     if by_day.is_empty() && by_month_day.is_empty() && by_month.is_empty() {
@@ -1586,22 +1655,24 @@ fn fit_drift(points: &[(f64, f64)], epoch: i64) -> Option<(f64, f64, f64, f64)> 
 /// reference times. One outlier-rejection pass drops samples
 /// whose residual exceeds max(4x RMS, 1 ms) when at least
 /// four samples remain, then refits. Inputs over
-/// [`MAX_DRIFT_SAMPLES`] are truncated after sorting by
-/// reference time.
+/// [`MAX_DRIFT_SAMPLES`] are refused before any copy or
+/// sort, so a hostile slice cannot force unbounded work.
 pub fn estimate_drift(samples: &[DriftSample]) -> Option<DriftEstimate> {
-    if samples.len() < 2 {
+    if samples.len() < 2 || samples.len() > MAX_DRIFT_SAMPLES {
         return None;
     }
     let mut sorted: Vec<DriftSample> = samples.to_vec();
     sorted.sort_by_key(|s| s.reference_unix_ms);
-    sorted.truncate(MAX_DRIFT_SAMPLES);
     let epoch = sorted.first()?.reference_unix_ms;
+    // Subtract in i128 before converting: i64 -> f64
+    // first erases sub-ulp offsets at large magnitudes
+    // (a 1000 ms offset at 2^62 read as 1024).
     let points: Vec<(f64, f64)> = sorted
         .iter()
         .map(|s| {
             (
-                s.reference_unix_ms as f64 - epoch as f64,
-                s.local_unix_ms as f64 - s.reference_unix_ms as f64,
+                (s.reference_unix_ms as i128 - epoch as i128) as f64,
+                (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64,
             )
         })
         .collect();
@@ -1646,7 +1717,7 @@ pub fn median_offset_ms(samples: &[DriftSample]) -> Option<f64> {
     let mut offsets: Vec<f64> = samples
         .iter()
         .take(MAX_DRIFT_SAMPLES)
-        .map(|s| s.local_unix_ms as f64 - s.reference_unix_ms as f64)
+        .map(|s| (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64)
         .collect();
     offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = offsets.len();
@@ -2158,7 +2229,13 @@ impl AnnouncementQueue {
         let Some(text) = sanitize_announcement(&announcement.text) else {
             return false;
         };
-        if announcement.expires_unix < now_unix {
+        if announcement.expires_unix < now_unix
+            || announcement.not_before_unix > announcement.expires_unix
+            || announcement
+                .key
+                .as_ref()
+                .is_some_and(|k| k.chars().count() > MAX_ANNOUNCEMENT_CHARS)
+        {
             return false;
         }
         announcement.text = text;
@@ -2173,13 +2250,13 @@ impl AnnouncementQueue {
                     .position(|a| a.priority == AnnouncementPriority::Polite)
                 {
                     self.queue.remove(pos);
-                    self.dropped += 1;
+                    self.dropped = self.dropped.saturating_add(1);
                 } else {
-                    self.dropped += 1;
+                    self.dropped = self.dropped.saturating_add(1);
                     return false;
                 }
             } else {
-                self.dropped += 1;
+                self.dropped = self.dropped.saturating_add(1);
                 return false;
             }
         }
@@ -2193,7 +2270,9 @@ impl AnnouncementQueue {
     pub fn take_due(&mut self, now_unix: i64) -> Vec<Announcement> {
         let before = self.queue.len();
         self.queue.retain(|a| a.expires_unix >= now_unix);
-        self.dropped += (before - self.queue.len()) as u64;
+        self.dropped = self
+            .dropped
+            .saturating_add((before - self.queue.len()) as u64);
         let mut due: Vec<Announcement> = Vec::new();
         let mut pending: Vec<Announcement> = Vec::new();
         for a in self.queue.drain(..) {

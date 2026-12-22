@@ -25,7 +25,7 @@ pub const MAX_JUMP_HISTORY: usize = 256;
 fn sanitise_label(label: &str) -> String {
     label
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
         .take(MAX_BOOKMARK_LABEL_CHARS)
         .collect::<String>()
         .trim()
@@ -40,7 +40,7 @@ fn shift_line(line: usize, start: usize, removed: usize, inserted: usize) -> usi
         // (or the first inserted line, same thing).
         start
     } else {
-        line - removed + inserted
+        line.saturating_sub(removed).saturating_add(inserted)
     }
 }
 
@@ -392,5 +392,20 @@ mod tests {
         assert_eq!(history.current().unwrap().line, MAX_JUMP_HISTORY + 49);
         // Oldest entries were dropped, back still works.
         assert!(history.back().is_some());
+    }
+    #[test]
+    fn proof4_hostile_edit_counts_saturate() {
+        let mut marks = Bookmarks::new();
+        marks.add(5, "x");
+        marks.apply_edit(0, 0, usize::MAX);
+        assert_eq!(marks.all()[0].line, usize::MAX);
+        let mut history = JumpHistory::new();
+        history.push(JumpLocation { line: 5, col: 0 });
+        history.apply_edit(0, 0, usize::MAX);
+        assert_eq!(history.current().unwrap().line, usize::MAX);
+    }
+    #[test]
+    fn proof9_bookmark_label_strips_format_spoofing() {
+        assert_eq!(sanitise_label("a\u{202e}b\u{e0041}c"), "abc");
     }
 }
