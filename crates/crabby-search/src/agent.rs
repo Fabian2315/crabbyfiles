@@ -133,33 +133,10 @@ impl HostPlan {
     }
 }
 
-/// Settings catalog slugs the shell resolver accepts
-/// (`crabby-shell` `settings_deeplink` aliases); a slug outside
-/// this list is not a page this overlay may ask it to open.
-const SETTINGS_SLUGS: &[&str] = &[
-    "appearance",
-    "wallpaper",
-    "display",
-    "network",
-    "bluetooth",
-    "sound",
-    "notifications",
-    "privacy",
-    "accounts",
-    "accessibility",
-    "keyboard",
-    "search",
-    "about",
-    "power",
-    "storage",
-    "printers",
-    "default-apps",
-    "startup",
-    "gaming",
-    "time-language",
-    "update",
-];
-
+/// Settings pages the shell resolver accepts: every mirrored
+/// core page id plus the legacy category slugs
+/// (`crate::settings_catalog`); a page outside that catalog is
+/// not one this overlay may ask Shell to open.
 /// Suite catalog id -> installed binary. `files` is the one
 /// whose binary is not `crabby-<id>`; anything outside this
 /// table is not a suite app and never reaches argv.
@@ -288,7 +265,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             })
         }
         ItemAction::OpenSetting(slug) => {
-            if !SETTINGS_SLUGS.contains(&slug.as_str()) {
+            if !crate::settings_catalog::is_openable_settings_page(slug) {
                 return None;
             }
             Some(HostPlan::SpawnChain {
@@ -2112,6 +2089,13 @@ mod tests {
         assert!(host_plan(&ItemAction::OpenPath("relative/a.txt".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::LaunchApp("not-a-suite-app".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::OpenSetting("not-a-page".into()), &[], home).is_none());
+        assert!(host_plan(&ItemAction::OpenSetting("system.unknown".into()), &[], home).is_none());
+        assert!(host_plan(
+            &ItemAction::OpenSetting("system.display/../etc".into()),
+            &[],
+            home
+        )
+        .is_none());
         // Suite binary map: files -> crabbyfiles.
         match host_plan(&ItemAction::LaunchApp("files".into()), &[], home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => {
@@ -2119,7 +2103,22 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Settings deep link; folder opens in CrabbyFiles first.
+        // Settings deep link (core page id; legacy slug above
+        // stays openable too); folder opens in CrabbyFiles first.
+        match host_plan(
+            &ItemAction::OpenSetting("system.group-policy".into()),
+            &[],
+            home,
+        ) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => assert_eq!(
+                argv_chain,
+                vec![vec![
+                    "crabby-shell".to_string(),
+                    "--open-settings=crabby-settings://system.group-policy".to_string()
+                ]]
+            ),
+            other => panic!("{other:?}"),
+        }
         match host_plan(&ItemAction::OpenSetting("network".into()), &[], home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => assert_eq!(
                 argv_chain,

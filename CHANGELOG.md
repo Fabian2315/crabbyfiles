@@ -76,6 +76,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   model only -- no native menu drawn, no key listener
   installed, no extension code executes; real-Windows
   Browser/TLS proof remains owed.
+### Search: Settings catalog parity — all 59 core pages (2026-12-22)
+- **Crabby Search now finds every Shell Settings page**
+  (AI-assisted, Roshan-directed; chief lane 5). The settings
+  provider listed only 21 legacy category slugs while Shell
+  Settings has 59 core pages, so pages like Group Policy,
+  Storage Spaces, Task Scheduler, Family Safety, Character
+  Map and Recovery were unfindable from Search even though
+  the shell deep-link resolver already accepted their ids.
+  New `settings_catalog` mirrors all 59 pages (id, title,
+  bundle, honest backend-status label, Shell keywords, legacy
+  alias keywords merged so `appearance`/`wallpaper`/`about
+  this device` still land); Enter opens the exact page via
+  `crabby-settings://<core-id>`, the host-plan allowlist
+  covers core ids plus the legacy slugs, and unknown/hostile
+  page ids are refused. Shell's keyword string stays one
+  keyword field so an exact keyword hit cannot outrank the
+  app whose title was typed. Honest limits: the catalog is a
+  hand mirror of `settings_core::CORE_PAGES` until a shared
+  crate owns it (count/bundle/backend census test-pinned);
+  stored/sibling/locked pages are labelled as such, never
+  upgraded.
 
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**

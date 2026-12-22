@@ -50,7 +50,7 @@ pretends to be wired when it is not.
 |---|---|
 | Apps | Catalog of Crabby suite apps plus OS installed-apps enumeration. Enter launches via the validated host plan (allowlisted suite binary; `gio launch`/bare program for installed apps). |
 | Files | **Live bounded scan** of home document folders (depth 3, 4000 entries, names + metadata only) or `--scan-root` by default; with `--index` / `--index-cache PATH` the **persistent CrabbyFiles index** (crawl once, mtime-pruned incremental update, operator + content search: `ext:` `size:` `modified:` `path:` `kind:` `content:`, ranked by name/content/recency, capped at 60k entries / 2k content docs for the overlay, truncation reported). Demo mode uses a labelled fixture. Enter opens folders in CrabbyFiles and files in their default app via the host plan. |
-| Settings | Catalog of 21 settings pages; Enter opens the page in Crabby Shell Settings via its `crabby-settings://` deep link (host plan). |
+| Settings | Catalog of all 59 Shell Settings core pages (`src/settings_catalog.rs`, hand mirror of `settings_core::CORE_PAGES` with honest backend-status labels; legacy alias keywords merged, legacy slugs still openable); Enter opens the exact page in Crabby Shell Settings via its `crabby-settings://<core-id>` deep link (host plan). |
 | Actions | Theme switching and clear-recents work in-overlay (clear is undoable); lock/sleep/restart/shut down/screenshot/terminal/empty-trash/new-folder run via the validated host plan (destructive ones behind confirmation; demo dry-runs). |
 | Calculator | Fully real: own evaluator, Enter copies the result. |
 | Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (read-only, never rewritten; refreshes when the store file changes, so new copies appear and deleted entries stop showing without a restart; body-text matching; copy-back works). If the primary store is unreadable the last-good backup copy is used and the provider note says so; if the store is deleted its entries are cleared; if it becomes unreadable the last loaded entries stay, labelled. Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search, on the first load or any refresh. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. |
@@ -68,6 +68,10 @@ audit, and undo — not a network endpoint.
 - `model` — categories, items, provider trait, fuzzy scoring
   with match highlighting, multi-token AND, frecency history
   with persistence, ranked engine, query prefixes.
+- `settings_catalog` — all 59 Shell Settings core pages
+  mirrored for Search (id/title/bundle/backend status/
+  keywords, legacy alias keywords merged, legacy slugs
+  still openable, unknown/hostile page ids refused).
 - `providers` — apps/settings/actions catalogs, calculator,
   clipboard (live store with change refresh and labelled
   backup recovery/demo/injected/not-wired), files (live scan or
