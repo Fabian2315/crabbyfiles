@@ -87,10 +87,14 @@ fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
                     )
             })
     };
-    // Object paths have no dot segments: `/../etc` is not a
-    // tray item path and must not consume the pin cap.
-    let path_ok = path.starts_with('/') && !path.split('/').any(|el| el == "." || el == "..");
-    (ok(service) && ok(path) && path_ok).then(|| (service.to_string(), path.to_string()))
+    // A pin is a D-Bus identity pair: it must be a possible
+    // bus name + object path (the same validators fetch /
+    // registration use), or it can never match a real item
+    // and only crowds the pin cap (proof15: space-bearing
+    // services and `//` paths filled all 128 slots).
+    let identity_ok =
+        crate::tray_dbus::valid_bus_name(service) && crate::tray_dbus::valid_object_path(path);
+    (ok(service) && ok(path) && identity_ok).then(|| (service.to_string(), path.to_string()))
 }
 
 /// Serialize the persistable part of `state`.
@@ -947,8 +951,9 @@ future-thing xyz
                 "org.example.App".to_string(),
                 "/StatusNotifierItem".to_string(),
             ),
-            // Spaces are escaped; a newline/control service is
-            // refused outright, never an extra record.
+            // A space-bearing service is not a bus name and a
+            // newline/control service is refused outright:
+            // neither becomes a pin or an extra record.
             ("evil app".to_string(), "/x".to_string()),
             ("evil\ntoggle wifi on".to_string(), "/y".to_string()),
             ("bad".to_string(), "not-a-path".to_string()),
@@ -958,18 +963,23 @@ future-thing xyz
             ),
         ];
         let text = serialize_with_tray_pins(&state, &pins);
-        assert_eq!(text.matches("tray-pin ").count(), 2, "{text}");
+        assert_eq!(text.matches("tray-pin ").count(), 1, "{text}");
         assert!(!text.contains("\ntoggle wifi on\ntray"), "{text}");
         let (_back, repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
         assert!(repairs.is_empty(), "{repairs:?}");
-        assert_eq!(back_pins.len(), 2);
-        assert_eq!(back_pins[1].0, "evil app");
+        assert_eq!(
+            back_pins,
+            vec![(
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string()
+            )]
+        );
         // Malformed / duplicate / over-cap pins become notes.
         let mut hostile = String::from(
-            "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin a relative\ntray-pin a /x\ntray-pin a /x\n",
+            "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin org.example.A relative\ntray-pin org.example.A /x\ntray-pin org.example.A /x\n",
         );
         for i in 0..MAX_TRAY_PINS + 5 {
-            hostile.push_str(&format!("tray-pin svc{i} /p{i}\n"));
+            hostile.push_str(&format!("tray-pin org.example.Svc{i} /p{i}\n"));
         }
         let (_s, repairs, pins) = deserialize_with_tray_pins(&hostile).unwrap();
         assert_eq!(pins.len(), MAX_TRAY_PINS);
@@ -1012,14 +1022,18 @@ future-thing xyz
     #[cfg(unix)]
     #[test]
     fn depth_tray_pin_unicode_whitespace_roundtrips_and_repairs_bounded() {
+        // Unicode-whitespace identities are not bus names /
+        // object paths: refused outright (proof15), never
+        // escaped into a pin that can never match an item.
         let state = QuickState::default();
         let pins = vec![(
             "svc\u{a0}name".to_string(),
             "/Status\u{2003}Item".to_string(),
         )];
         let text = serialize_with_tray_pins(&state, &pins);
+        assert!(!text.contains("tray-pin "), "{text}");
         let (_back, _repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
-        assert_eq!(back_pins, pins);
+        assert!(back_pins.is_empty());
         let mut hostile = String::from("crabby-quicksettings 1\n");
         for i in 0..500 {
             hostile.push_str(&format!("bogus{i} x\n"));

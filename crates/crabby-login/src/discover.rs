@@ -211,18 +211,16 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // of range): claiming the name only for accepted rows
         // let a later row present a different shell/uid under
         // an identity authentication resolves to the first row.
-        if seen_names.contains(username) {
-            continue;
-        }
-        seen_names.insert(username.to_string());
-        // Locked/passwordless password field: not login-ready
-        // (proof14, mirroring crabby-lock).
-        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
-            continue;
-        }
+        // Claim name and (canonical) uid independently, as in
+        // crabby-lock: a duplicate-name row still claims its
+        // uid and vice versa. A locked/nologin first row
+        // claims its uid too (proof15), so the locked check
+        // runs only after both claims.
+        let name_claimed = !seen_names.insert(username.to_string());
         // Canonical uid AND gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
-        // the identity other passwd readers resolve.
+        // the identity other passwd readers resolve, and a
+        // non-canonical row claims no uid.
         let canonical_id = |v: &str| -> Option<u32> {
             if v.is_empty()
                 || v.len() > 10
@@ -233,15 +231,27 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             }
             v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
         };
-        let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
-            continue;
+        let canonical = match (canonical_id(f[2]), canonical_id(f[3])) {
+            (Some(uid), Some(_gid)) => Some(uid),
+            _ => None,
         };
         // Same for uid resolution (getpwuid): the first row
         // with a uid shadows later rows even if filtered.
-        if seen_uids.contains(&uid) {
+        let uid_claimed = match canonical {
+            Some(uid) => !seen_uids.insert(uid),
+            None => false,
+        };
+        if name_claimed || uid_claimed {
             continue;
         }
-        seen_uids.insert(uid);
+        let Some(uid) = canonical else {
+            continue;
+        };
+        // Locked/passwordless password field: not login-ready
+        // (proof14, mirroring crabby-lock).
+        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+            continue;
+        }
         let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
@@ -454,12 +464,14 @@ pub fn parse_desktop_session(
     })
 }
 
-/// Whether a session file explicitly hides itself
-/// (`Hidden`/`NoDisplay` non-false in `[Desktop Entry]`).
-/// A trusted hidden file in a higher-priority directory
+/// Whether a session file explicitly hides or restricts
+/// itself (`Hidden`/`NoDisplay` non-false, or any
+/// `OnlyShowIn`/`NotShowIn`, in `[Desktop Entry]`).
+/// A trusted such file in a higher-priority directory
 /// masks the same id in lower directories (XDG desktop-id
-/// shadowing); without this, deleting/hiding a session in
-/// /usr/local resurrects the /usr/share copy.
+/// shadowing); without this, deleting/hiding/restricting a
+/// session in /usr/local resurrects the /usr/share copy
+/// (proof15 for the ShowIn restrictions).
 fn desktop_session_is_hidden(content: &str) -> bool {
     if content.len() as u64 > MAX_DESKTOP_BYTES {
         return false;
@@ -485,8 +497,9 @@ fn desktop_session_is_hidden(content: &str) -> bool {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if matches!(key.trim(), "NoDisplay" | "Hidden")
-            && !value.trim().eq_ignore_ascii_case("false")
+        let key = key.trim();
+        if (matches!(key, "NoDisplay" | "Hidden") && !value.trim().eq_ignore_ascii_case("false"))
+            || matches!(key, "OnlyShowIn" | "NotShowIn")
         {
             return true;
         }
@@ -602,10 +615,10 @@ fn discover_sessions_capped(
                 seen_ids.insert(id.to_string());
                 sessions.push(session);
             } else if desktop_session_is_hidden(&content) {
-                // Trusted (checked above) explicit hide:
-                // claim the id so a lower-priority duplicate
-                // cannot resurrect it. Merely invalid files
-                // do not mask.
+                // Trusted (checked above) explicit hide or
+                // ShowIn restriction: claim the id so a
+                // lower-priority duplicate cannot resurrect
+                // it. Merely invalid files do not mask.
                 seen_ids.insert(id.to_string());
             }
         }

@@ -451,7 +451,14 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         for line in t.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("Soft blocked:") {
-                if entries.last().is_none_or(|e| e.1.is_some()) {
+                // A second Soft line under one header is
+                // malformed, not a second radio (proof15):
+                // it used to spawn an untyped entry that
+                // verified wifi-off/airplane-on.
+                if entries.last().is_some_and(|e| e.1.is_some()) {
+                    return None;
+                }
+                if entries.is_empty() {
                     entries.push((None, None, None));
                 }
                 let entry = entries.last_mut().unwrap();
@@ -463,18 +470,25 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 }
                 entry.2 = Some(yes_no(v)?);
             } else if !line.is_empty() {
-                // Header: `0: phy0: Wireless LAN`. Anything
-                // else starts an untyped entry whose blocked
-                // lines count only for airplane (all radios).
-                let ty = line
-                    .splitn(3, ": ")
-                    .nth(2)
-                    .filter(|_| {
-                        line.split(':')
-                            .next()
-                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    })
-                    .map(str::to_string);
+                // Header: `0: phy0: Wireless LAN` exactly
+                // (numeric index, spaceless name, non-empty
+                // type). Anything else starts an untyped
+                // entry: it can disprove a claim (a blocked
+                // radio exists) but never verify one, since
+                // the enumeration is not known complete.
+                let mut parts = line.splitn(3, ": ");
+                let ty = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(index), Some(name), Some(ty))
+                        if !index.is_empty()
+                            && index.bytes().all(|b| b.is_ascii_digit())
+                            && !name.is_empty()
+                            && !name.chars().any(char::is_whitespace)
+                            && !ty.trim().is_empty() =>
+                    {
+                        Some(ty.trim().to_string())
+                    }
+                    _ => None,
+                };
                 entries.push((ty, None, None));
             }
         }
@@ -494,8 +508,12 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 .collect(),
         )
     };
-    let rfkill_for = |t: &str, types: &[&str]| -> Option<Vec<(bool, bool)>> {
-        let radios: Vec<(bool, bool)> = rfkill(t)?
+    // Matching typed radios plus whether any untyped entry
+    // was present (which blocks verification, not disproof).
+    let rfkill_for = |t: &str, types: &[&str]| -> Option<(Vec<(bool, bool)>, bool)> {
+        let entries = rfkill(t)?;
+        let has_untyped = entries.iter().any(|(ty, _, _)| ty.is_none());
+        let radios: Vec<(bool, bool)> = entries
             .into_iter()
             .filter(|(ty, _, _)| {
                 types.is_empty()
@@ -505,7 +523,7 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             })
             .map(|(_, soft, hard)| (soft, hard))
             .collect();
-        (!radios.is_empty()).then_some(radios)
+        (!radios.is_empty()).then_some((radios, has_untyped))
     };
     // wpctl `Volume: 0.50` / `Volume: 0.50 [MUTED]`, exactly
     // one line, plain decimal only (no scientific/signed).
@@ -545,19 +563,24 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             _ => None,
         },
         (Change::Toggle(Toggle::Wifi, on), "rfkill") => {
-            let radios = rfkill_for(text, &["Wireless LAN", "WLAN"])?;
+            let (radios, has_untyped) = rfkill_for(text, &["Wireless LAN", "WLAN"])?;
             if *on {
                 if radios.iter().all(|(soft, hard)| *soft || *hard) {
                     Some(false)
                 } else {
                     None
                 }
+            } else if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                // Verified off only on a complete typed
+                // enumeration; an untyped entry might be a
+                // second radio of this type still unblocked.
+                (!has_untyped).then_some(true)
             } else {
-                Some(radios.iter().all(|(soft, hard)| *soft || *hard))
+                Some(false)
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
-            let radios = rfkill_for(text, &["Bluetooth"])?;
+            let (radios, has_untyped) = rfkill_for(text, &["Bluetooth"])?;
             if *on {
                 // Unblocked is not powered on: rfkill alone can
                 // only disprove "on" (blocked), never verify it.
@@ -566,8 +589,13 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 } else {
                     None
                 }
+            } else if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                // Verified off only on a complete typed
+                // enumeration; an untyped entry might be a
+                // second radio of this type still unblocked.
+                (!has_untyped).then_some(true)
             } else {
-                Some(radios.iter().all(|(soft, hard)| *soft || *hard))
+                Some(false)
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
@@ -582,11 +610,24 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
-            let radios = rfkill_for(text, &[])?;
+            let (radios, has_untyped) = rfkill_for(text, &[])?;
             if *on {
-                Some(radios.iter().all(|(soft, _)| *soft))
+                if radios.iter().any(|(soft, _)| !*soft) {
+                    Some(false)
+                } else if has_untyped {
+                    // All listed radios blocked, but an
+                    // untyped entry means the enumeration
+                    // is not known complete: unverifiable.
+                    None
+                } else {
+                    Some(true)
+                }
+            } else if radios.iter().any(|(soft, hard)| *soft || *hard) {
+                Some(false)
+            } else if has_untyped {
+                None
             } else {
-                Some(radios.iter().all(|(soft, hard)| !*soft && !*hard))
+                Some(true)
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "nmcli") => {

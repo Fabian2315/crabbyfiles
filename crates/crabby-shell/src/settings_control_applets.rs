@@ -1841,14 +1841,21 @@ impl UserState {
                         st.view = v;
                     }
                 }
+                // Unknown ids are dropped at insert time, not
+                // after the caps fill: otherwise a run of unknown
+                // ids crowds out later known favourites/recents.
                 "favourite" => {
-                    if st.favourites.len() < MAX_FAVOURITES {
-                        st.favourites.insert(value.trim().to_string());
+                    let id = value.trim();
+                    if applet(id).is_some() && st.favourites.len() < MAX_FAVOURITES {
+                        st.favourites.insert(id.to_string());
                     }
                 }
                 "recent" => {
                     let id = value.trim().to_string();
-                    if !st.recent.contains(&id) && st.recent.len() < MAX_RECENT {
+                    if applet(&id).is_some()
+                        && !st.recent.contains(&id)
+                        && st.recent.len() < MAX_RECENT
+                    {
                         st.recent.push_back(id);
                     }
                 }

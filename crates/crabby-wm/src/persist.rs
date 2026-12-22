@@ -587,15 +587,28 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 }
             }
             Some("mru") if parts.len() == 2 => {
-                mru = parse_ids(parts[1]);
+                let (ids, junk) = parse_ids(parts[1]);
+                mru = ids;
+                report.dropped_refs += junk;
             }
             Some("z") if parts.len() == 2 => {
-                z = parse_ids(parts[1]);
+                let (ids, junk) = parse_ids(parts[1]);
+                z = ids;
+                report.dropped_refs += junk;
             }
             _ => report.dropped_lines += 1,
         }
     }
 
+    // The serializer always emits policy/layout/mru/z; a
+    // missing singleton is a truncated/damaged file, never a
+    // clean restore just because defaults happen to match.
+    // (`focused` is legitimately absent when nothing is focused.)
+    for key in ["policy", "layout", "mru", "z"] {
+        if !seen_singletons.contains(key) {
+            report.dropped_lines += 1;
+        }
+    }
     // Repair: ids share one allocation space across kinds, so
     // an id used by two kinds is a collision even when each
     // kind is internally unique. Keep the first occurrence in
@@ -751,15 +764,28 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     (wm, report)
 }
 
-fn parse_ids(s: &str) -> Vec<u64> {
+/// Parse an mru/z id list, returning the ids plus how many
+/// tokens were junk (non-canonical, empty, or past the cap):
+/// dropped tokens are reported, never silently filtered
+/// into a clean restore.
+fn parse_ids(s: &str) -> (Vec<u64>, usize) {
     if s.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     // Bounded: more refs than the window cap can never resolve.
-    s.split(',')
-        .take(MAX_RESTORED_WINDOWS * 2)
-        .filter_map(parse_id)
-        .collect()
+    let mut ids = Vec::new();
+    let mut junk = 0usize;
+    for (i, token) in s.split(',').enumerate() {
+        if i >= MAX_RESTORED_WINDOWS * 2 {
+            junk += 1;
+            continue;
+        }
+        match parse_id(token) {
+            Some(id) => ids.push(id),
+            None => junk += 1,
+        }
+    }
+    (ids, junk)
 }
 
 /// Cap on a session file (1024 windows with capped titles is

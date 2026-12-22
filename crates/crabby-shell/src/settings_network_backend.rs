@@ -107,7 +107,11 @@ fn valid_passphrase(p: &str) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReadBack {
     pub argv: Vec<String>,
-    /// Substrings (case-insensitive) that must all appear.
+    /// Exact read-back lines (or `:`-field prefixes of a line,
+    /// e.g. `Hotspot` in `Hotspot:wlan0`) that must all appear.
+    /// Never substring-matched: `*:Home` must not verify against
+    /// a different in-use SSID such as `*:HomeNetEvil`. An empty
+    /// list verifies nothing and can never report verified.
     pub must_contain: Vec<String>,
     /// Substrings (case-insensitive) that must not appear.
     pub must_not_contain: Vec<String>,
@@ -235,6 +239,12 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
     }
     let mut last_reason = String::new();
     for (via, steps) in &plan.alternatives {
+        // A vacuous alternative ran no backend at all; it can
+        // never count as applied, verified or otherwise.
+        if steps.is_empty() || steps.iter().any(|step| step.is_empty()) {
+            last_reason = format!("{via} plan has no steps; nothing ran");
+            continue;
+        }
         let mut ok = true;
         for step in steps {
             match runner.run(step) {
@@ -270,13 +280,19 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
                 via,
                 verified: false,
             },
+            Some(rb) if rb.must_contain.is_empty() || rb.argv.is_empty() => {
+                NetOutcome::Unverified {
+                    via,
+                    detail: "read-back checks nothing (empty must_contain)".into(),
+                }
+            }
             Some(rb) => match runner.run(&rb.argv) {
                 Ok(out) if out.success => {
                     let hay = out.stdout.to_ascii_lowercase();
                     let missing: Vec<&str> = rb
                         .must_contain
                         .iter()
-                        .filter(|n| !hay.contains(&n.to_ascii_lowercase()))
+                        .filter(|n| !read_back_line_matches(&out.stdout, n))
                         .map(|s| s.as_str())
                         .collect();
                     let present: Vec<&str> = rb
@@ -317,6 +333,23 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
             last_reason
         },
     }
+}
+
+/// A must_contain needle matches only a whole read-back line,
+/// or a line whose next character after the needle is the `:`
+/// field separator (so `Hotspot` matches `Hotspot:wlan0` but
+/// `*:Home` does not match `*:HomeNetEvil`).
+fn read_back_line_matches(stdout: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    stdout.lines().any(|line| {
+        let line = line.trim_end();
+        line == needle
+            || line
+                .strip_prefix(needle)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 fn first_line(s: &str) -> &str {

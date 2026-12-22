@@ -220,8 +220,12 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
     // First row for a name claims it, even when filtered
     // (nologin/system uid): NSS resolves the first row, so
     // a later same-name login row is a different identity
-    // than the credential check would use.
+    // than the credential check would use. Same for a uid
+    // (proof15): a locked/nologin first row for uid 1000
+    // claims that uid, so a later valid row under another
+    // name is not listed as the signed-in identity.
     let mut claimed_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for line in content.lines() {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded username/uid/shell is a different
@@ -239,10 +243,26 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // is a malformed row, not alice. Fields are exact, and
         // uid/gid must be canonical decimal spellings.
         let username = f[0];
-        if !claimed_names.insert(username.to_string()) {
+        // Claim name and (canonical) uid independently: a
+        // duplicate-name row still claims its uid, and a
+        // duplicate-uid row still claims its name, so neither
+        // filtered row can be bypassed via the other key.
+        // A non-canonical uid/gid claims no uid: it is not
+        // the identity other passwd readers resolve and must
+        // not shadow the canonical row.
+        let name_claimed = !claimed_names.insert(username.to_string());
+        let canonical = match (parse_canonical_id(f[2]), parse_canonical_id(f[3])) {
+            (Some(uid), Some(_gid)) => Some(uid),
+            _ => None,
+        };
+        let uid_claimed = match canonical {
+            Some(uid) => !claimed_uids.insert(uid),
+            None => false,
+        };
+        if name_claimed || uid_claimed {
             continue;
         }
-        let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
+        let Some(uid) = canonical else {
             continue;
         };
         let shell = f[6];
@@ -310,25 +330,46 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     // the signed-in list and the auth identity can name
     // different accounts for the same uid. Two distinct such
     // names for one uid is ambiguous identity evidence: fail
-    // closed, no first-wins. (A nologin alias is not a login
-    // identity and does not create that ambiguity; for
+    // closed, no first-wins. (A locked/nologin first row
+    // claims the uid, proof15; a later nologin alias after a
+    // valid first row does not create ambiguity. For
     // non-login uids like root there is no shell requirement.)
     // Scan every line (content is byte-bounded above): an
     // alias row past any line cap would otherwise hide the
     // ambiguity.
     let login_range = (1000..=59999).contains(&uid);
     let mut found: Option<&str> = None;
+    let mut claimed = false;
     for line in content.lines() {
         if line.len() > 4096 || line.chars().count() > 4096 {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() == 7
-            && parse_canonical_id(f[2]) == Some(uid)
-            && parse_canonical_id(f[3]).is_some()
-            && is_valid_username(f[0])
-            && (!login_range || is_login_shell(f[6]))
+        if f.len() != 7
+            || parse_canonical_id(f[2]) != Some(uid)
+            || parse_canonical_id(f[3]).is_none()
         {
+            continue;
+        }
+        if !claimed {
+            claimed = true;
+            // The first canonical row for this uid is the
+            // identity NSS resolves (proof15): if it is not
+            // a login-ready identity (invalid name, or for a
+            // login-range uid a locked/passwordless field or
+            // a non-login shell), no later row under another
+            // name may be resolved in its place.
+            if !is_valid_username(f[0])
+                || (login_range
+                    && (f[1].is_empty()
+                        || f[1].starts_with('!')
+                        || f[1].starts_with('*')
+                        || !is_login_shell(f[6])))
+            {
+                return None;
+            }
+        }
+        if is_valid_username(f[0]) && (!login_range || is_login_shell(f[6])) {
             match found {
                 Some(prev) if prev != f[0] => return None,
                 _ => found = Some(f[0]),
@@ -1013,14 +1054,16 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             sensitive,
         };
         if let Some(&slot) = out_index.get(&id) {
+            // Sensitivity ORs across duplicates whatever
+            // their timestamps/order (proof15; proof14 was
+            // equal timestamps): a benign newer/older twin
+            // must not erase a sensitive row's classification,
+            // even when the newer row wins display.
+            let sensitive = out[slot].sensitive || note.sensitive;
             if created > out[slot].at_unix {
                 out[slot] = note;
-            } else if created == out[slot].at_unix {
-                // Equal timestamps are conflicting evidence,
-                // not newer (proof14): sensitivity ORs, the
-                // first row's content stands.
-                out[slot].sensitive |= note.sensitive;
             }
+            out[slot].sensitive = sensitive;
         } else if seen_ids.contains(&id) {
             continue; // a read row already claimed this id
         } else {
@@ -2651,11 +2694,13 @@ mod proof2_tests {
                        bob:x:1000:1000:Bob:/home/bob:/bin/bash\n\
                        carol:x:1001:1001:Carol:/home/carol:/bin/true\n\
                        dave:x:+1002:1002:Dave:/home/dave:/bin/bash\n";
+        // proof15: alice's nologin first row claims uid 1000,
+        // so bob's later valid row for that uid is neither
+        // listed nor resolved as the signed-in identity
+        // (supersedes the earlier bob-listed expectation).
         let users = parse_passwd_users(content, Some(1000));
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].id, "bob");
-        assert!(users[0].signed_in);
-        assert_eq!(username_for_uid(content, 1000).as_deref(), Some("bob"));
+        assert!(users.is_empty(), "{users:?}");
+        assert_eq!(username_for_uid(content, 1000), None);
         // $USER never overrides a known uid.
         assert_eq!(
             current_username(Some(content), Some(4242), Some("alice")),

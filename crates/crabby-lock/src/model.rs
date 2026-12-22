@@ -261,31 +261,32 @@ fn fold_for_sensitivity(text: &str) -> String {
                     char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
                 }
             }
-            // Modifier letters + accented vowels (proof14):
-            // they spell the keyword visually.
-            '\u{1d43}' | '\u{e0}'..='\u{e5}' => 'a',
+            // Modifier letters + accented vowels (proof14
+            // lowercase, proof15 uppercase): they spell the
+            // keyword visually in either case.
+            '\u{1d43}' | '\u{e0}'..='\u{e5}' | '\u{c0}'..='\u{c5}' => 'a',
             '\u{1d47}' => 'b',
-            '\u{1d9c}' | '\u{e7}' => 'c',
+            '\u{1d9c}' | '\u{e7}' | '\u{c7}' => 'c',
             '\u{1d48}' | '\u{1d30}' => 'd',
-            '\u{1d49}' | '\u{e8}'..='\u{eb}' => 'e',
+            '\u{1d49}' | '\u{e8}'..='\u{eb}' | '\u{c8}'..='\u{cb}' => 'e',
             '\u{da0}' => 'f',
             '\u{1d4d}' => 'g',
             '\u{2b0}' => 'h',
-            '\u{2071}' | '\u{ec}'..='\u{ef}' => 'i',
+            '\u{2071}' | '\u{ec}'..='\u{ef}' | '\u{cc}'..='\u{cf}' => 'i',
             '\u{2b2}' => 'j',
             '\u{1d4f}' => 'k',
             '\u{2e1}' => 'l',
             '\u{1d50}' => 'm',
-            '\u{207f}' | '\u{f1}' => 'n',
-            '\u{1d52}' | '\u{f2}'..='\u{f6}' => 'o',
+            '\u{207f}' | '\u{f1}' | '\u{d1}' => 'n',
+            '\u{1d52}' | '\u{f2}'..='\u{f6}' | '\u{d2}'..='\u{d6}' => 'o',
             '\u{1d56}' => 'p',
             '\u{2b3}' | '\u{1d3f}' => 'r',
             '\u{2e2}' => 's',
             '\u{1d57}' => 't',
-            '\u{1d58}' | '\u{f9}'..='\u{fc}' => 'u',
+            '\u{1d58}' | '\u{f9}'..='\u{fc}' | '\u{d9}'..='\u{dc}' => 'u',
             '\u{2b7}' => 'w',
             '\u{2e3}' => 'x',
-            '\u{2b8}' | '\u{fd}' | '\u{ff}' => 'y',
+            '\u{2b8}' | '\u{fd}' | '\u{ff}' | '\u{dd}' => 'y',
             '\u{1dbb}' => 'z',
             // Latin small capitals (proof13): they spell the
             // keyword visually while folding to nothing above.
@@ -358,9 +359,14 @@ fn fold_for_sensitivity(text: &str) -> String {
             || matches!(
                 c,
                 '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
+                    | '\u{2060}'..='\u{2069}' | '\u{00ad}'
+                    // Combining diacriticals (proof15):
+                    // `pa\u{301}ssword` displays as the keyword
+                    // with an accent, so the mark folds away.
+                    | '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                    | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+                    | '\u{fe20}'..='\u{fe2f}'
                     | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{20e3}'
                     | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
             )
         {
@@ -508,6 +514,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '('
                 | ')'
                 | ':'
+                | ';'
                 | '_'
                 | ','
                 | '|'
@@ -516,32 +523,30 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '\u{2022}'
                 | '\u{2013}'
                 | '\u{2014}'
+                // Unicode spaces (thin space proof15, and
+                // its kin) separate digit groups visually.
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
         )
     };
+    // Single pass: separators between digit groups keep the
+    // run alive however wide the padding (proof15: ten
+    // spaces), but any other character ends it. A separator
+    // run with no following digit adds nothing.
     let mut run = 0usize;
-    let mut i = 0usize;
-    while i < digits.len() {
-        if digits[i].is_ascii_digit() {
+    for c in digits {
+        if c.is_ascii_digit() {
             run += 1;
-            i += 1;
-        } else if is_sep(digits[i])
-            && run > 0
-            && digits[i + 1..]
-                .iter()
-                .take(8)
-                .find(|c| !is_sep(**c))
-                .is_some_and(|c| c.is_ascii_digit())
-        {
-            i += 1; // separator inside a digit run, e.g. "(123) 456"
-        } else {
             if run >= 6 {
                 return true;
             }
+        } else if is_sep(c) && run > 0 {
+            // Separator inside a digit run, e.g. "(123) 456".
+        } else {
             run = 0;
-            i += 1;
         }
     }
-    run >= 6
+    false
 }
 
 pub fn preview_notification(

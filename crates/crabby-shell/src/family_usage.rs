@@ -78,6 +78,13 @@ fn invalid_input(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// Child identity is case-insensitive, matching the family
+/// model's child lookup and duplicate check: "Kid" and "kid"
+/// are the same child, never two usage totals.
+fn same_child(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 fn invalid_data(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -235,7 +242,7 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<Entry>> {
         let used_mins: u32 = mins.parse().map_err(|_| corrupt("used_mins overflows"))?;
         if entries
             .iter()
-            .any(|e: &Entry| e.child == child && e.date == date)
+            .any(|e: &Entry| same_child(&e.child, child) && e.date == date)
         {
             return Err(corrupt("duplicate child/date entry"));
         }
@@ -279,7 +286,7 @@ pub fn record_usage(
     entries.retain(|e| days - e.days < RETENTION_DAYS);
     let total = match entries
         .iter_mut()
-        .find(|e| e.child == child && e.date == date)
+        .find(|e| same_child(&e.child, child) && e.date == date)
     {
         Some(e) => {
             e.used_mins = e.used_mins.saturating_add(add_mins);
@@ -313,7 +320,7 @@ pub fn used_minutes(roots: &BackendRoots, child: &str, date: &str) -> io::Result
     let entries = load_entries(roots)?;
     Ok(entries
         .iter()
-        .find(|e| e.child == child && e.date == date)
+        .find(|e| same_child(&e.child, child) && e.date == date)
         .map(|e| e.used_mins)
         .unwrap_or(0))
 }

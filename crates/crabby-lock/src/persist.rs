@@ -386,7 +386,28 @@ impl LockPrefs {
             };
             if seen.contains(&key) {
                 let raw = parts[1..].join("\t");
-                if !conflicted.contains(&key)
+                // Only a *valid* differing duplicate is
+                // conflicting evidence (proof15): a malformed
+                // duplicate is garbage, not a second value,
+                // and must not reset a strict first value to
+                // the weaker default.
+                let valid_duplicate = match key {
+                    "idle" => {
+                        parts.len() == 2
+                            && (parts[1] == "never" || canonical_u32(parts[1]).is_some())
+                    }
+                    "suspend" | "lid" | "media" | "switching" => {
+                        parts.len() == 2 && parse_flag(parts[1]).is_some()
+                    }
+                    "grace" => parts.len() == 2 && canonical_i64(parts[1]).is_some(),
+                    "privacy" => parts.len() == 2 && parse_privacy(parts[1]).is_some(),
+                    "a11y" => {
+                        parts.len() == 6 && parts[1..].iter().all(|v| parse_flag(v).is_some())
+                    }
+                    _ => false,
+                };
+                if valid_duplicate
+                    && !conflicted.contains(&key)
                     && first_raw.iter().any(|(k, v)| *k == key && *v != raw)
                 {
                     conflicted.push(key);

@@ -751,16 +751,27 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = id.starts_with("user:")
-            || id.starts_with("session:")
-            || id.starts_with("locale-")
-            || id.starts_with("kb-")
-            || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state (proof15, mirroring crabby-lock):
+        // a modal-blocked or invalid/out-of-range id changes
+        // nothing, and rewriting the prefs file then would
+        // clobber an external change with stale in-memory
+        // choices.
+        let before = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
         self.activate_inner(id);
-        if prefs_relevant {
+        let after = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
+        if after != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }

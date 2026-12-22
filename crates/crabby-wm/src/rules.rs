@@ -444,7 +444,7 @@ pub struct ResolvedPlacement {
 /// to a different RuleSet with same name/index, still
 /// consumed once-rules). 0 is the unsealed value.
 fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
-    if resolved.matched_rule_indices.is_empty() {
+    if resolved.matched_rule_indices.is_empty() && resolved.matched_rules.is_empty() {
         return 0;
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -455,6 +455,11 @@ fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
         }
     };
     mix(&set_id.to_le_bytes());
+    // Bind both lengths: zip alone would ignore an appended
+    // index (or name) past the shorter vec, leaving the seal
+    // intact over a matched set resolve never produced.
+    mix(&resolved.matched_rule_indices.len().to_le_bytes());
+    mix(&resolved.matched_rules.len().to_le_bytes());
     for (index, name) in resolved
         .matched_rule_indices
         .iter()

@@ -303,6 +303,12 @@ pub fn execute_plan(
     }
     let mut last_reason = String::new();
     for (via, steps) in &plan.alternatives {
+        // A vacuous alternative ran no backend at all; it can
+        // never count as applied.
+        if steps.is_empty() || steps.iter().any(|step| step.is_empty()) {
+            last_reason = format!("{via} plan has no steps; nothing ran");
+            continue;
+        }
         let mut ok = true;
         for step in steps {
             match runner.run(step) {
@@ -683,11 +689,25 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
     if lines.len() >= 2 && lines[0].contains("WIFI") {
         let heads: Vec<&str> = lines[0].split_whitespace().collect();
         let vals: Vec<&str> = lines[1].split_whitespace().collect();
+        let mut seen_wifi = false;
+        let mut seen_wwan = false;
         for (h, v) in heads.iter().zip(vals.iter()) {
-            let on = *v == "enabled";
+            // Only the tool's own vocabulary is definite state;
+            // any other value is unknown, never read as "off".
+            let on = match *v {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => None,
+            };
             match *h {
-                "WIFI" => st.wifi = Some(on),
-                "WWAN" => st.wwan = Some(on),
+                "WIFI" if !seen_wifi => {
+                    seen_wifi = true;
+                    st.wifi = on;
+                }
+                "WWAN" if !seen_wwan => {
+                    seen_wwan = true;
+                    st.wwan = on;
+                }
                 _ => {}
             }
         }
@@ -699,27 +719,66 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
 }
 
 /// `rfkill list` blocks; reports whether any wlan/bluetooth device
-/// is soft-blocked (first match per type wins).
+/// is soft-blocked (first block per type wins). Only `yes`/`no`
+/// are definite: a garbage soft/hard value is unknown state, and
+/// a hard-blocked wlan never reads as on.
 pub fn parse_rfkill(text: &str) -> RadioState {
-    let mut st = RadioState::default();
+    // Outer None = not seen yet; inner None = seen but garbage.
+    let mut wlan_soft: Option<Option<bool>> = None;
+    let mut wlan_hard: Option<Option<bool>> = None;
+    let mut bt_soft: Option<Option<bool>> = None;
     let mut kind = "";
+    let mut kind_is_first_block = false;
+    let mut seen_kinds: Vec<&str> = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
-            kind = "wlan";
+        let header = if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            Some("wlan")
         } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
-            kind = "bluetooth";
-        } else if let Some(v) = l.strip_prefix("Soft blocked:") {
-            let blocked = v.trim() == "yes";
+            Some("bluetooth")
+        } else {
+            None
+        };
+        if let Some(k) = header {
+            kind = k;
+            kind_is_first_block = !seen_kinds.contains(&k);
+            if kind_is_first_block {
+                seen_kinds.push(k);
+            }
+            continue;
+        }
+        if !kind_is_first_block {
+            continue;
+        }
+        let parse_blocked = |v: &str| match v.trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = l.strip_prefix("Soft blocked:") {
             match kind {
-                "wlan" if st.wifi.is_none() => st.wifi = Some(!blocked),
-                "bluetooth" if st.bluetooth_soft_blocked.is_none() => {
-                    st.bluetooth_soft_blocked = Some(blocked)
-                }
+                "wlan" if wlan_soft.is_none() => wlan_soft = Some(parse_blocked(v)),
+                "bluetooth" if bt_soft.is_none() => bt_soft = Some(parse_blocked(v)),
                 _ => {}
+            }
+        } else if let Some(v) = l.strip_prefix("Hard blocked:") {
+            if kind == "wlan" && wlan_hard.is_none() {
+                wlan_hard = Some(parse_blocked(v));
             }
         }
     }
+    let mut st = RadioState::default();
+    st.wifi = match (wlan_soft, wlan_hard) {
+        // Hard-blocked is definitely off whatever soft says.
+        (_, Some(Some(true))) => Some(false),
+        (Some(Some(soft)), Some(Some(false))) => Some(!soft),
+        // Soft known but hard state missing/garbage: the radio
+        // could still be hard-blocked, so "on" is not definite;
+        // soft-blocked alone is definitely off.
+        (Some(Some(true)), _) => Some(false),
+        _ => None,
+    };
+    st.bluetooth_soft_blocked = bt_soft.flatten();
     st
 }
 

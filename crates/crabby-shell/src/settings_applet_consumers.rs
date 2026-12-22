@@ -229,11 +229,30 @@ pub fn effective_timeouts_now(
 ) -> settings_power_plans::EffectiveTimeouts {
     let prefix = if on_ac { "ac" } else { "dc" };
     if let Ok(Some(text)) = read_bounded_regular(&power_plan_file(roots)) {
+        // The synced file is machine-written with canonical
+        // bounded decimals, each key once. Anything else —
+        // duplicated key, sign/leading-zero/whitespace form, or
+        // a value past the power-plan timeout bound — is not
+        // adopted; fall through to backend state/defaults.
         let get = |key: &str| -> Option<u32> {
-            text.lines()
+            let mut values = text
+                .lines()
                 .filter_map(|l| l.split_once('='))
-                .find(|(k, _)| k.trim() == key)
-                .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v);
+            let v = values.next()?;
+            if values.next().is_some() {
+                return None;
+            }
+            if v.is_empty()
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>()
+                .ok()
+                .filter(|mins| *mins <= settings_power_plans::MAX_TIMEOUT_MINS)
         };
         if let (Some(d), Some(s), Some(h)) = (
             get(&format!("{prefix}.display_mins")),

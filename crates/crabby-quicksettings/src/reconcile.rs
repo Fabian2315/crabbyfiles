@@ -163,10 +163,13 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        // Clamp both ends: a forged probe value over 100 would
-        // otherwise drift forever (adoption clamps to 100, the
-        // next tick still compares against 255).
-        let actual = actual.clamp(Slider::Brightness.floor(), 100);
+        // Clamp only the top: a forged probe value over 100
+        // would otherwise drift forever (adoption clamps to
+        // 100, the next tick still compares against 255).
+        // Actual 0 is a real dark panel, not the slider
+        // floor: clamping it up to the floor reported a
+        // model at the floor as in sync with a dark screen.
+        let actual = actual.min(100);
         if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
             entries.push(DriftKind::Brightness {
                 model: state.brightness,

@@ -342,8 +342,13 @@ impl GreeterPrefs {
     }
 
     /// Tolerant parse: foreign header = defaults, garbled
-    /// lines skipped. First value wins per key (an appended
-    /// forged line cannot override), values are bounded and
+    /// lines skipped. Two different valid values for one key
+    /// are conflicting evidence and reset that key to its
+    /// default (proof15, mirroring lock proof14), so neither
+    /// an appended nor a prepended forged row can pick the
+    /// remembered choice; identical duplicates are not a
+    /// conflict and a malformed duplicate does not reset a
+    /// valid first value. Values are bounded and
     /// control-free, and the a11y row must be strict 0/1 flags
     /// or the defaults are kept whole.
     pub fn deserialize(text: &str) -> GreeterPrefs {
@@ -356,17 +361,49 @@ impl GreeterPrefs {
             Some("crabby-greeter\t1") => {}
             _ => return prefs,
         }
-        // First value wins per key even when that value is
+        // First row claims its key even when that value is
         // invalid: an appended line must not become the
         // remembered choice just because the first line for
         // the key was oversize or garbled.
         let mut seen: Vec<&str> = Vec::new();
+        // First *valid* raw value per key, for conflict
+        // detection; a key with no valid first value has
+        // nothing a duplicate can conflict with.
+        let mut first_valid: Vec<(&str, String)> = Vec::new();
+        let mut conflicted: Vec<&str> = Vec::new();
+        // Whether a row is a valid value for its key (the
+        // same bar the apply arms below use).
+        let valid_value = |key: &str, parts: &[&str]| match key {
+            "user" | "session" | "locale" | "keyboard" => {
+                parts.len() == 2 && clean_value(parts[1]).is_some()
+            }
+            "a11y" => parts.len() == 8 && parts[1..].iter().all(|v| matches!(*v, "0" | "1")),
+            _ => false,
+        };
         for line in lines {
             let parts: Vec<&str> = line.split('\t').collect();
             let Some(key) = parts.first().copied() else {
                 continue;
             };
             if seen.contains(&key) {
+                // Conflicting valid duplicate: reset the key
+                // to default/None, never first-wins.
+                let raw = parts[1..].join("\t");
+                if valid_value(key, &parts)
+                    && !conflicted.contains(&key)
+                    && first_valid.iter().any(|(k, v)| *k == key && *v != raw)
+                {
+                    conflicted.push(key);
+                    let d = GreeterPrefs::default();
+                    match key {
+                        "user" => prefs.last_user = d.last_user,
+                        "session" => prefs.last_session = d.last_session,
+                        "locale" => prefs.locale_code = d.locale_code,
+                        "keyboard" => prefs.keyboard_code = d.keyboard_code,
+                        "a11y" => prefs.accessibility = d.accessibility,
+                        _ => {}
+                    }
+                }
                 continue;
             }
             // Only known keys claim a slot: a junk prefix must
@@ -374,6 +411,9 @@ impl GreeterPrefs {
             // in the byte-bounded file.
             if matches!(key, "user" | "session" | "locale" | "keyboard" | "a11y") {
                 seen.push(key);
+                if valid_value(key, &parts) {
+                    first_valid.push((key, parts[1..].join("\t")));
+                }
             }
             match key {
                 "user" if parts.len() == 2 => prefs.last_user = clean_value(parts[1]),
@@ -540,11 +580,14 @@ mod hostile_tests {
     use super::*;
 
     #[test]
-    fn forged_prefs_first_wins_and_values_are_bounded() {
+    fn forged_prefs_conflicting_duplicate_resets_and_values_are_bounded() {
+        // proof15 supersedes first-wins: roshan/ghost are
+        // conflicting valid values, so the user resets to
+        // None rather than either row picking it.
         let prefs = GreeterPrefs::deserialize(
             "crabby-greeter\t1\nuser\troshan\nuser\tghost\nsession\tbad%0Aname\nlocale\tde_DE.UTF-8\n",
         );
-        assert_eq!(prefs.last_user.as_deref(), Some("roshan"));
+        assert_eq!(prefs.last_user, None);
         assert_eq!(prefs.last_session, None, "control chars rejected");
         assert_eq!(prefs.locale_code.as_deref(), Some("de_DE.UTF-8"));
         let long = format!("crabby-greeter\t1\nuser\t{}\n", "x".repeat(500));

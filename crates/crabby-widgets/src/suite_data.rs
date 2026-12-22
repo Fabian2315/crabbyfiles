@@ -685,6 +685,9 @@ pub fn parse_calendar_ics(
     let mut summary_seen = false;
     let mut status_seen = false;
     let mut rrule_seen = false;
+    // Subcomponent nesting inside a VEVENT (VALARM etc.):
+    // nested fields are the subcomponent's, not the event's.
+    let mut nested = 0usize;
     for line in &logical {
         let line = line.trim();
         if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
@@ -700,12 +703,31 @@ pub fn parse_calendar_ics(
             summary_seen = false;
             status_seen = false;
             rrule_seen = false;
+            nested = 0;
+            continue;
+        }
+        if in_event && line.to_ascii_uppercase().starts_with("BEGIN:") {
+            nested += 1;
+            continue;
+        }
+        if in_event
+            && line.to_ascii_uppercase().starts_with("END:")
+            && !line.eq_ignore_ascii_case("END:VEVENT")
+            && !line.eq_ignore_ascii_case("END:VCALENDAR")
+        {
+            if nested == 0 {
+                return Err("ics: END of unopened subcomponent in VEVENT".into());
+            }
+            nested -= 1;
             continue;
         }
         if line.eq_ignore_ascii_case("END:VCALENDAR") && in_event {
             return Err("ics: VEVENT not closed before END:VCALENDAR".into());
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
+            if in_event && nested > 0 {
+                return Err("ics: VEVENT closed inside a subcomponent".into());
+            }
             if in_event && !cancelled {
                 total_events += 1;
                 if recurring {
@@ -734,7 +756,7 @@ pub fn parse_calendar_ics(
             in_event = false;
             continue;
         }
-        if !in_event {
+        if !in_event || nested > 0 {
             continue;
         }
         let Some((name_params, value)) = line.split_once(':') else {
@@ -762,6 +784,12 @@ pub fn parse_calendar_ics(
             "STATUS" if !status_seen => {
                 status_seen = true;
                 cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+            }
+            // Duplicate STATUS is conflicting evidence: a
+            // later CANCELLED must not be hidden by
+            // first-wins (proof15). Drop the event.
+            "STATUS" => {
+                cancelled = true;
             }
             _ => {}
         }

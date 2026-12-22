@@ -88,7 +88,10 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
 /// (and any other `%x`) are stripped — Crabby has no file/URL/
 /// icon to substitute, and inventing one would be worse; `%%`
 /// becomes a literal `%`. An argument that becomes empty after
-/// stripping is dropped.
+/// stripping is dropped, unless it was explicitly quoted
+/// (`""` is a real empty argv entry, preserved in place).
+/// Stripping must not manufacture an option-like argument
+/// (`%f--force`, `--%f`): that is refused, not repaired.
 ///
 /// Refused (fail closed): empty result, control characters,
 /// unterminated quote, trailing backslash, more than 64 args,
@@ -105,8 +108,11 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     {
         return Err("session Exec is empty, oversize or contains controls".into());
     }
-    let mut args: Vec<String> = Vec::new();
+    // (token, was_quoted): a quoted empty token is a real
+    // argv entry and must not be silently dropped below.
+    let mut args: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
+    let mut cur_quoted = false;
     let mut in_quotes = false;
     let mut has_cur = false;
     let mut chars = exec.chars().peekable();
@@ -115,6 +121,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             '"' => {
                 in_quotes = !in_quotes;
                 has_cur = true;
+                cur_quoted = true;
             }
             '\\' => {
                 let Some(next) = chars.next() else {
@@ -130,7 +137,8 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             // whitespace is not a Desktop Entry separator.
             ' ' if !in_quotes => {
                 if has_cur {
-                    args.push(std::mem::take(&mut cur));
+                    args.push((std::mem::take(&mut cur), cur_quoted));
+                    cur_quoted = false;
                     has_cur = false;
                 }
             }
@@ -147,7 +155,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has an unterminated quote".into());
     }
     if has_cur {
-        args.push(cur);
+        args.push((cur, cur_quoted));
     }
     // Field-code stripping. The program slot is positional:
     // if the first argument strips to empty (a bare field code
@@ -155,8 +163,9 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     // into the program slot -- that runs a binary the session
     // file never named as its program.
     let mut out: Vec<String> = Vec::new();
-    for (i, arg) in args.into_iter().enumerate() {
+    for (i, (arg, was_quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
+        let mut stripped_code = false;
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
@@ -170,6 +179,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                         if i == 0 {
                             return Err("session Exec program carries a field code".into());
                         }
+                        stripped_code = true;
                     }
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }
@@ -177,10 +187,33 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                 cleaned.push(c);
             }
         }
+        if stripped_code && cleaned.starts_with('-') {
+            // Stripping must not manufacture an option the
+            // file never wrote as one (proof15): refuse when
+            // removal changes the leading-dash count
+            // (`%f--force` -> `--force`, `-%f-force` ->
+            // `--force`) or leaves bare dashes (`--%f` ->
+            // `--`, the option terminator). An option that
+            // was already written as one (`--flag=%f`) keeps
+            // its dash count and is allowed.
+            let leading_dashes = |v: &str| v.chars().take_while(|c| *c == '-').count();
+            if leading_dashes(&cleaned) != leading_dashes(&arg) || cleaned.chars().all(|c| c == '-')
+            {
+                return Err("session Exec field code manufactures an option-like argument".into());
+            }
+        }
         if cleaned.is_empty() {
             if i == 0 {
                 return Err("session Exec program is empty after field-code stripping".into());
             }
+            if was_quoted {
+                // Explicit `""`: a real empty argv entry.
+                // Preserve it rather than shifting the
+                // remaining arguments (proof15).
+                out.push(cleaned);
+            }
+            // Unquoted empty = a bare stripped field code:
+            // dropped, as before.
         } else {
             out.push(cleaned);
         }
@@ -645,6 +678,25 @@ impl A11yLauncher {
         }
     }
 
+    /// Whether the tracked child is still running. A child
+    /// that already exited is reaped and the slot cleared,
+    /// so a later on can spawn afresh; an unqueryable child
+    /// stays tracked (never orphaned by a second spawn).
+    #[cfg(unix)]
+    fn already_running(slot: &mut Option<Child>) -> bool {
+        match slot {
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    *slot = None;
+                    false
+                }
+                Err(_) => true,
+            },
+            None => false,
+        }
+    }
+
     #[cfg(unix)]
     fn stop(slot: &mut Option<Child>, label: &str) -> String {
         match slot.take() {
@@ -674,6 +726,13 @@ impl A11yLauncher {
         match tool {
             A11yTool::ScreenReader => {
                 if on {
+                    // Double-on is an idempotent no-op
+                    // (proof15): a second spawn would orphan
+                    // the tracked child, which off could then
+                    // never stop.
+                    if Self::already_running(&mut self.reader) {
+                        return Ok("Screen reader already running (orca).".into());
+                    }
                     let (program, args) = a11y_command(tool, true);
                     self.reader = Some(Self::spawn_checked(program, args)?);
                     Ok("Screen reader launched (orca).".into())
@@ -683,6 +742,9 @@ impl A11yLauncher {
             }
             A11yTool::OnScreenKeyboard => {
                 if on {
+                    if Self::already_running(&mut self.osk) {
+                        return Ok("On-screen keyboard already running.".into());
+                    }
                     // onboard first, squeekboard fallback: both
                     // fixed argv from the allowlist.
                     match Self::spawn_checked("/usr/bin/onboard", &[]) {

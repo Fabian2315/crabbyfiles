@@ -424,7 +424,24 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
 /// first (or last, moving backwards) focusable node. `None`
 /// when nothing is focusable.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Duplicate ids collapse to their first occurrence and
+    // empty ids are never a target (proof15, mirroring
+    // crabby-lock): stepping from "a" must reach the next
+    // distinct node, not land on the second "a" and trap
+    // keyboard focus.
+    let mut seen: Vec<&str> = Vec::new();
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.focusable && !n.id.is_empty())
+        .filter(|n| {
+            if seen.contains(&n.id.as_str()) {
+                false
+            } else {
+                seen.push(n.id.as_str());
+                true
+            }
+        })
+        .collect();
     if focusable.is_empty() {
         return None;
     }
