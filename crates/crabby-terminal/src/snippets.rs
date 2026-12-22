@@ -367,8 +367,21 @@ pub fn expand(
 /// subsequence of `candidate` (case-insensitive). Bonuses for
 /// word starts, camelCase humps, consecutive runs and exact
 /// prefix; penalty for gaps. Higher is better.
+/// Most candidate chars [`fuzzy_score`] examines; a
+/// longer candidate refuses instead of being collected
+/// and scanned whole (proof15).
+pub const MAX_CANDIDATE_CHARS: usize = 8192;
+
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
-    let q: Vec<char> = query.chars().take(MAX_QUERY_CHARS).collect();
+    // Over-cap query refuses (proof15): truncating it
+    // silently matched a query that is not a subsequence
+    // of the candidate.
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS
+        || candidate.chars().take(MAX_CANDIDATE_CHARS + 1).count() > MAX_CANDIDATE_CHARS
+    {
+        return None;
+    }
+    let q: Vec<char> = query.chars().collect();
     if q.is_empty() {
         return Some(0);
     }
@@ -490,7 +503,8 @@ impl SnippetLibrary {
     /// and body/description (1), plus frecency. Empty query
     /// returns everything by frecency, then name.
     pub fn search(&self, query: &str, now_ms: u64, limit: usize) -> Vec<PaletteHit> {
-        let limit = limit.clamp(1, 100);
+        // limit 0 means no hits, not one (proof15).
+        let limit = limit.min(100);
         let mut hits: Vec<PaletteHit> = Vec::new();
         for snippet in &self.snippets {
             let frecency = snippet.frecency(now_ms);

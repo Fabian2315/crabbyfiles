@@ -80,7 +80,7 @@ impl EventKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CastEvent {
     /// Milliseconds since recording start.
     pub time_ms: u64,
@@ -88,7 +88,7 @@ pub struct CastEvent {
     pub data: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CastHeader {
     pub width: u32,
     pub height: u32,
@@ -98,6 +98,37 @@ pub struct CastHeader {
     pub command: String,
     /// `(key, value)` pairs; hosts should keep this to TERM.
     pub env: Vec<(String, String)>,
+}
+
+/// Debug never carries recorded content (proof15):
+/// derived Debug printed event data (keystrokes under
+/// `InputPolicy::Record`), pending output, header
+/// command, and env values into any log/audit dump.
+/// Counts, kinds, and lengths only.
+impl std::fmt::Debug for CastEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CastEvent")
+            .field("time_ms", &self.time_ms)
+            .field("kind", &self.kind)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CastHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CastHeader")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("timestamp", &self.timestamp)
+            .field("title_len", &self.title.len())
+            .field("command_len", &self.command.len())
+            .field(
+                "env_keys",
+                &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl CastHeader {
@@ -184,7 +215,7 @@ fn unterminated_tail_start(output: &str) -> Option<usize> {
 /// monotonic milliseconds; the recorder stores offsets from
 /// its start time and clamps non-monotonic stamps to the last
 /// event's time so the cast stays ordered.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Recorder {
     header: CastHeader,
     input_policy: InputPolicy,
@@ -198,6 +229,20 @@ pub struct Recorder {
     last_time_ms: u64,
     pub truncated: bool,
     pub dropped_events: usize,
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder")
+            .field("header", &self.header)
+            .field("input_policy", &self.input_policy)
+            .field("events", &self.events.len())
+            .field("pending_output_len", &self.pending_output.len())
+            .field("data_bytes", &self.data_bytes)
+            .field("truncated", &self.truncated)
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
 }
 
 impl Recorder {
@@ -282,6 +327,24 @@ impl Recorder {
         if output.is_empty() && self.pending_output.is_empty() {
             return false;
         }
+        // Length pre-check before combining/scanning/
+        // scrubbing the whole chunk (proof15): past the
+        // remaining budget the event cannot be recorded,
+        // however it scrubs. Already-truncated recorders
+        // refuse without touching the input at all.
+        if self.truncated
+            || self
+                .data_bytes
+                .saturating_add(self.pending_output.len())
+                .saturating_add(output.len())
+                > MAX_RECORDING_BYTES
+        {
+            if !self.truncated {
+                self.truncated = true;
+            }
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
         // Reassemble a sequence split across chunks before
         // scrubbing: chunk-local scrubbing dropped an
         // unterminated OSC 52 head, then recorded its payload
@@ -316,7 +379,18 @@ impl Recorder {
         match self.input_policy {
             InputPolicy::Omit => false,
             InputPolicy::Redact => self.push(now_ms, EventKind::Input, REDACTED_INPUT.into()),
-            InputPolicy::Record => self.push(now_ms, EventKind::Input, input.to_string()),
+            InputPolicy::Record => {
+                if self.truncated
+                    || self.data_bytes.saturating_add(input.len()) > MAX_RECORDING_BYTES
+                {
+                    // Refuse before cloning the whole input.
+                    self.truncated = true;
+                    self.dropped_events = self.dropped_events.saturating_add(1);
+                    false
+                } else {
+                    self.push(now_ms, EventKind::Input, input.to_string())
+                }
+            }
         }
     }
 

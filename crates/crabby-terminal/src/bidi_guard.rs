@@ -443,6 +443,9 @@ pub fn analyze(text: &str) -> BidiReport {
 /// Han+Hiragana+Katakana is one writing system and is exempt,
 /// as is Han+Hangul.
 pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
+    if overlong(text) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut token = String::new();
     let mut token_start = 0usize;
@@ -492,7 +495,19 @@ pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
 /// common digit/letter swaps are *not* folded — `0` vs `O` is a
 /// font question, not a skeleton one), invisibles and combining
 /// marks dropped, case folded.
+/// True when `text` is past the analysis cap: the
+/// String-returning helpers below refuse (empty) rather
+/// than silently dropping the tail, so two distinct
+/// overlong labels never collapse to one string
+/// (proof15; `analyze`/`looks_like` already fail closed).
+fn overlong(text: &str) -> bool {
+    text.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+}
+
 pub fn skeleton(text: &str) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     // Pre-allocation is capped like the scan: hostile input length
     // must not dictate allocation (chief review #687).
     let mut out = String::with_capacity(text.len().min(MAX_ANALYZE_CHARS));
@@ -578,6 +593,9 @@ pub enum BaseDirection {
 /// lowest odd level. Neutrals take the surrounding level when
 /// both sides agree, else the base level.
 pub fn visual_order(text: &str, base: BaseDirection) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     let chars: Vec<char> = text
         .chars()
         .take(MAX_ANALYZE_CHARS)
@@ -678,6 +696,9 @@ impl Default for SanitizePolicy {
 }
 
 pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     text.chars()
         .take(MAX_ANALYZE_CHARS)
         .filter(|c| {
@@ -702,6 +723,9 @@ pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
 /// closing PDI mismatched). The result therefore contains
 /// exactly the two controls we added.
 pub fn wrap_isolate(text: &str) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     // Strip the whole spoof-format set (explicit controls
     // included), not merely the explicit ones: an inner ALM
     // or Egyptian format control is still a direction/format
@@ -872,8 +896,9 @@ mod tests {
         let r = analyze(&long);
         assert!(r.truncated);
         assert_eq!(r.chars, MAX_ANALYZE_CHARS);
-        // Skeleton scan (and its pre-allocation) is capped too.
-        assert_eq!(skeleton(&long).len(), MAX_ANALYZE_CHARS);
+        // Over-cap skeleton refuses empty instead of
+        // silently truncating the tail (proof15).
+        assert_eq!(skeleton(&long), "");
     }
 
     #[test]

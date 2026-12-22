@@ -105,6 +105,17 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
     if has_vs16 && base_width == 1 && is_emoji_capable(base as u32) {
         return 2;
     }
+    if base_width == 0 {
+        // A leading ZWJ/combining mark joins the following
+        // glyph into its cluster; the visible glyph still
+        // occupies its cells (proof15). Measure the widest
+        // scalar in the cluster instead of swallowing it.
+        return rest
+            .iter()
+            .map(|&c| char_width(c, ambiguous))
+            .max()
+            .unwrap_or(0);
+    }
     base_width
 }
 

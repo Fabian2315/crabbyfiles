@@ -236,6 +236,61 @@ fn valid_email(addr: &str) -> bool {
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
 }
 
+/// Authority (`[userinfo@]host[:port]`) with a real host:
+/// non-empty labels, canonical-ish port in 1..=65535,
+/// bracketed IPv6. `https://?a`, `https://:8080/`,
+/// `https://@/` have no host and are not links/openable
+/// (proof15; link_policy already refused them).
+fn valid_authority(authority: &str) -> bool {
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.contains(':')
+            || !addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(|port| valid_port(port));
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if !valid_port(port) {
+                return false;
+            }
+            host
+        }
+        None => host_port,
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|n| (1..=65_535).contains(&n))
+}
+
 fn classify(col: usize, token: &str) -> Option<Link> {
     if token.len() < 4 {
         return None;
@@ -246,6 +301,15 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         let after_scheme = token.split("://").nth(1).unwrap_or("");
         if after_scheme.is_empty() || !after_scheme.contains(|c: char| c.is_alphanumeric()) {
             return None;
+        }
+        // Non-file schemes need a real host in the
+        // authority (proof15). file:// may have an empty
+        // authority with an absolute path.
+        if !lower.starts_with("file://") {
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if !valid_authority(authority) {
+                return None;
+            }
         }
         // Bracketed IPv6 host: http://[::1]:8080/path — the bracket
         // must close and hold an address (contains ':'), and what
@@ -598,9 +662,9 @@ pub fn is_openable_uri(uri: &str) -> bool {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
     {
-        // Authority must be present and non-empty.
+        // Authority must name a real host (proof15).
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return !authority.is_empty();
+        return valid_authority(authority);
     }
     if let Some(rest) = lower.strip_prefix("file://") {
         return rest.starts_with('/') || rest.contains('/');

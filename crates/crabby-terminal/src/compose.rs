@@ -448,6 +448,17 @@ impl Composer {
             self.state = State::Idle;
             return ComposeOutcome::Cancelled;
         }
+        // Idle is not a raw-control channel either
+        // (proof15): ESC/DEL/C1/spoof-format fed as a
+        // "character" cancels instead of emitting to the
+        // PTY. Typed whitespace keys (tab/enter) still
+        // emit; dedicated paths own ESC/backspace.
+        if !self.is_pending()
+            && ((c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                || crate::proof3::is_spoof_format(c))
+        {
+            return ComposeOutcome::Cancelled;
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => ComposeOutcome::Emit(c.to_string()),
             State::Dead(key) => {

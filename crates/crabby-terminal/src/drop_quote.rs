@@ -542,89 +542,124 @@ fn truncate_for_report(raw: &str) -> String {
         .collect()
 }
 
-/// Reference unquoters (test + diagnostics): parse one quoted
+/// Reference unquoters (test + diagnostics): parse one
 /// token produced by [`quote_value`] back to its value.
+/// Strict inverse (proof15): bare tokens only when
+/// bare-safe (and not splat-shaped), quoted tokens only
+/// in the exact spelling `quote_value` emits — an
+/// unterminated quote, junk between segments, an
+/// unescaped inner quote, or a bare `a;calc` is `None`,
+/// never an invented value.
 pub fn unquote(token: &str, dialect: ShellDialect) -> Option<String> {
+    let splat =
+        token.starts_with('@') && matches!(dialect, ShellDialect::PowerShell | ShellDialect::Cmd);
+    if is_bare_safe(token) && !splat {
+        return Some(token.to_string());
+    }
     match dialect {
         ShellDialect::Posix => {
-            if !token.contains('\'') {
-                return Some(token.to_string());
-            }
+            // Segments of '…' joined by \' escapes only.
             let mut out = String::new();
             let mut chars = token.chars().peekable();
+            let mut segments = 0usize;
             while let Some(c) = chars.next() {
                 match c {
                     '\'' => {
-                        for c in chars.by_ref() {
-                            if c == '\'' {
-                                break;
+                        segments += 1;
+                        loop {
+                            match chars.next()? {
+                                '\'' => break,
+                                c => out.push(c),
                             }
-                            out.push(c);
                         }
                     }
-                    '\\' => out.push(chars.next()?),
-                    c => out.push(c),
+                    '\\' if chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        out.push('\'');
+                    }
+                    _ => return None,
                 }
             }
-            Some(out)
+            (segments > 0).then_some(out)
         }
         ShellDialect::Fish => {
             let inner = token.strip_prefix('\'')?.strip_suffix('\'')?;
             let mut out = String::new();
             let mut chars = inner.chars();
             while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next()? {
+                match c {
+                    '\\' => match chars.next()? {
                         '\\' => out.push('\\'),
                         '\'' => out.push('\''),
-                        other => {
-                            out.push('\\');
-                            out.push(other);
-                        }
+                        _ => return None,
+                    },
+                    '\'' => return None,
+                    c => out.push(c),
+                }
+            }
+            Some(out)
+        }
+        ShellDialect::PowerShell => {
+            let inner = token.strip_prefix('\'')?.strip_suffix('\'')?;
+            // quote_value doubles ASCII and smart quotes;
+            // collapse every doubled spelling, refuse a
+            // lone one (it would close the string early).
+            let mut out = String::new();
+            let mut chars = inner.chars().peekable();
+            while let Some(c) = chars.next() {
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                    if chars.next() != Some(c) {
+                        return None;
                     }
+                    out.push(c);
                 } else {
                     out.push(c);
                 }
             }
             Some(out)
         }
-        ShellDialect::PowerShell => {
-            if let Some(inner) = token.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
-                Some(inner.replace("''", "'"))
-            } else {
-                Some(token.to_string())
-            }
-        }
         ShellDialect::Cmd => {
             let inner = token.strip_prefix('"')?.strip_suffix('"')?;
-            // Undo CommandLineToArgvW backslash rules.
+            // Undo CommandLineToArgvW backslash rules, as
+            // quote_value emits them: a backslash run
+            // before a quote is 2n+1 for n literal
+            // backslashes + a literal quote; a trailing
+            // run is doubled (even) and halves; a bare
+            // inner quote is a closing quote mid-token.
+            let chars: Vec<char> = inner.chars().collect();
             let mut out = String::new();
-            let bytes: Vec<char> = inner.chars().collect();
             let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == '\\' {
-                    let mut run = 0;
-                    while i < bytes.len() && bytes[i] == '\\' {
-                        run += 1;
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == '"' {
-                        out.push_str(&"\\".repeat(run / 2));
-                        if run % 2 == 1 {
-                            out.push('"');
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => {
+                        let mut run = 0;
+                        while i < chars.len() && chars[i] == '\\' {
+                            run += 1;
+                            i += 1;
                         }
-                        i += 1;
-                    } else {
-                        out.push_str(&"\\".repeat(run));
+                        if i == chars.len() {
+                            if run % 2 == 1 {
+                                return None;
+                            }
+                            out.push_str(&"\\".repeat(run / 2));
+                        } else if chars[i] == '"' {
+                            if run % 2 == 0 {
+                                return None;
+                            }
+                            out.push_str(&"\\".repeat(run / 2));
+                            out.push('"');
+                            i += 1;
+                        } else {
+                            out.push_str(&"\\".repeat(run));
+                        }
                     }
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
+                    '"' => return None,
+                    c => {
+                        out.push(c);
+                        i += 1;
+                    }
                 }
             }
-            // Trailing doubled backslashes before the closing
-            // quote were consumed above as a literal run; halve
-            // a trailing run that quote_value doubled.
             Some(out)
         }
     }
@@ -677,13 +712,6 @@ mod tests {
                     continue; // cmd round-trip of tab is still fine; keep anyway below
                 }
                 let quoted = quote_value(value, d);
-                // Cmd trailing-backslash doubling is not
-                // invertible by the simple unquoter; check the
-                // shape instead of exact round-trip there.
-                if d == ShellDialect::Cmd && value.ends_with('\\') {
-                    assert!(quoted.ends_with("\\\\\""), "{quoted}");
-                    continue;
-                }
                 assert_eq!(
                     unquote(&quoted, d).as_deref(),
                     Some(value),

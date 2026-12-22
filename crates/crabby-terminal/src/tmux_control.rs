@@ -629,6 +629,11 @@ impl ControlState {
                 }
             }
             Notification::BlockLine(text) => {
+                // Direct apply() revalidates like the
+                // parser (proof15): a forged BlockLine is
+                // capped to the same line bound feed_line
+                // enforces, not stored whole.
+                let text: String = text.chars().take(MAX_NAME_CHARS * 4).collect();
                 match self.open_block.as_mut() {
                     Some((_, _, lines, dropped)) => {
                         if lines.len() < MAX_BLOCK_LINES {
@@ -645,38 +650,67 @@ impl ControlState {
                 }
                 None
             }
-            Notification::Output { data, .. } | Notification::ExtendedOutput { data, .. } => {
+            Notification::Output { pane, data, .. }
+            | Notification::ExtendedOutput { pane, data, .. } => {
+                // Forged output revalidates (proof15):
+                // pane must be a pane id, and counted
+                // bytes stay within the parser cap.
+                if !matches!(pane, Id::Pane(_)) || data.len() > MAX_OUTPUT_BYTES {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.output_events = self.output_events.saturating_add(1);
-                self.output_bytes = self.output_bytes.saturating_add(data.len() as u64);
+                self.output_bytes = self
+                    .output_bytes
+                    .saturating_add(data.len().min(MAX_OUTPUT_BYTES) as u64);
                 None
             }
             Notification::WindowAdd { window } | Notification::UnlinkedWindowAdd { window } => {
-                if self.windows.len() < MAX_TRACKED {
+                if !matches!(window, Id::Window(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                } else if self.windows.len() < MAX_TRACKED || self.windows.contains(&window) {
                     self.windows.insert(window);
+                } else {
+                    // Past the tracking cap is a counted
+                    // violation, not a silent drop.
+                    self.violations = self.violations.saturating_add(1);
                 }
                 None
             }
             Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
+                if !matches!(window, Id::Window(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.windows.remove(&window);
                 None
             }
             Notification::SessionChanged { session, name } => {
-                self.session = Some((session, name));
+                if !matches!(session, Id::Session(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
+                self.session = Some((session, name.chars().take(MAX_NAME_CHARS).collect()));
                 None
             }
             Notification::Pause { pane } => {
-                if self.paused_panes.len() < MAX_TRACKED {
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                } else if self.paused_panes.len() < MAX_TRACKED || self.paused_panes.contains(&pane)
+                {
                     self.paused_panes.insert(pane);
+                } else {
+                    self.violations = self.violations.saturating_add(1);
                 }
                 None
             }
             Notification::Continue { pane } => {
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.paused_panes.remove(&pane);
                 None
             }
             Notification::Exit { reason } => {
                 self.exited = true;
-                self.exit_reason = reason;
+                self.exit_reason = reason.map(|r| r.chars().take(MAX_NAME_CHARS).collect());
                 None
             }
             Notification::Unknown { .. } => {

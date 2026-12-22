@@ -207,6 +207,7 @@ mod tests {
             final_byte: Some(b'm'),
             private_marker: None,
             osc_command: None,
+            osc_subform: None,
             intermediates: Vec::new(),
             truncated: false,
         };
@@ -219,6 +220,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: Some(52),
+            osc_subform: None,
             intermediates: Vec::new(),
             truncated: false,
         };
@@ -232,6 +234,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: Some(52),
+            osc_subform: None,
             intermediates: Vec::new(),
             truncated: false,
         };
@@ -244,6 +247,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: None,
+            osc_subform: None,
             intermediates: Vec::new(),
             truncated: false,
         };
