@@ -129,6 +129,29 @@ version (currently 0.2.0, pre-release; packaging prep on
   file ingests to completion before the next wait; OS
   metered/battery detection and real-target timing proof
   remain in TESTING_BACKLOG. VM tests only.
+### Search: explain + query-recovery wired into the agent facade (2026-12-22)
+- **New `search.explain_query` verb** (AI-assisted,
+  Roshan-directed; catalog 1292 -> 1293, pins/docs updated,
+  `check-release-facts.py` green). The `explain` and
+  `query_recovery` models were library-only with agent
+  wiring owed; `AgentApi::explain_query` now wires both
+  behind the facade's permission/quota/query-cap gates:
+  parse summary/scope/terms/phrases/exclusions/operators,
+  facet + group counts over visible results (capped counts
+  flagged, never presented as totals), operator diagnostics
+  always, and zero-result relaxations + typo suggestions
+  only when nothing visible matched.
+- **No leakage through the new surface.** Clipboard counts
+  as 0 without `can_read_clipboard` (an exact clipboard
+  match reads as zero results), and suggestion words are
+  drawn only from titles the caller may already see:
+  clipboard titles need `can_read_clipboard`, sensitive
+  titles need `can_read_sensitive`. Bus classification is
+  sensitive like `search.facets`, so `readonly` refuses it.
+- Honest limits: overlay diagnostics/relaxation chips are
+  still not rendered (no UI surface changed, no screenshot
+  claim); suggestions remain edit-distance over visible
+  titles, not synonyms. VM tests only.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual

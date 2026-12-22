@@ -7059,6 +7059,7 @@ mod catalog_pin_tests {
         );
         for verb in [
             "search.explain",
+            "search.explain_query",
             "search.facets",
             "search.query_grouped",
             "browser.list_reading_list",
@@ -7851,7 +7852,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1292; // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292
+    const CATALOG_PIN: usize = 1293; // +1 search.explain_query (2026-12-22 lane 5: explain+query_recovery behind the search facade, sensitive like facets) // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292 at that landing
 }
 
 #[cfg(test)]

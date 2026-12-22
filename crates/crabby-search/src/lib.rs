@@ -46,9 +46,10 @@ pub mod smart_folder;
 pub mod unit_convert;
 
 pub use agent::{
-    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
-    SmartFolderMatchView, SmartFolderView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
+    ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SmartFolderMatchView,
+    SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,

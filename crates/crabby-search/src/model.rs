@@ -1216,6 +1216,15 @@ impl Engine {
         deduped
     }
 
+    /// Every candidate item in `scope` (empty query), with the
+    /// same provider isolation and item validation as search.
+    /// Crate-internal: the agent facade uses titles as the
+    /// typo-suggestion vocabulary after its own permission
+    /// filtering; raw candidates must not bypass that gate.
+    pub(crate) fn candidate_items(&self, scope: Option<Category>) -> Vec<SearchItem> {
+        self.candidates("", scope)
+    }
+
     pub fn find(&self, id: &str) -> Option<SearchItem> {
         if id.is_empty() || id.chars().count() > MAX_ITEM_ID_CHARS {
             return None;
