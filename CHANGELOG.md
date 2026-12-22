@@ -7,6 +7,41 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder customization interop — desktop.ini + .directory (2026-12-22)
+- **CrabbyFiles can finally read folder customization.** Explorer
+  `desktop.ini` and KDE `.directory` files were ignored entirely
+  (cleanup special-cased `desktop.ini` as carrying customization
+  nothing could read). New core `folder_custom` parses both with
+  hostile-input bounds (256 KiB / 4096-line / 1024-char caps,
+  duplicate-key and malformed-line diagnostics, control
+  characters refused, UTF-16LE/BE + UTF-8 BOM + legacy
+  single-byte decoding): display name and tooltip (plain or
+  `@module,-id` resource references, reported never resolved),
+  localized names, folder type, `ConfirmFileOp`/`NoSharing`,
+  validated-shape `CLSID`, `DefaultDropEffect`, Dolphin
+  sort/view. Icon references are classified without loading —
+  contained relative, escaping relative, absolute, UNC,
+  `%VAR%` env-var (unexpanded), resource, KDE theme name — so a
+  planted `desktop.ini` cannot become a code-loading or
+  path-probing surface. Reading merges `desktop.ini` over
+  `.directory` field by field and refuses symlinked
+  customization files.
+- **Merge-preserving writer.** `write_desktop_ini` updates or
+  removes known keys while unknown sections, keys, and comments
+  survive, refuses symlink targets and CRLF injection through
+  values, and writes atomically (UTF-8 BOM, CRLF).
+- **Agent catalog 1292 -> 1293**: read-only
+  `files.folder_customization` wired through core agent policy
+  (grant-checked, non-directories refused) and the bus
+  descriptor/JSON surface; all catalog pins and counts updated.
+- Honest limits: resource strings are not resolved (no PE
+  resource loader), icons are classified not decoded/rendered,
+  Windows hidden/system attributes and the folder read-only bit
+  Explorer requires are not set on non-Windows hosts, and GUI
+  wiring (listing display names/icons, Properties > Customize)
+  is still owed. VM tests only, no real-Windows proof.
+  AI-assisted (Muse) under Roshan's direction.
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

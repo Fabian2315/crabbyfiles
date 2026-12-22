@@ -462,6 +462,14 @@ pub enum AgentRequest {
     /// dates, mode, link state, embedded-tag format/fields.
     /// Credential-named paths are refused like reads.
     Properties { path: PathBuf },
+    /// Read-only folder customization for one folder inside
+    /// the grant (Windows `desktop.ini` + KDE `.directory`
+    /// merged, `crate::folder_custom`): display name/tooltip
+    /// (resource references reported, never resolved), icon
+    /// reference classified without loading it, folder type
+    /// and flags, parse diagnostics. Symlinked customization
+    /// files are refused, never followed.
+    FolderCustomization { path: PathBuf },
     /// Read-only preview-handler document for one file:
     /// handler identity, capped lines/fields. The core
     /// handlers redact private-key material before lines
@@ -566,6 +574,7 @@ impl AgentRequest {
             AgentRequest::IndexStatus { .. } => "index_status",
             AgentRequest::SavedSearches { .. } => "saved_searches",
             AgentRequest::Properties { .. } => "properties",
+            AgentRequest::FolderCustomization { .. } => "folder_customization",
             AgentRequest::Preview { .. } => "preview",
             AgentRequest::TrashStatus { .. } => "trash_status",
             AgentRequest::DropPlan { .. } => "drop_plan",
@@ -600,6 +609,7 @@ impl AgentRequest {
                 | AgentRequest::IndexStatus { .. }
                 | AgentRequest::SavedSearches { .. }
                 | AgentRequest::Properties { .. }
+                | AgentRequest::FolderCustomization { .. }
                 | AgentRequest::Preview { .. }
                 | AgentRequest::TrashStatus { .. }
                 | AgentRequest::DropPlan { .. }
@@ -630,6 +640,7 @@ impl AgentRequest {
             | AgentRequest::IndexStatus { path }
             | AgentRequest::SavedSearches { path }
             | AgentRequest::Properties { path }
+            | AgentRequest::FolderCustomization { path }
             | AgentRequest::Preview { path, .. }
             | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::NameAudit { path, .. }
@@ -980,6 +991,12 @@ pub enum AgentResponse {
         tag_format: String,
         tags: Vec<(String, String)>,
     },
+    /// Outcome of `FolderCustomization` (read-only merged
+    /// `desktop.ini`/`.directory` model).
+    FolderCustomization {
+        path: PathBuf,
+        customization: crate::folder_custom::FolderCustomization,
+    },
     /// Outcome of `Preview` (read-only, capped lines).
     Preview {
         path: PathBuf,
@@ -1250,6 +1267,9 @@ enum Validated {
     Properties {
         path: PathBuf,
     },
+    FolderCustomization {
+        path: PathBuf,
+    },
     Preview {
         path: PathBuf,
         max_lines: usize,
@@ -1440,6 +1460,13 @@ impl Validated {
             ),
             Validated::Properties { path } => (
                 format!("Report properties of {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::FolderCustomization { path } => (
+                format!(
+                    "Report folder customization of {} (read-only)",
+                    path.display()
+                ),
                 vec![path.clone()],
             ),
             Validated::Preview { path, max_lines } => (
@@ -2946,6 +2973,16 @@ impl Agent {
                 self.check_not_sensitive(&path)?;
                 Ok(Validated::Properties { path })
             }
+            AgentRequest::FolderCustomization { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::FolderCustomization { path })
+            }
             AgentRequest::Preview { path, max_lines } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
                 self.check_not_sensitive(&path)?;
@@ -3644,6 +3681,13 @@ impl Agent {
                     properties,
                     tag_format,
                     tags,
+                })
+            }
+            Validated::FolderCustomization { path } => {
+                let customization = crate::folder_custom::read_folder_customization(&path)?;
+                Ok(AgentResponse::FolderCustomization {
+                    path,
+                    customization,
                 })
             }
             Validated::Preview { path, max_lines } => {
@@ -7215,6 +7259,48 @@ mod tests {
         }
         // Read-only analysis wrote nothing.
         assert!(f.root.join("vault/big.bin").exists());
+    }
+
+    #[test]
+    fn chief0511_folder_customization_is_read_only() {
+        let f = fixture("agent-folder-custom");
+        fs::write(
+            f.root.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=Family\nIconResource=icons\\family.ico,0\n",
+        )
+        .unwrap();
+        let policy = AgentPolicy::read_only(&f.root);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::FolderCustomization {
+            path: f.root.clone(),
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "folder_customization");
+        match agent.execute(request).unwrap() {
+            AgentResponse::FolderCustomization { customization, .. } => {
+                assert_eq!(
+                    customization.display_name.as_ref().unwrap().plain(),
+                    Some("Family")
+                );
+                assert_eq!(
+                    customization.icon.as_ref().unwrap().kind,
+                    crate::folder_custom::IconKind::RelativeFile
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Outside the grant and non-directories are refused.
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.outside.clone(),
+            })
+            .is_err());
+        fs::write(f.root.join("plain.txt"), b"x").unwrap();
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.root.join("plain.txt"),
+            })
+            .is_err());
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
 //!   collapsed-group state, multi-key sort specs, structured filter queries,
 //!   selection summaries
+//! - [`folder_custom`]: folder customization interop (Windows
+//!   `desktop.ini` + KDE `.directory` parse/merge/write, icon
+//!   reference classification without loading, symlink refusal)
 //! - [`checksum`]: SHA-256 manifest (`SHA256SUMS`) create/verify,
 //!   GNU/BSD format interop, traversal/symlink-safe verification
 //! - [`namecheck`]: filename portability audit (Windows reserved
@@ -166,6 +169,7 @@ pub mod duplicates;
 pub mod entry;
 pub mod file_tools;
 pub mod folder_compare;
+pub mod folder_custom;
 pub mod grouping;
 pub mod index;
 pub mod library;

@@ -161,6 +161,9 @@ impl FilesApp {
             "properties" => AgentRequest::Properties {
                 path: path("path")?,
             },
+            "folder_customization" => AgentRequest::FolderCustomization {
+                path: path("path")?,
+            },
             "preview" => AgentRequest::Preview {
                 path: path("path")?,
                 max_lines: opt_u64(args, "max_lines")?.map(|n| n as usize),
@@ -1721,6 +1724,127 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::FolderCustomization {
+            path,
+            customization,
+        } => {
+            let display = |text: &Option<crabby_core::folder_custom::DisplayText>| match text {
+                None => Json::Null,
+                Some(crabby_core::folder_custom::DisplayText::Plain(value)) => Json::obj(vec![
+                    ("kind", Json::s("plain")),
+                    ("text", Json::s(value)),
+                ]),
+                Some(crabby_core::folder_custom::DisplayText::Resource { module, id }) => {
+                    Json::obj(vec![
+                        ("kind", Json::s("resource")),
+                        ("module", Json::s(module)),
+                        ("id", Json::Num(*id as f64)),
+                    ])
+                }
+            };
+            Json::obj(vec![
+                ("path", Json::s(path.to_string_lossy())),
+                ("display_name", display(&customization.display_name)),
+                (
+                    "localized_names",
+                    Json::Arr(
+                        customization
+                            .localized_names
+                            .iter()
+                            .map(|(locale, name)| {
+                                Json::obj(vec![
+                                    ("locale", Json::s(locale)),
+                                    ("name", Json::s(name)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("info_tip", display(&customization.info_tip)),
+                (
+                    "icon",
+                    customization
+                        .icon
+                        .as_ref()
+                        .map(|icon| {
+                            Json::obj(vec![
+                                ("raw", Json::s(&icon.raw)),
+                                ("path", Json::s(&icon.path)),
+                                ("index", Json::Num(icon.index as f64)),
+                                ("kind", Json::s(icon.kind.label())),
+                                ("leaves_folder", Json::Bool(icon.kind.leaves_folder())),
+                            ])
+                        })
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "folder_type",
+                    customization
+                        .folder_type
+                        .as_ref()
+                        .map(Json::s)
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "confirm_file_op",
+                    customization
+                        .confirm_file_op
+                        .map(Json::Bool)
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "no_sharing",
+                    customization.no_sharing.map(Json::Bool).unwrap_or(Json::Null),
+                ),
+                (
+                    "clsid",
+                    customization.clsid.as_ref().map(Json::s).unwrap_or(Json::Null),
+                ),
+                (
+                    "default_drop_effect",
+                    customization
+                        .default_drop_effect
+                        .map(|n| Json::Num(n as f64))
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "sort_role",
+                    customization
+                        .sort_role
+                        .as_ref()
+                        .map(Json::s)
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "view_mode",
+                    customization
+                        .view_mode
+                        .as_ref()
+                        .map(Json::s)
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "sources",
+                    Json::Arr(
+                        customization
+                            .sources
+                            .iter()
+                            .map(|source| Json::s(source.label()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "diagnostics",
+                    Json::Arr(customization.diagnostics.iter().map(Json::s).collect()),
+                ),
+                (
+                    "note",
+                    Json::s(
+                        "read-only; resource strings reported not resolved, icon classified not loaded, symlinked customization files refused",
+                    ),
+                ),
+            ])
+        }
         AgentResponse::Preview {
             path,
             handler,
@@ -2344,6 +2468,14 @@ impl SemanticApp for FilesApp {
                 "files",
                 "properties",
                 "Property snapshot for one path inside a granted root (kind, size, dates, mode, link state, embedded-tag format/fields); read-only, credential-named paths refused",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "folder_customization",
+                "Folder customization for one folder inside a granted root (Windows desktop.ini + KDE .directory merged: display name/tooltip with resource references reported not resolved, icon reference classified relative/escaping/absolute/UNC/env-var/resource/theme without loading it, folder type, ConfirmFileOp/NoSharing/CLSID/drop-effect, Dolphin sort/view, parse diagnostics); read-only, symlinked customization files refused",
                 false,
                 false,
                 p(&[("path", "string", true)]),
@@ -7371,6 +7503,8 @@ mod catalog_pin_tests {
             "pdf.split_plan",
             "store.import_preview",
             "files.cleanup_plan",
+            // Chief lane 1 folder-customization read (1292 + 1 = 1293).
+            "files.folder_customization",
             "task_manager.process_inspector",
             "task_manager.set_efficiency_mode",
             "task_manager.set_affinity",
@@ -7849,7 +7983,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1292; // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292
+    const CATALOG_PIN: usize = 1293; // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292
 }
 
 #[cfg(test)]

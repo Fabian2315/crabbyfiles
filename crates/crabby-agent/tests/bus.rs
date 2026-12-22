@@ -340,8 +340,8 @@ fn suite_actions_and_registry_listing() {
     // = 1292 MEASURED 2026-12-19 five-branch union; measured recount done), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 1292);
-    assert!(list.len() < 1292);
+    assert_eq!(reg.descriptors().len(), 1293);
+    assert!(list.len() < 1293);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
