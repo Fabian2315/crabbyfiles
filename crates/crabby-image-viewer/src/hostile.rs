@@ -111,12 +111,15 @@ impl AuditReport {
                 message,
             });
         } else {
-            self.suppressed += 1;
+            // Saturating like the readers: forged counters
+            // at usize::MAX panicked in debug and wrapped
+            // to a clean report in release.
+            self.suppressed = self.suppressed.saturating_add(1);
             if severity == Severity::Error {
-                self.suppressed_errors += 1;
+                self.suppressed_errors = self.suppressed_errors.saturating_add(1);
             }
             if severity == Severity::Warning {
-                self.suppressed_warnings += 1;
+                self.suppressed_warnings = self.suppressed_warnings.saturating_add(1);
             }
         }
     }
@@ -183,7 +186,7 @@ impl AuditReport {
                 !c.is_control()
                     && !matches!(
                         c,
-                        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                        '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                     )
             })
             .take(128)
@@ -406,6 +409,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     }
     let mut pos = 2usize;
     let mut seen_sof = false;
+    let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_sos = false;
     let mut seen_eoi = false;
     let mut seen_metadata: HashSet<&'static str> = HashSet::new();
@@ -525,6 +529,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                     for c in 0..components {
                         let at = 6 + 3 * c;
                         if at + 2 < body.len() {
+                            sof_ids.push(body[at]);
                             if !ids.insert(body[at]) {
                                 report.error(
                                     "jpeg-duplicate-component",
@@ -554,6 +559,33 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                         "jpeg-bad-sos-length",
                         format!("SOS header is {} bytes for its component count", body.len()),
                     );
+                } else {
+                    // SOS components must be SOF components,
+                    // once each, with real Huffman table
+                    // selectors (0..=3 per nibble): a scan
+                    // naming component 99 audited clean.
+                    let mut scan_ids = HashSet::new();
+                    for c in 0..body[0] as usize {
+                        let (id, selectors) = (body[1 + 2 * c], body[2 + 2 * c]);
+                        if seen_sof && !sof_ids.contains(&id) {
+                            report.error(
+                                "jpeg-sos-unknown-component",
+                                format!("SOS component {id} is not in SOF"),
+                            );
+                        }
+                        if !scan_ids.insert(id) {
+                            report.error(
+                                "jpeg-sos-duplicate-component",
+                                format!("SOS component {id} twice"),
+                            );
+                        }
+                        if selectors >> 4 > 3 || selectors & 0x0F > 3 {
+                            report.error(
+                                "jpeg-bad-huffman-selectors",
+                                format!("SOS component {id} selectors {selectors:02X}"),
+                            );
+                        }
+                    }
                 }
             }
             0xE1 => {
@@ -663,6 +695,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut seen_idat = false;
     let mut seen_iend = false;
     let mut seen_plte = false;
+    let mut ihdr_dims: Option<(u32, u32)> = None;
     let mut color_type = 0u8;
     let mut actl_frames: Option<u32> = None;
     let mut seen_singletons: HashSet<[u8; 4]> = HashSet::new();
@@ -763,6 +796,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 } else {
                     let w = be_u32(body, 0).unwrap_or(0) as u64;
                     let h = be_u32(body, 4).unwrap_or(0) as u64;
+                    ihdr_dims = Some((w as u32, h as u32));
                     check_pixel_claim(&mut report, "PNG IHDR", w, h);
                     let depth = body[8];
                     color_type = body[9];
@@ -841,6 +875,21 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                     if w == 0 || h == 0 {
                         report.error("png-apng-zero-frame", "fcTL frame has a zero dimension");
                     }
+                    // The frame rectangle must lie on the
+                    // IHDR canvas.
+                    let (x, y) = (be_u32(body, 12).unwrap_or(0), be_u32(body, 16).unwrap_or(0));
+                    if let Some((canvas_w, canvas_h)) = ihdr_dims {
+                        if x as u64 + w as u64 > canvas_w as u64
+                            || y as u64 + h as u64 > canvas_h as u64
+                        {
+                            report.error(
+                                "png-apng-frame-outside-canvas",
+                                format!(
+                                    "fcTL frame {w}x{h} at ({x},{y}) escapes {canvas_w}x{canvas_h} canvas"
+                                ),
+                            );
+                        }
+                    }
                     if body[24] > 2 || body[25] > 1 {
                         report.error(
                             "png-apng-bad-ops",
@@ -855,6 +904,12 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
             }
             b"fdAT" => {
+                // fdAT belongs to an APNG frame: without
+                // acTL/fcTL it is orphan data no decoder
+                // frame owns.
+                if actl_frames.is_none() || fctl_count == 0 {
+                    report.error("png-orphan-fdat", "fdAT without acTL/fcTL frame state");
+                }
                 if seen_fdat && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
                     report.error(
                         "png-fdat-not-consecutive",
@@ -1436,6 +1491,26 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
         );
         return report;
     }
+    // The pixel array starts after the file header, DIB
+    // header and palette: an offset back into the header
+    // decoded header bytes as pixels.
+    let colors_used = le_u32(data, 46).unwrap_or(0) as u64;
+    let palette_entries = if bpp <= 8 {
+        if colors_used == 0 {
+            1u64 << bpp
+        } else {
+            colors_used
+        }
+    } else {
+        0
+    };
+    let min_offset = 14 + dib_size as u64 + palette_entries * 4;
+    if pixel_offset < min_offset {
+        report.error(
+            "bmp-pixel-array-overlaps-header",
+            format!("pixel array at {pixel_offset}, header/palette ends at {min_offset}"),
+        );
+    }
     match checked_stride(width as u64, bpp as u64, 4)
         .and_then(|stride| stride.checked_mul(height.unsigned_abs() as u64))
     {
@@ -1446,6 +1521,17 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
                     format!(
                         "pixel array at {pixel_offset} needs {need} bytes, file is {}",
                         data.len()
+                    ),
+                );
+            } else if dib_size == 40 && pixel_offset + need < data.len() as u64 {
+                // Unaccounted trailing payload in a plain
+                // BITMAPINFOHEADER file (V4/V5 may carry a
+                // profile after the pixels).
+                report.error(
+                    "bmp-trailing-bytes",
+                    format!(
+                        "{} byte(s) after the pixel array",
+                        data.len() as u64 - (pixel_offset + need)
                     ),
                 );
             }
@@ -1678,6 +1764,14 @@ impl TiffAudit<'_> {
                 } else {
                     self.u32(value_field).unwrap_or(0) as usize
                 };
+                if n > 64 {
+                    // The walk cap must not silently stop:
+                    // pointers past it were never examined.
+                    report.error(
+                        "tiff-too-many-subifds",
+                        format!("{n} SubIFD pointers; audit walk caps at 64 (incomplete audit)"),
+                    );
+                }
                 for k in 0..(n as usize).min(64) {
                     let Some(at_k) = base.checked_add(k * unit) else {
                         break;
@@ -2537,6 +2631,14 @@ pub fn audit_pam(data: &[u8]) -> AuditReport {
             }
         }
     }
+    // Audit/decoder agreement (as TGA/ICO/PCX): grammar
+    // and exactness failures the decoder rejects must not
+    // audit clean or warning-only.
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_pam(data) {
+            report.error("pam-decoder-rejects", e);
+        }
+    }
     report
 }
 
@@ -2630,6 +2732,11 @@ pub fn audit_pfm(data: &[u8]) -> AuditReport {
             }
         }
     }
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_pfm(data) {
+            report.error("pfm-decoder-rejects", e);
+        }
+    }
     report
 }
 
@@ -2655,6 +2762,11 @@ pub fn audit_farbfeld(data: &[u8]) -> AuditReport {
             "farbfeld-trailing-bytes",
             format!("{} trailing byte(s) after body", have - need),
         );
+    }
+    if !report.has_errors() {
+        if let Err(e) = crate::formats::decode_farbfeld(data) {
+            report.error("farbfeld-decoder-rejects", e);
+        }
     }
     report
 }

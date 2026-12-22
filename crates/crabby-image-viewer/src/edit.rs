@@ -341,6 +341,28 @@ pub(crate) fn is_known_filter_label(label: &str) -> bool {
     )
 }
 
+/// Canonical sidecar float: `-?digits[.digits]`, the
+/// shape the writer's shortest-round-trip formatting and
+/// the old fixed-decimal sidecars produce. Signed,
+/// exponent and shorthand spellings (`+5e-1`, `.5`, `5.`)
+/// are foreign grammar, not values to reinterpret.
+fn parse_sidecar_float(text: &str) -> Option<f32> {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = match body.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (body, None),
+    };
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// The `filter <label>` line's label in a sidecar, however it
 /// is whitespace-separated. The export/agent/GUI scans each
 /// looked for the literal `"filter "` prefix, so a tab-form
@@ -352,8 +374,13 @@ pub fn sidecar_filter_label(text: &str) -> Option<&'static str> {
     if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
         return None;
     }
+    // The whole sidecar must parse: honouring the filter
+    // from a corrupt sidecar (out-of-domain value, unknown
+    // or duplicate key) applied half an edit the stack
+    // parser rejects whole.
+    EditStack::from_sidecar(text)?;
     let mut lines = text.lines();
-    if lines.next().map(str::trim) != Some("crabby-edit 1") {
+    if lines.next() != Some("crabby-edit 1") {
         return None;
     }
     // Exactly one known label, whitespace-normalized:
@@ -500,17 +527,22 @@ impl EditStack {
             return None;
         }
         let mut lines = text.lines();
-        if lines.next()?.trim() != "crabby-edit 1" {
+        // Exact header, as documented: a padded header is
+        // not the version line the writer emits.
+        if lines.next()? != "crabby-edit 1" {
             return None;
         }
         let mut stack = EditStack::default();
         let mut seen: Vec<&str> = Vec::new();
         for line in lines {
-            let line = line.trim();
+            let line = line.trim_matches([' ', '\t', '\r']);
             if line.is_empty() {
                 continue;
             }
-            let mut parts = line.split_whitespace();
+            // Space/tab separators only: Unicode whitespace
+            // (NBSP and friends) is not the writer's grammar
+            // and must not smuggle a second spelling.
+            let mut parts = line.split([' ', '\t']).filter(|p| !p.is_empty());
             let key = parts.next()?;
             if seen.contains(&key) {
                 return None;
@@ -521,9 +553,7 @@ impl EditStack {
                 if rest.len() != want {
                     return None;
                 }
-                rest.iter()
-                    .map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()))
-                    .collect()
+                rest.iter().map(|p| parse_sidecar_float(p)).collect()
             };
             match key {
                 "crop" => {
@@ -589,7 +619,10 @@ impl EditStack {
         // the clamped() domains, with a hair of tolerance
         // for the writer's decimal rounding.
         let adj = &stack.adj;
-        let in_range = |v: f32, lo: f32, hi: f32| v >= lo - 0.001 && v <= hi + 0.001;
+        // A hair of tolerance for float summation in the
+        // crop geometry only; 1.001 is out of domain, not
+        // rounding.
+        let in_range = |v: f32, lo: f32, hi: f32| v >= lo - 0.000_001 && v <= hi + 0.000_001;
         let crop = &stack.crop;
         let valid = in_range(crop.x, 0.0, 1.0)
             && in_range(crop.y, 0.0, 1.0)
@@ -598,8 +631,8 @@ impl EditStack {
             // different edit instead of rejecting.
             && in_range(crop.w, 0.02, 1.0)
             && in_range(crop.h, 0.02, 1.0)
-            && crop.x + crop.w <= 1.001
-            && crop.y + crop.h <= 1.001
+            && crop.x + crop.w <= 1.000_001
+            && crop.y + crop.h <= 1.000_001
             && in_range(stack.straighten_deg, -15.0, 15.0)
             && in_range(adj.exposure_ev, -3.0, 3.0)
             && in_range(adj.hue_degrees, -180.0, 180.0)
@@ -656,7 +689,7 @@ fn sanitize_history_label(label: String) -> String {
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             {
                 ' '
             } else {

@@ -134,6 +134,21 @@ fn parse_resample(v: &str) -> Option<Resample> {
     }
 }
 
+/// Parse a non-negative integer saturating at u64::MAX:
+/// an overflow spelling (`export_max_dim=4294967296`) is a
+/// big number to clamp, not an invalid value to default
+/// (it read as 0 = unlimited, and dodged duplicate
+/// conflicts).
+pub(crate) fn parse_u64_saturating(v: &str) -> Option<u64> {
+    let digits = v.strip_prefix('+').unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.bytes().fold(0u64, |n, b| {
+        n.saturating_mul(10).saturating_add((b - b'0') as u64)
+    }))
+}
+
 impl ViewerPrefs {
     pub fn clamped(mut self) -> Self {
         self.export_jpeg_quality = self.export_jpeg_quality.clamp(1, 100);
@@ -167,7 +182,15 @@ impl ViewerPrefs {
             p.contact_cols,
         ));
         let mut seen_preserved: std::collections::HashSet<String> = Default::default();
-        for line in p.preserved.iter().take(256) {
+        let mut emitted = 0usize;
+        // Cap emitted lines, not examined ones: 256 forged
+        // duplicates crowded out the valid line after them.
+        // Examination is bounded too (a forged vec is not a
+        // licence to scan forever).
+        for line in p.preserved.iter().take(8192) {
+            if emitted >= 256 {
+                break;
+            }
             // Preserved lines are emitted verbatim, so a
             // line carrying a newline or a known key could
             // inject settings on reload; only single-line
@@ -183,11 +206,11 @@ impl ViewerPrefs {
                 // terminal/log injection, not a future setting.
                 || line.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 })
                 // Duplicate unknown keys: the loader keeps
                 // only the first, so emit only the first.
-                || !seen_preserved.insert(k.trim().to_ascii_lowercase())
+                || seen_preserved.contains(&k.trim().to_ascii_lowercase())
                 || matches!(
                     k.trim().to_ascii_lowercase().as_str(),
                     "theme"
@@ -207,8 +230,11 @@ impl ViewerPrefs {
             // lines of 1024 bytes emitted a file the loader
             // rejects whole, so save() failed forever after.
             if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
-                break;
+                // Skip this line, not every later short one.
+                continue;
             }
+            seen_preserved.insert(k.trim().to_ascii_lowercase());
+            emitted += 1;
             out.push_str(line);
             out.push('\n');
         }
@@ -259,9 +285,11 @@ impl ViewerPrefs {
                 },
                 // Canonicalise after clamping too: 101/200
                 // are one clamped quality, not a conflict.
-                "export_jpeg_quality" => v.parse::<u8>().ok().map(|n| n.clamp(1, 100).to_string()),
-                "export_max_dim" => v.parse::<u32>().ok().map(|n| n.min(65_536).to_string()),
-                "contact_cols" => v.parse::<u32>().ok().map(|n| n.clamp(2, 8).to_string()),
+                "export_jpeg_quality" => {
+                    parse_u64_saturating(v).map(|n| n.clamp(1, 100).to_string())
+                }
+                "export_max_dim" => parse_u64_saturating(v).map(|n| n.min(65_536).to_string()),
+                "contact_cols" => parse_u64_saturating(v).map(|n| n.clamp(2, 8).to_string()),
                 _ => Some(vl0.clone()),
             }
             .unwrap_or_else(|| vl0.clone());
@@ -269,8 +297,8 @@ impl ViewerPrefs {
                 "theme" => matches!(vl0.as_str(), "light" | "dark" | "glass"),
                 "sort" => parse_sort(&vl0).is_some(),
                 "export_format" => parse_format(&vl0).is_some(),
-                "export_jpeg_quality" => v.parse::<u8>().is_ok(),
-                "export_max_dim" | "contact_cols" => v.parse::<u32>().is_ok(),
+                "export_jpeg_quality" => parse_u64_saturating(v).is_some(),
+                "export_max_dim" | "contact_cols" => parse_u64_saturating(v).is_some(),
                 "resample" => parse_resample(&vl0).is_some(),
                 "info_open" => matches!(
                     vl0.as_str(),
@@ -297,21 +325,13 @@ impl ViewerPrefs {
                 }
                 continue;
             }
-            if valid
-                || !matches!(
-                    key,
-                    "theme"
-                        | "sort"
-                        | "export_format"
-                        | "export_jpeg_quality"
-                        | "export_max_dim"
-                        | "resample"
-                        | "info_open"
-                        | "batch_scope"
-                        | "contact_cols"
-                )
-            {
-                seen.push((key.to_string(), canon));
+            // A known key is claimed by its first valid
+            // value; an unknown key only by a preserved line
+            // actually accepted below (a dropped control-
+            // bearing line must not claim the key and lose
+            // the valid line after it).
+            if valid {
+                seen.push((key.to_string(), canon.clone()));
             }
             // Enum/bool values fold case like theme always did:
             // `export_format=JPG` must not revert to PNG.
@@ -336,13 +356,13 @@ impl ViewerPrefs {
                     }
                 }
                 "export_jpeg_quality" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        p.export_jpeg_quality = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.export_jpeg_quality = n.min(u8::MAX as u64) as u8;
                     }
                 }
                 "export_max_dim" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        p.export_max_dim = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.export_max_dim = n.min(u32::MAX as u64) as u32;
                     }
                 }
                 "resample" => {
@@ -361,8 +381,8 @@ impl ViewerPrefs {
                     }
                 }
                 "contact_cols" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        p.contact_cols = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.contact_cols = n.min(u32::MAX as u64) as u32;
                     }
                 }
                 _ => {
@@ -375,10 +395,11 @@ impl ViewerPrefs {
                             c.is_control()
                                 || matches!(
                                     c,
-                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                                 )
                         })
                     {
+                        seen.push((key.to_string(), canon.clone()));
                         p.preserved.push(line.to_string());
                     }
                 }
