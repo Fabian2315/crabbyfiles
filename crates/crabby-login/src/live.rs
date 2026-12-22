@@ -15,21 +15,33 @@
 //!   argv commands; keyboard changes apply via `setxkbmap` and
 //!   are read back. Demo mode stays model-only (the binary
 //!   enforces that; nothing here is called from demo).
+//! - greetd, logind/D-Bus, the accessibility launchers and
+//!   `setxkbmap` are Unix-only. On non-Unix targets the pure
+//!   parsers/models still compile, but the live entry points
+//!   (`GreetdSession::connect_env`, `logind_power`,
+//!   `A11yLauncher::set`, `apply_keyboard`) return an honest
+//!   unavailable error and never fake success.
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::Duration;
 
 use crabby_auth::greetd::{
     AuthAnswer, AuthMessageKind, ConversationEvent, ConversationState, GreetdClient, SecretAnswer,
 };
+#[cfg(unix)]
 use platform::dbus::Value;
+#[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
 use crate::model::{PowerAction, SecureEntry, SessionKind};
 use crate::shell::sanitize_display_text;
 
+#[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
 
 fn clean_error(e: &dyn std::fmt::Display) -> String {
@@ -44,7 +56,7 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 /// double quotes group, backslash escapes the next character
 /// (inside quotes only `"`, `` ` ``, `$`, `\` are escapable; other
 /// backslashes stay literal). Field codes `%f %F %u %U %i %c %k`
-/// (and any other `%x`) are stripped — Crabby has no file/URL/
+/// are stripped (unknown codes refused) — Crabby has no file/URL/
 /// icon to substitute, and inventing one would be worse; `%%`
 /// becomes a literal `%`. An argument that becomes empty after
 /// stripping is dropped.
@@ -57,19 +69,25 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 /// no shell is ever involved, so metacharacters in arguments
 /// are inert data.
 pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
-    if exec.len() > 4096 || exec.chars().any(|c| c.is_control()) {
+    if exec.len() > 4096
+        || exec
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+    {
         return Err("session Exec is empty, oversize or contains controls".into());
     }
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut has_cur = false;
+    let mut cur_quoted = false;
     let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' => {
                 in_quotes = !in_quotes;
                 has_cur = true;
+                cur_quoted = true;
             }
             '\\' => {
                 let Some(next) = chars.next() else {
@@ -83,8 +101,9 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             }
             c if c.is_whitespace() && !in_quotes => {
                 if has_cur {
-                    args.push(std::mem::take(&mut cur));
+                    args.push((std::mem::take(&mut cur), cur_quoted));
                     has_cur = false;
+                    cur_quoted = false;
                 }
             }
             c => {
@@ -100,28 +119,45 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has an unterminated quote".into());
     }
     if has_cur {
-        args.push(cur);
+        args.push((cur, cur_quoted));
     }
     // Field-code stripping.
     let mut out: Vec<String> = Vec::new();
-    for arg in args {
+    for (index, (arg, quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
                 match chars.next() {
                     Some('%') => cleaned.push('%'),
-                    Some(code) if code.is_ascii_alphabetic() => {
-                        // %f %F %u %U %i %c %k and unknown codes:
-                        // stripped, never substituted with a guess.
+                    Some(code) if matches!(code, 'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k') => {
+                        // Known field codes are stripped, never
+                        // substituted with a guess — but inside
+                        // the program token a code would mint a
+                        // different program name, so refuse.
+                        if index == 0 {
+                            return Err("session Exec program contains a % field code".into());
+                        }
                     }
+                    // Unknown codes (%x, %1) are not silently
+                    // stripped into a different argv.
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }
             } else {
                 cleaned.push(c);
             }
         }
-        if !cleaned.is_empty() {
+        if cleaned.is_empty() && !quoted {
+            // An empty/field-code first token must not promote
+            // the next argument into the program position. An
+            // explicitly quoted "" is a real empty argument and
+            // is preserved below, not dropped.
+            if index == 0 {
+                return Err("session Exec program is empty after field-code stripping".into());
+            }
+        } else if index == 0 && cleaned.is_empty() {
+            return Err("session Exec program is empty after field-code stripping".into());
+        } else {
             out.push(cleaned);
         }
     }
@@ -132,7 +168,21 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has too many arguments".into());
     }
     let program = &out[0];
-    let program_ok = !program.starts_with('-')
+    let program_ok = program
+        .rsplit('/')
+        .next()
+        .map(|base| {
+            base.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && base
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(false)
+        && !program.starts_with('-')
+        && program.rsplit('/').next() != Some("env")
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
             // Leading empty component = absolute path.
@@ -170,7 +220,49 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     let Some(program) = argv.first() else {
         return Err("session command is empty".into());
     };
+    if argv.len() > 64
+        || argv.iter().any(|a| {
+            a.len() > 4096
+                || a.chars()
+                    .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        })
+    {
+        return Err("session command argument is not clean".into());
+    }
+    // Same plain-program shape parse_exec_argv enforces, for
+    // hand-built argv too: `env` would inject variables around
+    // greetd's env validation, `-evil`/`a=b` are not programs.
+    let base = program.rsplit('/').next().unwrap_or("");
+    let shape_ok = base != "env"
+        && !program.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !shape_ok {
+        return Err("session program is not a plain program/path".into());
+    }
     if program.starts_with('/') {
+        // Absolute is not ready: it must be a clean path to a
+        // real, non-writable executable, not /etc/passwd or a
+        // `..` detour. (`env` is refused in parse_exec_argv:
+        // it would inject loader/identity variables around
+        // greetd's env validation.)
+        if program
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+            || !is_executable_file(Path::new(program))
+        {
+            return Err("session program is not an executable file".into());
+        }
         return Ok(argv.to_vec());
     }
     if program.contains('/') {
@@ -191,12 +283,28 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     ))
 }
 
+/// Trust check for a session program: executable and never
+/// world-writable; in system dirs also root-owned and not
+/// group-writable (someone else must not be able to replace
+/// the session command). Outside system dirs, own-group
+/// writable (umask 002) is ordinary.
+fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
+    if mode & 0o111 == 0 || mode & 0o002 != 0 {
+        return false;
+    }
+    if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {
+        return uid == 0 && mode & 0o020 == 0;
+    }
+    true
+}
+
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .map(|m| m.is_file() && program_trusted(path, m.permissions().mode(), m.uid()))
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -212,6 +320,16 @@ pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
     if !locale_code.is_empty()
         && locale_code.len() <= 64
+        && locale_code
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && locale_code
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !locale_code.contains("..")
+        && locale_code.matches('@').count() <= 1
         && locale_code
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
@@ -269,6 +387,47 @@ fn step_from(event: ConversationEvent) -> GreetdStep {
         ConversationEvent::Cancelled => GreetdStep::Cancelled,
     }
 }
+
+/// Stream a live greetd conversation runs over: a Unix socket
+/// on Unix. On non-Unix there is no greetd socket, so this is
+/// a stub stream whose I/O always errors; `connect_env`
+/// refuses before one is ever handed out, and no conversation
+/// over it can fake success.
+#[cfg(unix)]
+pub type GreetdStream = std::os::unix::net::UnixStream;
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct UnavailableGreetdStream;
+
+#[cfg(not(unix))]
+impl Read for UnavailableGreetdStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+impl Write for UnavailableGreetdStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+pub type GreetdStream = UnavailableGreetdStream;
 
 /// One greetd conversation. Generic over the stream so tests can
 /// drive it against a fixture greetd over a socketpair.
@@ -342,30 +501,52 @@ impl<S: Read + Write> GreetdSession<S> {
     }
 }
 
-impl GreetdSession<std::os::unix::net::UnixStream> {
+impl GreetdSession<GreetdStream> {
     /// Connect to `$GREETD_SOCK` (validated by the transport:
     /// absolute path, real non-world-writable socket, sane owner).
+    /// On non-Unix there is no greetd socket: always an honest
+    /// unavailable error, never a fake session.
+    #[cfg(unix)]
     pub fn connect_env() -> Result<Self, String> {
         GreetdClient::connect_env()
             .map(|client| Self { client })
             .map_err(|e| clean_error(&e))
     }
+
+    #[cfg(not(unix))]
+    pub fn connect_env() -> Result<Self, String> {
+        Err("greetd is unavailable on this platform (Unix only); no session was started".into())
+    }
 }
 
 // ---------- logind power (greetd mode only) ----------
 
+/// System-bus connection for logind. Unix-only: the D-Bus
+/// client transport is a Unix socket, so there is no
+/// non-Unix counterpart type to return.
+#[cfg(unix)]
 pub fn system_bus() -> Result<Connection, String> {
-    let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
-        .ok()
-        .filter(|a| !a.is_empty())
-        .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".into());
+    // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
+    // the greeter environment point logind power calls at a
+    // fake bus.
+    let address = "unix:path=/run/dbus/system_bus_socket".to_string();
     let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
 }
 
 /// Ask logind to power off / reboot / suspend with
 /// `interactive=false` (no polkit prompt from the greeter; a
-/// refusal is reported honestly).
+/// refusal is reported honestly). On non-Unix there is no
+/// logind: always an unavailable error, nothing executed.
+#[cfg(not(unix))]
+pub fn logind_power(action: PowerAction) -> Result<String, String> {
+    Err(format!(
+        "logind {} is unavailable on this platform (Unix only); nothing was executed",
+        action.label().to_lowercase()
+    ))
+}
+
+#[cfg(unix)]
 pub fn logind_power(action: PowerAction) -> Result<String, String> {
     let mut conn = system_bus()?;
     conn.call_timeout(
@@ -403,10 +584,10 @@ pub enum A11yTool {
 /// launch surface: no user input reaches a command line.
 pub fn a11y_command(tool: A11yTool, on: bool) -> (&'static str, &'static [&'static str]) {
     match (tool, on) {
-        (A11yTool::ScreenReader, _) => ("orca", &["--replace"]),
-        (A11yTool::OnScreenKeyboard, _) => ("onboard", &[]),
+        (A11yTool::ScreenReader, _) => ("/usr/bin/orca", &["--replace"]),
+        (A11yTool::OnScreenKeyboard, _) => ("/usr/bin/onboard", &[]),
         (A11yTool::Magnifier, true) => (
-            "gsettings",
+            "/usr/bin/gsettings",
             &[
                 "set",
                 "org.gnome.desktop.a11y.applications",
@@ -415,7 +596,7 @@ pub fn a11y_command(tool: A11yTool, on: bool) -> (&'static str, &'static [&'stat
             ],
         ),
         (A11yTool::Magnifier, false) => (
-            "gsettings",
+            "/usr/bin/gsettings",
             &[
                 "set",
                 "org.gnome.desktop.a11y.applications",
@@ -439,6 +620,7 @@ impl A11yLauncher {
         Self::default()
     }
 
+    #[cfg(unix)]
     fn spawn_checked(program: &str, args: &[&str]) -> Result<Child, String> {
         let mut child = Command::new(program)
             .args(args)
@@ -458,6 +640,7 @@ impl A11yLauncher {
         }
     }
 
+    #[cfg(unix)]
     fn stop(slot: &mut Option<Child>, label: &str) -> String {
         match slot.take() {
             Some(mut child) => {
@@ -469,7 +652,19 @@ impl A11yLauncher {
         }
     }
 
-    /// Apply one toggle. Returns an honest status line.
+    /// Apply one toggle. Returns an honest status line. The
+    /// allowlisted tools are Unix programs, so on non-Unix
+    /// this always returns an unavailable error and launches
+    /// or stops nothing.
+    #[cfg(not(unix))]
+    pub fn set(&mut self, _tool: A11yTool, on: bool) -> Result<String, String> {
+        Err(format!(
+            "accessibility tools are unavailable on this platform (Unix only); nothing was {}",
+            if on { "launched" } else { "stopped" }
+        ))
+    }
+
+    #[cfg(unix)]
     pub fn set(&mut self, tool: A11yTool, on: bool) -> Result<String, String> {
         match tool {
             A11yTool::ScreenReader => {
@@ -485,12 +680,12 @@ impl A11yLauncher {
                 if on {
                     // onboard first, squeekboard fallback: both
                     // fixed argv from the allowlist.
-                    match Self::spawn_checked("onboard", &[]) {
+                    match Self::spawn_checked("/usr/bin/onboard", &[]) {
                         Ok(child) => {
                             self.osk = Some(child);
                             Ok("On-screen keyboard launched (onboard).".into())
                         }
-                        Err(onboard_err) => match Self::spawn_checked("squeekboard", &[]) {
+                        Err(onboard_err) => match Self::spawn_checked("/usr/bin/squeekboard", &[]) {
                             Ok(child) => {
                                 self.osk = Some(child);
                                 Ok("On-screen keyboard launched (squeekboard).".into())
@@ -554,30 +749,108 @@ pub fn xkb_args(code: &str) -> Option<Vec<String>> {
     Some(args.iter().map(|s| s.to_string()).collect())
 }
 
-/// Layout from `setxkbmap -query` output (`layout:     us`).
-pub fn parse_xkb_query(output: &str) -> Option<String> {
-    for line in output.lines().take(64) {
-        if let Some(rest) = line.trim().strip_prefix("layout:") {
-            let layout = rest.trim().split(',').next().unwrap_or("").trim();
-            if !layout.is_empty()
-                && layout.len() <= 32
-                && layout
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+/// One canonical `setxkbmap -query` line: `layout:`/`variant:`
+/// at column 0, spaces, one token value, nothing else. Padded
+/// keys, comma lists, trailing junk and CRLF are not query
+/// output and mint no readback proof.
+fn xkb_field<'a>(output: &'a str, key: &str) -> Option<Option<&'a str>> {
+    // Outer None: malformed/duplicate. Inner None: absent.
+    // Checked on the whole output: lines() strips a trailing
+    // CR, which would launder CRLF into query shape.
+    if output.len() > 16_384 || output.contains('\r') {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    let mut seen = false;
+    for line in output.lines() {
+        if line.contains('\r') {
+            return None;
+        }
+        let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
+            continue;
+        };
+        if seen {
+            return None;
+        }
+        seen = true;
+        let value = rest.strip_prefix(' ').map(|r| r.trim_start_matches(' '));
+        match value {
+            Some(v)
+                if !v.is_empty()
+                    && v.len() <= 32
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) =>
             {
-                return Some(layout.to_string());
+                found = Some(v);
             }
+            _ => return None,
         }
     }
-    None
+    Some(found)
+}
+
+/// Layout from `setxkbmap -query` output (`layout:     us`).
+/// Exactly one canonical layout line: duplicates/conflicts
+/// are ambiguous evidence, not first-wins proof.
+pub fn parse_xkb_query(output: &str) -> Option<String> {
+    xkb_field(output, "layout")?.map(str::to_string)
+}
+
+/// Verify `setxkbmap -query` output actually shows the
+/// requested layout (and variant): any parseable layout is
+/// not proof the requested one applied.
+pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
+    let (want_layout, want_variant) = match code {
+        "us" => ("us", None),
+        "us-intl" => ("us", Some("intl")),
+        "gb" => ("gb", None),
+        "de" => ("de", None),
+        "fr" => ("fr", None),
+        "es" => ("es", None),
+        _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
+    };
+    let layout = parse_xkb_query(output)
+        .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
+    // Variant judged whole too: duplicate, empty or comma-list
+    // variant lines are not proof the requested variant applied.
+    let variant = xkb_field(output, "variant")
+        .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
+        .map(str::to_string);
+    if layout != want_layout || variant.as_deref() != want_variant {
+        // Cap the echoed values: they are command output, not
+        // trusted short identifiers.
+        let shown_layout: String = layout.chars().take(64).collect();
+        let shown_variant: String = variant
+            .as_deref()
+            .unwrap_or("(none)")
+            .chars()
+            .take(64)
+            .collect();
+        return Err(format!(
+            "setxkbmap read back layout {shown_layout} variant {shown_variant}, not requested {code}"
+        ));
+    }
+    Ok(layout)
 }
 
 /// Apply a keyboard layout now (explicit user change, live mode
 /// only) and read it back. Honest failure when `setxkbmap` is
-/// missing or refuses (e.g. a pure Wayland session).
+/// missing or refuses (e.g. a pure Wayland session). On
+/// non-Unix there is no `setxkbmap`: unavailable error, and
+/// the layout is not applied.
+#[cfg(not(unix))]
+pub fn apply_keyboard(code: &str) -> Result<String, String> {
+    let _args =
+        xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
+    Err(format!(
+        "keyboard layout via setxkbmap is unavailable on this platform (Unix only); layout {code} was not applied"
+    ))
+}
+
+#[cfg(unix)]
 pub fn apply_keyboard(code: &str) -> Result<String, String> {
     let args = xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
-    let output = Command::new("setxkbmap")
+    let output = Command::new("/usr/bin/setxkbmap")
         .args(&args)
         .stdin(Stdio::null())
         .output()
@@ -588,7 +861,7 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
             output.status
         ));
     }
-    let query = Command::new("setxkbmap")
+    let query = Command::new("/usr/bin/setxkbmap")
         .arg("-query")
         .stdin(Stdio::null())
         .output()
@@ -599,17 +872,45 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
             )
         })?;
     let stdout = String::from_utf8_lossy(&query.stdout);
-    match parse_xkb_query(&stdout) {
-        Some(layout) => Ok(format!(
+    match verify_xkb_readback(code, &stdout) {
+        Ok(layout) => Ok(format!(
             "Keyboard layout applied via setxkbmap; read back layout: {layout}."
         )),
-        None => Err("setxkbmap ran but its -query output had no layout".into()),
+        Err(e) => Err(format!("setxkbmap ran but {e}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_resolve_program_refuses_env() {
+        let dir = std::env::temp_dir().join(format!("crabby-login-env8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join("env");
+        std::fs::write(&env, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let argv = vec![
+            "env".to_string(),
+            "LD_PRELOAD=/tmp/x.so".to_string(),
+            "prog".to_string(),
+        ];
+        assert!(resolve_program_in(&argv, &[&dir]).is_err());
+        let argv = vec![
+            env.to_string_lossy().into_owned(),
+            "LD_PRELOAD=/tmp/x.so".to_string(),
+            "prog".to_string(),
+        ];
+        assert!(resolve_program_in(&argv, &[&dir]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
+    #[cfg(unix)]
     use crate::model::CredentialKind;
 
     #[test]
@@ -664,6 +965,7 @@ mod tests {
         assert_eq!(resolved[0], prog.to_string_lossy());
         assert_eq!(resolved[1], "--flag");
         // Absolute stays; relative paths and missing programs refuse.
+        #[cfg(unix)]
         assert!(resolve_program_in(&["/bin/true".into()], &[&dir]).is_ok());
         assert!(resolve_program_in(&["bin/true".into()], &[&dir]).is_err());
         assert!(resolve_program_in(&["no-such-prog-xyz".into()], &[&dir]).is_err());
@@ -685,10 +987,16 @@ mod tests {
 
     #[test]
     fn a11y_allowlist_and_xkb_mapping() {
-        assert_eq!(a11y_command(A11yTool::ScreenReader, true).0, "orca");
-        assert_eq!(a11y_command(A11yTool::OnScreenKeyboard, true).0, "onboard");
+        assert_eq!(
+            a11y_command(A11yTool::ScreenReader, true).0,
+            "/usr/bin/orca"
+        );
+        assert_eq!(
+            a11y_command(A11yTool::OnScreenKeyboard, true).0,
+            "/usr/bin/onboard"
+        );
         let (program, args) = a11y_command(A11yTool::Magnifier, true);
-        assert_eq!(program, "gsettings");
+        assert_eq!(program, "/usr/bin/gsettings");
         assert!(args.contains(&"org.gnome.desktop.a11y.applications"));
         assert_eq!(
             xkb_args("us-intl").unwrap(),
@@ -829,5 +1137,262 @@ mod tests {
         assert!(!session.is_active());
         let requests = handle.join().unwrap();
         assert!(requests.last().unwrap().contains("cancel_session"));
+    }
+
+    #[test]
+    fn proof5_resolve_and_exec_refuse_false_ready_programs() {
+        // Absolute but nonexistent / not executable: not startable.
+        assert!(resolve_program(&["/definitely/not/here-crabby".into()]).is_err());
+        assert!(resolve_program(&["/etc/passwd".into()]).is_err());
+        assert!(resolve_program(&["/usr/bin/../bin/sh".into()]).is_err());
+        // env wrapper would smuggle loader vars past greetd env checks.
+        assert!(parse_exec_argv("env LD_PRELOAD=/tmp/evil.so /bin/sh").is_err());
+        assert!(parse_exec_argv("/usr/bin/env FOO=bar crabby-shell").is_err());
+        assert!(parse_exec_argv("crabby-shell --name \u{202e}evil").is_err());
+        assert!(parse_exec_argv("crabby-shell").is_ok());
+    }
+
+    /// Non-Unix live entry points refuse honestly instead of
+    /// faking a greetd session, a logind action, a launched
+    /// accessibility tool or an applied keyboard layout.
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_live_stubs_refuse() {
+        assert!(GreetdSession::connect_env().is_err());
+        assert!(logind_power(PowerAction::ShutDown).is_err());
+        assert!(apply_keyboard("us").is_err());
+        assert!(A11yLauncher::new()
+            .set(A11yTool::ScreenReader, true)
+            .is_err());
+        assert!(A11yLauncher::new().set(A11yTool::Magnifier, false).is_err());
+    }
+
+    #[test]
+    fn proof5_a11y_commands_are_absolute_not_path_searched() {
+        for tool in [
+            A11yTool::ScreenReader,
+            A11yTool::OnScreenKeyboard,
+            A11yTool::Magnifier,
+        ] {
+            let (program, _) = a11y_command(tool, true);
+            assert!(
+                program.starts_with('/'),
+                "{program} must not be PATH-searched"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn program_trust_scopes_group_writable_and_owner() {
+        assert!(program_trusted(Path::new("/usr/bin/session"), 0o755, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o775, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o755, 1000));
+        assert!(program_trusted(Path::new("/home/u/session"), 0o775, 1000));
+        assert!(!program_trusted(Path::new("/home/u/session"), 0o777, 1000));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o644, 0));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn world_writable_program_is_not_startable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login-live-p3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-bin");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn xkb_readback_must_match_requested_layout_and_variant() {
+        assert!(verify_xkb_readback("de", "layout:     us\n").is_err());
+        assert!(verify_xkb_readback("de", "layout:     de\n").is_ok());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\n").is_err());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
+        assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl\n").is_err());
+        assert!(verify_xkb_readback("de", "no layout here\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_xkb_readback_rejects_ambiguous_output() {
+        // Multi-layout: requested is not the sole active layout.
+        assert!(verify_xkb_readback("us", "layout:     us,de\n").is_err());
+        // Duplicate layout/variant lines: last-wins is not proof.
+        assert!(verify_xkb_readback("us", "layout:     de\nlayout:     us\n").is_err());
+        assert!(verify_xkb_readback(
+            "us-intl",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n"
+        )
+        .is_err());
+        assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl,variant2\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_exec_program_cannot_be_promoted() {
+        // Empty/field-code first token must not promote the next arg to program.
+        for bad in [
+            "\"\" evil",
+            "%f evil",
+            "%u /bin/sh",
+            "x\u{a0}--flag",
+            "+ --flag",
+            "... --flag",
+            "a. --flag",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?} must refuse");
+        }
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag").unwrap(),
+            ["crabby-shell", "--flag"]
+        );
+        // Locale must be locale-shaped, not punctuation soup.
+        assert!(build_session_env("..", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("-", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
+            .contains(&"LANG=en_US.UTF-8".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_resolve_refuses_env_and_shape() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-resolve70-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["env", "-evil", "a=b", "crabby-shell"] {
+            let prog = dir.join(name);
+            std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(
+                resolve_program_in(&[name.to_string()], &[&dir]).is_err() || name == "crabby-shell",
+                "{name}"
+            );
+            assert!(
+                resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]).is_err()
+                    || name == "crabby-shell",
+                "abs {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_xkb_readback_judged_whole() {
+        // Pins.
+        assert!(verify_xkb_readback("de", "layout:     de\n").is_ok());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
+        // Duplicate/conflicting layout or variant lines: the
+        // first must not mint proof the requested layout applied.
+        for out in [
+            "layout:     de\nlayout:     us\n",
+            "layout:     us\nlayout:     de\n",
+            "layout:     de\nlayout:     de\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+            assert_eq!(parse_xkb_query(out), None, "{out:?}");
+        }
+        for out in [
+            "layout:     us\nvariant:    intl\nvariant:    nodeadkeys\n",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n",
+            "layout:     us\nvariant:\nvariant:    intl\n",
+        ] {
+            assert!(verify_xkb_readback("us-intl", out).is_err(), "{out:?}");
+        }
+        // Multi-layout/variant comma lists are not the single
+        // requested layout/variant.
+        assert!(verify_xkb_readback("de", "layout:     de,us\n").is_err());
+        assert!(verify_xkb_readback("de", "layout:     de, us\n").is_err());
+        assert!(
+            verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl,nodeadkeys\n")
+                .is_err()
+        );
+        // Padded keys / CRLF / junk-suffixed values are not
+        // setxkbmap -query shape.
+        for out in [
+            " layout:     de\n",
+            "layout:de\n",
+            "layout:     de \n",
+            "layout:     de\r\n",
+            "layout:     de junk\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn proof134_exec_argv_canonical_tokens() {
+        // Pins.
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag=value %f").unwrap(),
+            ["crabby-shell", "--flag=value"]
+        );
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"a b\" %%").unwrap(),
+            ["crabby-shell", "a b", "%"]
+        );
+        // Unicode whitespace is not an Exec separator: it must
+        // not split a token into a different argv.
+        for bad in [
+            "crabby-shell\u{a0}--evil",
+            "crabby-shell\u{2003}--evil",
+            "crabby\u{a0}shell",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // A field code inside the program token must not mint a
+        // different program name; unknown codes are not silently
+        // stripped either.
+        for bad in [
+            "gnome%f-session",
+            "gnome%x-session",
+            "crabby-shell --opt=%x",
+            "crabby-shell %x",
+            "crabby-shell %1",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // An explicitly quoted empty argument is an argument,
+        // not dropped into a different argv.
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"\" --flag").unwrap(),
+            ["crabby-shell", "", "--flag"]
+        );
     }
 }

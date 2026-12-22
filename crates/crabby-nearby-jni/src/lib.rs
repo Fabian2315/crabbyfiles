@@ -45,41 +45,95 @@ enum PakeState {
 static STATES: Mutex<Option<HashMap<i64, PakeState>>> = Mutex::new(None);
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
-fn register(state: PakeState) -> i64 {
-    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    STATES
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(handle, state);
-    handle
+/// Live PAKE states are bounded: a caller that starts states
+/// without finishing/closing them fails closed instead of
+/// growing the registry (each state holds secret material)
+/// without limit.
+const MAX_STATES: usize = 64;
+
+fn lock_states() -> std::sync::MutexGuard<'static, Option<HashMap<i64, PakeState>>> {
+    // A poisoned lock must not panic across the FFI boundary;
+    // the map itself is still structurally sound.
+    STATES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register(state: PakeState) -> Option<i64> {
+    let mut states = lock_states();
+    let map = states.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_STATES {
+        return None;
+    }
+    loop {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        if handle > 0 && !map.contains_key(&handle) {
+            map.insert(handle, state);
+            return Some(handle);
+        }
+    }
 }
 
 fn take(handle: i64) -> Option<PakeState> {
-    STATES.lock().unwrap().as_mut()?.remove(&handle)
+    lock_states().as_mut()?.remove(&handle)
+}
+
+/// Take a state only if it has the expected role: a wrong-role
+/// finish/verify must not destroy the other side's live state.
+fn take_initiator(handle: i64) -> Option<PakeInitiator> {
+    let mut states = lock_states();
+    let map = states.as_mut()?;
+    if !matches!(map.get(&handle), Some(PakeState::Initiator(_))) {
+        return None;
+    }
+    match map.remove(&handle) {
+        Some(PakeState::Initiator(state)) => Some(state),
+        _ => None,
+    }
+}
+
+fn take_responder(handle: i64) -> Option<PakeResponder> {
+    let mut states = lock_states();
+    let map = states.as_mut()?;
+    if !matches!(map.get(&handle), Some(PakeState::Responder(_))) {
+        return None;
+    }
+    match map.remove(&handle) {
+        Some(PakeState::Responder(state)) => Some(state),
+        _ => None,
+    }
 }
 
 fn secret_string(bytes: &[u8]) -> Option<String> {
-    // PINs are 6 digits, tokens are `ct1_` + hex; cap generously.
-    if bytes.is_empty() || bytes.len() > 256 {
-        return None;
-    }
-    String::from_utf8(bytes.to_vec()).ok()
+    // Exactly a 6-digit PIN or a canonical `ct1_` + 32 lowercase
+    // hex token — anything else (short/long PIN, control bytes,
+    // uppercase token) is refused here rather than deriving a
+    // PAKE scalar the peer cannot match.
+    let text = std::str::from_utf8(bytes).ok()?;
+    let pin = text.len() == 6 && text.bytes().all(|b| b.is_ascii_digit());
+    let token = text.strip_prefix("ct1_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    (pin || token).then(|| text.to_string())
 }
 
 fn initiator_start(secret: &[u8]) -> Option<Vec<u8>> {
     let secret = secret_string(secret)?;
     let (state, payload) = PakeInitiator::start(&secret).ok()?;
-    let handle = register(PakeState::Initiator(state));
+    let handle = register(PakeState::Initiator(state))?;
     let mut out = handle.to_be_bytes().to_vec();
     out.extend_from_slice(&payload);
     Some(out)
 }
 
 fn initiator_finish(handle: i64, payload: &[u8]) -> Option<Vec<u8>> {
-    let PakeState::Initiator(state) = take(handle)? else {
+    // Length first: a malformed payload must not consume the
+    // live state (the peer may retry with the real reply).
+    if payload.len() != 64 {
         return None;
-    };
+    }
+    let state = take_initiator(handle)?;
     let (psk, c_a) = state.finish(payload).ok()?;
     let mut out = psk.to_vec();
     out.extend_from_slice(&c_a);
@@ -89,17 +143,15 @@ fn initiator_finish(handle: i64, payload: &[u8]) -> Option<Vec<u8>> {
 fn responder_start(secret: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     let secret = secret_string(secret)?;
     let (state, reply) = PakeResponder::start(&secret, payload).ok()?;
-    let handle = register(PakeState::Responder(state));
+    let handle = register(PakeState::Responder(state))?;
     let mut out = handle.to_be_bytes().to_vec();
     out.extend_from_slice(&reply);
     Some(out)
 }
 
 fn responder_verify(handle: i64, c_a: &[u8]) -> Option<Vec<u8>> {
-    let PakeState::Responder(state) = take(handle)? else {
-        return None;
-    };
     let c_a: [u8; 32] = c_a.try_into().ok()?;
+    let state = take_responder(handle)?;
     Some(state.verify(&c_a).ok()?.to_vec())
 }
 
@@ -135,14 +187,16 @@ unsafe fn vtable_fn<T>(env: JNIEnv, index: usize) -> Option<T> {
 
 /// # Safety
 /// `env`/`array` must come from the VM (array may be null).
-unsafe fn read_byte_array(env: JNIEnv, array: JByteArray) -> Option<Vec<u8>> {
+unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Option<Vec<u8>> {
     if array.is_null() {
         return None;
     }
     let get_len: unsafe extern "system" fn(JNIEnv, JByteArray) -> JSize =
         vtable_fn(env, IDX_GET_ARRAY_LENGTH)?;
     let len = get_len(env, array);
-    if !(0..=1_048_576).contains(&len) {
+    // Per-call cap checked before allocating/copying: every
+    // legitimate input here is at most 64 bytes.
+    if len < 0 || len > max_len {
         return None;
     }
     let mut out = vec![0u8; len as usize];
@@ -197,7 +251,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     _class: JObject,
     secret: JByteArray,
 ) -> JByteArray {
-    jni_result(env, || initiator_start(&read_byte_array(env, secret)?))
+    jni_result(env, || initiator_start(&read_byte_array(env, secret, 36)?))
 }
 
 /// `NativePake.nativeInitiatorFinish(handle: Long, payload: ByteArray): ByteArray?`
@@ -212,7 +266,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     payload: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        initiator_finish(handle, &read_byte_array(env, payload)?)
+        initiator_finish(handle, &read_byte_array(env, payload, 64)?)
     })
 }
 
@@ -229,8 +283,8 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
 ) -> JByteArray {
     jni_result(env, || {
         responder_start(
-            &read_byte_array(env, secret)?,
-            &read_byte_array(env, payload)?,
+            &read_byte_array(env, secret, 36)?,
+            &read_byte_array(env, payload, 33)?,
         )
     })
 }
@@ -247,7 +301,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
     c_a: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        responder_verify(handle, &read_byte_array(env, c_a)?)
+        responder_verify(handle, &read_byte_array(env, c_a, 32)?)
     })
 }
 
@@ -340,6 +394,7 @@ mod tests {
 
     #[test]
     fn jni_pake_roundtrip_and_wrong_pin() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
         let mut fake = FakeEnv::new();
         let env = fake.env();
         let class = std::ptr::null_mut();
@@ -470,5 +525,68 @@ mod tests {
                 )
             })
             .is_none());
+    }
+    static PROOF46_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn proof46_jni_wrong_role_secret_and_registry_cap() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
+        // Wrong-role finish must not consume the responder state.
+        let init = initiator_start(b"123456").unwrap();
+        let init_handle = handle_of(&init);
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let resp_handle = handle_of(&resp);
+        assert!(initiator_finish(resp_handle, &resp[8..]).is_none());
+        let finished = initiator_finish(init_handle, &resp[8..])
+            .expect("initiator still usable after wrong-role call on responder");
+        assert!(responder_verify(init_handle, &finished[32..]).is_none());
+        let psk = responder_verify(resp_handle, &finished[32..])
+            .expect("responder state survived wrong-role finish");
+        assert_eq!(psk, finished[..32]);
+        // Secrets are exactly a 6-digit PIN or a canonical token.
+        for bad in [
+            &b"1"[..],
+            b"1234567",
+            b"12345a",
+            b"12345\n",
+            b"ct1_0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            assert!(initiator_start(bad).is_none(), "{bad:?}");
+        }
+        // Registry is bounded: starting states without closing fails
+        // closed instead of growing without limit.
+        let mut handles = Vec::new();
+        for _ in 0..128 {
+            match initiator_start(b"ct1_0123456789abcdef0123456789abcdef") {
+                Some(out) => handles.push(handle_of(&out)),
+                None => break,
+            }
+        }
+        assert!(
+            handles.len() <= 64,
+            "registry accepted {} states",
+            handles.len()
+        );
+        for h in handles {
+            let _ = take(h);
+        }
+    }
+
+    #[test]
+    fn proof67_bad_length_does_not_consume_state() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
+        let init = initiator_start(b"123456").unwrap();
+        let init_handle = handle_of(&init);
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let resp_handle = handle_of(&resp);
+        // Malformed lengths are refused without destroying live state.
+        assert!(initiator_finish(init_handle, &resp[8..40]).is_none());
+        assert!(responder_verify(resp_handle, &[0u8; 31]).is_none());
+        assert!(responder_verify(resp_handle, &[0u8; 33]).is_none());
+        let finished = initiator_finish(init_handle, &resp[8..])
+            .expect("initiator survived bad-length finish");
+        let psk = responder_verify(resp_handle, &finished[32..])
+            .expect("responder survived bad-length verify");
+        assert_eq!(psk, finished[..32]);
     }
 }

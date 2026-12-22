@@ -51,7 +51,27 @@ Real today:
   (full/compact/icon-only) in stages so narrow windows keep
   every control on-window (caption drops first;
   `--page tabdrag` / `--page tabgroups-narrow --width 760`
-  seeds).
+  seeds). Leap-17 completes the strip: Ctrl/Cmd-click
+  multi-selects tabs and Shift-click selects the visible
+  range from the anchor (pinned tabs excluded, Esc clears,
+  selected tabs paint tinted + ringed with a count status);
+  the selection drags as one block (onto a chip to group
+  them all, onto an edge to reorder, onto the new-tab
+  button to ungroup to the end; mixed-group blocks ungroup
+  on reorder, a whole group selected tab-by-tab keeps its
+  group), the menu gains Group selected / Move to new
+  window / Close selected while a selection exists, and
+  Ctrl+Shift+Left/Right moves the block. Dragging a group
+  chip moves the whole group (click still collapses; a
+  group never nests into or splits another group).
+  Dragging any payload well below the strip -- or menu /
+  Ctrl+Shift+N -- tears it off into a new window: a bounded
+  escaped handoff file (`--tearoff <file>`, read once and
+  deleted) carries URLs, back/forward stacks, zoom/scroll
+  and, for a whole group, its name/color/collapsed state;
+  the source tabs leave only after the new window spawns,
+  so a failed spawn changes nothing. Seeds:
+  `--page tabselect|groupdrag|tearoff`.
 - Site permissions (Leap-9, `src/permissions.rs`,
   `crabby://permissions`, menu + Settings link): per-origin
   camera/microphone/location/notifications/clipboard/autoplay
@@ -130,7 +150,9 @@ Real today:
   real interactive controls: click to toggle/cycle/focus, type
   into focused fields, GET forms submit with a built query
   string, reset restores defaults.
-  2 MiB body cap, 12 s fetch timeout, 5 redirects.
+  2 MiB body cap, 12 s fetch timeout, 20 redirects (fetch-spec cap;
+  303 rewrites non-HEAD to GET, 301/302 only POST, 307/308 preserve
+  method+body, credentials stripped cross-origin, fragment inherited).
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
   DEFLATE inflate (`src/gzip.rs`, checksums verified;
@@ -239,8 +261,13 @@ Real today:
   bars take no layout space, negative (left/top) overflow is
   not scrollable, inline-block baseline is approximated by
   the bottom margin edge, `contain` is not parsed (so it
-  cannot disable body propagation), and `scrollTop` etc.
-  are not exposed to JS yet.
+  cannot disable body propagation). JS sees the boxes:
+  `el.scrollTop/scrollLeft` read/write, `el.scrollTo/
+  scroll/scrollBy`, shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` (0 until first layout sync; no
+  forced layout), and coalesced non-bubbling `scroll`/
+  `scrollend` events for programmatic and wheel/drag
+  scrolls; smooth behavior applies instantly.
 - **Service workers** (Leap-17/18/19, `src/service_worker.rs` +
   `src/js.rs`): wired in secure contexts (https, localhost
   http) -- `navigator.serviceWorker.register/getRegistration(s)/
@@ -306,10 +333,14 @@ Real today:
   cap, per-domain and total caps, third-party blocking enforced
   from the privacy setting, `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
-  must-revalidate, Expires, Last-Modified heuristic freshness,
-  ETag/Last-Modified revalidation with 304 reuse, Vary handling,
-  Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
-  cap). Persistence is opt-in: `open_net_state(dir)` stores
+  must-revalidate incl. repeated header lines and field-name
+  forms, Expires, Age/Date corrected-age, Last-Modified heuristic
+  freshness capped at 24h, ETag/Last-Modified revalidation with
+  304 reuse, cacheable statuses beyond 200 incl. permanent
+  redirects followed from cache, Vary handling, authorized GETs
+  neither served from nor stored in cache, unsafe-method
+  invalidation, Set-Cookie never stored or replayed, LRU eviction
+  to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
   directory with containment checks. The shell opens it under
   the profile directory on real runs (never for `--render`/
@@ -359,10 +390,14 @@ Real today:
 - **Localization** (`src/i18n.rs`, `foundation::i18n`): main
   chrome catalogs for en/es/fr/de/ar with English fallback for
   deeper strings (labeled partial), pluralized tab counts,
-  Arabic RTL feeding a11y Tab order and (Leap-16) mirroring
+  Arabic RTL feeding a11y Tab order, (Leap-16) mirroring
   the tab strip, toolbar, bookmarks bar, menu, omnibox and
-  status bar (`--page rtl` seed; internal-page bodies and
-  page content are not mirrored), settings language picker
+  status bar (`--page rtl` seed), (Leap-18, `src/mirror.rs`)
+  internal-page bodies, the find bar, reader overlay and
+  dialogs (`--page rtl-internal|rtl-find|rtl-dialog` seeds)
+  and (Leap-19) the start/about bodies and print/autofill
+  panels (`--page rtl-start|rtl-about|rtl-print|rtl-autofill`
+  seeds; page content is never mirrored), settings language picker
   persisted in the profile, `--lang` / `CRABBY_LANG` /
   `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
@@ -523,7 +558,16 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   name/color) behind the shell dialog.
 - `src/strip.rs` -- Leap-16 tab-strip planner (narrow-window
   chip/tab shrink stages), drag-to-group state machine +
-  drop application, keyboard tab move, RTL mirror geometry.
+  drop application, keyboard tab move, RTL mirror geometry;
+  Leap-17 multi-select model, block/whole-group drag rules,
+  tear-off plan/handoff encode-decode/import.
+- `src/mirror.rs` -- Leap-18/19 RTL logical-layout planner
+  (leading/trailing/flow/text anchors, row + find-bar +
+  dialog-button + start/about/print/autofill layouts)
+  behind internal pages, find bar, reader and dialogs.
+- `src/favicon.rs` -- Leap-19 favicon pipeline (ranked
+  link discovery, engine fetch, own ICO parser, bounded
+  PNG thumbnail storage pinned by SHA-256).
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -626,15 +670,20 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 170 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 189 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
   permissions, the Leap-15 editor/filter labels, and the
-  Leap-16 drag/save-metadata labels. Deeper engine/error
-  text still falls back to English (labeled). Leap-16
-  mirrors the chrome bars for RTL (strip/toolbar/bookmarks/
-  menu/omnibox/status); internal-page bodies stay LTR.
+  Leap-16 drag/save-metadata, Leap-17 selection/group-
+  drag/tear-off, Leap-18 offline-snapshot and Leap-19
+  retry/snapshot-export/delete labels.
+  Deeper engine/error text still falls back to English
+  (labeled). Leap-16 mirrors the chrome bars for RTL
+  (strip/toolbar/bookmarks/menu/omnibox/status),
+  Leap-18 the internal-page bodies, find bar, reader and
+  dialogs, and Leap-19 the start/about bodies and
+  print/autofill panels (`src/mirror.rs`).
 
 - **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
   `reading_list` model — save-for-later with normalized-URL
@@ -685,7 +734,36 @@ transport layer.
   excerpt note, and reports the reading time in the status
   line; an unloaded page saves with the site tag only, and
   auto metadata never overwrites user-edited tags/notes on
-  re-save (`--page reading-meta` seed).
+  re-save (`--page reading-meta` seed). Leap-18 offline
+  snapshots: the same save captures the reader paragraphs
+  (capped, cleaned, SHA-256 pinned; profile format v2, v1
+  still loads; corrupt snapshots drop alone), rows show a
+  generated thumbnail tile (host initial + hue, green dot
+  when a snapshot is held) plus a Read offline button that
+  reopens the capture in the reader overlay with no fetch,
+  and snapshot text joins reading search (`--page
+  reading-snapshot` seed). Leap-19 adds the real favicon
+  pipeline (`src/favicon.rs`: ranked `<link rel=icon>`
+  discovery, engine binary-subresource fetch, origin
+  `/favicon.ico` fallback, own ICO container parser,
+  48px PNG thumbnail SHA-256-pinned in profile format v3;
+  reading rows and start tiles paint it, generated tile
+  is the fallback; `--page favicon` seed), standalone
+  snapshot archive export (row Export button; escaped,
+  script-free, favicon inlined), per-item snapshot
+  delete, and agent verbs `reading_snapshot` /
+  `export_reading_snapshot` / `clear_reading_snapshot`.
+  Leap-18 also adds the streaming
+  download writer (`PartDownload` in `src/downloads.rs`):
+  chunked `.part` append, exact-offset resume with
+  206-append / 200-restart / reject-keeps verdicts,
+  streaming SHA-256 verify and no-clobber publish; the GUI
+  download path writes through it. Leap-19 wires GUI
+  Pause/Resume/Retry through a real ranged request
+  (`engine::fetch_range`, cache/service-worker bypass,
+  verdict applied before append; `--page download-retry`
+  seed; fetch is still whole-body synchronous -- see
+  GAPS).
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

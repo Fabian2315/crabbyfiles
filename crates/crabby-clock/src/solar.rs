@@ -38,11 +38,21 @@ impl SunTimes {
             SunTimes::RiseSet {
                 sunrise_min,
                 sunset_min,
-            } => Some(if sunset_min >= sunrise_min {
-                sunset_min - sunrise_min
-            } else {
-                sunset_min - sunrise_min + 1440.0
-            }),
+            } => {
+                // A hand-built RiseSet outside the wrapped
+                // 0..1440 contract has no honest length:
+                // NaN used to yield Some(NaN), and
+                // 0..10000 a 10000-minute day.
+                let ok = |m: f64| m.is_finite() && (0.0..1440.0).contains(&m);
+                if !ok(sunrise_min) || !ok(sunset_min) {
+                    return None;
+                }
+                Some(if sunset_min >= sunrise_min {
+                    sunset_min - sunrise_min
+                } else {
+                    sunset_min - sunrise_min + 1440.0
+                })
+            }
             SunTimes::PolarDay => Some(1440.0),
             SunTimes::PolarNight => Some(0.0),
         }
@@ -56,6 +66,9 @@ impl SunTimes {
                 sunrise_min,
                 sunset_min,
             } => {
+                if !minute_of_day.is_finite() || self.day_length_min().is_none() {
+                    return false;
+                }
                 let m = minute_of_day.rem_euclid(1440.0);
                 if sunset_min >= sunrise_min {
                     m >= sunrise_min && m < sunset_min
@@ -139,7 +152,18 @@ pub fn sun_times_at(
     day: u32,
     offset_min: i32,
 ) -> SunTimes {
-    if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() > 90.0 {
+    // Same impossibility gate as daylight_summary_at:
+    // longitude/offset/date outside the real ranges used to
+    // wrap into plausible minutes, and lon 1e308 produced
+    // RiseSet { NaN, NaN } (proof round 3).
+    if !lat_deg.is_finite()
+        || !lon_deg.is_finite()
+        || lat_deg.abs() > 90.0
+        || lon_deg.abs() > 180.0
+        || !(-720..=840).contains(&offset_min)
+        || !(0..=9999).contains(&year)
+        || !crate::time::is_valid_date(year, month, day)
+    {
         return SunTimes::PolarNight;
     }
     let (noon_min, decl) = solar_terms(lon_deg, year, month, day, offset_min);
@@ -232,6 +256,13 @@ pub fn daylight_summary_at(
 /// Format minutes-after-midnight as `HH:MM` (24-hour, wraps
 /// into the day) for compact display.
 pub fn format_sun_minute(minute: f64) -> String {
+    // Non-finite input has no honest HH:MM: NaN used to print
+    // "00:00" and +inf a plausible "18:07" (proof round 3).
+    // Finite-but-absurd minutes saturate the i64 cast into
+    // a plausible clock time; only a bounded wrap is honest.
+    if !minute.is_finite() || minute.abs() > 1440.0 * 31.0 {
+        return "--:--".to_string();
+    }
     let total = minute.round() as i64;
     let wrapped = total.rem_euclid(1440);
     format!("{:02}:{:02}", wrapped / 60, wrapped % 60)

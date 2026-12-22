@@ -120,13 +120,15 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, HoverMap, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw,
-    TextField, Theme,
+    TextField, Theme, MAX_TABS,
 };
 
 mod a11y;
 mod archive_ui;
 mod cleanup_ui;
+mod compare_depth;
 mod crash;
+mod depth_ui;
 mod explorer_depth;
 mod features;
 mod folder_tools;
@@ -135,6 +137,8 @@ mod i18n;
 mod i18n_dialogs;
 mod i18n_extra;
 mod icons;
+mod index_ui;
+mod journal_depth;
 mod migration;
 mod nearby_net;
 mod network;
@@ -143,10 +147,12 @@ mod ops_ui;
 mod organize;
 mod plugins;
 mod properties;
+mod saved_search_ui;
 mod settings;
 mod shell_integration;
 mod speedtest;
 mod terminal;
+mod tools_depth;
 mod trash_ui;
 mod update_ui;
 mod views;
@@ -155,9 +161,13 @@ mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
 use cleanup_ui::CleanupDlg;
+use compare_depth::{CompareDlg, NameAuditDlg};
+use depth_ui::{ClipDlg, KbDragDlg};
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
-use folder_tools::{CompareDlg, OrganizeDlg};
+use folder_tools::OrganizeDlg;
+use index_ui::IndexDlg;
+use journal_depth::{JournalDlg, JournalService};
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
@@ -165,9 +175,11 @@ use open_with_ui::OpenWithDlg;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
+use saved_search_ui::SavedSearchDlg;
 use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
+use tools_depth::{LinksDlg, StorageDlg};
 use trash_ui::TrashDlg;
 use views::Column;
 use volumes_ui::VolumesDlg;
@@ -595,6 +607,15 @@ enum Focus {
     Rename,
 }
 
+/// Persisted scroll offset: finite, non-negative pixels.
+pub(crate) fn scroll_px_of(scroll: f32) -> u32 {
+    if scroll.is_finite() && scroll > 0.0 {
+        scroll.min((1 << 30) as f32) as u32
+    } else {
+        0
+    }
+}
+
 struct TabState {
     current: PathBuf,
     history: Vec<PathBuf>,
@@ -845,6 +866,16 @@ struct App {
     index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
+    /// Cooperative cancel for the running index build (startup,
+    /// watch-triggered, or dialog update/rebuild alike).
+    index_cancel: Option<std::sync::Arc<AtomicBool>>,
+    index_dlg: Option<IndexDlg>,
+    saved_dlg: Option<SavedSearchDlg>,
+    /// Clipboard inspector + keyboard-drag dialogs (depth_ui),
+    /// and the session's last file clipboard they inspect.
+    clip_dlg: Option<ClipDlg>,
+    kb_drag: Option<KbDragDlg>,
+    last_clipboard: Option<(Vec<PathBuf>, crabby_core::ClipboardEffect)>,
     global: Option<GlobalSearch>,
     dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
     /// Cleanup plan preview for `dup_view` (Leap-9): keep rule,
@@ -856,6 +887,12 @@ struct App {
     /// plan is shown as a confirmation prompt and a second Enter
     /// executes it. Any rule change or Esc disarms it.
     dup_confirm: bool,
+    /// Worker duplicate scan (cancel/progress) and the core
+    /// detection plan over the confirmed groups (keeper policy,
+    /// name grouping, safety gates, confirmed reclaim).
+    dup_job: Option<crate::features::DupJob>,
+    dup_detect: Option<crabby_core::dup_detect::DuplicateDetectPlan>,
+    dup_name_grouping: crabby_core::dup_detect::NameGrouping,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
     settings: AppSettings,
@@ -913,7 +950,14 @@ struct App {
     crash_prompt: Option<crash::CrashPrompt>,
     wizard: Option<WizardDlg>,
     compare: Option<CompareDlg>,
+    name_audit: Option<NameAuditDlg>,
     organize: Option<OrganizeDlg>,
+    storage_dlg: Option<StorageDlg>,
+    links_dlg: Option<LinksDlg>,
+    /// Persistent operation journal (core opjournal): loaded at
+    /// startup, written on every journaled mutation.
+    journal: JournalService,
+    journal_dlg: Option<JournalDlg>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
     win_w: f32,
@@ -977,7 +1021,10 @@ impl App {
             show_hidden: settings.show_hidden,
             view: settings.view,
             columns: Vec::new(),
-            film_thumbs: RefCell::new(ThumbCache::with_defaults()),
+            film_thumbs: RefCell::new(ThumbCache::new(
+                (settings.thumb_budget_mb.clamp(1, 256) as usize) * 1024 * 1024,
+                crabby_core::thumb_cache::DEFAULT_THUMB_MAX_ENTRIES,
+            )),
             gallery_image: RefCell::new(None),
             thumb_tx,
             thumb_rx,
@@ -1047,11 +1094,20 @@ impl App {
             index: None,
             index_status: String::new(),
             index_rx: None,
+            index_cancel: None,
+            index_dlg: None,
+            saved_dlg: None,
+            clip_dlg: None,
+            kb_drag: None,
+            last_clipboard: None,
             global: None,
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),
             dup_plan: None,
             dup_confirm: false,
+            dup_job: None,
+            dup_detect: None,
+            dup_name_grouping: crabby_core::dup_detect::NameGrouping::default(),
             treemap: None,
             overlay_scroll: 0.0,
             settings,
@@ -1115,7 +1171,12 @@ impl App {
             crash_prompt: None,
             wizard: None,
             compare: None,
+            name_audit: None,
             organize: None,
+            storage_dlg: None,
+            links_dlg: None,
+            journal: JournalService::load(),
+            journal_dlg: None,
             win_w: 1180.0,
             composition: None,
             candidates: None,
@@ -1157,6 +1218,19 @@ impl App {
             .is_some_and(|v| matches!(v, "0" | "false" | "no" | "off"));
         if force || (!suppress && app.settings.first_run && !app.settings.wizard_done) {
             app.open_wizard();
+        }
+        // Interrupted journal transactions (crash mid-batch)
+        // surface immediately; recovery itself is explicit in
+        // the journal dialog, never automatic.
+        let recovery = app.journal.needs_recovery();
+        if recovery > 0 {
+            app.tab().status = i18n::tf(
+                "jrnl.recovery_notice",
+                &[("count", &i18n::fmt_int(recovery as i64))],
+            );
+        } else if let Some(error) = &app.journal.load_error {
+            let error = error.clone();
+            app.tab().status = i18n::tf("jrnl.load_failed", &[("error", &error)]);
         }
         app
     }
@@ -1754,6 +1828,18 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, path: PathBuf) {
+        // A locked tab keeps its folder: navigating away opens
+        // the target in a new tab instead (the locked tab's
+        // history/selection/scroll are untouched).
+        if self
+            .tabs
+            .active_id()
+            .is_some_and(|id| self.tabs.is_locked(id))
+            && self.tab_ref().current != path
+        {
+            self.new_tab_at(path);
+            return;
+        }
         self.remember_current_folder_view();
         self.network.session = None;
         self.network.confirm_delete = None;
@@ -1768,11 +1854,11 @@ impl App {
         self.drag = None;
         {
             let tab = self.tab();
-            if tab.current != path {
-                tab.history.truncate(tab.hist_idx + 1);
-                tab.history.push(path.clone());
-                tab.hist_idx = tab.history.len() - 1;
-            }
+            // Shared core history model: branch truncation,
+            // same-folder dedupe, and the SESSION_HISTORY_CAP
+            // bound live in one place (the live history used to
+            // grow without bound in a long session).
+            crabby_core::history_navigate(&mut tab.history, &mut tab.hist_idx, path.clone());
             tab.current = path;
             tab.selected.clear();
             tab.anchor = None;
@@ -1799,12 +1885,11 @@ impl App {
         self.remember_current_folder_view();
         let target = {
             let tab = self.tab();
-            let next = tab.hist_idx as isize + delta;
-            if next < 0 || next as usize >= tab.history.len() {
+            let Some(landed) = crabby_core::history_step(&tab.history, &mut tab.hist_idx, delta)
+            else {
                 return;
-            }
-            tab.hist_idx = next as usize;
-            tab.current = tab.history[tab.hist_idx].clone();
+            };
+            tab.current = landed;
             tab.selected.clear();
             tab.anchor = None;
             tab.scroll = 0.0;
@@ -1933,6 +2018,7 @@ impl App {
             .collect();
         window.set_primary_text(plain.join("\n"));
         window.set_clipboard_files(&offer.paths, cut);
+        self.last_clipboard = Some((offer.paths.clone(), offer.effect));
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1962,6 +2048,7 @@ impl App {
         let Some(clip) = crabby_core::parse_clipboard_text(text) else {
             return;
         };
+        self.last_clipboard = Some((clip.paths.clone(), clip.effect));
         let sources: Vec<PathBuf> = clip
             .paths
             .into_iter()
@@ -2038,10 +2125,20 @@ impl App {
     fn undo_op(&mut self) {
         match self.undo_stack.undo() {
             Ok(Some(action)) => {
+                self.journal_mark_undone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.undid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_undo"),
+            // In-memory stack empty (e.g. after restart): the
+            // persistent journal still knows the last action.
+            Ok(None) => match self.journal_undo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.undid", &[("action", &what)]);
+                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.undo_failed", &[("error", &e)]),
+                None => self.tab().status = i18n::t("main.nothing_undo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.undo_failed", &[("error", &e.to_string())])
             }
@@ -2050,10 +2147,18 @@ impl App {
     fn redo_op(&mut self) {
         match self.undo_stack.redo() {
             Ok(Some(action)) => {
+                self.journal_mark_redone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.redid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_redo"),
+            Ok(None) => match self.journal_redo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.redid", &[("action", &what)]);
+                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.redo_failed", &[("error", &e)]),
+                None => self.tab().status = i18n::t("main.nothing_redo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.redo_failed", &[("error", &e.to_string())])
             }
@@ -2073,6 +2178,14 @@ impl App {
         }
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
+                self.journal_record(
+                    &format!("Create folder {}", candidate.display()),
+                    vec![crabby_core::opjournal::JournalStep::done(
+                        crabby_core::opjournal::JournalStepKind::CreateDir {
+                            path: candidate.clone(),
+                        },
+                    )],
+                );
                 self.reload();
                 self.tab().selected = HashSet::from([candidate.clone()]);
                 self.start_rename(candidate);
@@ -2101,7 +2214,7 @@ impl App {
                 Ok(new_path) => {
                     self.library.rename_path(&path, &new_path);
                     self.save_library();
-                    self.undo_stack.push(ops::UndoAction::Rename {
+                    self.push_undo(ops::UndoAction::Rename {
                         from: path,
                         to: new_path.clone(),
                     });
@@ -3626,6 +3739,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "migration" => MenuIcon::Migration,
         "arc-up" => MenuIcon::Up,
         "arc-close" => MenuIcon::Close,
+        "journal" => MenuIcon::List,
         _ => return None,
     })
 }
@@ -3856,6 +3970,7 @@ impl App {
             // Refresh/Settings live in the background menu, toolbar,
             // and top bar; omitting them here keeps the entry menu
             // inside a 760px window without scrolling.
+            v.push(item("links", i18n::t("menu.links"), ""));
             v.push(item("properties", i18n::t("menu.properties"), "Alt+Enter"));
             v
         } else {
@@ -3880,6 +3995,9 @@ impl App {
                 item("checksum-verify", i18n::t("menu.checksum_verify"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
+                item("storage", i18n::t("menu.storage"), ""),
+                item("links", i18n::t("menu.links"), ""),
+                item("journal", i18n::t("menu.journal"), ""),
                 item("pin", i18n::t("main.menu_pin_this"), ""),
                 item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 item("nearby", i18n::t("menu.nearby"), ""),
@@ -4011,6 +4129,9 @@ impl App {
             "pin" => self.toggle_pin_selected(),
             "compare" => self.open_compare(),
             "organize" => self.open_organize(),
+            "storage" => self.open_storage(),
+            "links" => self.open_links(),
+            "journal" => self.open_journal(),
             "migration" => self.open_wizard(),
             "add-shelf" => self.add_selected_to_shelf(),
             "toggle-shelf" => self.toggle_shelf(),
@@ -4474,7 +4595,45 @@ impl App {
         self.sync_address();
         self.focus = Focus::None;
     }
+    /// Open `path` in a fresh tab (locked-tab navigation).
+    fn new_tab_at(&mut self, path: PathBuf) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
+        self.remember_current_folder_view();
+        // Same session cleanup as navigate(): leaving the
+        // locked folder's context abandons its network/archive
+        // sessions and drag state.
+        self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            dlg.abandoned = true;
+        }
+        self.archive.session = None;
+        self.tag_filter = None;
+        self.drag = None;
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.tabs.open(title);
+        self.states.insert(id, TabState::new(path.clone()));
+        self.apply_folder_view(&path);
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+        let here = path.display().to_string();
+        self.announce(here.clone(), false);
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
+    }
     fn close_tab(&mut self, id: u64) {
+        if self.tabs.is_locked(id) {
+            self.tab().status = "Tab is locked — unlock it to close it".to_string();
+            return;
+        }
         if self.tabs.tabs().len() <= 1 {
             return;
         }
@@ -4486,7 +4645,12 @@ impl App {
             closed.history = state.history.clone();
             closed.hist_idx = state.hist_idx;
             closed.pinned = tab.map(|t| t.pinned).unwrap_or(false);
+            closed.locked = tab.map(|t| t.locked).unwrap_or(false);
             closed.title = tab.map(|t| t.title.clone());
+            closed.view_state.scroll_px = scroll_px_of(state.scroll);
+            let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+            selected.sort();
+            closed.view_state.selected = selected;
             closed.normalize();
             self.closed_tabs.push(closed);
             if self.closed_tabs.len() > crabby_core::SESSION_CLOSED_CAP {
@@ -5179,6 +5343,10 @@ fn describe_undo(action: &ops::UndoAction) -> String {
             "ops.undo_chmod_batch",
             &[("count", &i18n::fmt_int(changes.len() as i64))],
         ),
+        ops::UndoAction::RenameBatch { renames } => i18n::tf(
+            "ops.undo_rename_batch",
+            &[("count", &i18n::fmt_int(renames.len() as i64))],
+        ),
     }
 }
 
@@ -5433,6 +5601,18 @@ fn main() {
     }
     if std::env::var_os("CRABBY_ORGANIZE").is_some() {
         app.open_organize();
+    }
+    if std::env::var_os("CRABBY_STORAGE").is_some() {
+        app.open_storage();
+    }
+    if std::env::var_os("CRABBY_LINKS").is_some() {
+        app.open_links();
+    }
+    if std::env::var_os("CRABBY_JOURNAL").is_some() {
+        app.open_journal();
+    }
+    if std::env::var_os("CRABBY_DUPLICATES").is_some() {
+        app.open_duplicates();
     }
     if let Some(query) = std::env::var_os("CRABBY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
@@ -5840,6 +6020,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_ops() {
+            dirty = true;
+        }
+        if app.poll_compare() || app.poll_tools() || app.poll_organize() || app.poll_duplicates() {
             dirty = true;
         }
         if app.poll_properties() {

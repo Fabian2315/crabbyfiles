@@ -560,7 +560,15 @@ impl SessionServices {
         for (plan, (_, result)) in batch.plans.iter().zip(results) {
             match result {
                 Ok(()) => executed.push(plan.clone()),
-                Err(reason) => execution_failures.push((plan.action, reason)),
+                Err(reason) => {
+                    // A failed actuator must not consume the
+                    // action for the whole idle period (a
+                    // transient lock failure would leave the
+                    // session unlocked while the user is
+                    // away): re-arm with backoff and retry.
+                    self.idle.rearm(plan.action, input.now_secs);
+                    execution_failures.push((plan.action, reason));
+                }
             }
         }
 

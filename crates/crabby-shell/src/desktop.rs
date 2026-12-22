@@ -270,7 +270,8 @@ pub fn desktop_dir() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+    let text = crate::core::read_text_bounded(&config.join("user-dirs.dirs"), 64 * 1024);
+    if !text.is_empty() {
         if let Some(dir) = parse_user_dirs_desktop(&text, &home) {
             return dir;
         }
@@ -286,13 +287,17 @@ pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
     if !taken(&first) {
         return first;
     }
-    for i in 2..1000 {
+    // Search past 1000: returning a taken name let the
+    // caller overwrite the existing file. The existing list
+    // is finite, so a free suffix always exists.
+    let mut i = 2usize;
+    loop {
         let candidate = format!("{base} {i}{ext}");
         if !taken(&candidate) {
             return candidate;
         }
+        i += 1;
     }
-    format!("{base} 1000{ext}")
 }
 
 /// Freedesktop trash target for `path` inside `trash_files_dir`,
@@ -302,13 +307,16 @@ pub fn trash_target(trash_files_dir: &Path, file_name: &str) -> PathBuf {
     if !first.exists() {
         return first;
     }
-    for i in 2..1000 {
+    // Search past 1000: returning the taken `.1000` target
+    // overwrote an existing trashed file and its trashinfo.
+    let mut i = 2usize;
+    loop {
         let candidate = trash_files_dir.join(format!("{file_name}.{i}"));
         if !candidate.exists() {
             return candidate;
         }
+        i += 1;
     }
-    trash_files_dir.join(format!("{file_name}.1000"))
 }
 
 pub fn trash_dir() -> PathBuf {
@@ -319,6 +327,21 @@ pub fn trash_dir() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/share/Trash")
+}
+
+/// Percent-encode a path for the trashinfo `Path=` field
+/// (freedesktop spec): a newline or other special in the
+/// original path must not inject extra trashinfo fields.
+pub fn trashinfo_path_value(path: &Path) -> String {
+    let mut out = String::new();
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'~' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Move `path` to the freedesktop trash (files + .trashinfo).
@@ -341,7 +364,7 @@ pub fn move_to_trash(path: &Path, now_unix: i64, tz_offset: i64) -> Result<PathB
     let (y, mo, d, hh, mm, ss) = crate::civil_from_unix(now_unix, tz_offset);
     let info_text = format!(
         "[Trash Info]\nPath={}\nDeletionDate={y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}\n",
-        path.display()
+        trashinfo_path_value(path)
     );
     std::fs::write(info.join(format!("{target_name}.trashinfo")), info_text)
         .map_err(|e| e.to_string())?;
@@ -852,5 +875,37 @@ mod tests {
         );
         assert_eq!(battery_label(None, "Discharging"), None);
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_trash_suffix_exhaustion_never_returns_taken_name() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("name"), "x").unwrap();
+        for i in 2..=1000 {
+            std::fs::write(dir.join(format!("name.{i}")), "x").unwrap();
+        }
+        let target = trash_target(&dir, "name");
+        assert!(!target.exists(), "returned taken target {target:?}");
+        let existing: Vec<String> = std::iter::once("New".to_string())
+            .chain((2..=1000).map(|i| format!("New {i}")))
+            .collect();
+        let name = unique_new_name(&existing, "New", "");
+        assert!(!existing.iter().any(|e| e.eq_ignore_ascii_case(&name)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof7_trashinfo_path_percent_encoded() {
+        let encoded = trashinfo_path_value(Path::new("/home/u/a\nDeletionDate=evil b.txt"));
+        assert!(
+            !encoded.contains('\n') && !encoded.contains(' '),
+            "{encoded}"
+        );
+        assert!(encoded.contains("%0A"), "{encoded}");
     }
 }

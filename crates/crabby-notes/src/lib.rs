@@ -22,6 +22,11 @@ pub mod attachments;
 pub mod editing;
 pub mod enex;
 pub mod i18n;
+pub mod leap34;
+pub use leap34::{
+    apply_tag_merge, checklist_rollup, hub_notes, note_health, tag_counts, tag_merge_suggestions,
+    ChecklistRollup, HealthRow, HubNote, NoteHealth, TagMergeSuggestion,
+};
 pub mod links;
 pub mod markdown;
 pub mod model;
@@ -41,10 +46,9 @@ pub use attachments::{
 };
 pub use editing::EditorBuffer;
 pub use enex::{
-    export_enex, import_enex_to_dir, md5_hex, parse_enex, EnexError, EnexImport,
-    EnexImportReport, EnexNote, EnexResource, MAX_ENEX_BYTES, MAX_ENEX_NOTES,
-    MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES, MAX_ENEX_TOTAL_RESOURCE_BYTES,
-    MAX_ENML_BYTES,
+    export_enex, import_enex_to_dir, md5_hex, parse_enex, EnexError, EnexImport, EnexImportReport,
+    EnexNote, EnexResource, MAX_ENEX_BYTES, MAX_ENEX_NOTES, MAX_ENEX_RESOURCES_PER_NOTE,
+    MAX_ENEX_RESOURCE_BYTES, MAX_ENEX_TOTAL_RESOURCE_BYTES, MAX_ENML_BYTES,
 };
 pub use i18n::{tr as tr_chrome, Key as ChromeKey, Locale};
 pub use links::{

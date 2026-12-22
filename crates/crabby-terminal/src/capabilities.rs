@@ -218,9 +218,13 @@ impl Support {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     support: Vec<(Feature, Support)>,
-    /// `TERM` value or XTVERSION name, when known. Bounded and
-    /// control-free (sanitised on construction).
+    /// Terminal program name (`TERM_PROGRAM` / XTVERSION),
+    /// when known. Bounded and control-free.
     pub terminal_name: Option<String>,
+    /// The `TERM` value itself, kept separate from
+    /// `terminal_name`: conflating them exported
+    /// `TERM=WezTerm` to children (proof round 4).
+    pub term: Option<String>,
     /// Version string from XTVERSION / `TERM_PROGRAM_VERSION`.
     pub terminal_version: Option<String>,
     /// Colour depth implied by the strongest colour feature:
@@ -236,6 +240,7 @@ impl Default for Capabilities {
                 .map(|&f| (f, Support::Unknown))
                 .collect(),
             terminal_name: None,
+            term: None,
             terminal_version: None,
             color_depth_bits: 0,
         }
@@ -307,7 +312,7 @@ impl Capabilities {
     /// Values are bounded and control-free by construction.
     pub fn child_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
-        let term = match &self.terminal_name {
+        let term = match &self.term {
             Some(name) if is_sane_term(name) => name.clone(),
             _ if self.usable(Feature::Palette256) || self.usable(Feature::TrueColor) => {
                 "xterm-256color".to_string()
@@ -344,7 +349,7 @@ pub fn is_sane_term(value: &str) -> bool {
 pub fn sanitize_terminal_text(value: &str) -> String {
     let mut out: String = value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect();
     out = out.trim().to_string();
@@ -361,7 +366,7 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
     let mut caps = Capabilities::default();
     let term = get("TERM").unwrap_or("");
     if is_sane_term(term) {
-        caps.terminal_name = Some(term.to_string());
+        caps.term = Some(term.to_string());
     }
     if let Some(program) = get("TERM_PROGRAM") {
         let clean = sanitize_terminal_text(program);

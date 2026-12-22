@@ -89,7 +89,8 @@ pub enum DropWarning {
     /// Glob characters present; quoted, so literal — noted
     /// because users often *expect* expansion on drop.
     GlobLiteral,
-    /// cmd.exe: `%NAME%` expands even inside double quotes.
+    /// cmd.exe: a lone `%` (no closing pair to expand);
+    /// paired `%NAME%` values are refused, not warned.
     CmdPercentExpansion,
     /// cmd.exe: `^` / `&` / `|` metacharacters; quoting covers
     /// most, but cmd parsing is famously lossy.
@@ -141,8 +142,13 @@ pub struct PlannedItem {
 pub struct DropPlan {
     pub dialect: ShellDialect,
     pub items: Vec<PlannedItem>,
-    /// Items refused, with reasons (never silently dropped).
+    /// Items refused, with reasons (never silently dropped:
+    /// past [`MAX_DROP_ITEMS`] stored entries the rest are
+    /// counted in `refused_dropped` instead of allocating a
+    /// report entry per hostile item).
     pub refused: Vec<(String, &'static str)>,
+    /// Refused items not stored in `refused` (report cap).
+    pub refused_dropped: usize,
     /// Joined insertion text, trailing space included when
     /// requested and at least one item survived.
     pub text: String,
@@ -165,7 +171,7 @@ impl DropPlan {
             "{} item(s) quoted for {}, {} refused, {} warning(s)",
             self.items.len(),
             self.dialect.name(),
-            self.refused.len(),
+            self.refused.len() + self.refused_dropped,
             self.warnings().len()
         )
     }
@@ -187,12 +193,13 @@ fn refusal_reason(item: &str) -> Option<&'static str> {
     if item.chars().any(|c| c.is_control()) {
         return Some("contains control characters");
     }
-    // Bidi overrides can make the prompt display a different
-    // path than the one that runs.
-    if item
-        .chars()
-        .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-    {
+    // Bidi overrides and friends can make the prompt display
+    // a different path than the one that runs. Shared
+    // spoof-format set (proof round 3): the private copy
+    // missed zero-width space, U+061C, U+206A–206F and tag
+    // characters; ZWJ/ZWNJ and variation selectors stay
+    // legitimate in filenames.
+    if item.chars().any(crate::proof3::is_spoof_format) {
         return Some("contains bidi/zero-width spoofing characters");
     }
     None
@@ -209,9 +216,13 @@ fn is_bare_safe(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
-/// Quote one value for `dialect`. Always returns text that the
-/// shell reads as exactly `value` (cmd.exe: as close as cmd
-/// allows; see warnings). Empty string quotes to `''` / `""`.
+/// Quote one value for `dialect`. For POSIX/fish/PowerShell
+/// the shell reads back exactly `value`. For cmd.exe this is
+/// the `CommandLineToArgvW` spelling only: cmd itself does
+/// not treat `\"` as an escape and expands `%NAME%` /
+/// `!NAME!` inside quotes, so [`plan_drop`] refuses those
+/// values for cmd instead of inserting this text at a cmd
+/// prompt. Empty string quotes to `''` / `""`.
 pub fn quote_value(value: &str, dialect: ShellDialect) -> String {
     if is_bare_safe(value) {
         return value.to_string();
@@ -290,7 +301,14 @@ pub fn percent_decode(text: &str) -> Result<String, &'static str> {
 /// `file://evil/share` must not silently become a UNC path).
 /// Windows drive form `file:///C:/…` loses the leading slash.
 pub fn file_uri_to_path(uri: &str) -> Result<String, &'static str> {
-    let rest = uri.strip_prefix("file://").ok_or("not a file URI")?;
+    // Scheme case is not significant — `classify` already
+    // accepted `FILE://` as a file URI, so the decoder
+    // refusing it made the planner refuse its own kind.
+    let rest = uri
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])
+        .ok_or("not a file URI")?;
     let (host, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -374,39 +392,90 @@ fn warnings_for(value: &str, dialect: ShellDialect) -> Vec<DropWarning> {
     w
 }
 
+/// Why `value` cannot be made inert at a cmd.exe prompt, if
+/// it cannot: cmd does not honour `\"` (the quote closes the
+/// segment, so `x" & calc & "y` runs calc), and `%NAME%` /
+/// `!NAME!` (delayed expansion) expand inside double
+/// quotes. A lone `%`/`!` with no closing pair is literal
+/// and stays a warning, not a refusal.
+fn cmd_refusal_reason(value: &str) -> Option<&'static str> {
+    if value.contains('"') {
+        return Some("contains a double quote: cmd.exe cannot quote it inertly");
+    }
+    let paired = |mark: char| {
+        let mut seen_open = false;
+        for c in value.chars() {
+            if c == mark {
+                if seen_open {
+                    return true;
+                }
+                seen_open = true;
+            }
+        }
+        false
+    };
+    if paired('%') {
+        return Some("contains %NAME%: cmd.exe expands it even inside quotes");
+    }
+    if paired('!') {
+        return Some("contains !NAME!: cmd.exe delayed expansion expands it inside quotes");
+    }
+    None
+}
+
 /// Plan inserting `items` (raw drop payloads) into a prompt
 /// running `dialect`. `trailing_space` appends one space after
 /// the last item so the user can keep typing arguments.
 pub fn plan_drop(items: &[&str], dialect: ShellDialect, trailing_space: bool) -> DropPlan {
     let mut planned: Vec<PlannedItem> = Vec::new();
     let mut refused: Vec<(String, &'static str)> = Vec::new();
+    let mut refused_dropped = 0usize;
     let mut total = 0usize;
+    // Store at most MAX_DROP_ITEMS refusal entries; count
+    // the rest. A drop event is OS/user supplied, but a
+    // scripted caller must not turn 10,000 bad items into
+    // 10,000 report allocations.
+    macro_rules! refuse {
+        ($raw:expr, $reason:expr) => {
+            if refused.len() < MAX_DROP_ITEMS {
+                refused.push((truncate_for_report($raw), $reason));
+            } else {
+                refused_dropped += 1;
+            }
+        };
+    }
     for (idx, raw) in items.iter().enumerate() {
         if idx >= MAX_DROP_ITEMS {
-            refused.push((truncate_for_report(raw), "drop item count cap reached"));
+            refuse!(raw, "drop item count cap reached");
             continue;
         }
         if let Some(reason) = refusal_reason(raw) {
-            refused.push((truncate_for_report(raw), reason));
+            refuse!(raw, reason);
             continue;
         }
         let (kind, decoded) = classify(raw);
         let value = match decoded {
             Ok(v) => v,
             Err(reason) => {
-                refused.push((truncate_for_report(raw), reason));
+                refuse!(raw, reason);
                 continue;
             }
         };
         // The decoded value gets the same hostile screening:
         // %0A in a file URI is a newline all the same.
         if let Some(reason) = refusal_reason(&value) {
-            refused.push((truncate_for_report(raw), reason));
+            refuse!(raw, reason);
             continue;
+        }
+        if dialect == ShellDialect::Cmd {
+            if let Some(reason) = cmd_refusal_reason(&value) {
+                refuse!(raw, reason);
+                continue;
+            }
         }
         let quoted = quote_value(&value, dialect);
         if total.saturating_add(quoted.len() + 1) > MAX_PLAN_BYTES {
-            refused.push((truncate_for_report(raw), "insertion size cap reached"));
+            refuse!(raw, "insertion size cap reached");
             continue;
         }
         total += quoted.len() + 1;
@@ -429,6 +498,7 @@ pub fn plan_drop(items: &[&str], dialect: ShellDialect, trailing_space: bool) ->
         dialect,
         items: planned,
         refused,
+        refused_dropped,
         text,
     }
 }
@@ -436,7 +506,10 @@ pub fn plan_drop(items: &[&str], dialect: ShellDialect, trailing_space: bool) ->
 fn truncate_for_report(raw: &str) -> String {
     // Refused items are reported back for display; cap and
     // strip controls so the report itself is safe to render.
-    raw.chars().filter(|c| !c.is_control()).take(80).collect()
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(80)
+        .collect()
 }
 
 /// Reference unquoters (test + diagnostics): parse one quoted
@@ -654,7 +727,13 @@ mod tests {
         assert!(w.contains(&DropWarning::TildeNotExpanded));
         assert!(w.contains(&DropWarning::GlobLiteral));
         assert!(w.contains(&DropWarning::FlagLikeAssignment));
+        // Paired %NAME% is refused for cmd (it expands
+        // inside quotes); a lone % and metacharacters that
+        // quotes do cover stay warnings.
         let cmd = plan_drop(&["%PATH% & calc"], ShellDialect::Cmd, false);
+        assert_eq!(cmd.items.len(), 0);
+        assert_eq!(cmd.refused.len(), 1);
+        let cmd = plan_drop(&["100% & calc"], ShellDialect::Cmd, false);
         assert!(cmd.warnings().contains(&DropWarning::CmdPercentExpansion));
         assert!(cmd.warnings().contains(&DropWarning::CmdMetacharacters));
         assert!(plan.summary().contains("posix"));

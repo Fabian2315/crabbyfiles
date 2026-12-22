@@ -166,7 +166,39 @@ impl ViewerPrefs {
             p.batch_scope.name(),
             p.contact_cols,
         ));
-        for line in &p.preserved {
+        for line in p.preserved.iter().take(256) {
+            // Preserved lines are emitted verbatim, so a
+            // line carrying a newline or a known key could
+            // inject settings on reload; only single-line
+            // unknown key=value lines survive.
+            let line = line.trim();
+            let Some((k, _)) = line.split_once('=') else {
+                continue;
+            };
+            if line.contains(['\n', '\r'])
+                || line.starts_with('#')
+                || line.len() > 1024
+                || matches!(
+                    k.trim(),
+                    "theme"
+                        | "sort"
+                        | "export_format"
+                        | "export_jpeg_quality"
+                        | "export_max_dim"
+                        | "resample"
+                        | "info_open"
+                        | "batch_scope"
+                        | "contact_cols"
+                )
+            {
+                continue;
+            }
+            // Stay inside the bounded-load cap: 256 preserved
+            // lines of 1024 bytes emitted a file the loader
+            // rejects whole, so save() failed forever after.
+            if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
+                break;
+            }
             out.push_str(line);
             out.push('\n');
         }
@@ -185,7 +217,14 @@ impl ViewerPrefs {
             };
             let v = v.trim();
             match k.trim() {
-                "theme" => p.theme = Some(v.to_ascii_lowercase()),
+                // Invalid later values never clobber a valid
+                // earlier one (theme/info_open used to).
+                "theme" => {
+                    let v = v.to_ascii_lowercase();
+                    if matches!(v.as_str(), "light" | "dark" | "glass") {
+                        p.theme = Some(v);
+                    }
+                }
                 "sort" => {
                     if let Some(sort) = parse_sort(v) {
                         p.sort = sort;
@@ -211,9 +250,11 @@ impl ViewerPrefs {
                         p.resample = resample;
                     }
                 }
-                "info_open" => {
-                    p.info_open = matches!(v, "on" | "true" | "yes" | "1");
-                }
+                "info_open" => match v {
+                    "on" | "true" | "yes" | "1" => p.info_open = true,
+                    "off" | "false" | "no" | "0" => p.info_open = false,
+                    _ => {}
+                },
                 "batch_scope" => {
                     if let Some(scope) = BatchScope::parse(v) {
                         p.batch_scope = scope;
@@ -224,7 +265,14 @@ impl ViewerPrefs {
                         p.contact_cols = n;
                     }
                 }
-                _ => p.preserved.push(line.to_string()),
+                _ => {
+                    // Cap preserved lines: unbounded unknown
+                    // keys made to_text() emit a file the
+                    // 64 KiB load rejects whole.
+                    if p.preserved.len() < 256 && line.len() <= 1024 {
+                        p.preserved.push(line.to_string());
+                    }
+                }
             }
         }
         p.clamped()

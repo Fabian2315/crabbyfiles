@@ -133,6 +133,15 @@ sets the first day of week (also a sidebar toggle, persisted).
   (EXDATE + standalone edited copy, atomic validation, reminders/
   attendees/timezone preserved); recurrence summary in the sidebar.
   No persisted series-to-detached linkage field yet.
+- Detached instances: `RECURRENCE-ID` overrides suppress the
+  master occurrence at store level (single, `STATUS:CANCELLED`,
+  and `RANGE=THISANDFUTURE` tails, which may carry their own
+  RRULE and round-trip through ICS/store persistence), even
+  when master and override arrived as separate components with
+  no EXDATE. Detach/cancel/split fail closed on occurrences a
+  future tail covers; editing the tail component itself is the
+  supported path. `GMT`/`Etc/GMT±n` resolve as fixed offsets
+  (never DST) and Windows TZIDs resolve via the embedded table.
 
 ## GUI wiring
 
