@@ -557,6 +557,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   are labelled subset policy, not Chrome guarantees; no
   `chrome.*` API surface, options/popup/action UI, or
   real-Windows proof claimed.
+### Mail: remaining single-byte charsets (2026-12-22)
+- **No registered single-byte MIME charset falls back to
+  lossy UTF-8 any more** (AI-assisted, Roshan-directed;
+  chief lane 3). `decode_charset` gains ISO-8859-3/-4/-6/-8/
+  -10/-11/-13/-14/-16, Windows-874/-1253..-1258, IBM866,
+  MacRoman, and TIS-620 with IANA alias spellings, in
+  bodies, RFC 2047 encoded-words, and RFC 2231 parameters.
+  Tables enumerated byte by byte against a reference codec
+  and pinned whole in tests (all 256 bytes per charset);
+  undefined slots and the ISO C1 range are U+FFFD in sync.
+  Windows-874 / ISO-8859-11 / TIS-620 keep separate tables
+  (they differ at 0x80..=0xA0). Honest limits: decode-only,
+  ISO-8859-8 visual order decoded as written, no
+  real-provider mailbox proof yet.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

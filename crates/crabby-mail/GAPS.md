@@ -72,7 +72,12 @@ Known gaps / not proven:
 - HTML mail renders as safe extracted text, never HTML; no
   remote content, links not actionable. Charsets beyond
   UTF-8/ASCII, ISO-8859-1/-2/-5/-7/-9/-15,
-  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, and the
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, the
+  remaining single-byte family landed 2026-12-22
+  (ISO-8859-3/-4/-6/-8/-10/-11/-13/-14/-16,
+  Windows-874/-1253..-1258, IBM866, MacRoman, TIS-620;
+  decode-only, undefined slots U+FFFD, tables enumerated
+  against a reference codec), and the
   multi-byte set landed 2026-12-22 (`src/charset_mb.rs`:
   Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
   GB18030 incl. four-byte plane, Big5-HKSCS,

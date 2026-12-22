@@ -541,6 +541,15 @@ app, the testing still owed before the app can be called done.
       IMAP account sync landing new mail with the reply
       draining via SMTP exactly once per sender per window,
       and restart-mid-window no-double-reply on real hardware.
+- [ ] Mail single-byte charset owed proof (2026-12-22,
+      chief lane 3): offline whole-table pins cover
+      ISO-8859-3/-4/-6/-8/-10/-11/-13/-14/-16,
+      Windows-874/-1253..-1258, IBM866, MacRoman, TIS-620
+      (enumerated against a reference codec); still owed a
+      real mailbox corpus in these charsets (Arabic/Hebrew/
+      Thai/Vietnamese .eml from real clients, incl.
+      ISO-8859-8 visual vs logical ordering) and the Mail
+      real-Windows launch retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
