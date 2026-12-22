@@ -30,6 +30,22 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Notifications digest daemon owed (2026-12-22, chief lane 5)
+- [ ] Real-session proof: run `--digest-daemon` against a
+      live shared store on Linux (and the one-shot under a
+      systemd user timer / cron), post silenced items from
+      another Crabby process, confirm the summary lands
+      while the GUI is closed, focus deferral holds, a
+      second daemon refuses to start, and killing/restarting
+      the daemon neither duplicates nor loses a summary.
+      Offline chief lane-5 tests cover tick semantics
+      (due/not-due/deferred/blocked/disabled/prune/dry-run/
+      corrupt/missing/expire/wake), sleep/backoff bounds,
+      single-instance lock, and counts-only logging.
+- [ ] Windows/macOS: daemon lock + tick behaviour on real
+      hardware (try_lock semantics, path handling); no
+      service/LaunchAgent installer exists yet.
+
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
       and macOS with a broken operator (`file:exts:pdf`), a
