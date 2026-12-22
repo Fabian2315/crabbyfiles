@@ -248,9 +248,7 @@ impl VideoDecoder {
             PixFmt::I420 => decode_planar420(payload, w, h, false),
             PixFmt::Yv12 => decode_planar420(payload, w, h, true),
             PixFmt::Nv12 => decode_nv12(payload, w, h),
-            PixFmt::H264Intra => {
-                decode_h264_intra(payload, self.h264_avcc.as_deref(), w, h)
-            }
+            PixFmt::H264Intra => decode_h264_intra(payload, self.h264_avcc.as_deref(), w, h),
             PixFmt::Unsupported => Err(DecodeError::Unsupported(format!(
                 "{} video decoding is not implemented yet",
                 self.info.codec
@@ -286,8 +284,7 @@ impl VideoDecoder {
                 setup_packet,
                 packets,
             } => {
-                let setup =
-                    crate::vorbis::VorbisSetup::parse(id_packet, setup_packet).ok()?;
+                let setup = crate::vorbis::VorbisSetup::parse(id_packet, setup_packet).ok()?;
                 crate::vorbis::VorbisDecoder::new(setup, packets.clone(), None)
                     .ok()
                     .map(|d| Box::new(d) as Box<dyn Decoder>)
@@ -305,8 +302,7 @@ impl VideoDecoder {
                 // Wrap WAVEFORMATEX + payloads as a WAV file in
                 // memory and reuse the WAV decoder (PCM/float/
                 // laws/ADPCM all live there).
-                let mut wav =
-                    Vec::with_capacity(44 + format.len() + data.len());
+                let mut wav = Vec::with_capacity(44 + format.len() + data.len());
                 wav.extend_from_slice(b"RIFF");
                 wav.extend_from_slice(&0u32.to_le_bytes());
                 wav.extend_from_slice(b"WAVEfmt ");
@@ -366,7 +362,6 @@ impl VideoDecoder {
     }
 }
 
-
 /// Concatenate a track's sample payloads, capped at the audio
 /// file cap: past it the track is named not-decodable rather
 /// than copying gigabytes a second time.
@@ -392,11 +387,7 @@ fn wav_format(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
     fmt.extend_from_slice(&sample_rate.to_le_bytes());
     // Hostile rate/channel claims overflow the byte rate;
     // saturate instead of panicking (debug) / wrapping.
-    fmt.extend_from_slice(
-        &sample_rate
-            .saturating_mul(block_align as u32)
-            .to_le_bytes(),
-    );
+    fmt.extend_from_slice(&sample_rate.saturating_mul(block_align as u32).to_le_bytes());
     fmt.extend_from_slice(&block_align.to_le_bytes());
     fmt.extend_from_slice(&bits.to_le_bytes());
     fmt
@@ -556,10 +547,7 @@ fn decode_h264_intra(
     let (coded_w, coded_h) = (frame.width as u32, frame.height as u32);
     let img = decode_planar420(&frame.to_yuv420(), coded_w, coded_h, false)?;
     // Crop coded size to display size (SPS cropping / tkhd).
-    let (w, h) = (
-        display_w.min(coded_w).max(1),
-        display_h.min(coded_h).max(1),
-    );
+    let (w, h) = (display_w.min(coded_w).max(1), display_h.min(coded_h).max(1));
     if (w, h) == (coded_w, coded_h) {
         return Ok(img);
     }
@@ -583,9 +571,7 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
     use crate::matroska::{DocType, MatroskaError};
     let mkv = crate::matroska::parse_matroska(&data).map_err(|e| match e {
         MatroskaError::Unsupported(m) => DecodeError::Unsupported(m),
-        MatroskaError::Invalid(m) => {
-            DecodeError::Invalid(format!("Matroska/WebM demux: {m}"))
-        }
+        MatroskaError::Invalid(m) => DecodeError::Invalid(format!("Matroska/WebM demux: {m}")),
     })?;
     if mkv.tracks.is_empty() {
         return Err(DecodeError::Invalid(
@@ -638,10 +624,8 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         match crate::matroska::extract_frames(&data, Some(track.number)) {
             Ok(extraction) => {
                 if extraction.truncated {
-                    index_note = Some(
-                        "container is truncated; the frame index is partial"
-                            .to_string(),
-                    );
+                    index_note =
+                        Some("container is truncated; the frame index is partial".to_string());
                 }
                 frames = extraction
                     .frames
@@ -682,12 +666,9 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             source,
         }
     });
-    let duration_secs = mkv.duration_secs.unwrap_or_else(|| {
-        frames
-            .last()
-            .map(|f| f.pts_secs)
-            .unwrap_or(0.0)
-    });
+    let duration_secs = mkv
+        .duration_secs
+        .unwrap_or_else(|| frames.last().map(|f| f.pts_secs).unwrap_or(0.0));
     let fps = if fps > 0.0 {
         fps
     } else if duration_secs > 0.0 && !frames.is_empty() {
@@ -861,9 +842,7 @@ fn matroska_audio_source(
                 return (None, false);
             };
             match flac_from_private(private, &concat(&payloads)) {
-                Some(native)
-                    if crate::flac::FlacDecoder::new(native.clone()).is_ok() =>
-                {
+                Some(native) if crate::flac::FlacDecoder::new(native.clone()).is_ok() => {
                     (Some(AudioSource::Flac(native)), true)
                 }
                 _ => (None, false),
@@ -875,20 +854,12 @@ fn matroska_audio_source(
             };
             match vorbis_headers(private) {
                 Some((id_packet, setup_packet)) => {
-                    let packets: Vec<Vec<u8>> =
-                        payloads.iter().map(|p| p.to_vec()).collect();
-                    let opens = crate::vorbis::VorbisSetup::parse(
-                        &id_packet,
-                        &setup_packet,
-                    )
-                    .and_then(|setup| {
-                        crate::vorbis::VorbisDecoder::new(
-                            setup,
-                            packets.clone(),
-                            None,
-                        )
-                    })
-                    .is_ok();
+                    let packets: Vec<Vec<u8>> = payloads.iter().map(|p| p.to_vec()).collect();
+                    let opens = crate::vorbis::VorbisSetup::parse(&id_packet, &setup_packet)
+                        .and_then(|setup| {
+                            crate::vorbis::VorbisDecoder::new(setup, packets.clone(), None)
+                        })
+                        .is_ok();
                     if opens {
                         (
                             Some(AudioSource::Vorbis {
@@ -925,10 +896,7 @@ fn adts_from_asc(asc: &[u8], frames: &[&[u8]]) -> Option<Vec<u8>> {
         5 | 29 => (1, config.sampling_frequency), // LC core
         _ => return None,
     };
-    if config
-        .ga_specific
-        .is_some_and(|ga| ga.frame_length_flag)
-    {
+    if config.ga_specific.is_some_and(|ga| ga.frame_length_flag) {
         return None; // 960-sample frames: ADTS cannot signal them
     }
     let sf_index = crate::aac::AAC_SAMPLE_RATES
@@ -947,15 +915,8 @@ fn adts_from_asc(asc: &[u8], frames: &[&[u8]]) -> Option<Vec<u8>> {
         // ADTS fixed+variable header, no CRC, one raw block.
         out.push(0xFF);
         out.push(0xF1); // sync, MPEG-4, layer 0, protection absent
-        out.push(
-            (profile << 6)
-                | (sf_index << 2)
-                | (config.channel_configuration >> 2),
-        );
-        out.push(
-            ((config.channel_configuration & 0x3) << 6)
-                | ((frame_len >> 11) as u8 & 0x3),
-        );
+        out.push((profile << 6) | (sf_index << 2) | (config.channel_configuration >> 2));
+        out.push(((config.channel_configuration & 0x3) << 6) | ((frame_len >> 11) as u8 & 0x3));
         out.push((frame_len >> 3) as u8);
         out.push(((frame_len & 0x7) as u8) << 5 | 0x1F);
         out.push(0xFC);
@@ -1299,6 +1260,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
 
     // Walk top-level RIFF segments (AVI + OpenDML AVIX...).
     let mut seg = 0usize;
+    let mut strf_budget = MAX_AVI_STRF_TOTAL;
     while seg + 12 <= data.len() && &data[seg..seg + 4] == b"RIFF" {
         let seg_size = le32(&data[seg + 4..seg + 8]) as usize;
         let seg_end = (seg + 8 + seg_size).min(data.len());
@@ -1315,6 +1277,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             &mut audio_data,
             &mut avih_dims,
             0,
+            &mut strf_budget,
         );
         if seg_size == 0 {
             break;
@@ -1481,6 +1444,14 @@ fn wave_tag_label(tag: u16) -> (String, bool) {
 
 /// Recursive AVI chunk walk. Collects stream headers, video
 /// frame refs (pts placeholder = stream index), audio payloads.
+/// Total `strf` bytes retained across all AVI streams.
+/// A strf body is copied, and its claimed size clamps to
+/// the file, so many strl/strf pairs each claiming the
+/// whole file would copy it many times over. Real format
+/// headers (BITMAPINFOHEADER + palette, WAVEFORMATEX +
+/// extra) are far below this in aggregate.
+const MAX_AVI_STRF_TOTAL: usize = 4 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn walk_avi_chunks(
     data: &[u8],
@@ -1491,6 +1462,7 @@ fn walk_avi_chunks(
     audio_data: &mut Vec<Vec<u8>>,
     avih_dims: &mut (u32, u32),
     depth: usize,
+    strf_budget: &mut usize,
 ) {
     if depth > 8 {
         return;
@@ -1516,6 +1488,7 @@ fn walk_avi_chunks(
                     audio_data,
                     avih_dims,
                     depth + 1,
+                    strf_budget,
                 );
             }
             b"avih" if body_end - body >= 40 => {
@@ -1533,12 +1506,21 @@ fn walk_avi_chunks(
                     ];
                     s.scale = le32(&data[body + 20..body + 24]);
                     s.rate = le32(&data[body + 24..body + 28]);
-                    s.length = le32(&data[body + 32..body + 36]);
+                    // A 32-35 byte strh has no length field:
+                    // reading 32..36 panicked at EOF (or
+                    // borrowed the next chunk header).
+                    s.length = if body_end - body >= 36 {
+                        le32(&data[body + 32..body + 36])
+                    } else {
+                        0
+                    };
                 }
             }
             b"strf" => {
                 if let Some(s) = streams.last_mut() {
-                    s.strf = data[body..body_end].to_vec();
+                    let take = (body_end - body).min(*strf_budget);
+                    *strf_budget -= take;
+                    s.strf = data[body..body + take].to_vec();
                 }
             }
             _ => {
@@ -1634,9 +1616,17 @@ impl Mp4Track {
         let mut pts_units: Vec<u64> = Vec::with_capacity(self.sample_sizes.len());
         let mut t: u64 = 0;
         for &(count, delta) in &self.stts {
-            for _ in 0..count {
+            // Only sample_sizes.len() timestamps can ever
+            // be read; expanding to a forged stts count is
+            // an allocation amplifier (billions of entries
+            // for a handful of samples).
+            let take = (count as usize).min(self.sample_sizes.len() - pts_units.len());
+            for _ in 0..take {
                 pts_units.push(t);
                 t += delta as u64;
+            }
+            if pts_units.len() >= self.sample_sizes.len() {
+                break;
             }
         }
         let timescale = if self.timescale > 0 {
@@ -1644,18 +1634,23 @@ impl Mp4Track {
         } else {
             1.0
         };
+        // Keyframe lookup by binary search over a sorted
+        // copy, not a linear contains() per sample.
+        let mut sync_sorted = self.sync_samples.clone();
+        sync_sorted.sort_unstable();
         let mut sample = 0usize;
+        // Covering stsc run pointer (chunk numbers increase,
+        // runs are ordered): linear, not a rescan per chunk.
+        let mut run_idx = 0usize;
         for (chunk_idx, &chunk_off) in self.chunk_offsets.iter().enumerate() {
-            // Samples per chunk from the stsc run covering it.
             let chunk_no = chunk_idx as u32 + 1;
-            let mut per_chunk = 1u32;
-            for &(first, per, _) in &self.stsc {
-                if first <= chunk_no {
-                    per_chunk = per;
-                } else {
-                    break;
-                }
+            while run_idx + 1 < self.stsc.len() && self.stsc[run_idx + 1].0 <= chunk_no {
+                run_idx += 1;
             }
+            let per_chunk = match self.stsc.get(run_idx) {
+                Some(&(first, per, _)) if first <= chunk_no => per,
+                _ => 1,
+            };
             let mut off = chunk_off as usize;
             for _ in 0..per_chunk {
                 if sample >= self.sample_sizes.len() {
@@ -1667,8 +1662,8 @@ impl Mp4Track {
                         offset: off,
                         len,
                         pts_secs: pts_units.get(sample).copied().unwrap_or(0) as f64 / timescale,
-                        keyframe: self.sync_samples.is_empty()
-                            || self.sync_samples.contains(&(sample as u32 + 1)),
+                        keyframe: sync_sorted.is_empty()
+                            || sync_sorted.binary_search(&(sample as u32 + 1)).is_ok(),
                     });
                 }
                 off += len;
@@ -1685,7 +1680,7 @@ fn walk_boxes(data: &[u8], mut pos: usize, end: usize, f: &mut impl FnMut(&[u8; 
         let size32 = be32(&data[pos..pos + 4]) as u64;
         let typ = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
         let (header, size) = if size32 == 1 {
-            if pos + 16 > data.len() {
+            if pos + 16 > data.len() || pos + 16 > end {
                 break;
             }
             let hi = be32(&data[pos + 8..pos + 12]) as u64;
@@ -1700,10 +1695,17 @@ fn walk_boxes(data: &[u8], mut pos: usize, end: usize, f: &mut impl FnMut(&[u8; 
             break;
         }
         let body_start = pos + header;
-        let body_end = (pos + size as usize)
+        // Largesize can claim u64::MAX: pos + size as usize
+        // overflowed (panic/wrap-and-revisit). Clamp the
+        // body to the parent and end the walk there.
+        let body_end = pos
+            .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
             .min(data.len())
             .min(end.max(body_start));
         f(&typ, body_start, body_end);
+        if size > (end - pos) as u64 {
+            break;
+        }
         pos += size as usize;
     }
 }
@@ -1793,28 +1795,29 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
 
     let mut audio = None;
     if let Some(atrack) = tracks.iter().find(|t| &t.handler == b"soun") {
-        let (label, sample_rate, channels) =
-            match probe.as_ref().and_then(|info| info.first_audio_track()) {
-                Some(track) => (
-                    track.codec_label.clone(),
-                    track.audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
-                    track.audio.as_ref().map(|a| a.channels).unwrap_or(0),
-                ),
-                None => (
-                    match &atrack.entry_type {
-                        b"mp4a" => "AAC".to_string(),
-                        b".mp3" | b"mp3 " => "MP3".to_string(),
-                        b"alac" => "Apple Lossless".to_string(),
-                        b"Opus" => "Opus".to_string(),
-                        b"fLaC" => "FLAC".to_string(),
-                        b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32"
-                        | b"fl64" => "PCM".to_string(),
-                        other => format!("{} audio", fourcc_text(other)),
-                    },
-                    atrack.sample_rate,
-                    atrack.channels,
-                ),
-            };
+        let (label, sample_rate, channels) = match probe
+            .as_ref()
+            .and_then(|info| info.first_audio_track())
+        {
+            Some(track) => (
+                track.codec_label.clone(),
+                track.audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
+                track.audio.as_ref().map(|a| a.channels).unwrap_or(0),
+            ),
+            None => (
+                match &atrack.entry_type {
+                    b"mp4a" => "AAC".to_string(),
+                    b".mp3" | b"mp3 " => "MP3".to_string(),
+                    b"alac" => "Apple Lossless".to_string(),
+                    b"Opus" => "Opus".to_string(),
+                    b"fLaC" => "FLAC".to_string(),
+                    b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" => "PCM".to_string(),
+                    other => format!("{} audio", fourcc_text(other)),
+                },
+                atrack.sample_rate,
+                atrack.channels,
+            ),
+        };
         // Every codec the audio side already decodes is wired:
         // AAC/ALAC through their whole-file decoders (which
         // name their own synthesis gaps), MP3/FLAC/PCM by
@@ -1844,28 +1847,23 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
                 let native = concat_samples(atrack, &data)
                     .and_then(|samples| flac_from_dfla(&atrack.dfla, &samples));
                 match native {
-                    Some(native)
-                        if crate::flac::FlacDecoder::new(native.clone()).is_ok() =>
-                    {
+                    Some(native) if crate::flac::FlacDecoder::new(native.clone()).is_ok() => {
                         (Some(AudioSource::Flac(native)), true)
                     }
                     _ => (None, false),
                 }
             }
             b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" => {
-                let (tag, bits, big_endian): (u16, u16, bool) =
-                    match &atrack.entry_type {
-                        b"sowt" => (1, 16, false),
-                        b"twos" => (1, 16, true),
-                        b"in24" => (1, 24, true),
-                        b"in32" => (1, 32, true),
-                        b"fl32" => (3, 32, true),
-                        _ => (3, 64, true),
-                    };
+                let (tag, bits, big_endian): (u16, u16, bool) = match &atrack.entry_type {
+                    b"sowt" => (1, 16, false),
+                    b"twos" => (1, 16, true),
+                    b"in24" => (1, 24, true),
+                    b"in32" => (1, 32, true),
+                    b"fl32" => (3, 32, true),
+                    _ => (3, 64, true),
+                };
                 match concat_samples(atrack, &data) {
-                    Some(mut payload)
-                        if channels > 0 && sample_rate > 0 =>
-                    {
+                    Some(mut payload) if channels > 0 && sample_rate > 0 => {
                         if big_endian {
                             swap_endian(&mut payload, (bits / 8) as usize);
                         }
@@ -2417,7 +2415,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn proof_mkv_pcm_hostile_format_not_false_ready() {
         use crate::matroska::test_fixtures::*;
@@ -2456,8 +2453,7 @@ mod tests {
         use crate::matroska::test_fixtures::*;
         // A real JPEG frame lifted from the ffmpeg MJPEG MOV.
         let mov =
-            VideoDecoder::new(include_bytes!("../tests/fixtures/tone-mjpeg.mov").to_vec())
-                .unwrap();
+            VideoDecoder::new(include_bytes!("../tests/fixtures/tone-mjpeg.mov").to_vec()).unwrap();
         let f0 = mov.frames[0];
         let jpeg = mov.data[f0.offset..f0.offset + f0.len].to_vec();
         let (w, h) = (mov.info.width, mov.info.height);
@@ -2538,10 +2534,7 @@ mod tests {
             elem(0x63A2, &[0x12, 0x10]),
             elem(
                 0xE1,
-                &concat(&[
-                    f64_elem(0xB5, 44_100.0),
-                    uint_elem(0x9F, 2),
-                ]),
+                &concat(&[f64_elem(0xB5, 44_100.0), uint_elem(0x9F, 2)]),
             ),
         ]);
         let mut blocks: Vec<Vec<u8>> = Vec::new();
@@ -2617,5 +2610,83 @@ mod tests {
         assert!(looks_like_video_container(
             &crate::matroska::test_fixtures::sample_mkv()[..16]
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+
+    #[test]
+    fn proof8_sample_refs_stts_flood_capped_by_sample_count() {
+        // stts runs claiming billions of samples for a
+        // 3-sample track must not expand a pts vector to
+        // the claim: only sample_sizes.len() entries exist.
+        let mut track = Mp4Track::new();
+        track.timescale = 1;
+        track.sample_sizes = vec![4, 4, 4];
+        track.stts = vec![(u32::MAX, 1)];
+        track.stsc = vec![(1, 3, 1)];
+        track.chunk_offsets = vec![0];
+        let refs = track.sample_refs(1024);
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[2].pts_secs, 2.0);
+    }
+
+    #[test]
+    fn proof8_sample_refs_many_runs_and_sync_exact() {
+        // One stsc run and one sync entry per sample:
+        // covering-run and keyframe lookups must not be
+        // quadratic rescans.
+        const N: u32 = 60_000;
+        let mut track = Mp4Track::new();
+        track.timescale = 1000;
+        track.sample_sizes = vec![4; N as usize];
+        track.stts = vec![(N, 1)];
+        track.stsc = (1..=N).map(|i| (i, 1, 1)).collect();
+        track.chunk_offsets = vec![0; N as usize];
+        track.sync_samples = (1..=N).collect();
+        let refs = track.sample_refs(1024);
+        assert_eq!(refs.len(), N as usize);
+        assert!(refs.iter().all(|r| r.keyframe));
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_truncated_strh_and_largesize_box() {
+        // strh body 32 bytes at EOF: length field at 32..36
+        // must not be read past the chunk.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"strh");
+        data.extend_from_slice(&32u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        let mut streams = vec![AviStream::default()];
+        let mut frames = Vec::new();
+        let mut audio = vec![Vec::new()];
+        let mut dims = (0, 0);
+        let mut budget = 1024usize;
+        walk_avi_chunks(
+            &data,
+            0,
+            data.len(),
+            &mut streams,
+            &mut frames,
+            &mut audio,
+            &mut dims,
+            0,
+            &mut budget,
+        );
+        assert_eq!(streams[0].length, 0);
+        // Largesize moov claiming u64::MAX: walk must end.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&1u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut seen = 0usize;
+        walk_boxes(&mp4, 0, mp4.len(), &mut |_, _, _| seen += 1);
+        assert_eq!(seen, 1);
     }
 }

@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 
 use crate::bus::{grant_pattern_matches, is_valid_grant_pattern, ActionDescriptor, Registry};
 use crate::host::RESERVED_ARGUMENT_KEYS;
-use crate::json::Json;
+use crate::json::{is_display_forgery, sanitized_reflection, Json};
 
 /// The predicted gate outcome for one action in one context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,10 +327,22 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
     if grants.iter().any(|g| g == "readonly") && desc.mutates {
         return "mutating action: `readonly` never covers mutations".into();
     }
+    // Bound reflected grants: a hostile grant list must not
+    // flood the trace/audit with megabytes of patterns.
+    let shown: Vec<String> = grants
+        .iter()
+        .take(8)
+        .map(|g| sanitized_reflection(g, 48))
+        .collect();
+    let more = if grants.len() > 8 {
+        format!(", ...[{} more]", grants.len() - 8)
+    } else {
+        String::new()
+    };
     format!(
-        "no grant pattern matches {} (grants: {})",
+        "no grant pattern matches {} (grants: {}{more})",
         desc.id,
-        grants.join(", ")
+        shown.join(", ")
     )
 }
 
@@ -347,12 +359,17 @@ pub fn simulate_descriptor(
     registry_grants: &[String],
     ctx: &SimulationContext,
 ) -> Simulation {
+    // Reflected only: bound/sanitize the id once so every
+    // reason/trace below is forgery-free and bounded. Lookup
+    // already happened in the caller with the exact id.
+    let action_id_owned = sanitized_reflection(action_id, 160);
+    let action_id = action_id_owned.as_str();
     let mut checks: Vec<PolicyCheck> = Vec::new();
     let finish = |decision: PolicyDecision, reason: String, checks: Vec<PolicyCheck>| {
         let (mutates, requires_confirmation, sensitive, host_only, available) = match desc {
             Some(d) => (
                 Some(d.mutates),
-                Some(d.requires_confirmation),
+                Some(d.effective_requires_confirmation()),
                 Some(d.sensitive),
                 Some(d.host_confirmation_only),
                 Some(d.available),
@@ -360,7 +377,7 @@ pub fn simulate_descriptor(
             None => (None, None, None, None, None),
         };
         Simulation {
-            action_id: action_id.to_string(),
+            action_id: sanitized_reflection(action_id, 160),
             decision,
             reason,
             checks,
@@ -433,7 +450,11 @@ pub fn simulate_descriptor(
             CheckStatus::Info,
             format!(
                 "invalid grant pattern(s) {} never match anything; valid forms are                  `*`, `readonly`, an exact action id, or `app.*`",
-                invalid.join(", ")
+                invalid
+                    .iter()
+                    .map(|g| sanitized_reflection(g, 48))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ));
     }
@@ -482,7 +503,11 @@ pub fn simulate_descriptor(
     checks.push(PolicyCheck::new(
         "known_action",
         CheckStatus::Pass,
-        format!("{} ({})", desc.id, desc.description),
+        format!(
+            "{} ({})",
+            sanitized_reflection(&desc.id, 160),
+            sanitized_reflection(&desc.description, 160)
+        ),
     ));
 
     if !desc.available {
@@ -506,6 +531,21 @@ pub fn simulate_descriptor(
     // bus.undo is gated on the original action, not itself.
     let effective: &ActionDescriptor = if action_id == "bus.undo" {
         match undo_desc {
+            Some(original) if !original.available || !original.is_well_formed() => {
+                // An unavailable / malformed original can
+                // never be undone through the gate; predicting
+                // Allow from its grants alone is false-ready.
+                checks.push(PolicyCheck::new(
+                    "undo_target",
+                    CheckStatus::Fail,
+                    "original action is unavailable or malformed; undo fails closed",
+                ));
+                return finish(
+                    PolicyDecision::Deny,
+                    "undo target unavailable; failing closed".into(),
+                    checks,
+                );
+            }
             Some(original) => {
                 checks.push(PolicyCheck::new(
                     "undo_target",
@@ -513,7 +553,9 @@ pub fn simulate_descriptor(
                     format!(
                         "undo is gated on the original action {} (mutates={}, \
                          requires_confirmation={})",
-                        original.id, original.mutates, original.requires_confirmation
+                        original.id,
+                        original.mutates,
+                        original.effective_requires_confirmation()
                     ),
                 ));
                 original
@@ -672,7 +714,7 @@ pub fn simulate_descriptor(
         ));
     }
 
-    if !effective.requires_confirmation {
+    if !effective.effective_requires_confirmation() {
         checks.push(PolicyCheck::new(
             "confirmation",
             CheckStatus::Pass,
@@ -877,6 +919,16 @@ impl Registry {
         ctx: &SimulationContext,
     ) -> Simulation {
         let descriptors = self.descriptors();
+        self.simulate_with(&descriptors, action_id, arguments, ctx)
+    }
+
+    fn simulate_with(
+        &self,
+        descriptors: &[(ActionDescriptor, bool, String)],
+        action_id: &str,
+        arguments: &Json,
+        ctx: &SimulationContext,
+    ) -> Simulation {
         let desc = descriptors
             .iter()
             .find(|(d, _, _)| d.id == action_id)
@@ -899,8 +951,10 @@ impl Registry {
                 &SimulationContext::default(),
             );
             sim.decision = PolicyDecision::Deny;
-            sim.reason =
-                format!("{action_id} is registered more than once (ambiguous; denied until fixed)");
+            sim.reason = format!(
+                "{} is registered more than once (ambiguous; denied until fixed)",
+                sanitized_reflection(action_id, 160)
+            );
             sim.checks.push(PolicyCheck::new(
                 "duplicate_action",
                 CheckStatus::Fail,
@@ -909,10 +963,13 @@ impl Registry {
             return sim;
         }
         let undo_desc = ctx.undo_original.as_deref().and_then(|original| {
-            descriptors
-                .iter()
-                .find(|(d, _, _)| d.id == original)
-                .map(|(d, _, _)| d)
+            // A duplicated original is ambiguous like a
+            // duplicated action: no descriptor, fail closed.
+            let mut matches = descriptors.iter().filter(|(d, _, _)| d.id == original);
+            match (matches.next(), matches.next()) {
+                (Some((d, _, _)), None) => Some(d),
+                _ => None,
+            }
         });
         let registry_grants: &[String] = match &ctx.registry_grants {
             Some(grants) => grants,
@@ -925,15 +982,15 @@ impl Registry {
     /// the "what could an agent with these grants do?" table.
     /// Pure, like [`Registry::simulate`].
     pub fn simulate_all(&self, ctx: &SimulationContext) -> Vec<Simulation> {
-        self.descriptors()
+        // One descriptor snapshot for the whole table:
+        // rebuilding every app's descriptors per action made
+        // this quadratic in catalog size.
+        let descriptors = self.descriptors();
+        descriptors
             .iter()
             .map(|(desc, _, _)| {
-                let mut per_action = ctx.clone();
-                if desc.id == "bus.undo" && per_action.undo_original.is_none() {
-                    // No specific undo target: fail-closed row.
-                    per_action.undo_original = None;
-                }
-                self.simulate(&desc.id, &Json::obj(vec![]), &per_action)
+                let per_action = ctx.clone();
+                self.simulate_with(&descriptors, &desc.id, &Json::obj(vec![]), &per_action)
             })
             .collect()
     }
@@ -1058,11 +1115,11 @@ pub fn facade_audit_of(descriptors: &[ActionDescriptor]) -> FacadeAudit {
         if desc.mutates {
             audit.mutating += 1;
             app.2 += 1;
-            if desc.available && !desc.requires_confirmation {
+            if desc.available && !desc.effective_requires_confirmation() {
                 audit.mutating_without_confirmation.push(desc.id.clone());
             }
         }
-        if desc.requires_confirmation {
+        if desc.effective_requires_confirmation() {
             audit.confirmation_gated += 1;
             app.3 += 1;
         }
@@ -1078,15 +1135,14 @@ pub fn facade_audit_of(descriptors: &[ActionDescriptor]) -> FacadeAudit {
                 audit.host_only_without_confirmation.push(desc.id.clone());
             }
         }
-        if desc.description.trim().is_empty() {
+        if desc
+            .description
+            .chars()
+            .all(|c| c.is_whitespace() || is_display_forgery(c))
+        {
             audit.empty_descriptions.push(desc.id.clone());
         }
-        let well_formed = is_valid_grant_pattern(&desc.id)
-            && desc
-                .id
-                .split_once('.')
-                .is_some_and(|(app, name)| app == desc.app && name == desc.name);
-        if !well_formed {
+        if !desc.is_well_formed() {
             audit.malformed_ids.push(desc.id.clone());
         }
     }
@@ -1145,6 +1201,29 @@ mod tests {
     }
 
     #[test]
+    fn proof69_reflected_grants_and_action_id_are_sanitized_bounded() {
+        let d = desc("files.list", "files", "list");
+        let grants = vec!["files.\u{202e}list".to_string(), "x".repeat(500)];
+        let reason = grant_miss_reason(&grants, &d);
+        assert!(!reason.contains('\u{202e}'), "{reason}");
+        assert!(reason.chars().count() < 220, "{reason}");
+        let sim = simulate_descriptor(
+            &"a".repeat(500),
+            None,
+            None,
+            &Json::obj(vec![]),
+            &[],
+            &SimulationContext::default(),
+        );
+        assert!(
+            sim.action_id.chars().count() <= 160,
+            "{}",
+            sim.action_id.len()
+        );
+        assert!(!sim.reason.contains(&"a".repeat(200)));
+    }
+
+    #[test]
     fn simulation_names_invalid_grant_patterns() {
         let mut reg = Registry::new();
         reg.register(Box::new(FakeApp(vec![desc("files.list", "files", "list")])));
@@ -1179,5 +1258,88 @@ mod tests {
         ]);
         assert_eq!(audit.malformed_ids.len(), 3, "{:?}", audit.malformed_ids);
         assert!(!audit.malformed_ids.contains(&"files.list".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    fn desc(id: &str, app: &str, name: &str) -> ActionDescriptor {
+        ActionDescriptor {
+            id: id.into(),
+            app: app.into(),
+            name: name.into(),
+            description: "test".into(),
+            mutates: false,
+            requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![]),
+        }
+    }
+
+    #[test]
+    fn proof169_invalid_grants_reflected_sanitized_bounded() {
+        let d = desc("files.list", "files", "list");
+        let grants = vec![format!("files.\u{202e}{}", "x".repeat(500))];
+        let sim = simulate_descriptor(
+            "files.list",
+            Some(&d),
+            None,
+            &Json::obj(vec![]),
+            &grants,
+            &SimulationContext::default(),
+        );
+        for check in &sim.checks {
+            assert!(!check.detail.contains('\u{202e}'), "{}", check.detail);
+            assert!(check.detail.chars().count() < 300, "{}", check.detail);
+        }
+    }
+
+    #[test]
+    fn proof169_facade_audit_wildcard_effective_confirmation_format_description() {
+        let mut host_only = desc("files.wipe", "files", "wipe");
+        host_only.mutates = true;
+        host_only.host_confirmation_only = true;
+        host_only.requires_confirmation = false;
+        let mut format_desc = desc("files.list", "files", "list");
+        format_desc.description = "\u{200b}".into();
+        let audit = facade_audit_of(&[desc("files.*", "files", "*"), host_only, format_desc]);
+        assert!(
+            audit.malformed_ids.contains(&"files.*".to_string()),
+            "{audit:?}"
+        );
+        // Host-confirmation-only is effectively gated even when
+        // the raw flag was left false.
+        assert_eq!(audit.confirmation_gated, 1, "{audit:?}");
+        assert!(
+            !audit
+                .mutating_without_confirmation
+                .contains(&"files.wipe".to_string()),
+            "{audit:?}"
+        );
+        assert!(
+            audit.empty_descriptions.contains(&"files.list".to_string()),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn proof169_undo_of_unavailable_original_denies() {
+        let undo = desc("bus.undo", "bus", "undo");
+        let mut original = desc("files.copy", "files", "copy");
+        original.mutates = true;
+        original.available = false;
+        let sim = simulate_descriptor(
+            "bus.undo",
+            Some(&undo),
+            Some(&original),
+            &Json::obj(vec![]),
+            &["*".to_string()],
+            &SimulationContext::session(vec!["*".into()]),
+        );
+        assert_eq!(sim.decision, PolicyDecision::Deny, "{sim:?}");
     }
 }

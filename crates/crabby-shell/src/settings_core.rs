@@ -1101,18 +1101,7 @@ impl SettingsNavHistory {
     /// the other shell state files) so a crash mid-write can
     /// never leave a half-written history.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        crate::atomic_write_private(path, self.serialize().as_bytes())
     }
 
     /// Load a persisted history; missing/oversized/corrupt

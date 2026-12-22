@@ -170,10 +170,14 @@ fn color_from_f32(color: [f32; 4]) -> Color {
 /// pixel-center rule: pixel `x` is drawn iff `left - 0.5 <= x <
 /// right - 0.5`.
 fn clip_scissor(clip: Rect, width: u32, height: u32) -> [i32; 4] {
-    let x0 = ((clip.left() - 0.5).ceil() as i32).clamp(0, width as i32);
-    let y0 = ((clip.top() - 0.5).ceil() as i32).clamp(0, height as i32);
-    let x1 = ((clip.right() - 0.5).ceil() as i32).clamp(x0, width as i32);
-    let y1 = ((clip.bottom() - 0.5).ceil() as i32).clamp(y0, height as i32);
+    // Dimensions past i32::MAX would wrap negative in the cast
+    // and panic the clamp; cap them (no real surface is wider).
+    let width = width.min(i32::MAX as u32) as i32;
+    let height = height.min(i32::MAX as u32) as i32;
+    let x0 = ((clip.left() - 0.5).ceil() as i32).clamp(0, width);
+    let y0 = ((clip.top() - 0.5).ceil() as i32).clamp(0, height);
+    let x1 = ((clip.right() - 0.5).ceil() as i32).clamp(x0, width);
+    let y1 = ((clip.bottom() - 0.5).ceil() as i32).clamp(y0, height);
     [x0, y0, x1 - x0, y1 - y0]
 }
 
@@ -289,6 +293,13 @@ impl Scene {
         let mut mix = |bytes: &[u8]| hash = fnv1a(bytes, hash);
         mix(&self.width.to_le_bytes());
         mix(&self.height.to_le_bytes());
+        // Overflow and seal state are part of the frame's
+        // identity: a capped/sealed scene must never hash as
+        // the complete frame it truncated.
+        mix(&[
+            u8::from(self.stats.overflow),
+            u8::from(self.finished.is_some()),
+        ]);
         for quad in &self.quads {
             // GpuQuad is plain data; hash its discriminant + fields
             // via a stable textual-free encoding of the float bits.
@@ -397,6 +408,7 @@ impl Scene {
             for value in batch.clip {
                 mix(&value.to_le_bytes());
             }
+            mix(&batch.start.to_le_bytes());
             mix(&batch.count.to_le_bytes());
         }
         if let Some((glyph, image)) = &self.finished {
@@ -406,11 +418,36 @@ impl Scene {
             mix(&image.width.to_le_bytes());
             mix(&image.height.to_le_bytes());
             mix(&image.rgba);
+        } else {
+            // Before finish() the atlas pixels are the frame
+            // content too; hashing only quad UVs would collide
+            // scenes that differ only in glyph/image coverage.
+            mix(&self.glyph_atlas.used_height.to_le_bytes());
+            mix(&self.glyph_atlas.pixels);
+            mix(&self.image_atlas.used_height.to_le_bytes());
+            mix(&self.image_atlas.pixels);
         }
         hash
     }
 
+    /// True when recording is sealed by finish(): further
+    /// recording is refused and reported as overflow (caller
+    /// redraws on CPU) instead of appending quads whose UVs
+    /// were never normalized or indexing the emptied atlases
+    /// through the dedup caches.
+    fn sealed(&mut self) -> bool {
+        if self.finished.is_some() {
+            self.stats.overflow = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn push_quad(&mut self, quad: GpuQuad, clip: Rect) {
+        if self.sealed() {
+            return;
+        }
         // Bounded display list: past the cap the scene reports
         // overflow (caller redraws on CPU) instead of growing
         // without limit under a runaway/hostile draw routine.
@@ -559,7 +596,7 @@ impl Scene {
         bottom: Color,
         clip: Rect,
     ) {
-        if !finite_rect(rect) || rect.is_empty() {
+        if !finite_rect(rect) || rect.is_empty() || (top.a == 0 && bottom.a == 0) {
             return;
         }
         let radius = sane_nonneg(radius, 4096.0);
@@ -609,6 +646,9 @@ impl Scene {
     /// tile (deduplicated by relative points + color + size) and draw
     /// it as a 1:1 image quad under the painter clip.
     pub(crate) fn polygon(&mut self, points: &[Point], color: Color, clip: Rect) {
+        if self.sealed() {
+            return;
+        }
         if points.len() < 3
             || color.a == 0
             || points.iter().any(|p| !(p.x.is_finite() && p.y.is_finite()))
@@ -623,11 +663,24 @@ impl Scene {
             max_x = max_x.max(pt.x);
             max_y = max_y.max(pt.y);
         }
+        // Extreme finite coordinates must not overflow the
+        // tile-origin arithmetic, and a tile that cannot fit
+        // the atlas reports overflow instead of wrapping.
+        if min_x < i32::MIN as f32
+            || max_x > i32::MAX as f32
+            || min_y < i32::MIN as f32
+            || max_y > i32::MAX as f32
+            || max_x - min_x > (IMAGE_ATLAS_W - 2) as f32
+            || max_y - min_y > (IMAGE_ATLAS_MAX_H - 2) as f32
+        {
+            self.stats.overflow = true;
+            return;
+        }
         // Tile covers the AA fringe: 1px around the bounding box.
-        let origin_x = min_x.floor() as i32 - 1;
-        let origin_y = min_y.floor() as i32 - 1;
-        let tile_w = (max_x.ceil() as i32 + 1 - origin_x).max(1) as u32;
-        let tile_h = (max_y.ceil() as i32 + 1 - origin_y).max(1) as u32;
+        let origin_x = (min_x.floor() as i32).saturating_sub(1);
+        let origin_y = (min_y.floor() as i32).saturating_sub(1);
+        let tile_w = (max_x.ceil() as i64 + 1 - i64::from(origin_x)).max(1) as u32;
+        let tile_h = (max_y.ceil() as i64 + 1 - i64::from(origin_y)).max(1) as u32;
         let relative: Vec<Point> = points
             .iter()
             .map(|pt| Point::new(pt.x - origin_x as f32, pt.y - origin_y as f32))
@@ -710,6 +763,9 @@ impl Scene {
     /// Glyph coverage bitmap at integer position. Ignores the painter
     /// clip, matching the legacy CPU blit.
     pub(crate) fn glyph(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
+        if self.sealed() {
+            return;
+        }
         if bmp.width == 0
             || bmp.height == 0
             || color.a == 0
@@ -720,7 +776,10 @@ impl Scene {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         hash = fnv1a(&bmp.width.to_le_bytes(), hash);
         hash = fnv1a(&bmp.height.to_le_bytes(), hash);
-        hash = fnv1a(&bmp.data, hash);
+        hash = fnv1a(
+            &bmp.data[..(u64::from(bmp.width) * u64::from(bmp.height)) as usize],
+            hash,
+        );
         let cached = self.glyph_cache.get(&hash).and_then(|candidates| {
             candidates
                 .iter()
@@ -784,6 +843,9 @@ impl Scene {
         max_w: f32,
         max_h: f32,
     ) -> f32 {
+        if self.sealed() {
+            return 0.0;
+        }
         if img.is_empty()
             || !img.is_consistent()
             || !(x.is_finite() && y.is_finite() && max_w.is_finite() && max_h.is_finite())
@@ -1497,6 +1559,105 @@ mod tests {
         assert_eq!(
             uv_to_pixels([0.1, 0.2, 0.3, 0.4], 100, 50),
             (10, 10, 20, 10)
+        );
+    }
+
+    #[test]
+    fn proof77_scene_sealed_and_extreme_geometry() {
+        // Recording after finish() must not append quads, must
+        // not index the sealed (emptied) atlases through the
+        // dedup caches, and must report overflow so the caller
+        // redraws instead of presenting a stale frame.
+        let bmp = AlphaBitmap {
+            width: 2,
+            height: 2,
+            left: 0,
+            top: 0,
+            data: vec![255, 128, 64, 32],
+        };
+        let mut scene = Scene::new(32, 32);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.glyph(&bmp, 0, 0, Color::BLACK);
+            p.polygon(
+                &[
+                    Point::new(0.0, 0.0),
+                    Point::new(8.0, 0.0),
+                    Point::new(8.0, 8.0),
+                ],
+                Color::BLACK,
+            );
+        }
+        scene.finish();
+        let quads_before = scene.quads().len();
+        let hash_before = scene.content_hash();
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.glyph(&bmp, 4, 4, Color::BLACK);
+            p.polygon(
+                &[
+                    Point::new(0.0, 0.0),
+                    Point::new(8.0, 0.0),
+                    Point::new(8.0, 8.0),
+                ],
+                Color::BLACK,
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE);
+        }
+        assert_eq!(scene.quads().len(), quads_before, "sealed scene grew");
+        assert!(scene.overflow(), "sealed recording must report overflow");
+        assert_ne!(scene.content_hash(), hash_before, "overflow must hash");
+
+        // Extreme finite polygon coordinates must not overflow
+        // the tile-origin arithmetic; the tile cannot fit the
+        // atlas, so overflow is reported and no quad records.
+        let mut scene = Scene::new(32, 32);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.polygon(
+                &[
+                    Point::new(-1e30, -1e30),
+                    Point::new(1e30, -1e30),
+                    Point::new(0.0, 1e30),
+                ],
+                Color::BLACK,
+            );
+        }
+        assert!(scene.overflow(), "extreme polygon overflow");
+        assert!(scene.quads().is_empty(), "extreme polygon recorded");
+
+        // Scene dimensions past i32::MAX must not panic the
+        // clip-scissor clamp.
+        let mut scene = Scene::new(u32::MAX, 10);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE);
+        }
+        assert_eq!(scene.quads().len(), 1);
+
+        // Content hash before finish() must cover atlas pixels:
+        // two scenes differing only in glyph coverage must not
+        // hash identically (identical-frame skipping would
+        // present the wrong glyph).
+        let glyph_scene = |cov: u8| {
+            let mut scene = Scene::new(32, 32);
+            let bmp = AlphaBitmap {
+                width: 1,
+                height: 1,
+                left: 0,
+                top: 0,
+                data: vec![cov],
+            };
+            {
+                let mut p = Painter::recording(&mut scene);
+                p.glyph(&bmp, 0, 0, Color::BLACK);
+            }
+            scene
+        };
+        assert_ne!(
+            glyph_scene(0).content_hash(),
+            glyph_scene(255).content_hash(),
+            "unfinished atlas not hashed"
         );
     }
 }

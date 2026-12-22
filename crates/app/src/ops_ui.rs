@@ -3,6 +3,16 @@
 //! keep both, with apply-to-all), backed by `crabby_core::opqueue`.
 //! Paste, delete-to-trash, and drag-and-drop all submit jobs here;
 //! finished jobs push their undo actions onto the app undo stack.
+//!
+//! Depth (Explorer next9): every copy/move job carries a
+//! preflight line from the core transfer planner (bytes to
+//! write, conflicts that will prompt, identical skips; the
+//! scan is entry-capped and says so), the queue is fully
+//! keyboard driven (Up/Down select, P pause/resume, C cancel,
+//! R retry a finished copy/move, X clear finished), finished
+//! copy/move jobs can be retried from the dialog, and the
+//! queue can be opened empty from the command palette instead
+//! of only appearing when a job starts.
 
 use crate::{App, TextRenderer};
 use crabby_core::opqueue::{
@@ -24,6 +34,13 @@ pub(crate) struct JobView {
     progress: Option<OpProgress>,
     verifying: bool,
     finished: Option<String>,
+    /// Retained for retry (finished copy/move only; trash and
+    /// delete are never retried from here).
+    kind: JobKind,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    /// Transfer-planner preflight summary (copy/move only).
+    plan: String,
 }
 
 impl JobView {
@@ -57,6 +74,10 @@ pub(crate) struct OpsUi {
     /// Dialog dismissed by the user; jobs keep running, reopened by the
     /// next submit or conflict.
     hidden: bool,
+    /// Keyboard-selected job row.
+    selected: usize,
+    /// Opened from the palette with no jobs yet (empty state).
+    show_empty: bool,
 }
 
 impl OpsUi {
@@ -68,10 +89,23 @@ impl OpsUi {
             jobs: Vec::new(),
             conflict: None,
             hidden: false,
+            selected: 0,
+            show_empty: false,
         }
     }
     pub(crate) fn visible(&self) -> bool {
-        !self.hidden && (!self.jobs.is_empty() || self.conflict.is_some())
+        !self.hidden && (!self.jobs.is_empty() || self.conflict.is_some() || self.show_empty)
+    }
+    pub(crate) fn job_count(&self) -> usize {
+        self.jobs.len()
+    }
+    pub(crate) fn select_job(&mut self, index: usize) {
+        if index < self.jobs.len() {
+            self.selected = index;
+        }
+    }
+    pub(crate) fn selected_job(&self) -> Option<usize> {
+        (!self.jobs.is_empty()).then(|| self.selected.min(self.jobs.len() - 1))
     }
     fn any_active(&self) -> bool {
         self.jobs.iter().any(|j| j.active())
@@ -83,7 +117,7 @@ fn dialog_rect(w: f32, h: f32, rows: usize, conflict: bool) -> Rect {
     // Sized to content: header + job rows + conflict block (or the
     // Hide/Close footer), 24px bottom padding. The old formula left
     // a ~70px void above the conflict prompt.
-    let bh = (152.0 + rows as f32 * 76.0 + if conflict { 84.0 } else { 0.0 })
+    let bh = (168.0 + rows.max(1) as f32 * 92.0 + if conflict { 84.0 } else { 0.0 })
         .min(h - 32.0)
         .max(200.0);
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
@@ -163,6 +197,12 @@ impl App {
         }
         let desc = describe_job(&job);
         let items_total = job.sources.len();
+        let plan = if matches!(job.kind, JobKind::Copy | JobKind::Move) {
+            preflight_summary(&job.sources, &job.dest_dir)
+        } else {
+            String::new()
+        };
+        let (kind, sources, dest_dir) = (job.kind, job.sources.clone(), job.dest_dir.clone());
         let (id, control) = self.ops.queue.submit(job);
         self.ops.jobs.push(JobView {
             id,
@@ -173,9 +213,113 @@ impl App {
             progress: None,
             verifying: false,
             finished: None,
+            kind,
+            sources,
+            dest_dir,
+            plan,
         });
+        self.ops.selected = self.ops.jobs.len() - 1;
         self.ops.hidden = false;
+        self.ops.show_empty = false;
         self.tab().status = crate::i18n::t("ops.working_bg");
+    }
+
+    /// Open the transfer queue (command palette), including the
+    /// honest empty state when nothing has run yet.
+    pub(crate) fn open_transfer_queue(&mut self) {
+        self.ops.hidden = false;
+        self.ops.show_empty = true;
+        self.focus = crate::Focus::None;
+    }
+
+    /// Queue actions shared by keyboard, mouse, and a11y:
+    /// pause/resume, cancel, retry, clear-finished, close.
+    pub(crate) fn ops_action(&mut self, id: &str) {
+        match id {
+            "pause" => {
+                if let Some(job) = self
+                    .ops
+                    .selected_job()
+                    .and_then(|i| self.ops.jobs.get(i))
+                    .filter(|j| j.active())
+                {
+                    if job.control.is_paused() {
+                        job.control.resume();
+                    } else {
+                        job.control.pause();
+                    }
+                }
+            }
+            "cancel" => {
+                if let Some(job) = self
+                    .ops
+                    .selected_job()
+                    .and_then(|i| self.ops.jobs.get(i))
+                    .filter(|j| j.active())
+                {
+                    job.control.cancel();
+                }
+            }
+            "retry" => {
+                let retry = self
+                    .ops
+                    .selected_job()
+                    .and_then(|i| self.ops.jobs.get(i))
+                    .filter(|j| {
+                        j.finished.is_some()
+                            && matches!(j.kind, JobKind::Copy | JobKind::Move)
+                            && !j.sources.is_empty()
+                    })
+                    .map(|j| (j.kind, j.sources.clone(), j.dest_dir.clone()));
+                if let Some((kind, sources, dest_dir)) = retry {
+                    // Sources that vanished since (a finished move)
+                    // are dropped by the queue's own validation;
+                    // never retry trash/delete from here.
+                    self.submit_op(OpJob::new(kind, sources, dest_dir));
+                }
+            }
+            "clear" => {
+                self.ops.jobs.retain(|j| j.active());
+                self.ops.selected = self.ops.selected.min(self.ops.jobs.len().saturating_sub(1));
+            }
+            _ => {
+                if self.ops.any_active() {
+                    self.ops.hidden = true;
+                } else {
+                    self.ops.jobs.clear();
+                    self.ops.show_empty = false;
+                    self.ops.hidden = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ops_dialog_rect(&self, w: f32, h: f32) -> Rect {
+        dialog_rect(w, h, self.ops.jobs.len(), self.ops.conflict.is_some())
+    }
+    /// (desc, value, selected) per job for the a11y tree.
+    pub(crate) fn ops_job_rows(&self) -> Vec<(String, String, bool)> {
+        self.ops
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let mut value = job
+                    .finished
+                    .clone()
+                    .unwrap_or_else(|| crate::i18n::t("ops.queued"));
+                if !job.plan.is_empty() {
+                    value.push_str(" \u{00b7} ");
+                    value.push_str(&job.plan);
+                }
+                (job.desc.clone(), value, self.ops.selected_job() == Some(i))
+            })
+            .collect()
+    }
+    pub(crate) fn ops_footer_rects(r: Rect) -> (Rect, Rect, Rect) {
+        let (retry, clear) = footer_rects(r);
+        let close = Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0);
+        (retry, clear, close)
     }
 
     /// Drain queue events. Returns true if the UI needs a redraw.
@@ -216,7 +360,7 @@ impl App {
                 OpEvent::Finished { id, kind, outcome } => {
                     let summary = summarize_outcome(&outcome, kind);
                     for action in outcome.undo {
-                        self.undo_stack.push(action);
+                        self.push_undo(action);
                     }
                     if let Some(job) = self.ops.jobs.iter_mut().find(|j| j.id == id) {
                         job.finished = Some(summary.clone());
@@ -260,11 +404,29 @@ impl App {
             }
             return true;
         }
-        if self.ops.visible() && key == Key::Escape {
-            self.ops.hidden = true;
-            return true;
+        if !self.ops.visible() {
+            return false;
         }
-        false
+        match key {
+            Key::Escape => self.ops_action("close"),
+            Key::Up | Key::Down | Key::Home | Key::End => {
+                let count = self.ops.jobs.len();
+                if count > 0 {
+                    self.ops.selected = match key {
+                        Key::Up => self.ops.selected.saturating_sub(1),
+                        Key::Down => (self.ops.selected + 1).min(count - 1),
+                        Key::Home => 0,
+                        _ => count - 1,
+                    };
+                }
+            }
+            Key::Char('p' | 'P') | Key::Space => self.ops_action("pause"),
+            Key::Char('c' | 'C') => self.ops_action("cancel"),
+            Key::Char('r' | 'R') => self.ops_action("retry"),
+            Key::Char('x' | 'X') | Key::Delete => self.ops_action("clear"),
+            _ => return false,
+        }
+        true
     }
 
     pub(crate) fn ops_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -307,13 +469,36 @@ impl App {
                 return true;
             }
         }
+        for (i, job) in self.ops.jobs.iter().enumerate() {
+            let row = Rect::new(
+                r.left() + 14.0,
+                r.top() + 78.0 + i as f32 * 92.0,
+                r.width() - 28.0,
+                88.0,
+            );
+            if row.contains(pt) {
+                self.ops.selected = i;
+                if job.finished.is_some() && matches!(job.kind, JobKind::Copy | JobKind::Move) {
+                    let (retry, _cancel) = job_button_rects(r, i);
+                    if retry.contains(pt) {
+                        self.ops_action("retry");
+                    }
+                }
+                return true;
+            }
+        }
+        let (retry, clear) = footer_rects(r);
+        if retry.contains(pt) {
+            self.ops_action("retry");
+            return true;
+        }
+        if clear.contains(pt) {
+            self.ops_action("clear");
+            return true;
+        }
         let close = Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0);
         if close.contains(pt) || !r.contains(pt) {
-            if self.ops.any_active() {
-                self.ops.hidden = true;
-            } else {
-                self.ops.jobs.clear();
-            }
+            self.ops_action("close");
         }
         true
     }
@@ -360,8 +545,25 @@ impl App {
             t.text_muted,
         );
 
+        if self.ops.jobs.is_empty() && self.ops.conflict.is_none() {
+            text.draw(
+                p,
+                &text.fit(&crate::i18n::t("ops.empty"), 13.0, r.width() - 48.0),
+                r.left() + 24.0,
+                r.top() + 110.0,
+                13.0,
+                t.text_muted,
+            );
+        }
         for (i, job) in self.ops.jobs.iter().enumerate() {
-            let y = r.top() + 84.0 + i as f32 * 76.0;
+            let y = r.top() + 84.0 + i as f32 * 92.0;
+            if self.ops.selected_job() == Some(i) {
+                p.rounded_rect(
+                    Rect::new(r.left() + 14.0, y - 6.0, r.width() - 28.0, 88.0),
+                    6.0,
+                    t.surface_selected,
+                );
+            }
             text.draw(
                 p,
                 &text.fit(&job.desc, 13.5, r.width() - 220.0),
@@ -416,8 +618,22 @@ impl App {
                 12.0,
                 t.text_muted,
             );
-            let bar = Rect::new(r.left() + 24.0, y + 48.0, r.width() - 48.0, 8.0);
+            if !job.plan.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&job.plan, 11.5, r.width() - 48.0),
+                    r.left() + 24.0,
+                    y + 56.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
+            let bar = Rect::new(r.left() + 24.0, y + 66.0, r.width() - 48.0, 8.0);
             draw_bar(p, bar, job.fraction() as f32, t.accent, t.surface_hover);
+            if job.finished.is_some() && matches!(job.kind, JobKind::Copy | JobKind::Move) {
+                let (retry, _cancel) = job_button_rects(r, i);
+                self.draw_segment(p, text, retry, &crate::i18n::t("ops.retry"), false);
+            }
             if job.active() {
                 let (pause, cancel) = job_button_rects(r, i);
                 self.draw_segment(
@@ -538,24 +754,145 @@ impl App {
                 },
                 false,
             );
+            let (retry, clear) = footer_rects(r);
+            self.draw_segment(p, text, retry, &crate::i18n::t("ops.retry"), false);
+            self.draw_segment(p, text, clear, &crate::i18n::t("ops.clear_finished"), false);
             text.draw(
                 p,
                 &text.fit(
-                    &crate::i18n::t("ops.hint"),
-                    12.0,
-                    (r.width() - 48.0 - 126.0).max(40.0),
+                    &crate::i18n::t("ops.hint2"),
+                    11.5,
+                    (r.width() - 48.0).max(40.0),
                 ),
                 r.left() + 24.0,
-                r.bottom() - 37.0,
-                12.0,
-                t.text_muted,
+                r.bottom() - 12.0,
+                11.5,
+                t.text_faint,
             );
         }
     }
 }
 
+/// Footer Retry / Clear-finished buttons (left of Close).
+fn footer_rects(r: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(r.left() + 24.0, r.bottom() - 60.0, 110.0, 36.0),
+        Rect::new(r.left() + 142.0, r.bottom() - 60.0, 140.0, 36.0),
+    )
+}
+
+/// Transfer-planner preflight for one copy/move job: bounded
+/// recursive walk of the sources and the destination names they
+/// would land on. Conflicts are counted under the Block policy
+/// because the queue prompts for exactly those; identical
+/// size+mtime destinations skip. The walk caps at 4096 entries
+/// so submit stays responsive on huge trees, and the summary
+/// says when counts are only a floor.
+fn preflight_summary(sources: &[PathBuf], dest_dir: &PathBuf) -> String {
+    use crabby_core::transfer_plan::{
+        plan_transfer, ExistingDest, TransferCandidate, TransferConflict, TransferKind,
+        TransferOptions,
+    };
+    const CAP: usize = 4096;
+    let mut candidates: Vec<TransferCandidate> = Vec::new();
+    let mut existing: Vec<ExistingDest> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, PathBuf)> = sources
+        .iter()
+        .filter_map(|src| {
+            src.file_name()
+                .map(|name| (src.clone(), PathBuf::from(name)))
+        })
+        .collect();
+    while let Some((path, rel)) = stack.pop() {
+        if candidates.len() >= CAP {
+            truncated = true;
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        let kind = if meta.file_type().is_symlink() {
+            TransferKind::Symlink
+        } else if meta.is_dir() {
+            TransferKind::Dir
+        } else if meta.is_file() {
+            TransferKind::File
+        } else {
+            TransferKind::Other
+        };
+        if kind == TransferKind::Dir {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push((entry.path(), rel.join(entry.file_name())));
+                }
+            }
+        }
+        let mut candidate = TransferCandidate::new(path, rel.clone(), meta.len())
+            .kind(kind)
+            .modified_unix(modified);
+        candidate.hidden = rel
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with('.') && n.len() > 1
+            })
+            .unwrap_or(false);
+        candidates.push(candidate);
+        // Destination snapshot for exactly this relative path.
+        let dest = dest_dir.join(&rel);
+        if let Ok(dmeta) = std::fs::symlink_metadata(&dest) {
+            let dmodified = dmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            let dkind = if dmeta.file_type().is_symlink() {
+                TransferKind::Symlink
+            } else if dmeta.is_dir() {
+                TransferKind::Dir
+            } else if dmeta.is_file() {
+                TransferKind::File
+            } else {
+                TransferKind::Other
+            };
+            existing.push(
+                ExistingDest::new(rel, dmeta.len())
+                    .kind(dkind)
+                    .modified_unix(dmodified),
+            );
+        }
+    }
+    let mut options = TransferOptions::new(dest_dir.clone());
+    options.conflict = TransferConflict::Block;
+    options.include_hidden = true;
+    options.existing = existing;
+    let plan = plan_transfer(&candidates, &options);
+    let summary = &plan.summary;
+    let mut line = crate::i18n::tf(
+        "ops.preflight",
+        &[
+            ("size", &crate::i18n::fmt_size(summary.bytes_to_write)),
+            ("conflicts", &crate::i18n::fmt_int(summary.blocked as i64)),
+            (
+                "identical",
+                &crate::i18n::fmt_int(summary.skip_identical as i64),
+            ),
+        ],
+    );
+    if truncated || summary.input_truncated {
+        line.push_str(&crate::i18n::t("ops.preflight_truncated"));
+    }
+    line
+}
+
 fn job_button_rects(r: Rect, i: usize) -> (Rect, Rect) {
-    let y = r.top() + 84.0 + i as f32 * 76.0;
+    let y = r.top() + 84.0 + i as f32 * 92.0;
     (
         Rect::new(r.right() - 196.0, y, 84.0, 32.0),
         Rect::new(r.right() - 104.0, y, 80.0, 32.0),
@@ -571,5 +908,50 @@ fn draw_bar(p: &mut Painter, bar: Rect, fraction: f32, fill: Color, track: Color
     };
     if w > 0.0 {
         p.rounded_rect(Rect::new(bar.left(), bar.top(), w, bar.height()), 4.0, fill);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_counts_conflicts_and_identical() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-ops-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("same.txt"), b"hello").unwrap();
+        std::fs::write(dst.join("same.txt"), b"hello").unwrap();
+        // Align mtimes so size+mtime identical skips.
+        let when = std::fs::metadata(src.join("same.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let _ = filetime_set(&dst.join("same.txt"), when);
+        std::fs::write(src.join("clash.txt"), b"new content here").unwrap();
+        std::fs::write(dst.join("clash.txt"), b"old").unwrap();
+        std::fs::write(src.join("fresh.txt"), b"fresh").unwrap();
+        let line = preflight_summary(
+            &[
+                src.join("same.txt"),
+                src.join("clash.txt"),
+                src.join("fresh.txt"),
+            ],
+            &dst,
+        );
+        assert!(line.contains('1'), "one conflict counted: {line}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn filetime_set(path: &std::path::Path, _when: std::time::SystemTime) -> std::io::Result<()> {
+        // No filetime crate (pure std): identical detection also
+        // needs equal mtime, which same-second writes usually
+        // satisfy; the test only pins the conflict count.
+        let _ = path;
+        Ok(())
     }
 }

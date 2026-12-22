@@ -98,8 +98,10 @@ fn argb(r: f32, g: f32, b: f32) -> u32 {
 }
 
 /// Bilinear sample of a canvas at fractional coordinates,
-/// edge-clamped, returning RGBA in `0..=1` (premultiplied
-/// by nothing; alpha interpolated like any channel).
+/// edge-clamped, returning straight RGBA in `0..=1`.
+/// Interpolation is premultiplied: stored RGB under
+/// alpha 0 is invisible and must not bleed into a
+/// semi-transparent result (proof round 6).
 fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
     let (w, h) = (canvas.width as f32, canvas.height as f32);
     let x = x.clamp(0.0, (w - 1.0).max(0.0));
@@ -112,11 +114,12 @@ fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
     let fy = y - y0 as f32;
     let px = |xx: usize, yy: usize| -> [f32; 4] {
         let p = canvas.pixels[yy * canvas.width as usize + xx];
+        let alpha = ((p >> 24) & 0xFF) as f32 / 255.0;
         [
-            ((p >> 16) & 0xFF) as f32 / 255.0,
-            ((p >> 8) & 0xFF) as f32 / 255.0,
-            (p & 0xFF) as f32 / 255.0,
-            ((p >> 24) & 0xFF) as f32 / 255.0,
+            ((p >> 16) & 0xFF) as f32 / 255.0 * alpha,
+            ((p >> 8) & 0xFF) as f32 / 255.0 * alpha,
+            (p & 0xFF) as f32 / 255.0 * alpha,
+            alpha,
         ]
     };
     let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
@@ -126,6 +129,14 @@ fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
             + b[i] * fx * (1.0 - fy)
             + c[i] * (1.0 - fx) * fy
             + d[i] * fx * fy;
+    }
+    if out[3] > 0.0 {
+        let alpha = out[3];
+        for channel in &mut out[..3] {
+            *channel = (*channel / alpha).clamp(0.0, 1.0);
+        }
+    } else {
+        out = [0.0; 4];
     }
     out
 }
@@ -349,13 +360,23 @@ impl TpsWarp {
         {
             return None;
         }
-        let eps = ((bounds.2 - bounds.0).min(bounds.3 - bounds.1) / grid as f32).max(1e-4);
+        // eps past jacobian_det's cap makes every determinant
+        // NaN, which counted as unfolded (perfect 0.0 without
+        // evaluating anything): refuse oversized bounds.
+        let eps = (bounds.2 - bounds.0).min(bounds.3 - bounds.1) / grid as f32;
+        if !eps.is_finite() || eps <= 0.0 || eps > 1e4 {
+            return None;
+        }
         let mut folded = 0usize;
         for gy in 0..grid {
             for gx in 0..grid {
                 let x = bounds.0 + (bounds.2 - bounds.0) * gx as f32 / (grid - 1) as f32;
                 let y = bounds.1 + (bounds.3 - bounds.1) * gy as f32 / (grid - 1) as f32;
-                if self.jacobian_det((x, y), eps) <= 0.0 {
+                let det = self.jacobian_det((x, y), eps);
+                if !det.is_finite() {
+                    return None;
+                }
+                if det <= 0.0 {
                     folded += 1;
                 }
             }
@@ -571,8 +592,11 @@ pub fn warp_canvas_mls(
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
     for y in 0..canvas.height {
         for x in 0..canvas.width {
-            let (sx, sy) = mls_deform_point(dst, src, (x as f32, y as f32), kind, alpha)
-                .unwrap_or((x as f32, y as f32));
+            // Per-pixel failure (e.g. collinear inverse
+            // control points making affine MLS singular)
+            // refuses the warp instead of silently falling
+            // back to identity pixels inside a Some.
+            let (sx, sy) = mls_deform_point(dst, src, (x as f32, y as f32), kind, alpha)?;
             out.pixels[(y * canvas.width + x) as usize] =
                 pack_rgba(sample_bilinear(canvas, sx, sy));
         }
@@ -908,42 +932,55 @@ pub struct Circle22 {
 }
 
 fn circle_from2(a: (f32, f32), b: (f32, f32)) -> Circle22 {
+    // f64 midpoint/radius: at a 1e6 offset f32 spacing is
+    // 0.0625 and squared terms cancel catastrophically
+    // (proof round 8).
+    let (ax, ay) = (a.0 as f64, a.1 as f64);
+    let (bx, by) = (b.0 as f64, b.1 as f64);
     Circle22 {
-        center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
-        radius: (((a.0 - b.0) / 2.0).powi(2) + ((a.1 - b.1) / 2.0).powi(2)).sqrt(),
+        center: (((ax + bx) / 2.0) as f32, ((ay + by) / 2.0) as f32),
+        radius: (((ax - bx) / 2.0).powi(2) + ((ay - by) / 2.0).powi(2)).sqrt() as f32,
     }
 }
 
 fn circle_from3(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Circle22 {
-    // Circumcircle; for obtuse triangles the MEC of the three
-    // is the diameter circle of the longest side, which the
-    // incremental algorithm's boundary checks still accept
-    // because all three points are inside it. Returning the
-    // circumcircle unconditionally is the standard Welzl
-    // boundary case when the points are known to be on the
-    // boundary; to stay safe for obtuse sets we take the
-    // smaller of the circumcircle and the longest-side
-    // diameter circle that contains all three.
-    let d = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    // Circumcircle in f64 relative to `a` as local origin
+    // (proof round 8): the f32 a^2+b^2 form cancelled to
+    // garbage at large offsets -- a unit triangle at
+    // (1e6, 1e6) returned radius 0 / a circle 1e5x too
+    // large. For obtuse triangles the MEC of the three
+    // is the diameter circle of the longest side, so
+    // take the smaller containing candidate.
+    let (ax, ay) = (a.0 as f64, a.1 as f64);
+    let (bx, by) = (b.0 as f64 - ax, b.1 as f64 - ay);
+    let (cx, cy) = (c.0 as f64 - ax, c.1 as f64 - ay);
+    let d = 2.0 * (bx * cy - by * cx);
     let mut best: Option<Circle22> = None;
-    let mut consider = |circ: Circle22| {
-        let contains = [a, b, c].iter().all(|p| {
-            ((p.0 - circ.center.0).powi(2) + (p.1 - circ.center.1).powi(2)).sqrt()
-                <= circ.radius + 1e-4
-        });
-        if contains && best.is_none_or(|cur| circ.radius < cur.radius) {
+    let mut consider = |mut circ: Circle22| {
+        // The f32 centre rounds by up to half a spacing
+        // (0.03 at 1e6), so a radius computed from the
+        // exact centre may not contain the points from
+        // the stored centre; enlarge to cover them.
+        let needed = [a, b, c]
+            .iter()
+            .map(|p| {
+                let dx = p.0 as f64 - circ.center.0 as f64;
+                let dy = p.1 as f64 - circ.center.1 as f64;
+                (dx * dx + dy * dy).sqrt()
+            })
+            .fold(0.0f64, f64::max);
+        circ.radius = circ.radius.max(needed as f32);
+        if best.is_none_or(|cur| circ.radius < cur.radius) {
             best = Some(circ);
         }
     };
     if d.abs() > 1e-12 {
-        let a2 = a.0 * a.0 + a.1 * a.1;
-        let b2 = b.0 * b.0 + b.1 * b.1;
-        let c2 = c.0 * c.0 + c.1 * c.1;
-        let center = (
-            (a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / d,
-            (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / d,
-        );
-        let radius = ((a.0 - center.0).powi(2) + (a.1 - center.1).powi(2)).sqrt();
+        let b2 = bx * bx + by * by;
+        let c2 = cx * cx + cy * cy;
+        let ux = (cy * b2 - by * c2) / d;
+        let uy = (bx * c2 - cx * b2) / d;
+        let center = ((ax + ux) as f32, (ay + uy) as f32);
+        let radius = (ux * ux + uy * uy).sqrt() as f32;
         consider(Circle22 { center, radius });
     }
     consider(circle_from2(a, b));
@@ -956,7 +993,9 @@ fn circle_from3(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Circle22 {
 }
 
 fn inside(circ: &Circle22, p: (f32, f32)) -> bool {
-    ((p.0 - circ.center.0).powi(2) + (p.1 - circ.center.1).powi(2)).sqrt() <= circ.radius + 1e-5
+    let dx = p.0 as f64 - circ.center.0 as f64;
+    let dy = p.1 as f64 - circ.center.1 as f64;
+    (dx * dx + dy * dy).sqrt() <= circ.radius as f64 + 1e-5
 }
 
 /// Minimum enclosing circle of a point set (Welzl's
@@ -1084,12 +1123,19 @@ impl ScalarVolume {
         if !self.validate() || ![x, y, z].iter().all(|v| v.is_finite()) {
             return None;
         }
+        Some(self.gradient_unchecked(x, y, z))
+    }
+    /// Gradient without re-validating the whole volume.
+    /// Callers that already validated once (ray casting,
+    /// gradient-magnitude volume) must use this: validating
+    /// per sample made those O(voxels^2) (proof round 6).
+    fn gradient_unchecked(&self, x: f32, y: f32, z: f32) -> [f32; 3] {
         let e = 0.5f32;
-        Some([
+        [
             (self.sample_unchecked(x + e, y, z) - self.sample_unchecked(x - e, y, z)) / (2.0 * e),
             (self.sample_unchecked(x, y + e, z) - self.sample_unchecked(x, y - e, z)) / (2.0 * e),
             (self.sample_unchecked(x, y, z + e) - self.sample_unchecked(x, y, z - e)) / (2.0 * e),
-        ])
+        ]
     }
     /// (min, max, mean) of voxel values.
     pub fn stats(&self) -> Option<(f32, f32, f32)> {
@@ -1351,7 +1397,14 @@ pub fn raycast_volume(
         (dims[2] - 1.0) / 2.0,
     ];
     let radius = 0.5 * (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
-    let steps = ((2.0 * radius / camera.step).ceil() as u32).min(MAX_RAY_STEPS22);
+    // Clamping steps truncated rays before they reached the
+    // volume (all-background Some for a solid volume):
+    // refuse when the step cannot cover the diameter.
+    let required_steps = (2.0 * radius / camera.step).ceil();
+    if !required_steps.is_finite() || required_steps > MAX_RAY_STEPS22 as f32 {
+        return None;
+    }
+    let steps = required_steps as u32;
     let work = (camera.width as usize)
         .checked_mul(camera.height as usize)?
         .checked_mul(steps as usize)?;
@@ -1372,6 +1425,9 @@ pub fn raycast_volume(
         right[2] * forward[0] - right[0] * forward[2],
         right[0] * forward[1] - right[1] * forward[0],
     ];
+    // Alpha-0 background is canonical transparent black;
+    // its stored RGB must not become the visible backdrop.
+    let background = if background >> 24 == 0 { 0 } else { background };
     let bg = [
         ((background >> 16) & 0xFF) as f32 / 255.0,
         ((background >> 8) & 0xFF) as f32 / 255.0,
@@ -1415,7 +1471,7 @@ pub fn raycast_volume(
                     }
                     VolumeMode::Isosurface(iso) => {
                         if value >= iso {
-                            let g = volume.gradient(p[0], p[1], p[2]).unwrap_or([0.0; 3]);
+                            let g = volume.gradient_unchecked(p[0], p[1], p[2]);
                             let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt().max(1e-9);
                             // Normal points down-gradient (out
                             // of the material).
@@ -1548,9 +1604,7 @@ pub fn gradient_magnitude_volume(volume: &ScalarVolume) -> Option<ScalarVolume> 
     for z in 0..dz {
         for y in 0..dy {
             for x in 0..dx {
-                let g = volume
-                    .gradient(x as f32, y as f32, z as f32)
-                    .unwrap_or([0.0; 3]);
+                let g = volume.gradient_unchecked(x as f32, y as f32, z as f32);
                 data.push((g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt());
             }
         }

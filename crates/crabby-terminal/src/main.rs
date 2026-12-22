@@ -349,7 +349,15 @@ struct App {
     /// Pane a mouse press was reported to the program in, so
     /// motion/release keep reporting there (and selection
     /// does not also start). Shift bypasses reporting.
-    mouse_report_pane: Option<PaneId>,
+    /// Pane + button of each press reported to a tracking
+    /// program, in press order (one entry per held button);
+    /// motion/release route back to that button's pane even
+    /// if the pointer crosses the split, and a release with
+    /// no matching reported press (e.g. Shift-bypassed) is
+    /// never reported. Per-button tracking: a second button's
+    /// press must not clobber the first button's claim, or
+    /// its release would never be reported (stuck button).
+    mouse_report_panes: Vec<(PaneId, MouseButtonKind)>,
     /// IME preedit (composition) text shown underlined at
     /// the focused pane's cursor; commit arrives as Text.
     preedit: Option<String>,
@@ -417,7 +425,7 @@ impl App {
             cursor_blink: true,
             notifications_enabled: true,
             window_focused: true,
-            mouse_report_pane: None,
+            mouse_report_panes: Vec::new(),
             preedit: None,
             announcement: None,
             pointer_shape_seen: None,
@@ -2064,18 +2072,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             Color::rgb(0x4c, 0xc2, 0xff).with_alpha(12),
         );
     }
-    // Tab bar: navy chrome in every theme.
-    suite::panel_gradient(
+    // Tab bar: flat shared chrome + hairline divider.
+    let pal = suite::palette(t.kind);
+    suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_bar_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
-    p.fill_rect(
-        Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
-        suite::palette(t.kind).accent,
-    );
+    p.fill_rect(Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0), pal.divider);
     for (i, tab) in app
         .tabs
         .iter()
@@ -2088,7 +2093,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if active {
             p.rounded_rect(r, 8.0, pane_bg(app));
         } else {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+            p.rounded_rect(r, 6.0, if hov { pal.hover } else { pal.chip });
         }
         if active {
             p.fill_rect(
@@ -2164,9 +2169,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().y + 5.0,
             13.5,
             if active {
+                // Active tab merges with the dark pane below.
                 Color::rgb(0xe6, 0xed, 0xf3)
             } else {
-                Color::rgb(0xc9, 0xd6, 0xe6)
+                pal.on_chrome_muted
             },
         );
         let mut meta = HitMeta::button(format!(
@@ -3023,18 +3029,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 t.text_muted,
             );
         }
-        // Status bar: navy chrome, focused pane's session.
-        suite::panel_gradient(
+        // Status bar: flat chrome, focused pane's session.
+        let pal = suite::palette(t.kind);
+        suite::panel(
             &mut p,
             Rect::new(0.0, h - status_h(), w, status_h()),
-            suite::palette(t.kind).chrome_top,
-            suite::palette(t.kind).chrome_bottom,
+            pal.chrome,
             t.is_glass(),
         );
-        p.fill_rect(
-            Rect::new(0.0, h - status_h(), w, 1.0),
-            suite::palette(t.kind).accent,
-        );
+        p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
         let (status_text, cols, rows, focus_label) = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => (
                 secondary.status.clone(),
@@ -3058,14 +3061,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             12.0,
             (w - 560.0).max(80.0),
         );
-        text.draw(
-            &mut p,
-            &status,
-            12.0,
-            h - 9.0,
-            12.0,
-            Color::rgb(0xc9, 0xd6, 0xe6),
-        );
+        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, pal.on_chrome);
         let focused_tab = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => secondary,
             _ => tab,
@@ -3117,7 +3113,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - rw - 18.0,
             h - 9.0,
             12.0,
-            Color::rgb(0x9d, 0xb0, 0xc6),
+            pal.on_chrome_muted,
         );
         app.hits.push_semantic(
             Rect::new(0.0, h - status_h(), w, status_h()),
@@ -3685,38 +3681,148 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
     ))
 }
 
+/// `O_NONBLOCK` for the config open, per OS: the value is
+/// NOT portable across unix. Linux/Android (asm-generic)
+/// use `0o4000`; Darwin and the BSDs use `0x0004` — on
+/// macOS `0o4000` is `O_EXLOCK`, so passing the Linux value
+/// there would take an exclusive lock instead of opening
+/// non-blocking and the FIFO-swap protection would not
+/// exist. Linux alpha/mips/parisc/sparc also override the
+/// generic value, so they (and any other unix whose value
+/// is not pinned here) get `None`: a plain open behind the
+/// metadata gate, never a guessed flag that could mean
+/// something else.
+fn o_nonblock_flag() -> Option<i32> {
+    if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "alpha",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "parisc",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )) {
+        Some(0o4000)
+    } else if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        Some(0x0004)
+    } else {
+        None
+    }
+}
+
 /// Bounded config-file read for keybindings/scheme: regular
 /// files only (a FIFO would block), 256 KiB cap, lossy
 /// UTF-8 (the parsers report bad lines; invalid bytes must
 /// not refuse the whole file).
 fn read_config_text(path: &std::path::Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
+    use std::io::Read;
+    // Metadata gate BEFORE open: opening a FIFO blocks
+    // until a writer appears, so a config path that is a
+    // FIFO (or device/socket/directory) must never be
+    // opened at all, or startup hangs. The post-open
+    // re-check plus the capped `take` below keep the
+    // regular-file/size bounds even if the path is swapped
+    // or the file grows between the gate and the read.
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 256 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    // Open non-blocking where the platform allows: the
+    // metadata gate alone has a TOCTOU hole — swap the path
+    // for a FIFO between gate and open and a blocking open
+    // hangs startup until a writer appears. O_NONBLOCK
+    // makes that open return at once, and the post-open
+    // is_file re-check then refuses it. (Reading a regular
+    // file is unaffected by the flag.)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = o_nonblock_flag() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(256 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 * 1024 {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Record a press reported to a tracking program. Only a
+/// press that was actually reported (`pane` is `Some`)
+/// claims an entry, and it replaces only its own button's
+/// entry: an unreported press (program not tracking,
+/// outside the pane) or another button's press must never
+/// clear a held button's claim, or that button's release
+/// would go unreported and the program would see it stuck.
+fn claim_mouse_report(
+    held: &mut Vec<(PaneId, MouseButtonKind)>,
+    pane: Option<PaneId>,
+    kind: MouseButtonKind,
+) {
+    if let Some(pane) = pane {
+        held.retain(|(_, held_kind)| *held_kind != kind);
+        held.push((pane, kind));
+    }
+}
+
+/// Take the claim for a released button, returning the pane
+/// its press was reported to. Clears only that button's
+/// entry; `None` (no matching reported press) clears
+/// nothing, so other held buttons still report releases.
+fn take_mouse_report(
+    held: &mut Vec<(PaneId, MouseButtonKind)>,
+    kind: MouseButtonKind,
+) -> Option<PaneId> {
+    let index = held.iter().position(|(_, held_kind)| *held_kind == kind)?;
+    Some(held.remove(index).0)
 }
 
 /// Config path resolution shared by keybindings + scheme:
 /// env var (`off` disables, a path wins), else the named
 /// file beside the session file when it exists.
 fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -> Option<PathBuf> {
-    match std::env::var(env_key).as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) => session_path
-            .as_ref()
-            .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
-            .filter(|p| p.exists()),
+    use crabby_terminal::proof2::{config_env, ConfigEnv};
+    match std::env::var_os(env_key) {
+        // A non-UTF-8 value is a path, not "off" and not unset.
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => match config_env(value.as_deref().and_then(|v| v.to_str())) {
+            ConfigEnv::Disabled => None,
+            ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+            ConfigEnv::Unset => session_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
+                .filter(|p| p.exists()),
+        },
     }
 }
 
-/// Report one pointer event to the pane under `pt` when its
-/// program asked for mouse tracking. Returns the pane it
-/// was reported to. Coordinates are 1-based cells (plus
-/// pane-relative pixels for the 1016 encoding); hostile
-/// coordinates clamp into the grid via `cell_at`.
+/// Report one pointer event when the target pane's program
+/// asked for mouse tracking. `target` pins the event to
+/// the pane that received the press (drag motion/release
+/// must not leak to the other pane when the pointer
+/// crosses the split); `None` routes by pointer position
+/// (press/hover/wheel). Returns the pane it was reported
+/// to. Coordinates are 1-based cells (plus pane-relative
+/// pixels for the 1016 encoding); hostile coordinates
+/// clamp into the grid via `cell_at`.
 fn report_mouse(
     app: &mut App,
     text: &Text,
@@ -3726,15 +3832,29 @@ fn report_mouse(
     kind: MouseEventKind,
     button: Option<MouseButtonKind>,
     modifiers: Modifiers,
+    target: Option<PaneId>,
 ) -> Option<PaneId> {
+    // Hostile geometry (NaN/inf pointer or window size from
+    // a broken platform event) reports nothing rather than
+    // a clamped click in a corner cell.
+    if !pt.x.is_finite() || !pt.y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
     let area = body_area(w, h);
-    if !area.contains(pt) {
+    if target.is_none() && !area.contains(pt) {
         return None;
     }
     let (primary_rect, secondary_rect) = pane_rects(app, w, h);
-    let (pane_id, rect, header) = match secondary_rect {
-        Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
-        _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+    let (pane_id, rect, header) = match target {
+        Some(PaneId::Secondary) => match secondary_rect {
+            Some(r) => (PaneId::Secondary, r, true),
+            None => return None,
+        },
+        Some(PaneId::Primary) => (PaneId::Primary, primary_rect, app.split.is_some()),
+        None => match secondary_rect {
+            Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
+            _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+        },
     };
     let event = {
         let tab = match pane_id {
@@ -3749,7 +3869,7 @@ fn report_mouse(
             button,
             kind,
             col: pos.col as u32 + 1,
-            row: (pos.line - tab.top_line()) as u32 + 1,
+            row: pos.line.saturating_sub(tab.top_line()) as u32 + 1,
             pixel: Some((
                 (pt.x - rect.x()).max(0.0) as u32 + 1,
                 (pt.y - rect.y()).max(0.0) as u32 + 1,
@@ -3983,7 +4103,7 @@ fn click(
         };
         if wants {
             app.selection = None;
-            app.mouse_report_pane = report_mouse(
+            let reported = report_mouse(
                 app,
                 text,
                 w,
@@ -3992,7 +4112,9 @@ fn click(
                 MouseEventKind::Press,
                 Some(MouseButtonKind::Left),
                 modifiers,
+                None,
             );
+            claim_mouse_report(&mut app.mouse_report_panes, reported, MouseButtonKind::Left);
             return true;
         }
     }
@@ -4140,18 +4262,7 @@ fn parse_args() -> (ProfileKind, PathBuf, Option<Locale>) {
 fn cli_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-            {
+            if c.is_control() || crabby_terminal::proof3::is_spoof_format(c) {
                 '\u{fffd}'
             } else {
                 c
@@ -4258,11 +4369,23 @@ fn main() {
     // names one explicitly (screenshot QA stays reproducible).
     let qa_run = std::env::var_os("CRABBY_TERMINAL_DEMO").is_some()
         || std::env::var_os("CRABBY_TERMINAL_RENDER").is_some();
-    let session_path = match std::env::var("CRABBY_TERMINAL_SESSION").as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) if qa_run => None,
-        Err(_) => default_session_path(),
+    // Same grammar as the other config-path vars
+    // (proof2::config_env): `off` in any case/spacing
+    // disables, empty/whitespace means unset, and a
+    // non-UTF-8 value is a path. The exact-match version
+    // treated `OFF`, ` off ` and `` as literal paths and
+    // silently fell back to the default for non-UTF-8.
+    let session_path = match std::env::var_os("CRABBY_TERMINAL_SESSION") {
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => {
+            use crabby_terminal::proof2::{config_env, ConfigEnv};
+            match config_env(value.as_deref().and_then(|v| v.to_str())) {
+                ConfigEnv::Disabled => None,
+                ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+                ConfigEnv::Unset if qa_run => None,
+                ConfigEnv::Unset => default_session_path(),
+            }
+        }
     };
     if let Some(path) = &session_path {
         // Library load: bounded read, non-regular files
@@ -4343,12 +4466,16 @@ fn main() {
         }
         if let Some(tab) = app.tabs.active_mut() {
             match tab.kind {
-                ProfileKind::Bash => tab.send_text(
+                ProfileKind::Bash => {
+                    tab.send_text(
                     "clear; printf '\\033[1;32mCrabby Terminal\\033[0m - standalone, own engine, real PTY\\n'; pwd; ls -1 | head -6\r",
-                ),
-                ProfileKind::PowerShell => tab.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    tab.send_text(
                     "Write-Host 'Crabby Terminal — standalone, own engine, real PTY' -ForegroundColor Green; Get-Location; Get-ChildItem | Select-Object -First 6 Name\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -4375,12 +4502,16 @@ fn main() {
         }
         if let Some((_, session)) = &mut app.split {
             match session.kind {
-                ProfileKind::Bash => session.send_text(
+                ProfileKind::Bash => {
+                    session.send_text(
                     "clear; printf '\\033[1;36mpane 2\\033[0m - split session, own PTY\\n'; echo focus: Alt+arrows, resize: drag divider\r",
-                ),
-                ProfileKind::PowerShell => session.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    session.send_text(
                     "Write-Host 'pane 2 - split session, own PTY' -ForegroundColor Cyan; Write-Host 'focus: Alt+arrows, resize: drag divider'\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -4972,7 +5103,13 @@ fn main() {
                 // any-event tracking (1003). encode_mouse
                 // gates by the negotiated level.
                 if !app.dragging_divider && !modifiers.shift {
-                    let button = app.mouse_report_pane.map(|_| MouseButtonKind::Left);
+                    // Drag motion goes to the pressed pane,
+                    // not the pane under the pointer; hover
+                    // motion (no press) routes by position.
+                    let (target, button) = match app.mouse_report_panes.last() {
+                        Some((pane, kind)) => (Some(*pane), Some(*kind)),
+                        None => (None, None),
+                    };
                     let hover = app.hover;
                     report_mouse(
                         &mut app,
@@ -4983,6 +5120,7 @@ fn main() {
                         MouseEventKind::Motion,
                         button,
                         modifiers,
+                        target,
                     );
                 }
                 if app.dragging_divider {
@@ -5017,25 +5155,28 @@ fn main() {
                 modifiers,
             }) => {
                 app.dragging_divider = false;
-                if app.mouse_report_pane.is_some() || button != MouseButton::Left {
-                    let kind = match button {
-                        MouseButton::Left => MouseButtonKind::Left,
-                        MouseButton::Middle => MouseButtonKind::Middle,
-                        MouseButton::Right => MouseButtonKind::Right,
-                        MouseButton::Other(_) => MouseButtonKind::Left,
-                    };
-                    report_mouse(
-                        &mut app,
-                        &text,
-                        w as f32,
-                        h as f32,
-                        Point::new(x as f32, y as f32),
-                        MouseEventKind::Release,
-                        Some(kind),
-                        modifiers,
-                    );
-                    if button == MouseButton::Left {
-                        app.mouse_report_pane = None;
+                // Release only for a press we actually
+                // reported, routed to the pressed pane; a
+                // Shift-bypassed press gets no release.
+                let released = match button {
+                    MouseButton::Left => Some(MouseButtonKind::Left),
+                    MouseButton::Middle => Some(MouseButtonKind::Middle),
+                    MouseButton::Right => Some(MouseButtonKind::Right),
+                    MouseButton::Other(_) => None,
+                };
+                if let Some(kind) = released {
+                    if let Some(pane) = take_mouse_report(&mut app.mouse_report_panes, kind) {
+                        report_mouse(
+                            &mut app,
+                            &text,
+                            w as f32,
+                            h as f32,
+                            Point::new(x as f32, y as f32),
+                            MouseEventKind::Release,
+                            Some(kind),
+                            modifiers,
+                            Some(pane),
+                        );
                     }
                 }
                 if let Some(sel) = &mut app.selection {
@@ -5090,16 +5231,20 @@ fn main() {
                         MouseButton::Right => MouseButtonKind::Right,
                         _ => MouseButtonKind::Left,
                     };
-                    report_mouse(
-                        &mut app,
-                        &text,
-                        w as f32,
-                        h as f32,
-                        Point::new(x as f32, y as f32),
-                        MouseEventKind::Press,
-                        Some(kind),
-                        modifiers,
-                    );
+                    if matches!(button, MouseButton::Middle | MouseButton::Right) {
+                        let reported = report_mouse(
+                            &mut app,
+                            &text,
+                            w as f32,
+                            h as f32,
+                            Point::new(x as f32, y as f32),
+                            MouseEventKind::Press,
+                            Some(kind),
+                            modifiers,
+                            None,
+                        );
+                        claim_mouse_report(&mut app.mouse_report_panes, reported, kind);
+                    }
                 }
                 dirty = true;
             }
@@ -5201,6 +5346,7 @@ fn main() {
                             MouseEventKind::Press,
                             Some(button),
                             modifiers,
+                            None,
                         )
                         .is_some()
                         {
@@ -5223,8 +5369,11 @@ fn main() {
                         };
                         if let Some(session) = session {
                             if session.wants_alternate_scroll() {
-                                session.send_wheel_keys(delta_y > 0.0, lines);
-                                handled = true;
+                                // Only handled when the keys
+                                // actually reached a live PTY;
+                                // a dead tab falls through to
+                                // scrollback scrolling below.
+                                handled = session.send_wheel_keys(delta_y > 0.0, lines);
                             }
                         }
                     }
@@ -5619,11 +5768,84 @@ mod tests {
             cursor_blink: true,
             notifications_enabled: true,
             window_focused: true,
-            mouse_report_pane: None,
+            mouse_report_panes: Vec::new(),
             preedit: None,
             announcement: None,
             pointer_shape_seen: None,
         }
+    }
+
+    #[test]
+    fn multi_button_press_does_not_clobber_held_button_release() {
+        // Left press reported, then right press reported:
+        // the left release must still route to its pane
+        // (previously the right press overwrote the single
+        // claim slot and the left button stuck down).
+        let mut held = Vec::new();
+        claim_mouse_report(&mut held, Some(PaneId::Primary), MouseButtonKind::Left);
+        claim_mouse_report(&mut held, Some(PaneId::Secondary), MouseButtonKind::Right);
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Left),
+            Some(PaneId::Primary),
+            "left release still reported after right press"
+        );
+        // Taking left cleared only left; right still held.
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Right),
+            Some(PaneId::Secondary)
+        );
+        assert!(held.is_empty());
+
+        // An unreported press (pane None: not tracking /
+        // outside) must not clear a held button's claim,
+        // and a release with no reported press clears
+        // nothing.
+        claim_mouse_report(&mut held, Some(PaneId::Primary), MouseButtonKind::Left);
+        claim_mouse_report(&mut held, None, MouseButtonKind::Middle);
+        assert_eq!(take_mouse_report(&mut held, MouseButtonKind::Middle), None);
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Left),
+            Some(PaneId::Primary)
+        );
+    }
+
+    #[test]
+    fn read_config_text_rejects_non_regular_without_opening() {
+        // A directory is a non-regular path on every
+        // platform: the metadata gate rejects it.
+        assert_eq!(read_config_text(&std::env::temp_dir()), None);
+        // Regular file still reads, oversize still capped.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-terminal-config-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keybindings.txt");
+        std::fs::write(&file, "ctrl+shift+t new-tab\n").unwrap();
+        assert_eq!(
+            read_config_text(&file).as_deref(),
+            Some("ctrl+shift+t new-tab\n")
+        );
+        std::fs::write(&file, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert_eq!(read_config_text(&file), None, "size cap kept");
+        // FIFO regression: opening one blocks until a writer
+        // appears, so read_config_text must reject it from
+        // metadata alone and return promptly (this test
+        // hanging is the failure mode). Created via the
+        // mkfifo utility to avoid a libc dependency; skip
+        // where it is unavailable.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("config.fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|status| status.success());
+            if made {
+                assert_eq!(read_config_text(&fifo), None, "FIFO rejected, not opened");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6130,7 +6352,8 @@ mod tests {
             pt,
             MouseEventKind::Press,
             Some(MouseButtonKind::Left),
-            Modifiers::NONE
+            Modifiers::NONE,
+            None
         )
         .is_none());
         if let Some(tab) = app.tabs.active_mut() {
@@ -6144,7 +6367,8 @@ mod tests {
             pt,
             MouseEventKind::Press,
             Some(MouseButtonKind::Left),
-            Modifiers::NONE
+            Modifiers::NONE,
+            None
         )
         .is_some());
         // Scheme remap paints palette colours only when loaded.
@@ -6165,10 +6389,179 @@ mod tests {
     }
 
     #[test]
+    fn mouse_drag_and_release_stay_with_pressed_pane() {
+        let mut app = test_app();
+        // Routing is only observable when a press can really
+        // be reported: a missing-profile tab has no PTY and
+        // send_mouse now honestly returns false (proof
+        // round 5). Give the primary pane a live shell.
+        let Some(resolved) = resolve_current(ProfileKind::Bash) else {
+            return;
+        };
+        let live = TabSession::spawn(ProfileKind::Bash, Some(resolved), &app.cwd, 100, 30);
+        let index = app.tabs.push(live);
+        app.tabs.activate(index);
+        app.toggle_split(SplitOrientation::SideBySide, 100, 30);
+        assert!(app.split.is_some());
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(b"\x1b[?1002h\x1b[?1006h");
+        }
+        if let Some((_, session)) = &mut app.split {
+            session.feed_output(b"\x1b[?1002h\x1b[?1006h");
+        }
+        let text = Text::load();
+        let (primary, secondary) = pane_rects(&app, 1280.0, 800.0);
+        let secondary = secondary.unwrap();
+        let in_primary = Point::new(primary.x() + 40.0, primary.y() + 80.0);
+        let in_secondary = Point::new(secondary.x() + 40.0, secondary.y() + 80.0);
+        // Press routes by position.
+        assert_eq!(
+            report_mouse(
+                &mut app,
+                &text,
+                1280.0,
+                800.0,
+                in_primary,
+                MouseEventKind::Press,
+                Some(MouseButtonKind::Left),
+                Modifiers::NONE,
+                None
+            ),
+            Some(PaneId::Primary)
+        );
+        // Drag/release with the pointer across the split
+        // still go to the pressed (primary) pane.
+        for kind in [MouseEventKind::Motion, MouseEventKind::Release] {
+            assert_eq!(
+                report_mouse(
+                    &mut app,
+                    &text,
+                    1280.0,
+                    800.0,
+                    in_secondary,
+                    kind,
+                    Some(MouseButtonKind::Left),
+                    Modifiers::NONE,
+                    Some(PaneId::Primary)
+                ),
+                Some(PaneId::Primary),
+                "{kind:?} leaked to the other pane"
+            );
+        }
+        // A pinned secondary target with no split is inert.
+        app.close_split();
+        assert_eq!(
+            report_mouse(
+                &mut app,
+                &text,
+                1280.0,
+                800.0,
+                in_secondary,
+                MouseEventKind::Release,
+                Some(MouseButtonKind::Left),
+                Modifiers::NONE,
+                Some(PaneId::Secondary)
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn unknown_render_state_is_inert() {
         let mut app = test_app();
         assert!(!app.apply_render_state("scrollback"));
         assert!(!app.find_open);
         assert!(app.notice.is_none());
+    }
+    #[test]
+    fn o_nonblock_flag_matches_target_os() {
+        // Pin the per-OS value: a regression to one unix-wide
+        // constant (the Linux 0o4000 on macOS, where it is
+        // O_EXLOCK) must fail here on the affected target.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "alpha",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "parisc",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0o4000));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0x0004));
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        assert_eq!(o_nonblock_flag(), None);
+    }
+
+    #[test]
+    fn read_config_text_refuses_non_regular_and_oversized() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-terminal-proof2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Directory, missing file, oversized file: refused.
+        assert_eq!(read_config_text(&dir), None);
+        assert_eq!(read_config_text(&dir.join("missing.conf")), None);
+        let big = dir.join("big.conf");
+        std::fs::write(&big, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert_eq!(read_config_text(&big), None);
+        // A regular file at the cap reads back.
+        let ok = dir.join("ok.conf");
+        std::fs::write(&ok, "find = Ctrl+Shift+F\n").unwrap();
+        assert_eq!(
+            read_config_text(&ok).as_deref(),
+            Some("find = Ctrl+Shift+F\n")
+        );
+        #[cfg(unix)]
+        {
+            // FIFO and symlink-to-FIFO: refused without
+            // blocking (this test completing is the proof).
+            let fifo = dir.join("fifo.conf");
+            let _ = std::fs::remove_file(&fifo);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                assert_eq!(read_config_text(&fifo), None);
+                let link = dir.join("link.conf");
+                let _ = std::fs::remove_file(&link);
+                if std::os::unix::fs::symlink(&fifo, &link).is_ok() {
+                    assert_eq!(read_config_text(&link), None);
+                }
+            }
+            // Symlink to a regular file is fine.
+            let link = dir.join("ok-link.conf");
+            let _ = std::fs::remove_file(&link);
+            if std::os::unix::fs::symlink(&ok, &link).is_ok() {
+                assert!(read_config_text(&link).is_some());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
