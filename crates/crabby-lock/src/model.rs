@@ -491,6 +491,18 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "mfa",
         "totp",
         "passkey",
+        // Plural forms are the same claim ("your codes",
+        // "PINs", "secrets" leaked past singular terms).
+        "codes",
+        "pins",
+        "secrets",
+        "passwords",
+        "passcodes",
+        "passphrases",
+        "tokens",
+        "passkeys",
+        "otps",
+        "logins",
     ];
     if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
         return true;
@@ -3065,5 +3077,17 @@ mod proof7_tests {
             ""
         ));
         assert!(notification_is_sensitive("Chat", "Hi", "(123) 456", ""));
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_sensitive_plural_keyword_forms() {
+        assert!(notification_is_sensitive("Chat", "Your codes", "1234", ""));
+        assert!(notification_is_sensitive("Chat", "PINs: 1234", "", ""));
+        assert!(notification_is_sensitive("Chat", "secrets", "hunter2", ""));
     }
 }

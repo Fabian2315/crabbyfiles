@@ -1476,6 +1476,7 @@ pub fn wasm6_execute_body(body: &[u8], fuel: u64) -> Result<Wasm6Run, Wasm6Trap>
     let mut locals: Vec<Wasm6Val> = Vec::new();
     let mut memory = vec![0u8; 64 * 1024];
     let mut at = 0usize;
+    let mut ended = false;
     let mut fuel = fuel;
     let mut ops = 0u64;
     let pop_i32 = |stack: &mut Vec<Wasm6Val>| -> Result<i32, Wasm6Trap> {
@@ -1511,7 +1512,15 @@ pub fn wasm6_execute_body(body: &[u8], fuel: u64) -> Result<Wasm6Run, Wasm6Trap>
         let op = body[at];
         at += 1;
         match op {
-            0x0b | 0x0f => break,
+            0x0b | 0x0f => {
+                // `end`/`return` must be the last byte: trailing
+                // bytes after it are not part of the function.
+                if at != body.len() {
+                    return Err(Wasm6Trap::Malformed("trailing bytes after end".into()));
+                }
+                ended = true;
+                break;
+            }
             0x41 => {
                 let v = wasm6_leb_i32(body, &mut at)?;
                 stack.push(Wasm6Val::I32(v));
@@ -1534,6 +1543,11 @@ pub fn wasm6_execute_body(body: &[u8], fuel: u64) -> Result<Wasm6Run, Wasm6Trap>
             }
             0x21 => {
                 let idx = wasm6_leb_u32(body, &mut at)? as usize;
+                // A hostile local index must not resize the
+                // locals vector to an unbounded allocation.
+                if idx >= 64 {
+                    return Err(Wasm6Trap::Malformed("local index over cap".into()));
+                }
                 let v = stack.pop().ok_or(Wasm6Trap::StackUnderflow)?;
                 if idx >= locals.len() {
                     locals.resize(idx + 1, Wasm6Val::I32(0));
@@ -1681,6 +1695,9 @@ pub fn wasm6_execute_body(body: &[u8], fuel: u64) -> Result<Wasm6Run, Wasm6Trap>
                 return Err(Wasm6Trap::UnsupportedOpcode(format!("{other:#04x}")));
             }
         }
+    }
+    if !ended {
+        return Err(Wasm6Trap::Malformed("missing end opcode".into()));
     }
     Ok(Wasm6Run {
         results: stack,
@@ -3292,5 +3309,28 @@ mod tests {
             assert!(agent_assess9(op).is_none(), "{op}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_wasm6_local_set_huge_and_missing_end_refused() {
+        // i32.const 1; local.set 1000000; end
+        let body = [0x41, 0x01, 0x21, 0xc0, 0x84, 0x3d, 0x0b];
+        assert!(
+            wasm6_execute_body(&body, 1000).is_err(),
+            "huge local index allocated"
+        );
+        assert!(
+            wasm6_execute_body(&[0x41, 0x01], 1000).is_err(),
+            "missing end accepted"
+        );
+        assert!(
+            wasm6_execute_body(&[0x41, 0x01, 0x0b, 0x41, 0x02], 1000).is_err(),
+            "trailing bytes accepted"
+        );
     }
 }

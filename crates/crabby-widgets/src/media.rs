@@ -2382,3 +2382,40 @@ mod proof6_tests {
         assert_eq!(s.title, "Real");
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn proof12_mpris_duplicate_cancontrol_and_metadata_crowding() {
+        let mut entries: Vec<(Value, Value)> = (0..64)
+            .map(|i| {
+                (
+                    Value::String(format!("junk{i}")),
+                    Value::variant(Value::String("x".into())).unwrap(),
+                )
+            })
+            .collect();
+        entries.push((
+            Value::String("xesam:title".into()),
+            Value::variant(Value::String("Song".into())).unwrap(),
+        ));
+        let metadata = Value::dict("s", "v", entries);
+        let props = vec![
+            (
+                "PlaybackStatus".to_string(),
+                Value::String("Playing".into()),
+            ),
+            ("Metadata".to_string(), metadata),
+            ("CanControl".to_string(), Value::Bool(true)),
+            ("CanControl".to_string(), Value::Bool(false)),
+            ("CanPlay".to_string(), Value::Bool(true)),
+        ];
+        let s = session_from_mpris_properties("org.mpris.MediaPlayer2.player", &props)
+            .expect("title crowded out by junk metadata");
+        assert!(!s.can_control, "duplicate CanControl=true hid later false");
+        assert!(!s.can_play);
+    }
+}

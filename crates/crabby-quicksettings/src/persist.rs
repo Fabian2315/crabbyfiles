@@ -341,6 +341,12 @@ pub fn deserialize_with_tray_pins(
                         ));
                     }
                 }
+                if parts.len() != 2 {
+                    repairs.push(format!(
+                        "line {}: extra fields after store header ignored",
+                        lineno + 1
+                    ));
+                }
                 saw_header = true;
             }
             _ if !saw_header => {
@@ -375,20 +381,14 @@ pub fn deserialize_with_tray_pins(
                         .then(|| parts.get(2).and_then(|v| canon_i64(v)))
                         .flatten(),
                 ) {
-                    (Some(s), Some(v)) => {
+                    // Proof12: out-of-range slider refuses
+                    // whole instead of clamping/wrapping
+                    // (v as u8) into a value never declared.
+                    (Some(s), Some(v)) if v >= s.floor() as i64 && v <= 100 => {
                         if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
                             continue;
                         }
-                        let clamped = s.clamp(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-                        if clamped as i64 != v {
-                            repairs.push(format!(
-                                "{} {}% clamped to {}% (allowed range)",
-                                s.label(),
-                                v,
-                                clamped
-                            ));
-                        }
-                        state.set_persisted_slider(s, clamped);
+                        state.set_persisted_slider(s, v as u8);
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed slider record ignored",
@@ -532,9 +532,9 @@ pub fn deserialize_with_tray_pins(
     Ok((state, repairs, tray_pins))
 }
 
-/// Parse raw store bytes, recovering from non-UTF-8 corruption
-/// (torn writes, disk errors) by lossy decoding: intact ASCII
-/// records survive, damaged lines become repair notes.
+/// Parse raw store bytes. Non-UTF-8 bytes refuse whole
+/// (proof12): lossy decoding applied records from a file
+/// that was never a store this writer produced.
 pub fn deserialize_bytes(bytes: &[u8]) -> Result<(QuickState, Vec<String>), String> {
     let (state, repairs, _pins) = deserialize_bytes_with_tray_pins(bytes)?;
     Ok((state, repairs))
@@ -549,17 +549,12 @@ pub fn deserialize_bytes_with_tray_pins(
             bytes.len()
         ));
     }
+    // Invalid UTF-8 refuses whole: lossy repair applied
+    // intact-looking records from a file that was never a
+    // store this writer produced.
     match std::str::from_utf8(bytes) {
         Ok(text) => deserialize_with_tray_pins(text),
-        Err(_) => {
-            let text = String::from_utf8_lossy(bytes);
-            let (state, mut repairs, pins) = deserialize_with_tray_pins(&text)?;
-            repairs.insert(
-                0,
-                "store contained invalid UTF-8; damaged bytes were replaced".into(),
-            );
-            Ok((state, repairs, pins))
-        }
+        Err(_) => Err("quick-settings store is not valid UTF-8; refusing".into()),
     }
 }
 
@@ -887,8 +882,9 @@ future-record xyz
             !state.wifi && !state.bluetooth,
             "airplane invariant repaired"
         );
-        assert_eq!(state.brightness, Slider::Brightness.floor());
-        assert_eq!(state.volume, 100);
+        // Proof12: out-of-range sliders refuse, defaults stand.
+        assert_eq!(state.brightness, QuickState::default().brightness);
+        assert_eq!(state.volume, QuickState::default().volume);
         assert!(repairs.len() >= 3, "{repairs:?}");
         // Turning airplane off restores the radios the file claimed.
         let mut state = state;
@@ -938,11 +934,12 @@ future-thing xyz
             !state.wifi,
             "first duplicate wins; appended record cannot override"
         );
-        assert_eq!(state.volume, 100, "huge slider clamps, not wraps");
-        assert!(
-            !state.dnd,
-            "record with trailing junk does not apply (proof156)"
+        assert_eq!(
+            state.volume,
+            QuickState::default().volume,
+            "proof12: huge slider refuses, not clamps"
         );
+        assert!(!state.dnd, "proof12: trailing-junk record does not apply");
         assert_eq!(state.night_schedule, None);
         // duplicate + gps + loud + clamp + turbo + muted + 2 schedule + trailing
         assert!(repairs.len() >= 8, "{repairs:?}");
@@ -978,9 +975,8 @@ future-thing xyz
     fn non_utf8_and_oversized_stores() {
         let mut bytes = b"crabby-quicksettings 1\ntoggle dnd on\n".to_vec();
         bytes.extend_from_slice(b"toggle wifi \xff\xfe\n");
-        let (state, repairs) = deserialize_bytes(&bytes).unwrap();
-        assert!(state.dnd, "intact records survive corruption");
-        assert!(repairs.iter().any(|r| r.contains("UTF-8")), "{repairs:?}");
+        // Proof12: invalid UTF-8 refuses whole.
+        assert!(deserialize_bytes(&bytes).is_err());
         let huge = vec![b'x'; MAX_STORE_BYTES + 1];
         assert!(deserialize_bytes(&huge).is_err());
         let long_line = format!(
@@ -1233,6 +1229,36 @@ mod proof7_tests {
             "store loaded through symlinked parent"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_store_exact_records_no_alias_clamp_trailing() {
+        // Header with trailing junk refuses whole (main
+        // proof156, stricter than proof12 load-with-notes).
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\ntoggle dnd on\n").is_err(),
+            "header trailing junk loaded"
+        );
+        let (state, _) = deserialize("crabby-quicksettings 1\ntoggle bluetooth true extra\nslider volume +250 junk\nmuted 1\n").unwrap();
+        assert!(
+            !state.get(crate::model::Toggle::Bluetooth),
+            "alias/trailing toggle applied"
+        );
+        assert_ne!(
+            state.slider(crate::model::Slider::Volume),
+            100,
+            "slider clamped+applied"
+        );
+        assert!(!state.muted, "muted alias applied");
+        assert!(
+            deserialize_bytes(b"crabby-quicksettings 1\ntoggle wifi on\xff\n").is_err(),
+            "invalid UTF-8 lossy-repaired"
+        );
     }
 }
 

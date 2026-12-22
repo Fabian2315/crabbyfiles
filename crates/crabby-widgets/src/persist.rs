@@ -206,6 +206,10 @@ pub fn serialize_board(board: &Board) -> String {
 enum Json {
     Null,
     Bool(bool),
+    /// Integer-spelled numbers only (`1`, not `1.0`/`1e0`):
+    /// version/id fields must not accept float spellings
+    /// other JSON readers type differently (proof12).
+    Int(i64),
     /// Value plus whether the token was a canonical integer
     /// (no fraction/exponent/-0), as integer fields require.
     Num(f64, bool),
@@ -238,6 +242,9 @@ impl Json {
             // Only exactly-representable integers: a hostile
             // 9007199254740993 must not silently round to a
             // different id than the file claims.
+            Json::Int(n) if *n >= 0 && *n as u64 <= crate::model::MAX_WIDGET_ID + 1 => {
+                Some(*n as u64)
+            }
             Json::Num(n, true)
                 if *n >= 0.0
                     && n.fract() == 0.0
@@ -405,6 +412,11 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| self.error("short unicode escape"))?;
+        // from_str_radix accepts a leading '+': `\u+041` is
+        // not a JSON escape. Hex digits only.
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.error("bad unicode escape"));
+        }
         let text = std::str::from_utf8(slice).map_err(|_| self.error("bad unicode escape"))?;
         let value = u32::from_str_radix(text, 16).map_err(|_| self.error("bad unicode escape"))?;
         self.pos += 4;
@@ -455,6 +467,11 @@ impl<'a> Parser<'a> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("bad number"))?;
+        if !text.contains(['.', 'e', 'E']) && text != "-0" {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Json::Int(value));
+            }
+        }
         let value: f64 = text.parse().map_err(|_| self.error("bad number"))?;
         if !value.is_finite() {
             return Err(self.error("number out of range"));
@@ -666,8 +683,13 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
             .ok_or_else(|| format!("widget {i}: missing kind"))?;
         let kind = WidgetKind::from_id(kind_id)
             .ok_or_else(|| format!("widget {i}: unknown kind {kind_id:?}"))?;
-        let size = match w.get("size").and_then(Json::as_str) {
-            Some(s) => {
+        // Present-but-wrong-typed size refuses; only a
+        // missing size defaults.
+        let size = match w.get("size") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("widget {i}: size is not a string"))?;
                 WidgetSize::from_id(s).ok_or_else(|| format!("widget {i}: unknown size {s:?}"))?
             }
             None => kind.default_size(),
@@ -1442,5 +1464,22 @@ mod proof5_tests {
             deserialize_board(&text).is_err(),
             "600 unknown keys in one object must be refused by a cap"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_board_json_noncanonical_numbers_and_size_refused() {
+        for text in [
+            r#"{"format":"crabby-widgets-board","version":1.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1e0,"kind":"clock"}]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1,"kind":"clock","size":123}]}"#,
+            "{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{\"id\":1,\"kind\":\"notes\",\"config\":{\"note\":\"\\u+041\"}}]}",
+        ] {
+            assert!(deserialize_board(text).is_err(), "accepted: {text}");
+        }
     }
 }

@@ -992,7 +992,27 @@ pub fn ipp_encode_request(op: u16, request_id: i32, printer_uri: &str) -> Result
             "ipp refused: operation {op:#06x} is not a read-only allowlisted operation"
         ));
     }
-    if printer_uri.len() > 512 || !printer_uri.starts_with("ipp://localhost") {
+    // Exact host, not a prefix: ipp://localhost.evil.example
+    // and ipp://localhost@evil.example are not loopback.
+    let host_ok = printer_uri
+        .strip_prefix("ipp://localhost")
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('/')
+                || rest.strip_prefix(':').is_some_and(|p| {
+                    let port = p.split('/').next().unwrap_or("");
+                    !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                        && (p.len() == port.len() || p[port.len()..].starts_with('/'))
+                })
+        });
+    if printer_uri.len() > 512
+        || request_id <= 0
+        || printer_uri
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || !host_ok
+    {
         return Err("ipp refused: printer-uri must be an ipp://localhost URI".into());
     }
     let mut out = Vec::new();
@@ -2443,5 +2463,34 @@ mod proof10_tests {
             gate_call(&mut st, &big, "panel", &declared, &granted, &[], 2, 1).0,
             "denied"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_ipp_uri_localhost_spoof_refused() {
+        for uri in [
+            "ipp://localhost.evil.example/ipp",
+            "ipp://localhost@evil.example/ipp",
+            "ipp://localhost:631@evil.example/ipp",
+        ] {
+            assert!(
+                ipp_encode_request(IPP_GET_PRINTER_ATTRIBUTES, 1, uri).is_err(),
+                "{uri} accepted"
+            );
+        }
+        assert!(
+            ipp_encode_request(IPP_GET_PRINTER_ATTRIBUTES, 0, "ipp://localhost/ipp").is_err(),
+            "request_id 0 accepted"
+        );
+        assert!(ipp_encode_request(
+            IPP_GET_PRINTER_ATTRIBUTES,
+            1,
+            "ipp://localhost:631/ipp/print"
+        )
+        .is_ok());
     }
 }

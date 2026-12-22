@@ -2241,3 +2241,35 @@ mod proof9_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_readback_trailing_duplicate_and_wrong_radio_refused() {
+        use crate::model::{Change, Slider, Toggle};
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "wpctl",
+                "Volume: 5e-1 garbage\nVolume: 0.01"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "Volume: junk / +050% / not-dB\nVolume: other / 50%"
+            ),
+            None
+        );
+        let bt_only = "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", bt_only),
+            None,
+            "bluetooth block verified wifi-off"
+        );
+    }
+}

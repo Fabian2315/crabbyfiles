@@ -51,10 +51,13 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> Option<String> {
-    // Strict inverse of esc(): only %25/%09/%0A/%0D decode. A
-    // foreign escape (%41, %C3%A9, lowercase, truncated) drops
-    // the record instead of laundering into a title/app/name
-    // identity the writer never recorded.
+    // Strict canonical form: the serializer only emits
+    // %25/%09/%0A/%0D (uppercase) and leaves other Unicode
+    // raw. Anything else — invalid UTF-8 percent bytes,
+    // lowercase or non-canonical escapes, a bare `%` — is
+    // not a name this writer produced; the line refuses
+    // instead of lossy-repairing into an aliased label that
+    // can restore "clean".
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -74,11 +77,24 @@ fn unesc(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    let decoded = String::from_utf8(out).ok()?;
+    (esc(&decoded) == s).then_some(decoded)
 }
 
-/// Canonical decimal as `serialize_wm` writes it: no `+`, no
-/// leading zeros, no `-0`.
+/// Canonical restored id: decimal, no sign/leading zero,
+/// never 0 (the missing-monitor sentinel) and never near
+/// u64::MAX, where the allocator would saturate and hand
+/// the same live id out again.
+fn parse_id(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0 && *id < u64::MAX - 1_000_000)
+}
+
 fn canon_i64(s: &str) -> Option<i64> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     if digits.is_empty()
@@ -89,10 +105,6 @@ fn canon_i64(s: &str) -> Option<i64> {
         return None;
     }
     s.parse().ok()
-}
-
-fn canon_u64(s: &str) -> Option<u64> {
-    canon_i64(s).and_then(|v| u64::try_from(v).ok())
 }
 
 fn canon_i32(s: &str) -> Option<i32> {
@@ -345,10 +357,12 @@ impl RestoreReport {
 pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut report = RestoreReport::default();
     // Exact writer framing (proof170): LF lines, final LF, no
-    // blank lines. CRLF/blank/truncated framing is a second
-    // spelling; refuse whole instead of lines() repairing it
-    // into a clean restore.
-    if !text.is_empty() && (text.contains('\r') || !text.ends_with('\n') || text.contains("\n\n")) {
+    // blank lines; plus proof12 size cap. Refuse whole
+    // instead of lines() repairing into a clean restore.
+    if text.len() as u64 > MAX_SESSION_BYTES
+        || (!text.is_empty()
+            && (text.contains('\r') || !text.ends_with('\n') || text.contains("\n\n")))
+    {
         report.dropped_lines = text.lines().count();
         return (Wm::new(), report);
     }
@@ -376,8 +390,12 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // not override policy/layout/focus/order, and is counted.
     let mut seen_singleton: Vec<&str> = Vec::new();
 
-    for line in lines {
+    for line in lines.take(8192) {
         if line.is_empty() {
+            continue;
+        }
+        if line.len() > 8192 {
+            report.dropped_lines += 1;
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
@@ -438,8 +456,8 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             }
             Some("workspace") if parts.len() == 4 => {
                 let (Some(id), Some(layout), Some(raw_name)) = (
-                    canon_u64(parts[1]),
-                    LayoutKind::from_label(parts[3]),
+                    parse_id(parts[1]),
+                    LayoutKind::from_label(parts[3]).filter(|l| l.label() == parts[3]),
                     unesc(parts[2]),
                 ) else {
                     report.dropped_lines += 1;
@@ -469,13 +487,13 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             }
             Some("monitor") if parts.len() == 14 => {
                 let parsed = (
-                    canon_u64(parts[1]),
+                    parse_id(parts[1]),
                     unesc(parts[2]),
                     parse_geo(&parts[3..7]),
                     parse_geo(&parts[7..11]),
                     canon_u32(parts[11]),
                     parse_bool(parts[12]),
-                    canon_u64(parts[13]),
+                    parse_id(parts[13]),
                 );
                 let (
                     Some(id),
@@ -527,11 +545,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             }
             Some("window") if parts.len() == 22 => {
                 let parsed = (
-                    canon_u64(parts[1]),
+                    parse_id(parts[1]),
                     unesc(parts[2]),
                     unesc(parts[3]),
-                    canon_u64(parts[4]),
-                    canon_u64(parts[5]),
+                    parse_id(parts[4]),
+                    parse_id(parts[5]),
                     parse_state(parts[6]),
                     parse_state(parts[7]),
                     parse_placement(parts[8]),
@@ -621,7 +639,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                 } else {
                     seen_singleton.push("focused");
-                    focused = canon_u64(parts[1]);
+                    focused = parse_id(parts[1]);
                     if focused.is_none() {
                         report.dropped_lines += 1;
                     }
@@ -812,14 +830,15 @@ fn parse_ids(s: &str) -> Option<Vec<u64>> {
     if s.is_empty() {
         return Some(Vec::new());
     }
-    // Bounded and strict: a bad/empty/non-canonical token drops
-    // the whole record (counted by the caller) instead of being
-    // silently skipped into a reordered MRU/z list.
+    // Bounded and strict (main): a bad/empty/non-canonical
+    // token drops the whole record instead of being silently
+    // skipped into a reordered MRU/z list; proof12 parse_id
+    // also refuses 0 / near-u64::MAX allocator-poison ids.
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() > MAX_RESTORED_WINDOWS * 2 {
         return None;
     }
-    parts.iter().map(|p| canon_u64(p)).collect()
+    parts.iter().map(|p| parse_id(p)).collect()
 }
 
 /// Cap on a session file (1024 windows with capped titles is
@@ -1216,11 +1235,11 @@ mod proof3_tests {
     use super::*;
     #[test]
     fn unesc_percent_before_multibyte_never_panics() {
-        // Union with proof41 strict escapes: foreign escapes
-        // drop the record (None), never panic or launder.
+        // Proof12: non-canonical escapes refuse, never repair.
         assert_eq!(unesc("%a\u{e9}"), None);
         assert_eq!(unesc("caf%C3%A9"), None);
-        assert_eq!(unesc("%25%09").as_deref(), Some("%\t"));
+        assert_eq!(unesc("caf\u{e9}"), Some("caf\u{e9}".into()));
+        assert_eq!(unesc("%25%09"), Some("%\t".into()));
     }
 }
 
@@ -1383,5 +1402,23 @@ mod proof9_tests {
         assert!(save_wm(&wm, &config.join("sub").join("session.txt")).is_err());
         assert!(!victim.join("session.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_restore_noncanonical_escapes_and_ids_refused() {
+        let text = format!("{WM_SESSION_HEADER}\nworkspace\t1\t%FF%FE\tmaster-stack\nworkspace\t0\tZero\tmaster-stack\nworkspace\t+010\tPlus\tmaster-stack\nworkspace\t18446744073709551615\tMax\tmaster-stack\nworkspace\t2\tcaf%C3%A9\tmaster-stack\n");
+        let (wm, report) = deserialize_wm(&text);
+        // Only the guaranteed fallback workspace remains.
+        assert_eq!(wm.workspaces.len(), 1, "hostile workspaces restored");
+        assert_eq!(
+            (wm.workspaces[0].id, wm.workspaces[0].name.as_str()),
+            (1, "1")
+        );
+        assert!(!report.is_clean());
     }
 }

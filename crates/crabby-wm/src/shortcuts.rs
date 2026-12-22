@@ -605,3 +605,18 @@ mod proof11_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_chord_multibyte_key_refused_not_panic() {
+        assert!(Chord::parse("Ctrl+\u{e9}").is_err());
+        assert!(Chord::parse("Ctrl+\u{1f600}").is_err());
+        assert!(
+            Chord::parse("Ctrl+F01").is_err(),
+            "non-canonical F01 accepted"
+        );
+    }
+}

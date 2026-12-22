@@ -621,7 +621,13 @@ impl PointerRelative {
 /// the region (inclusive bounds).
 pub fn pointer_lock_clamp(x: i32, y: i32, region: (i32, i32, i32, i32)) -> (i32, i32) {
     let (rx, ry, rw, rh) = region;
-    (x.clamp(rx, rx + rw.max(0)), y.clamp(ry, ry + rh.max(0)))
+    // i64 math: rx+rw overflows at the i32 edge, and clamp
+    // panics when the wrapped bound drops below rx.
+    let clamp_axis = |v: i32, lo: i32, len: i32| {
+        let hi = (i64::from(lo) + i64::from(len.max(0))).min(i64::from(i32::MAX)) as i32;
+        v.clamp(lo, hi)
+    };
+    (clamp_axis(x, rx, rw), clamp_axis(y, ry, rh))
 }
 
 pub const LAYER_ANCHOR_TOP: u32 = 1;
@@ -646,17 +652,23 @@ pub fn layer_anchor_geometry(
     let (ow, oh) = output;
     let (mt, mr, mb, ml) = margins;
     let (rw, rh) = requested;
+    if ow <= 0 || oh <= 0 || [mt, mr, mb, ml].iter().any(|m| *m < 0) || rw < 0 || rh < 0 {
+        return Err("layer geometry refused: negative output/margin/request".into());
+    }
+    if rw > ow || rh > oh {
+        return Err("layer geometry refused: requested size exceeds output".into());
+    }
     let w = if rw > 0 {
         rw
     } else if anchor & LAYER_ANCHOR_LEFT != 0 && anchor & LAYER_ANCHOR_RIGHT != 0 {
-        ow - ml - mr
+        (i64::from(ow) - i64::from(ml) - i64::from(mr)).clamp(-1, i64::from(i32::MAX)) as i32
     } else {
         return Err("layer geometry refused: zero width without left+right anchors".into());
     };
     let h = if rh > 0 {
         rh
     } else if anchor & LAYER_ANCHOR_TOP != 0 && anchor & LAYER_ANCHOR_BOTTOM != 0 {
-        oh - mt - mb
+        (i64::from(oh) - i64::from(mt) - i64::from(mb)).clamp(-1, i64::from(i32::MAX)) as i32
     } else {
         return Err("layer geometry refused: zero height without top+bottom anchors".into());
     };
@@ -666,17 +678,26 @@ pub fn layer_anchor_geometry(
     let x = if anchor & LAYER_ANCHOR_LEFT != 0 && anchor & LAYER_ANCHOR_RIGHT == 0 {
         ml
     } else if anchor & LAYER_ANCHOR_RIGHT != 0 && anchor & LAYER_ANCHOR_LEFT == 0 {
-        ow - mr - w
+        (i64::from(ow) - i64::from(mr) - i64::from(w))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     } else {
         (ow - w) / 2
     };
     let y = if anchor & LAYER_ANCHOR_TOP != 0 && anchor & LAYER_ANCHOR_BOTTOM == 0 {
         mt
     } else if anchor & LAYER_ANCHOR_BOTTOM != 0 && anchor & LAYER_ANCHOR_TOP == 0 {
-        oh - mb - h
+        (i64::from(oh) - i64::from(mb) - i64::from(h))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     } else {
         (oh - h) / 2
     };
+    if x < 0
+        || y < 0
+        || i64::from(x) + i64::from(w) > i64::from(ow)
+        || i64::from(y) + i64::from(h) > i64::from(oh)
+    {
+        return Err("layer geometry refused: surface outside output".into());
+    }
     Ok((x, y, w, h))
 }
 
@@ -1171,7 +1192,21 @@ pub fn ipp_encode_readonly(op: u16, uri: &str) -> Result<Vec<u8>, String> {
             "ipp refused: op {op:#06x} is not the read-only Get-Printer-Attributes op"
         ));
     }
-    if !uri.starts_with("ipp://127.0.0.1") && !uri.starts_with("http://127.0.0.1") {
+    let host_ok = ["ipp://127.0.0.1", "http://127.0.0.1"]
+        .iter()
+        .any(|prefix| {
+            uri.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('/')
+                    || rest.strip_prefix(':').is_some_and(|p| {
+                        let port = p.split('/').next().unwrap_or("");
+                        !port.is_empty()
+                            && port.bytes().all(|b| b.is_ascii_digit())
+                            && (p.len() == port.len() || p[port.len()..].starts_with('/'))
+                    })
+            })
+        });
+    if uri.len() > 512 || uri.chars().any(|c| c.is_control() || c.is_whitespace()) || !host_ok {
         return Err("ipp refused: non-loopback printer URI".into());
     }
     let mut bytes = vec![0x01, 0x01];
@@ -2127,5 +2162,34 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_geometry_extremes_and_ipp_uri_spoof_refused() {
+        assert_eq!(pointer_lock_clamp(0, 0, (i32::MAX, 0, 1, 0)), (i32::MAX, 0));
+        assert!(
+            layer_anchor_geometry((100, 100), 0x0f, (0, i32::MAX, 0, i32::MAX), (0, 0)).is_err()
+        );
+        assert!(
+            layer_anchor_geometry((-100, 100), 0x05, (0, 0, 0, 0), (10, 10)).is_err(),
+            "negative output accepted"
+        );
+        assert!(
+            layer_anchor_geometry((100, 100), 0x05, (0, 0, 0, 0), (200, 10)).is_err(),
+            "oversize accepted"
+        );
+        assert!(
+            ipp_encode_readonly(IPP_OP_GET_PRINTER_ATTRS, "ipp://127.0.0.1.evil.example/ipp")
+                .is_err()
+        );
+        assert!(
+            ipp_encode_readonly(IPP_OP_GET_PRINTER_ATTRS, "ipp://127.0.0.1@evil.example/ipp")
+                .is_err()
+        );
     }
 }

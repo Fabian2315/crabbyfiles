@@ -323,8 +323,26 @@ fn is_executable_file(path: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && program_trusted(path, m.permissions().mode(), m.uid()))
+        // A symlink named `session` pointing at `env`/the
+        // loader is still env/loader injection: judge the
+        // canonical target's name and trust, and the named
+        // path's scope, both.
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_loader_or_env_program)
+        {
+            return false;
+        }
+        std::fs::metadata(&canonical)
+            .map(|m| {
+                m.is_file()
+                    && program_trusted(path, m.permissions().mode(), m.uid())
+                    && program_trusted(&canonical, m.permissions().mode(), m.uid())
+            })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -1314,6 +1332,42 @@ mod proof10_tests {
         let mut text = "junk\n".repeat(500);
         text.push_str("layout: fr\n");
         assert_eq!(parse_xkb_query(&text).as_deref(), Some("fr"));
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn proof12_session_program_symlink_to_env_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof12-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join("real-env");
+        std::fs::write(&env, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Symlink named like a session, pointing at a file named env in a subdir.
+        let sub = dir.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("env");
+        std::fs::copy(&env, &target).unwrap();
+        let link = dir.join("session");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let argv = vec![
+            link.to_string_lossy().into_owned(),
+            "LD_PRELOAD=/tmp/evil.so".into(),
+            "/usr/bin/crabby-shell".into(),
+        ];
+        assert!(
+            resolve_program_in(&argv, &[]).is_err(),
+            "symlink to env trusted as session"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
