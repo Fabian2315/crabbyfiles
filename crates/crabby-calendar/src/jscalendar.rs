@@ -26,6 +26,16 @@ use std::fmt;
 /// implementations ignore the vendor property and see the name.
 pub const VTIMEZONE_VENDOR_PROP: &str = "crabbyfiles.com:vtimezone";
 
+/// Vendor property carrying extra occurrence starts (`RDATE`).
+/// JSCalendar recurrence overrides can only exclude or modify
+/// rule-generated instances, so an `RDATE` added date has no
+/// standard representation; it rides here as LocalDateTime strings
+/// so our own round-trip is exact. Other implementations ignore
+/// the property and lose the extra dates — a documented
+/// conversion limit (see the calendar README), never a shift of
+/// the dates that do survive.
+pub const RDATES_VENDOR_PROP: &str = "crabbyfiles.com:rdates";
+
 pub const MAX_JSCAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JSCAL_OBJECTS: usize = 4096;
 pub const MAX_JSCAL_FIELD: usize = 16384;
@@ -956,6 +966,9 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
         return out;
     };
     for (_, alert) in alerts {
+        if alert.get("acknowledged").is_some() {
+            losses.push("alert acknowledged state has no local equivalent".into());
+        }
         let action = match alert.get("action").and_then(JVal::as_str) {
             Some("display") | None => ReminderAction::Display,
             Some("email") => ReminderAction::Email,
@@ -1041,12 +1054,51 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
     out
 }
 
-fn participants(j: &JVal) -> (Vec<String>, Vec<(String, String)>, String) {
+fn participants(
+    j: &JVal,
+    losses: &mut Vec<String>,
+) -> (Vec<String>, Vec<(String, String)>, String) {
     let mut attendees = Vec::new();
     let mut partstats = Vec::new();
     let mut organizer = String::new();
     if let Some(JVal::Obj(parts)) = j.get("participants") {
+        // Participant subfields with no local equivalent are named
+        // once each, never silently dropped (#827 lossiness audit).
+        let mut dropped_fields: Vec<&str> = Vec::new();
         for (_, p) in parts {
+            for field in [
+                "participationComment",
+                "expectReply",
+                "scheduleAgent",
+                "scheduleForceSend",
+                "scheduleStatus",
+                "locationId",
+            ] {
+                if p.get(field).is_some() && !dropped_fields.contains(&field) {
+                    dropped_fields.push(field);
+                }
+            }
+            if let Some(JVal::Obj(send_to)) = p.get("sendTo") {
+                for (method, _) in send_to {
+                    if method != "imip" {
+                        let label = "sendTo (non-imip method)";
+                        if !dropped_fields.contains(&label) {
+                            dropped_fields.push(label);
+                        }
+                    }
+                }
+            }
+            if let Some(JVal::Obj(role_pairs)) = p.get("roles") {
+                for (role, on) in role_pairs {
+                    if on.as_bool() == Some(true) && !matches!(role.as_str(), "owner" | "attendee")
+                    {
+                        let label = "roles (beyond owner/attendee)";
+                        if !dropped_fields.contains(&label) {
+                            dropped_fields.push(label);
+                        }
+                    }
+                }
+            }
             let email = p
                 .get("sendTo")
                 .and_then(|s| s.get("imip"))
@@ -1073,6 +1125,12 @@ fn participants(j: &JVal) -> (Vec<String>, Vec<(String, String)>, String) {
                 continue;
             }
             if !email.is_empty() {
+                if opt_s(p, "name").is_some_and(|n| !n.is_empty()) {
+                    let label = "name (display name beside address)";
+                    if !dropped_fields.contains(&label) {
+                        dropped_fields.push(label);
+                    }
+                }
                 if let Some(status) = p.get("participationStatus").and_then(JVal::as_str) {
                     let mapped = match status {
                         "accepted" => "ACCEPTED",
@@ -1085,6 +1143,9 @@ fn participants(j: &JVal) -> (Vec<String>, Vec<(String, String)>, String) {
                 }
                 attendees.push(email);
             }
+        }
+        for field in dropped_fields {
+            losses.push(format!("participant {field} has no local equivalent"));
         }
     }
     (attendees, partstats, organizer)
@@ -1140,7 +1201,24 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
     };
     let mut ev = Event::new(uid.clone(), calendar_id, title, start, end);
     ev.all_day = show_without_time;
+    if show_without_time && (start.time.hour, start.time.minute, start.time.second) != (0, 0, 0) {
+        // RFC 8984 section 4.7.1: a showWithoutTime start is a
+        // calendar date at midnight. Kept exactly as written
+        // (never truncated to the date), but named, because ICS
+        // DATE export can only carry the date part.
+        losses.push(
+            "showWithoutTime with a non-midnight start kept as written; ICS DATE export carries the date only"
+                .into(),
+        );
+    }
     ev.description = opt_s(j, "description").unwrap_or_default();
+    if let Some(content_type) = opt_s(j, "descriptionContentType") {
+        if !content_type.eq_ignore_ascii_case("text/plain") {
+            losses.push(format!(
+                "descriptionContentType {content_type:?} read as plain text"
+            ));
+        }
+    }
     // timeZone (RFC 8984 section 4.7.2): an IANA name, or null
     // for floating local time. A non-string is malformed, an
     // empty/unknown name is reported as a loss with the wall
@@ -1248,6 +1326,11 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
     if let Some(JVal::Obj(locs)) = j.get("locations") {
         if let Some((_, first)) = locs.first() {
             ev.location = opt_s(first, "name").unwrap_or_default();
+            for field in ["coordinates", "description", "relativeTo", "timeZone"] {
+                if first.get(field).is_some() {
+                    losses.push(format!("location {field} has no local equivalent"));
+                }
+            }
             if locs.len() > 1 {
                 losses.push(format!(
                     "{} extra locations not representable locally",
@@ -1257,14 +1340,31 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
         }
     }
     if let Some(JVal::Obj(links)) = j.get("links") {
-        if let Some((_, first)) = links
+        let enclosures = links
             .iter()
-            .find(|(_, l)| opt_s(l, "rel").as_deref() != Some("enclosure"))
-        {
+            .filter(|(_, l)| opt_s(l, "rel").as_deref() == Some("enclosure"))
+            .count();
+        if enclosures > 0 {
+            losses.push(format!(
+                "{enclosures} enclosure link(s) not representable locally"
+            ));
+        }
+        let usable: Vec<&JVal> = links
+            .iter()
+            .map(|(_, l)| l)
+            .filter(|l| opt_s(l, "rel").as_deref() != Some("enclosure"))
+            .collect();
+        if let Some(first) = usable.first() {
             ev.url = opt_s(first, "href").unwrap_or_default();
+            if usable.len() > 1 {
+                losses.push(format!(
+                    "{} extra links not representable locally",
+                    usable.len() - 1
+                ));
+            }
         }
     }
-    let (attendees, partstats, organizer) = participants(j);
+    let (attendees, partstats, organizer) = participants(j, &mut losses);
     ev.attendees = attendees;
     ev.attendee_partstats = partstats;
     ev.organizer = organizer;
@@ -1286,8 +1386,11 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
     if let Some(JVal::Obj(overrides)) = j.get("recurrenceOverrides") {
         for (when, ov) in overrides {
             if ov.get("excluded").and_then(JVal::as_bool) == Some(true) {
-                if let Ok(dt) = parse_local_datetime(when) {
-                    ev.exdates.push(dt);
+                match parse_local_datetime(when) {
+                    Ok(dt) => ev.exdates.push(dt),
+                    Err(_) => losses.push(format!(
+                        "recurrence override exclusion at {when:?} is not a LocalDateTime; dropped"
+                    )),
                 }
             } else {
                 losses.push(format!(
@@ -1296,7 +1399,50 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
             }
         }
     }
+    // recurrenceId / recurrenceIdTimeZone (RFC 8984 section
+    // 4.7.4) map onto the local override identity.
+    if let Some(recurrence_id) = opt_s(j, "recurrenceId") {
+        match parse_local_datetime(&recurrence_id) {
+            Ok(dt) => {
+                ev.recurrence_id = Some(dt);
+                ev.recurrence_id_timezone = match opt_s(j, "recurrenceIdTimeZone") {
+                    Some(tz) if !tz.trim().is_empty() => TimeZone::named(tz),
+                    _ => ev.timezone.clone(),
+                };
+            }
+            Err(_) => losses.push(format!(
+                "recurrenceId {recurrence_id:?} is not a LocalDateTime; dropped"
+            )),
+        }
+    } else if j.get("recurrenceIdTimeZone").is_some() {
+        losses.push("recurrenceIdTimeZone without recurrenceId has no local equivalent".into());
+    }
+    // Vendor RDATE carry (see RDATES_VENDOR_PROP).
+    if let Some(carried) = j.get(RDATES_VENDOR_PROP) {
+        match carried.as_arr() {
+            Some(items) if items.len() <= 10_000 => {
+                for item in items {
+                    match item.as_str().and_then(|v| parse_local_datetime(v).ok()) {
+                        Some(dt) => ev.rdates.push(dt),
+                        None => losses.push(format!(
+                            "{RDATES_VENDOR_PROP} entry is not a LocalDateTime; dropped"
+                        )),
+                    }
+                }
+                ev.rdates.sort();
+                ev.rdates.dedup();
+            }
+            _ => losses.push(format!(
+                "{RDATES_VENDOR_PROP} is not a bounded array; ignored"
+            )),
+        }
+    }
+    if j.get("useDefaultAlerts").and_then(JVal::as_bool) == Some(true) {
+        losses.push("useDefaultAlerts has no local equivalent".into());
+    }
     for key in [
+        "locale",
+        "excludedRecurrenceRules",
         "privacy",
         "color",
         "relatedTo",
@@ -1334,7 +1480,10 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
     }
     if ev.all_day {
         pairs.push(("showWithoutTime".into(), JVal::Bool(true)));
-        if dur > 86_400 {
+        // Only the exact one-day default may omit duration; a
+        // shorter (or longer) all-day span re-imported without it
+        // would silently become one day.
+        if dur >= 0 && dur != 86_400 {
             pairs.push(("duration".into(), JVal::Str(format_duration(dur))));
         }
     }
@@ -1345,6 +1494,52 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
         pairs.push((
             VTIMEZONE_VENDOR_PROP.into(),
             JVal::Str(crate::ics::write_vtimezone(definition)),
+        ));
+    } else if ev.timezone.kind == TzKind::FixedOffset {
+        // A fixed offset id (`UTC+05:30`) is not an IANA name, so
+        // JSCalendar timeZone alone cannot carry it to another
+        // implementation. Synthesize the one-observance
+        // VTIMEZONE definition and carry it in the vendor
+        // property; foreign readers still see only the name
+        // (documented limit), our re-import resolves exactly.
+        let offset_seconds = ev.timezone.offset_minutes * 60;
+        let definition = crate::vtimezone::VTimeZone::new(
+            ev.timezone.id.clone(),
+            vec![crate::vtimezone::Observance::new(
+                crate::vtimezone::ObservanceKind::Standard,
+                DateTime::at(Date::new(1970, 1, 1).expect("valid date"), 0, 0),
+                offset_seconds,
+                offset_seconds,
+            )],
+        );
+        pairs.push((
+            VTIMEZONE_VENDOR_PROP.into(),
+            JVal::Str(crate::ics::write_vtimezone(&definition)),
+        ));
+    }
+    if let Some(recurrence_id) = ev.recurrence_id {
+        pairs.push((
+            "recurrenceId".into(),
+            JVal::Str(format_local_datetime(recurrence_id)),
+        ));
+        if ev.recurrence_id_timezone.id != "Floating"
+            && ev.recurrence_id_timezone.id != ev.timezone.id
+        {
+            pairs.push((
+                "recurrenceIdTimeZone".into(),
+                JVal::Str(ev.recurrence_id_timezone.id.clone()),
+            ));
+        }
+    }
+    if !ev.rdates.is_empty() {
+        pairs.push((
+            RDATES_VENDOR_PROP.into(),
+            JVal::Arr(
+                ev.rdates
+                    .iter()
+                    .map(|d| JVal::Str(format_local_datetime(*d)))
+                    .collect(),
+            ),
         ));
     }
     if !ev.description.is_empty() {
