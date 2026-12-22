@@ -357,9 +357,19 @@ pub fn parse_uptime(text: &str) -> Option<f64> {
     };
     let up = canonical_decimal(up)?;
     let idle = canonical_decimal(idle)?;
-    // Century-plus uptime/idle is corrupt (proof9 cap).
+    // Century-plus wall uptime is corrupt (proof9 cap).
+    // Idle is NOT wall clock: /proc/uptime sums idle time
+    // across all CPUs, so a many-thread box idle for months
+    // legitimately reports idle far past one century of
+    // seconds. Bound it relative to uptime instead: idle
+    // cannot exceed uptime x CPU count, and 8192 is the
+    // largest CPU count Linux is configured for, so idle
+    // beyond up x 8192 is forged/corrupt on any host.
+    // (Host available_parallelism would make this pure
+    // parser host-dependent and reject readings taken on a
+    // bigger box than the one parsing them.)
     let century = 100.0 * 365.25 * 86_400.0;
-    (up <= century && idle <= century).then_some(up)
+    (up <= century && idle <= up * 8192.0).then_some(up)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1100,5 +1110,23 @@ mod proof9_tests {
         );
         assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8 9 10 11\n").is_none());
         assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\n").is_some());
+    }
+    #[test]
+    fn proof9r_uptime_idle_is_cpu_summed_not_wall_clock() {
+        // /proc/uptime idle sums idle time across all CPUs:
+        // a 128-thread box up 320 days mostly idle reports
+        // ~3.5e9 idle CPU-seconds, past a one-century wall cap.
+        assert_eq!(parse_uptime("27648000.00 3500000000.00"), Some(27648000.0));
+        // 32 threads up ~3 years likewise.
+        assert_eq!(parse_uptime("94672800.00 3000000000.00"), Some(94672800.0));
+        // Absurd/forged idle is still refused: no plausible
+        // CPU count sums to this in a minute of uptime, and
+        // NaN/inf/negative shapes never parse.
+        assert_eq!(parse_uptime("60.00 999999999999.00"), None);
+        assert_eq!(parse_uptime("60.00 NaN"), None);
+        assert_eq!(parse_uptime("60.00 inf"), None);
+        assert_eq!(parse_uptime("60.00 -1.00"), None);
+        // Century-plus wall uptime itself stays refused.
+        assert_eq!(parse_uptime("9999999999.00 9999999999.00"), None);
     }
 }
