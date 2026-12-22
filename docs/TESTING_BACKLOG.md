@@ -327,7 +327,13 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
-## Explorer PDF info dictionary (2026-12-22, chief lane 1)
+## Explorer PDF info dictionary + XMP sync (2026-12-22, chief lane 1)
+- [ ] XMP sync against real producers (Acrobat/Chrome/LibreOffice
+      packets with extension schemas, linearized PDFs): managed
+      properties rewritten, unknown RDF preserved, packet
+      created when absent, re-opened in Acrobat/poppler and
+      checked in an XMP-preferring reader; VM fixture tests only
+      so far
 - [ ] Real-producer corpus: PDFs from Acrobat/Chrome/LibreOffice/
       qpdf (xref streams, object streams, linearized, hybrid)
       read/edit/strip, then re-opened in a strict reader;

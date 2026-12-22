@@ -418,6 +418,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 ### Files: German translation review
 - Improve German wording, grammar, and terminology across the file manager
   and its dialogs (#856).
+### Files: PDF XMP metadata sync (2026-12-22)
+- **PDF Properties now reads and syncs the XMP packet**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "XMP packet contents not edited" gap: XMP-only
+  Title/Author/Subject/Keywords/CreateDate are visible in
+  Properties and agent `files.properties` (info dictionary wins
+  where both exist), edits rewrite the managed XMP properties in
+  the same incremental update so XMP-preferring readers stop
+  showing pre-edit values (unknown RDF properties preserved,
+  packet created when absent, stale packet repaired, unreadable
+  metadata stream refuses the edit), and comments-only strip
+  removes `dc:description` so the subject cannot resurrect.
+  Honest limits: VM tests only; encrypted/signed PDFs still
+  refused; earlier revisions retain stripped values.
 
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
