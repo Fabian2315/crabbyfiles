@@ -3592,6 +3592,9 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "TEXTAFTER",
                     "VALUETOTEXT",
                     "ARRAYTOTEXT",
+                    "REGEXTEST",
+                    "REGEXEXTRACT",
+                    "REGEXREPLACE",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4787,6 +4790,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "TEXTAFTER",
                     "VALUETOTEXT",
                     "ARRAYTOTEXT",
+                    "REGEXTEST",
+                    "REGEXEXTRACT",
+                    "REGEXREPLACE",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -7032,6 +7038,19 @@ mod tests {
         assert_eq!(
             odf_formula_to_crabby("of:=COM.MICROSOFT.ARRAYTOTEXT([.A1:.B2];1)").as_deref(),
             Some("ARRAYTOTEXT(A1:B2,1)")
+        );
+        // Regex family strips back to live functions from
+        // both spellings.
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.REGEXTEST(A1,\"\\d+\")&_xlfn.REGEXREPLACE(A1,\"\\d\",\"#\")"
+            )
+            .as_deref(),
+            Some("REGEXTEST(A1,\"\\d+\")&REGEXREPLACE(A1,\"\\d\",\"#\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\";1)").as_deref(),
+            Some("REGEXEXTRACT(A1,\"\\d+\",1)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(

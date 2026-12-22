@@ -46,7 +46,7 @@ pretends to be wired when it is not.
 | Settings | Catalog of 21 settings pages; Enter opens the page in Crabby Shell Settings via its `crabby-settings://` deep link (host plan). |
 | Actions | Theme switching and clear-recents work in-overlay (clear is undoable); lock/sleep/restart/shut down/screenshot/terminal/empty-trash/new-folder run via the validated host plan (destructive ones behind confirmation; demo dry-runs). |
 | Calculator | Fully real: own evaluator, Enter copies the result. |
-| Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (loaded once at startup, read-only, never rewritten; body-text matching; copy-back works). Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. Restart the overlay to refresh after copying new entries. |
+| Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (read-only, never rewritten; refreshes when the store file changes, so new copies appear and deleted entries stop showing without a restart; body-text matching; copy-back works). If the primary store is unreadable the last-good backup copy is used and the provider note says so; if the store is deleted its entries are cleared; if it becomes unreadable the last loaded entries stay, labelled. Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search, on the first load or any refresh. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. |
 
 There is no global hotkey or background indexer/watcher yet;
 the scan/index happens once at startup (indexing is
@@ -62,7 +62,8 @@ audit, and undo — not a network endpoint.
   with match highlighting, multi-token AND, frecency history
   with persistence, ranked engine, query prefixes.
 - `providers` — apps/settings/actions catalogs, calculator,
-  clipboard (live store/demo/injected/not-wired), files (live scan or
+  clipboard (live store with change refresh and labelled
+  backup recovery/demo/injected/not-wired), files (live scan or
   fixture), each with an honest `SourceStatus`.
 - `file_search` — indexed files provider over the persistent
   `crabby-core` index (open-or-build with cache validation,

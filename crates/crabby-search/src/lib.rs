@@ -22,8 +22,9 @@
 //! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
-//! when one is supplied (`--clipboard-store`, loaded once
-//! read-only, sensitive entries excluded) and is honestly
+//! when one is supplied (`--clipboard-store`, read-only,
+//! refreshes when the store file changes, sensitive
+//! entries excluded) and is honestly
 //! not wired otherwise, the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the

@@ -1,5 +1,7 @@
 //! Multi-byte charset decoding for mail bodies and RFC 2047
 //! encoded-words: Shift_JIS (Windows-31J), EUC-JP, ISO-2022-JP,
+//! JIS X 0213 in its ISO-2022-JP-3/2004, EUC-JISX0213/2004, and
+//! Shift_JISX0213/2004 forms,
 //! GBK/GB2312, GB18030, Big5-HKSCS, EUC-KR/Windows-949,
 //! ISO-2022-KR, and ISO-2022-CN(-EXT).
 //!
@@ -22,7 +24,8 @@
 
 use crate::charset_mb_tables::{
     BIG5, CNS11643_P1, CNS11643_P2, CNS11643_P3, CNS11643_P4, CNS11643_P5, CNS11643_P6,
-    CNS11643_P7, CP932_EXTRA, CP949, GB18030_RANGES, GBK, JIS_X0208, JIS_X0212,
+    CNS11643_P7, CP932_EXTRA, CP949, GB18030_RANGES, GBK, JIS_X0208, JIS_X0212, JIS_X0213_P1,
+    JIS_X0213_P2,
 };
 
 const REPLACEMENT: char = '\u{fffd}';
@@ -57,6 +60,92 @@ fn jis_x0212(ku: u8, ten: u8) -> Option<char> {
         JIS_X0212,
         (u16::from(ku + 0xA0) << 8) | u16::from(ten + 0xA0),
     )
+}
+
+/// Look up a two-byte code in a `u64`-packed sorted table
+/// (`(code << 32) | scalar`; JIS X 0213 reaches astral
+/// scalars, so the `u32` packing is not wide enough).
+fn lookup64(table: &[u64], code: u16) -> Option<char> {
+    let key = u64::from(code) << 32;
+    let idx = table
+        .binary_search_by(|entry| (entry & 0xFFFF_FFFF_0000_0000).cmp(&key))
+        .ok()?;
+    char::from_u32((table[idx] & 0xFFFF_FFFF) as u32)
+}
+
+/// The 25 JIS X 0213 plane-1 code points that map to two
+/// scalars (kana plus combining handakuten U+309A, and
+/// accented Latin/IPA pairs), keyed by ku/ten.
+fn jis_x0213_multi(ku: u8, ten: u8) -> Option<&'static str> {
+    Some(match (ku, ten) {
+        (4, 87) => "\u{304b}\u{309a}",
+        (4, 88) => "\u{304d}\u{309a}",
+        (4, 89) => "\u{304f}\u{309a}",
+        (4, 90) => "\u{3051}\u{309a}",
+        (4, 91) => "\u{3053}\u{309a}",
+        (5, 87) => "\u{30ab}\u{309a}",
+        (5, 88) => "\u{30ad}\u{309a}",
+        (5, 89) => "\u{30af}\u{309a}",
+        (5, 90) => "\u{30b1}\u{309a}",
+        (5, 91) => "\u{30b3}\u{309a}",
+        (5, 92) => "\u{30bb}\u{309a}",
+        (5, 93) => "\u{30c4}\u{309a}",
+        (5, 94) => "\u{30c8}\u{309a}",
+        (6, 88) => "\u{31f7}\u{309a}",
+        (11, 36) => "\u{e6}\u{300}",
+        (11, 40) => "\u{254}\u{300}",
+        (11, 41) => "\u{254}\u{301}",
+        (11, 42) => "\u{28c}\u{300}",
+        (11, 43) => "\u{28c}\u{301}",
+        (11, 44) => "\u{259}\u{300}",
+        (11, 45) => "\u{259}\u{301}",
+        (11, 46) => "\u{25a}\u{300}",
+        (11, 47) => "\u{25a}\u{301}",
+        (11, 69) => "\u{2e9}\u{2e5}",
+        (11, 70) => "\u{2e5}\u{2e9}",
+        _ => return None,
+    })
+}
+
+/// Push one JIS X 0213 code point (ku/ten both 1..=94) onto
+/// `out`, or one U+FFFD when unassigned. The tables carry the
+/// 2004 revision; `rev2004 == false` (the 2000 revision:
+/// ESC $ ( O, EUC-JISX0213, Shift_JISX0213) refuses the ten
+/// plane-1 code points the 2004 revision added and reads
+/// plane-2 93-27 as U+9B1D instead of U+9B1C.
+fn push_jis_x0213(out: &mut String, plane2: bool, ku: u8, ten: u8, rev2004: bool) {
+    if !(1..=94).contains(&ku) || !(1..=94).contains(&ten) {
+        out.push(REPLACEMENT);
+        return;
+    }
+    if !rev2004 {
+        let added_2004 = matches!(
+            (plane2, ku, ten),
+            (false, 14, 1)
+                | (false, 15, 94)
+                | (false, 47, 52)
+                | (false, 47, 94)
+                | (false, 84, 7)
+                | (false, 94, 90..=94)
+        );
+        if added_2004 {
+            out.push(REPLACEMENT);
+            return;
+        }
+        if plane2 && (ku, ten) == (93, 27) {
+            out.push('\u{9b1d}');
+            return;
+        }
+    }
+    if !plane2 {
+        if let Some(text) = jis_x0213_multi(ku, ten) {
+            out.push_str(text);
+            return;
+        }
+    }
+    let table = if plane2 { JIS_X0213_P2 } else { JIS_X0213_P1 };
+    let code = (u16::from(ku + 0xA0) << 8) | u16::from(ten + 0xA0);
+    out.push(lookup64(table, code).unwrap_or(REPLACEMENT));
 }
 
 /// Halfwidth katakana byte (0xA1..=0xDF) to U+FF61..=U+FF9F.
@@ -194,6 +283,14 @@ enum Iso2022JpState {
     X0208,
     /// ESC $ ( D: JIS X 0212 pairs (bytes 0x21..=0x7E).
     X0212,
+    /// ESC $ ( O: JIS X 0213 plane 1, 2000 revision
+    /// (ISO-2022-JP-3).
+    X0213P1_2000,
+    /// ESC $ ( Q: JIS X 0213 plane 1, 2004 revision
+    /// (ISO-2022-JP-2004).
+    X0213P1_2004,
+    /// ESC $ ( P: JIS X 0213 plane 2 (ISO-2022-JP-3/2004).
+    X0213P2,
 }
 
 /// ISO-2022-JP decoding, the stateful encoding still common
@@ -218,9 +315,12 @@ pub fn decode_iso2022_jp(bytes: &[u8]) -> String {
                 [b'(', b'I', ..] => (Some(Iso2022JpState::Halfwidth), 3),
                 [b'$', b'@', ..] | [b'$', b'B', ..] => (Some(Iso2022JpState::X0208), 3),
                 [b'$', b'(', b'D', ..] => (Some(Iso2022JpState::X0212), 4),
-                // Unknown but well-shaped escape (e.g. JIS X
-                // 0213 ESC $ ( Q): one replacement for the
-                // whole sequence, state unchanged.
+                [b'$', b'(', b'O', ..] => (Some(Iso2022JpState::X0213P1_2000), 4),
+                [b'$', b'(', b'P', ..] => (Some(Iso2022JpState::X0213P2), 4),
+                [b'$', b'(', b'Q', ..] => (Some(Iso2022JpState::X0213P1_2004), 4),
+                // Unknown but well-shaped escape: one
+                // replacement for the whole sequence, state
+                // unchanged.
                 [b'$', b'(', _, ..] => (None, 4),
                 [b'(', _, ..] | [b'$', _, ..] => (None, 3),
                 _ => (None, 1),
@@ -260,7 +360,11 @@ pub fn decode_iso2022_jp(bytes: &[u8]) -> String {
                 }
                 i += 1;
             }
-            Iso2022JpState::X0208 | Iso2022JpState::X0212 => {
+            Iso2022JpState::X0208
+            | Iso2022JpState::X0212
+            | Iso2022JpState::X0213P1_2000
+            | Iso2022JpState::X0213P1_2004
+            | Iso2022JpState::X0213P2 => {
                 if b < 0x21 || b == 0x7F {
                     // Controls (incl. CR/LF) pass through; the
                     // pair state survives them.
@@ -272,12 +376,24 @@ pub fn decode_iso2022_jp(bytes: &[u8]) -> String {
                     Some(&trail)
                         if (0x21..=0x7E).contains(&b) && (0x21..=0x7E).contains(&trail) =>
                     {
-                        let ch = if state == Iso2022JpState::X0208 {
-                            jis_x0208(b - 0x20, trail - 0x20)
-                        } else {
-                            jis_x0212(b - 0x20, trail - 0x20)
-                        };
-                        out.push(ch.unwrap_or(REPLACEMENT));
+                        match state {
+                            Iso2022JpState::X0208 => {
+                                out.push(jis_x0208(b - 0x20, trail - 0x20).unwrap_or(REPLACEMENT))
+                            }
+                            Iso2022JpState::X0212 => {
+                                out.push(jis_x0212(b - 0x20, trail - 0x20).unwrap_or(REPLACEMENT))
+                            }
+                            Iso2022JpState::X0213P1_2000 => {
+                                push_jis_x0213(&mut out, false, b - 0x20, trail - 0x20, false)
+                            }
+                            Iso2022JpState::X0213P1_2004 => {
+                                push_jis_x0213(&mut out, false, b - 0x20, trail - 0x20, true)
+                            }
+                            Iso2022JpState::X0213P2 => {
+                                push_jis_x0213(&mut out, true, b - 0x20, trail - 0x20, true)
+                            }
+                            _ => unreachable!(),
+                        }
                         i += 2;
                     }
                     _ => {
@@ -690,6 +806,152 @@ pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
     out
 }
 
+/// EUC-JISX0213 (`rev2004 == false`) / EUC-JIS-2004
+/// decoding: ASCII, 0x8E + halfwidth katakana, JIS X 0213
+/// plane-1 pairs (both bytes 0xA1..=0xFE), and 0x8F +
+/// plane-2 pair. Unlike some reference codecs, 0x8F codes
+/// outside the assigned plane-2 rows are not reinterpreted
+/// as JIS X 0212; they yield U+FFFD. Plane-1 2-18 is the
+/// fullwidth tilde U+FF5E here (the ISO-2022 form reads
+/// U+007E), matching the reference codecs.
+pub fn decode_euc_jisx0213(bytes: &[u8], rev2004: bool) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x00..=0x7F => {
+                out.push(b as char);
+                i += 1;
+            }
+            0x8E => match bytes.get(i + 1) {
+                Some(&trail) if (0xA1..=0xDF).contains(&trail) => {
+                    out.push(halfwidth_katakana(trail).unwrap_or(REPLACEMENT));
+                    i += 2;
+                }
+                _ => {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            },
+            0x8F => match (bytes.get(i + 1), bytes.get(i + 2)) {
+                (Some(&b2), Some(&b3))
+                    if (0xA1..=0xFE).contains(&b2) && (0xA1..=0xFE).contains(&b3) =>
+                {
+                    push_jis_x0213(&mut out, true, b2 - 0xA0, b3 - 0xA0, rev2004);
+                    i += 3;
+                }
+                _ => {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            },
+            0xA1..=0xFE => match bytes.get(i + 1) {
+                Some(&trail) if (0xA1..=0xFE).contains(&trail) => {
+                    if (b, trail) == (0xA2, 0xB2) {
+                        out.push('\u{ff5e}');
+                    } else {
+                        push_jis_x0213(&mut out, false, b - 0xA0, trail - 0xA0, rev2004);
+                    }
+                    i += 2;
+                }
+                _ => {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            },
+            // 0x80..=0x8D, 0x90..=0xA0, 0xFF.
+            _ => {
+                out.push(REPLACEMENT);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Shift_JISX0213 (`rev2004 == false`) / Shift_JIS-2004
+/// decoding: ASCII (0x5C backslash, 0x7E tilde), halfwidth
+/// katakana 0xA1..=0xDF, plane-1 leads 0x81..=0x9F and
+/// 0xE0..=0xEF (ku 1..=94), and plane-2 leads 0xF0..=0xFC
+/// whose ku pairs follow the assigned plane-2 rows
+/// (0xF0 covers ku 1 and 8, 0xF2 ku 5 and 12, 0xF4 ku 15
+/// and 78; the rest are consecutive). The one scalar that
+/// differs from the ISO-2022/EUC forms is 0x81 0x5F, read
+/// as U+005C here instead of U+FF3C.
+pub fn decode_shift_jisx0213(bytes: &[u8], rev2004: bool) -> String {
+    // Plane-2 lead byte -> (ku for trail < 0x9F, ku above).
+    const PLANE2_LEADS: [(u8, u8); 13] = [
+        (1, 8),
+        (3, 4),
+        (5, 12),
+        (13, 14),
+        (15, 78),
+        (79, 80),
+        (81, 82),
+        (83, 84),
+        (85, 86),
+        (87, 88),
+        (89, 90),
+        (91, 92),
+        (93, 94),
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x00..=0x7F => {
+                out.push(b as char);
+                i += 1;
+            }
+            0xA1..=0xDF => {
+                out.push(halfwidth_katakana(b).unwrap_or(REPLACEMENT));
+                i += 1;
+            }
+            0x81..=0x9F | 0xE0..=0xFC => {
+                let Some(&trail) = bytes.get(i + 1) else {
+                    out.push(REPLACEMENT);
+                    break;
+                };
+                if !(0x40..=0xFC).contains(&trail) || trail == 0x7F {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                    continue;
+                }
+                if (b, trail) == (0x81, 0x5F) {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                let (plane2, ku, ten) = if trail < 0x9F {
+                    let ten = trail - 0x3F - u8::from(trail > 0x7F);
+                    match b {
+                        0x81..=0x9F => (false, (b - 0x81) * 2 + 1, ten),
+                        0xE0..=0xEF => (false, (b - 0xE0) * 2 + 63, ten),
+                        _ => (true, PLANE2_LEADS[usize::from(b - 0xF0)].0, ten),
+                    }
+                } else {
+                    let ten = trail - 0x9E;
+                    match b {
+                        0x81..=0x9F => (false, (b - 0x81) * 2 + 2, ten),
+                        0xE0..=0xEF => (false, (b - 0xE0) * 2 + 64, ten),
+                        _ => (true, PLANE2_LEADS[usize::from(b - 0xF0)].1, ten),
+                    }
+                };
+                push_jis_x0213(&mut out, plane2, ku, ten, rev2004);
+                i += 2;
+            }
+            // 0x80 and 0xFD..=0xFF have no meaning here.
+            _ => {
+                out.push(REPLACEMENT);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Charset labels this module decodes, after the caller's
 /// normalisation (lowercase, `_` folded to `-`, language and
 /// version suffixes stripped). Returns `None` for labels
@@ -697,9 +959,15 @@ pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
 pub fn decode_multi_byte(bytes: &[u8], normalized_label: &str) -> Option<String> {
     Some(match normalized_label {
         "shift-jis" | "sjis" | "windows-31j" | "cp932" | "ms932" | "x-sjis" | "csshiftjis"
-        | "ms-kanji" | "shift-jisx0213" => decode_shift_jis(bytes),
+        | "ms-kanji" => decode_shift_jis(bytes),
+        "shift-jisx0213" => decode_shift_jisx0213(bytes, false),
+        "shift-jis-2004" => decode_shift_jisx0213(bytes, true),
         "euc-jp" | "x-euc-jp" | "cseucpkdfmtjapanese" => decode_euc_jp(bytes),
-        "iso-2022-jp" | "csiso2022jp" | "iso-2022-jp-2" => decode_iso2022_jp(bytes),
+        "euc-jisx0213" => decode_euc_jisx0213(bytes, false),
+        "euc-jis-2004" => decode_euc_jisx0213(bytes, true),
+        "iso-2022-jp" | "csiso2022jp" | "iso-2022-jp-2" | "iso-2022-jp-3" | "iso-2022-jp-2004" => {
+            decode_iso2022_jp(bytes)
+        }
         "gbk" | "gb2312" | "gb-2312" | "gb-2312-80" | "euc-cn" | "x-gbk" | "csgb2312"
         | "chinese" | "iso-ir-58" => decode_gbk(bytes),
         "gb18030" => decode_gb18030(bytes),
@@ -918,6 +1186,142 @@ mod tests {
     }
 
     #[test]
+    fn jis_x0213_iso2022_states() {
+        // Plane 1 (2004, ESC $ ( Q): 𠮟 is one of the ten
+        // code points the 2004 revision added (47-52), so the
+        // 2000 state (ESC $ ( O) refuses it while Q reads it.
+        assert_eq!(decode_iso2022_jp(b"\x1b$(QOT\x1b(B"), "\u{20b9f}");
+        assert_eq!(decode_iso2022_jp(b"\x1b$(OOT\x1b(B"), "\u{fffd}");
+        // Ordinary plane-1 kana read the same in both states.
+        assert_eq!(decode_iso2022_jp(b"\x1b$(O$3$s$K$A$O\x1b(B"), "こんにちは");
+        assert_eq!(decode_iso2022_jp(b"\x1b$(Q$3$s$K$A$O\x1b(B"), "こんにちは");
+        // Plane 2 (ESC $ ( P): astral 1-1 and 93-27.
+        assert_eq!(decode_iso2022_jp(b"\x1b$(P!!\x1b(B"), "\u{20089}");
+        assert_eq!(decode_iso2022_jp(b"\x1b$(P};\x1b(B"), "\u{9b1c}");
+        // Unassigned plane-2 row (ku 2) is one replacement,
+        // state survives for the next pair.
+        assert_eq!(
+            decode_iso2022_jp(b"\x1b$(P\"!!!\x1b(B"),
+            "\u{fffd}\u{20089}"
+        );
+        // Two-scalar plane-1 sequence (4-87: か + U+309A).
+        assert_eq!(decode_iso2022_jp(b"\x1b$(Q$w\x1b(B"), "\u{304b}\u{309a}");
+        // Mixed states in one body, ASCII return between.
+        assert_eq!(
+            decode_iso2022_jp(b"\x1b$(QOT\x1b(B/\x1b$(P!!\x1b(B"),
+            "\u{20b9f}/\u{20089}"
+        );
+        // Labels wired through decode_charset.
+        assert_eq!(
+            crate::decode_charset(b"\x1b$(QOT\x1b(B", "ISO-2022-JP-2004"),
+            "\u{20b9f}"
+        );
+        assert_eq!(
+            crate::decode_charset(b"\x1b$(P!!\x1b(B", "iso-2022-jp-3"),
+            "\u{20089}"
+        );
+    }
+
+    #[test]
+    fn jis_x0213_euc_and_shift_jis_forms() {
+        // EUC-JIS-2004: plane-1 word, 2004-added 𠮟 (CF D4),
+        // plane-2 astral via 0x8F, halfwidth katakana.
+        assert_eq!(
+            decode_euc_jisx0213(
+                &[0xA4, 0xB3, 0xA4, 0xF3, 0xA4, 0xCB, 0xA4, 0xC1, 0xA4, 0xCF],
+                true
+            ),
+            "こんにちは"
+        );
+        assert_eq!(decode_euc_jisx0213(&[0xCF, 0xD4], true), "\u{20b9f}");
+        assert_eq!(decode_euc_jisx0213(&[0xCF, 0xD4], false), "\u{fffd}");
+        assert_eq!(decode_euc_jisx0213(&[0x8F, 0xA1, 0xA1], true), "\u{20089}");
+        assert_eq!(decode_euc_jisx0213(&[0x8E, 0xB1], true), "ｱ");
+        // Plane-2 93-27 differs by revision in the EUC form.
+        assert_eq!(decode_euc_jisx0213(&[0x8F, 0xFD, 0xBB], true), "\u{9b1c}");
+        assert_eq!(decode_euc_jisx0213(&[0x8F, 0xFD, 0xBB], false), "\u{9b1d}");
+        // 0x8F codes in unassigned plane-2 rows are refused,
+        // not reinterpreted as JIS X 0212 (ku 2 here).
+        assert_eq!(decode_euc_jisx0213(&[0x8F, 0xA2, 0xA1], true), "\u{fffd}");
+        // Plane-1 2-18 is fullwidth tilde in EUC form.
+        assert_eq!(decode_euc_jisx0213(&[0xA2, 0xB2], true), "\u{ff5e}");
+        // Two-scalar sequence in EUC form (A4 F7).
+        assert_eq!(decode_euc_jisx0213(&[0xA4, 0xF7], true), "\u{304b}\u{309a}");
+
+        // Shift_JIS-2004: plane-1 word and 𠮟, plane-2 leads
+        // (F0 40 = 1-1 astral, F0 9F = ku-8 row, FC 5A =
+        // 93-27), halfwidth katakana, revision split.
+        assert_eq!(
+            decode_shift_jisx0213(
+                &[0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD],
+                true
+            ),
+            "こんにちは"
+        );
+        assert_eq!(decode_shift_jisx0213(&[0x98, 0x73], true), "\u{20b9f}");
+        assert_eq!(decode_shift_jisx0213(&[0x98, 0x73], false), "\u{fffd}");
+        assert_eq!(decode_shift_jisx0213(&[0xF0, 0x40], true), "\u{20089}");
+        assert_eq!(decode_shift_jisx0213(&[0xF0, 0x9F], true), "宖");
+        assert_eq!(decode_shift_jisx0213(&[0xFC, 0x5A], true), "\u{9b1c}");
+        assert_eq!(decode_shift_jisx0213(&[0xFC, 0x5A], false), "\u{9b1d}");
+        assert_eq!(decode_shift_jisx0213(&[0xB1], true), "ｱ");
+        // 0x81 0x5F is a plain backslash in this form only.
+        assert_eq!(decode_shift_jisx0213(&[0x81, 0x5F], true), "\\");
+        assert_eq!(decode_euc_jisx0213(&[0xA1, 0xC0], true), "\u{ff3c}");
+        // Two-scalar sequence in Shift_JIS form (82 F5).
+        assert_eq!(
+            decode_shift_jisx0213(&[0x82, 0xF5], true),
+            "\u{304b}\u{309a}"
+        );
+
+        // Labels: shift-jisx0213 no longer decodes as CP932.
+        assert_eq!(
+            crate::decode_charset(&[0xF0, 0x40], "Shift_JISX0213"),
+            "\u{20089}"
+        );
+        assert_eq!(
+            crate::decode_charset(&[0x98, 0x73], "shift-jis-2004"),
+            "\u{20b9f}"
+        );
+        assert_eq!(
+            crate::decode_charset(&[0x8F, 0xA1, 0xA1], "EUC-JISX0213"),
+            "\u{20089}"
+        );
+        assert_eq!(
+            crate::decode_charset(&[0xCF, 0xD4], "euc-jis-2004"),
+            "\u{20b9f}"
+        );
+    }
+
+    #[test]
+    fn jis_x0213_hostile_resync() {
+        // Truncated / invalid sequences yield one replacement
+        // and resync one byte later, as everywhere else here.
+        assert_eq!(decode_euc_jisx0213(&[0x8F, 0xA1], true), "\u{fffd}\u{fffd}");
+        assert_eq!(decode_euc_jisx0213(&[0x8F, b'a'], true), "\u{fffd}a");
+        assert_eq!(decode_shift_jisx0213(&[0xF0], true), "\u{fffd}");
+        assert_eq!(decode_shift_jisx0213(&[0xF0, b' '], true), "\u{fffd} ");
+        assert_eq!(
+            decode_shift_jisx0213(&[0xFD, 0x80, b'x'], true),
+            "\u{fffd}\u{fffd}x"
+        );
+        // ESC inside a 0213 pair state starts the next
+        // designation instead of being swallowed.
+        assert_eq!(decode_iso2022_jp(b"\x1b$(QO\x1b(Bx"), "\u{fffd}x");
+        // Empty input is empty under every new label.
+        for label in [
+            "shift-jisx0213",
+            "shift-jis-2004",
+            "euc-jisx0213",
+            "euc-jis-2004",
+            "iso-2022-jp-3",
+            "iso-2022-jp-2004",
+        ] {
+            assert_eq!(decode_multi_byte(b"", label).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
     fn tables_are_sorted_and_in_range() {
         for table in [JIS_X0208, JIS_X0212, CP932_EXTRA, GBK, CP949] {
             assert!(table.windows(2).all(|w| w[0] >> 16 < w[1] >> 16));
@@ -927,6 +1331,14 @@ mod tests {
         assert!(BIG5
             .iter()
             .all(|e| char::from_u32((e & 0xFFFF_FFFF) as u32).is_some()));
+        for table in [JIS_X0213_P1, JIS_X0213_P2] {
+            assert!(table.windows(2).all(|w| w[0] >> 32 < w[1] >> 32));
+            assert!(table
+                .iter()
+                .all(|e| char::from_u32((e & 0xFFFF_FFFF) as u32).is_some()));
+        }
+        assert_eq!(JIS_X0213_P1.len(), 8772);
+        assert_eq!(JIS_X0213_P2.len(), 2436);
         for table in [
             CNS11643_P1,
             CNS11643_P2,

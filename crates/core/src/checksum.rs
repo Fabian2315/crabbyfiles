@@ -3,6 +3,7 @@
 //! with GNU `*sum -c`, BSD `shasum -c`, and SFV tools.
 //!
 //! Algorithms: SHA-256 (the create default), SHA-512, SHA-384,
+//! SHA-224, BLAKE2b-512 (GNU `b2sum` / `B2SUMS`), BLAKE2s-256,
 //! and the legacy SHA-1 / MD5 / CRC-32 (SFV) that real-world
 //! downloads still ship (`MD5SUMS`, `SHA1SUMS`, `*.sfv`,
 //! single-file `*.iso.md5` sidecars). Legacy algorithms are
@@ -11,7 +12,13 @@
 //! and reports count weak entries separately so a clean MD5
 //! verify is never presented as SHA-256-grade assurance.
 //! Mixed-algorithm manifests parse line by line (digest length
-//! and BSD tag name the algorithm).
+//! and BSD tag name the algorithm). Two digest lengths collide:
+//! BLAKE2b-512 is 128 hex like SHA-512 and BLAKE2s-256 is 64 hex
+//! like SHA-256, so a GNU line of those lengths is named by the
+//! manifest file name when known (`B2SUMS`, `*.b2`, `*.b2s`, ...)
+//! and otherwise defaults to the SHA-2 reading -- never guessed
+//! from the digest value. BSD tags (`BLAKE2B512`, `BLAKE2S256`)
+//! and SHA-224's unique 56-hex length need no hint.
 //!
 //! Format (GNU): one line per file, `<hex> *<relative path>`
 //! (binary marker; the two-space text marker is accepted on
@@ -75,6 +82,17 @@ pub const MANIFEST_CANDIDATES: &[&str] = &[
     "checksums.sha512",
     "SHA384SUMS",
     "checksums.sha384",
+    "B2SUMS",
+    "B2SUMS.txt",
+    "b2sums",
+    "checksums.b2",
+    "BLAKE2SUMS",
+    "blake2sums",
+    "checksums.blake2",
+    "SHA224SUMS",
+    "SHA224SUMS.txt",
+    "sha224sums",
+    "checksums.sha224",
     "SHA1SUMS",
     "SHA1SUMS.txt",
     "sha1sums",
@@ -95,6 +113,14 @@ pub enum ChecksumAlg {
     Sha256,
     Sha512,
     Sha384,
+    /// BLAKE2b-512, GNU `b2sum`'s algorithm. Same 128-hex
+    /// digest length as SHA-512: a GNU line is told apart by
+    /// manifest name / BSD tag, never by length alone.
+    Blake2b512,
+    /// BLAKE2s-256. Same 64-hex digest length as SHA-256:
+    /// same disambiguation rule as BLAKE2b-512.
+    Blake2s256,
+    Sha224,
     Sha1,
     Md5,
     /// CRC-32 as written by SFV tools (8 hex chars).
@@ -103,10 +129,13 @@ pub enum ChecksumAlg {
 
 impl ChecksumAlg {
     /// All algorithms, strongest first.
-    pub const ALL: [ChecksumAlg; 6] = [
+    pub const ALL: [ChecksumAlg; 9] = [
         ChecksumAlg::Sha256,
         ChecksumAlg::Sha512,
         ChecksumAlg::Sha384,
+        ChecksumAlg::Blake2b512,
+        ChecksumAlg::Blake2s256,
+        ChecksumAlg::Sha224,
         ChecksumAlg::Sha1,
         ChecksumAlg::Md5,
         ChecksumAlg::Crc32,
@@ -118,6 +147,9 @@ impl ChecksumAlg {
             ChecksumAlg::Sha256 => "sha256",
             ChecksumAlg::Sha512 => "sha512",
             ChecksumAlg::Sha384 => "sha384",
+            ChecksumAlg::Blake2b512 => "blake2b512",
+            ChecksumAlg::Blake2s256 => "blake2s256",
+            ChecksumAlg::Sha224 => "sha224",
             ChecksumAlg::Sha1 => "sha1",
             ChecksumAlg::Md5 => "md5",
             ChecksumAlg::Crc32 => "crc32",
@@ -130,6 +162,9 @@ impl ChecksumAlg {
             ChecksumAlg::Sha256 => "SHA-256",
             ChecksumAlg::Sha512 => "SHA-512",
             ChecksumAlg::Sha384 => "SHA-384",
+            ChecksumAlg::Blake2b512 => "BLAKE2b-512",
+            ChecksumAlg::Blake2s256 => "BLAKE2s-256",
+            ChecksumAlg::Sha224 => "SHA-224",
             ChecksumAlg::Sha1 => "SHA-1",
             ChecksumAlg::Md5 => "MD5",
             ChecksumAlg::Crc32 => "CRC-32",
@@ -142,6 +177,9 @@ impl ChecksumAlg {
             ChecksumAlg::Sha256 => 64,
             ChecksumAlg::Sha512 => 128,
             ChecksumAlg::Sha384 => 96,
+            ChecksumAlg::Blake2b512 => 128,
+            ChecksumAlg::Blake2s256 => 64,
+            ChecksumAlg::Sha224 => 56,
             ChecksumAlg::Sha1 => 40,
             ChecksumAlg::Md5 => 32,
             ChecksumAlg::Crc32 => 8,
@@ -165,6 +203,11 @@ impl ChecksumAlg {
             "SHA256" => Some(ChecksumAlg::Sha256),
             "SHA512" => Some(ChecksumAlg::Sha512),
             "SHA384" => Some(ChecksumAlg::Sha384),
+            "SHA224" => Some(ChecksumAlg::Sha224),
+            // BSD `cksum`/coreutils --tag spellings, plus the
+            // short forms some tools write.
+            "BLAKE2B512" | "BLAKE2B" | "B2" => Some(ChecksumAlg::Blake2b512),
+            "BLAKE2S256" | "BLAKE2S" => Some(ChecksumAlg::Blake2s256),
             "SHA1" => Some(ChecksumAlg::Sha1),
             "MD5" => Some(ChecksumAlg::Md5),
             _ => None,
@@ -182,6 +225,20 @@ impl ChecksumAlg {
             (".sha512", ChecksumAlg::Sha512),
             (".sha384sum", ChecksumAlg::Sha384),
             (".sha384", ChecksumAlg::Sha384),
+            (".sha224sum", ChecksumAlg::Sha224),
+            (".sha224", ChecksumAlg::Sha224),
+            (".blake2b512sum", ChecksumAlg::Blake2b512),
+            (".blake2b512", ChecksumAlg::Blake2b512),
+            (".blake2bsum", ChecksumAlg::Blake2b512),
+            (".blake2b", ChecksumAlg::Blake2b512),
+            (".b2sum", ChecksumAlg::Blake2b512),
+            (".b2", ChecksumAlg::Blake2b512),
+            (".blake2s256sum", ChecksumAlg::Blake2s256),
+            (".blake2s256", ChecksumAlg::Blake2s256),
+            (".blake2ssum", ChecksumAlg::Blake2s256),
+            (".blake2s", ChecksumAlg::Blake2s256),
+            (".b2ssum", ChecksumAlg::Blake2s256),
+            (".b2s", ChecksumAlg::Blake2s256),
             (".sha1sum", ChecksumAlg::Sha1),
             (".sha1", ChecksumAlg::Sha1),
             (".md5sum", ChecksumAlg::Md5),
@@ -198,6 +255,14 @@ impl ChecksumAlg {
             "sha256sums" | "sha256sum" => Some(ChecksumAlg::Sha256),
             "sha512sums" | "sha512sum" => Some(ChecksumAlg::Sha512),
             "sha384sums" | "sha384sum" => Some(ChecksumAlg::Sha384),
+            "sha224sums" | "sha224sum" => Some(ChecksumAlg::Sha224),
+            // GNU b2sum's conventional names. Bare "blake2sums"
+            // is BLAKE2b-512 in the wild (b2sum default); the
+            // s-variant always spells out its 256.
+            "b2sums" | "b2sum" | "blake2sums" | "blake2sum" | "blake2b512sums"
+            | "blake2b512sum" | "blake2bsums" | "blake2bsum" => Some(ChecksumAlg::Blake2b512),
+            "blake2s256sums" | "blake2s256sum" | "blake2ssums" | "blake2ssum" | "b2ssums"
+            | "b2ssum" => Some(ChecksumAlg::Blake2s256),
             "sha1sums" | "sha1sum" => Some(ChecksumAlg::Sha1),
             "md5sums" | "md5sum" => Some(ChecksumAlg::Md5),
             "crc32sums" => Some(ChecksumAlg::Crc32),
@@ -205,13 +270,32 @@ impl ChecksumAlg {
         }
     }
 
-    /// Algorithm whose digest is exactly `len` hex chars. Every
-    /// supported length is unique, so a GNU line names its
-    /// algorithm by digest length alone.
+    /// Default algorithm for a GNU line whose digest is exactly
+    /// `len` hex chars, with no manifest-name context. Most
+    /// lengths are unique; the colliding ones default to the
+    /// SHA-2 reading (64 -> SHA-256, 128 -> SHA-512) because
+    /// that is what an unnamed manifest overwhelmingly is.
+    /// [`ChecksumAlg::from_hex_len_hinted`] applies the
+    /// manifest-name hint that names BLAKE2 instead.
     pub fn from_hex_len(len: usize) -> Option<ChecksumAlg> {
         ChecksumAlg::ALL
             .into_iter()
             .find(|alg| alg.hex_len() == len)
+    }
+
+    /// Algorithm for a GNU line of `len` hex chars in a manifest
+    /// whose file name implies `hint` (see
+    /// [`ChecksumAlg::from_manifest_name`]). The hint wins only
+    /// when its digest length matches the line -- a `B2SUMS`
+    /// file's 128-hex lines are BLAKE2b-512, but a 64-hex line
+    /// inside it is still read by length (SHA-256), never
+    /// force-fit to the hint. Without a matching hint this is
+    /// [`ChecksumAlg::from_hex_len`].
+    pub fn from_hex_len_hinted(len: usize, hint: Option<ChecksumAlg>) -> Option<ChecksumAlg> {
+        match hint {
+            Some(alg) if alg.hex_len() == len => Some(alg),
+            _ => ChecksumAlg::from_hex_len(len),
+        }
     }
 }
 
@@ -265,6 +349,9 @@ fn hash_file_alg_capped(
         Sha256(foundation::crypto::Sha256),
         Sha512(foundation::crypto::Sha512),
         Sha384(foundation::crypto::Sha512),
+        Sha224(foundation::crypto::Sha224),
+        Blake2b512(foundation::crypto::Blake2b512),
+        Blake2s256(foundation::crypto::Blake2s256),
         Sha1(foundation::crypto::Sha1),
         Md5(crate::smb::Md5),
         Crc32(u32),
@@ -274,6 +361,9 @@ fn hash_file_alg_capped(
             match self {
                 Hasher::Sha256(h) => h.update(data),
                 Hasher::Sha512(h) | Hasher::Sha384(h) => h.update(data),
+                Hasher::Sha224(h) => h.update(data),
+                Hasher::Blake2b512(h) => h.update(data),
+                Hasher::Blake2s256(h) => h.update(data),
                 Hasher::Sha1(h) => h.update(data),
                 Hasher::Md5(h) => h.update(data),
                 Hasher::Crc32(crc) => *crc = crate::archive::crc32_update(*crc, data),
@@ -284,6 +374,9 @@ fn hash_file_alg_capped(
                 Hasher::Sha256(h) => to_hex(&h.finalize()),
                 Hasher::Sha512(h) => to_hex(&h.finalize()),
                 Hasher::Sha384(h) => to_hex(&h.finalize_sha384()),
+                Hasher::Sha224(h) => to_hex(&h.finalize()),
+                Hasher::Blake2b512(h) => to_hex(&h.finalize()),
+                Hasher::Blake2s256(h) => to_hex(&h.finalize()),
                 Hasher::Sha1(h) => to_hex(&h.finalize()),
                 Hasher::Md5(h) => to_hex(&h.finalize()),
                 Hasher::Crc32(crc) => format!("{:08x}", crc ^ 0xFFFF_FFFF),
@@ -294,6 +387,9 @@ fn hash_file_alg_capped(
         ChecksumAlg::Sha256 => Hasher::Sha256(foundation::crypto::Sha256::new()),
         ChecksumAlg::Sha512 => Hasher::Sha512(foundation::crypto::Sha512::new()),
         ChecksumAlg::Sha384 => Hasher::Sha384(foundation::crypto::Sha512::new_sha384()),
+        ChecksumAlg::Sha224 => Hasher::Sha224(foundation::crypto::Sha224::new()),
+        ChecksumAlg::Blake2b512 => Hasher::Blake2b512(foundation::crypto::Blake2b512::new()),
+        ChecksumAlg::Blake2s256 => Hasher::Blake2s256(foundation::crypto::Blake2s256::new()),
         ChecksumAlg::Sha1 => Hasher::Sha1(foundation::crypto::Sha1::new()),
         ChecksumAlg::Md5 => Hasher::Md5(crate::smb::Md5::new()),
         ChecksumAlg::Crc32 => Hasher::Crc32(0xFFFF_FFFF),
@@ -610,7 +706,12 @@ pub fn build_manifest(
 /// `\`-escaping when a path needs it); CRC-32 entries use the
 /// SFV shape (`<path> <8 uppercase hex>`) every SFV tool reads.
 /// Order is preserved; `build_manifest` already sorts. A mixed
-/// manifest round-trips through [`parse_manifest`].
+/// manifest round-trips through [`parse_manifest`], except
+/// BLAKE2 entries: their GNU lines collide in length with
+/// SHA-512/SHA-256, so they round-trip only through
+/// [`parse_manifest_named`] under a BLAKE2 manifest name
+/// (`B2SUMS`, `*.b2`, ...) -- exactly like GNU `b2sum -c`,
+/// which knows its algorithm from the tool, not the line.
 pub fn format_manifest(entries: &[ManifestEntry]) -> String {
     let mut out = String::new();
     for entry in entries {
@@ -765,8 +866,12 @@ pub fn parse_manifest(text: &str) -> ManifestParse {
 }
 
 /// [`parse_manifest`] plus the manifest's own file name, which
-/// unlocks the bare-digest sidecar form: `ubuntu.iso.sha256`
-/// (or `.md5` / `.sha1` / `.sha512` / `.sfv`) holding only the
+/// names the algorithm for colliding-length GNU lines
+/// (`B2SUMS` 128-hex = BLAKE2b-512, `*.b2s` 64-hex =
+/// BLAKE2s-256; a hint whose length disagrees with a line is
+/// ignored for that line) and unlocks the bare-digest sidecar
+/// form: `ubuntu.iso.sha256`
+/// (or `.md5` / `.sha1` / `.sha512` / `.b2` / `.sfv`) holding only the
 /// hex digest names its target by stripping the algorithm
 /// extension. A bare digest without that name context is an
 /// error, never a guess -- and a conventional stem
@@ -818,12 +923,14 @@ pub fn parse_manifest_named(text: &str, manifest_name: Option<&str>) -> Manifest
                 Some(rest) => (true, rest),
                 None => (false, line),
             };
-            // GNU: <hex> <space|*>path, algorithm by digest length.
-            // The digest is the leading hex run; it must be
-            // followed by space + marker so a path that merely
-            // starts with hex letters is not misread.
+            // GNU: <hex> <space|*>path, algorithm by digest
+            // length, with the manifest-name hint breaking the
+            // BLAKE2/SHA-2 length collisions. The digest is the
+            // leading hex run; it must be followed by space +
+            // marker so a path that merely starts with hex
+            // letters is not misread.
             let hex_len = body.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
-            if let Some(alg) = ChecksumAlg::from_hex_len(hex_len).filter(|alg| {
+            if let Some(alg) = ChecksumAlg::from_hex_len_hinted(hex_len, hint_alg).filter(|alg| {
                 *alg != ChecksumAlg::Crc32 && body.as_bytes().get(hex_len) == Some(&b' ')
             }) {
                 let (hex, rest) = body.split_at(hex_len);
@@ -942,11 +1049,25 @@ fn sidecar_target_name(manifest_name: &str) -> Option<String> {
         ".sha256sum",
         ".sha512sum",
         ".sha384sum",
+        ".sha224sum",
+        ".blake2b512sum",
+        ".blake2s256sum",
+        ".blake2bsum",
+        ".blake2ssum",
+        ".b2ssum",
+        ".b2sum",
         ".sha1sum",
         ".md5sum",
         ".sha256",
         ".sha512",
         ".sha384",
+        ".sha224",
+        ".blake2b512",
+        ".blake2s256",
+        ".blake2b",
+        ".blake2s",
+        ".b2s",
+        ".b2",
         ".sha1",
         ".md5",
         ".sfv",
@@ -962,6 +1083,7 @@ fn sidecar_target_name(manifest_name: &str) -> Option<String> {
     }
     match stem.to_ascii_lowercase().as_str() {
         "checksums" | "checksum" | "sums" | "sha256sums" | "sha512sums" | "sha384sums"
+        | "sha224sums" | "b2sums" | "blake2sums" | "blake2b512sums" | "blake2s256sums"
         | "sha1sums" | "md5sums" | "crc32sums" => None,
         _ => Some(stem.to_string()),
     }
@@ -1199,8 +1321,8 @@ fn verify_one(
 }
 
 /// True for names conventionally holding a checksum manifest
-/// of any supported algorithm (`SHA256SUMS`, `MD5SUMS`,
-/// `release.iso.sha512`, `files.sfv`, ...).
+/// of any supported algorithm (`SHA256SUMS`, `B2SUMS`,
+/// `SHA224SUMS`, `MD5SUMS`, `release.iso.b2`, `files.sfv`, ...).
 pub fn is_manifest_name(name: &str) -> bool {
     MANIFEST_CANDIDATES
         .iter()
@@ -1724,7 +1846,14 @@ mod tests {
                 assert!(text.contains("a.txt 352441C2"), "{text}");
                 assert!(text.contains("sub/b.txt CBF43926"), "{text}");
             }
-            let parse = parse_manifest(&text);
+            // BLAKE2 GNU lines collide with SHA-512/SHA-256
+            // lengths: they round-trip under a BLAKE2 manifest
+            // name, everything else unnamed.
+            let parse = match alg {
+                ChecksumAlg::Blake2b512 => parse_manifest_named(&text, Some("B2SUMS")),
+                ChecksumAlg::Blake2s256 => parse_manifest_named(&text, Some("checksums.b2s")),
+                _ => parse_manifest(&text),
+            };
             assert!(parse.errors.is_empty(), "{alg:?}: {:?}", parse.errors);
             assert_eq!(parse.entries, build.entries, "{alg:?}");
             let report = verify_manifest(
@@ -1789,7 +1918,7 @@ mod tests {
              ../escape.txt {CRC32_ABC}\n\
              {} *a.txt\n\
              deadbeefcafe not-a-manifest.txt\n\
-             SHA224 (a.txt) = {}\n",
+             BLAKE2B512 (a.txt) = {}\n",
             "a".repeat(48),
             "b".repeat(56),
         );
@@ -1858,6 +1987,9 @@ mod tests {
                 ChecksumAlg::Sha256 => sha256_hex(&data),
                 ChecksumAlg::Sha512 => to_hex(&foundation::crypto::sha512(&data)),
                 ChecksumAlg::Sha384 => to_hex(&foundation::crypto::sha384(&data)),
+                ChecksumAlg::Sha224 => to_hex(&foundation::crypto::sha224(&data)),
+                ChecksumAlg::Blake2b512 => to_hex(&foundation::crypto::blake2b512(&data)),
+                ChecksumAlg::Blake2s256 => to_hex(&foundation::crypto::blake2s256(&data)),
                 ChecksumAlg::Sha1 => to_hex(&foundation::crypto::sha1(&data)),
                 ChecksumAlg::Md5 => to_hex(&crate::smb::md5(&data)),
                 ChecksumAlg::Crc32 => format!("{:08x}", crate::archive::crc32(&data)),
@@ -1873,6 +2005,186 @@ mod tests {
             hasher.update(&data[len / 2..]);
             assert_eq!(hasher.finalize(), crate::smb::md5(&data), "len {len}");
         }
+    }
+
+    // --- SHA-224 / BLAKE2 manifests (chief lane 1, 2026-12-22) ---
+
+    const SHA224_ABC: &str = "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7";
+    const B2B_ABC: &str = "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923";
+    const B2S_ABC: &str = "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982";
+
+    #[test]
+    fn sha224_unique_length_parses_unnamed_and_bsd() {
+        let text = format!("{SHA224_ABC} *a.txt\nSHA224 (b.txt) = {SHA224_ABC}\n");
+        let parse = parse_manifest(&text);
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries.len(), 2);
+        assert!(parse
+            .entries
+            .iter()
+            .all(|e| e.algorithm == ChecksumAlg::Sha224 && !e.is_weak()));
+        assert_eq!(ChecksumAlg::Sha224.tag(), "sha224");
+        assert_eq!(ChecksumAlg::Sha224.label(), "SHA-224");
+        assert_eq!(ChecksumAlg::from_hex_len(56), Some(ChecksumAlg::Sha224));
+    }
+
+    #[test]
+    fn blake2_gnu_lines_need_the_manifest_name_hint() {
+        // Unnamed: colliding lengths read as SHA-512 / SHA-256,
+        // the overwhelmingly common unnamed manifest.
+        let text = format!("{B2B_ABC} *a.txt\n{B2S_ABC} *b.txt\n");
+        let parse = parse_manifest(&text);
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Sha512);
+        assert_eq!(parse.entries[1].algorithm, ChecksumAlg::Sha256);
+        // B2SUMS names the 128-hex line BLAKE2b-512; the 64-hex
+        // line's length disagrees with the hint, so it is still
+        // read by length, never force-fit.
+        let parse = parse_manifest_named(&text, Some("B2SUMS"));
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Blake2b512);
+        assert_eq!(parse.entries[1].algorithm, ChecksumAlg::Sha256);
+        // A BLAKE2s name names the 64-hex line; 128 stays SHA-512.
+        let parse = parse_manifest_named(&text, Some("checksums.b2s"));
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Sha512);
+        assert_eq!(parse.entries[1].algorithm, ChecksumAlg::Blake2s256);
+        // Sidecar-style names hint the same way for GNU lines.
+        let parse = parse_manifest_named(&text, Some("release.iso.b2"));
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Blake2b512);
+        // A SHA-512 name over a BLAKE2 digest keeps SHA-512: the
+        // hint is the publisher's claim, verification decides.
+        let parse = parse_manifest_named(&text, Some("SHA512SUMS"));
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Sha512);
+        assert!(!ChecksumAlg::Blake2b512.is_weak());
+        assert!(!ChecksumAlg::Blake2s256.is_weak());
+        assert_eq!(ChecksumAlg::Blake2b512.tag(), "blake2b512");
+        assert_eq!(ChecksumAlg::Blake2s256.label(), "BLAKE2s-256");
+    }
+
+    #[test]
+    fn blake2_bsd_tags_name_the_algorithm_without_a_hint() {
+        let text = format!(
+            "BLAKE2B512 (a.txt) = {B2B_ABC}\n\
+             BLAKE2S256 (b name.txt) = {B2S_ABC}\n\
+             BLAKE2b-512 (c.txt) = {B2B_ABC}\n\
+             BLAKE2B512 (bad.txt) = {B2S_ABC}\n"
+        );
+        let parse = parse_manifest(&text);
+        assert_eq!(parse.entries.len(), 3, "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Blake2b512);
+        assert_eq!(parse.entries[1].algorithm, ChecksumAlg::Blake2s256);
+        assert_eq!(parse.entries[1].path, "b name.txt");
+        assert_eq!(parse.entries[2].algorithm, ChecksumAlg::Blake2b512);
+        // Wrong-length digest for the tag: error, not reinterpreted.
+        assert_eq!(parse.errors.len(), 1);
+        assert!(parse.errors[0].reason.contains("BLAKE2b-512"));
+    }
+
+    #[test]
+    fn blake2_and_sha224_sidecars_and_names() {
+        for (name, alg) in [
+            ("SHA224SUMS", ChecksumAlg::Sha224),
+            ("sha224sums.txt", ChecksumAlg::Sha224),
+            ("checksums.sha224", ChecksumAlg::Sha224),
+            ("B2SUMS", ChecksumAlg::Blake2b512),
+            ("b2sums.txt", ChecksumAlg::Blake2b512),
+            ("BLAKE2SUMS", ChecksumAlg::Blake2b512),
+            ("checksums.b2", ChecksumAlg::Blake2b512),
+            ("checksums.blake2s256", ChecksumAlg::Blake2s256),
+            ("release.iso.sha224", ChecksumAlg::Sha224),
+            ("release.iso.b2", ChecksumAlg::Blake2b512),
+            ("release.iso.b2s", ChecksumAlg::Blake2s256),
+            ("release.iso.blake2b", ChecksumAlg::Blake2b512),
+        ] {
+            assert!(is_manifest_name(name), "{name}");
+            assert_eq!(ChecksumAlg::from_manifest_name(name), Some(alg), "{name}");
+        }
+        // Bare-digest sidecars: target + algorithm from the name.
+        let parse = parse_manifest_named(&format!("{B2B_ABC}\n"), Some("release.iso.b2"));
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].path, "release.iso");
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Blake2b512);
+        let parse = parse_manifest_named(&format!("{SHA224_ABC}\n"), Some("release.iso.sha224"));
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Sha224);
+        // Length disagreeing with the sidecar name is malformed,
+        // even though 64 hex is a real digest length elsewhere.
+        let parse = parse_manifest_named(&format!("{B2S_ABC}\n"), Some("release.iso.b2"));
+        assert!(parse.entries.is_empty());
+        assert_eq!(parse.errors.len(), 1);
+        // Conventional BLAKE2/SHA-224 stems name no target.
+        for name in ["checksums.b2", "B2SUMS.txt", "checksums.sha224"] {
+            let digest = if name.contains("224") {
+                SHA224_ABC
+            } else {
+                B2B_ABC
+            };
+            let parse = parse_manifest_named(&format!("{digest}\n"), Some(name));
+            assert!(parse.entries.is_empty(), "{name}");
+        }
+        // Lookup: B2SUMS beats legacy, SHA256SUMS still wins.
+        let dir = TempDir::new("find-b2");
+        dir.write("MD5SUMS", b"");
+        dir.write("B2SUMS", b"");
+        assert_eq!(find_manifest(dir.path()), Some(dir.path().join("B2SUMS")));
+        dir.write("SHA224SUMS", b"");
+        assert_eq!(find_manifest(dir.path()), Some(dir.path().join("B2SUMS")));
+        dir.write("SHA256SUMS", b"");
+        assert_eq!(
+            find_manifest(dir.path()),
+            Some(dir.path().join("SHA256SUMS"))
+        );
+    }
+
+    #[test]
+    fn verify_sha224_blake2_and_hint_mismatch_fails() {
+        let dir = TempDir::new("verify-b2");
+        dir.write("a.txt", b"abc");
+        let text = format!("{B2B_ABC} *a.txt\n{B2S_ABC} *a.txt\n{SHA224_ABC} *a.txt\n");
+        // Same path under three algorithms (hint names only the
+        // 128-hex line; BSD-free 64-hex reads SHA-256 here, so
+        // verify the BLAKE2s entry via its BSD tag instead).
+        let parse = parse_manifest_named(&text, Some("B2SUMS"));
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        let bsd = parse_manifest(&format!("BLAKE2S256 (a.txt) = {B2S_ABC}\n"));
+        let mut entries = parse.entries.clone();
+        entries[1] = bsd.entries[0].clone();
+        let report = verify_manifest(
+            dir.path(),
+            &entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert!(report.is_clean(), "{:?}", report.results);
+        assert_eq!(report.ok_count(), 3);
+        assert_eq!(report.weak_ok_count(), 0);
+        assert_eq!(
+            report.algorithms(),
+            [
+                ChecksumAlg::Blake2b512,
+                ChecksumAlg::Blake2s256,
+                ChecksumAlg::Sha224
+            ]
+        );
+        // The unnamed reading of the same text (SHA-512/SHA-256)
+        // must mismatch, never silently pass under BLAKE2.
+        let unnamed = parse_manifest(&text);
+        let report = verify_manifest(
+            dir.path(),
+            &unnamed.entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert_eq!(report.ok_count(), 1, "{:?}", report.results);
+        assert!(!report.is_clean());
+        // Tamper fails every new algorithm.
+        dir.write("a.txt", b"abd");
+        let report = verify_manifest(
+            dir.path(),
+            &entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert_eq!(report.ok_count(), 0);
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub mod presenter_view;
 pub mod print;
 pub mod print_titles;
 pub mod readability;
+pub mod regex_funcs;
 pub mod regress;
 #[cfg(test)]
 mod roundtrip;

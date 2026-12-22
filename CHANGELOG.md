@@ -7,6 +7,135 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
+- **Checksum verify/create covers SHA-224, BLAKE2b-512 and
+  BLAKE2s-256** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented gap left by the multi-algorithm
+  manifest bundle. Core `checksum` gains the three
+  `ChecksumAlg` variants: SHA-224 by its unique 56-hex length,
+  BLAKE2 by manifest-name hint (`B2SUMS`/`BLAKE2SUMS`/`*.b2`/
+  `*.b2s`, length-checked per line -- unnamed 128/64-hex GNU
+  lines still read as SHA-512/SHA-256, never guessed) and BSD
+  `BLAKE2B512`/`BLAKE2S256` tags; candidates and bare-digest
+  sidecars cover `SHA224SUMS`/`*.sha224`/`*.b2`/`*.b2s`, lookup
+  strongest-first. Foundation gains streaming
+  `Sha224`/`Blake2b512`/`Blake2s256` (existing `sha2`; `blake2
+  =0.11.0` promoted from the argon2 backend already in the
+  tree, no new package, sequential unkeyed mode only --
+  BLAKE2sp tree mode stays own code). Explorer and agent
+  verify pick it up through the existing named-parse path;
+  none of the three counts as weak. Honest limits: create UI
+  still SHA-256 only, and no real-download/`b2sum`-producer
+  corpus proof yet (VM vector tests: FIPS 180-4 / RFC 7693).
+
+### Browser: installed-extension registry + DNR enforcement model (2026-12-22)
+- **Installed extensions now have a registry that decides**
+  (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_registry.rs` sits above
+  the manifest/package/declarativeNetRequest models:
+  consent-gated install/update/uninstall (unsigned packages
+  need explicit opt-in, downgrades and vetting-level drops
+  refuse without explicit consent, permission/host escalation
+  on update is named in warnings), enable/disable, optional
+  permission and host-pattern grant/revoke (user-revoked host
+  access stays revoked across updates), static-ruleset
+  enable/disable (`updateEnabledRulesets` model, atomic,
+  Chrome caps), atomic dynamic/session rule updates (JSON
+  add/remove through the same validation as static rulesets,
+  duplicate/unknown/cap refusals apply nothing), and
+  cross-extension request evaluation with per-extension
+  permission + host-access enforcement -- plain
+  `declarativeNetRequest` vs `...WithHostAccess`-only,
+  redirect/modifyHeaders host-access gating, condition-matched
+  but inert rules reported as suppressed, priority + action
+  precedence across extensions, modifyHeaders merged across
+  extensions, per-tab allowAllRequests frame grants, and
+  permission-gated matched-rule feedback (`getMatchedRules`
+  model). Content-script, web-accessible-resource, and
+  `chrome-extension://` URL queries answer from the registry,
+  and the whole registry persists in a bounded
+  length-prefixed state format that re-validates manifests,
+  rulesets, and grants on load (session rules and feedback
+  history excluded by design; tampered state refuses whole).
+- Honest limits: the registry decides, it does not execute --
+  still no extension runtime, content-script injection,
+  background hosting, `chrome.*` API, install/consent UI, or
+  update checks, and evaluation is not yet wired into the
+  live fetch path (see `crates/crabby-browser/GAPS.md`). VM
+  tests only; the Browser TLS ROOT-store fix still awaits
+  Roshan's real-Windows retest.
+### Mail: JIS X 0213 charsets (2026-12-22)
+- **JIS X 0213 mail decodes in all three of its forms**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  GAPS-owed ISO-2022-JP states: ISO-2022-JP-3/2004
+  designations `ESC $ ( O` (plane 1, 2000 revision),
+  `ESC $ ( P` (plane 2), and `ESC $ ( Q` (plane 1, 2004)
+  were refused as unknown escapes and now decode, as do the
+  sibling EUC-JISX0213/EUC-JIS-2004 (0x8F plane-2) and
+  Shift_JISX0213/Shift_JIS-2004 encodings (the
+  `shift-jisx0213` label previously mis-decoded as CP932).
+  Generated plane-1 (8,772 single-scalar + 25 two-scalar
+  sequences) and plane-2 (2,436) tables, astral scalars
+  included; the ten code points added by the 2004 revision
+  are refused under the 2000-revision labels/states, and
+  plane-2 93-27 reads U+9B1D (2000) vs U+9B1C (2004) in the
+  EUC/Shift_JIS forms. Wired through `decode_charset`, so
+  bodies, RFC 2047 encoded-words, and RFC 2231 parameters
+  all gain it. Honest limits: decode-only, 0x8F codes
+  outside the assigned plane-2 rows are refused rather
+  than reinterpreted as JIS X 0212, no real-provider
+  Japanese mailbox corpus proof yet, Mail real-Windows
+  launch retest still owed.
+### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
+- **Excel's regex functions are real evaluated functions**
+  (AI-assisted, Roshan-directed; chief lane 4), previously
+  absent entirely. New bounded pure-Rust backtracking engine
+  (`crates/crabby-office/src/regex_funcs.rs`, no new deps):
+  classes/ranges/POSIX classes, `\d\w\s` + negations,
+  anchors and `\b`, capturing/non-capturing/named groups,
+  alternation, greedy/lazy quantifiers incl. `{n,m}`,
+  backreferences, lookahead, inline `(?i)`/`(?m)`/`(?s)`
+  flags, `\Q...\E`; a hard step budget turns catastrophic
+  patterns into `#VALUE!` instead of a hung recalc.
+  `REGEXTEST(text,pattern,[case_sensitivity])`,
+  `REGEXEXTRACT(text,pattern,[return_mode],[case_sensitivity])`
+  (mode 0 first match broadcasting over array text, mode 1
+  all matches spilling down a column, mode 2 capture groups
+  spilling across a row; no match `#N/A`), and
+  `REGEXREPLACE(text,pattern,replacement,[occurrence],
+  [case_sensitivity])` (occurrence 0 = all, negative counts
+  from the end, `$1`/`$&`/`$$`/`${name}` replacement refs).
+  All three carry `_xlfn.` in .xlsx and `COM.MICROSOFT.*` in
+  .ods and strip back to live functions on import. Honest
+  limits: lookbehind is a compile error (`#VALUE!`), atomic
+  groups parse as plain groups, possessive quantifiers as
+  greedy; Excel/LibreOffice recalculation unverified (testing
+  backlog); no GUI function-picker entry yet.
+### Search: clipboard store refresh (2026-12-22)
+- **Clipboard results stay current without restarting the
+  overlay** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented load-once-at-startup limit. The
+  store-backed clipboard provider stamp-checks the Crabby
+  Clipboard store and its last-good backup (identity/length/
+  mtime) on every query/note/status call and reloads
+  read-only when either changes: new copies appear, removed
+  entries stop showing, a store created after startup goes
+  live, and a deleted store clears its entries instead of
+  leaving deleted history searchable. An unreadable primary
+  recovers from the backup copy with the provider note
+  saying so (previously backup recovery was bypassed when
+  the primary was missing and never surfaced); a store that
+  becomes unreadable keeps the last loaded entries, labelled
+  in the note, without re-reading the same broken files on
+  every keystroke. Sensitive entries stay excluded on every
+  refresh. Demo/injected/host-snapshot providers are fixed
+  and never refresh, and their notes no longer claim to be a
+  live store. No visual change (provider note text only), so
+  Light/Dark/Glass are unchanged; still owed: a canonical
+  default clipboard store path shared by Clipboard/Search/
+  shell, and real-host proof with the Clipboard app writing
+  the store live.
+
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,
   AI-assisted): proof round 9 across bundle/crdtmerge/exchange/

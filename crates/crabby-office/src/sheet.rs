@@ -6191,6 +6191,37 @@ fn text_before_after(
     }
 }
 
+/// First-match `REGEXEXTRACT` (return_mode 0) for one
+/// compiled pattern: the matched text, `#N/A` when the
+/// pattern does not match, `#VALUE!` when matching exhausts
+/// its step budget.
+fn regex_extract_first(re: &crate::regex_funcs::Regex, text: &str) -> Result<CellValue, String> {
+    match re.find_first(text) {
+        Ok(Some(m)) => Ok(CellValue::Text(crate::regex_funcs::slice_chars(
+            text, m.start, m.end,
+        ))),
+        Ok(None) => Err("#N/A".into()),
+        Err(()) => Err("#VALUE!".into()),
+    }
+}
+
+/// One broadcast element of mode-0 `REGEXEXTRACT`.
+fn regex_extract_scalar(
+    text_value: &CellValue,
+    pattern_value: &CellValue,
+    case_insensitive: bool,
+) -> Result<CellValue, String> {
+    if let CellValue::Error(e) = text_value {
+        return Err(e.clone());
+    }
+    if let CellValue::Error(e) = pattern_value {
+        return Err(e.clone());
+    }
+    let re = crate::regex_funcs::Regex::compile(&pattern_value.display(), case_insensitive)
+        .map_err(|_| "#VALUE!".to_string())?;
+    regex_extract_first(&re, &text_value.display())
+}
+
 fn broadcast_dims(a: &ArrayGrid, b: &ArrayGrid) -> Result<(usize, usize), String> {
     let rows = a.height().max(b.height());
     let cols = a.width().max(b.width());
@@ -6285,6 +6316,8 @@ fn is_elementwise_function(name: &str) -> bool {
             | "UNICODE"
             | "CLEAN"
             | "VALUETOTEXT"
+            | "REGEXTEST"
+            | "REGEXREPLACE"
     )
 }
 
@@ -7207,6 +7240,99 @@ impl Sheet {
                     },
                 }
             }
+            "REGEXEXTRACT" => {
+                // REGEXEXTRACT(text, pattern, [return_mode],
+                // [case_sensitivity]): mode 0 first match
+                // (broadcasts over array text/pattern), mode 1
+                // every match as a column, mode 2 capture
+                // groups of the first match as a row. Modes
+                // 1/2 take scalar text/pattern only. No match
+                // is #N/A; an invalid pattern or option is
+                // #VALUE!.
+                arity(2, 4)?;
+                let mode = self.scalar_num_arg(args, 2, 0.0, visiting)? as i64;
+                let case = self.scalar_num_arg(args, 3, 0.0, visiting)? as i64;
+                if !matches!(mode, 0..=2) || !matches!(case, 0 | 1) {
+                    return Err("#VALUE!".into());
+                }
+                if mode == 0 && (contains_array(&args[0]) || contains_array(&args[1])) {
+                    let texts = self.eval_array(&args[0], visiting)?;
+                    let patterns = self.eval_array(&args[1], visiting)?;
+                    let (rows, cols) = broadcast_dims(&texts, &patterns)?;
+                    let mut out = Vec::with_capacity(rows);
+                    for r in 0..rows {
+                        let mut line = Vec::with_capacity(cols);
+                        for c in 0..cols {
+                            line.push(
+                                match regex_extract_scalar(
+                                    &broadcast_get(&texts, r, c),
+                                    &broadcast_get(&patterns, r, c),
+                                    case == 1,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => CellValue::Error(e),
+                                },
+                            );
+                        }
+                        out.push(line);
+                    }
+                    return ArrayGrid::new(out);
+                }
+                let text_value = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &text_value {
+                    return Err(e.clone());
+                }
+                let pattern_value = self.eval(&args[1], visiting)?;
+                if let CellValue::Error(e) = &pattern_value {
+                    return Err(e.clone());
+                }
+                let text = text_value.display();
+                let re = crate::regex_funcs::Regex::compile(&pattern_value.display(), case == 1)
+                    .map_err(|_| "#VALUE!".to_string())?;
+                match mode {
+                    0 => Ok(ArrayGrid::scalar(regex_extract_first(&re, &text)?)),
+                    1 => {
+                        let matches = re.find_all(&text).map_err(|_| "#VALUE!".to_string())?;
+                        if matches.is_empty() {
+                            return Err("#N/A".into());
+                        }
+                        if matches.len() > spill::MAX_SPILL_CELLS {
+                            return Err("#VALUE!".into());
+                        }
+                        ArrayGrid::new(
+                            matches
+                                .iter()
+                                .map(|m| {
+                                    vec![CellValue::Text(crate::regex_funcs::slice_chars(
+                                        &text, m.start, m.end,
+                                    ))]
+                                })
+                                .collect(),
+                        )
+                    }
+                    _ => {
+                        if re.group_count == 0 {
+                            return Err("#VALUE!".into());
+                        }
+                        let m = re
+                            .find_first(&text)
+                            .map_err(|_| "#VALUE!".to_string())?
+                            .ok_or_else(|| "#N/A".to_string())?;
+                        ArrayGrid::new(vec![m
+                            .groups
+                            .iter()
+                            .map(|g| match g {
+                                Some((start, end)) => CellValue::Text(
+                                    crate::regex_funcs::slice_chars(&text, *start, *end),
+                                ),
+                                // A group that did not
+                                // participate spills #N/A.
+                                None => CellValue::Error("#N/A".into()),
+                            })
+                            .collect()])
+                    }
+                }
+            }
             "TEXTBEFORE" | "TEXTAFTER" => {
                 // Broadcast over the text array (and an array
                 // if_not_found); the delimiter argument keeps
@@ -7446,6 +7572,56 @@ impl Sheet {
                         _ => Err("#N/A".into()),
                     },
                 };
+            }
+            "REGEXTEST" | "REGEXREPLACE" => {
+                // REGEXTEST(text, pattern, [case_sensitivity])
+                // and REGEXREPLACE(text, pattern, replacement,
+                // [occurrence], [case_sensitivity]). Both
+                // broadcast elementwise over array arguments.
+                // case_sensitivity 0 = case-sensitive
+                // (default), 1 = case-insensitive; anything
+                // else, an invalid pattern, or a pattern that
+                // exhausts the matching budget is #VALUE!.
+                let (min, max, case_idx) = if name == "REGEXTEST" {
+                    (2, 3, 2)
+                } else {
+                    (3, 5, 4)
+                };
+                if args.len() < min || args.len() > max {
+                    return Err("#VALUE!".into());
+                }
+                let case = self.scalar_num_arg(args, case_idx, 0.0, visiting)? as i64;
+                if !matches!(case, 0 | 1) {
+                    return Err("#VALUE!".into());
+                }
+                let text_value = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &text_value {
+                    return Err(e.clone());
+                }
+                let pattern_value = self.eval(&args[1], visiting)?;
+                if let CellValue::Error(e) = &pattern_value {
+                    return Err(e.clone());
+                }
+                let text = text_value.display();
+                let re = crate::regex_funcs::Regex::compile(&pattern_value.display(), case == 1)
+                    .map_err(|_| "#VALUE!".to_string())?;
+                if name == "REGEXTEST" {
+                    return Ok(CellValue::Bool(
+                        re.is_match(&text).map_err(|_| "#VALUE!".to_string())?,
+                    ));
+                }
+                let replacement_value = self.eval(&args[2], visiting)?;
+                if let CellValue::Error(e) = &replacement_value {
+                    return Err(e.clone());
+                }
+                let occurrence = self.scalar_num_arg(args, 3, 0.0, visiting)? as i64;
+                let replaced = re
+                    .replace(&text, &replacement_value.display(), occurrence)
+                    .map_err(|_| "#VALUE!".to_string())?;
+                if replaced.chars().count() > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                return Ok(CellValue::Text(replaced));
             }
             "VALUETOTEXT" | "ARRAYTOTEXT" => {
                 // VALUETOTEXT(value, [format]) converts one
@@ -17095,6 +17271,107 @@ mod tests {
         s.set(CellAddr::parse("E1").unwrap(), "=VALUETOTEXT(A1:A2,1)");
         assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "\"Hello\"");
         assert_eq!(s.display(CellAddr::parse("E2").unwrap()), "1234.5");
+    }
+
+    #[test]
+    fn regex_test_extract_replace_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        s.set(addr("H1"), "Order 1234 shipped 2026-12-22");
+        s.set(addr("H2"), "no digits here");
+        s.set(addr("H3"), "ABC-123");
+        // REGEXTEST: match, no match, case sensitivity flag.
+        assert_eq!(put(&mut s, "A1", r#"=REGEXTEST(H1,"\d+")"#), "TRUE");
+        assert_eq!(put(&mut s, "A2", r#"=REGEXTEST(H2,"\d+")"#), "FALSE");
+        assert_eq!(put(&mut s, "A3", r#"=REGEXTEST(H3,"abc")"#), "FALSE");
+        assert_eq!(put(&mut s, "A4", r#"=REGEXTEST(H3,"abc",1)"#), "TRUE");
+        assert_eq!(put(&mut s, "A5", r#"=REGEXTEST(H3,"(?i)abc")"#), "TRUE");
+        // Invalid pattern / option / arity are #VALUE!.
+        assert_eq!(put(&mut s, "A6", r#"=REGEXTEST(H1,"(")"#), "#VALUE!");
+        assert_eq!(put(&mut s, "A7", r#"=REGEXTEST(H1,"a",2)"#), "#VALUE!");
+        assert_eq!(put(&mut s, "A8", r#"=REGEXTEST(H1)"#), "#VALUE!");
+        // REGEXEXTRACT mode 0 (default): first match, #N/A
+        // when absent, composes inside other functions.
+        assert_eq!(put(&mut s, "B1", r#"=REGEXEXTRACT(H1,"\d+")"#), "1234");
+        assert_eq!(put(&mut s, "B2", r#"=REGEXEXTRACT(H2,"\d+")"#), "#N/A");
+        assert_eq!(
+            put(
+                &mut s,
+                "B3",
+                r#"=LEN(REGEXEXTRACT(H1,"\d{4}-\d{2}-\d{2}"))"#
+            ),
+            "10"
+        );
+        assert_eq!(
+            put(&mut s, "B4", r#"=IFERROR(REGEXEXTRACT(H2,"\d+"),"none")"#),
+            "none"
+        );
+        // Mode 1 spills every match down a column.
+        s.set(addr("C1"), r#"=REGEXEXTRACT(H1,"\d+",1)"#);
+        assert_eq!(s.display(addr("C1")), "1234");
+        assert_eq!(s.display(addr("C2")), "2026");
+        assert_eq!(s.display(addr("C4")), "22");
+        assert_eq!(
+            put(&mut s, "C6", r#"=SUM(--REGEXEXTRACT(H1,"\d+",1))"#),
+            "3294"
+        );
+        // Mode 2 spills capture groups across a row; a group
+        // that did not participate is #N/A, and mode 2 with no
+        // groups is #VALUE!.
+        s.set(
+            addr("D1"),
+            r#"=REGEXEXTRACT(H1,"(\d{4})-(\d{2})-(\d{2})",2)"#,
+        );
+        assert_eq!(s.display(addr("D1")), "2026");
+        assert_eq!(s.display(addr("E1")), "12");
+        assert_eq!(s.display(addr("F1")), "22");
+        s.set(addr("D3"), r#"=REGEXEXTRACT("b","(a)|(b)",2)"#);
+        assert_eq!(s.display(addr("D3")), "#N/A");
+        assert_eq!(s.display(addr("E3")), "b");
+        assert_eq!(put(&mut s, "D5", r#"=REGEXEXTRACT(H1,"\d+",2)"#), "#VALUE!");
+        assert_eq!(put(&mut s, "D6", r#"=REGEXEXTRACT(H1,"\d+",3)"#), "#VALUE!");
+        // REGEXREPLACE: all, nth, from-the-end, group refs.
+        assert_eq!(
+            put(&mut s, "E5", r##"=REGEXREPLACE(H1,"\d","#")"##),
+            "Order #### shipped ####-##-##"
+        );
+        assert_eq!(
+            put(&mut s, "E6", r#"=REGEXREPLACE("a1 b2 c3","\d","X",2)"#),
+            "a1 bX c3"
+        );
+        assert_eq!(
+            put(&mut s, "E7", r#"=REGEXREPLACE("a1 b2 c3","\d","X",-1)"#),
+            "a1 b2 cX"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "E8",
+                r#"=REGEXREPLACE("2026-12-22","(\d{4})-(\d{2})-(\d{2})","$3/$2/$1")"#
+            ),
+            "22/12/2026"
+        );
+        assert_eq!(
+            put(&mut s, "E9", r#"=REGEXREPLACE(H2,"\d","X",9)"#),
+            "no digits here"
+        );
+        assert_eq!(
+            put(&mut s, "E10", r#"=REGEXREPLACE("AaA","a","x",0,1)"#),
+            "xxx"
+        );
+        // Broadcast: REGEXTEST/REGEXREPLACE elementwise over a
+        // range, REGEXEXTRACT mode 0 over array text.
+        s.set(addr("G1"), r#"=REGEXTEST(H1:H3,"\d")"#);
+        assert_eq!(s.display(addr("G1")), "TRUE");
+        assert_eq!(s.display(addr("G2")), "FALSE");
+        assert_eq!(s.display(addr("G3")), "TRUE");
+        s.set(addr("G5"), r#"=REGEXEXTRACT(H1:H3,"[A-Z]+")"#);
+        assert_eq!(s.display(addr("G5")), "O");
+        assert_eq!(s.display(addr("G6")), "#N/A");
+        assert_eq!(s.display(addr("G7")), "ABC");
     }
 
     #[test]

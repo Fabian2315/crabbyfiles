@@ -1054,3 +1054,23 @@ array-constant spelling, both capped at 32,767 chars with
 Excel/LibreOffice recalculation of those spellings is
 unverified (testing backlog), and no GUI function-picker
 entry was added (formulas type and evaluate as written).
+
+Leap-49 closed (chief lane 4, 2026-12-22): Sheets
+`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` as real evaluated
+functions (previously absent: no evaluation and no
+`_xlfn.`/`COM.MICROSOFT.*` spellings, so Excel regex formulas
+imported as dead names). Own bounded backtracking engine in
+`src/regex_funcs.rs` (classes/POSIX, `\d\w\s`, anchors/`\b`,
+named groups, greedy/lazy `{n,m}`, backreferences, lookahead,
+inline flags, `\Q...\E`; step budget makes catastrophic
+patterns `#VALUE!`, never a hang). `REGEXEXTRACT` return_mode
+0 first match (broadcasts over array text/pattern), 1 all
+matches as a spill column, 2 capture groups as a spill row
+(non-participating group `#N/A`, no groups `#VALUE!`);
+`REGEXREPLACE` occurrence 0/n/-n with `$1`/`$&`/`$$`/`${name}`
+refs; `case_sensitivity` 0/1 on all three. Still open:
+lookbehind refused as `#VALUE!`, atomic groups parse as plain
+groups, possessive quantifiers as greedy, forward named
+backreferences refused, Excel/LibreOffice recalculation of
+the spellings and edge semantics unverified (testing
+backlog), no GUI function-picker entry.
