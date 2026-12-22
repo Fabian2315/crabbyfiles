@@ -733,17 +733,26 @@ fn proof17_convert_edit_package_wrapper_method_labels() {
 #[test]
 fn proof17_convert_tar_wrapper_container_method_labels() {
     for (format, methods) in [
-        (ArchiveKind::Core(ArchiveFormat::Tar), vec!["Stored", "tar", ""]),
+        (
+            ArchiveKind::Core(ArchiveFormat::Tar),
+            vec!["Stored", "tar", ""],
+        ),
         (
             ArchiveKind::Core(ArchiveFormat::Gzip),
             vec!["gzip ", "GZIP", "Stored"],
         ),
         (ArchiveKind::Core(ArchiveFormat::Xz), vec!["XZ", "lzma"]),
-        (ArchiveKind::Core(ArchiveFormat::Bzip2), vec!["bz2", "BZIP2"]),
+        (
+            ArchiveKind::Core(ArchiveFormat::Bzip2),
+            vec!["bz2", "BZIP2"],
+        ),
         (ArchiveKind::Core(ArchiveFormat::Zstd), vec!["zst", "ZSTD"]),
         (ArchiveKind::Core(ArchiveFormat::Ar), vec!["ar", "copy"]),
         (ArchiveKind::Core(ArchiveFormat::Cpio), vec!["cpio", "newc"]),
-        (ArchiveKind::Core(ArchiveFormat::Iso), vec!["ISO", "iso9660"]),
+        (
+            ArchiveKind::Core(ArchiveFormat::Iso),
+            vec!["ISO", "iso9660"],
+        ),
     ] {
         for method in methods {
             let mut entry = forged_entry(0, "a.txt", 2);
@@ -823,7 +832,12 @@ fn proof17_agent_catalog_root_and_duplicate_dirs_allowed() {
     let mut dup2 = forged_entry(2, "docs/", 0);
     dup2.is_dir = true;
     dup2.packed_size = None;
-    let api = agent17(doc17(vec![root, dup, dup2, forged_entry(3, "docs/a.txt", 2)]));
+    let api = agent17(doc17(vec![
+        root,
+        dup,
+        dup2,
+        forged_entry(3, "docs/a.txt", 2),
+    ]));
     assert!(
         action_allowed(&api, "convert"),
         "catalog convert false-blocked root/duplicate dirs: {:?}",
@@ -889,7 +903,12 @@ fn proof17_agent_read_preview_verb_gates() {
 fn proof17_agent_sensitive_unicode_spellings() {
     // NBSP padding and a fullwidth dot do not launder a
     // credential name past the agent read gate.
-    for name in ["\u{00a0}.env", ".env\u{00a0}", "\u{ff0e}env", "x/\u{00a0}.env"] {
+    for name in [
+        "\u{00a0}.env",
+        ".env\u{00a0}",
+        "\u{ff0e}env",
+        "x/\u{00a0}.env",
+    ] {
         let mut doc = doc17(vec![forged_entry(0, name, 2)]);
         doc.entries[0].name = name.into();
         let mut api = agent17(doc);
@@ -1248,9 +1267,7 @@ fn proof17_query_kind_dir_and_ext_invisible() {
 
 #[test]
 fn proof17_forged_audits_consistency() {
-    use crate::strict::{
-        CreateAudit, DeclaredTotals, DestinationAudit, StrictAudit,
-    };
+    use crate::strict::{CreateAudit, DeclaredTotals, DestinationAudit, StrictAudit};
     // Destination totals describing no listing: bytes with
     // no files, packed bytes with nothing unpacked.
     let dest = DestinationAudit {

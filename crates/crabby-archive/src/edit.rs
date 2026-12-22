@@ -740,7 +740,9 @@ impl ArchiveDoc {
             // carried, so link/special/payload-dir shape
             // cannot block replacement (same exemption
             // encryption already had).
-            if replacement.is_none() && entry.is_link {
+            if replacement.is_none()
+                && (entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some())
+            {
                 plan.problems.push(format!(
                     "{}; links are never carried into a new archive (delete the link entry to edit the rest)",
                     crate::link_refusal(entry)

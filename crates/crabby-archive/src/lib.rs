@@ -1979,6 +1979,9 @@ impl PreparedQuery {
                     if ext.is_empty()
                         || ext.contains('.')
                         || ext.contains(['*', '?', '/', '\\', ':'])
+                        || ext
+                            .chars()
+                            .any(|c| c.is_control() || is_invisible_format(c))
                     {
                         // `ext:` names no extension; treat it
                         // as literal text like other malformed
@@ -2031,7 +2034,7 @@ impl PreparedQuery {
                     })
             }
             QueryToken::Kind(kind) => match *kind {
-                "dir" => entry.is_dir,
+                "dir" => entry.is_dir && !entry.is_refused_kind(),
                 "file" => !entry.is_dir && !entry.is_refused_kind(),
                 "link" => entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some(),
                 _ => entry.special.is_some(),
@@ -2569,7 +2572,7 @@ impl ArchiveDoc {
         for e in self
             .entries
             .iter()
-            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
         {
             *method_counts.entry(e.method.as_str()).or_default() += 1;
         }
@@ -2604,14 +2607,14 @@ impl ArchiveDoc {
         let files = self
             .entries
             .iter()
-            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
             .count();
         // Unpacked bytes describe the same counted files:
         // link/special declared sizes are not file bytes.
         let file_bytes = self
             .entries
             .iter()
-            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
             .fold(0u64, |acc, e| acc.saturating_add(e.size));
         let folders = self.entries.iter().filter(|e| e.is_dir).count();
         let mut out = format!(
@@ -2626,14 +2629,23 @@ impl ArchiveDoc {
                 if folders == 1 { "" } else { "s" }
             ));
         }
-        let links = self.entries.iter().filter(|e| e.is_link).count();
+        let links = self
+            .entries
+            .iter()
+            .filter(|e| e.is_link || e.link_kind.is_some() || e.link_target.is_some())
+            .count();
         if links > 0 {
             out.push_str(&format!(", {links} link(s)"));
         }
         let specials = self
             .entries
             .iter()
-            .filter(|e| e.special.is_some() && !e.is_link)
+            .filter(|e| {
+                e.special.is_some()
+                    && !e.is_link
+                    && e.link_kind.is_none()
+                    && e.link_target.is_none()
+            })
             .count();
         if specials > 0 {
             out.push_str(&format!(", {specials} special"));
@@ -4103,12 +4115,23 @@ impl IntegrityReport {
             .count()
     }
     pub fn is_clean(&self) -> bool {
-        // An empty report tested nothing: not clean.
-        !self.results.is_empty() && self.failed().is_empty() && self.skipped_count() == 0
+        // An empty report tested nothing: not clean. A
+        // report past the listing cap, or naming no entry,
+        // did not come from a real integrity walk either.
+        !self.results.is_empty()
+            && self.results.len() <= MAX_LISTED_ENTRIES
+            && self.results.iter().all(|(name, _)| !name.trim().is_empty())
+            && self.failed().is_empty()
+            && self.skipped_count() == 0
     }
     pub fn summary(&self) -> String {
         if self.results.is_empty() {
             return "Test: no entries tested (empty archive)".into();
+        }
+        if self.results.len() > MAX_LISTED_ENTRIES
+            || self.results.iter().any(|(name, _)| name.trim().is_empty())
+        {
+            return "Test: inconsistent integrity report (not a real walk)".into();
         }
         let failed = self.failed().len();
         let encrypted = self
@@ -5528,7 +5551,25 @@ impl ArchiveDoc {
                 "Stored" | "RAR fastest" | "RAR fast" | "RAR normal" | "RAR good" | "RAR best"
             ),
             ArchiveKind::Cab => matches!(entry.method.as_str(), "stored" | "MSZIP"),
-            _ => true,
+            // Every other format's entries carry one exact
+            // label the listing builder emits; an unknown
+            // or misspelled label is not a readable method
+            // (Deb "tar (unknown)"/"tar (bzip2)" payloads do
+            // not decode here at all).
+            ArchiveKind::Deb => matches!(
+                entry.method.as_str(),
+                "tar (none)" | "tar (gzip)" | "tar (xz)" | "tar (lzma)" | "tar (zstd)"
+            ),
+            ArchiveKind::Rpm => entry.method == "cpio (rpm payload)",
+            ArchiveKind::Lz4 => entry.method == "LZ4",
+            ArchiveKind::Core(ArchiveFormat::Tar) => entry.method == "TAR",
+            ArchiveKind::Core(ArchiveFormat::Gzip) => entry.method == "gzip",
+            ArchiveKind::Core(ArchiveFormat::Xz) => entry.method == "xz",
+            ArchiveKind::Core(ArchiveFormat::Bzip2) => entry.method == "bzip2",
+            ArchiveKind::Core(ArchiveFormat::Zstd) => entry.method == "zstd",
+            ArchiveKind::Core(ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso) => {
+                entry.method == "Stored"
+            }
         }
     }
 
@@ -6097,10 +6138,10 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                 // preserved for a later build to split on.
                 if value.is_empty()
                     || prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES
-                    || prefs
-                        .unknown_lines
-                        .iter()
-                        .any(|l| l.split_once('=').is_some_and(|(k, _)| k == key))
+                    || prefs.unknown_lines.iter().any(|l| {
+                        l.split_once('=')
+                            .is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
+                    })
                 {
                     return failed();
                 }
@@ -6202,7 +6243,9 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
             && !line
                 .chars()
                 .any(|c| c.is_control() || is_invisible_format(c))
-            && !written_unknown_keys.contains(&unknown_key)
+            && !written_unknown_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&unknown_key))
             && (out.len() + line.len() + 1) as u64 <= MAX_PREFS_BYTES
         {
             written_unknown_keys.push(unknown_key);
@@ -6401,20 +6444,77 @@ fn canonical_overlaps(ready: &std::collections::BTreeSet<PathBuf>, c: &Path) -> 
         .is_some_and(|r| r != c && r.starts_with(c))
 }
 
+/// Whether one queue item still describes a ready item
+/// as `add_paths` would have judged it: a leaf archive
+/// name the create preflight accepts, and a path that
+/// still exists as the same kind (never a symlink or
+/// special file). Queue fields are public, so every
+/// surface that counts/promotes/expands Ready items
+/// re-judges them instead of trusting the stored state.
+fn queue_item_judged_ready(item: &QueueItem) -> bool {
+    let name = &item.archive_name;
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || unsafe_entry_name(name)
+        || crate::analysis::windows_hostile_name(name)
+    {
+        return false;
+    }
+    match fs::symlink_metadata(&item.path) {
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && (meta.is_file() || meta.is_dir())
+                && meta.is_dir() == item.is_dir
+        }
+        Err(_) => false,
+    }
+}
+
 impl DropQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Indices of Ready items that still judge ready, in
+    /// queue order: the first of a fold-duplicate or
+    /// canonical-overlap set counts, later ones do not.
+    fn judged_ready(&self) -> Vec<bool> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut canonicals: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        self.items
+            .iter()
+            .map(|item| {
+                if item.state != QueueState::Ready || !queue_item_judged_ready(item) {
+                    return false;
+                }
+                if !seen.insert(crate::analysis::destination_fold(&item.archive_name)) {
+                    return false;
+                }
+                match fs::canonicalize(&item.path) {
+                    Ok(c) => {
+                        if canonical_overlaps(&canonicals, &c) {
+                            return false;
+                        }
+                        canonicals.insert(c);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+            .collect()
     }
 
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
         // Hash membership, not a linear scan per path: at
         // the 100k-item cap the scan was quadratic.
         let mut seen_paths: HashSet<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
+        let judged = self.judged_ready();
         let mut ready_names: HashSet<String> = self
             .items
             .iter()
-            .filter(|i| i.state == QueueState::Ready)
-            .map(|i| crate::analysis::destination_fold(&i.archive_name))
+            .zip(judged.iter())
+            .filter(|(_, ready)| **ready)
+            .map(|(i, _)| crate::analysis::destination_fold(&i.archive_name))
             .collect();
         // Canonical Ready paths: an ancestor/descendant of
         // a Ready item would duplicate its subtree under
@@ -6425,8 +6525,9 @@ impl DropQueue {
         let mut ready_canonical: std::collections::BTreeSet<PathBuf> = self
             .items
             .iter()
-            .filter(|i| i.state == QueueState::Ready)
-            .filter_map(|i| fs::canonicalize(&i.path).ok())
+            .zip(judged.iter())
+            .filter(|(_, ready)| **ready)
+            .filter_map(|(i, _)| fs::canonicalize(&i.path).ok())
             .collect();
         let mut added = 0;
         for path in paths {
@@ -6502,20 +6603,29 @@ impl DropQueue {
     /// ancestor/descendant duplicate (proof9 marking)
     /// whenever any unrelated item was removed.
     fn promote_duplicates(&mut self) {
+        let judged = self.judged_ready();
         let mut seen: HashSet<String> = self
             .items
             .iter()
-            .filter(|i| i.state == QueueState::Ready)
-            .map(|i| crate::analysis::destination_fold(&i.archive_name))
+            .zip(judged.iter())
+            .filter(|(_, ready)| **ready)
+            .map(|(i, _)| crate::analysis::destination_fold(&i.archive_name))
             .collect();
         let mut ready_canonical: std::collections::BTreeSet<PathBuf> = self
             .items
             .iter()
-            .filter(|i| i.state == QueueState::Ready)
-            .filter_map(|i| fs::canonicalize(&i.path).ok())
+            .zip(judged.iter())
+            .filter(|(_, ready)| **ready)
+            .filter_map(|(i, _)| fs::canonicalize(&i.path).ok())
             .collect();
         for item in &mut self.items {
             if item.state != QueueState::Duplicate {
+                continue;
+            }
+            // A duplicate that no longer judges ready
+            // (unsafe name, vanished path, symlink) stays
+            // a duplicate; promotion must not resurrect it.
+            if !queue_item_judged_ready(item) {
                 continue;
             }
             let fold = crate::analysis::destination_fold(&item.archive_name);
@@ -6582,10 +6692,10 @@ impl DropQueue {
     }
 
     pub fn ready_count(&self) -> usize {
-        self.items
-            .iter()
-            .filter(|i| i.state == QueueState::Ready)
-            .count()
+        // Re-judged, not merely counted: a forged/stale
+        // Ready state (unsafe name, fold duplicate,
+        // vanished or symlinked path) is not ready.
+        self.judged_ready().iter().filter(|ready| **ready).count()
     }
 
     /// Expand ready items into create items, walking directories
@@ -6601,18 +6711,26 @@ impl DropQueue {
         // success for a partial queue (callers that must be
         // all-or-nothing, like the agent facade, check
         // states themselves; GUI callers show these).
-        for item in self.items.iter().filter(|i| i.state != QueueState::Ready) {
-            expand_warn(
-                &mut warnings,
-                &mut suppressed,
-                format!(
-                    "queued item {} ({:?}) was not included",
-                    item.path.display(),
-                    item.state
-                ),
-            );
+        let judged = self.judged_ready();
+        for (item, ready) in self.items.iter().zip(judged.iter()) {
+            if !ready {
+                expand_warn(
+                    &mut warnings,
+                    &mut suppressed,
+                    format!(
+                        "queued item {} ({:?}) was not included",
+                        item.path.display(),
+                        item.state
+                    ),
+                );
+            }
         }
-        for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
+        for (item, _) in self
+            .items
+            .iter()
+            .zip(judged.iter())
+            .filter(|(_, ready)| **ready)
+        {
             // One vanished/unreadable subtree skips with a
             // warning like symlinks/specials, instead of
             // aborting expansion of everything else. Limit

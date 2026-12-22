@@ -199,6 +199,25 @@ fn resolve_lexical(p: &Path) -> PathBuf {
 /// `.env ` and `.ssh ` are the credential names there,
 /// and invisible-format characters do not launder them.
 fn sensitive_name(name: &str) -> bool {
+    // Unicode spaces (NBSP and friends) around a component
+    // and fullwidth dots are the trailing-dot/space
+    // disguise in another alphabet; normalize first.
+    let unicode_space = |c: char| {
+        matches!(
+            c,
+            '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
+    };
+    let mut normalized = String::with_capacity(name.len());
+    let mut at_component_start = true;
+    for c in name.chars() {
+        if unicode_space(c) && at_component_start {
+            continue;
+        }
+        at_component_start = c == '/';
+        normalized.push(if c == '\u{ff0e}' { '.' } else { c });
+    }
+    let name = normalized.trim_end_matches(unicode_space);
     let stripped: String = name
         .trim_end_matches(['.', ' '])
         .chars()
@@ -238,6 +257,17 @@ fn sensitive_name(name: &str) -> bool {
 }
 
 /// First credential-named component of `rel`, if any.
+/// Entry shapes no read/preview verb may serve, however
+/// readable the underlying bytes: refused kinds, split
+/// fragments, encrypted files, unreadable methods. The
+/// catalog already blocks these; the verbs must too.
+fn verb_refused(doc: &ArchiveDoc, entry: &EntryView) -> bool {
+    entry.is_refused_kind()
+        || entry.split
+        || (!entry.is_dir && entry.encryption != crate::Encryption::No)
+        || (!entry.is_dir && !doc.entry_method_readable(entry))
+}
+
 fn sensitive_component(rel: &Path) -> Option<String> {
     rel.components().find_map(|c| {
         let name = c.as_os_str().to_string_lossy();
@@ -464,6 +494,21 @@ impl AgentApi {
                 "entry is {size} bytes; agent read cap is {MAX_AGENT_ENTRY_BYTES}"
             ));
         }
+        if self
+            .doc
+            .entries
+            .get(index)
+            .is_some_and(|e| verb_refused(&self.doc, e))
+        {
+            self.log(
+                now,
+                "read_entry",
+                format!("entry {index} is link/special/split/encrypted/unreadable-method"),
+                false,
+                "no state changed",
+            );
+            return Err("entry is not readable (link/special/split/encrypted/method)".into());
+        }
         // Credential-named entries are refused here exactly
         // as in extract/convert/edit: a content grant must
         // not become a secret-read verb for `.env`/`id_rsa`
@@ -551,6 +596,21 @@ impl AgentApi {
                     "entry is {size} bytes; agent preview cap is {MAX_AGENT_ENTRY_BYTES}"
                 ));
             }
+        }
+        if self
+            .doc
+            .entries
+            .get(index)
+            .is_some_and(|e| verb_refused(&self.doc, e))
+        {
+            self.log(
+                now,
+                "preview",
+                format!("entry {index} is link/special/split/encrypted/unreadable-method"),
+                false,
+                "no state changed",
+            );
+            return Err("entry is not previewable (link/special/split/encrypted/method)".into());
         }
         if let Some(entry_name) = self.doc.entries.get(index).map(|e| e.name.clone()) {
             if let Some(sensitive) =
@@ -654,20 +714,50 @@ impl AgentApi {
         // Unsafe/Windows-hostile/colliding names refuse
         // whole-archive extract/convert verbs; the catalog
         // must not call them allowed either.
-        let name_blocked = {
-            let mut folds = std::collections::HashSet::new();
-            self.doc.entries.iter().any(|e| {
-                crate::unsafe_entry_name(&e.name)
-                    || crate::analysis::windows_hostile_name(&crate::analysis::destination_key(
-                        &e.name,
-                    ))
-                    || !folds.insert(crate::analysis::destination_fold(&e.name))
+        // Name/shape blocking judges the same health the
+        // verbs' plans judge: unsafe/Windows-hostile names,
+        // duplicate or fold-colliding destinations, and a
+        // file that is another entry's parent. Payload-root
+        // and duplicate payload-free directories are benign
+        // shapes the plans dedupe, not blocks.
+        let health = crate::analysis::analyze_listing(&self.doc.entries);
+        let name_blocked = !health.unsafe_names.is_empty()
+            || !health.windows_hostile.is_empty()
+            || !health.duplicate_names.is_empty()
+            || !health.case_collisions.is_empty()
+            || !health.file_is_parent.is_empty();
+        // Aggregate budget: a listing whose declared
+        // totals/ratios the extraction and create budgets
+        // refuse outright is not convert/extract ready,
+        // however clean each name reads.
+        let limits = crate::extraction_limits();
+        let total_unpacked: Option<u64> = self
+            .doc
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .try_fold(0u64, |sum, e| sum.checked_add(e.size));
+        let budget_blocked = total_unpacked.is_none()
+            || total_unpacked.is_some_and(|total| {
+                total > limits.max_total_bytes || total > crate::MAX_CREATE_BYTES
             })
-        };
+            || self.doc.entries.len() > limits.max_entries
+            || self
+                .doc
+                .entries
+                .iter()
+                .any(|e| crate::ratio_budget_refuses(e.size, e.packed_size));
+        let split_fragment = self
+            .doc
+            .entries
+            .iter()
+            .any(|e| e.split && self.doc.volume_count <= 1);
         let split_probe = self.doc.probe.needs_other_volumes();
         let convert_blocked = encrypted_blocked
             || sensitive
             || name_blocked
+            || budget_blocked
+            || split_fragment
             || refused_kind
             || split_probe
             || self.doc.entries.is_empty()
@@ -680,13 +770,9 @@ impl AgentApi {
         // Agent extract holds no password: encrypted/
         // unknown-encryption entries block it exactly as
         // they block convert/edit.
-        let split_fragment = self
-            .doc
-            .entries
-            .iter()
-            .any(|e| e.split && self.doc.volume_count <= 1);
         let extract_blocked = sensitive
             || name_blocked
+            || budget_blocked
             || refused_kind
             || encrypted_blocked
             || self
