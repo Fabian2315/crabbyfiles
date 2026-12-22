@@ -27,9 +27,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{
-    add_or_replace_recovery_slot, inspect_envelope, open_envelope_file, open_snapshot_envelope,
-    recovery_key_fingerprint, remove_recovery_slot, reseal_envelope, rotate_envelope_password,
-    seal_file_envelope, seal_snapshot_envelope, verify_envelope_credential, Credential,
+    add_or_replace_recovery_slot, combine_recovery_shares, inspect_envelope,
+    inspect_recovery_share, open_envelope_file, open_snapshot_envelope, recovery_key_fingerprint,
+    remove_recovery_slot, reseal_envelope, rotate_envelope_password, seal_file_envelope,
+    seal_snapshot_envelope, split_recovery_key, verify_envelope_credential, Credential,
     EnvelopeInfo, EnvelopeMetadata, PayloadKind, SealReport,
 };
 use crate::{
@@ -54,6 +55,52 @@ pub fn envelope_command_requested(args: &Args) -> bool {
         || args.envelope_recovery_remove.is_some()
         || args.envelope_reseal.is_some()
         || args.envelope_migrate.is_some()
+        || args.recovery_shares_split.is_some()
+        || args.recovery_shares_combine.is_some()
+        || args.recovery_share_inspect.is_some()
+}
+
+/// Read a shares file: one share per line, blank lines and
+/// `#` comment lines ignored, bounded size/count. Share text
+/// is secret material and is never echoed in errors.
+fn read_shares_file(path: &str, what: &str) -> Result<Vec<String>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return invalid(format!("{what}: {path} is not a small regular shares file"));
+    }
+    let text = fs::read_to_string(path)?;
+    let shares: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    if shares.is_empty() {
+        return invalid(format!("{what}: {path} holds no shares"));
+    }
+    if shares.len() > 16 {
+        return invalid(format!(
+            "{what}: {} shares given; at most 16 exist in one split",
+            shares.len()
+        ));
+    }
+    Ok(shares)
+}
+
+fn parse_share_shape(text: &str) -> Result<(u8, u8)> {
+    let (t, n) = text.split_once("of").ok_or_else(|| {
+        BackupError::Invalid(format!(
+            "--recovery-shares-split needs <t>of<n>, got {text:?}"
+        ))
+    })?;
+    let parse = |part: &str| -> Result<u8> {
+        part.parse::<u8>().map_err(|_| {
+            BackupError::Invalid(format!(
+                "--recovery-shares-split needs <t>of<n> counts, got {text:?}"
+            ))
+        })
+    };
+    Ok((parse(t)?, parse(n)?))
 }
 
 /// Resolve one credential from its env-var name or file.
@@ -313,6 +360,61 @@ fn trust_policy(args: &Args) -> Result<BundleTrustPolicy> {
 /// flags). Returns report lines; generated recovery keys
 /// appear exactly once in those lines and nowhere else.
 pub fn run_envelope_cli(args: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>> {
+    if let Some(shape) = &args.recovery_shares_split {
+        let (threshold, count) = parse_share_shape(shape)?;
+        let key = require(
+            secret(
+                env,
+                &args.recovery_key_env,
+                &args.recovery_key_file,
+                "--recovery-shares-split",
+            )?,
+            "--recovery-shares-split",
+            "--recovery-key-env <VAR> or --recovery-key-file <path>",
+        )?;
+        let fingerprint = recovery_key_fingerprint(&key)?;
+        let shares = split_recovery_key(&key, threshold, count)?;
+        let mut lines = vec![
+            format!(
+                "split recovery key (fingerprint {fingerprint}) into {count} shares; any {threshold} reconstruct it, fewer reveal nothing"
+            ),
+            "shares print exactly once and are never stored; give each share to a different holder and never keep them together:".to_string(),
+        ];
+        for (i, share) in shares.iter().enumerate() {
+            lines.push(format!("share {} of {count}: {share}", i + 1));
+        }
+        lines.push(
+            "reconstruct with --recovery-shares-combine <shares-file> (one share per line)"
+                .to_string(),
+        );
+        return Ok(lines);
+    }
+    if let Some(path) = &args.recovery_shares_combine {
+        let shares = read_shares_file(path, "--recovery-shares-combine")?;
+        let key = combine_recovery_shares(&shares)?;
+        let fingerprint = recovery_key_fingerprint(&key)?;
+        return Ok(vec![
+            format!(
+                "reconstructed recovery key from {} share(s); confirm the fingerprint matches your recovery kit before use",
+                shares.len()
+            ),
+            format!("recovery key (prints exactly once, never stored): {key}"),
+            format!("fingerprint: {fingerprint}"),
+        ]);
+    }
+    if let Some(path) = &args.recovery_share_inspect {
+        let shares = read_shares_file(path, "--recovery-share-inspect")?;
+        let mut lines = Vec::new();
+        for share in &shares {
+            let info = inspect_recovery_share(share)?;
+            lines.push(format!(
+                "share {} of {} (threshold {}, split {}, {}-byte secret): checksum ok",
+                info.index, info.count, info.threshold, info.split_id_hex, info.secret_bytes
+            ));
+        }
+        lines.push("inspect prints no secret material".to_string());
+        return Ok(lines);
+    }
     if let Some(path) = &args.envelope_inspect {
         return envelope_inspect_lines(Path::new(path));
     }

@@ -439,11 +439,21 @@ Honest limits / not yet:
 
 - Leap-34 recovery kit is a plan/printable summary only:
   it identifies a backup by key fingerprint and records
-  an escrow choice, but no escrow service is contacted,
-  split-share generation is not implemented, and the GUI
-  cannot do first recording (fingerprint entry is
-  CLI/agent so secret-shaped input stays out of the
-  window). Passphrase/key material is never handled here.
+  an escrow choice, but no escrow service is contacted
+  and the GUI cannot do first recording (fingerprint
+  entry is CLI/agent so secret-shaped input stays out of
+  the window). Split-share generation is implemented
+  (2026-12-22, `src/shamir.rs`): own pure-Rust Shamir
+  sharing over GF(256), printable `CRABSHARE1-<t>of<n>-`
+  shares bound by a random split id + checksum, CLI
+  `--recovery-shares-split/combine` + `--recovery-share-
+  inspect`, key only from env/file, shares/recovered key
+  print exactly once and are never stored. Honest limits:
+  no GUI split/combine ceremony, no agent-facade share
+  verb (by design), shares are bearer secrets (any t
+  holders reconstruct; lost/extra shares cannot be
+  revoked without re-splitting a rotated key), and no
+  real-holder/printing proof yet.
 
 - Leap-35 transfer windows record and assess a per-job
   bandwidth/schedule policy (throttle, allowed hours,
