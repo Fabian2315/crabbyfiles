@@ -212,10 +212,28 @@ nothing here claims real-Windows/Mac proof.
   and fix-row destination checks avoid both equivalences.
   VM tests only.
 - Still open: neither key is the real NTFS upcase / APFS fold
-  table (ligature over-fold documented in `namecheck`);
-  non-UTF-8 names are still lossy in the tree walk. No real
+  table (ligature over-fold documented in `namecheck`). No real
   APFS/NTFS proof yet. (Folder-compare/sync normalization
   flagging closed below.)
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8 names
+  in the tree walk. `audit_tree` kept entry names raw instead
+  of lossy-converting them (which flagged nothing, since
+  U+FFFD is portable, and merged distinct byte names into one
+  sibling identity with wrong path attribution). A typed
+  `non-utf8-name` issue (invalid-sequence count, tag/label/
+  counts, Explorer dialog label in 7 locales, agent
+  `files.name_audit` counts with no catalog change) now flags
+  each such entry byte-exactly, keeps it out of the lossy
+  collision keys, names valid-part problems (reserved stem,
+  invalid char) alongside, and suggests a rename with each
+  invalid run replaced by `_`, both-equivalence checked
+  against UTF-8 siblings and earlier suggestions so distinct
+  byte names never suggest the same rename. Explorer fix-row
+  re-validation exempts only the exact source name, not a
+  lossy-equal sibling. VM tests only; Windows unpaired-
+  surrogate names use the documented lossy fallback, and
+  folder-compare still skips non-UTF-8 names as partial scans
+  (below).
 
 ## Files/Folder compare normalization collisions (2026-12-22, chief lane 1)
 

@@ -26,7 +26,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   list again). Honest limits: VM tests only, no
   real-removable-volume proof; pre-existing `~/.crabby-trash`
   items are not migrated.
-
+### Files: name audit flags non-UTF-8 names (2026-12-22)
+- **The filename portability audit now flags names that are
+  not valid UTF-8** (AI-assisted, Roshan-directed; chief lane
+  1), closing the documented "non-UTF-8 names are still lossy
+  in the tree walk" gap: lossy conversion flagged nothing
+  (U+FFFD is portable) and merged distinct byte names into
+  one sibling identity. Core `namecheck::audit_tree` keeps
+  entry names raw, reports a typed `non-utf8-name` issue per
+  entry (invalid-sequence count; valid-part problems named
+  alongside), and suggests a collision-checked rename with
+  each invalid run replaced by `_` (valid UTF-8 preserved;
+  both Windows and normalization equivalence checked against
+  siblings and earlier suggestions). The Explorer name-audit
+  dialog labels the new tag (7 locales; normalization
+  collisions get their own label too) and its fix-row
+  re-validation now exempts only the exact source name, not
+  a lossy-equal sibling; agent `files.name_audit` counts the
+  new tag with no catalog change. Honest limits: VM tests
+  only, Windows unpaired-surrogate names use a documented
+  lossy fallback, folder-compare still skips non-UTF-8 names
+  as partial scans.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

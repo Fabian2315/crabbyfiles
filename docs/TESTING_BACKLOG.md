@@ -165,6 +165,19 @@ app, the testing still owed before the app can be called done.
       long-s/Kelvin folds, sharp-s non-merge, suggestion and
       fix-row avoidance, both-equivalence dedupe).
 
+## Files name-audit non-UTF-8 names owed (2026-12-22, chief/1341-lane1b)
+- [ ] Real-host proof: legacy-encoded (e.g. Latin-1) byte names
+      on a real Linux volume audited and fix-all renamed in the
+      Explorer dialog (distinct byte names suggesting distinct
+      renames, undo restores the byte names), a non-UTF-8 folder
+      name walked and renamed, and Windows unpaired-surrogate
+      names through the documented lossy fallback. Offline
+      chief1341b tests cover the model on Linux (decode runs,
+      genuine U+FFFD preserved, distinct-byte-name non-merging,
+      suggestion avoidance vs existing/normalization siblings,
+      valid-part reserved/invalid naming, non-UTF-8 directory
+      walk).
+
 ## Files folder-compare normalization collisions owed (2026-12-22 09:41 EST, chief/0941-lane1)
 - [ ] Real-host proof: NFC-left vs NFD-right compare + mirror
       sync refusal on a real APFS volume (pair cannot coexist
