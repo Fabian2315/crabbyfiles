@@ -65,7 +65,9 @@ impl Stopwatch {
         // The store refuses more than persist::MAX_LAPS laps;
         // recording one more would report success while
         // making the stopwatch unpersistable.
-        if self.laps.len() >= crate::persist::MAX_LAPS {
+        if self.laps.len() >= crate::persist::MAX_LAPS || !self.laps_consistent() {
+            // Appending to forged laps perpetuates state
+            // every reader and the store refuse (proof 17).
             return None;
         }
         let total = self.elapsed_ms(now_ms);
@@ -232,7 +234,8 @@ impl CountdownTimer {
     /// 0.0 (full) .. 1.0 (done).
     pub fn progress(&self, now_ms: i64) -> f32 {
         if self.duration_ms <= 0 {
-            return 1.0;
+            // Invalid duration is not a finished timer.
+            return 0.0;
         }
         1.0 - (self.remaining_ms(now_ms) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
     }
@@ -243,7 +246,7 @@ impl CountdownTimer {
         if self.state == TimerState::Running {
             return;
         }
-        if self.state != TimerState::Paused && self.duration_ms <= 0 {
+        if self.duration_ms <= 0 {
             return;
         }
         if self.state == TimerState::Finished || self.state == TimerState::Idle {
@@ -295,6 +298,13 @@ impl CountdownTimer {
         now_ms: i64,
     ) -> Self {
         let mut t = Self::new(id, label, duration_ms);
+        if duration_ms <= 0 {
+            // Invalid duration stays invalid/idle in every
+            // restored state: Paused used to panic on
+            // clamp(0, negative), Running fabricated a
+            // finished cycle on poll (proof 17).
+            return t;
+        }
         match state {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
@@ -308,7 +318,7 @@ impl CountdownTimer {
             },
             TimerState::Paused => {
                 t.state = TimerState::Paused;
-                t.remaining_when_paused_ms = remaining_ms.clamp(0, t.duration_ms);
+                t.remaining_when_paused_ms = remaining_ms.clamp(0, t.duration_ms.max(0));
             }
             TimerState::Finished => t.state = TimerState::Finished,
             TimerState::Idle => {}
@@ -523,6 +533,12 @@ impl Alarm {
     }
 
     pub fn snooze(&mut self, now_unix: i64, minutes: i64) {
+        // Zero/negative minutes are not a one-minute
+        // snooze, and a disabled/invalid alarm cannot be
+        // snoozed into ringing (proof 17).
+        if minutes <= 0 || !self.enabled || !self.is_valid_time() {
+            return;
+        }
         self.snooze_until_unix = Some(now_unix.saturating_add(minutes.clamp(1, 10_080) * 60));
     }
 
@@ -1578,7 +1594,9 @@ impl Alarm {
                 return Some(snooze);
             }
         }
-        let (offset, _) = crate::dst::effective_offset(city, now_unix);
+        // Pre-coverage the unchecked offset is standard
+        // time presented as fact (proof 17).
+        let (offset, _) = crate::dst::effective_offset_checked(city, now_unix)?;
         let today = now_unix
             .saturating_add(offset as i64 * 60)
             .div_euclid(86_400);
@@ -1833,7 +1851,7 @@ impl FocusSession {
     pub fn progress(&self, now_ms: i64) -> f32 {
         let total = self.phase_duration_ms();
         if total <= 0 {
-            return 1.0;
+            return 0.0;
         }
         1.0 - (self.remaining_ms(now_ms) as f32 / total as f32).clamp(0.0, 1.0)
     }
@@ -1931,11 +1949,21 @@ impl FocusSession {
                     // advancing a session already at the cap
                     // made the just-loaded store unsavable
                     // (proof 16).
-                    self.focused_ms_total = self
-                        .focused_ms_total
-                        .saturating_add(focus_ms)
-                        .min(crate::persist::MAX_FOCUSED_MS);
-                    self.focused_ms_today = self.focused_ms_today.saturating_add(focus_ms);
+                    // Credit only what the lifetime cap
+                    // admits, to both totals: adding the
+                    // full phase to today alone left
+                    // today > lifetime and the store
+                    // unsavable (proof 17).
+                    let room = crate::persist::MAX_FOCUSED_MS.saturating_sub(
+                        self.focused_ms_total
+                            .clamp(0, crate::persist::MAX_FOCUSED_MS),
+                    );
+                    let credited = focus_ms.min(room.max(0));
+                    self.focused_ms_total = self.focused_ms_total.saturating_add(credited);
+                    self.focused_ms_today = self
+                        .focused_ms_today
+                        .saturating_add(credited)
+                        .min(self.focused_ms_total);
                     self.completed_today = self.completed_today.saturating_add(1);
                     // Only a counted completion mints a
                     // completed session; skipping advances
@@ -1971,6 +1999,15 @@ impl FocusSession {
         self.ends_at_ms
     }
 
+    /// Completion credit for the current phase (elapsed
+    /// before a shrink plus remaining); persistence carries
+    /// it when it differs from the phase length, or a
+    /// shrunk phase loses its elapsed credit on reload
+    /// (proof 17).
+    pub(crate) fn phase_credit_ms(&self) -> i64 {
+        self.phase_credit_ms
+    }
+
     /// Restore the run state saved by the store, at `now_ms`.
     /// Returns the phase that finished while the app was closed,
     /// if any, so the caller can surface it instead of silently
@@ -2004,10 +2041,33 @@ impl FocusSession {
         now_ms: i64,
         finished_local_day: i64,
     ) -> Option<FocusPhase> {
+        self.restore_state_with_credit(
+            state,
+            remaining_ms,
+            ends_at_ms,
+            now_ms,
+            finished_local_day,
+            None,
+        )
+    }
+
+    /// [`Self::restore_state_on_day`] with the persisted
+    /// phase credit (proof 17): a phase shrunk before save
+    /// credits its pre-shrink elapsed time, including when
+    /// it finished while closed.
+    pub(crate) fn restore_state_with_credit(
+        &mut self,
+        state: TimerState,
+        remaining_ms: i64,
+        ends_at_ms: Option<i64>,
+        now_ms: i64,
+        finished_local_day: i64,
+        credit_ms: Option<i64>,
+    ) -> Option<FocusPhase> {
         // The restored phase credits its configured length
         // (elapsed-before-save plus remaining), whatever
         // state it comes back in.
-        self.phase_credit_ms = self.phase_duration_ms();
+        self.phase_credit_ms = credit_ms.unwrap_or_else(|| self.phase_duration_ms());
         match state {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
@@ -2246,7 +2306,13 @@ impl CountdownTimer {
     /// restart at that grown duration, so this projection
     /// matches what `poll` will actually do.
     pub fn total_remaining_ms(&self, now_ms: i64) -> i64 {
-        if self.state == TimerState::Finished {
+        if self.state == TimerState::Finished
+            || self.duration_ms <= 0
+            || (self.state == TimerState::Running && self.ends_at_ms.is_none())
+        {
+            // Forged running-with-no-end never finishes;
+            // projecting its remaining cycles invents a
+            // finish poll will never report (proof 17).
             return 0;
         }
         let cycles_after = self
@@ -2263,7 +2329,10 @@ impl CountdownTimer {
     /// ones (callers must label it as such), `None` when
     /// finished. Saturates at `i64::MAX` instead of wrapping.
     pub fn projected_finish_ms(&self, now_ms: i64) -> Option<i64> {
-        if self.state == TimerState::Finished {
+        if self.state == TimerState::Finished
+            || self.duration_ms <= 0
+            || (self.state == TimerState::Running && self.ends_at_ms.is_none())
+        {
             return None;
         }
         Some(now_ms.saturating_add(self.total_remaining_ms(now_ms)))
@@ -3257,8 +3326,22 @@ impl SnoozePolicy {
     /// granted, or `None` (alarm untouched) when exhausted.
     pub fn apply(&self, alarm: &mut Alarm, now_unix: i64, snoozes_so_far: u32) -> Option<i64> {
         let minutes = self.next_minutes(snoozes_so_far)?;
+        let before = alarm.snooze_until_unix;
         alarm.snooze(now_unix, minutes);
-        Some(minutes)
+        // Refused (disabled/invalid) or unpersistable
+        // snooze instant: report no grant, untouched.
+        match alarm.snooze_until_unix {
+            Some(until)
+                if Some(until) != before
+                    && (1..=crate::persist::MAX_UNIX_SECS).contains(&until) =>
+            {
+                Some(minutes)
+            }
+            _ => {
+                alarm.snooze_until_unix = before;
+                None
+            }
+        }
     }
 }
 
@@ -3298,11 +3381,10 @@ pub fn alarm_collisions(
     // occurrences; total scanning stays bounded.
     let mut occurrences: Vec<(i64, u64)> = Vec::new();
     let mut contributing = 0usize;
-    for alarm in alarms
-        .iter()
-        .filter(|a| a.enabled && a.is_valid_time())
-        .take(4096)
-    {
+    // No raw-prefix cap: 4096 snoozed alarms ahead of a
+    // colliding pair hid the collision entirely (proof
+    // 17). Contributing alarms stay capped at 512.
+    for alarm in alarms.iter().filter(|a| a.enabled && a.is_valid_time()) {
         if contributing >= 512 {
             break;
         }
@@ -3562,6 +3644,11 @@ impl FocusSession {
 /// hostile host hands in (the agent cap is 200; this is the
 /// model-level backstop).
 pub const MAX_ICS_ALARMS: usize = 512;
+/// Most alarms one export will even inspect (the persist
+/// cap): beyond it the calendar is empty rather than
+/// collecting/sorting an unbounded hostile slice before
+/// the event cap applies (proof 17).
+pub const MAX_ICS_INPUT_ALARMS: usize = 4096;
 /// Label characters kept in one exported SUMMARY.
 const MAX_ICS_LABEL_CHARS: usize = 1024;
 
@@ -3736,7 +3823,7 @@ pub fn alarms_ics(alarms: &[Alarm], now_unix: i64, offset_min: i32) -> String {
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
     );
-    if ics_utc(now_unix).is_some() {
+    if ics_utc(now_unix).is_some() && alarms.len() <= MAX_ICS_INPUT_ALARMS {
         let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
         enabled.sort_by_key(|a| a.next_trigger(now_unix, offset_min).unwrap_or(i64::MAX));
         let mut seen: std::collections::BTreeMap<u64, usize> = Default::default();
@@ -3844,7 +3931,10 @@ fn next_wall_occurrence(
             return Some((snooze, date.year, date.month, date.day));
         }
     }
-    let (offset, _) = crate::dst::effective_offset(city, now_unix);
+    // Pre-coverage wall occurrences are standard time
+    // presented as fact (proof 17); a snooze above is an
+    // absolute instant and still exports.
+    let (offset, _) = crate::dst::effective_offset_checked(city, now_unix)?;
     let today = now_unix
         .saturating_add(offset as i64 * 60)
         .div_euclid(86_400);
@@ -3892,6 +3982,7 @@ pub fn alarms_ics_tz(alarms: &[Alarm], now_unix: i64, city: &WorldCity) -> Strin
     // an unbounded name echoed into the TZID) must not mint
     // a VTIMEZONE with an impossible TZOFFSET (proof 13).
     if ics_utc(now_unix).is_none()
+        || alarms.len() > MAX_ICS_INPUT_ALARMS
         || city.name.len() > 128
         || !crate::dst::valid_std_offset(crate::dst::rule_for_city(city), city.offset_min)
     {

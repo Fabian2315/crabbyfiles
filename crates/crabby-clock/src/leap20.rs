@@ -985,16 +985,29 @@ pub struct GeoUnit20 {
 }
 
 impl GeoUnit20 {
-    /// Duration of the unit in millions of years.
-    pub fn duration_ma20(self) -> f64 {
-        self.start_ma - self.end_ma
+    fn valid20(self) -> bool {
+        finite_in20(self.start_ma, 0.0, MAX_AGE_MA20)
+            && finite_in20(self.end_ma, 0.0, MAX_AGE_MA20)
+            && self.end_ma <= self.start_ma
+    }
+
+    /// Duration of the unit in millions of years; `None`
+    /// for a forged unit (inverted/negative/non-finite
+    /// boundaries) instead of a negative duration
+    /// (proof 17).
+    pub fn duration_ma20(self) -> Option<f64> {
+        self.valid20().then_some(self.start_ma - self.end_ma)
     }
 
     /// Whether an age in Ma falls in this unit. Boundaries
     /// belong to the younger unit, the ICS convention that
-    /// a boundary age starts the unit above it.
+    /// a boundary age starts the unit above it. A forged
+    /// unit contains nothing.
     pub fn contains_ma20(self, age_ma: f64) -> bool {
-        age_ma > self.end_ma && age_ma <= self.start_ma || (self.end_ma == 0.0 && age_ma == 0.0)
+        self.valid20()
+            && finite_in20(age_ma, 0.0, MAX_AGE_MA20)
+            && (age_ma > self.end_ma && age_ma <= self.start_ma
+                || (self.end_ma == 0.0 && age_ma == 0.0))
     }
 }
 
@@ -2029,9 +2042,11 @@ impl DayTemps20 {
             && self.tmin_c <= self.tmax_c
     }
 
-    /// Daily mean of the extremes.
-    pub fn mean_c20(self) -> f64 {
-        0.5 * (self.tmax_c + self.tmin_c)
+    /// Daily mean of the extremes; `None` for inverted
+    /// or non-finite extremes instead of a plausible mean
+    /// of impossible input (proof 17).
+    pub fn mean_c20(self) -> Option<f64> {
+        self.valid20().then_some(0.5 * (self.tmax_c + self.tmin_c))
     }
 }
 
@@ -2070,12 +2085,12 @@ pub fn growing_degree_days_sine20(day: DayTemps20, base_c: f64) -> Option<f64> {
         return None;
     }
     if day.tmin_c >= base_c {
-        return Some(day.mean_c20() - base_c);
+        return Some(day.mean_c20()? - base_c);
     }
     if day.tmax_c <= base_c {
         return Some(0.0);
     }
-    let mean = day.mean_c20();
+    let mean = day.mean_c20()?;
     let amplitude = 0.5 * (day.tmax_c - day.tmin_c);
     // Angle where the sine crosses the base.
     let theta = ((base_c - mean) / amplitude).clamp(-1.0, 1.0).asin();
@@ -2128,7 +2143,7 @@ pub fn heating_degree_days20(day: DayTemps20, base_c: f64) -> Option<f64> {
     if !day.valid20() || !finite_in20(base_c, -50.0, 50.0) {
         return None;
     }
-    Some((base_c - day.mean_c20()).max(0.0))
+    Some((base_c - day.mean_c20()?).max(0.0))
 }
 
 /// Cooling degree-days for one day against `base_c`.
@@ -2136,7 +2151,7 @@ pub fn cooling_degree_days20(day: DayTemps20, base_c: f64) -> Option<f64> {
     if !day.valid20() || !finite_in20(base_c, -50.0, 50.0) {
         return None;
     }
-    Some((day.mean_c20() - base_c).max(0.0))
+    Some((day.mean_c20()? - base_c).max(0.0))
 }
 
 /// Utah chill units for one hour at `temp_c` (Richardson et
@@ -2302,7 +2317,7 @@ pub fn growing_season20(days: &[DayTemps20]) -> Option<(usize, usize)> {
     let (mut best_start, mut best_len) = (0_usize, 0_usize);
     let (mut run_start, mut run_len) = (0_usize, 0_usize);
     for (index, day) in days.iter().enumerate() {
-        if day.mean_c20() > 5.0 {
+        if day.mean_c20().is_some_and(|m| m > 5.0) {
             if run_len == 0 {
                 run_start = index;
             }
@@ -2860,11 +2875,11 @@ mod tests {
         ] {
             for pair in table.windows(2) {
                 close(pair[0].end_ma, pair[1].start_ma, 1e-9);
-                assert!(pair[0].duration_ma20() > 0.0);
+                assert!(pair[0].duration_ma20().is_some_and(|d| d > 0.0));
             }
         }
         let cretaceous = geo_unit_by_name20("cretaceous").unwrap();
-        close(cretaceous.duration_ma20(), 79.0, 1e-9);
+        close(cretaceous.duration_ma20().unwrap(), 79.0, 1e-9);
         assert_eq!(geo_unit_by_name20("not a period"), None);
         let (boundary, distance) = nearest_period_boundary20(70.0).unwrap();
         close(boundary, 66.0, 1e-9);

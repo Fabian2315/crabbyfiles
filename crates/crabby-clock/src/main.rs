@@ -4237,7 +4237,7 @@ fn main() {
     // defaults from the resolved locale only when no prefs
     // record persisted a choice, so --locale never clobbers
     // a saved 12/24-hour preference.
-    app.locale = Locale::resolve(
+    app.locale = Locale::resolve_with_system(
         args.lang,
         &[
             std::env::var("CRABBY_CLOCK_LOCALE").ok(),
@@ -4245,7 +4245,12 @@ fn main() {
             std::env::var("CRABBY_LOCALE").ok(),
         ],
         app.locale_persisted,
-        &[std::env::var("LC_ALL").ok(), std::env::var("LANG").ok()],
+        Locale::from_system_env(
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANGUAGE").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        ),
     );
     if !app.hour12_persisted {
         app.hour12 = app.locale.default_hour12();

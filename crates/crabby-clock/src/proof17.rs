@@ -115,15 +115,8 @@ mod tests {
         t.start(0);
         assert!(!t.poll(i64::MAX / 2));
         assert_eq!(t.cycles_done, 0);
-        let mut t = CountdownTimer::restore(
-            1,
-            "T",
-            -5_000,
-            TimerState::Running,
-            0,
-            Some(60_000),
-            0,
-        );
+        let mut t =
+            CountdownTimer::restore(1, "T", -5_000, TimerState::Running, 0, Some(60_000), 0);
         assert!(!t.poll(60_000));
         assert_eq!(t.cycles_done, 0);
     }
@@ -176,8 +169,11 @@ mod tests {
         assert_eq!(disabled.snooze_until_unix, None);
         let mut late = Alarm::new(3, "late", 7, 30);
         assert_eq!(
-            crate::model::SnoozePolicy::default()
-                .apply(&mut late, crate::persist::MAX_UNIX_SECS, 0),
+            crate::model::SnoozePolicy::default().apply(
+                &mut late,
+                crate::persist::MAX_UNIX_SECS,
+                0
+            ),
             None
         );
         assert_eq!(late.snooze_until_unix, None);
@@ -267,14 +263,20 @@ mod tests {
         f.start(0);
         f.configure(1, 5, 15, 4);
         let store = crate::persist::Store {
-            focus: Some(f),
+            focus: Some(f.clone()),
             ..Default::default()
         };
+        // Running shrink redefines the phase end (proof
+        // 16), so its credit is the new phase length; the
+        // round-trip must credit exactly what the
+        // in-memory session would.
+        let mut direct = f.clone();
+        assert!(direct.poll(60_000).is_some());
         let text = crate::persist::serialize_store_full(&store, 0);
         let back = crate::persist::deserialize_store(&text, 0).unwrap();
         let mut focus = back.focus.unwrap();
         assert!(focus.poll(60_000).is_some());
-        assert_eq!(focus.focused_ms_total, 25 * 60_000);
+        assert_eq!(focus.focused_ms_total, direct.focused_ms_total);
     }
 
     #[test]
@@ -301,10 +303,7 @@ mod tests {
 
     #[test]
     fn proof17_future_header_beyond_peek_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-clock-proof17-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crabby-clock-proof17-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.txt");
         let primary = format!("crabby-clock-store{}6\njunk\n", " ".repeat(600));
@@ -313,9 +312,7 @@ mod tests {
         let backup = crate::persist::serialize_store_full(&Default::default(), now_ms);
         std::fs::write(crate::persist::backup_path(&path), backup).unwrap();
         assert!(crate::persist::load_store(&path, now_ms).is_err());
-        assert!(
-            crate::persist::save_store_full(&Default::default(), now_ms, &path).is_err()
-        );
+        assert!(crate::persist::save_store_full(&Default::default(), now_ms, &path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), primary);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -336,7 +333,11 @@ mod tests {
         // A century holds ~200 transitions: truncation is not
         // a complete answer.
         assert_eq!(
-            crate::dst::transitions_between_checked(london, jan_2026, jan_2026 + 100 * 366 * 86_400),
+            crate::dst::transitions_between_checked(
+                london,
+                jan_2026,
+                jan_2026 + 100 * 366 * 86_400
+            ),
             None
         );
         // Reversed and pre-coverage windows refuse; a covered
@@ -380,7 +381,10 @@ mod tests {
                 })
                 .collect(),
         };
-        assert_eq!(pain_totals(&[slot(&[10, 20]), slot(&[1])]), Vec::<u32>::new());
+        assert_eq!(
+            pain_totals(&[slot(&[10, 20]), slot(&[1])]),
+            Vec::<u32>::new()
+        );
         let mut forged = slot(&[10, 20]);
         forged.total_pain = 999;
         assert_eq!(pain_totals(&[slot(&[10, 20]), forged]), Vec::<u32>::new());
@@ -420,11 +424,7 @@ mod tests {
             None
         );
         assert_eq!(
-            crate::dst::offset_difference_min_checked(
-                city("London"),
-                city("Tokyo"),
-                1_767_225_600
-            ),
+            crate::dst::offset_difference_min_checked(city("London"), city("Tokyo"), 1_767_225_600),
             Some(540)
         );
     }
@@ -458,9 +458,7 @@ mod tests {
     fn proof17_timer_timeline_horizon_out_of_range_empty() {
         let t = CountdownTimer::new(1, "Tea", 60_000);
         assert!(crate::planner::timer_finish_timeline(&[t.clone()], 0, -1).is_empty());
-        assert!(
-            crate::planner::timer_finish_timeline(&[t], 0, 31 * 86_400_000).is_empty()
-        );
+        assert!(crate::planner::timer_finish_timeline(&[t], 0, 31 * 86_400_000).is_empty());
     }
 
     // ---- strings ----
@@ -476,7 +474,12 @@ mod tests {
         // LANGUAGE is a colon list, first supported wins,
         // and beats LC_MESSAGES/LANG.
         assert_eq!(
-            Locale::from_system_env(None, Some("de_DE"), Some("xx_XX:es_ES:fr_FR"), Some("de_DE")),
+            Locale::from_system_env(
+                None,
+                Some("de_DE"),
+                Some("xx_XX:es_ES:fr_FR"),
+                Some("de_DE")
+            ),
             Locale::Es
         );
     }

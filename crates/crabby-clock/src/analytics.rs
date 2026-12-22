@@ -402,16 +402,23 @@ pub fn fairest_slot<'a>(slots: &'a [MeetingSlot], history_pain: &[u32]) -> Optio
 
 /// Total pain per participant across a chosen set of slots
 /// (e.g. the next 8 weekly meetings), for fairness reporting.
-/// Slots whose participant count differs from the first are
-/// ignored rather than panicking.
+/// A slot whose participant count differs from the first,
+/// or whose totals contradict its locals, refuses the
+/// whole answer (empty) rather than being silently
+/// dropped from the fairness report (proof 17).
 pub fn pain_totals(slots: &[MeetingSlot]) -> Vec<u32> {
     let Some(first) = slots.first() else {
         return Vec::new();
     };
     let mut totals = vec![0u32; first.locals.len()];
     for slot in slots {
-        if slot.locals.len() != totals.len() {
-            continue;
+        let total = slot
+            .locals
+            .iter()
+            .fold(0u32, |acc, l| acc.saturating_add(l.pain));
+        let max = slot.locals.iter().map(|l| l.pain).max().unwrap_or(0);
+        if slot.locals.len() != totals.len() || slot.total_pain != total || slot.max_pain != max {
+            return Vec::new();
         }
         for (total, local) in totals.iter_mut().zip(&slot.locals) {
             *total = total.saturating_add(local.pain);
@@ -688,6 +695,12 @@ pub fn julian_day_number(date: CivilDate) -> i64 {
     // `CivilDate::to_days`, whose invalid-date fallback of
     // 0 would report the epoch's JDN for a hostile date.
     crate::time::days_from_civil(date.year, date.month, date.day).saturating_add(2_440_588)
+}
+
+/// [`julian_day_number`] refusing a forged date instead
+/// of reporting a neighbouring real date's JDN (proof 17).
+pub fn julian_day_number_checked(date: CivilDate) -> Option<i64> {
+    date.to_days_checked()?.checked_add(2_440_588)
 }
 
 /// Inverse of [`julian_day_number`]; `None` outside the

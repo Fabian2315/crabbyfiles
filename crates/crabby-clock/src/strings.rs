@@ -18,7 +18,8 @@
 //! legacy `--lang` spelling is kept and equally strict),
 //! then `CRABBY_CLOCK_LOCALE`, legacy `CRABBY_CLOCK_LANG`,
 //! `CRABBY_LOCALE`, then the persisted preference, then
-//! `LC_ALL`/`LANG`, then English. Environment values are
+//! the system locale (`LC_ALL`, `LANGUAGE`, `LC_MESSAGES`,
+//! `LANG`), then English. Environment values are
 //! lenient: unknown values fall through instead of failing
 //! startup. Regional tags (`fr_FR.UTF-8`, `pt-BR`) reduce
 //! to the primary language.
@@ -202,14 +203,90 @@ impl Locale {
         Locale::from_env_values(system_env)
     }
 
+    /// System locale from the POSIX/gettext variables:
+    /// `LC_ALL` wins outright; otherwise `LANGUAGE` (a
+    /// colon list, first supported entry) beats
+    /// `LC_MESSAGES`, which beats `LANG`. `LANGUAGE` is
+    /// ignored when the effective category is `C`/`POSIX`
+    /// (gettext rule), so `LANG=C LANGUAGE=fr` is English.
+    /// Ignoring `LC_MESSAGES`/`LANGUAGE` silently chose
+    /// `LANG` over the user's message locale (proof 17).
+    pub fn from_system_env(
+        lc_all: Option<&str>,
+        lc_messages: Option<&str>,
+        language: Option<&str>,
+        lang: Option<&str>,
+    ) -> Locale {
+        if let Some(locale) = lc_all.and_then(Locale::env_locale) {
+            return locale;
+        }
+        let category_c = [lc_messages, lang]
+            .into_iter()
+            .flatten()
+            .find_map(Locale::env_locale)
+            == Some(Locale::En)
+            && [lc_messages, lang].into_iter().flatten().any(|v| {
+                let primary = v.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+                primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix")
+            });
+        if !category_c {
+            if let Some(list) = language {
+                for entry in list.split(':') {
+                    if let Some(locale) = Locale::env_locale(entry) {
+                        if locale != Locale::En {
+                            return locale;
+                        }
+                    }
+                }
+            }
+        }
+        Locale::from_env_values(&[lc_messages.map(str::to_string), lang.map(str::to_string)])
+    }
+
+    /// [`Self::resolve`] with the system locale already
+    /// resolved by [`Self::from_system_env`].
+    pub fn resolve_with_system(
+        flag: Option<Locale>,
+        app_env: &[Option<String>],
+        persisted: Option<Locale>,
+        system: Locale,
+    ) -> Locale {
+        if let Some(locale) = flag {
+            return locale;
+        }
+        for value in app_env.iter().flatten() {
+            if let Some(locale) = Locale::env_locale(value) {
+                return locale;
+            }
+        }
+        persisted.unwrap_or(system)
+    }
+
     pub fn detect() -> Locale {
-        Locale::from_env_values(&[
+        let app = Locale::from_env_values(&[
             std::env::var("CRABBY_CLOCK_LOCALE").ok(),
             std::env::var("CRABBY_CLOCK_LANG").ok(),
             std::env::var("CRABBY_LOCALE").ok(),
-            std::env::var("LC_ALL").ok(),
-            std::env::var("LANG").ok(),
-        ])
+        ]);
+        // from_env_values defaults to English when nothing
+        // is set; only an explicit app value beats system.
+        let app_set = ["CRABBY_CLOCK_LOCALE", "CRABBY_CLOCK_LANG", "CRABBY_LOCALE"]
+            .iter()
+            .any(|name| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| Locale::env_locale(&v))
+                    .is_some()
+            });
+        if app_set {
+            return app;
+        }
+        Locale::from_system_env(
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANGUAGE").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        )
     }
 
     /// Default 12/24-hour choice for a fresh profile: only
