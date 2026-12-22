@@ -223,10 +223,7 @@ mod tests {
         // whole string came back over the limit.
         let text = format!("{}aaaa", "\u{301}".repeat(1_000_000));
         let out = truncate_to_width(&text, 2, "…", AmbiguousWidth::Narrow);
-        assert!(
-            out.len() < text.len(),
-            "over-cap text returned untruncated"
-        );
+        assert!(out.len() < text.len(), "over-cap text returned untruncated");
         assert!(string_width(&out, AmbiguousWidth::Narrow) <= 2);
     }
 
@@ -312,10 +309,7 @@ mod tests {
         assert!(ok(r#"{"multipleOf":3}"#, "1000000008"));
         assert!(ok(r#"{"multipleOf":0.01}"#, "1.23"));
         // f64 funnel: 2^53+1 rounded down to the maximum.
-        assert!(!ok(
-            r#"{"maximum":9007199254740992}"#,
-            "9007199254740993"
-        ));
+        assert!(!ok(r#"{"maximum":9007199254740992}"#, "9007199254740993"));
         assert!(ok(r#"{"maximum":9007199254740992}"#, "9007199254740992"));
         assert!(!ok(
             r#"{"exclusiveMinimum":9007199254740992}"#,
@@ -327,9 +321,7 @@ mod tests {
     fn proof16_schema_diff_blind_keywords() {
         use crate::leap17::parse_json;
         use crate::leap23_schema::{schema_diff, ChangeKind};
-        let diff = |a: &str, b: &str| {
-            schema_diff(&parse_json(a).unwrap(), &parse_json(b).unwrap())
-        };
+        let diff = |a: &str, b: &str| schema_diff(&parse_json(a).unwrap(), &parse_json(b).unwrap());
         // Whole keyword families diffed as "no change".
         assert!(!diff(
             r#"{"prefixItems":[{"type":"string"}]}"#,
@@ -358,8 +350,7 @@ mod tests {
         use crate::leap23_grammar::Grammar;
         // Proof15 taught the detector nullable-prefix left
         // recursion; the eliminator returned Ok with it intact.
-        let g =
-            Grammar::parse_bnf("S ::= A S 'x' | 'b' ; A ::= epsilon | 'a' ;").unwrap();
+        let g = Grammar::parse_bnf("S ::= A S 'x' | 'b' ; A ::= epsilon | 'a' ;").unwrap();
         assert!(g.has_left_recursion());
         match g.eliminate_left_recursion() {
             Ok(out) => assert!(
@@ -411,9 +402,7 @@ mod tests {
 
     #[test]
     fn proof16_rrule_hostile_inputs() {
-        use crate::leap18::{
-            expand_rrule, parse_rrule, CivilDate, CivilDateTime, CivilTime,
-        };
+        use crate::leap18::{expand_rrule, parse_rrule, CivilDate, CivilDateTime, CivilTime};
         let start = CivilDateTime {
             date: CivilDate {
                 year: 2026,
@@ -440,8 +429,7 @@ mod tests {
         assert!(yearly.is_err() || expand_rrule(start, &yearly.unwrap(), 10).is_err());
         // COUNT that can never be reached returned a silent
         // subset (just DTSTART) after 20k periods.
-        let impossible =
-            parse_rrule("FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=30;COUNT=5").unwrap();
+        let impossible = parse_rrule("FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=30;COUNT=5").unwrap();
         assert!(expand_rrule(start, &impossible, 10).is_err());
     }
 
@@ -504,18 +492,12 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            move |var: &str| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| k == var)
-                    .map(|(_, v)| v.clone())
-            }
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
         };
         // A set LC_ALL governs: C means English even when
         // LANG says French (fall-through inverted POSIX).
         assert_eq!(
-            resolve_language(None, env(&[("LC_ALL", "C"), ("LANG", "fr_FR.UTF-8")]))
-                .unwrap(),
+            resolve_language(None, env(&[("LC_ALL", "C"), ("LANG", "fr_FR.UTF-8")])).unwrap(),
             "en"
         );
         // LC_MESSAGES is the category for UI strings and
@@ -567,9 +549,7 @@ mod tests {
         use crate::tsquery::{parse_query, run_query};
         let count = |query: &str, text: &str| {
             let tree = parse(text).unwrap();
-            run_query(&parse_query(query).unwrap(), &tree, text)
-                .0
-                .len()
+            run_query(&parse_query(query).unwrap(), &tree, text).0.len()
         };
         // Trailing anchor: `}` punctuation is not a named
         // child, so the identifier is still last.
@@ -582,10 +562,7 @@ mod tests {
         );
         // `?` is a subsequence quantifier like `*`/`+`: it
         // may skip trivia/punctuation to bind.
-        assert_eq!(
-            count("(block (identifier)? (identifier) .)", "{ a b }"),
-            1
-        );
+        assert_eq!(count("(block (identifier)? (identifier) .)", "{ a b }"), 1);
     }
 
     #[test]
@@ -595,10 +572,7 @@ mod tests {
         // checkers that reject valid JSONC/HTML.
         assert_eq!(StructuredKind::from_name("jsonc"), None);
         assert_eq!(StructuredKind::from_name("html"), None);
-        assert_eq!(
-            StructuredKind::from_name("svg"),
-            Some(StructuredKind::Xml)
-        );
+        assert_eq!(StructuredKind::from_name("svg"), Some(StructuredKind::Xml));
         assert_eq!(
             StructuredKind::from_name("json"),
             Some(StructuredKind::Json)

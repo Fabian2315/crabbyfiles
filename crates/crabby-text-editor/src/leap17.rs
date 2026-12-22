@@ -143,11 +143,14 @@ impl JsonValue {
         // depth here is bounded by that validation or the parser.
         match (self, other) {
             (JsonValue::Number(a), JsonValue::Number(b)) => {
-                match (a.parse::<f64>(), b.parse::<f64>()) {
-                    // Non-finite magnitudes (1e999) must not
-                    // compare equal to each other via infinity.
-                    (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => x == y,
-                    _ => a == b,
+                // Exact decimal comparison (proof16: the f64
+                // funnel made 9007199254740993 equal to
+                // 9007199254740992 and 1e-999 equal to 0, so
+                // a patch `test` could false-pass on
+                // big-integer IDs).
+                match cmp_json_numbers(a, b) {
+                    Some(order) => order == std::cmp::Ordering::Equal,
+                    None => a == b,
                 }
             }
             (JsonValue::Array(a), JsonValue::Array(b)) => {
@@ -183,6 +186,208 @@ impl JsonValue {
     }
 }
 
+/// Exact decimal view of a JSON number lexeme:
+/// `sign * digits * 10^(adj_exp - digits.len())`, where
+/// `digits` has no leading/trailing zeros and `adj_exp`
+/// (the decimal-point position) is a signed big decimal
+/// `(sign, magnitude digits)` so absurd exponents in
+/// forged lexemes compare exactly instead of saturating.
+pub(crate) struct Decimal {
+    sign: i8,
+    digits: String,
+    adj_exp: (i8, String),
+}
+
+fn add_small_to_big(sign: i8, mag: &str, delta: i64) -> (i8, String) {
+    if delta == 0 {
+        return (sign, mag.to_string());
+    }
+    if sign == 0 {
+        return (delta.signum() as i8, delta.unsigned_abs().to_string());
+    }
+    let d = delta.unsigned_abs();
+    if sign == delta.signum() as i8 {
+        // mag + d
+        let mut out: Vec<u8> = mag.bytes().collect();
+        let mut carry = d;
+        let mut i = out.len();
+        while carry > 0 {
+            if i == 0 {
+                out.insert(0, b'0');
+                i = 1;
+            }
+            i -= 1;
+            let sum = (out[i] - b'0') as u64 + carry % 10;
+            out[i] = b'0' + (sum % 10) as u8;
+            carry = carry / 10 + sum / 10;
+        }
+        (sign, String::from_utf8(out).unwrap())
+    } else if mag.len() > d.to_string().len()
+        || (mag.len() == d.to_string().len() && mag > d.to_string().as_str())
+    {
+        // mag - d, keeping sign
+        let mut out: Vec<u8> = mag.bytes().collect();
+        let mut sub = d;
+        let mut i = out.len();
+        while sub > 0 {
+            i -= 1;
+            let digit = (out[i] - b'0') as i64 - (sub % 10) as i64;
+            if digit < 0 {
+                out[i] = b'0' + (digit + 10) as u8;
+                sub = sub / 10 + 1;
+            } else {
+                out[i] = b'0' + digit as u8;
+                sub /= 10;
+            }
+        }
+        let text = String::from_utf8(out).unwrap();
+        let trimmed = text.trim_start_matches('0');
+        if trimmed.is_empty() {
+            (0, "0".into())
+        } else {
+            (sign, trimmed.to_string())
+        }
+    } else {
+        let mag_val: u64 = mag.parse().unwrap_or(0);
+        if mag_val == d {
+            (0, "0".into())
+        } else {
+            (delta.signum() as i8, (d - mag_val).to_string())
+        }
+    }
+}
+
+pub(crate) fn parse_decimal(raw: &str) -> Option<Decimal> {
+    if !valid_json_number(raw) {
+        return None;
+    }
+    let (sign, rest) = match raw.strip_prefix('-') {
+        Some(r) => (-1i8, r),
+        None => (1i8, raw),
+    };
+    let (mantissa, exp_part) = match rest.find(['e', 'E']) {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    let all = format!("{int_part}{frac_part}");
+    let no_lead = all.trim_start_matches('0');
+    if no_lead.is_empty() {
+        return Some(Decimal {
+            sign: 0,
+            digits: String::new(),
+            adj_exp: (0, "0".into()),
+        });
+    }
+    let digits = no_lead.trim_end_matches('0');
+    let trailing = (no_lead.len() - digits.len()) as i64;
+    let (exp_sign, exp_mag) = match exp_part {
+        None => (0i8, "0".to_string()),
+        Some(e) => {
+            let (s, digits) = match e.strip_prefix('-') {
+                Some(d) => (-1i8, d),
+                None => (1i8, e.strip_prefix('+').unwrap_or(e)),
+            };
+            let mag = digits.trim_start_matches('0');
+            if mag.is_empty() {
+                (0, "0".into())
+            } else {
+                (s, mag.to_string())
+            }
+        }
+    };
+    // adj_exp = exp - frac_len + trailing + digits.len()
+    let delta = trailing - frac_part.len() as i64 + digits.len() as i64;
+    Some(Decimal {
+        sign,
+        digits: digits.to_string(),
+        adj_exp: add_small_to_big(exp_sign, &exp_mag, delta),
+    })
+}
+
+fn cmp_big(sign_a: i8, mag_a: &str, sign_b: i8, mag_b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match sign_a.cmp(&sign_b) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    if sign_a == 0 {
+        return Ordering::Equal;
+    }
+    let mag = mag_a.len().cmp(&mag_b.len()).then_with(|| mag_a.cmp(mag_b));
+    if sign_a > 0 {
+        mag
+    } else {
+        mag.reverse()
+    }
+}
+
+/// Exact ordering of two JSON number lexemes; `None` when
+/// either is not a valid JSON number.
+pub(crate) fn cmp_json_numbers(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (a, b) = (parse_decimal(a)?, parse_decimal(b)?);
+    match a.sign.cmp(&b.sign) {
+        Ordering::Equal => {}
+        other => return Some(other),
+    }
+    if a.sign == 0 {
+        return Some(Ordering::Equal);
+    }
+    let adj = cmp_big(a.adj_exp.0, &a.adj_exp.1, b.adj_exp.0, &b.adj_exp.1);
+    let order = match adj {
+        Ordering::Equal => {
+            let len = a.digits.len().max(b.digits.len());
+            let da = a.digits.bytes().chain(std::iter::repeat(b'0')).take(len);
+            let db = b.digits.bytes().chain(std::iter::repeat(b'0')).take(len);
+            da.cmp(db)
+        }
+        other => other,
+    };
+    Some(if a.sign > 0 { order } else { order.reverse() })
+}
+
+/// Exact `n` is a multiple of `d` when both fit the i128
+/// scaled-integer path; `None` to fall back to floats.
+pub(crate) fn json_number_multiple(n: &str, d: &str) -> Option<bool> {
+    let (n, d) = (parse_decimal(n)?, parse_decimal(d)?);
+    if d.sign == 0 {
+        return None;
+    }
+    if n.sign == 0 {
+        return Some(true);
+    }
+    let coeff = |dec: &Decimal| -> Option<(i128, i64)> {
+        if dec.digits.len() > 38 || dec.adj_exp.1.len() > 6 {
+            return None;
+        }
+        let adj: i64 = dec.adj_exp.1.parse().ok()?;
+        let adj = adj * dec.adj_exp.0 as i64;
+        Some((
+            dec.digits.parse::<i128>().ok()?,
+            adj - dec.digits.len() as i64,
+        ))
+    };
+    let (cn, en) = coeff(&n)?;
+    let (cd, ed) = coeff(&d)?;
+    let diff = en - ed;
+    let pow10 = |e: i64| -> Option<i128> {
+        if !(0..=38).contains(&e) {
+            return None;
+        }
+        10i128.checked_pow(e as u32)
+    };
+    let (num, den) = if diff >= 0 {
+        (cn.checked_mul(pow10(diff)?)?, cd)
+    } else {
+        (cn, cd.checked_mul(pow10(-diff)?)?)
+    };
+    Some(num % den == 0)
+}
+
 /// A JSON parse/validation/patch error with a byte offset where
 /// one is meaningful (`usize::MAX` when not position-bound).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,9 +420,9 @@ impl fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 /// Validate a (possibly forged) value: depth, node count,
-/// number grammar, duplicate-free-ish objects (duplicates are
-/// tolerated but counted), string sizes. Iterative, so depth
-/// itself cannot overflow the stack. Returns the node count.
+/// number grammar, duplicate-free objects, string sizes.
+/// Iterative, so depth itself cannot overflow the stack.
+/// Returns the node count.
 pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
     // Nodes are charged when pushed, not when popped: a
     // forged root array with tens of millions of children
@@ -254,6 +459,17 @@ pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
                 nodes = nodes.saturating_add(members.len().saturating_mul(2));
                 if nodes > MAX_JSON_NODES {
                     return Err(JsonError::plain("JSON node count exceeds cap"));
+                }
+                // Duplicate keys refused (proof16: the parser
+                // never produces them, and patch remove/
+                // replace on a forged duplicate left a value
+                // behind that re-parsed to a different doc).
+                let mut seen: std::collections::HashSet<&str> =
+                    std::collections::HashSet::with_capacity(members.len());
+                for (k, _) in members {
+                    if !seen.insert(k.as_str()) {
+                        return Err(JsonError::plain(format!("duplicate object key {k:?}")));
+                    }
                 }
                 for (k, member) in members {
                     if k.len() > MAX_LEAP17_BYTES {
@@ -840,7 +1056,11 @@ pub fn apply_json_patch(document: &JsonValue, patch: &JsonValue) -> Result<JsonV
                 let value = op
                     .get("value")
                     .ok_or_else(|| JsonError::plain("patch operation missing 'value'"))?;
-                charge(validate_json_value(value)? as u64)?;
+                // Charge scalar bytes, not just nodes
+                // (proof16: copying a 1 MB string charged
+                // ~6 work units, so 64 copies cloned 64 MB
+                // inside the 8M budget).
+                charge(validate_json_value(value)? as u64 + json_scalar_bytes(value) as u64)?;
                 match name {
                     "add" => patch_add(&mut root, &tokens, value.clone())?,
                     "replace" => {
@@ -899,10 +1119,11 @@ pub fn apply_json_patch(document: &JsonValue, patch: &JsonValue) -> Result<JsonV
                 {
                     return Err(JsonError::plain("cannot move a value into its own child"));
                 }
-                let value = json_pointer_get(&root, from)?
-                    .ok_or_else(|| JsonError::plain("patch source missing"))?
-                    .clone();
-                charge(validate_json_value(&value)? as u64)?;
+                let source = json_pointer_get(&root, from)?
+                    .ok_or_else(|| JsonError::plain("patch source missing"))?;
+                // Charge before cloning (see add above).
+                charge(validate_json_value(source)? as u64 + json_scalar_bytes(source) as u64)?;
+                let value = source.clone();
                 if name == "move" {
                     if tokens == from_tokens {
                         continue;
@@ -925,7 +1146,12 @@ pub fn apply_json_patch(document: &JsonValue, patch: &JsonValue) -> Result<JsonV
 pub fn merge_patch(target: &JsonValue, patch: &JsonValue) -> Result<JsonValue, JsonError> {
     validate_json_value(target)?;
     validate_json_value(patch)?;
-    let mut work: u64 = 0;
+    // Scalar bytes cloned by the merge count against the
+    // same budget as patch copies (proof16).
+    let mut work: u64 = json_scalar_bytes(target) as u64 + json_scalar_bytes(patch) as u64;
+    if work > MAX_PATCH_WORK {
+        return Err(JsonError::plain("merge patch work budget exceeded"));
+    }
     fn merge(
         target: &JsonValue,
         patch: &JsonValue,

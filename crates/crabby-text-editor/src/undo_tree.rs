@@ -34,6 +34,14 @@ pub const MAX_SQUASH_TEXT_BYTES: usize = 32_000_000;
 /// ~4 GB of memmove from a ~1 MB file (proof15).
 /// Deserialise refuses past the budget instead of grinding.
 pub const MAX_DESERIALIZE_REPLAY_BYTES: usize = 64_000_000;
+/// Aggregate cap on replay work for interactive
+/// [`UndoTree::goto`] / [`UndoTree::text_at`] (proof16:
+/// only deserialize was budgeted, so jumping across 20k
+/// one-byte inserts at offset 0 of a 200k text memmoved
+/// ~4 GiB). Single undo/redo steps charge one text
+/// length and stay available; long jumps refuse instead
+/// of grinding, and the tree does not move.
+pub const MAX_REPLAY_BYTES: usize = 64_000_000;
 
 pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
@@ -304,9 +312,39 @@ impl UndoTree {
         Some(path)
     }
 
+    /// Charge replay work for a sequence of
+    /// `(from_len, to_len)` delta applications starting
+    /// from a text of `start_len`: each application
+    /// memmoves/compares up to the whole text.
+    fn charge_replay(
+        start_len: usize,
+        deltas: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), String> {
+        let mut len = start_len;
+        let mut work = 0usize;
+        for (from, to) in deltas {
+            work = work.saturating_add(len);
+            if work > MAX_REPLAY_BYTES {
+                return Err("history replay work budget exceeded; undo/redo in steps".to_string());
+            }
+            len = len
+                .checked_sub(from)
+                .and_then(|n| n.checked_add(to))
+                .ok_or("corrupt node")?;
+        }
+        Ok(())
+    }
+
     /// Reconstruct the text at any node without moving current.
     pub fn text_at(&self, id: NodeId) -> Result<String, String> {
         let path = self.path_to(id).ok_or("unknown node")?;
+        Self::charge_replay(
+            self.root_text.len(),
+            path.iter().skip(1).map(|&node_id| {
+                let node = &self.nodes[node_id];
+                (node.removed.len(), node.inserted.len())
+            }),
+        )?;
         let mut text = self.root_text.clone();
         for node_id in path.into_iter().skip(1) {
             let node = &self.nodes[node_id];
@@ -350,30 +388,43 @@ impl UndoTree {
         if self.current_text.len() > MAX_TEXT_BYTES {
             return Err("current text exceeds cap".to_string());
         }
-        let mut text = self.current_text.clone();
-        let mut steps = 0usize;
-        // Up from current to (excluding) lca. Steps are bounded by
-        // node count; each apply re-checks boundaries and text cap.
+        // Plan the walk and charge replay work before
+        // cloning/applying anything (proof16), so a refused
+        // goto mutates nothing.
+        let mut up: Vec<NodeId> = Vec::new();
         let mut cursor = self.current;
         while cursor != lca {
-            if steps > self.nodes.len() {
+            if up.len() > self.nodes.len() {
                 return Err("corrupt parent chain".to_string());
             }
-            let node = self.nodes[cursor].clone();
-            self.apply_inverse(&mut text, &node)?;
-            cursor = node.parent.ok_or("corrupt parent chain")?;
-            steps += 1;
+            up.push(cursor);
+            cursor = self.nodes[cursor].parent.ok_or("corrupt parent chain")?;
         }
-        // Down from lca to target: take the path suffix after the
-        // LCA itself (not `depth`, which a forged graph could lie
-        // about). Preferred-child pointers are only updated once
-        // every delta has applied, so a failed goto mutates nothing.
         let down_path = self.path_to(target).ok_or("unknown node")?;
         let lca_at = down_path
             .iter()
             .position(|&id| id == lca)
             .ok_or("no common ancestor")?;
         let down: Vec<NodeId> = down_path[lca_at + 1..].to_vec();
+        Self::charge_replay(
+            self.current_text.len(),
+            up.iter()
+                .map(|&id| {
+                    let node = &self.nodes[id];
+                    (node.inserted.len(), node.removed.len())
+                })
+                .chain(down.iter().map(|&id| {
+                    let node = &self.nodes[id];
+                    (node.removed.len(), node.inserted.len())
+                })),
+        )?;
+        let mut text = self.current_text.clone();
+        let mut steps = 0usize;
+        for &node_id in &up {
+            let node = self.nodes[node_id].clone();
+            self.apply_inverse(&mut text, &node)?;
+            steps += 1;
+        }
         for &node_id in &down {
             let node = self.nodes[node_id].clone();
             self.apply_forward(&mut text, &node)?;

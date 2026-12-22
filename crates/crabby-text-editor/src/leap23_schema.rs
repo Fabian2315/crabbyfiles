@@ -1,7 +1,9 @@
 //! Leap-23: JSON Schema (draft 2020-12 subset) over Leap-17 values. [`validate`]: boolean schemas, local `$ref` (`#`, `#/$defs/...`, any local pointer; external refs reported, never fetched), `type` (`1.0` is an integer), `enum`, `const`, combinators, `if`/`then`/`else`, object/array/string/numeric keywords, `pattern` (unanchored, `regex_nfa`), and `format` assertions (email/uri/uuid/date/time/date-time/ipv4/ipv6/hostname/regex). Unknown keywords are ignored per spec but listed.
 //! [`check_schema`] sanity-checks a schema; [`infer_schema`] merges samples into a schema validating all of them; [`generate_example`] is deterministic (splitmix64) but does not synthesize `pattern`, ignores `$ref` siblings, and is best-effort for `not`/required-recursive `$ref` under a depth cap; [`schema_diff`] is a heuristic, not a compatibility proof.
 //! Hostile input: values are re-validated first, a step budget makes `$ref` fan-out fail closed, circular `$ref` is an error, output lists are capped, and nothing panics. `seq!` packs short statement sequences to fit the bundle line budget.
-use crate::leap17::{validate_json_value as check_json, JsonError, JsonValue};
+use crate::leap17::{
+    cmp_json_numbers, json_number_multiple, validate_json_value as check_json, JsonError, JsonValue,
+};
 use crate::regex_nfa::Regex;
 use std::{collections::HashSet, fmt};
 type V = JsonValue;
@@ -355,32 +357,59 @@ impl<'a> Ctx<'a> {
             None => *ok &= self.fail(k, bad),
         }
     }
-    fn num_kw(&mut self, k: &str, v: &V, s: &V, n: f64) -> bool {
+    fn num_kw(&mut self, k: &str, v: &V, s: &V, i: &V) -> bool {
+        use std::cmp::Ordering;
+        let raw_i = match i {
+            V::Number(raw) => raw.as_str(),
+            _ => return true,
+        };
+        let n = num_ext(i).unwrap_or(f64::NAN);
         if k == "multipleOf" {
-            return match num_ext(v) {
-                Some(d) if d > 0.0 => {
-                    let q = n / d;
-                    (q - q.round()).abs() <= 1e-9 * q.abs().max(1.0)
-                        || self.fail(k, format!("{n} is not a multiple of {d}"))
+            let raw_d = match v {
+                V::Number(raw) if cmp_json_numbers(raw, "0") == Some(Ordering::Greater) => {
+                    raw.as_str()
                 }
-                _ => self.fail(k, "multipleOf must be a positive number"),
+                _ => return self.fail(k, "multipleOf must be a positive number"),
             };
+            // Exact decimal multiple (proof16: the f64
+            // tolerance 1e-9*|q| exceeded 0.5 once |q| > 5e8,
+            // so every large integer was a multiple of 3).
+            // The float fallback is only for coefficients
+            // past the exact path, with an absolute epsilon.
+            let pass = match json_number_multiple(raw_i, raw_d) {
+                Some(pass) => pass,
+                None => {
+                    let d = num_ext(v).unwrap_or(0.0);
+                    d > 0.0 && {
+                        let q = n / d;
+                        q.is_finite() && (q - q.round()).abs() <= 1e-9
+                    }
+                }
+            };
+            return pass || self.fail(k, format!("{n} is not a multiple of {raw_d}"));
         }
         seq!(let (is_min, excl) = (k.contains("inimum"), k.starts_with("exclusive")); let base = if is_min { "minimum" } else { "maximum" };);
         let bound = match v {
-            V::Bool(true) if excl => s.get(base).and_then(num_ext),
+            V::Bool(true) if excl => s.get(base),
             V::Bool(false) if excl => None,
-            _ => match num_ext(v) {
-                Some(b) => Some(b),
-                None => return self.fail(k, format!("{k} must be a number")),
-            },
+            _ => Some(v),
         };
-        bound.is_none_or(|b| match (is_min, excl) {
-            (true, true) => n > b,
-            (true, false) => n >= b,
-            (false, true) => n < b,
-            (false, false) => n <= b,
-        }) || self.fail(k, format!("{n} violates {k}"))
+        let Some(bound) = bound else { return true };
+        let V::Number(raw_b) = bound else {
+            return self.fail(k, format!("{k} must be a number"));
+        };
+        // Exact bound comparison (proof16: 2^53+1 rounded
+        // down to a 2^53 maximum in f64 and validated).
+        let Some(order) = cmp_json_numbers(raw_i, raw_b) else {
+            return self.fail(k, format!("{k} must be a number"));
+        };
+        let pass = match (is_min, excl) {
+            (true, true) => order == Ordering::Greater,
+            (true, false) => order != Ordering::Less,
+            (false, true) => order == Ordering::Less,
+            (false, false) => order != Ordering::Greater,
+        };
+        pass || self.fail(k, format!("{n} violates {k}"))
     }
     fn node(&mut self, s: &V, i: &V) -> Result<bool> {
         seq!(self.charge(1)?; let deep = self.active.len() >= MAX_VALIDATION_DEPTH;);
@@ -447,7 +476,7 @@ impl<'a> Ctx<'a> {
                     // keyword instead of skipping it as
                     // "not numeric" (proof9).
                     ok &= match num {
-                        Some(n) => self.num_kw(k, v, s, n),
+                        Some(_) => self.num_kw(k, v, s, i),
                         None if matches!(i, V::Number(_)) => {
                             self.fail(k, "instance number lexeme is invalid")
                         }
@@ -1221,6 +1250,92 @@ fn diff(old: &V, new: &V, segs: &mut Vec<String>, out: &mut Changes, steps: &mut
         seq!(let added = db .into_iter() .flatten() .filter(|(n, _)| da.is_none_or(|d| !d.iter().any(|(k, _)| k == n))););
         for (name, _) in added {
             seq!(let kind = if key == "properties" { NonBreaking } else { Info }; chg!(kind, format!("{key} entry {name:?} added")););
+        }
+    }
+    // Keyword families the diff was blind to (proof16):
+    // breaking changes in prefixItems / uniqueItems /
+    // dependentRequired / if-then-else diffed as empty.
+    match (old.get("prefixItems"), new.get("prefixItems")) {
+        (Some(a), Some(b)) => {
+            if let (Some(a), Some(b)) = (as_arr(a), as_arr(b)) {
+                if a.len() == b.len() {
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        child(x, y, segs, out, steps, "prefixItems", &i.to_string());
+                    }
+                } else {
+                    chg!(Info, "prefixItems length changed".to_string());
+                }
+            } else if !a.json_eq(b) {
+                chg!(Info, "prefixItems changed".to_string());
+            }
+        }
+        (None, Some(_)) => chg!(Breaking, "prefixItems constraint added".to_string()),
+        (Some(_), None) => chg!(NonBreaking, "prefixItems constraint removed".to_string()),
+        (None, None) => {}
+    }
+    {
+        let unique = |s: &V| matches!(s.get("uniqueItems"), Some(V::Bool(true)));
+        if unique(old) != unique(new) {
+            let tight = unique(new);
+            chg!(
+                kind_of(tight),
+                format!(
+                    "uniqueItems {}",
+                    if tight { "tightened" } else { "relaxed" }
+                )
+            );
+        }
+    }
+    {
+        let deps = |s: &V| -> Vec<(String, Vec<String>)> {
+            as_obj(s.get("dependentRequired").unwrap_or(&V::Null))
+                .map(|members| {
+                    members
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                strs(v)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|n| n.to_string())
+                                    .collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (da, db) = (deps(old), deps(new));
+        for (name, required) in &db {
+            let before = da.iter().find(|(k, _)| k == name).map(|(_, r)| r);
+            for dep in required {
+                if before.is_none_or(|r| !r.contains(dep)) {
+                    chg!(
+                        Breaking,
+                        format!("dependentRequired {name:?} now requires {dep:?}")
+                    );
+                }
+            }
+        }
+        for (name, required) in &da {
+            let after = db.iter().find(|(k, _)| k == name).map(|(_, r)| r);
+            for dep in required {
+                if after.is_none_or(|r| !r.contains(dep)) {
+                    chg!(
+                        NonBreaking,
+                        format!("dependentRequired {name:?} no longer requires {dep:?}")
+                    );
+                }
+            }
+        }
+    }
+    for key in ["if", "then", "else"] {
+        match (old.get(key), new.get(key)) {
+            (Some(a), Some(b)) if is_sch(a) && is_sch(b) => child(a, b, segs, out, steps, key, ""),
+            (None, Some(_)) => chg!(Info, format!("{key} constraint added")),
+            (Some(_), None) => chg!(Info, format!("{key} constraint removed")),
+            _ => {}
         }
     }
     for key in "items additionalProperties allOf anyOf oneOf".split_whitespace() {

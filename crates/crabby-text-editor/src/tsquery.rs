@@ -630,28 +630,27 @@ impl<'a> Matcher<'a> {
         if pats.len() > MAX_PATTERN_NODES {
             return false;
         }
+        // Anchors are relative to named children (proof16:
+        // trailing anchor required the match to be the very
+        // last kid, so `(block (identifier) .)` never
+        // matched `{ foo }` — the `}` punctuation remained;
+        // subsequent anchors likewise broke on commas).
+        let anon = |node: &Node| {
+            matches!(
+                node.kind,
+                crate::syntax_tree::NodeKind::Punctuation | crate::syntax_tree::NodeKind::Trivia
+            )
+        };
         if pi == pats.len() {
-            return !anchored_end || ki == kids.len();
+            return !anchored_end || kids[ki.min(kids.len())..].iter().all(anon);
         }
         let pat = &pats[pi];
-        // Anchored first child must match kids[0]; anchored
-        // subsequent child must match the immediate next kid
-        // (ki is already positioned right after the previous
-        // match when anchored — enforced by not skipping).
-        let start_ki = if pat.anchored_before && pi == 0 {
-            if ki != 0 {
+        let start_ki = if pat.anchored_before {
+            if pi == 0 && ki != 0 {
                 return false;
             }
-            // Anchor is relative to named children: skip leading
-            // punctuation/trivia (e.g. the '(' of a paren group).
-            let mut k = 0;
-            while k < kids.len()
-                && matches!(
-                    kids[k].kind,
-                    crate::syntax_tree::NodeKind::Punctuation
-                        | crate::syntax_tree::NodeKind::Trivia
-                )
-            {
+            let mut k = ki;
+            while k < kids.len() && anon(&kids[k]) {
                 k += 1;
             }
             k
@@ -692,37 +691,39 @@ impl<'a> Matcher<'a> {
                 }
             }
             Quantifier::Optional => {
-                // Try match first, then skip.
-                if start_ki < kids.len() {
+                // `?` is a subsequence quantifier like
+                // `*`/`+` (proof16: it only tried the
+                // immediate kid, so it could not bind past
+                // punctuation/trivia). Try each candidate
+                // position, then skipping the optional.
+                let mut k = start_ki;
+                while k < kids.len() {
                     let mark = caps.len();
-                    if self.matches(&pat.pattern, &kids[start_ki], caps, depth + 1) {
+                    if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
-                                    start: kids[start_ki].start,
-                                    end: kids[start_ki].end,
-                                    kind: kids[start_ki].kind.name(),
+                                    start: kids[k].start,
+                                    end: kids[k].end,
+                                    kind: kids[k].kind.name(),
                                 });
                             } else {
                                 self.captures_dropped = true;
                             }
                         }
-                        if self.match_children(
-                            pats,
-                            kids,
-                            pi + 1,
-                            start_ki + 1,
-                            anchored_end,
-                            caps,
-                            depth,
-                        ) {
+                        if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps, depth)
+                        {
                             return true;
                         }
                         caps.truncate(mark);
                     }
+                    if pat.anchored_before {
+                        break;
+                    }
+                    k += 1;
                 }
-                self.match_children(pats, kids, pi + 1, start_ki, anchored_end, caps, depth)
+                self.match_children(pats, kids, pi + 1, ki, anchored_end, caps, depth)
             }
             Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
                 // Collect matching children as a subsequence

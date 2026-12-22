@@ -53,9 +53,14 @@ impl StructuredKind {
     }
 
     pub fn from_name(name: &str) -> Option<StructuredKind> {
+        // No "jsonc"/"html" aliases (proof16): the checkers
+        // are strict JSON / XML well-formedness, so aliasing
+        // promised support that then rejected valid JSONC
+        // (comments, trailing commas) and HTML (void
+        // elements, unclosed tags). SVG/XHTML are XML.
         match name.to_ascii_lowercase().as_str() {
-            "json" | "jsonc" => Some(StructuredKind::Json),
-            "xml" | "svg" | "html" | "xhtml" => Some(StructuredKind::Xml),
+            "json" => Some(StructuredKind::Json),
+            "xml" | "svg" | "xhtml" => Some(StructuredKind::Xml),
             "yaml" | "yml" => Some(StructuredKind::Yaml),
             _ => None,
         }

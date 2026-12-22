@@ -997,7 +997,15 @@ impl Regex {
                 return text.to_string();
             }
         }
-        out.push_str(&text[cursor.min(text.len())..]);
+        // The tail append was unchecked (proof16): a match
+        // at the start plus a near-cap tail returned output
+        // far past MAX_INPUT_BYTES as success. Refuse whole,
+        // like the mid-expansion cap above.
+        let tail = &text[cursor.min(text.len())..];
+        if out.len().saturating_add(tail.len()) > MAX_INPUT_BYTES {
+            return text.to_string();
+        }
+        out.push_str(tail);
         out
     }
 

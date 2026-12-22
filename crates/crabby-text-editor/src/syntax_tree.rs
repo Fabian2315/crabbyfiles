@@ -322,10 +322,7 @@ impl Node {
         let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
         while let Some((node, depth)) = stack.pop() {
             count += 1;
-            // Parser punctuation children are not bump-counted, so a
-            // legit tree can hold a few times MAX_NODES nodes; the
-            // cap here only bounds forged-tree validation work.
-            if count > MAX_NODES.saturating_mul(4) {
+            if count > MAX_NODES {
                 return Err("tree node count exceeds cap".to_string());
             }
             if depth > MAX_VALIDATE_DEPTH {
@@ -443,8 +440,18 @@ impl<'a> Parser<'a> {
         self.text.get(at..)?.chars().next()
     }
     fn bump(&mut self) -> bool {
-        self.nodes = self.nodes.saturating_add(1);
-        self.nodes <= MAX_NODES
+        // Reserve headroom for the root, the error leaf a
+        // failed bump produces, and closing punctuation of
+        // enclosing groups, so the finished tree (root
+        // included) never exceeds MAX_NODES (proof16:
+        // group punctuation was never bumped and trees held
+        // ~3x the cap).
+        const LIMIT: usize = MAX_NODES - 2 * MAX_DEPTH - 2;
+        if self.nodes >= LIMIT {
+            return false;
+        }
+        self.nodes += 1;
+        true
     }
 
     /// Parse a sequence until `close` (consumed by caller) or EOF.
@@ -488,11 +495,13 @@ impl<'a> Parser<'a> {
                 self.bytes.len(),
             );
         }
+        self.bump(); // opening punctuation
         let mut children = vec![Node::leaf(NodeKind::Punctuation, pos, pos + 1)];
         let (inner, after) = self.seq(pos + 1, Some(close), depth + 1);
         children.extend(inner);
         let mut has_error = children.iter().any(|c| c.has_error);
         let end = if after < self.bytes.len() && self.bytes[after] == close {
+            self.bump(); // closing punctuation
             children.push(Node::leaf(NodeKind::Punctuation, after, after + 1));
             after + 1
         } else {

@@ -513,6 +513,48 @@ impl Document {
     pub fn transpose_chars(&mut self) -> bool {
         use crate::grapheme::{next_grapheme, prev_grapheme};
         self.normalize_caret();
+        // A hostile/stale caret or selection end inside a
+        // grapheme cluster split the cluster (proof16):
+        // prev/next from mid-cluster treated the halves as
+        // separate units. Snap the caret/selection start
+        // down to the cluster start and the selection end
+        // up to the cluster end first.
+        let snap_down = |text: &str, mut at: usize| loop {
+            if at == 0 {
+                return 0;
+            }
+            let prev = prev_grapheme(text, at);
+            if prev >= at || next_grapheme(text, prev) <= at {
+                return at;
+            }
+            at = prev;
+        };
+        let snap_up = |text: &str, at: usize| {
+            if at >= text.len() {
+                return text.len();
+            }
+            let prev = prev_grapheme(text, at);
+            let end = next_grapheme(text, prev);
+            if end > at {
+                end
+            } else {
+                at
+            }
+        };
+        if self.has_selection() {
+            let (a, b) = self.selection();
+            let (a, b) = (snap_down(&self.text, a), snap_up(&self.text, b));
+            if self.anchor <= self.cursor {
+                self.anchor = a;
+                self.cursor = b;
+            } else {
+                self.anchor = b;
+                self.cursor = a;
+            }
+        } else {
+            self.cursor = snap_down(&self.text, self.cursor);
+            self.anchor = self.cursor;
+        }
         let (a, b) = self.selection();
         let (left, mid, right) = if self.has_selection() {
             if b >= self.text.len() {

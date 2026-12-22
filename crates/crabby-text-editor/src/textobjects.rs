@@ -125,8 +125,8 @@ pub fn text_object(
 ) -> Option<(usize, usize)> {
     let caret = clamp_boundary(text, caret);
     match kind {
-        TextObjectKind::Word => word_object(text, caret, false),
-        TextObjectKind::BigWord => word_object(text, caret, true),
+        TextObjectKind::Word => word_object(text, caret, false, scope),
+        TextObjectKind::BigWord => word_object(text, caret, true, scope),
         TextObjectKind::Sentence => sentence_object(text, caret, scope),
         TextObjectKind::Paragraph => paragraph_object(text, caret, scope),
         TextObjectKind::SingleQuote => quote_object(text, caret, '\'', scope),
@@ -140,7 +140,7 @@ pub fn text_object(
     }
 }
 
-fn word_object(text: &str, caret: usize, big: bool) -> Option<(usize, usize)> {
+fn word_object(text: &str, caret: usize, big: bool, scope: Scope) -> Option<(usize, usize)> {
     if text.is_empty() {
         return None;
     }
@@ -181,6 +181,29 @@ fn word_object(text: &str, caret: usize, big: bool) -> Option<(usize, usize)> {
             break;
         }
         end += c.len_utf8();
+    }
+    if scope == Scope::Around && want != 0 {
+        // Vim `aw`/`aW` (proof16: scope was dropped, making
+        // Around identical to Inner): include the trailing
+        // whitespace run, or the leading one when there is
+        // no trailing whitespace (last word on the line).
+        let mut extended = end;
+        for c in text[end..].chars() {
+            if !c.is_whitespace() || c == '\n' {
+                break;
+            }
+            extended += c.len_utf8();
+        }
+        if extended > end {
+            end = extended;
+        } else {
+            for (i, c) in text[..start].char_indices().rev() {
+                if !c.is_whitespace() || c == '\n' {
+                    break;
+                }
+                start = i;
+            }
+        }
     }
     Some((start, end))
 }
@@ -887,7 +910,10 @@ mod tests {
     fn expand_first_step_is_word() {
         let text = "hello world";
         assert_eq!(expand_selection(text, (2, 2)), Some((0, 5)));
-        assert_eq!(expand_selection(text, (0, 5)), Some((0, 11)));
+        // Around-word is a real rung since proof16 (aw
+        // includes the trailing space).
+        assert_eq!(expand_selection(text, (0, 5)), Some((0, 6)));
+        assert_eq!(expand_selection(text, (0, 6)), Some((0, 11)));
         assert_eq!(expand_selection(text, (0, 11)), None);
         assert_eq!(expand_selection("", (0, 0)), None);
     }

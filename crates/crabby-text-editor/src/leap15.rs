@@ -1006,14 +1006,70 @@ pub fn is_normalized(text: &str, form: NormForm) -> bool {
         && normalize(text, form) == text
 }
 
+/// Streaming decomposed-normal-form comparison (proof16):
+/// `normalize` returns over-cap input unchanged, so
+/// equivalence of long strings compared the raw forms and
+/// reported canonically identical text as different.
+/// Decompose segment by segment instead — a segment is a
+/// starter plus its following combining marks, and
+/// canonical ordering never moves marks across a starter,
+/// so segment-wise decomposition equals whole-string NFD/
+/// NFKD without materialising either side.
+fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
+    struct Stream<'a> {
+        chars: std::iter::Peekable<std::str::Chars<'a>>,
+        buffer: std::collections::VecDeque<char>,
+        compat: bool,
+    }
+    impl Stream<'_> {
+        fn next_char(&mut self) -> Option<char> {
+            while self.buffer.is_empty() {
+                let first = self.chars.next()?;
+                let mut segment = vec![first];
+                while let Some(&c) = self.chars.peek() {
+                    if combining_class(c) == 0 {
+                        break;
+                    }
+                    segment.push(c);
+                    self.chars.next();
+                }
+                let mut decomposed = Vec::new();
+                for c in segment {
+                    decompose_char(c, self.compat, &mut decomposed, 0);
+                }
+                canonical_order(&mut decomposed);
+                self.buffer.extend(decomposed);
+            }
+            self.buffer.pop_front()
+        }
+    }
+    let mut sa = Stream {
+        chars: a.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    let mut sb = Stream {
+        chars: b.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    loop {
+        match (sa.next_char(), sb.next_char()) {
+            (None, None) => return true,
+            (x, y) if x == y && x.is_some() => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Canonically equivalent (same NFD) within the bounded table.
 pub fn canonically_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfd(a) == to_nfd(b)
+    a == b || decomposed_equivalent(a, b, false)
 }
 
 /// Compatibility equivalent (same NFKD) within the bounded table.
 pub fn compatibly_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfkd(a) == to_nfkd(b)
+    a == b || decomposed_equivalent(a, b, true)
 }
 
 /// Counts-only normalization audit of a text.
@@ -1920,10 +1976,24 @@ pub fn truncate_to_width(
     ellipsis: &str,
     ambiguous: AmbiguousWidth,
 ) -> String {
-    if string_width(text, ambiguous) <= max_width {
+    // Exact width up to the limit (proof16: string_width's
+    // capped scan hid wide chars past 1M zero-width marks,
+    // returning over-limit text untruncated). Stops as
+    // soon as the limit is exceeded.
+    let width_up_to = |s: &str, limit: usize| {
+        let mut w = 0usize;
+        for c in s.chars() {
+            w = w.saturating_add(display_char_width(c, ambiguous));
+            if w > limit {
+                break;
+            }
+        }
+        w
+    };
+    if width_up_to(text, max_width) <= max_width {
         return text.to_string();
     }
-    let ell_w = string_width(ellipsis, ambiguous);
+    let ell_w = width_up_to(ellipsis, max_width);
     if ell_w > max_width {
         // Fit a prefix of the ellipsis itself.
         let mut out = String::new();
@@ -1952,6 +2022,12 @@ pub fn truncate_to_width(
         }
         let cw = string_width(&text[off..next], ambiguous);
         if w.saturating_add(cw) > budget {
+            break;
+        }
+        // Zero-width bloat guard: a hostile run of marks
+        // is one huge cluster of width 0; copying it made
+        // the "truncated" output as large as the input.
+        if out.len() + (next - off) > budget.saturating_mul(8) + 8192 {
             break;
         }
         out.push_str(&text[off..next]);
@@ -2031,11 +2107,26 @@ pub fn align_columns_width(
     // every missing/short cell in its column for every row
     // (rows x cols x width output from a small input). Cap
     // each column's pad width so total padded output stays
-    // bounded; cells themselves are never truncated.
+    // bounded; cells themselves are never truncated. The
+    // separator gets the other half of the budget
+    // (proof16: rows x cols joins of a huge separator
+    // amplified a tiny input past the cap unchecked).
+    let mut separator = separator;
     if !rows.is_empty() && cols > 0 {
-        let per_col = (MAX_ALIGN_OUTPUT_BYTES / rows.len() / cols).max(1);
+        let per_col = (MAX_ALIGN_OUTPUT_BYTES / 2 / rows.len() / cols).max(1);
         for w in &mut widths {
             *w = (*w).min(per_col);
+        }
+        if cols > 1 {
+            let joins = rows.len().saturating_mul(cols - 1);
+            let per_join = MAX_ALIGN_OUTPUT_BYTES / 2 / joins.max(1);
+            if separator.len() > per_join {
+                let mut end = per_join;
+                while end > 0 && !separator.is_char_boundary(end) {
+                    end -= 1;
+                }
+                separator = &separator[..end];
+            }
         }
     }
     rows.iter()
@@ -2658,6 +2749,15 @@ pub fn idna_encode_label(label: &str) -> Result<String, String> {
     if normalized.starts_with('-') || normalized.ends_with('-') {
         return Err("label must not start or end with '-'".to_string());
     }
+    // Basic (ASCII) chars are copied verbatim into the
+    // A-label by punycode, so they must be LDH themselves
+    // (proof16: "a bé" encoded to an A-label with a space).
+    if normalized
+        .chars()
+        .any(|c| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return Err("label contains non-LDH characters".to_string());
+    }
     let encoded = format!("xn--{}", punycode_encode(&normalized)?);
     if encoded.len() > 63 {
         return Err("encoded label exceeds 63 bytes".to_string());
@@ -2682,7 +2782,13 @@ fn validate_ldh_label(label: &str) -> Result<(), String> {
 /// round-trip, catching forged/non-canonical forms); other
 /// labels pass through after LDH validation.
 pub fn idna_decode_label(label: &str) -> Result<String, String> {
-    if let Some(rest) = label.strip_prefix("xn--") {
+    // DNS is case-insensitive: `XN--…` is the same A-label
+    // (proof16: it passed through undecoded).
+    let rest = label
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        .map(|_| &label[4..]);
+    if let Some(rest) = rest {
         let decoded = punycode_decode(rest)?;
         if decoded.is_ascii() {
             return Err("xn-- label decodes to plain ASCII".to_string());
@@ -2722,6 +2828,14 @@ pub fn idna_encode_domain(domain: &str) -> Result<String, String> {
 }
 
 pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
+    // Same 253-byte total cap as encode (proof16: decode
+    // returned over-long domains Ok). Checked up front so
+    // a hostile domain is refused before label work; the
+    // decoded form is no longer than the encoded form for
+    // A-labels, and plain labels pass through unchanged.
+    if domain.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
     let (body, root_dot) = match domain.strip_suffix('.') {
         Some(b) if !b.is_empty() => (b, "."),
         _ => (domain, ""),
@@ -2733,7 +2847,11 @@ pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
     for label in body.split('.') {
         parts.push(idna_decode_label(label)?);
     }
-    Ok(format!("{}{}", parts.join("."), root_dot))
+    let out = format!("{}{}", parts.join("."), root_dot);
+    if out.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
+    Ok(out)
 }
 
 // ---- Percent-encoding ----------------------------------------------
