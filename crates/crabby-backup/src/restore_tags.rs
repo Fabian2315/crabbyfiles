@@ -4,10 +4,14 @@
 //! by the health dialog, the `--restore-tags` CLI and the
 //! `restore_tags_plan` / `_record` agent verbs.
 //!
-//! Honest scope: recorded points only. No snapshot is
-//! read, created, pinned on a real backend or deleted;
-//! the retention plan names candidates, it expires
-//! nothing. Persistence is strict atomic owner-only
+//! Honest scope: a point whose id is a real snapshot id
+//! of the job and is pinned is enforced by the retention
+//! executor (`crate::apply_retention` never prunes it and
+//! refuses fail-closed when this book is unreadable).
+//! Pinning creates/deletes no snapshot; expiry of
+//! unpinned points stays with the retention policy, and
+//! the retention plan here still only names candidates.
+//! Persistence is strict atomic owner-only
 //! (0600); symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
@@ -245,12 +249,93 @@ impl RestoreTagsBook {
         *self = next;
         Ok(vec![
             format!("Recorded {line}."),
-            "Recorded points only: no snapshot was pinned, created or deleted on any backend."
+            "A pinned point naming a real snapshot id is enforced by retention (never pruned); recording creates/deletes no snapshot."
                 .into(),
         ])
     }
     pub fn pinned_count(&self) -> usize {
         self.points.iter().filter(|p| p.pinned).count()
+    }
+    /// Snapshot ids this book pins. The retention executor
+    /// matches these exactly against snapshot ids (which
+    /// are canonical timestamp spellings), so a recorded
+    /// point that names no real snapshot pins nothing and
+    /// is reported as such by the pin path, never guessed.
+    pub fn pinned_snapshot_ids(&self) -> Vec<String> {
+        self.points
+            .iter()
+            .filter(|p| p.pinned)
+            .map(|p| p.point.clone())
+            .collect()
+    }
+    pub fn is_pinned(&self, snapshot_id: &str) -> bool {
+        self.points
+            .iter()
+            .any(|p| p.pinned && p.point == snapshot_id)
+    }
+    /// Pin a real snapshot, deriving day/size from its
+    /// manifest facts (caller-verified against the job
+    /// catalog). An already-recorded point keeps its
+    /// tags/note and gains the pin; a new point is recorded
+    /// pinned. Size saturates at the book cap instead of
+    /// refusing to pin a very large snapshot: the pin is
+    /// the safety property, the size is informational.
+    pub fn pin_snapshot(
+        &mut self,
+        snapshot_id: &str,
+        created_unix: u64,
+        total_bytes: u64,
+    ) -> Result<String, String> {
+        let mut next = self.clone();
+        let day = created_unix / 86_400;
+        let size_mb = total_bytes.div_ceil(1024 * 1024).min(10_000_000);
+        let line = if let Some(entry) = next.points.iter_mut().find(|p| p.point == snapshot_id) {
+            if entry.pinned {
+                return Err(format!(
+                    "snapshot {snapshot_id:?} is already pinned; refusing"
+                ));
+            }
+            entry.pinned = true;
+            entry.day = day;
+            entry.size_mb = size_mb;
+            format!("pinned {}", entry.line())
+        } else {
+            let point = RestorePoint {
+                point: snapshot_id.to_string(),
+                day,
+                size_mb,
+                tags: Vec::new(),
+                pinned: true,
+                note: String::new(),
+            };
+            point.validate()?;
+            let line = point.line();
+            next.record(point)?;
+            format!("pinned {line}")
+        };
+        next.validate()?;
+        *self = next;
+        Ok(line)
+    }
+    /// Remove a pin. The point (and its tags) stays
+    /// recorded; only the retention protection ends.
+    pub fn unpin_snapshot(&mut self, snapshot_id: &str) -> Result<String, String> {
+        let mut next = self.clone();
+        let entry = next
+            .points
+            .iter_mut()
+            .find(|p| p.point == snapshot_id)
+            .ok_or_else(|| {
+                format!("snapshot {snapshot_id:?} is not recorded; refusing to unpin")
+            })?;
+        if !entry.pinned {
+            return Err(format!("snapshot {snapshot_id:?} is not pinned; refusing"));
+        }
+        entry.pinned = false;
+        let line = format!("unpinned {}", entry.line());
+        next.validate()?;
+        *self = next;
+        Ok(line)
     }
     pub fn findings(&self, today_day: u64) -> Vec<String> {
         let mut lines = Vec::new();
@@ -310,7 +395,7 @@ impl RestoreTagsBook {
                 ));
             }
         }
-        lines.push("Plan only: nothing was expired or deleted.".into());
+        lines.push("Plan only here: pinned real snapshots are kept by the retention executor; expiry of unpinned points is the retention policy.".into());
         lines
     }
     pub fn summary(&self) -> String {
@@ -334,7 +419,7 @@ impl RestoreTagsBook {
         );
         lines.extend(self.findings(today_day).into_iter().take(max));
         lines.extend(self.retention_plan(today_day).into_iter().take(max));
-        lines.push("Recorded points only: no snapshot was read, pinned or deleted.".into());
+        lines.push("Pinned points naming real snapshot ids are enforced by retention (never pruned); nothing here deletes a snapshot.".into());
         lines
     }
     pub fn demo() -> RestoreTagsBook {
@@ -623,5 +708,37 @@ mod tests {
         assert!(book.apply_record("tag:snap-2026-06: weekly").is_err());
         assert!(RestorePoint::parse_spec("snap-a|100|4200|monthly|1|note").is_ok());
         assert!(RestorePoint::parse_spec("snap-a|100|4200|-|0|-").is_ok());
+    }
+
+    #[test]
+    fn pin_snapshot_derives_facts_and_unpin_keeps_record() {
+        let mut book = RestoreTagsBook::default();
+        // 2026-12-22T00:00:00Z-ish day boundary + 2.5 MiB.
+        let line = book
+            .pin_snapshot("20261222-010203", 20_800 * 86_400 + 3_723, 2_621_440)
+            .unwrap();
+        assert!(line.contains("pinned"), "{line}");
+        assert!(book.is_pinned("20261222-010203"));
+        assert_eq!(book.pinned_snapshot_ids(), vec!["20261222-010203"]);
+        let point = &book.points[0];
+        assert_eq!(point.day, 20_800);
+        assert_eq!(point.size_mb, 3);
+        // Already pinned refuses; unpin keeps the record/tags.
+        assert!(book.pin_snapshot("20261222-010203", 0, 0).is_err());
+        book.apply_record("tag:20261222-010203:keep").unwrap();
+        book.unpin_snapshot("20261222-010203").unwrap();
+        assert!(!book.is_pinned("20261222-010203"));
+        assert_eq!(book.points[0].tags, vec!["keep"]);
+        assert!(book.unpin_snapshot("20261222-010203").is_err());
+        assert!(book.unpin_snapshot("missing").is_err());
+        // Re-pin refreshes day/size, keeps tags; huge size
+        // saturates instead of refusing the pin.
+        book.pin_snapshot("20261222-010203", 20_801 * 86_400, u64::MAX)
+            .unwrap();
+        assert_eq!(book.points[0].day, 20_801);
+        assert_eq!(book.points[0].size_mb, 10_000_000);
+        assert_eq!(book.points[0].tags, vec!["keep"]);
+        // Whitespace id can never be a snapshot id.
+        assert!(book.pin_snapshot("a b", 0, 0).is_err());
     }
 }

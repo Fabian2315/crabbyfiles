@@ -6053,3 +6053,12 @@ app, the testing still owed before the app can be called done.
       duplicate-review/merge UI (no UI in this bundle).
 - [ ] Real-library proof: large real note corpus scan timing
       and threshold tuning on real duplicates (fixtures only).
+## Backup retention pinning (2026-12-22, chief lane 4 NEXT-2)
+- [ ] Real-host proof owed: pin a snapshot on a real
+      Windows/macOS job directory, run retention past it,
+      confirm it survives and the history entry names it;
+      corrupt the restore-tags book and confirm retention
+      refuses without pruning. VM unit tests only so far.
+- [ ] GUI pin/unpin surface (health dialog) screenshots
+      Light/Dark/Glass owed; CLI + agent paths only in
+      this bundle.

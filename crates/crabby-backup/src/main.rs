@@ -12125,8 +12125,28 @@ fn main() {
 
     if let Some(dir) = &args.restore_tags {
         // Leap-42: recorded restore points list / add /
-        // as-of findings + retention plan (records only).
+        // as-of findings + retention plan; --tags-pin /
+        // --tags-unpin pin/unpin a real snapshot of the
+        // job in <dir> against retention pruning.
         let dir = std::path::Path::new(dir);
+        if let Some(id) = &args.tags_pin {
+            match pin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention will never prune snapshot {id:?})"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(id) = &args.tags_unpin {
+            match unpin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention may prune snapshot {id:?} again)"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let mut book = match load_restore_tags(dir) {
             Ok(book) => book.unwrap_or_default(),
             Err(e) => {

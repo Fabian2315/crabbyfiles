@@ -509,10 +509,22 @@ Honest limits / not yet:
 - Leap-42 restore-point tagging/pinning and job
   priority/queue are recorded books (0600 beside one
   job): tags/pins with a retention plan and priorities/
-  weights/queue states with a run-order plan. No
-  snapshot is pinned, expired or deleted and no
-  scheduler is touched; backend pinning/expiry and
-  queue execution remain owed daemon/service work.
+  weights/queue states with a run-order plan.
+  Backend pinning landed (chief lane 4 NEXT-2,
+  2026-12-22): a pinned point naming a real snapshot id
+  is never pruned by `apply_retention` (pin wins over
+  keep-last/keep-days candidates, kept candidates named
+  in history), an unreadable/malformed/symlinked
+  restore-tags book refuses retention fail-closed, and
+  `--restore-tags <job-dir> --tags-pin <snapshot-id>` /
+  `--tags-unpin <snapshot-id>` (plus agent
+  `restore_tags_record` `pin:`/`unpin:`) pin/unpin a
+  real catalog snapshot with day/size derived from its
+  manifest (typo/non-snapshot ids refuse). Expiry of
+  unpinned points stays with the retention policy (no
+  new deletion path); recorded points naming no real
+  snapshot pin nothing. Queue execution and a GUI
+  pin/unpin surface remain owed.
 
 Leap-44 closed: job health scoring from recorded
 facts (success/failure days, 30-day outcomes,

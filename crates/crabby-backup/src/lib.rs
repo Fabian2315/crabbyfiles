@@ -6048,6 +6048,23 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
     // Held across listing, pruning and history so a concurrent
     // backup/GC/restore cannot interleave snapshot removal.
     let _job_lock = JobLock::acquire_for_job(job, "retention")?;
+    // Leap-42 backend pinning: a snapshot recorded pinned
+    // in the job's restore-tags book is never pruned, pin
+    // wins over every retention candidate rule. A book
+    // that exists but cannot be read (malformed, symlinked,
+    // oversized) refuses retention fail-closed: pruning
+    // blind could delete the pinned snapshot the book was
+    // protecting. No book = no pins, retention as before.
+    let pinned: std::collections::HashSet<String> =
+        match restore_tags::load_restore_tags(&job.job_dir()) {
+            Ok(Some(book)) => book.pinned_snapshot_ids().into_iter().collect(),
+            Ok(None) => std::collections::HashSet::new(),
+            Err(e) => {
+                return invalid(format!(
+                    "retention refused: restore-tags book is unreadable ({e});                      refusing to prune without knowing the pinned snapshots"
+                ))
+            }
+        };
     let snapshots = list_snapshots(job);
     let pairs: Vec<(String, u64)> = snapshots
         .iter()
@@ -6070,8 +6087,13 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
     let newest_dir = snapshots.last().map(|s| s.dir.clone());
     let mut removed = Vec::new();
     let mut skipped_inconsistent = 0usize;
+    let mut skipped_pinned: Vec<String> = Vec::new();
     for snap in &snapshots {
         if !candidates.contains(&snap.id) {
+            continue;
+        }
+        if pinned.contains(&snap.id) {
+            skipped_pinned.push(snap.id.clone());
             continue;
         }
         let dir_name = snap
@@ -6100,7 +6122,20 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
         fs::remove_dir_all(&snap.dir)?;
         removed.push(snap.id.clone());
     }
-    if !removed.is_empty() {
+    if !removed.is_empty() || !skipped_pinned.is_empty() {
+        let mut message = format!("retention: {}", job.retention.label());
+        if !skipped_pinned.is_empty() {
+            message += &format!(
+                "; {} candidate(s) kept: pinned ({})",
+                skipped_pinned.len(),
+                skipped_pinned.join(",")
+            );
+        }
+        if skipped_inconsistent > 0 {
+            message += &format!(
+                "; {skipped_inconsistent} candidate(s) kept: catalog inconsistency (duplicate id, directory/manifest mismatch, or newest)"
+            );
+        }
         append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -6110,18 +6145,104 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
                 snapshot_id: removed.join(","),
                 files: removed.len(),
                 bytes: 0,
-                message: if skipped_inconsistent > 0 {
-                    format!(
-                        "retention: {}; {skipped_inconsistent} candidate(s) kept: catalog inconsistency (duplicate id, directory/manifest mismatch, or newest)",
-                        job.retention.label()
-                    )
-                } else {
-                    format!("retention: {}", job.retention.label())
-                },
+                message,
             },
         )?;
     }
     Ok(removed)
+}
+
+/// Pin a real snapshot of `job` against retention pruning
+/// (Leap-42 backend pinning). The id must name a complete
+/// snapshot in the job catalog whose directory and
+/// manifest agree; day/size are derived from its manifest.
+/// The pin is recorded in the job's restore-tags book
+/// under the job lock, so it cannot race a retention run.
+pub fn pin_snapshot(job: &BackupJob, snapshot_id: &str) -> Result<String> {
+    set_snapshot_pin(job, snapshot_id, true)
+}
+
+/// Remove a snapshot's retention pin. The recorded point
+/// and its tags stay; only the protection ends.
+pub fn unpin_snapshot(job: &BackupJob, snapshot_id: &str) -> Result<String> {
+    set_snapshot_pin(job, snapshot_id, false)
+}
+
+fn set_snapshot_pin(job: &BackupJob, snapshot_id: &str, pin: bool) -> Result<String> {
+    let _job_lock = JobLock::acquire_for_job(job, if pin { "pin" } else { "unpin" })?;
+    set_snapshot_pin_locked(&job.job_dir(), Some(&job.id), snapshot_id, pin)
+}
+
+/// Pin/unpin by job directory alone (the `--restore-tags`
+/// CLI names the job directory, not a jobs file). The
+/// snapshot must still be a real, consistent catalog
+/// entry under `<job-dir>/snapshots`.
+pub fn pin_snapshot_in_job_dir(job_dir: &Path, snapshot_id: &str) -> Result<String> {
+    let _job_lock = JobLock::acquire(job_dir, "pin")?;
+    set_snapshot_pin_locked(job_dir, None, snapshot_id, true)
+}
+
+pub fn unpin_snapshot_in_job_dir(job_dir: &Path, snapshot_id: &str) -> Result<String> {
+    let _job_lock = JobLock::acquire(job_dir, "unpin")?;
+    set_snapshot_pin_locked(job_dir, None, snapshot_id, false)
+}
+
+fn set_snapshot_pin_locked(
+    job_dir: &Path,
+    job_id: Option<&str>,
+    snapshot_id: &str,
+    pin: bool,
+) -> Result<String> {
+    if snapshot_id.is_empty()
+        || snapshot_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || snapshot_id.contains('/')
+        || snapshot_id.contains('\\')
+    {
+        return invalid(format!(
+            "snapshot id {snapshot_id:?} is not a plain snapshot id; refusing"
+        ));
+    }
+    // Unpin only needs the recorded pin; pinning must name
+    // a real snapshot so a typo cannot pin nothing while
+    // the user believes a snapshot is protected.
+    let mut book = restore_tags::load_restore_tags(job_dir)
+        .map_err(BackupError::Invalid)?
+        .unwrap_or_default();
+    let line = if pin {
+        let snap_dir = job_dir.join("snapshots").join(snapshot_id);
+        if fs::symlink_metadata(&snap_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            return Err(BackupError::NotFound(format!(
+                "snapshot {snapshot_id:?} is not a complete snapshot directory of this job; refusing to pin"
+            )));
+        }
+        let manifest = SnapshotManifest::from_text(&read_manifest_text(&snap_dir)?)?;
+        if manifest.snapshot_id != snapshot_id {
+            return invalid(format!(
+                "snapshot directory {snapshot_id:?} holds manifest {:?}; catalog inconsistency, refusing to pin",
+                manifest.snapshot_id
+            ));
+        }
+        if let Some(job_id) = job_id {
+            if manifest.job_id != job_id {
+                return invalid(format!(
+                    "snapshot {snapshot_id:?} belongs to job {:?}, not {job_id:?}; refusing to pin",
+                    manifest.job_id
+                ));
+            }
+        }
+        book.pin_snapshot(snapshot_id, manifest.created_unix, manifest.total_bytes())
+            .map_err(BackupError::Invalid)?
+    } else {
+        book.unpin_snapshot(snapshot_id)
+            .map_err(BackupError::Invalid)?
+    };
+    restore_tags::save_restore_tags(job_dir, &book).map_err(BackupError::Invalid)?;
+    Ok(line)
 }
 
 // ---------------------------------------------------------------- formatting / demo
@@ -6454,12 +6575,15 @@ pub struct Args {
     /// `--restore-tags <dir>` (Leap-42): recorded restore
     /// points with tags/pins + retention plan; with
     /// `--tags-add <spec>` record one entry or pin/unpin/
-    /// tag step, with `--tags-as-of <day>` day checks.
-    /// Recorded points only: nothing is pinned or deleted
-    /// on any backend.
+    /// tag step, with `--tags-as-of <day>` day checks,
+    /// with `--tags-pin <snapshot-id>` / `--tags-unpin
+    /// <snapshot-id>` pin/unpin a real snapshot of the
+    /// job in `<dir>` against retention pruning.
     pub restore_tags: Option<String>,
     pub tags_add: Option<String>,
     pub tags_as_of: Option<String>,
+    pub tags_pin: Option<String>,
+    pub tags_unpin: Option<String>,
     /// `--job-priority <dir>` (Leap-42): recorded job
     /// priorities/queue + run-order plan; with
     /// `--priority-add <spec>` record one job or state
@@ -7259,6 +7383,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--restore-tags"
             | "--tags-add"
             | "--tags-as-of"
+            | "--tags-pin"
+            | "--tags-unpin"
             | "--job-priority"
             | "--priority-add"
             | "--priority-as-of"
@@ -7346,6 +7472,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--restore-tags" => a.restore_tags = Some(v),
                     "--tags-add" => a.tags_add = Some(v),
                     "--tags-as-of" => a.tags_as_of = Some(v),
+                    "--tags-pin" => a.tags_pin = Some(v),
+                    "--tags-unpin" => a.tags_unpin = Some(v),
                     "--job-priority" => a.job_priority = Some(v),
                     "--priority-add" => a.priority_add = Some(v),
                     "--priority-as-of" => a.priority_as_of = Some(v),
@@ -7663,8 +7791,32 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
         })?;
     }
-    if a.restore_tags.is_none() && (a.tags_add.is_some() || a.tags_as_of.is_some()) {
-        return invalid("--tags-add/--tags-as-of need --restore-tags <dir>");
+    if a.restore_tags.is_none()
+        && (a.tags_add.is_some()
+            || a.tags_as_of.is_some()
+            || a.tags_pin.is_some()
+            || a.tags_unpin.is_some())
+    {
+        return invalid(
+            "--tags-add/--tags-as-of/--tags-pin/--tags-unpin need --restore-tags <dir>",
+        );
+    }
+    if a.tags_pin.is_some() && a.tags_unpin.is_some() {
+        return invalid("--tags-pin and --tags-unpin cannot combine; one step at a time");
+    }
+    if (a.tags_pin.is_some() || a.tags_unpin.is_some()) && a.tags_add.is_some() {
+        return invalid("--tags-pin/--tags-unpin cannot combine with --tags-add");
+    }
+    for id in [&a.tags_pin, &a.tags_unpin].into_iter().flatten() {
+        if id.is_empty()
+            || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            || id.contains('/')
+            || id.contains('\\')
+        {
+            return invalid(format!(
+                "--tags-pin/--tags-unpin want a plain snapshot id, got {id:?}"
+            ));
+        }
     }
     if let Some(day) = &a.tags_as_of {
         parse_canonical_u64(day).ok_or_else(|| {
@@ -8185,14 +8337,20 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    accepted and nothing is re-encrypted
   --restore-tags <dir> [--tags-add <spec>]
                    [--tags-as-of <day>]
+                   [--tags-pin <snapshot-id> |
+                    --tags-unpin <snapshot-id>]
                    Recorded restore-point tags/pins
                    (Leap-42). Spec: point|day|size-mb|
                    tags|pinned|note, or pin:<point>,
                    unpin:<point>, tag:<point>:<tag>.
                    --tags-add records one step;
                    --tags-as-of adds expiry checks plus
-                   the retention plan. Recorded points
-                   only: nothing is pinned or deleted
+                   the retention plan. --tags-pin pins a
+                   real snapshot of the job in <dir>
+                   against retention pruning (never
+                   pruned; unreadable tags book refuses
+                   retention); --tags-unpin ends that
+                   protection. Nothing here deletes
   --job-priority <dir> [--priority-add <spec>]
                    [--priority-as-of <day>]
                    Recorded job priority/queue
@@ -9523,6 +9681,61 @@ mod tests {
             r.prune_candidates(&snaps, 200 + 31 * 86_400),
             vec!["a".to_string()]
         );
+    }
+
+    #[test]
+    fn retention_never_prunes_pinned_and_refuses_unreadable_tags_book() {
+        let (_tmp, mut job) = fixture();
+        job.retention = Retention {
+            keep_last: 1,
+            keep_days: None,
+        };
+        let mut ids = Vec::new();
+        for i in 0..4u64 {
+            ids.push(
+                run_backup(&job, 1_765_000_000 + i * 86_400)
+                    .unwrap()
+                    .snapshot_id,
+            );
+        }
+        // Pinning a typo / non-snapshot refuses and records
+        // nothing; pinning the oldest real snapshot works.
+        assert!(pin_snapshot(&job, "19990101-000000").is_err());
+        assert!(pin_snapshot(&job, "../escape").is_err());
+        assert!(load_restore_tags(&job.job_dir()).unwrap().is_none());
+        pin_snapshot(&job, &ids[0]).unwrap();
+        assert!(pin_snapshot(&job, &ids[0]).is_err(), "already pinned");
+        // Retention would prune ids[0..3]; the pin saves
+        // ids[0] only, history names it.
+        let removed = apply_retention(&job, 1_765_000_000 + 10 * 86_400).unwrap();
+        assert_eq!(removed, vec![ids[1].clone(), ids[2].clone()]);
+        let left: Vec<String> = list_snapshots(&job).iter().map(|s| s.id.clone()).collect();
+        assert_eq!(left, vec![ids[0].clone(), ids[3].clone()]);
+        assert!(load_history(&job.job_dir())
+            .iter()
+            .any(|h| h.message.contains("pinned") && h.message.contains(&ids[0])));
+        // Unreadable tags book: retention refuses
+        // fail-closed and prunes nothing.
+        let tags = restore_tags_path(&job.job_dir());
+        fs::write(&tags, "garbage\n").unwrap();
+        let err = apply_retention(&job, 1_765_000_000 + 20 * 86_400).unwrap_err();
+        assert!(err.to_string().contains("pinned"), "{err}");
+        assert_eq!(list_snapshots(&job).len(), 2);
+        // Repair the book, unpin, and the snapshot is
+        // prunable again (newest still protected).
+        fs::remove_file(&tags).unwrap();
+        let mut book = RestoreTagsBook::default();
+        book.pin_snapshot(&ids[0], 1_765_000_000, 5).unwrap();
+        save_restore_tags(&job.job_dir(), &book).unwrap();
+        unpin_snapshot(&job, &ids[0]).unwrap();
+        assert!(unpin_snapshot(&job, &ids[0]).is_err(), "not pinned");
+        let removed = apply_retention(&job, 1_765_000_000 + 20 * 86_400).unwrap();
+        assert_eq!(removed, vec![ids[0].clone()]);
+        assert_eq!(list_snapshots(&job).len(), 1);
+        // Job-dir pin path (CLI) validates the catalog too.
+        assert!(pin_snapshot_in_job_dir(&job.job_dir(), &ids[3]).is_ok());
+        assert!(pin_snapshot_in_job_dir(&job.job_dir(), "nope").is_err());
+        unpin_snapshot_in_job_dir(&job.job_dir(), &ids[3]).unwrap();
     }
 
     #[test]
