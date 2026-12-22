@@ -29,6 +29,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   tail (v1 entries still load). Honest limits: no async
   background revalidation, no multi-variant `Vary`, no `Age`
   synthesis on hits, no real-Windows proof (retest owed).
+### Mail: multi-byte charset decoding (2026-12-22)
+- **Japanese, Chinese, and Korean mail is readable.**
+  `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
+  Roshan-directed) decodes Shift_JIS/Windows-31J (CP932
+  NEC/IBM extensions, halfwidth katakana), EUC-JP (JIS X
+  0208/0212), ISO-2022-JP, GBK (`gb2312` label included),
+  GB18030 including its four-byte astral plane, Big5-HKSCS,
+  EUC-KR/Windows-949, and ISO-2022-KR in bodies, RFC 2047
+  encoded-words, and RFC 2231 parameters; previously all of
+  these fell back to lossy UTF-8. Generated packed mapping
+  tables (`charset_mb_tables.rs`, ~72k entries) are
+  binary-searched; invalid/truncated sequences yield U+FFFD
+  with one-byte resync so one corrupt byte never swallows a
+  body. Honest limits: decode-only (compose stays UTF-8),
+  no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
+  user-defined gaiji decode to private-use scalars, and no
+  real-provider CJK mailbox or real-Windows proof yet.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
