@@ -770,6 +770,18 @@ impl Center {
         self.minute_of_day = minute;
     }
 
+    /// Set the local clock from a [`crate::tz::LocalClock`]:
+    /// a real timezone (offset in force at `now_unix`, DST
+    /// included) or the legacy fixed offset. This is what
+    /// the GUI, D-Bus server and `--post` use so quiet hours
+    /// stay correct across a DST transition without a
+    /// restart.
+    pub fn set_clock(&mut self, now_unix: i64, clock: &crate::tz::LocalClock) {
+        let (weekday, minute) = clock.weekday_minute_at(now_unix);
+        self.weekday = weekday;
+        self.minute_of_day = minute;
+    }
+
     /// Effective focus mode at a weekday/minute. Precedence:
     /// a manual mode (anything but Off) wins outright, as
     /// before; otherwise the strictest active schedule wins

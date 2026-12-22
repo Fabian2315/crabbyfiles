@@ -3588,6 +3588,10 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "CHOOSEROWS",
                     "TEXTSPLIT",
                     "RANDARRAY",
+                    "TEXTBEFORE",
+                    "TEXTAFTER",
+                    "VALUETOTEXT",
+                    "ARRAYTOTEXT",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4779,6 +4783,10 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "CHOOSEROWS",
                     "TEXTSPLIT",
                     "RANDARRAY",
+                    "TEXTBEFORE",
+                    "TEXTAFTER",
+                    "VALUETOTEXT",
+                    "ARRAYTOTEXT",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -7005,6 +7013,25 @@ mod tests {
         assert_eq!(
             odf_formula_to_crabby("of:=COM.MICROSOFT.UNICHAR(65)").as_deref(),
             Some("UNICHAR(65)")
+        );
+        // Leap-48 text family strips back to live functions
+        // from both spellings.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.TEXTBEFORE(A1,\"-\")+_xlfn.TEXTAFTER(A1,\"-\")")
+                .as_deref(),
+            Some("TEXTBEFORE(A1,\"-\")+TEXTAFTER(A1,\"-\")")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.VALUETOTEXT(A1,1)&_xlfn.ARRAYTOTEXT(A1:B2,1)").as_deref(),
+            Some("VALUETOTEXT(A1,1)&ARRAYTOTEXT(A1:B2,1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.TEXTBEFORE([.A1];\"-\")").as_deref(),
+            Some("TEXTBEFORE(A1,\"-\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.ARRAYTOTEXT([.A1:.B2];1)").as_deref(),
+            Some("ARRAYTOTEXT(A1:B2,1)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(

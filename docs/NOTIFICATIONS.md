@@ -334,10 +334,18 @@ error.
   but the GUI center is not connected to the bus, so a GUI
   click does not reach the posting app.
 - No sound engine, so no per-app sound settings yet.
-- Quiet-hours/schedules use a fixed local UTC offset
-  (discovered, or `--offset-min`); there is no DST/timezone
-  database, so the offset can be wrong across a DST change
-  until rediscovered.
+- Quiet-hours/schedules use a DST-aware local clock
+  (`crates/crabby-notifications/src/tz.rs`, pure-Rust TZif
+  v1-v4 + POSIX footer rules): `--tz NAME` (host zoneinfo,
+  unloadable names error instead of silently substituting),
+  `--offset-min` / `CRABBY_TZ_OFFSET_SECS` pin a fixed
+  offset, else `TZ` (zone name or POSIX rule string), else
+  `/etc/localtime`, else the legacy fixed-offset discovery.
+  GUI, `--serve-dbus`, `--post` and `--summary` all resolve
+  through the same `LocalClock`, re-evaluated per tick/post.
+  No bundled tzdata: hosts without zoneinfo files fall back
+  to the fixed offset. Leap seconds are validated, not
+  applied (POSIX timestamps).
 - Live session-bus evidence is still owed: sender-identity,
   ownership, and store-concurrency behaviour are covered by
   unit tests with fabricated credentials/messages and
