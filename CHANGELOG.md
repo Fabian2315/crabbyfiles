@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer search: query language, ranking, index freshness depth (2026-12-21)
+- Negation now applies to every term kind (`!ext:pdf`, `!*.tmp`,
+  `!content:x`, `!(a|b)`; `!a|b` negates one alternative), quoted
+  phrases keep literal pipes and survive an unterminated quote,
+  matching is Unicode case-insensitive, and empty/invalid operator
+  values (`content:`, `ext:`, reversed ranges) match nothing
+  instead of silently widening the query. Queries are capped
+  (64 terms / 4096 chars per term / 64 phrase tokens) and duplicate
+  terms collapse; the wildcard matcher is iterative, so hostile
+  patterns like `*a*a*a*...b` no longer backtrack exponentially.
+  Content inside an OR group never matches rather than reading as
+  always-true; negated content excludes matching bodies in the
+  in-memory index, the persistent index, and the agent search verb
+  (same content-search permission gate).
+- Ranking: OR groups score their best alternative, duplicate terms
+  no longer double-count, prefix wildcards outrank contains
+  wildcards, and far-future mtimes decay instead of pinning recency
+  at the maximum.
+- Freshness: the in-memory `SearchIndex` replaces same-path entries
+  instead of duplicating them and gains `refresh_tree` (added /
+  updated / removed reconciliation for changed, deleted, and
+  renamed-away entries) plus `remove_path`/`remove_subtree`; a
+  pruned incremental `FileIndex::update` now honours a changed
+  junk-dir exclusion instead of resurrecting skipped subtrees.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
