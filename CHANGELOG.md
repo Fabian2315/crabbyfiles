@@ -101,6 +101,38 @@ version (currently 0.2.0, pre-release; packaging prep on
   Excel/LibreOffice recalculation of the spellings and
   multi-aggregation header layout is unverified (testing
   backlog); no GUI function-picker entry.
+### Notifications: digest delivery, per-app opt-out, agent/CLI verbs (2026-12-22)
+- **The silenced-notification digest now reaches the user**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented model-only gap: nothing called
+  `take_due_digest` on a timer, there was no per-app
+  opt-out, and no agent verb exposed it.
+  `Center::deliver_due_digest` is the single delivery path:
+  the GUI tick delivers a due summary as one `crabby-digest`
+  notification (banner toast + inbox, titles only) once no
+  focus mode is in effect — automatic delivery defers under
+  focus/DND rather than banner-ing into it — the Inbox
+  digest card shows queued/policy state with "Show digest
+  now", and the summary obeys its own Apps row
+  (banners-off delivers silently, blocked drains nothing)
+  and never re-queues itself. Per-app opt-out
+  (`AppPermission::digest`, fifth Apps toggle,
+  `--digest-opt-out/--digest-opt-in`, agent
+  `set_app_permission` field `digest`) never queues that
+  app and drops its queued entries; it persists as
+  `digestoptout` store lines (older binaries skip them,
+  keeping the permission row) and merge conflicts resolve
+  to opted-out. CLI `--digest status|flush|on|off` with
+  `--digest-interval/--digest-threshold/--digest-max-age`
+  retuning (range-validated, status read-only, flush/policy
+  under the store lock); agent facade gains counts-only
+  `digest_status`, confirmation-gated `set_digest_policy`
+  (out-of-range refused) and `flush_digest` (counts-only
+  report, titles never audited). Honest limits: no
+  background daemon (delivery waits for a running GUI or an
+  explicit flush), suite agent-bus wiring of the new facade
+  verbs still owed, shell scheduled-digest planner not
+  unified, VM/unit proof only.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

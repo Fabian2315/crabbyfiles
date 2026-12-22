@@ -1314,6 +1314,14 @@ app, the testing still owed before the app can be called done.
       update picked up without restart (currently read once
       at startup; offset re-evaluated per tick from the
       loaded transitions/footer)
+- [ ] Notifications digest delivery (2026-12-22): real-host
+      GUI tick delivering a due summary after focus ends
+      (banner toast + inbox, Light/Dark/Glass screenshot trio
+      of the Inbox digest card and the five-toggle Apps tab),
+      --digest flush/status/policy/opt-out against a store a
+      running GUI holds, suite agent-bus wiring of the facade
+      digest verbs, and a background-daemon decision (today
+      delivery waits for a running GUI or an explicit flush)
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode

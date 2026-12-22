@@ -19,7 +19,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::model::{sanitize_text, Center, NewNotification, PostOutcome, MAX_TITLE_CHARS};
+use crate::digest::{DigestPolicy, DigestStatus};
+use crate::model::{
+    sanitize_text, Center, DigestOutcome, NewNotification, PostOutcome, MAX_TITLE_CHARS,
+};
 use crate::persist;
 
 pub const COALESCE_WINDOW_SECS: i64 = 60;
@@ -266,6 +269,102 @@ pub fn store_summary_line_with_clock(
     ))
 }
 
+/// Load-mutate-save against the shared store under the
+/// store lock, with the same corrupt-store refusal and
+/// fingerprint retry as [`post_to_store_with_clock`].
+/// `save` false = read-only (status): the file is never
+/// rewritten, so a status check cannot resurrect pruned
+/// state or touch mtimes other writers watch.
+fn with_store<T>(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+    save: bool,
+    mut f: impl FnMut(&mut Center) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = persist::acquire_store_lock(store)?;
+    for _attempt in 0..3 {
+        let before = persist::store_fingerprint(store)?;
+        let mut center = match persist::load(store) {
+            Ok(center) => center,
+            Err(e) if persist::store_entry_exists(store) => return Err(e),
+            Err(_) => Center::default(),
+        };
+        center.set_clock(now_unix, clock);
+        let out = f(&mut center)?;
+        if !save {
+            return Ok(out);
+        }
+        if let Some(parent) = store.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        if persist::store_fingerprint(store)? != before {
+            continue;
+        }
+        persist::save_locked(&center, store)?;
+        return Ok(out);
+    }
+    Err("notification store kept changing under concurrent writers; retry".into())
+}
+
+/// Counts-only digest status of a store (CLI `--digest
+/// status`). Read-only: never rewrites the store.
+pub fn digest_status_in_store(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestStatus, String> {
+    with_store(store, now_unix, clock, false, |center| {
+        Ok(center.digest_status(now_unix))
+    })
+}
+
+/// Flush the digest in a store now (CLI `--digest flush`):
+/// drains the queue into one summary notification in the
+/// same store, under the store lock, so a running GUI
+/// merges the result instead of clobbering it.
+pub fn flush_digest_in_store(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestOutcome, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        Ok(center.deliver_due_digest(now_unix, true))
+    })
+}
+
+/// Replace the digest policy in a store (CLI
+/// `--digest on|off` and the interval/threshold/max-age
+/// flags). Returns the applied (clamped) policy.
+pub fn set_digest_policy_in_store(
+    store: &Path,
+    policy: DigestPolicy,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestPolicy, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        Ok(center.set_digest_policy(policy))
+    })
+}
+
+/// Set one app's digest opt-in/opt-out in a store (CLI
+/// `--digest-opt-out` / `--digest-opt-in`). Returns how
+/// many queued entries the opt-out dropped.
+pub fn set_app_digest_in_store(
+    store: &Path,
+    app_id: &str,
+    enabled: bool,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<usize, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        center.set_app_digest(app_id, app_id, enabled)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +436,65 @@ mod tests {
         let line = store_summary_line(&store, NOW + 20).unwrap();
         assert!(line.contains("live=3"), "{line}");
         assert!(line.contains("focus=dnd"), "{line}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn digest_store_status_flush_policy_and_optout() {
+        use crate::model::FocusMode;
+        let dir = std::env::temp_dir().join(format!("crabby-notify-digest-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let clock = crate::tz::LocalClock::FixedOffsetMin(0);
+        // Seed a DND store with two silenced items.
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(NewNotification::new("mail", "Mail", "One", "secret"), NOW)
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Two", ""), NOW)
+            .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        persist::save(&center, &store).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let status = digest_status_in_store(&store, NOW, &clock).unwrap();
+        assert_eq!(status.queued, 2);
+        assert_eq!(
+            std::fs::read(&store).unwrap(),
+            before,
+            "status is read-only"
+        );
+        // Opt chat out: queued entry dropped in the store.
+        assert_eq!(
+            set_app_digest_in_store(&store, "chat", false, NOW, &clock).unwrap(),
+            1
+        );
+        assert_eq!(
+            digest_status_in_store(&store, NOW, &clock).unwrap().queued,
+            1
+        );
+        // Retune policy, then flush: summary lands in store.
+        let policy = DigestPolicy {
+            interval_secs: 1800,
+            ..DigestPolicy::default()
+        };
+        assert_eq!(
+            set_digest_policy_in_store(&store, policy, NOW, &clock)
+                .unwrap()
+                .interval_secs,
+            1800
+        );
+        let outcome = flush_digest_in_store(&store, NOW, &clock).unwrap();
+        let (summary, post) = outcome.delivered().expect("flushed");
+        assert_eq!(summary.total, 1);
+        assert!(!post.delivery.is_banner(), "store focus is DND");
+        let back = persist::load(&store).unwrap();
+        assert!(back.digest.is_empty());
+        assert!(back
+            .items()
+            .iter()
+            .any(|n| n.app_id == crate::model::DIGEST_APP_ID));
+        assert!(!back.permission("chat").unwrap().digest);
         std::fs::remove_dir_all(&dir).ok();
     }
 

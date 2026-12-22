@@ -33,20 +33,36 @@ center instead of owning its own list.
   silent data loss.
 - **Digest of silenced notifications** (`src/digest.rs`):
   silent deliveries queue title-only (never bodies, never
-  transient) under a global policy (1h interval, 20-entry
-  early flush, 7d max age, 500/100-per-app caps) and drain
-  via `take_due_digest` into one grouped summary; handling
-  the live item removes its entry. Queue + policy persist
-  (`digestcfg`/`digest` store lines) and three-way merge
-  (deletion wins, policy conflicts restrictive). Model only:
-  the GUI does not yet flush/banner it on a timer, there is
-  no per-app opt-out or agent verb, and it is not unified
-  with the shell crate's scheduled-digest planner.
+  transient) under a policy (1h interval, 20-entry early
+  flush, 7d max age, 500/100-per-app caps); handling the
+  live item removes its entry. Delivery is wired through
+  `Center::deliver_due_digest`: the GUI tick delivers a due
+  summary as one `crabby-digest` notification (banner toast
+  + inbox) once no focus mode is in effect — automatic
+  delivery defers under focus/DND instead of banner-ing
+  into it — the Inbox digest card flushes manually, the CLI
+  exposes `--digest status|flush|on|off` plus
+  interval/threshold/max-age retuning, and the agent facade
+  exposes counts-only `digest_status`, confirmation-gated
+  `set_digest_policy` and `flush_digest`. The summary obeys
+  its own Apps row (banners-off = silent inbox, blocked =
+  nothing drains) and never re-queues itself. Per-app
+  opt-out (`AppPermission::digest`, Apps "Digest" toggle,
+  `--digest-opt-out <app-id>`, agent field `digest`) never
+  queues that app and drops its queued entries on opt-out.
+  Queue + policy + opt-outs persist
+  (`digestcfg`/`digest`/`digestoptout` store lines; older
+  binaries skip the opt-out lines) and three-way merge
+  (deletion wins, policy/opt-out conflicts restrictive).
+  Still open: no background daemon (delivery waits for a
+  running GUI or an explicit flush), suite agent-bus
+  wiring of the facade verbs, and unification with the
+  shell crate's scheduled-digest planner.
 - **History** of closed items with reason: dismissed,
   expired, cleared, action invoked, suppressed, replaced.
   Per-app "keep history" can opt an app out.
 - **Per-app permissions**: allowed, banners, banners in
-  Focus, keep history. Unknown apps get a default-allow row
+  Focus, keep history, digest. Unknown apps get a default-allow row
   on first post (OS convention) and show up in the Apps tab.
 - **Expiry**: critical never auto-expires; others expire at
   their deadline or a 7-day default TTL. `replaces_id`

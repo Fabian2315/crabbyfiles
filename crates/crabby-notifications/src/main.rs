@@ -296,7 +296,32 @@ impl App {
                 self.status = "A snoozed notification is back.".into();
             }
         }
-        if expired > 0 || !woken.is_empty() || was_reload_failed {
+        // Digest timer: a due summary delivers once focus is
+        // off (deliver_due_digest defers under focus/DND and
+        // never drains into a blocked digest app). A banner
+        // outcome becomes the toast; a silent one still lands
+        // in the inbox and is named in the status line.
+        let digest_before = self.center.digest.len();
+        let digest_outcome = self.center.deliver_due_digest(now, false);
+        let digest_delivered = digest_outcome.delivered().is_some();
+        if let Some((summary, outcome)) = digest_outcome.delivered() {
+            if outcome.delivery.is_banner() {
+                self.toast = outcome.id;
+            }
+            self.status = format!(
+                "Digest: {} notification{} while you were away ({}).",
+                summary.total,
+                if summary.total == 1 { "" } else { "s" },
+                outcome.delivery.label()
+            );
+            self.prune_selection();
+        }
+        if expired > 0
+            || !woken.is_empty()
+            || was_reload_failed
+            || digest_delivered
+            || self.center.digest.len() != digest_before
+        {
             self.persist();
         }
         let _ = self.start;
@@ -533,7 +558,10 @@ impl App {
             }
             "app-toggle" => {
                 // a = app_id (no colons), b = field
-                if !matches!(b, "allowed" | "banners" | "allow_in_focus" | "keep_history") {
+                if !matches!(
+                    b,
+                    "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest"
+                ) {
                     self.status = format!("Unknown permission field {b}.");
                     return;
                 }
@@ -548,6 +576,25 @@ impl App {
                     .permission(a)
                     .map(|p| p.app_name.clone())
                     .unwrap_or_else(|| a.to_string());
+                if b == "digest" {
+                    let on = !self.center.permission(a).map(|p| p.digest).unwrap_or(true);
+                    match self.center.set_app_digest(a, &app_name, on) {
+                        Ok(dropped) => {
+                            self.status = format!(
+                                "{app_name}: Digest {}{}.",
+                                if on { "on" } else { "off" },
+                                if dropped > 0 {
+                                    format!(" ({dropped} queued dropped)")
+                                } else {
+                                    String::new()
+                                }
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                    self.persist();
+                    return;
+                }
                 let perm = self.center.permission_mut(a, &app_name);
                 let (label, value) = match b {
                     "allowed" => {
@@ -568,6 +615,17 @@ impl App {
                     }
                 };
                 self.status = format!("{app_name}: {label} {}.", if value { "on" } else { "off" });
+                self.persist();
+            }
+            "digest-flush" => {
+                let outcome = self.center.deliver_due_digest(now, true);
+                if let Some((_, post)) = outcome.delivered() {
+                    if post.delivery.is_banner() {
+                        self.toast = post.id;
+                    }
+                    self.selected = post.id.or(self.selected);
+                }
+                self.status = outcome.label();
                 self.persist();
             }
             "dialog-dismiss" => {
@@ -949,31 +1007,72 @@ fn draw_inbox(
         12.5,
     );
     app.hits.push(clear, "clear-all");
-    // Delivery explainer fills the column and states the rules.
+    // Digest card: queued silenced items, policy state and
+    // a manual flush. Automatic delivery runs on the tick
+    // once focus is off; this button forces it now.
     let dy = ay + 96.0;
     if dy + 150.0 <= y + h {
         let dcard = Rect::new(x, dy, side_w, 150.0);
         chrome::card(p, dcard, pal, glass);
-        chrome::heading(text, p, "Delivery", x + 16.0, dy + 30.0, pal);
-        let lines = [
-            ("Banner", "shown now as a toast"),
-            ("Silent", "waits in this inbox"),
-            ("Suppressed", "blocked app, kept in History"),
-        ];
-        for (i, (label, note)) in lines.iter().enumerate() {
-            let ry = dy + 56.0 + i as f32 * 22.0;
-            text.draw_bold(p, label, x + 16.0, ry, 12.5, pal.ink);
-            text.draw(p, note, x + 108.0, ry, 12.5, pal.muted);
+        chrome::heading(text, p, app.locale.t("digest"), x + 16.0, dy + 30.0, pal);
+        let status = app.center.digest_status(now);
+        let queued_line = if !status.enabled {
+            "Digest is off; silenced items wait in the inbox.".to_string()
+        } else if status.queued == 0 {
+            "Nothing silenced is waiting for a summary.".to_string()
+        } else if status.deferred_by_focus {
+            format!(
+                "{} silenced waiting; summary delivers when focus ends.",
+                status.queued
+            )
+        } else if status.due {
+            format!("{} silenced waiting; summary is due.", status.queued)
+        } else {
+            format!("{} silenced waiting for the next summary.", status.queued)
+        };
+        for (i, line) in text
+            .wrap(&queued_line, 12.5, side_w - 32.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                x + 16.0,
+                dy + 56.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
         }
+        let policy_line = format!(
+            "Every {} min, or at {} queued. Opt-out in Apps.",
+            status.interval_secs / 60,
+            status.flush_threshold
+        );
         text.draw(
             p,
-            "Critical always banners, even in",
+            &text.fit(&policy_line, 11.5, side_w - 32.0),
             x + 16.0,
-            dy + 124.0,
-            12.0,
+            dy + 94.0,
+            11.5,
             pal.faint,
         );
-        text.draw(p, "Do Not Disturb.", x + 16.0, dy + 140.0, 12.0, pal.faint);
+        let flush = Rect::new(x + 16.0, dy + 104.0, side_w - 32.0, 34.0);
+        chrome::button(
+            text,
+            p,
+            flush,
+            app.locale.t("show_digest_now"),
+            if status.queued > 0 {
+                Btn::Accent
+            } else {
+                Btn::Normal
+            },
+            pal,
+            flush.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(flush, "digest-flush");
     }
 
     // ---- right column: grouped list ----
@@ -1442,14 +1541,21 @@ fn draw_apps(
 ) {
     chrome::heading(text, p, "Per-app permissions", x, y + 16.0, pal);
     let note = "Unknown apps are allowed on first post (OS convention) and appear here. \
-                Blocked apps are suppressed and recorded in History.";
+                Blocked apps are suppressed and recorded in History. Digest off keeps \
+                silenced items out of the summary.";
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let list_y = y + 54.0;
     let list_h = h - 54.0;
-    // Column headers for the four toggles.
-    let cols = ["Allowed", "Banners", "In Focus", "History"];
-    let col_w = 132.0;
-    let cols_x = x + w - col_w * 4.0 - 8.0;
+    // Column headers for the five toggles.
+    let cols = [
+        app.locale.t("allowed"),
+        app.locale.t("banners"),
+        app.locale.t("in_focus"),
+        app.locale.t("keep_history"),
+        app.locale.t("digest"),
+    ];
+    let col_w = 112.0;
+    let cols_x = x + w - col_w * 5.0 - 8.0;
     for (i, label) in cols.iter().enumerate() {
         text.draw_right(
             p,
@@ -1489,6 +1595,7 @@ fn draw_apps(
                 ("banners", perm.banners),
                 ("allow_in_focus", perm.allow_in_focus),
                 ("keep_history", perm.keep_history),
+                ("digest", perm.digest),
             ];
             for (i, (field, on)) in values.iter().enumerate() {
                 let tx = cols_x + i as f32 * col_w;
@@ -2025,6 +2132,11 @@ struct Args {
     locale: Option<Locale>,
     post: Option<PostArgs>,
     summary: bool,
+    digest: Option<String>,
+    digest_interval: Option<i64>,
+    digest_threshold: Option<usize>,
+    digest_max_age: Option<i64>,
+    digest_opt: Option<(String, bool)>,
     dump_a11y: bool,
     offset_min: Option<i32>,
     tz_name: Option<String>,
@@ -2055,6 +2167,11 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         locale: None,
         post: None,
         summary: false,
+        digest: None,
+        digest_interval: None,
+        digest_threshold: None,
+        digest_max_age: None,
+        digest_opt: None,
         dump_a11y: false,
         offset_min: None,
         tz_name: None,
@@ -2162,6 +2279,61 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 flag(&inline, "--post")?;
                 dup(a.post.is_some(), "--post")?;
                 a.post = Some(PostArgs::default());
+            }
+            "--digest" => {
+                dup(a.digest.is_some(), "--digest")?;
+                let v = value(&mut it, "--digest", false)?.to_ascii_lowercase();
+                match v.as_str() {
+                    "status" | "flush" | "on" | "off" => a.digest = Some(v),
+                    _ => {
+                        return Err(format!(
+                            "unknown digest action {} (status|flush|on|off)",
+                            echo(&v)
+                        ))
+                    }
+                }
+            }
+            "--digest-interval" => {
+                dup(a.digest_interval.is_some(), "--digest-interval")?;
+                let v = value(&mut it, "--digest-interval", false)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-interval needs seconds, got {}", echo(&v)))?;
+                if !(60..=7 * 24 * 3600).contains(&n) {
+                    return Err(format!(
+                        "--digest-interval out of range 60..=604800, got {n}"
+                    ));
+                }
+                a.digest_interval = Some(n);
+            }
+            "--digest-threshold" => {
+                dup(a.digest_threshold.is_some(), "--digest-threshold")?;
+                let v = value(&mut it, "--digest-threshold", false)?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("--digest-threshold needs a count, got {}", echo(&v)))?;
+                if !(1..=500).contains(&n) {
+                    return Err(format!("--digest-threshold out of range 1..=500, got {n}"));
+                }
+                a.digest_threshold = Some(n);
+            }
+            "--digest-max-age" => {
+                dup(a.digest_max_age.is_some(), "--digest-max-age")?;
+                let v = value(&mut it, "--digest-max-age", false)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-max-age needs seconds, got {}", echo(&v)))?;
+                if !(3600..=30 * 24 * 3600).contains(&n) {
+                    return Err(format!(
+                        "--digest-max-age out of range 3600..=2592000, got {n}"
+                    ));
+                }
+                a.digest_max_age = Some(n);
+            }
+            "--digest-opt-out" | "--digest-opt-in" => {
+                dup(a.digest_opt.is_some(), "--digest-opt-out/--digest-opt-in")?;
+                let v = value(&mut it, key.as_str(), false)?;
+                a.digest_opt = Some((v, key == "--digest-opt-in"));
             }
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
@@ -2272,6 +2444,33 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.help && count > 1 {
         return Err("--help cannot be combined with other arguments".into());
     }
+    let digest_policy_flags =
+        a.digest_interval.is_some() || a.digest_threshold.is_some() || a.digest_max_age.is_some();
+    let digest_mode = a.digest.is_some() || digest_policy_flags || a.digest_opt.is_some();
+    if digest_mode
+        && (a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--digest modes cannot be combined with --post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
+    if digest_policy_flags && matches!(a.digest.as_deref(), Some("status" | "flush")) {
+        return Err(
+            "--digest-interval/--digest-threshold/--digest-max-age need --digest on|off or no --digest action"
+                .into(),
+        );
+    }
+    if a.digest_opt.is_some() && (a.digest.is_some() || digest_policy_flags) {
+        return Err(
+            "--digest-opt-out/--digest-opt-in cannot be combined with other --digest flags".into(),
+        );
+    }
     Ok(a)
 }
 
@@ -2372,6 +2571,20 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    Post into the shared store (default path or
                    --store) and exit; prints id + delivery.
   --summary        Print store counts (no bodies) and exit
+  --digest status  Print digest queue/policy counts (no titles)
+  --digest flush   Deliver the queued digest summary into the
+                   store now and exit (prints counts + delivery)
+  --digest on|off  Enable/disable the digest in the store;
+                   combine with --digest-interval <secs>
+                   (60..=604800), --digest-threshold <n>
+                   (1..=500), --digest-max-age <secs>
+                   (3600..=2592000), or give those alone to
+                   retune the current policy
+  --digest-opt-out <app-id>
+                   Keep an app's silenced items out of the
+                   digest (drops its queued entries)
+  --digest-opt-in <app-id>
+                   Include an app in the digest again
   --dump-a11y      Print semantic accessibility tree and exit
   --locale <name>  Chrome locale en|fr|de|es (content untranslated)
   --tz <name>      Timezone for quiet hours/focus schedules,
@@ -2686,6 +2899,84 @@ fn main() {
             }
         }
     }
+    if args.digest.is_some()
+        || args.digest_interval.is_some()
+        || args.digest_threshold.is_some()
+        || args.digest_max_age.is_some()
+        || args.digest_opt.is_some()
+    {
+        let store = require_store(&shared_store);
+        let now = crabby_notifications::now_unix();
+        let result: Result<String, String> = (|| {
+            if let Some((app_id, enabled)) = &args.digest_opt {
+                let dropped = crabby_notifications::set_app_digest_in_store(
+                    &store, app_id, *enabled, now, &clock,
+                )?;
+                return Ok(format!(
+                    "digest_opt_{}={} dropped={dropped}",
+                    if *enabled { "in" } else { "out" },
+                    app_id
+                ));
+            }
+            match args.digest.as_deref() {
+                Some("flush") => {
+                    let outcome = crabby_notifications::flush_digest_in_store(&store, now, &clock)?;
+                    Ok(match outcome.delivered() {
+                        Some((summary, post)) => format!(
+                            "digest_flushed={} digest_critical={} id={} delivery={}",
+                            summary.total,
+                            summary.critical,
+                            post.id
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "none".into()),
+                            post.delivery.label()
+                        ),
+                        None => outcome.label(),
+                    })
+                }
+                Some("status") => {
+                    Ok(crabby_notifications::digest_status_in_store(&store, now, &clock)?.line())
+                }
+                action => {
+                    // on/off and/or policy retune: start from
+                    // the stored policy, apply what was given.
+                    let mut policy = crabby_notifications::digest_status_in_store(
+                        &store, now, &clock,
+                    )
+                    .map(|st| crabby_notifications::DigestPolicy {
+                        enabled: st.enabled,
+                        interval_secs: st.interval_secs,
+                        flush_threshold: st.flush_threshold,
+                        max_age_secs: st.max_age_secs,
+                    })?;
+                    if let Some(action) = action {
+                        policy.enabled = action == "on";
+                    }
+                    if let Some(n) = args.digest_interval {
+                        policy.interval_secs = n;
+                    }
+                    if let Some(n) = args.digest_threshold {
+                        policy.flush_threshold = n;
+                    }
+                    if let Some(n) = args.digest_max_age {
+                        policy.max_age_secs = n;
+                    }
+                    crabby_notifications::set_digest_policy_in_store(&store, policy, now, &clock)?;
+                    Ok(crabby_notifications::digest_status_in_store(&store, now, &clock)?.line())
+                }
+            }
+        })();
+        match result {
+            Ok(line) => {
+                println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.dump_a11y {
         let shared_store = require_store(&shared_store);
         let center = match crabby_notifications::load(&shared_store) {
@@ -2987,6 +3278,63 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn digest_cli_parse_and_gui_flush_and_optout_toggle() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            p(&["--digest", "status"]).unwrap().digest.as_deref(),
+            Some("status")
+        );
+        assert!(p(&["--digest", "flush"]).is_ok());
+        assert!(p(&["--digest", "on", "--digest-interval", "1800"]).is_ok());
+        assert!(p(&["--digest-threshold", "5"]).is_ok());
+        assert!(p(&["--digest-opt-out", "mail"]).is_ok());
+        for bad in [
+            vec!["--digest", "later"],
+            vec!["--digest", "status", "--digest-interval", "1800"],
+            vec!["--digest", "flush", "--summary"],
+            vec!["--digest-interval", "30"],
+            vec!["--digest-threshold", "0"],
+            vec!["--digest-max-age", "60"],
+            vec!["--digest-opt-out", "mail", "--digest", "off"],
+            vec!["--digest", "on", "--digest", "off"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        // GUI: silenced item queues, Apps digest toggle drops
+        // it, manual flush delivers the rest as a summary.
+        let mut app = demo();
+        app.demo = false;
+        app.frozen_now = Some(DEMO_NOW_UNIX);
+        app.center = Center::default();
+        app.center.focus = FocusMode::DoNotDisturb;
+        app.center
+            .post(
+                NewNotification::new("mail", "Mail", "One", ""),
+                DEMO_NOW_UNIX,
+            )
+            .unwrap();
+        app.center
+            .post(
+                NewNotification::new("chat", "Chat", "Two", ""),
+                DEMO_NOW_UNIX,
+            )
+            .unwrap();
+        assert_eq!(app.center.digest.len(), 2);
+        app.activate("app-toggle:mail:digest");
+        assert!(!app.center.permission("mail").unwrap().digest);
+        assert_eq!(app.center.digest.len(), 1);
+        assert!(app.status.contains("Digest off"), "{}", app.status);
+        app.activate("digest-flush");
+        assert!(app.center.digest.is_empty());
+        assert!(app
+            .center
+            .items()
+            .iter()
+            .any(|n| n.app_id == crabby_notifications::DIGEST_APP_ID));
+        assert!(app.status.contains("digest delivered"), "{}", app.status);
     }
 
     #[test]
