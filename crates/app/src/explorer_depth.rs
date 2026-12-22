@@ -781,20 +781,35 @@ impl App {
     /// Reopen the most recently closed tab (Ctrl+Shift+T),
     /// restoring its folder, history, pin, and title.
     pub(crate) fn reopen_closed_tab(&mut self) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            // TabBar::open at the cap returns the active id;
+            // inserting state for it would clobber that tab.
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
         let Some(mut closed) = self.closed_tabs.pop() else {
             self.tab().status = crate::i18n::t("tab.no_closed");
             return;
         };
         closed.normalize();
+        // The folder may have been deleted since the tab was
+        // closed (possibly in a previous run): prune dead
+        // history instead of reopening into a dead folder.
+        let fallback = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        closed.prune_missing(|p| p.is_dir(), &fallback);
         let title = closed
             .title
             .clone()
             .unwrap_or_else(|| closed.path.display().to_string());
         let id = self.tabs.open(&title);
         self.tabs.set_pinned(id, closed.pinned);
+        self.tabs.set_locked(id, closed.locked);
         let mut state = TabState::new(closed.path.clone());
-        state.history = closed.history;
+        state.history = closed.history.clone();
         state.hist_idx = closed.hist_idx;
+        state.current = closed.path.clone();
+        state.scroll = closed.view_state.scroll_px as f32;
+        state.selected = closed.view_state.selected.iter().cloned().collect();
         self.states.insert(id, state);
         self.search.set_text("");
         self.reload();

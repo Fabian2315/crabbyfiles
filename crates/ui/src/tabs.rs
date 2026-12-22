@@ -25,6 +25,10 @@ pub struct Tab {
     pub id: u64,
     pub title: String,
     pub pinned: bool,
+    /// Locked tabs refuse close (single and bulk); the host
+    /// opens navigation away from a locked tab in a new tab.
+    /// Pinning is ordering, locking is protection.
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,6 +85,7 @@ impl TabBar {
             id,
             title: clean_title(title),
             pinned: false,
+            locked: false,
         };
         // New tabs are unpinned: never insert inside the pinned
         // group even when the active tab is pinned.
@@ -93,9 +98,29 @@ impl TabBar {
         id
     }
 
-    /// Close a tab; activates the right neighbor, else left. Returns closed tab.
+    pub fn is_locked(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.id == id && t.locked)
+    }
+
+    pub fn set_locked(&mut self, id: u64, locked: bool) -> bool {
+        match self.tabs.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.locked = locked;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close a tab; activates the right neighbor, else left.
+    /// Returns the closed tab, or `None` for an unknown or
+    /// locked tab (unlock first — bulk closes keep locked
+    /// tabs too).
     pub fn close(&mut self, id: u64) -> Option<Tab> {
         let i = self.tabs.iter().position(|t| t.id == id)?;
+        if self.tabs[i].locked {
+            return None;
+        }
         let tab = self.tabs.remove(i);
         if self.active == Some(id) {
             self.active = self.tabs.get(i).or_else(|| self.tabs.last()).map(|t| t.id);
@@ -202,32 +227,36 @@ impl TabBar {
                 id: new_id,
                 title: source.title,
                 pinned: source.pinned,
+                // A duplicate is a fresh tab the user asked for;
+                // it does not inherit close protection.
+                locked: false,
             },
         );
         self.active = Some(new_id);
         Some(new_id)
     }
 
-    /// Close every tab except `id` and pinned tabs (Explorer /
-    /// browser "close other tabs"). Returns how many closed.
+    /// Close every tab except `id`, pinned tabs, and locked
+    /// tabs (Explorer / browser "close other tabs"). Returns
+    /// how many closed.
     pub fn close_others(&mut self, id: u64) -> usize {
         if !self.tabs.iter().any(|t| t.id == id) {
             return 0;
         }
         let before = self.tabs.len();
-        self.tabs.retain(|t| t.id == id || t.pinned);
+        self.tabs.retain(|t| t.id == id || t.pinned || t.locked);
         self.active = Some(id);
         before - self.tabs.len()
     }
 
-    /// Close all unpinned tabs to the right of `id`.
+    /// Close all unpinned, unlocked tabs to the right of `id`.
     pub fn close_to_right(&mut self, id: u64) -> usize {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return 0;
         };
         let before = self.tabs.len();
         let mut kept: Vec<Tab> = self.tabs.drain(..=i).collect();
-        kept.extend(self.tabs.drain(..).filter(|t| t.pinned));
+        kept.extend(self.tabs.drain(..).filter(|t| t.pinned || t.locked));
         self.tabs = kept;
         if self
             .active
@@ -238,11 +267,11 @@ impl TabBar {
         before - self.tabs.len()
     }
 
-    /// Close every unpinned tab. Active falls to the last
-    /// pinned tab, or None.
+    /// Close every unpinned, unlocked tab. Active falls to the
+    /// last remaining tab, or None.
     pub fn close_unpinned(&mut self) -> usize {
         let before = self.tabs.len();
-        self.tabs.retain(|t| t.pinned);
+        self.tabs.retain(|t| t.pinned || t.locked);
         if self
             .active
             .is_none_or(|a| !self.tabs.iter().any(|t| t.id == a))
@@ -391,6 +420,35 @@ mod tests {
             b.open("t");
         }
         assert_eq!(b.len(), MAX_TABS);
+    }
+    #[test]
+    fn locked_tabs_refuse_close_and_bulk_close() {
+        let mut b = TabBar::new();
+        let a = b.open("A");
+        let c = b.open("C");
+        let d = b.open("D");
+        assert!(b.set_locked(c, true));
+        assert!(b.is_locked(c));
+        // Single close refuses; tab and active state unchanged.
+        b.activate(c);
+        assert!(b.close(c).is_none());
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.active_id(), Some(c));
+        // Bulk closes keep the locked tab.
+        assert_eq!(b.close_others(a), 1); // D only
+        assert!(b.tabs().iter().any(|t| t.id == c));
+        let e = b.open("E");
+        assert_eq!(b.close_to_right(a), 1); // E only, C kept
+        assert!(b.tabs().iter().any(|t| t.id == c));
+        assert_eq!(b.close_unpinned(), 1); // A only
+        assert_eq!(b.len(), 1);
+        // Duplicate does not inherit the lock.
+        let dup = b.duplicate(c).unwrap();
+        assert!(!b.is_locked(dup));
+        // Unlocking restores normal close.
+        assert!(b.set_locked(c, false));
+        assert!(b.close(c).is_some());
+        let _ = (d, e);
     }
     #[test]
     fn proof62_open_after_pinned_keeps_pinned_first_and_format_chars_stripped() {

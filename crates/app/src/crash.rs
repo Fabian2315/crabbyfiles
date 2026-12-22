@@ -254,9 +254,43 @@ impl App {
                 self.states.get(&tab.id).map(|state| {
                     let mut saved = crabby_core::TabState::new(state.current.clone());
                     saved.pinned = tab.pinned;
+                    saved.locked = tab.locked;
                     saved.title = Some(tab.title.clone());
                     saved.history = state.history.clone();
                     saved.hist_idx = state.hist_idx;
+                    // Per-tab view state: scroll/selection are
+                    // the tab's own; sort/group come from the
+                    // live arrangement for the active folder or
+                    // the folder's remembered view otherwise.
+                    let remembered = if state.current == self.tab_ref().current {
+                        None
+                    } else {
+                        self.folder_views.get(&state.current).cloned()
+                    };
+                    let (sort_spec, group_key, collapsed_groups) = match remembered {
+                        Some(view) => (view.sort_spec, view.group_key, view.collapsed_groups),
+                        None => (
+                            self.sort_spec.clone(),
+                            self.group_key,
+                            self.collapsed_groups.clone(),
+                        ),
+                    };
+                    let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+                    selected.sort();
+                    saved.view_state = crabby_core::TabViewState {
+                        sort_spec,
+                        group_key,
+                        collapsed_groups,
+                        mode: match self.view {
+                            ViewMode::List => crabby_core::ViewMode::List,
+                            ViewMode::Grid => crabby_core::ViewMode::Grid,
+                            ViewMode::Columns => crabby_core::ViewMode::Columns,
+                            ViewMode::Gallery => crabby_core::ViewMode::Gallery,
+                        },
+                        show_hidden: self.show_hidden,
+                        scroll_px: scroll_px_of(state.scroll),
+                        selected,
+                    };
                     saved.normalize();
                     saved
                 })
@@ -347,23 +381,26 @@ impl App {
             self.states.clear();
             let mut ids = Vec::new();
             for tab in &session.tabs {
-                let path = usable(&tab.path);
-                let title = tab
+                // Dead folders are pruned from history (cursor
+                // remapped to the nearest survivor), not replaced
+                // with home; only a tab with no surviving folder
+                // lands on the fallback.
+                let mut restored = tab.clone();
+                restored.prune_missing(|p| p.is_dir(), &fallback);
+                let path = restored.path.clone();
+                let title = restored
                     .title
                     .clone()
                     .unwrap_or_else(|| path.display().to_string());
                 let id = self.tabs.open(title);
-                self.tabs.set_pinned(id, tab.pinned);
+                self.tabs.set_pinned(id, restored.pinned);
+                self.tabs.set_locked(id, restored.locked);
                 let mut state = TabState::new(path);
-                // Restore back/forward history (dead folders fall
-                // back to home, consecutive duplicates collapse).
-                let mut history: Vec<PathBuf> = tab.history.iter().map(&usable).collect();
-                history.dedup();
-                if !history.is_empty() {
-                    state.hist_idx = tab.hist_idx.min(history.len() - 1);
-                    state.current = history[state.hist_idx].clone();
-                    state.history = history;
-                }
+                state.history = restored.history.clone();
+                state.hist_idx = restored.hist_idx;
+                state.current = restored.path.clone();
+                state.scroll = restored.view_state.scroll_px as f32;
+                state.selected = restored.view_state.selected.iter().cloned().collect();
                 self.states.insert(id, state);
                 ids.push(id);
             }
@@ -375,6 +412,27 @@ impl App {
             self.active_pane = 0;
             if let Some(id) = self.tabs.active_id() {
                 self.states.insert(id, TabState::new(usable(&pane.path)));
+            }
+        }
+        if session.panes.is_empty() {
+            // No pane section (older/hand-written session): the
+            // active tab's own persisted view state still
+            // restores its sort/group/view arrangement.
+            if let Some(tab) = session.tabs.get(session.active_tab) {
+                let view = &tab.view_state;
+                if *view != crabby_core::TabViewState::default() {
+                    self.sort_spec = view.sort_spec.clone();
+                    self.group_key = view.group_key;
+                    self.collapsed_groups = view.collapsed_groups.clone();
+                    self.show_hidden = view.show_hidden;
+                    self.settings.show_hidden = view.show_hidden;
+                    self.view = match view.mode {
+                        crabby_core::ViewMode::Grid => ViewMode::Grid,
+                        crabby_core::ViewMode::Columns => ViewMode::Columns,
+                        crabby_core::ViewMode::Gallery => ViewMode::Gallery,
+                        _ => ViewMode::List,
+                    };
+                }
             }
         }
         if let Some(pane) = session.panes.first() {
@@ -395,7 +453,11 @@ impl App {
                 _ => ViewMode::List,
             };
             if let Some(selected) = &pane.selected {
-                self.tab().selected = HashSet::from([selected.clone()]);
+                // A selection that no longer exists is dropped,
+                // not restored as a phantom highlight.
+                if selected.exists() {
+                    self.tab().selected = HashSet::from([selected.clone()]);
+                }
             }
         }
         self.closed_tabs = session.closed_tabs.clone();

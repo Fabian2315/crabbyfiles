@@ -475,11 +475,13 @@ pub use net::{
 };
 
 pub use library::{
-    compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
-    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, FolderViewState,
-    FolderViewStore, ItemMeta, LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState,
-    Recents, Section, Session, SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState,
-    ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP, SESSION_HISTORY_CAP,
+    compare_trees, history_navigate, history_step, parse_sections, plan_organize, plan_sync, quote,
+    unique_path, unquote, unquote_array, Collection, CompareOptions, DiffEntry, DiffKind,
+    Favorites, FolderViewState, FolderViewStore, ItemMeta, LibraryStore, OrganizeMove,
+    OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session, SyncAction, SyncActionKind,
+    SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP,
+    SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS, SESSION_PATH_MAX_BYTES,
+    SESSION_TAB_SELECTION_CAP,
 };
 
 pub use sftp::{
