@@ -336,6 +336,144 @@ fn clean_label(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
+impl DigestPolicy {
+    /// Bounded escaped-line persistence (shell-next13 wiring):
+    /// the planner was model-only; the surface store is this
+    /// text, written atomically 0600 by the caller. Parsing is
+    /// fail-closed: unknown/corrupt lines are skipped, values
+    /// are clamped to the validated bounds, and a policy that
+    /// still fails validation is reported by the planner, not
+    /// silently repaired here.
+    pub fn to_text(&self) -> String {
+        fn esc(v: &str) -> String {
+            v.replace('%', "%25")
+                .replace('\t', "%09")
+                .replace('\n', "%0A")
+                .replace('\r', "%0D")
+        }
+        let mut out = String::from("crabby-notification-digest\t1\n");
+        out.push_str(&format!(
+            "policy\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            self.enabled as u8,
+            self.critical_bypass as u8,
+            self.include_read as u8,
+            self.max_items,
+            self.max_per_app,
+            self.due_window_mins
+        ));
+        if self.schedules.is_empty() {
+            // Explicit marker: deliberate zero schedules must
+            // round-trip, distinct from corrupt input where
+            // defaults are restored.
+            out.push_str("schedules\t0\n");
+        }
+        for sc in self.schedules.iter().take(MAX_SCHEDULES) {
+            out.push_str(&format!(
+                "schedule\t{}\t{}\t{}\t{}\n",
+                esc(&sc.id),
+                sc.minute_of_day,
+                sc.weekday_mask,
+                sc.enabled as u8
+            ));
+        }
+        for rule in self.app_rules.iter().take(MAX_APP_RULES) {
+            out.push_str(&format!("rule\t{}\t{}\n", esc(&rule.app), rule.mode.id()));
+        }
+        out
+    }
+    pub fn from_text(text: &str) -> DigestPolicy {
+        fn unesc(v: &str) -> String {
+            v.replace("%09", "\t")
+                .replace("%0A", "\n")
+                .replace("%0D", "\r")
+                .replace("%25", "%")
+        }
+        let mut policy = DigestPolicy {
+            enabled: false,
+            schedules: Vec::new(),
+            app_rules: Vec::new(),
+            ..DigestPolicy::default()
+        };
+        let mut policy_seen = false;
+        let mut schedules_explicitly_empty = false;
+        for line in text.lines().take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["schedules", "0"] => {
+                    schedules_explicitly_empty = true;
+                }
+                // First policy line wins: an appended duplicate
+                // must not flip enabled/bypass/caps.
+                ["policy", enabled, critical, read, max_items, max_per_app, due]
+                    if !policy_seen =>
+                {
+                    policy_seen = true;
+                    policy.enabled = *enabled == "1";
+                    policy.critical_bypass = *critical == "1";
+                    policy.include_read = *read == "1";
+                    if let Ok(v) = max_items.parse::<usize>() {
+                        policy.max_items = v.clamp(1, MAX_DIGEST_ITEMS);
+                    }
+                    if let Ok(v) = max_per_app.parse::<usize>() {
+                        policy.max_per_app = v.clamp(1, MAX_PER_APP_ITEMS);
+                    }
+                    if let Ok(v) = due.parse::<u32>() {
+                        policy.due_window_mins = v.min(MAX_DUE_WINDOW_MINS);
+                    }
+                }
+                ["schedule", id, minute, mask, enabled]
+                    if policy.schedules.len() < MAX_SCHEDULES =>
+                {
+                    if let (Ok(minute), Ok(mask)) = (minute.parse::<u16>(), mask.parse::<u8>()) {
+                        let id = unesc(id);
+                        if !id.is_empty()
+                            && id.chars().count() <= MAX_SCHEDULE_ID_CHARS
+                            && minute < 1440
+                            && mask & 0x7f != 0
+                            && !policy.schedules.iter().any(|s| s.id == id)
+                        {
+                            policy.schedules.push(DigestSchedule {
+                                id,
+                                minute_of_day: minute,
+                                weekday_mask: mask & 0x7f,
+                                enabled: *enabled == "1",
+                            });
+                        }
+                    }
+                }
+                ["rule", app, mode] if policy.app_rules.len() < MAX_APP_RULES => {
+                    let app = unesc(app);
+                    if let Some(mode) = AppDigestMode::from_id(mode) {
+                        if !app.trim().is_empty()
+                            && app.chars().count() <= MAX_APP_CHARS
+                            && !policy.app_rules.iter().any(|r| r.app == app)
+                        {
+                            policy.app_rules.push(AppDigestRule { app, mode });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if policy.schedules.is_empty() && !schedules_explicitly_empty {
+            policy.schedules = DigestPolicy::default().schedules;
+        }
+        policy
+    }
+    /// Surface default before the user opts in: schedules are
+    /// the planner defaults, holding is off.
+    pub fn surface_default() -> DigestPolicy {
+        DigestPolicy {
+            enabled: false,
+            ..DigestPolicy::default()
+        }
+    }
+}
+
+pub fn digest_policy_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("notification-digest.txt")
+}
+
 /// All policy/clock problems at once, so a settings UI can
 /// show them together. Empty = valid.
 pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec<String> {
@@ -1095,5 +1233,48 @@ mod tests {
         assert!(plan.valid && plan.due_now);
         assert_eq!(plan.digest_item_count(), 0);
         assert!(plan.excluded.is_empty());
+    }
+
+    #[test]
+    fn digest_policy_text_round_trip_and_corrupt_lines() {
+        let mut policy = DigestPolicy::surface_default();
+        assert!(!policy.enabled);
+        policy.enabled = true;
+        policy.app_rules.push(AppDigestRule {
+            app: "Mail\tApp".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        let back = DigestPolicy::from_text(&policy.to_text());
+        assert_eq!(back, policy);
+        let corrupt = DigestPolicy::from_text(
+            "garbage\nschedule\t\t9999\t0\t1\nrule\t\timmediate\npolicy\t1\t1\t0\t99999\t999\t9999\n",
+        );
+        assert!(corrupt.enabled);
+        assert_eq!(corrupt.max_items, MAX_DIGEST_ITEMS);
+        assert!(!corrupt.schedules.is_empty(), "defaults restored");
+        assert!(corrupt.app_rules.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_empty_schedules_round_trip_and_duplicate_policy_first_wins() {
+        let mut policy = DigestPolicy::surface_default();
+        policy.enabled = true;
+        policy.schedules = Vec::new();
+        let back = DigestPolicy::from_text(&policy.to_text());
+        assert!(
+            back.schedules.is_empty(),
+            "deliberate empty schedules resurrected"
+        );
+        let dup = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t0\t0\t0\t10\t5\t60\npolicy\t1\t1\t1\t10\t5\t60\n",
+        );
+        assert!(
+            !dup.enabled && !dup.critical_bypass,
+            "appended policy line won"
+        );
     }
 }

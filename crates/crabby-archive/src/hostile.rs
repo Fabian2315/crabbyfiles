@@ -117,12 +117,18 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
 /// hostile bytes. Bounded by declared sizes (see module docs).
 fn exercise(name: &str, data: Vec<u8>) {
     let _ = probe_archive(name, &data);
+    // Strict audit walks the same hostile bytes through its
+    // own parsers; it must be panic-free even where open
+    // refuses (round 5 found audit-only overflow panics the
+    // sweep could not see).
+    let _ = audit_archive_bytes(name, &data);
     let Ok(doc) = ArchiveDoc::open_bytes(name.to_string(), data) else {
         return;
     };
     assert!(doc.entries.len() <= MAX_LISTED_ENTRIES, "{name}: entry cap");
     let _ = doc.listing_summary();
     let _ = analyze_listing(&doc.entries);
+    let _ = doc.strict_audit();
     let _ = doc.visible_entries("type:file size:>1", SortKey::SizeDesc);
     let _ = doc.convert_plan(None);
     if doc.total_unpacked() <= 2 * 1024 * 1024 {

@@ -2138,6 +2138,15 @@ impl App {
         false
     }
 
+    /// While the font picker modal is open, AT commands may
+    /// only address font-picker controls. Activate/SelectChild
+    /// already enforced this; Focus/SetText/SetValue did not,
+    /// so an AT client could retarget the path field, apply a
+    /// hex colour, or move sliders behind the modal (proof 6).
+    fn a11y_blocked_by_font_picker(&self, action_id: &str) -> bool {
+        self.font_picker_open && !action_id.starts_with("font")
+    }
+
     /// Drain AT commands and route through the same paths as
     /// keyboard/pointer. Range/caret/multi-selection honestly
     /// unhandled beyond slider SetValue (fraction 0..1).
@@ -2149,27 +2158,38 @@ impl App {
         for command in commands {
             match command {
                 ui::A11yCommand::Activate { action_id } => {
-                    if self.font_picker_open && !action_id.starts_with("font") {
+                    if self.a11y_blocked_by_font_picker(&action_id) {
                         continue;
                     }
                     self.a11y.pointer_focus(&action_id);
                     self.activate(&action_id);
                 }
                 ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y_blocked_by_font_picker(&action_id) {
+                        continue;
+                    }
                     let _ = self.a11y.focus(&action_id);
                 }
-                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
-                    "path-field" => self.path = text.chars().take(512).collect(),
-                    "hex-field" => {
-                        self.hex_text = text.chars().take(16).collect();
-                        self.apply_hex();
+                ui::A11yCommand::SetText { action_id, text } => {
+                    if self.a11y_blocked_by_font_picker(&action_id) {
+                        continue;
                     }
-                    "font-search" if self.font_picker_open => {
-                        self.set_font_query(text);
+                    match action_id.as_str() {
+                        "path-field" => self.path = text.chars().take(512).collect(),
+                        "hex-field" => {
+                            self.hex_text = text.chars().take(16).collect();
+                            self.apply_hex();
+                        }
+                        "font-search" if self.font_picker_open => {
+                            self.set_font_query(text);
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 ui::A11yCommand::SetValue { action_id, value } => {
+                    if self.a11y_blocked_by_font_picker(&action_id) {
+                        continue;
+                    }
                     let frac = value.clamp(0.0, 1.0) as f32;
                     if action_id == "text-size-slider" {
                         self.set_text_size_frac(frac);
@@ -2195,7 +2215,7 @@ impl App {
                         stack.extend(node.children.iter());
                     }
                     if let Some(id) = target {
-                        if self.font_picker_open && !id.starts_with("font") {
+                        if self.a11y_blocked_by_font_picker(&id) {
                             continue;
                         }
                         self.a11y.pointer_focus(&id);
@@ -8023,6 +8043,28 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
+
+    #[test]
+    fn font_picker_modal_blocks_non_font_a11y_commands() {
+        // Proof round 6: every AT command kind (Activate,
+        // Focus, SetText, SetValue, SelectChild) routes
+        // through this predicate while the modal is open.
+        let mut app = App::new(ThemeKind::Light, false);
+        assert!(!app.a11y_blocked_by_font_picker("path-field"));
+        app.font_picker_open = true;
+        for id in [
+            "path-field",
+            "hex-field",
+            "text-size-slider",
+            "dyn-slider:0",
+            "save",
+        ] {
+            assert!(app.a11y_blocked_by_font_picker(id), "{id}");
+        }
+        for id in ["font-search", "font-close", "font-family:0"] {
+            assert!(!app.a11y_blocked_by_font_picker(id), "{id}");
+        }
+    }
 
     #[test]
     fn mask_panel_actions_drive_the_mask_engine() {

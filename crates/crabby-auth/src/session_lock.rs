@@ -165,7 +165,12 @@ impl SessionLockMachine {
             if examined >= MAX_OUTPUTS * 4 {
                 return false;
             }
-            collected.insert(output);
+            // A duplicated output id is not the topology the
+            // compositor claims; refuse whole rather than
+            // deduplicating into a covered set.
+            if !collected.insert(output) {
+                return false;
+            }
             if collected.len() > MAX_OUTPUTS {
                 return false;
             }
@@ -278,6 +283,14 @@ impl SessionLockMachine {
     pub fn on_output_removed(&mut self, output: u32) {
         let was_present = self.outputs.remove(&output);
         self.covered.remove(&output);
+        if !was_present && matches!(self.state, LockState::Verifying | LockState::Unlocking) {
+            // Removal of an output this machine never tracked
+            // is a topology/model mismatch: stale the attempt
+            // and revoke any pending unlock, as a known
+            // removal does.
+            self.generation = self.generation.wrapping_add(1);
+            self.state = LockState::Locked;
+        }
         if was_present && self.state == LockState::Unlocking {
             self.generation = self.generation.wrapping_add(1);
             self.state = LockState::Locked;
@@ -551,5 +564,37 @@ mod tests {
         assert!(m.on_verify_result(token, AuthOutcome::Accepted));
         m.on_output_removed(2);
         assert!(!m.may_unlock(), "topology change revokes unlock");
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    use crate::AuthOutcome;
+    #[test]
+    fn proof173_duplicate_outputs_and_unknown_removal_fail_closed() {
+        // A compositor listing one output twice is not the
+        // topology it claims; refuse the lock request whole
+        // rather than deduplicating into a covered set.
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(!m.request_lock([1, 1, 2]));
+        assert_eq!(m.state(), LockState::Unlocked);
+        assert!(m.request_lock([1, 2]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        // Removal of an output the machine never tracked is a
+        // topology/model mismatch: it must stale verification
+        // and revoke a pending unlock like a known removal.
+        let token = m.begin_verify().unwrap();
+        m.on_output_removed(99);
+        assert_eq!(m.state(), LockState::Locked);
+        assert!(!m.on_verify_result(token, AuthOutcome::Accepted));
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(m.may_unlock());
+        m.on_output_removed(99);
+        assert!(!m.may_unlock(), "unknown removal revokes unlock");
+        assert_eq!(m.state(), LockState::Locked);
     }
 }

@@ -259,7 +259,7 @@ fn script_of(c: char) -> Option<Script> {
 fn classify_char(c: char, offset: usize) -> Option<(FindingKind, Severity, &'static str)> {
     let n = c as u32;
     Some(match n {
-        0x202A..=0x202E | 0x2066..=0x2069 => (
+        0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x206A..=0x206F => (
             FindingKind::BidiControl,
             Severity::High,
             "bidi control reorders displayed text (Trojan Source)",
@@ -468,6 +468,37 @@ pub fn audit_unicode(text: &str) -> UnicodeAudit {
     audit
 }
 
+fn is_dangerous(offset: usize, c: char) -> bool {
+    let n = c as u32;
+    matches!(n, 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F
+        | 0x200B | 0x2060 | 0x180E | 0x00AD
+        // Bidi marks and deprecated format chars: invisible
+        // direction overrides in the same Trojan-Source family.
+        | 0x200E | 0x200F | 0x061C | 0x206A..=0x206F)
+        || (c == '\u{feff}' && offset > 0)
+}
+
+/// Where a byte offset in `text` lands after stripping:
+/// kept bytes before it, so a cursor past removed chars
+/// shifts left by their width instead of staying at the
+/// old numeric offset. Offsets inside a removed (or kept)
+/// char land at that char's mapped start.
+fn map_offset_through_strip(text: &str, offset: usize) -> usize {
+    let mut mapped = 0usize;
+    for (at, c) in text.char_indices() {
+        if at >= offset {
+            break;
+        }
+        if at + c.len_utf8() > offset {
+            break;
+        }
+        if !is_dangerous(at, c) {
+            mapped += c.len_utf8();
+        }
+    }
+    mapped
+}
+
 /// Remove the dangerous invisible characters: bidi controls,
 /// tag characters, zero-width space/joiner-mark (U+200B,
 /// U+2060, U+180E), mid-text BOMs and soft hyphens. ZWJ/ZWNJ
@@ -478,11 +509,7 @@ pub fn strip_dangerous(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut removed = 0usize;
     for (offset, c) in text.char_indices() {
-        let n = c as u32;
-        let dangerous = matches!(n, 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F
-            | 0x200B | 0x2060 | 0x180E | 0x00AD)
-            || (c == '\u{feff}' && offset > 0);
-        if dangerous {
+        if is_dangerous(offset, c) {
             removed += 1;
         } else {
             out.push(c);
@@ -501,8 +528,9 @@ impl Document {
     pub fn strip_dangerous_unicode(&mut self) -> usize {
         let (cleaned, removed) = strip_dangerous(&self.text);
         if removed > 0 {
-            let cursor = self.cursor.min(cleaned.len());
-            if self.apply_formatted_text(cleaned, cursor, cursor) {
+            let cursor = map_offset_through_strip(&self.text, self.cursor);
+            let anchor = map_offset_through_strip(&self.text, self.anchor);
+            if self.apply_formatted_text(cleaned, cursor, anchor) {
                 self.reseed_multi();
             }
         }
@@ -612,5 +640,37 @@ mod tests {
         clean.text = "clean\n".into();
         assert_eq!(clean.strip_dangerous_unicode(), 0);
         assert!(!clean.dirty);
+    }
+
+    #[test]
+    fn proof5_strip_maps_cursor_past_removed_chars() {
+        // Cursor after "b"; the bidi control before it is
+        // removed, so the cursor must shift left by its bytes
+        // instead of landing at end-of-text.
+        let mut doc = Document::untitled(9);
+        doc.text = "a\u{202e}bc".into();
+        doc.cursor = 5; // after b (a=0, control=1..4, b=4)
+        doc.anchor = 5;
+        assert_eq!(doc.strip_dangerous_unicode(), 1);
+        assert_eq!(doc.text, "abc");
+        assert_eq!(doc.cursor, 2);
+    }
+    #[test]
+    fn proof7b_bidi_marks_flagged_and_stripped() {
+        for mark in ['\u{200e}', '\u{200f}', '\u{61c}', '\u{206a}', '\u{206f}'] {
+            let text = format!("let x = 1;{mark}// comment");
+            let audit = audit_unicode(&text);
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::BidiControl),
+                "U+{:04X} not flagged",
+                mark as u32
+            );
+            let (stripped, removed) = strip_dangerous(&text);
+            assert_eq!(removed, 1, "U+{:04X}", mark as u32);
+            assert!(!stripped.contains(mark));
+        }
     }
 }

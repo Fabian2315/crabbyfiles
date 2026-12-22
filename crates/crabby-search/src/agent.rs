@@ -199,11 +199,18 @@ fn valid_absolute_path(s: &str) -> bool {
 }
 
 fn valid_program(s: &str) -> bool {
+    // Bare program name only: no path, no flag-shaped or
+    // dot-segment argv[0].
     !s.is_empty()
         && s.len() <= 128
+        && !s.starts_with(['-', '.'])
         && !s.contains(['/', '\\'])
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn valid_home(home: &str) -> bool {
+    valid_absolute_path(home) && !home.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// Build the host plan for an item action. `meta` is the
@@ -220,7 +227,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             if let Some(entry) = meta_get("Entry") {
                 if entry.ends_with(".desktop")
                     && valid_absolute_path(&entry)
-                    && !entry.split('/').any(|seg| seg == "..")
+                    && !entry.split(['/', '\\']).any(|seg| seg == "..")
                 {
                     let mut chain = vec![vec!["gio".into(), "launch".into(), entry]];
                     if let Some(program) = meta_get("Program").filter(|p| valid_program(p)) {
@@ -309,6 +316,9 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                 argv_chain: vec![argv(&["systemctl", "poweroff"])],
             }),
             "screenshot" => {
+                if !valid_home(home) {
+                    return None;
+                }
                 let shot = format!("{home}/Pictures/crabby-screenshot.png");
                 Some(HostPlan::SpawnChain {
                     description: "Take a screenshot to ~/Pictures/crabby-screenshot.png".into(),
@@ -331,13 +341,13 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                     vec!["foot".into()],
                 ],
             }),
-            "empty-trash" => Some(HostPlan::EmptyTrash {
+            "empty-trash" if valid_home(home) => Some(HostPlan::EmptyTrash {
                 dirs: vec![
                     format!("{home}/.local/share/Trash/files"),
                     format!("{home}/.local/share/Trash/info"),
                 ],
             }),
-            "new-folder" => Some(HostPlan::CreateFolder {
+            "new-folder" if valid_home(home) => Some(HostPlan::CreateFolder {
                 parent: home.to_string(),
             }),
             _ => None,
@@ -518,7 +528,13 @@ impl AgentApi {
         // and bound the length.
         let detail: String = detail
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                if c.is_control() || crate::model::is_format_char(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .take(512)
             .collect();
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
@@ -542,7 +558,13 @@ impl AgentApi {
         // exactly what the title mask was hiding.
         let mask = item.sensitive && !self.permissions.can_read_sensitive;
         ResultView {
-            id: item.id.clone(),
+            // Ids can be path-bearing (files:/…/credentials.json):
+            // mask them with the title, or the mask leaks.
+            id: if mask {
+                "sensitive:hidden".into()
+            } else {
+                item.id.clone()
+            },
             title: if mask {
                 "Sensitive entry (hidden)".into()
             } else {
@@ -582,9 +604,17 @@ impl AgentApi {
             ));
         }
         let limit = limit.clamp(1, MAX_QUERY_LIMIT);
+        // Filtering clipboard out after a shallow search
+        // starved non-clipboard results below a wall of
+        // clipboard hits; search deeper when filtering.
+        let depth = if self.permissions.can_read_clipboard {
+            limit
+        } else {
+            1_000
+        };
         Ok(self
             .engine
-            .search(text, None, limit * 2, now)
+            .search(text, None, depth, now)
             .iter()
             .filter(|r| {
                 self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
@@ -826,7 +856,7 @@ impl AgentApi {
                 Source::from_id(value)
                     .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
             ),
-            other => return Err(format!("invalid input: unknown forget scope {other:?}")),
+            _ => return Err("invalid input: unknown forget scope".into()),
         };
         let plan = plan_forget(&scope);
         Ok(ForgetPlanView {
@@ -1064,7 +1094,7 @@ impl AgentApi {
                 execution.wired = true;
                 execution.copy_text = Some(text.clone());
                 execution.message = format!(
-                    "Copied {} result to the clipboard.",
+                    "Ready to copy {} result; host puts it on the clipboard.",
                     item.category.singular().to_lowercase()
                 );
             }
@@ -1072,7 +1102,8 @@ impl AgentApi {
                 "theme-light" | "theme-dark" | "theme-glass" => {
                     let theme = action.trim_start_matches("theme-").to_string();
                     execution.wired = true;
-                    execution.message = format!("Switched overlay theme to {theme}.");
+                    execution.message =
+                        format!("Ready to switch overlay theme to {theme}; host applies it.");
                     execution.theme = Some(theme);
                 }
                 "clear-recents" => {
@@ -1150,9 +1181,12 @@ impl AgentApi {
                 execution.message = "Informational result; nothing to execute.".into();
             }
         }
-        // Frecency: record intent even for catalog items, but
-        // not for clear-recents (it just erased history).
-        if id != "actions:clear-recents" {
+        // Frecency: record intent for real executions and
+        // ready host plans, but not for clear-recents (it
+        // just erased history) and not when nothing happened
+        // (Info rows, unknown/invalid actions).
+        let acted = execution.wired || execution.host_plan.is_some();
+        if acted && id != "actions:clear-recents" {
             self.engine.history.record(id, now);
         }
         let undo_note = if execution.undoable {
@@ -1166,7 +1200,7 @@ impl AgentApi {
             now,
             "execute",
             format!("{id}: wired={} ({})", execution.wired, item.status.label()),
-            true,
+            acted,
             undo_note,
         );
         Ok(execution)
@@ -1590,5 +1624,145 @@ mod tests {
             Some(HostPlan::CreateFolder { .. })
         ));
         assert!(host_plan(&ItemAction::RunAction("theme-dark".into()), &[], home).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    use crate::model::{Preview, Provider};
+    #[test]
+    fn proof82_host_plan_home_program_and_entry_validation() {
+        // Home-anchored plans need a real absolute home; an
+        // unset/relative HOME must not aim trash/new-folder/
+        // screenshot at filesystem-root or cwd paths.
+        for home in ["", "relative/home", "/home/u\u{7}"] {
+            assert!(
+                host_plan(&ItemAction::RunAction("empty-trash".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+            assert!(
+                host_plan(&ItemAction::RunAction("new-folder".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+            assert!(
+                host_plan(&ItemAction::RunAction("screenshot".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+        }
+        assert!(host_plan(&ItemAction::RunAction("empty-trash".into()), &[], "/home/u").is_some());
+        // Program meta that is really a path/flag/dot-segment
+        // never reaches argv[0].
+        for prog in ["..", ".", "-rf", "--help"] {
+            let meta = vec![("Program".to_string(), prog.to_string())];
+            assert!(
+                host_plan(&ItemAction::LaunchApp("x".into()), &meta, "/home/u").is_none(),
+                "{prog}"
+            );
+        }
+        // Windows-spelled traversal in a desktop entry path.
+        let meta = vec![(
+            "Entry".to_string(),
+            "C:\\apps\\..\\..\\evil.desktop".to_string(),
+        )];
+        assert!(host_plan(&ItemAction::LaunchApp("x".into()), &meta, "/home/u").is_none());
+    }
+
+    struct Fixed(Vec<crate::model::SearchItem>);
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        fn label(&self) -> &'static str {
+            "Fixed"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<crate::model::SearchItem> {
+            self.0.clone()
+        }
+    }
+    fn item(id: &str, title: &str, cat: Category, sensitive: bool) -> crate::model::SearchItem {
+        crate::model::SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "sub".into(),
+            category: cat,
+            keywords: Vec::new(),
+            provider: "Fixed".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: Some(2_000),
+        }
+    }
+    #[test]
+    fn proof82_sensitive_id_masked_and_clipboard_filter_complete() {
+        // Masking title/subtitle while echoing a path-bearing
+        // id leaks exactly what was masked.
+        let secret = item(
+            "files:/home/u/credentials.json",
+            "credentials.json",
+            Category::File,
+            true,
+        );
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![secret]))]),
+            AgentPermissions::default(),
+        );
+        let views = api.query("credentials", 10, 1_700_000_000).unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].id.contains("credentials"), "{}", views[0].id);
+        // Clipboard filtering must not starve non-clipboard
+        // results ranked below a wall of clipboard hits.
+        let mut items: Vec<_> = (0..250)
+            .map(|i| {
+                item(
+                    &format!("clipboard:{i}"),
+                    "report clip",
+                    Category::Clipboard,
+                    false,
+                )
+            })
+            .collect();
+        let mut file = item("files:report", "report file", Category::File, false);
+        file.rank_hint = Some(0);
+        items.push(file);
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(items))]),
+            AgentPermissions::default(),
+        );
+        let views = api.query("report", 10, 1_700_000_000).unwrap();
+        assert!(
+            views.iter().any(|v| v.id == "files:report"),
+            "{:?}",
+            views.iter().map(|v| &v.id).collect::<Vec<_>>()
+        );
+        // Executing an Info row records no frecency and does
+        // not audit as a success.
+        let info = item("files:info", "info", Category::File, false);
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![info]))]),
+            AgentPermissions {
+                can_execute: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let exec = api.execute("files:info", false, 1_700_000_000).unwrap();
+        assert!(!exec.wired);
+        assert!(api.engine.history.entries.is_empty());
+        assert!(!api.audit().last().unwrap().ok);
     }
 }

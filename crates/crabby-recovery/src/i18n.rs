@@ -12,12 +12,57 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s
-            .to_ascii_lowercase()
-            .split(['-', '_'])
-            .next()
-            .unwrap_or("")
-        {
+        // Well-formed shape only: lang[-_]region[.codeset]
+        // [@modifier], every part non-empty and in its
+        // charset. Splitting on the first separator accepted
+        // any trailing junk ("de-", "de@", "fr-<snowman>").
+        if s.is_empty() || s.len() > 64 || !s.is_ascii() {
+            return None;
+        }
+        let (rest, modifier) = match s.split_once('@') {
+            Some((r, m)) => (r, Some(m)),
+            None => (s, None),
+        };
+        if modifier.is_some_and(|m| {
+            m.is_empty()
+                || !m
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return None;
+        }
+        let (base, codeset) = match rest.split_once('.') {
+            Some((r, c)) => (r, Some(c)),
+            None => (rest, None),
+        };
+        if codeset.is_some_and(|c| {
+            c.is_empty()
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return None;
+        }
+        let (lang, region) = match base.split_once(['-', '_']) {
+            Some((l, r)) => (l, Some(r)),
+            None => (base, None),
+        };
+        // Region, plus an optional glibc variant ("en_US_POSIX").
+        let region_ok = |r: &str| {
+            let (region, variant) = match r.split_once(['-', '_']) {
+                Some((region, variant)) => (region, Some(variant)),
+                None => (r, None),
+            };
+            ((region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit())))
+                && variant.is_none_or(|v| {
+                    (2..=8).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphabetic())
+                })
+        };
+        if region.is_some_and(|r| !region_ok(r)) {
+            return None;
+        }
+        match lang.to_ascii_lowercase().as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -244,5 +289,48 @@ mod tests {
             Locale::from_vars(None, Some("C"), Some("fr_FR.UTF-8"), None),
             Locale::En
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_locale_encoding_and_modifier_suffixes() {
+        assert_eq!(Locale::parse("fr@euro"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de.UTF-8"), Some(Locale::De));
+        assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
+        assert_eq!(Locale::parse("C.UTF-8"), None);
+        assert_eq!(Locale::parse("fr\tevil"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_locale_shape_not_trailing_junk() {
+        // Splitting on the first separator accepted any junk
+        // after it: "de-", "de@", "fr-<snowman>" all named a
+        // language. Only a well-formed locale shape does.
+        for bad in [
+            "de-",
+            "de_",
+            "de@",
+            "de.",
+            "de..UTF-8",
+            "fr-\u{2603}",
+            "es_ES@",
+            "de_DE.UTF-8@euro@x",
+            "de_DE.UTF-8@",
+            "fr_FR.UTF-8 ",
+            " fr_FR.UTF-8",
+        ] {
+            assert_eq!(Locale::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
+        assert_eq!(Locale::parse("de-DE"), Some(Locale::De));
     }
 }

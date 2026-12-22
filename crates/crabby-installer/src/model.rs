@@ -394,7 +394,26 @@ pub fn derive_username(full_name: &str) -> String {
         out.remove(0);
     }
     out.truncate(32);
+    // Never auto-fill a reserved system account: empty means
+    // the user must choose, validation blocks meanwhile.
+    if is_reserved_username(&out) {
+        return String::new();
+    }
     out
+}
+
+/// Invisible/format characters that can forge displayed or
+/// sealed text (bidi controls, zero-width, line/paragraph
+/// separators, BOM, soft hyphen, braille blank, filler).
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{17b4}' | '\u{17b5}')
 }
 
 /// Reserved system account names, shared verbatim by the
@@ -505,8 +524,47 @@ pub fn password_strength(pw: &str) -> u8 {
     const COMMON: [&str; 8] = [
         "password", "123456", "qwerty", "letmein", "crabby", "changeme", "iloveyou", "welcome",
     ];
-    if COMMON.iter().any(|c| lower.contains(c)) {
+    // Leet/separator laundering ("P@ssw0rd!", "pass-word-1")
+    // is still the common password.
+    let leet: String = lower
+        .chars()
+        .map(|c| match c {
+            '@' | '4' => 'a',
+            '0' => 'o',
+            '1' | '!' => 'i',
+            '3' => 'e',
+            '5' | '$' => 's',
+            '7' => 't',
+            c => c,
+        })
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if COMMON.iter().any(|c| lower.contains(c) || leet.contains(c)) {
         return 1;
+    }
+    // Alphabet/digit/keyboard sequences earn no length credit.
+    let seq_chars: Vec<char> = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if seq_chars.len() >= 8 {
+        const ROWS: [&str; 4] = [
+            "abcdefghijklmnopqrstuvwxyz",
+            "0123456789",
+            "qwertyuiop",
+            "asdfghjkl",
+        ];
+        let sequential = ROWS.iter().any(|row| {
+            let pos: Vec<Option<usize>> = seq_chars.iter().map(|c| row.find(*c)).collect();
+            pos.iter().all(|p| p.is_some())
+                && pos.windows(2).all(|w| {
+                    let (a, b) = (w[0].unwrap(), w[1].unwrap());
+                    b == a + 1 || a == b + 1
+                })
+        });
+        if sequential {
+            return 1;
+        }
     }
     let chars: Vec<char> = pw.chars().collect();
     let repeated = (1..=4).any(|unit| {
@@ -524,17 +582,20 @@ pub fn password_strength(pw: &str) -> u8 {
     .iter()
     .filter(|b| **b)
     .count();
+    // Length is characters, not bytes: multibyte padding is
+    // not entropy.
+    let nchars = pw.chars().count();
     let mut score = 0u8;
-    if pw.len() >= 8 {
+    if nchars >= 8 {
         score += 1;
     }
-    if pw.len() >= 12 {
+    if nchars >= 12 {
         score += 1;
     }
     if classes >= 3 {
         score += 1;
     }
-    if classes == 4 && pw.len() >= 10 {
+    if classes == 4 && nchars >= 10 {
         score += 1;
     }
     score.min(4)
@@ -543,8 +604,19 @@ pub fn password_strength(pw: &str) -> u8 {
 impl UserAccount {
     pub fn errors(&self) -> Vec<String> {
         let mut e = Vec::new();
-        if self.full_name.trim().is_empty() {
+        let name = self.full_name.trim();
+        if name.is_empty() {
             e.push("enter your name".into());
+        } else if name.chars().count() > 64
+            || name.starts_with('-')
+            || name
+                .chars()
+                .any(|c| c.is_control() || is_format_char(c) || matches!(c, ':' | ',' | '&'))
+        {
+            // The name lands in the passwd GECOS field: ':'/','
+            // forge account fields, '&' expands to the username,
+            // control/format chars forge the displayed identity.
+            e.push("name must be plain text without : , & or control characters".into());
         }
         if !valid_username(&self.username) {
             e.push(
@@ -558,8 +630,15 @@ impl UserAccount {
                     .into(),
             );
         }
-        if self.password.len() < 8 {
+        if self.password.chars().count() < 8 {
             e.push("password must be at least 8 characters".into());
+        }
+        if self
+            .password
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+        {
+            e.push("password must not contain control or invisible characters".into());
         }
         if self.password != self.password_confirm {
             e.push("passwords do not match".into());
@@ -1632,7 +1711,9 @@ pub fn json_str(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{7f}' || is_format_char(c) => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1830,6 +1911,63 @@ mod tests {
         u.password = "weakweak".into();
         u.password_confirm = "weakweak".into();
         assert!(u.errors().iter().any(|e| e.contains("autologin")));
+    }
+
+    #[test]
+    fn proof78_user_fields_cannot_forge_account_or_password() {
+        // GECOS/passwd injection and display forgery via full_name.
+        for bad in [
+            "Evil:root:0:0",
+            "Evil,room,1",
+            "Evil\nroot:x:0:0",
+            "Evil\u{202e}nimda",
+            "-oProxyCommand",
+            "  ",
+        ] {
+            let mut u = UserAccount::default();
+            u.full_name = bad.into();
+            u.username = "demo".into();
+            u.hostname = "crabby-pc".into();
+            u.password = "correct-horse-9".into();
+            u.password_confirm = u.password.clone();
+            assert!(!u.errors().is_empty(), "full_name {bad:?} accepted");
+        }
+        // Password: control chars break shadow/chpasswd shapes;
+        // 4 multibyte chars are 8 bytes but not 8 characters.
+        for bad in [
+            "correct\nhorse-9",
+            "correct\rhorse-9",
+            "correct\0horse-9",
+            "éééé",
+        ] {
+            let mut u = UserAccount::default();
+            u.full_name = "Demo User".into();
+            u.username = "demo".into();
+            u.hostname = "crabby-pc".into();
+            u.password = bad.into();
+            u.password_confirm = bad.into();
+            assert!(!u.errors().is_empty(), "password {bad:?} accepted");
+        }
+        // Sequences / keyboard walks / leet-common earn no
+        // autologin-ready strength; multibyte length is chars.
+        for weak in [
+            "abcdefghijkl",
+            "123456789012",
+            "qwertyuiop[]",
+            "P@ssw0rd!234",
+            "éééééé",
+        ] {
+            assert!(password_strength(weak) < 2, "{weak} scored strong");
+        }
+        // Derived username must never be a reserved account.
+        assert_eq!(derive_username("Root Admin"), "");
+        assert_eq!(derive_username("Crabby User"), "");
+        assert_eq!(derive_username("Sudo User"), "");
+        // Canonical JSON: format/bidi/DEL/line-separator escaped.
+        assert_eq!(
+            json_str("a\u{202e}b\u{7f}c\u{2028}d\u{feff}"),
+            "\"a\\u202eb\\u007fc\\u2028d\\ufeff\""
+        );
     }
 
     #[test]

@@ -14,8 +14,20 @@
 //!   separate sites. Unlisted multi-label registries fall back
 //!   to the last-two-labels rule (see that module's limits).
 //! * `Vary` responses other than `Accept-Encoding` are not stored
-//!   (we always send the same Accept-Encoding), `Vary: *` never.
-//! * Responses to authorized requests are not stored.
+//!   (we always send the same Accept-Encoding), `Vary: *` never;
+//!   there is no multi-variant secondary key yet.
+//! * Responses to authorized requests are not stored, and an
+//!   authorized request does not reuse a stored response (the
+//!   RFC 9111 `public`/`s-maxage`/`must-revalidate` reuse
+//!   exceptions are not modeled, so this is conservative).
+//! * `stale-while-revalidate` / `stale-if-error`, request
+//!   `Cache-Control`, and fetch() cache modes are not modeled:
+//!   a stale entry always revalidates synchronously or refetches.
+//! * SameSite is host/site based, not schemeful: an http
+//!   top-level and https subresource on one registrable domain
+//!   still count as same-site, and the Lax POST grace window
+//!   (cross-site top-level POST within minutes of setting) is
+//!   not modeled.
 //! * Cache/cookie persistence is opt-in via a directory the shell
 //!   supplies ([`NetState::open`]); the default process state is
 //!   in-memory only, so nothing is written to disk silently.
@@ -30,8 +42,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::transport_security::HstsStore;
 use crate::public_suffix::{is_public_suffix, site_of_host};
+use crate::transport_security::HstsStore;
 use crate::url::{parse_absolute, ParsedUrl};
 
 pub fn now_unix() -> i64 {
@@ -106,7 +118,13 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
         let day = num(it.next()?)?;
         let month = month_of(it.next()?)?;
         let yy = num(it.next()?)?;
-        let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+        let year = if yy > 99 {
+            yy
+        } else if yy >= 70 {
+            1900 + yy
+        } else {
+            2000 + yy
+        };
         let time: Vec<i64> = it.filter_map(|t| num(t)).collect();
         (day, month, year, time)
     } else {
@@ -114,23 +132,51 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
         let mut month = None;
         let mut year = None;
         let mut time: Vec<i64> = Vec::new();
+        let mut prev_was_month = false;
         for tok in &tokens {
             if let Some(m) = month_of(tok) {
                 month = Some(m);
-            } else if let Some(n) = num(tok) {
+                prev_was_month = true;
+                continue;
+            }
+            if let Some(n) = num(tok) {
                 if tok.len() == 4 {
                     year = Some(n);
+                } else if prev_was_month && day.is_some() && year.is_none() && tok.len() == 2 {
+                    // IMF-fixdate with a two-digit year
+                    // (`06 Nov 94 08:49:37`): RFC 6265's date
+                    // parser accepts it with the 70/69 window.
+                    // Position (right after the month, before
+                    // any time field) is what disambiguates it
+                    // from the hour.
+                    year = Some(if n >= 70 { 1900 + n } else { 2000 + n });
                 } else if day.is_none() {
                     day = Some(n);
                 } else if time.len() < 3 {
                     time.push(n);
+                } else if year.is_none() && tok.len() == 2 {
+                    // asctime with a two-digit year last
+                    // (`Sun Nov  6 08:49:37 94`).
+                    year = Some(if n >= 70 { 1900 + n } else { 2000 + n });
                 }
             }
             // Weekday names and GMT are ignored.
+            prev_was_month = false;
         }
         (day?, month?, year?, time)
     };
-    if !(1..=31).contains(&day) {
+    // Reject impossible calendar dates instead of rolling them
+    // over (31 Feb is not 3 Mar): an invalid `Expires` must be
+    // ignored by the caller, not silently become a later date.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) {
         return None;
     }
     if year < 1970 {
@@ -391,10 +437,33 @@ impl CookieJar {
         if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
             value = value[1..value.len() - 1].to_string();
         }
+        // Cookie names are HTTP tokens (RFC 6265bis): separators
+        // such as `()<>@,;:\"/[]?={}` can never be a name, and
+        // accepting one would emit an ambiguous `Cookie:` header.
         if name.is_empty()
-            || name
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == ';' || c == '=')
+            || name.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(
+                        c,
+                        '(' | ')'
+                            | '<'
+                            | '>'
+                            | '@'
+                            | ','
+                            | ';'
+                            | ':'
+                            | '\\'
+                            | '"'
+                            | '/'
+                            | '['
+                            | ']'
+                            | '?'
+                            | '='
+                            | '{'
+                            | '}'
+                    )
+            })
             || value.chars().any(|c| c.is_control() || c == ';')
             || name.len() + value.len() > MAX_COOKIE_BYTES
         {
@@ -416,13 +485,36 @@ impl CookieJar {
                 None => (part.to_ascii_lowercase(), String::new()),
             };
             match key.as_str() {
-                "domain" => domain_attr = Some(val.trim_start_matches('.').to_ascii_lowercase()),
+                // Leading dot is legacy noise; a trailing dot is
+                // the same host (`Domain=example.com.`).
+                "domain" => {
+                    domain_attr = Some(
+                        val.trim_start_matches('.')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase(),
+                    )
+                }
                 "path" => {
-                    if val.starts_with('/') {
+                    // A path with whitespace/control bytes can
+                    // never match a request path (which is
+                    // percent-encoded); ignore the attribute and
+                    // fall back to the default-path.
+                    if val.starts_with('/')
+                        && !val.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
                         path_attr = Some(val);
                     }
                 }
-                "max-age" => max_age = val.parse::<i64>().ok(),
+                // RFC 6265 Max-Age grammar: optional `-`, then
+                // digits only. `+60`, `60s`, `6.0` are invalid
+                // attributes to ignore (Expires may still apply),
+                // not numbers to be lenient about.
+                "max-age" => {
+                    let digits = val.strip_prefix('-').unwrap_or(&val);
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        max_age = val.parse::<i64>().ok();
+                    }
+                }
                 "expires" => expires = parse_http_date(&val),
                 "secure" => secure = true,
                 "httponly" => http_only = true,
@@ -521,13 +613,37 @@ impl CookieJar {
                 return false;
             }
         }
+        // Strict secure cookies: an insecure origin may not set
+        // or delete *any* cookie whose name matches an existing
+        // Secure cookie for an overlapping domain, even under a
+        // different path -- otherwise http can shadow/toss a
+        // same-name cookie ahead of the Secure one in send order.
+        if !is_trustworthy(&parsed)
+            && self.cookies.iter().any(|c| {
+                c.secure
+                    && c.name == name
+                    && (domain_matches(&domain, &c.domain) || domain_matches(&c.domain, &domain))
+            })
+        {
+            return false;
+        }
+        // RFC 6265 replacement keeps the original creation time,
+        // so send ordering (longer path, then earlier creation)
+        // does not churn when a session cookie is refreshed.
+        let preserved_seq = existing.map(|i| self.cookies[i].seq);
         if let Some(i) = existing {
             self.cookies.remove(i);
         }
         if expires_at.map(|e| e <= now).unwrap_or(false) {
             return true; // deletion
         }
-        self.next_seq += 1;
+        let seq = match preserved_seq {
+            Some(seq) => seq,
+            None => {
+                self.next_seq += 1;
+                self.next_seq
+            }
+        };
         self.cookies.push(Cookie {
             name,
             value,
@@ -539,7 +655,7 @@ impl CookieJar {
             same_site,
             partition_key,
             expires_at,
-            seq: self.next_seq,
+            seq,
         });
         self.enforce_caps(now);
         true
@@ -721,7 +837,22 @@ impl CookieJar {
             let Ok(exp) = f[8].parse::<i64>() else {
                 continue;
             };
-            if exp <= now || name.is_empty() || domain.is_empty() {
+            // A crafted/imported profile file gets the same
+            // invariants as the wire: no public-suffix domain
+            // cookies, no SameSite=None without Secure, bounded
+            // name+value, absolute path, no control bytes that
+            // could split a later `Cookie:` header.
+            let secure = f[5] == "1";
+            if exp <= now
+                || name.is_empty()
+                || domain.is_empty()
+                || name.len() + value.len() > MAX_COOKIE_BYTES
+                || !path.starts_with('/')
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || value.chars().any(|c| c.is_control() || c == ';')
+                || (f[3] != "1" && is_public_suffix(&domain))
+                || (f[7] == "none" && !secure)
+            {
                 continue;
             }
             jar.next_seq += 1;
@@ -840,6 +971,52 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+/// Every value of a repeated header. `Cache-Control` and `Vary`
+/// are list headers: a response may split them across several
+/// field lines (`Cache-Control: max-age=60` then
+/// `Cache-Control: no-store`), and reading only the first line
+/// would cache exactly what the second line forbade.
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// Split a list header on commas that are not inside a quoted
+/// string (`private="Set-Cookie, X-Custom"` is one directive).
+fn split_list(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for c in value.chars() {
+        match c {
+            '\\' if in_quotes && !escaped => {
+                escaped = true;
+                cur.push(c);
+            }
+            '"' if !escaped => {
+                in_quotes = !in_quotes;
+                cur.push(c);
+            }
+            ',' if !in_quotes => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+        if c != '\\' {
+            escaped = false;
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
 #[derive(Clone, Copy, Default)]
 struct CacheControl {
     no_store: bool,
@@ -849,58 +1026,145 @@ struct CacheControl {
     max_age: Option<i64>,
 }
 
-fn parse_cache_control(value: Option<&str>) -> CacheControl {
+/// Parse every `Cache-Control` field line as one list.
+/// Directive names are case-insensitive, whitespace around `=`
+/// is allowed, values may be quoted, and the field-name forms
+/// `no-cache="X"` / `private="X"` count as their directives
+/// (conservatively for `no-cache`: revalidate rather than serve
+/// a response whose named fields we do not model). Duplicate
+/// `max-age` takes the smallest, never the most permissive.
+fn parse_cache_control(headers: &[(String, String)]) -> CacheControl {
     let mut cc = CacheControl::default();
-    let Some(value) = value else { return cc };
-    for part in value.split(',') {
-        let part = part.trim().to_ascii_lowercase();
-        match part.as_str() {
-            "no-store" => cc.no_store = true,
-            "no-cache" => cc.no_cache = true,
-            "private" => cc.private = true,
-            "must-revalidate" | "proxy-revalidate" => cc.must_revalidate = true,
-            _ => {
-                if let Some(v) = part.strip_prefix("max-age=") {
-                    cc.max_age = v.trim_matches('"').parse::<i64>().ok().map(|n| n.max(0));
-                } else if let Some(v) = part.strip_prefix("s-maxage=") {
-                    // Shared-cache directive; a private browser
-                    // cache ignores it (RFC 9111 5.2.2).
-                    let _ = v;
+    for value in header_values(headers, "cache-control") {
+        for part in split_list(value) {
+            let part = part.to_ascii_lowercase();
+            let (name, arg) = match part.split_once('=') {
+                Some((n, v)) => (
+                    n.trim().to_string(),
+                    Some(v.trim().trim_matches('"').trim().to_string()),
+                ),
+                None => (part.trim().to_string(), None),
+            };
+            match name.as_str() {
+                "no-store" => cc.no_store = true,
+                "no-cache" => cc.no_cache = true,
+                "private" => cc.private = true,
+                "must-revalidate" | "proxy-revalidate" => cc.must_revalidate = true,
+                "max-age" => {
+                    // Cap at a year (the immutable-asset
+                    // convention): an overflowing or absurd
+                    // max-age must not pin a response forever.
+                    if let Some(n) = arg
+                        .as_deref()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .map(|n| n.clamp(0, 366 * 86400))
+                    {
+                        cc.max_age = Some(cc.max_age.map_or(n, |old| old.min(n)));
+                    }
                 }
+                // Shared-cache directive; a private browser
+                // cache ignores it (RFC 9111 5.2.2), as it does
+                // `public`, `immutable`, `no-transform`, and the
+                // stale-* extensions (not modeled; see GAPS.md).
+                _ => {}
             }
         }
     }
     cc
 }
 
+/// Heuristic freshness is capped at a day: 10% of a years-old
+/// `Last-Modified` must not make a response fresh for months
+/// without ever revalidating (browser-like cap, labeled).
+pub const MAX_HEURISTIC_FRESHNESS_SECS: i64 = 24 * 3600;
+
 /// Freshness lifetime per RFC 9111 5.2/5.3, simplified: explicit
 /// max-age, else Expires-Date, else 10% heuristic from
 /// Last-Modified. `no-cache` means store-but-revalidate (0).
+/// The returned lifetime is *remaining* freshness from
+/// `stored_at`: the corrected age (the larger of the `Age`
+/// header and the apparent age `stored_at - Date`) is already
+/// subtracted, so a response generated an hour ago with
+/// `max-age=3600` is stale on arrival, not fresh for an hour.
+/// An unparseable `Expires` is already expired (RFC 9111
+/// 5.3), never a reason to fall through to heuristic freshness.
 fn freshness_lifetime(headers: &[(String, String)], stored_at: i64) -> (i64, bool) {
-    let cc = parse_cache_control(header_value(headers, "cache-control"));
+    let cc = parse_cache_control(headers);
     if cc.no_cache {
         return (0, true);
     }
+    let date = header_value(headers, "date").and_then(parse_http_date);
+    let apparent_age = date.map_or(0, |d| (stored_at - d).max(0));
+    let age_header = header_value(headers, "age")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let corrected_age = apparent_age.max(age_header);
     if let Some(max_age) = cc.max_age {
-        let age = header_value(headers, "age")
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .unwrap_or(0)
-            .max(0);
-        return ((max_age - age).max(0), cc.must_revalidate);
+        return ((max_age - corrected_age).max(0), cc.must_revalidate);
     }
-    if let Some(expires) = header_value(headers, "expires").and_then(parse_http_date) {
-        let date = header_value(headers, "date")
-            .and_then(parse_http_date)
-            .unwrap_or(stored_at);
-        return ((expires - date).max(0), cc.must_revalidate);
+    if let Some(expires_raw) = header_value(headers, "expires") {
+        return match parse_http_date(expires_raw) {
+            Some(expires) => {
+                let lifetime = expires - date.unwrap_or(stored_at);
+                ((lifetime - corrected_age).max(0), cc.must_revalidate)
+            }
+            None => (0, cc.must_revalidate),
+        };
     }
     if let Some(lm) = header_value(headers, "last-modified").and_then(parse_http_date) {
-        let date = header_value(headers, "date")
-            .and_then(parse_http_date)
-            .unwrap_or(stored_at);
-        return (((date - lm).max(0)) / 10, cc.must_revalidate);
+        let heuristic =
+            ((date.unwrap_or(stored_at) - lm).max(0) / 10).min(MAX_HEURISTIC_FRESHNESS_SECS);
+        return ((heuristic - corrected_age).max(0), cc.must_revalidate);
     }
     (0, cc.must_revalidate)
+}
+
+/// Cache key for a URL: the parsed/normalized form (host
+/// lowercased, default port and trailing dot dropped, userinfo
+/// stripped) with the fragment removed -- fragments are never
+/// sent to a server, so `page#a` and `page#b` are one response.
+pub fn cache_key(url: &str) -> String {
+    match parse_absolute(url) {
+        Some(mut parsed) => {
+            parsed.fragment = None;
+            parsed.display()
+        }
+        None => url.split('#').next().unwrap_or(url).to_string(),
+    }
+}
+
+/// Statuses a cache may store by default (RFC 9111 section 3),
+/// minus 206 (no partial-content assembly here). Permanent
+/// redirects and explicitly-fresh error pages are the common
+/// real-world cases; anything else needs to not be stored
+/// rather than be replayed as if it were a 200.
+pub fn cacheable_status(status: u16) -> bool {
+    matches!(
+        status,
+        200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
+    )
+}
+
+/// Response headers that must never be stored/replayed from
+/// cache: credentials, hop-by-hop fields, and the encoding of
+/// a body we store decoded.
+fn is_unstorable_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "set-cookie"
+            | "set-cookie2"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "content-encoding"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -977,10 +1241,15 @@ impl HttpCache {
                 if bytes.len() > MAX_CACHE_ENTRY_BYTES + 65536 {
                     continue;
                 }
-                if let Some(entry) = decode_entry(&bytes) {
+                if let Some(mut entry) = decode_entry(&bytes) {
                     // The file name must be the hash of its URL:
                     // a renamed/planted file cannot shadow another.
                     if disk_path(&canon, &entry.url) == path {
+                        // Entries written before key normalization
+                        // may carry a fragment/default port; the
+                        // map key and entry URL are the normalized
+                        // form from here on.
+                        entry.url = cache_key(&entry.url);
                         self.entries.insert(entry.url.clone(), entry);
                         loaded += 1;
                     }
@@ -993,7 +1262,8 @@ impl HttpCache {
     }
 
     pub fn lookup(&mut self, url: &str, now: i64) -> CacheLookup {
-        let Some(entry) = self.entries.get_mut(url) else {
+        let key = cache_key(url);
+        let Some(entry) = self.entries.get_mut(&key) else {
             return CacheLookup::Miss;
         };
         entry.last_access = now;
@@ -1005,27 +1275,31 @@ impl HttpCache {
         } else {
             // Stale with no validators: keep it only as a 304
             // target is impossible, so drop it.
-            self.remove(url);
+            self.remove(&key);
             CacheLookup::Miss
         }
     }
 
     /// Drop any entry for `url` (unsafe-method invalidation).
     pub fn invalidate(&mut self, url: &str) {
-        self.remove(url);
+        self.remove(&cache_key(url));
     }
 
-    fn remove(&mut self, url: &str) {
-        self.entries.remove(url);
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
         if let Some(dir) = &self.disk_dir {
-            let _ = std::fs::remove_file(disk_path(dir, url));
+            let _ = std::fs::remove_file(disk_path(dir, key));
         }
     }
 
     /// Decide storability and store a GET response. Returns true
-    /// when stored. `request_had_authorization` and request
-    /// `Cache-Control: no-store` are honored by the caller passing
-    /// them in; response directives are parsed here.
+    /// when stored. `request_had_authorization` is honored by
+    /// the caller passing it in; response directives are parsed
+    /// here. Only [`cacheable_status`] statuses are stored, and
+    /// only with explicit/heuristic freshness or a validator to
+    /// revalidate with -- except permanent redirects (301/308),
+    /// which browsers retain heuristically even without explicit
+    /// freshness (a `Location` is the reusable payload).
     pub fn store(
         &mut self,
         url: &str,
@@ -1035,19 +1309,27 @@ impl HttpCache {
         now: i64,
         request_had_authorization: bool,
     ) -> bool {
-        if status != 200 || body.len() > MAX_CACHE_ENTRY_BYTES || request_had_authorization {
+        let key = cache_key(url);
+        if !cacheable_status(status)
+            || body.len() > MAX_CACHE_ENTRY_BYTES
+            || request_had_authorization
+        {
             return false;
         }
-        let cc = parse_cache_control(header_value(headers, "cache-control"));
+        let cc = parse_cache_control(headers);
         if cc.no_store {
-            self.remove(url);
+            self.remove(&key);
             return false;
         }
         // private is fine for a single-user browser cache.
         let _ = cc.private;
-        if let Some(vary) = header_value(headers, "vary") {
-            let fields: Vec<String> = vary
-                .split(',')
+        // Every Vary field line counts; anything beyond
+        // Accept-Encoding (which we always send identically)
+        // makes the stored response unsafe to reuse blindly,
+        // including `Vary: *`.
+        for vary in header_values(headers, "vary") {
+            let fields: Vec<String> = split_list(vary)
+                .iter()
                 .map(|f| f.trim().to_ascii_lowercase())
                 .collect();
             if fields.iter().any(|f| f != "accept-encoding") {
@@ -1057,25 +1339,28 @@ impl HttpCache {
         let (lifetime, must_revalidate) = freshness_lifetime(headers, now);
         let etag = header_value(headers, "etag").map(|v| v.to_string());
         let last_modified = header_value(headers, "last-modified").map(|v| v.to_string());
-        if lifetime == 0 && etag.is_none() && last_modified.is_none() {
+        let permanent_redirect =
+            matches!(status, 301 | 308) && header_value(headers, "location").is_some();
+        if lifetime == 0 && etag.is_none() && last_modified.is_none() && !permanent_redirect {
             return false; // nothing reusable
         }
+        // A permanent redirect without explicit freshness gets
+        // the heuristic cap as its lifetime rather than forever:
+        // a wrong 301 must eventually be rechecked.
+        let explicit_freshness = cc.max_age.is_some() || header_value(headers, "expires").is_some();
+        let lifetime = if permanent_redirect && lifetime == 0 && !cc.no_cache && !explicit_freshness
+        {
+            MAX_HEURISTIC_FRESHNESS_SECS
+        } else {
+            lifetime
+        };
         let stored_headers: Vec<(String, String)> = headers
             .iter()
-            .filter(|(k, _)| {
-                !k.eq_ignore_ascii_case("set-cookie")
-                    && !k.eq_ignore_ascii_case("set-cookie2")
-                    && !k.eq_ignore_ascii_case("content-length")
-                    && !k.eq_ignore_ascii_case("transfer-encoding")
-                    && !k.eq_ignore_ascii_case("connection")
-                    // Body is stored decoded; never replay the
-                    // encoding header on a cache hit.
-                    && !k.eq_ignore_ascii_case("content-encoding")
-            })
+            .filter(|(k, _)| !is_unstorable_header(k))
             .cloned()
             .collect();
         let entry = CacheEntry {
-            url: url.to_string(),
+            url: key.clone(),
             status,
             headers: stored_headers,
             body: body.to_vec(),
@@ -1089,25 +1374,27 @@ impl HttpCache {
         if let Some(dir) = &self.disk_dir {
             let _ = write_entry_file(dir, &entry);
         }
-        self.entries.insert(url.to_string(), entry);
+        self.entries.insert(key, entry);
         self.evict_to_cap();
         true
     }
 
     /// A 304 arrived for `url`: merge its headers into the stored
     /// entry, refresh freshness, return the reusable entry.
+    /// Hop-by-hop/credential headers in the 304 are never merged.
+    /// If the 304 (or the merged result) says `no-store`, or
+    /// varies on something we do not model, the entry is served
+    /// this once and removed rather than retained.
     pub fn revalidated(
         &mut self,
         url: &str,
         headers_304: &[(String, String)],
         now: i64,
     ) -> Option<CacheEntry> {
-        let entry = self.entries.get_mut(url)?;
+        let key = cache_key(url);
+        let entry = self.entries.get_mut(&key)?;
         for (k, v) in headers_304 {
-            if k.eq_ignore_ascii_case("set-cookie")
-                || k.eq_ignore_ascii_case("content-length")
-                || k.eq_ignore_ascii_case("transfer-encoding")
-            {
+            if is_unstorable_header(k) {
                 continue;
             }
             if let Some(slot) = entry
@@ -1132,6 +1419,16 @@ impl HttpCache {
             entry.last_modified = Some(lm.to_string());
         }
         let out = entry.clone();
+        let cc = parse_cache_control(&out.headers);
+        let vary_unmodelled = header_values(&out.headers, "vary").iter().any(|vary| {
+            split_list(vary)
+                .iter()
+                .any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+        if cc.no_store || vary_unmodelled {
+            self.remove(&key);
+            return Some(out);
+        }
         if let Some(dir) = &self.disk_dir.clone() {
             let _ = write_entry_file(dir, &out);
         }
@@ -1908,10 +2205,19 @@ mod tests {
         ));
         // No freshness and no validators: nothing reusable.
         assert!(!cache.store("https://e.com/f", 200, &headers(&[]), b"x", NOW, false));
-        // Non-200 not stored.
-        assert!(!cache.store(
+        // Explicitly-fresh 404 is cacheable (RFC 9111 section
+        // 3); a 500 is not stored even with max-age.
+        assert!(cache.store(
             "https://e.com/g",
             404,
+            &headers(&[("Cache-Control", "max-age=60")]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(!cache.store(
+            "https://e.com/h500",
+            500,
             &headers(&[("Cache-Control", "max-age=60")]),
             b"x",
             NOW,
@@ -2006,5 +2312,413 @@ mod tests {
         reopened.clear();
         assert!(reopened.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_date_hostile_and_two_digit_years() {
+        // Impossible calendar dates are invalid, not rolled over.
+        assert_eq!(parse_http_date("Sun, 31 Feb 2027 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 31 Apr 2027 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 29 Feb 2027 08:49:37 GMT"), None);
+        assert!(parse_http_date("Tue, 29 Feb 2028 08:49:37 GMT").is_some());
+        assert_eq!(parse_http_date("Sun, 00 Nov 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 24:49:37 GMT"), None);
+        // Two-digit years in every shape, 70/69 window.
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 94 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 94"), Some(784111777));
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-1994 08:49:37 GMT"),
+            Some(784111777)
+        );
+        let y2069 = parse_http_date("Wed, 06 Nov 69 08:49:37 GMT").unwrap();
+        assert!(
+            format_http_date(y2069).contains("2069"),
+            "{}",
+            format_http_date(y2069)
+        );
+        let y1970 = parse_http_date("Thu, 06 Nov 70 08:49:37 GMT").unwrap();
+        assert!(format_http_date(y1970).contains("1970"));
+    }
+
+    #[test]
+    fn cookie_hostile_names_max_age_and_domain_dot() {
+        let mut jar = CookieJar::new();
+        for bad in [
+            "a(b=1; Path=/",
+            "a/b=1; Path=/",
+            "a@b=1; Path=/",
+            "a,b=1; Path=/",
+        ] {
+            assert!(
+                !jar.store_from_header("https://example.com/", bad, &ctx_nav(), NOW),
+                "{bad}"
+            );
+        }
+        // Invalid Max-Age is ignored, Expires still applies;
+        // `+60` must not become a 60-second cookie.
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            "m=1; Max-Age=+60; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(jar
+            .cookie_header("https://example.com/", &ctx_nav(), NOW + 3600)
+            .is_some());
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            "n=1; Max-Age=60s; Max-Age=30; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        // Trailing-dot Domain is the same host.
+        assert!(jar.store_from_header(
+            "https://www.example.com/",
+            "d=1; Domain=.example.com.; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(jar
+            .cookie_header("https://api.example.com/", &ctx_nav(), NOW)
+            .unwrap()
+            .contains("d=1"));
+        // Whitespace path attribute ignored -> default-path.
+        assert!(jar.store_from_header(
+            "https://example.com/app/page",
+            "p=1; Path=/a b",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(jar
+            .cookie_header("https://example.com/app/other", &ctx_nav(), NOW)
+            .unwrap()
+            .contains("p=1"));
+    }
+
+    #[test]
+    fn cookie_replacement_keeps_creation_order_and_secure_shadow_refused() {
+        let mut jar = CookieJar::new();
+        assert!(jar.store_from_header("https://example.com/", "a=1; Path=/", &ctx_nav(), NOW));
+        assert!(jar.store_from_header("https://example.com/", "b=2; Path=/", &ctx_nav(), NOW));
+        // Refreshing `a` must not move it behind `b`.
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            "a=refreshed; Path=/",
+            &ctx_nav(),
+            NOW + 10
+        ));
+        assert_eq!(
+            jar.cookie_header("https://example.com/", &ctx_nav(), NOW + 10)
+                .as_deref(),
+            Some("a=refreshed; b=2")
+        );
+        // Insecure origin cannot shadow a Secure cookie under a
+        // different path, nor delete it that way.
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            "sid=real; Secure; Path=/app",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(!jar.store_from_header(
+            "http://example.com/",
+            "sid=shadow; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(!jar.store_from_header(
+            "http://example.com/",
+            "sid=; Max-Age=0; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        let header = jar
+            .cookie_header("https://example.com/app/x", &ctx_nav(), NOW)
+            .unwrap();
+        assert!(
+            header.contains("sid=real") && !header.contains("shadow"),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn cookie_deserialize_rejects_crafted_invariants() {
+        let text = "# crabby-cookies v2\n\
+            ok\t1\texample.com\t1\t/\t0\t0\tlax\t9999999999\t-\n\
+            suffix\t1\tco.uk\t0\t/\t0\t0\tlax\t9999999999\t-\n\
+            none\t1\texample.com\t1\t/\t0\t0\tnone\t9999999999\t-\n\
+            rel\t1\texample.com\t1\trelative\t0\t0\tlax\t9999999999\t-\n";
+        let jar = CookieJar::deserialize(text, NOW);
+        assert_eq!(jar.len(), 1);
+        assert_eq!(
+            jar.cookie_header("https://example.com/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some("ok=1")
+        );
+    }
+
+    #[test]
+    fn cache_repeated_headers_and_directive_forms() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        // Second Cache-Control line forbids what the first allowed.
+        assert!(!cache.store(
+            "https://e.com/a",
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=600"),
+                ("Cache-Control", "no-store"),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        // Second Vary line counts too.
+        assert!(!cache.store(
+            "https://e.com/b",
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=600"),
+                ("Vary", "Accept-Encoding"),
+                ("Vary", "Accept-Language"),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        // Quoted field-name forms and spaces around `=`.
+        assert!(cache.store(
+            "https://e.com/c",
+            200,
+            &headers(&[
+                (
+                    "Cache-Control",
+                    "private=\"Set-Cookie, X-Custom\", max-age = 600"
+                ),
+                ("ETag", "\"e\""),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/c", NOW + 10),
+            CacheLookup::Fresh(_)
+        ));
+        assert!(cache.store(
+            "https://e.com/d",
+            200,
+            &headers(&[
+                ("Cache-Control", "no-cache=\"X-Custom\", max-age=600"),
+                ("ETag", "\"e\""),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/d", NOW),
+            CacheLookup::Stale(_)
+        ));
+        // Duplicate max-age: smallest wins.
+        assert!(cache.store(
+            "https://e.com/e",
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=600, max-age=10"),
+                ("ETag", "\"e\"")
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/e", NOW + 20),
+            CacheLookup::Stale(_)
+        ));
+    }
+
+    #[test]
+    fn cache_age_date_and_invalid_expires_freshness() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        // Generated an hour ago, max-age an hour: stale on arrival.
+        let old_date = format_http_date(NOW - 3600);
+        assert!(cache.store(
+            "https://e.com/aged",
+            200,
+            &headers(&[
+                ("Date", &old_date),
+                ("Cache-Control", "max-age=3600"),
+                ("ETag", "\"e\""),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/aged", NOW),
+            CacheLookup::Stale(_)
+        ));
+        // Age header larger than max-age: likewise.
+        assert!(cache.store(
+            "https://e.com/agehdr",
+            200,
+            &headers(&[
+                ("Age", "7200"),
+                ("Cache-Control", "max-age=3600"),
+                ("ETag", "\"e\""),
+            ]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/agehdr", NOW),
+            CacheLookup::Stale(_)
+        ));
+        // Invalid Expires is already expired; it must not fall
+        // through to Last-Modified heuristic freshness.
+        let lm = format_http_date(NOW - 100_000);
+        assert!(cache.store(
+            "https://e.com/badexp",
+            200,
+            &headers(&[("Expires", "0"), ("Last-Modified", &lm), ("ETag", "\"e\"")]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/badexp", NOW),
+            CacheLookup::Stale(_)
+        ));
+        // Heuristic freshness capped at a day.
+        let ancient = format_http_date(NOW - 10 * 365 * 86400);
+        let date = format_http_date(NOW);
+        assert!(cache.store(
+            "https://e.com/ancient",
+            200,
+            &headers(&[("Date", &date), ("Last-Modified", &ancient)]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/ancient", NOW + 3600),
+            CacheLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup(
+                "https://e.com/ancient",
+                NOW + MAX_HEURISTIC_FRESHNESS_SECS + 1
+            ),
+            CacheLookup::Stale(_)
+        ));
+    }
+
+    #[test]
+    fn cache_permanent_redirect_and_key_normalization() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        // 301 without explicit freshness is retained heuristically.
+        assert!(cache.store(
+            "https://e.com/old#frag",
+            301,
+            &headers(&[("Location", "/new")]),
+            b"",
+            NOW,
+            false
+        ));
+        // Fragment, default port, host case and trailing dot are
+        // the same cache entry.
+        for url in [
+            "https://e.com/old",
+            "https://e.com/old#other",
+            "https://E.com:443/old",
+            "https://e.com./old",
+        ] {
+            match cache.lookup(url, NOW + 60) {
+                CacheLookup::Fresh(e) => {
+                    assert_eq!(e.status, 301);
+                    assert_eq!(e.header("location"), Some("/new"));
+                }
+                other => panic!("{url}: expected fresh 301, got {other:?}"),
+            }
+        }
+        // Explicitly expired 301 does not get heuristic freshness.
+        let past = format_http_date(NOW - 60);
+        assert!(cache.store(
+            "https://e.com/gone",
+            301,
+            &headers(&[("Location", "/new"), ("Expires", &past), ("ETag", "\"e\"")]),
+            b"",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/gone", NOW),
+            CacheLookup::Stale(_)
+        ));
+        // Temporary redirects and 206 are not stored by default.
+        for status in [302u16, 303, 307, 206] {
+            assert!(!cache.store(
+                &format!("https://e.com/t{status}"),
+                status,
+                &headers(&[("Location", "/new"), ("Cache-Control", "max-age=600")]),
+                b"",
+                NOW,
+                false
+            ));
+        }
+        assert_eq!(
+            cache_key("https://user@E.com:443/a?b=1#frag"),
+            "https://e.com/a?b=1"
+        );
+    }
+
+    #[test]
+    fn cache_304_no_store_and_hop_by_hop_merge() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        assert!(cache.store(
+            "https://e.com/a",
+            200,
+            &headers(&[("Cache-Control", "max-age=10"), ("ETag", "\"e\"")]),
+            b"body",
+            NOW,
+            false
+        ));
+        // 304 carrying hop-by-hop/credential headers: none merge.
+        let entry = cache
+            .revalidated(
+                "https://e.com/a",
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Connection", "close"),
+                    ("Content-Encoding", "gzip"),
+                    ("Set-Cookie", "sid=x; Path=/"),
+                ]),
+                NOW + 20,
+            )
+            .unwrap();
+        assert!(entry.header("connection").is_none());
+        assert!(entry.header("content-encoding").is_none());
+        assert!(entry.header("set-cookie").is_none());
+        assert!(matches!(
+            cache.lookup("https://e.com/a", NOW + 30),
+            CacheLookup::Fresh(_)
+        ));
+        // 304 saying no-store: served once, then gone.
+        let entry = cache
+            .revalidated(
+                "https://e.com/a",
+                &headers(&[("Cache-Control", "no-store")]),
+                NOW + 40,
+            )
+            .unwrap();
+        assert_eq!(entry.body, b"body");
+        assert!(matches!(
+            cache.lookup("https://e.com/a", NOW + 41),
+            CacheLookup::Miss
+        ));
     }
 }

@@ -92,11 +92,27 @@ fn argb(r: f32, g: f32, b: f32) -> u32 {
 }
 
 fn channels01(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // dehazing or illuminant estimation (proof round 6).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xFF) as f32 / 255.0,
         ((px >> 8) & 0xFF) as f32 / 255.0,
         (px & 0xFF) as f32 / 255.0,
     ]
+}
+
+/// Write transformed RGB back under the pixel's alpha,
+/// canonicalising alpha-0 output to transparent black.
+fn with_alpha(px: u32, rgb: [f32; 3]) -> u32 {
+    if px >> 24 == 0 {
+        0
+    } else {
+        (px & 0xFF00_0000) | (argb(rgb[0], rgb[1], rgb[2]) & 0x00FF_FFFF)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -987,7 +1003,7 @@ pub fn dehaze(canvas: &Canvas, spec: DehazeSpec) -> Option<(Canvas, DehazeReport
             (c[1] - airlight[1]) / ti + airlight[1],
             (c[2] - airlight[2]) / ti + airlight[2],
         ];
-        out.pixels[i] = (px & 0xFF00_0000) | (argb(j[0], j[1], j[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, j);
     }
     let dark_after_field = dark_channel(&out, spec.radius)?;
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
@@ -1029,7 +1045,7 @@ pub fn apply_haze(canvas: &Canvas, depth: &[f32], airlight: [f32; 3], beta: f32)
             c[1] * t + airlight[1] * (1.0 - t),
             c[2] * t + airlight[2] * (1.0 - t),
         ];
-        out.pixels[i] = (px & 0xFF00_0000) | (argb(j[0], j[1], j[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, j);
     }
     Some(out)
 }
@@ -1139,8 +1155,7 @@ pub fn correct_illuminant(canvas: &Canvas, illuminant: [f32; 3]) -> Option<Canva
     let mut out = canvas.clone();
     for (i, &px) in canvas.pixels.iter().enumerate() {
         let c = channels01(px);
-        out.pixels[i] = (px & 0xFF00_0000)
-            | (argb(c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, [c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]]);
     }
     Some(out)
 }
@@ -1152,13 +1167,21 @@ pub fn illuminant_angular_error(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
     if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
         return None;
     }
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na <= 1e-9 || nb <= 1e-9 {
+    // Scale-invariant: normalise by the largest component
+    // first, in f64, so huge finite illuminants do not
+    // overflow the dot product to inf/inf = NaN.
+    let scale = |v: [f32; 3]| v.iter().fold(0f64, |m, x| m.max((*x as f64).abs()));
+    let (sa, sb) = (scale(a), scale(b));
+    if sa <= 1e-9 || sb <= 1e-9 {
         return None;
     }
-    Some((dot / (na * nb)).clamp(-1.0, 1.0).acos().to_degrees())
+    let a: [f64; 3] = std::array::from_fn(|i| a[i] as f64 / sa);
+    let b: [f64; 3] = std::array::from_fn(|i| b[i] as f64 / sb);
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let cos = (dot / (na * nb)).clamp(-1.0, 1.0);
+    cos.is_finite().then(|| cos.acos().to_degrees() as f32)
 }
 
 // ---------------------------------------------------------------------
@@ -1205,6 +1228,17 @@ impl Pigment {
             s,
         })
     }
+    /// Re-validate a (possibly hand-built) pigment against
+    /// the constructor's rules: coefficients finite, in
+    /// `0..=1e4`, and not all zero (an all-zero pigment is
+    /// not perfect white).
+    pub fn validate(&self) -> bool {
+        self.k
+            .iter()
+            .chain(self.s.iter())
+            .all(|v| v.is_finite() && (0.0..=1e4).contains(v))
+            && self.k.iter().chain(self.s.iter()).any(|v| *v != 0.0)
+    }
     /// Opaque (masstone) reflectance per band.
     pub fn reflectance(&self) -> [f32; 3] {
         [
@@ -1242,7 +1276,10 @@ pub fn ks_ratio_from_reflectance(r: f32) -> Option<f32> {
     if !r.is_finite() || r <= 0.0 || r > 1.0 {
         return None;
     }
-    Some((1.0 - r) * (1.0 - r) / (2.0 * r))
+    let ratio = (1.0 - r) * (1.0 - r) / (2.0 * r);
+    // Near-black reflectance needs unbounded absorption;
+    // refuse rather than return Some(inf).
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Build a pigment whose masstone matches `rgb` (each in
@@ -1310,13 +1347,9 @@ pub fn mix_pigments(mix: &[(Pigment, f32)]) -> Option<[f32; 3]> {
             return None;
         }
         // Re-validate: Pigment fields are public, so a forged
-        // pigment must not smuggle NaN into the mixture.
-        if pigment
-            .k
-            .iter()
-            .chain(pigment.s.iter())
-            .any(|v| !v.is_finite() || *v < 0.0)
-        {
+        // pigment must not smuggle NaN / all-zero / oversized
+        // coefficients into the mixture.
+        if !pigment.validate() {
             return None;
         }
         total += *weight as f64;
@@ -1356,11 +1389,7 @@ pub fn glaze_reflectance(
         || substrate
             .iter()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-        || pigment
-            .k
-            .iter()
-            .chain(pigment.s.iter())
-            .any(|v| !v.is_finite() || *v < 0.0)
+        || !pigment.validate()
     {
         return None;
     }
@@ -1396,7 +1425,7 @@ pub fn glaze_reflectance(
             (numerator / denominator).clamp(0.0, 1.0)
         };
     }
-    Some(out)
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// Tint (mix with white), shade (black) or tone (grey) ramp:
@@ -1529,11 +1558,7 @@ pub fn solve_mixture(
         || target
             .iter()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-        || palette.iter().any(|p| {
-            p.k.iter()
-                .chain(p.s.iter())
-                .any(|v| !v.is_finite() || *v < 0.0)
-        })
+        || palette.iter().any(|p| !p.validate())
     {
         return None;
     }

@@ -403,6 +403,11 @@ fn normalize_manifest_path(raw: &str) -> Result<String, String> {
     if raw.contains('\0') {
         return Err("path contains NUL".to_string());
     }
+    // Other controls cannot be represented in the text format
+    // (only \\n / \\r, via escaping); a tab is a legal name char.
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("path contains a control character".to_string());
+    }
     // Windows drive / UNC / rooted paths are never relative.
     let bytes = raw.as_bytes();
     if raw.starts_with('/') || raw.starts_with('\\') {
@@ -499,10 +504,23 @@ pub fn parse_manifest(text: &str) -> ManifestParse {
             let path = if escaped {
                 let unescaped = unescape_path(raw_path)?;
                 // A literal backslash inside a single component is
-                // a legal Unix name; keep it, but still reject
-                // traversal components split on `/` only.
-                if unescaped.starts_with('/') {
+                // a legal Unix name; keep it. But on Windows a
+                // backslash is a separator, so the escaped form
+                // gets the same drive/UNC/traversal rejection as
+                // a plain line: "..\\evil" escapes the root there
+                // even though it is one Unix component.
+                let ub = unescaped.as_bytes();
+                if unescaped.starts_with('/')
+                    || unescaped.starts_with('\\')
+                    || (ub.len() >= 2 && ub[1] == b':' && ub[0].is_ascii_alphabetic())
+                {
                     return Err("absolute path not allowed".to_string());
+                }
+                if unescaped
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                {
+                    return Err("path contains a control character".to_string());
                 }
                 let mut parts: Vec<&str> = Vec::new();
                 for part in unescaped.split('/') {
@@ -511,7 +529,12 @@ pub fn parse_manifest(text: &str) -> ManifestParse {
                         ".." => {
                             return Err("path escapes the folder (..)".to_string());
                         }
-                        _ => parts.push(part),
+                        _ => {
+                            if part.split('\\').any(|seg| seg == ".." || seg == ".") {
+                                return Err("path escapes the folder (..)".to_string());
+                            }
+                            parts.push(part)
+                        }
                     }
                 }
                 if parts.is_empty() {
@@ -675,7 +698,20 @@ fn verify_one(
     // Re-validate: no absolute, no `..`, no empty. Backslashes in
     // a component are literal Unix name characters here (the
     // parser already normalized separators), so split on `/`.
-    if entry.path.is_empty() || entry.path.starts_with('/') {
+    let pb = entry.path.as_bytes();
+    if entry.path.is_empty()
+        || entry.path.starts_with('/')
+        || entry.path.starts_with('\\')
+        || (pb.len() >= 2 && pb[1] == b':' && pb[0].is_ascii_alphabetic())
+        || entry
+            .path
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        || entry
+            .path
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg == ".")
+    {
         return VerifyStatus::EscapesRoot;
     }
     let mut full = root.to_path_buf();
@@ -951,6 +987,75 @@ mod tests {
         assert!(parse.errors.is_empty(), "{:?}", parse.errors);
         assert_eq!(parse.entries[0].path, "sub/dir/file.txt");
         assert_eq!(parse.entries[1].path, "other.txt");
+    }
+
+    #[test]
+    fn proof68_escaped_path_hostile() {
+        let hex = sha256_hex(b"a");
+        let bs = '\\';
+        // Escaped (GNU) lines must get the same drive/UNC/
+        // traversal/control rejection as plain lines: on Windows
+        // a backslash is a separator, so a literal "..\<name>"
+        // component escapes the root there even though it is one
+        // Unix component. In the manifest text each literal
+        // backslash is written doubled.
+        for raw_path in [
+            format!("..{bs}{bs}evil.txt"),
+            format!("sub{bs}{bs}..{bs}{bs}..{bs}{bs}evil.txt"),
+            format!("C:{bs}{bs}windows{bs}{bs}evil.txt"),
+            format!("{bs}{bs}{bs}{bs}server{bs}{bs}share.txt"),
+            "a\u{0}b.txt".to_string(),
+            "a\u{1}b.txt".to_string(),
+            "a\u{7f}b.txt".to_string(),
+        ] {
+            let text = format!("{bs}{hex} *{raw_path}\n");
+            let parse = parse_manifest(&text);
+            assert!(
+                parse.entries.is_empty(),
+                "accepted {raw_path:?}: {:?}",
+                parse.entries
+            );
+            assert_eq!(parse.errors.len(), 1, "{raw_path:?}");
+            assert!(
+                !parse.errors[0].reason.contains("digest"),
+                "rejected for wrong reason {raw_path:?}: {:?}",
+                parse.errors
+            );
+        }
+        // Plain lines: other control characters are not
+        // representable either (only \n / \r via escaping).
+        let parse = parse_manifest(&format!("{hex} *a\u{1}b.txt\n"));
+        assert!(parse.entries.is_empty());
+        // Legitimate escaped backslash name still parses.
+        let parse = parse_manifest(&format!("{bs}{hex} *back{bs}{bs}slash.txt\n"));
+        assert_eq!(parse.entries.len(), 1, "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].path, format!("back{bs}slash.txt"));
+        // Hand-built entries re-validated in verify: same refusal.
+        let dir = TempDir::new("proof68-verify");
+        dir.write("real.txt", b"real");
+        for path in [
+            format!("..{bs}real.txt"),
+            format!("C:{bs}real.txt"),
+            format!("{bs}{bs}server{bs}share.txt"),
+            "a\u{0}b.txt".to_string(),
+        ] {
+            let entries = vec![ManifestEntry {
+                sha256_hex: sha256_hex(b"real"),
+                path: path.clone(),
+            }];
+            let report = verify_manifest(
+                dir.path(),
+                &entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert_eq!(
+                report.results[0].status,
+                VerifyStatus::EscapesRoot,
+                "{path:?}"
+            );
+            assert!(!report.is_clean());
+        }
     }
 
     #[test]
