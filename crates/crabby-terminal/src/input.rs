@@ -819,18 +819,12 @@ impl ModeTracker {
         match self.state {
             TrackState::Ground => match byte {
                 0x1b => self.state = TrackState::Esc,
-                // C1 introducers: a program speaking C1 must
-                // not evade mode tracking / the OSC gate
-                // while the grid honours the sequence.
-                0x9b => {
-                    self.csi.clear();
-                    self.state = TrackState::Csi;
-                }
-                0x9d => {
-                    self.osc.clear();
-                    self.state = TrackState::Osc;
-                }
-                0x90 | 0x9f | 0x9e | 0x98 => self.state = TrackState::String,
+                // No C1 introducers: the grid prints C1 bytes
+                // as text, and 0x80..=0x9f are also UTF-8
+                // continuation bytes — honouring them here
+                // dispatched modes/notifications for Arabic
+                // text the grid only printed (proof round 9;
+                // supersedes proof round 2's C1 premise).
                 _ => {}
             },
             TrackState::Esc => match byte {
@@ -896,7 +890,20 @@ impl ModeTracker {
                         self.csi.push(byte);
                     }
                 }
-                _ => {} // C0 controls execute inside CSI; ignore
+                // Every other byte (C0, DEL, high bytes) is
+                // parameter payload in the grid and poisons
+                // the run; pushing it makes the strict mode
+                // parsers refuse at the final byte instead
+                // of emitting a mode the grid never set.
+                _ => {
+                    if self.csi.len() >= MAX_TRACKED_CSI_BYTES {
+                        self.dropped_sequences = self.dropped_sequences.saturating_add(1);
+                        self.csi.clear();
+                        self.state = TrackState::CsiOverflow;
+                    } else {
+                        self.csi.push(byte);
+                    }
+                }
             },
             // Over-cap CSI still runs to its final byte in
             // the grid; ESC/CAN inside it start nothing.
@@ -908,7 +915,7 @@ impl ModeTracker {
                 self.state = TrackState::Ground;
             }
             TrackState::Osc => match byte {
-                0x07 | 0x9c => {
+                0x07 => {
                     self.finish_osc(events);
                     self.state = TrackState::Ground;
                 }
@@ -928,14 +935,14 @@ impl ModeTracker {
                 }
             },
             TrackState::OscOverflow => match byte {
-                0x07 | 0x9c => self.state = TrackState::Ground,
+                0x07 => self.state = TrackState::Ground,
                 0x1b => self.state = TrackState::OscOverflowEsc,
                 0x18 | 0x1a => self.state = TrackState::Ground,
                 _ => {}
             },
             TrackState::String => match byte {
                 0x1b => self.state = TrackState::StringEsc,
-                0x9c | 0x18 | 0x1a => self.state = TrackState::Ground,
+                0x18 | 0x1a => self.state = TrackState::Ground,
                 _ => {}
             },
             TrackState::OscEsc | TrackState::StringEsc | TrackState::OscOverflowEsc => {

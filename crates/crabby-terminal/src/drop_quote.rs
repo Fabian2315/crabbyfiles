@@ -224,7 +224,12 @@ fn is_bare_safe(s: &str) -> bool {
 /// values for cmd instead of inserting this text at a cmd
 /// prompt. Empty string quotes to `''` / `""`.
 pub fn quote_value(value: &str, dialect: ShellDialect) -> String {
-    if is_bare_safe(value) {
+    // `@args` is splatting in PowerShell and echo-suppression
+    // in cmd command position, not a literal argument: a
+    // leading `@` is never bare in those dialects.
+    let splat =
+        value.starts_with('@') && matches!(dialect, ShellDialect::PowerShell | ShellDialect::Cmd);
+    if is_bare_safe(value) && !splat {
         return value.to_string();
     }
     match dialect {
@@ -237,7 +242,22 @@ pub fn quote_value(value: &str, dialect: ShellDialect) -> String {
             let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
             format!("'{escaped}'")
         }
-        ShellDialect::PowerShell => format!("'{}'", value.replace('\'', "''")),
+        ShellDialect::PowerShell => {
+            // PowerShell also treats the smart quotes
+            // U+2018/U+2019/U+201A/U+201B as single-quote
+            // delimiters; doubling only ASCII `'` left
+            // `a’;calc;#` as string + command + comment
+            // (proof round 9). Double every spelling.
+            let mut out = String::from("'");
+            for c in value.chars() {
+                out.push(c);
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                    out.push(c);
+                }
+            }
+            out.push('\'');
+            out
+        }
         ShellDialect::Cmd => {
             // Double-quote; double embedded quotes. A trailing
             // backslash run is doubled so it cannot escape the
@@ -319,9 +339,19 @@ pub fn file_uri_to_path(uri: &str) -> Result<String, &'static str> {
     if path.is_empty() {
         return Err("file URI without a path");
     }
-    // Query/fragment are not part of a path.
-    let path = path.split(['?', '#']).next().unwrap_or(path);
+    // Query/fragment are not part of a path: refuse rather
+    // than truncate to a different file (`/tmp/a?b.txt` is
+    // not `/tmp/a`).
+    if path.contains(['?', '#']) {
+        return Err("file URI with a query/fragment is not a local path");
+    }
     let decoded = percent_decode(path)?;
+    // `file:////evil/share` and `file://localhost//evil/…`
+    // decode to a UNC path; a remote host by another spelling
+    // is still remote (proof round 9).
+    if decoded.starts_with("//") || decoded.starts_with("\\\\") {
+        return Err("file URI with a remote host is not a local path");
+    }
     // /C:/Users/… -> C:/Users/…
     let bytes = decoded.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
@@ -398,7 +428,7 @@ fn warnings_for(value: &str, dialect: ShellDialect) -> Vec<DropWarning> {
 /// `!NAME!` (delayed expansion) expand inside double
 /// quotes. A lone `%`/`!` with no closing pair is literal
 /// and stays a warning, not a refusal.
-fn cmd_refusal_reason(value: &str) -> Option<&'static str> {
+pub(crate) fn cmd_refusal_reason(value: &str) -> Option<&'static str> {
     if value.contains('"') {
         return Some("contains a double quote: cmd.exe cannot quote it inertly");
     }
