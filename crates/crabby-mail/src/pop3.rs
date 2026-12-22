@@ -42,9 +42,10 @@
 //!
 //! Honest limits: this is the protocol + sync-executor
 //! layer over any [`Transport`] (mock-tested offline).
-//! Account-setup GUI wiring, a POP3 account kind in the
-//! store, and real-server proof are still owed; see
-//! `GAPS.md`.
+//! The POP3/SMTP account kind, setup GUI wiring, and
+//! seen-uidl persistence live in `crate::wiring` / the
+//! store; real-server proof is still owed (see
+//! `GAPS.md`).
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Read, Write};

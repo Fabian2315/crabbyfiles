@@ -102,11 +102,11 @@ pub use wiring::{
     jmap_auth_for, message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
     perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth,
     perform_live_cycle_auth_with_progress, perform_live_cycle_with_progress,
-    perform_live_vacation_refresh, run_idle_session, upload_drafts_with_client,
-    validate_jmap_session_url, AccountProtocol, AccountSetupForm, CredentialSourceKind,
-    CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault,
-    SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS,
-    SYNC_LIMIT_PER_FOLDER,
+    perform_live_vacation_refresh, perform_pop3_download_with_client, run_idle_session,
+    upload_drafts_with_client, validate_jmap_session_url, AccountProtocol, AccountSetupForm,
+    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
+    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
+    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -1049,6 +1049,62 @@ impl AuthMethod {
     }
 }
 
+/// POP3 account configuration: the download server, the
+/// delete-after-download opt-in (default off: leave mail on
+/// the server), and the persisted seen-UIDL set that makes
+/// the next download pass fetch only new mail. UIDLs are
+/// server-assigned unique-ids (RFC 1939), not credentials;
+/// they are bounded and validated on load so a hostile or
+/// corrupt store cannot grow them without limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pop3AccountConfig {
+    pub server: ServerConfig,
+    pub delete_after_download: bool,
+    /// UIDLs already downloaded into the local Inbox,
+    /// sorted and de-duplicated.
+    pub seen_uidls: Vec<String>,
+}
+
+/// Cap on persisted seen UIDLs per POP3 account. Past the
+/// cap the oldest entries are dropped on record: a dropped
+/// UIDL whose message is still on the server would be
+/// re-downloaded once and re-recorded, never lost.
+pub const MAX_POP3_SEEN_UIDLS: usize = 100_000;
+
+impl Pop3AccountConfig {
+    pub fn new(server: ServerConfig, delete_after_download: bool) -> Self {
+        Pop3AccountConfig {
+            server,
+            delete_after_download,
+            seen_uidls: Vec::new(),
+        }
+    }
+    /// A UIDL is 1-70 printable ASCII octets, no spaces
+    /// (RFC 1939 section 7). Anything else is refused, so a
+    /// seen entry can never smuggle control characters into
+    /// a label or the store.
+    pub fn is_valid_uidl(uidl: &str) -> bool {
+        !uidl.is_empty() && uidl.len() <= 70 && uidl.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    }
+    pub fn seen_set(&self) -> std::collections::HashSet<String> {
+        self.seen_uidls.iter().cloned().collect()
+    }
+    /// Record newly downloaded UIDLs (valid ones only),
+    /// keeping the set sorted, de-duplicated, and capped.
+    pub fn record_seen<'a>(&mut self, uidls: impl IntoIterator<Item = &'a str>) {
+        let mut set: std::collections::BTreeSet<String> = self.seen_uidls.iter().cloned().collect();
+        for uidl in uidls {
+            if Self::is_valid_uidl(uidl) {
+                set.insert(uidl.to_string());
+            }
+        }
+        while set.len() > MAX_POP3_SEEN_UIDLS {
+            set.pop_first();
+        }
+        self.seen_uidls = set.into_iter().collect();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -1056,6 +1112,12 @@ pub struct Account {
     pub email: String,
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
+    /// POP3 download configuration when this is a POP3/SMTP
+    /// account. Mutually exclusive with IMAP and JMAP in the
+    /// account dialog: applying one account type clears the
+    /// others, so sync never guesses which transport owns
+    /// the account. SMTP stays the outgoing leg.
+    pub pop3: Option<Pop3AccountConfig>,
     /// JMAP configuration when this is a JMAP account
     /// (Leap-23). Mutually exclusive with IMAP/SMTP in the
     /// account dialog: applying one account type clears the
@@ -2232,6 +2294,7 @@ impl MailStore {
             email: email.to_string(),
             imap: None,
             smtp: None,
+            pop3: None,
             jmap: None,
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
@@ -6375,6 +6438,56 @@ fn vacation_from_json(j: Option<&Json>) -> Option<JmapVacation> {
     })
 }
 
+fn pop3_json(p: &Option<Pop3AccountConfig>) -> Json {
+    match p {
+        None => Json::Null,
+        Some(p) => Json::Obj(vec![
+            ("server".into(), server_json(&Some(p.server.clone()))),
+            (
+                "delete_after_download".into(),
+                Json::Bool(p.delete_after_download),
+            ),
+            ("seen_uidls".into(), strings_json(&p.seen_uidls)),
+        ]),
+    }
+}
+
+fn pop3_from_json(j: Option<&Json>) -> Option<Pop3AccountConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let server = server_from_json(j.get("server"))?;
+    if server.host.is_empty() || server.port == 0 {
+        return None;
+    }
+    // Seen UIDLs are validated, de-duplicated, sorted, and
+    // capped on load: a hostile store cannot inject control
+    // characters or unbounded state through them.
+    let mut seen: Vec<String> = j
+        .get("seen_uidls")
+        .and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .take(MAX_POP3_SEEN_UIDLS)
+                .filter_map(Json::as_str)
+                .filter(|u| Pop3AccountConfig::is_valid_uidl(u))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    seen.sort();
+    seen.dedup();
+    Some(Pop3AccountConfig {
+        server,
+        delete_after_download: j
+            .get("delete_after_download")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+        seen_uidls: seen,
+    })
+}
+
 fn jmap_json(j: &Option<JmapAccountConfig>) -> Json {
     match j {
         None => Json::Null,
@@ -6565,6 +6678,7 @@ impl MailStore {
                                 ("email".into(), Json::Str(a.email.clone())),
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
+                                ("pop3".into(), pop3_json(&a.pop3)),
                                 ("jmap".into(), jmap_json(&a.jmap)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
                                 ("auth_method".into(), Json::Str(a.auth_method.as_str())),
@@ -7122,6 +7236,8 @@ impl MailStore {
                 email: a.str_or("email", ""),
                 imap: server_from_json(a.get("imap")),
                 smtp: server_from_json(a.get("smtp")),
+                // Absent in older stores: not a POP3 account.
+                pop3: pop3_from_json(a.get("pop3")),
                 // Absent in older stores: not a JMAP account.
                 jmap: jmap_from_json(a.get("jmap")),
                 sync_state: a

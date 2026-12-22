@@ -44,10 +44,17 @@ Known gaps / not proven:
   executor in `src/pop3.rs` (CAPA/STLS/APOP/SASL
   PLAIN/XOAUTH2/OAUTHBEARER, LIST/UIDL/TOP/RETR/DELE,
   delete-after-download opt-in only, credentials refused
-  on plaintext, mock-stream tests). Still owed: POP3
-  account kind in the store, account-setup GUI wiring
-  (autodiscovery records POP3 servers but cannot select
-  them yet), seen-uidl persistence, real-server proof.
+  on plaintext, mock-stream tests). Account kind landed
+  2026-12-22 (chief lane 3): POP3/SMTP accounts in the
+  store (`Account.pop3` + persisted seen-uidl set, capped
+  and validated on load), account-setup GUI third protocol
+  with delete-after-download toggle (default leave on
+  server), autodiscovery POP3 servers selectable (applied
+  when no usable IMAP is offered), sync cycle downloads
+  new-by-UIDL into the local Inbox and drains SMTP (no
+  server Sent/Drafts exist for POP3). Still owed:
+  real-server proof, setup-dialog screenshots
+  (Light/Dark/Glass).
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

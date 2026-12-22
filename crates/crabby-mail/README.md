@@ -563,9 +563,23 @@ without it rather than re-download or lose mail), marks a
 message seen only after its bytes arrive complete, records
 per-message failures without aborting the pass, and deletes
 after download only on explicit opt-in (leave-on-server is
-the default). Autodiscovery wording now says POP3 account
-setup is not wired yet instead of claiming no client
-exists. Honest limits: protocol + sync-executor layer,
-mock-stream tested offline; POP3 account kind in the store,
-account-setup GUI wiring, seen-uidl persistence, and
-real-server proof are still owed.
+the default).
+
+Account wiring (2026-12-22, chief lane 3): POP3/SMTP is a
+third account kind beside IMAP/SMTP and JMAP. The store
+persists the POP3 server, the delete-after-download opt-in
+(default off), and the seen-UIDL set (validated, sorted,
+capped at 100,000 on load/record; kept across edits that do
+not change host/username, reset when they do). The setup
+dialog offers POP3 host/port/TLS/username plus the
+delete-after-download toggle; autodiscovery POP3 servers
+are selectable and fill a POP3/SMTP form when no usable
+IMAP server is offered (IMAP stays preferred). A sync cycle
+downloads only new-by-UIDL mail into the local Inbox
+(labelled `pop3:<uidl>`, local rules run), records seen
+UIDLs only for messages actually imported (an aborted pass
+re-fetches rather than losing mail), then drains the SMTP
+outbox; POP3 has no server folders, so sent mail stays in
+local Sent and nothing is APPENDed. Honest limits:
+mock-stream tested offline; real-server proof and
+setup-dialog screenshots (Light/Dark/Glass) still owed.

@@ -60,6 +60,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   still synchronous, and real-Windows proof of the network
   path (incl. the TLS root-store fix) remains owed -- not
   claimed.
+### Mail: POP3 account kind, setup GUI, seen-uidl persistence (2026-12-22)
+- **POP3/SMTP is now a selectable account type** (AI-assisted,
+  Roshan-directed; chief lane 3), completing the POP3 client
+  bundle: `Account.pop3` in the store (server,
+  delete-after-download opt-in defaulting to leave-on-server,
+  persisted seen-UIDL set validated/sorted/capped at 100,000,
+  kept across same-server edits and reset on host/username
+  change), third protocol in the account-setup dialog
+  (POP3 host/port/TLS/username + delete toggle, plaintext
+  refused), autodiscovery POP3 servers selectable and
+  applied when no usable IMAP is offered, and a sync cycle
+  that downloads new-by-UIDL mail into the local Inbox
+  (`pop3:<uidl>` label, local rules run, seen recorded only
+  for imported mail so an aborted pass re-fetches) then
+  drains SMTP (no server Sent/Drafts for POP3; sent mail
+  stays local). Honest limits: mock-stream tests offline;
+  real-server proof and setup-dialog screenshots owed.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
