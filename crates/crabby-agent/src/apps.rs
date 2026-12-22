@@ -7623,6 +7623,10 @@ mod catalog_pin_tests {
             "backup.recovery_kit_record",
             "store.storage_usage_list",
             "store.storage_clear_cache_plan",
+            // Store live storage measure + safe executor
+            // (chief lane 4, 2026-12-22).
+            "store.storage_measure",
+            "store.storage_clear_cache",
             "store.gift_code_validate",
             "store.gift_redeem_plan",
             // Leap-35 BOS: office tracked changes x2,

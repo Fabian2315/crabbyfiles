@@ -20103,11 +20103,14 @@ impl SemanticApp for StoreApp {
                 verb("download_queue_list", false, &[]),
                 destructive("download_queue_apply", &[("action", "string", true)]),
                 // Leap-34 storage usage / clear-cache plan
-                // (plan only, deletes nothing) + gift code
+                // (plan only, deletes nothing), live
+                // measure + safe cache/logs executor, + gift code
                 // format validation / redeem plan (no
                 // backend; codes never stored or logged).
                 verb("storage_usage_list", false, &[("app_id", "string", false)]),
                 destructive("storage_clear_cache_plan", &[("app_id", "string", false)]),
+                destructive("storage_measure", &[("app_id", "string", true)]),
+                destructive("storage_clear_cache", &[("app_id", "string", false)]),
                 verb("gift_code_validate", false, &[("code", "string", true)]),
                 destructive(
                     "gift_redeem_plan",
@@ -20437,6 +20440,14 @@ impl SemanticApp for StoreApp {
             "storage_clear_cache_plan" => format!(
                 "Plan clearing cache/logs for {} in the local store home (exact targets and bytes named in the plan; app data, documents and downloads never planned; plan only, deletes nothing)",
                 opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all recorded apps")
+            ),
+            "storage_measure" => format!(
+                "Live-measure storage roots for {} in the local store home and record present categories (bounded walk, symlinks never followed; nothing deleted)",
+                arg_str(args, "app_id").unwrap_or("?")
+            ),
+            "storage_clear_cache" => format!(
+                "Clear cache/logs contents only for {} in the local store home (preflighted; symlinks/escapes refuse with nothing deleted; app data, documents, downloads and binaries never touched; cleared bytes are not recoverable)",
+                opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all apps with storage roots")
             ),
             "gift_redeem_plan" => format!(
                 "Record a gift redeem plan for a {:?} card in the local store home (masked code only; the code is never stored or logged; nothing is redeemed or credited without a store backend)",
@@ -21816,7 +21827,7 @@ impl SemanticApp for StoreApp {
                     ("lines", strs_json(&lines)),
                     (
                         "note",
-                        Json::s("recorded local snapshot; nothing measured live or deleted"),
+                        Json::s("recorded local snapshot; viewing deletes nothing"),
                     ),
                 ]))
             }
@@ -21831,7 +21842,35 @@ impl SemanticApp for StoreApp {
                         ("app_id", Json::s(&app_id)),
                         ("lines", strs_json(&lines)),
                     ]),
-                    "plan only; nothing was deleted and no executor exists yet",
+                    "plan only; nothing was deleted (execution is store.storage_clear_cache)",
+                )
+            }
+            "storage_measure" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let lines = self
+                    .api
+                    .storage_measure(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "snapshot only; re-measure after changes, nothing was deleted",
+                )
+            }
+            "storage_clear_cache" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_clear_cache(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "cache/logs only; cleared bytes are not recoverable, app data untouched",
                 )
             }
             "gift_code_validate" => {

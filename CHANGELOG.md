@@ -431,6 +431,35 @@ version (currently 0.2.0, pre-release; packaging prep on
   failures named. Honest limits: no background daemon (the
   trigger runs when the app syncs), dialog screenshots
   Light/Dark/Glass and real-server vacation proof still owed.
+### Store: live per-app storage measurement + safe clear-cache/logs executor (2026-12-22)
+- **Leap-34 storage is now measured live and clearable**
+  (AI-assisted, Roshan-directed; chief lane 4), closing
+  the documented "sizes recorded, not measured; no
+  executor" gap. Canonical roots under the store home
+  (`install/<app-id>` for the app category,
+  `app-storage/<app-id>/<category>` for cache/logs/
+  data/documents/downloads) are walked with entry
+  (100,000) and depth (32) bounds, symlinks never
+  followed (counted skipped in measurement). The safe
+  executor clears ONLY cache/logs contents (roots kept
+  empty): every target is preflighted before anything
+  is deleted, and symlinked/escaping roots, symlinks or
+  special files inside, invalid app ids, and
+  out-of-bounds trees refuse with nothing deleted; app
+  data, documents, downloads and app binaries are never
+  touched, and paths are re-checked immediately before
+  removal. Surfaces: CLI `--storage-measure <app-id>`
+  and `--storage-clear [--app-id <id>] [--confirm]`
+  (dry-run live plan without `--confirm`; planning via
+  `--storage-clear-plan` unchanged, deletes nothing),
+  agent verbs `storage_measure`/`storage_clear_cache`
+  and bus `store.storage_measure`/
+  `store.storage_clear_cache` (confirmation-gated,
+  audited, snapshot re-measured after clearing), GUI
+  Detail > Storage Measure/Clear two-step (en/es/fr/de).
+  Honest limits: only the canonical store-home roots
+  are measured/cleared (apps writing elsewhere are not
+  seen), and no real Windows/macOS proof yet.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

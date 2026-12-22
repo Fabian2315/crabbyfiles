@@ -133,8 +133,10 @@ pub use gift_redeem::{
 };
 pub mod storage_usage;
 pub use storage_usage::{
-    human_bytes, load_usage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
-    ClearTarget, StorageUsage, UsageCategory,
+    category_root, execute_clear_cache, human_bytes, load_usage, measure_and_record,
+    measure_app_storage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
+    ClearReport, ClearTarget, ClearedCategory, MeasuredCategory, StorageUsage, UsageCategory,
+    MAX_MEASURE_DEPTH, MAX_MEASURE_ENTRIES,
 };
 pub mod bundles;
 pub use bundles::{

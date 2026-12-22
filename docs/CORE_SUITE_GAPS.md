@@ -1172,6 +1172,16 @@ surfaces needing a fresh substitution audit first.
   --storage-clear-plan`, bus `store.storage_usage_list`
   sensitive read + `store.storage_clear_cache_plan`
   confirmation-gated. Plan only; deletes nothing.
+  Live measurement + safe clear-cache/logs executor
+  closed 2026-12-22 (chief lane 4): canonical roots
+  (`install/<app>`, `app-storage/<app>/<category>`),
+  bounded walks, symlinks never followed, preflighted
+  confirmed clear of cache/logs contents only
+  (symlink/escape/out-of-bounds refuse, nothing
+  deleted; data/documents/downloads/binary untouched),
+  CLI `--storage-measure/--storage-clear [--confirm]`
+  (dry-run without), bus `store.storage_measure` +
+  `store.storage_clear_cache`, GUI Measure/Clear.
 - Store: gift/redeem code format+checksum validation +
   redeem plans (masked code only, never stored/logged)
   behind Detail > Gift code dialog, CLI
@@ -1180,8 +1190,7 @@ surfaces needing a fresh substitution audit first.
   `store.gift_redeem_plan` confirmation-gated. No
   account/balance backend; nothing redeemed. Catalog
   787 -> 794 measured. Still open: merge execution/
-  sending, split-share generation, clear-cache executor
-  + live measurement, gift backend, production
+  sending, split-share generation, gift backend, production
   server/signing, real-host proof.
 
 ## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)

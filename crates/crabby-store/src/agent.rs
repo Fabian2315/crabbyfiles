@@ -710,10 +710,10 @@ impl AgentApi {
         Ok(summary)
     }
 
-    /// Storage usage + clear-cache plan (Leap-34):
-    /// recorded sizes by category; only cache/logs are
-    /// ever planned for clearing, and planning deletes
-    /// nothing (no executor yet).
+    /// Storage usage + clear-cache plan (Leap-34) with
+    /// live measurement + safe executor: recorded sizes
+    /// by category; only cache/logs are ever planned or
+    /// cleared, and planning deletes nothing.
     pub fn storage_usage_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
         if !self.permissions.can_read {
             self.log(
@@ -774,7 +774,100 @@ impl AgentApi {
             "storage_clear_cache_plan",
             plan.summary(),
             true,
-            "plan only; nothing deleted, no executor yet",
+            "plan only; nothing deleted (execution is storage_clear_cache)",
+        );
+        Ok(lines)
+    }
+
+    /// Live per-app storage measurement: walks the
+    /// canonical roots under the store home (bounded,
+    /// symlinks never followed) and records the present
+    /// categories into the usage snapshot.
+    pub fn storage_measure(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_measure", confirmed, now)?;
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_measure", now)?;
+        let mut usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let (recorded, measured) =
+            crate::storage_usage::measure_and_record(&mut usage, &home, app_id, now.max(0) as u64)
+                .map_err(|e| format!("refused: {e}"))?;
+        crate::storage_usage::save_usage(&home, &usage)
+            .map_err(|e| format!("could not save storage usage: {e}"))?;
+        let mut lines = vec![format!("measured live: {}", recorded.label())];
+        lines.extend(measured.iter().map(|m| m.line(app_id)));
+        self.log(
+            now,
+            "storage_measure",
+            recorded.label(),
+            true,
+            "snapshot updated; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Safe clear-cache/logs executor: confirmed only,
+    /// preflighted, cache/logs contents only under the
+    /// canonical roots; symlinks/escapes refuse with
+    /// nothing deleted. Afterwards affected snapshot
+    /// entries are re-measured so recorded sizes stay
+    /// truthful.
+    pub fn storage_clear_cache(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_clear_cache", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_clear_cache", now)?;
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let report = crate::storage_usage::execute_clear_cache(&home, filter, confirmed)
+            .map_err(|e| format!("refused: {e}"))?;
+        // Refresh recorded sizes for cleared apps.
+        if let Ok(Some(mut usage)) = crate::storage_usage::load_usage(&home) {
+            let mut apps: Vec<String> = report.cleared.iter().map(|c| c.app_id.clone()).collect();
+            apps.sort();
+            apps.dedup();
+            let mut changed = false;
+            for app in apps {
+                if usage.entries.iter().any(|e| e.app_id == app)
+                    && crate::storage_usage::measure_and_record(
+                        &mut usage,
+                        &home,
+                        &app,
+                        now.max(0) as u64,
+                    )
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::storage_usage::save_usage(&home, &usage);
+            }
+        }
+        let lines = report.lines();
+        self.log(
+            now,
+            "storage_clear_cache",
+            report.summary(),
+            true,
+            "cache/logs only; re-measure to verify, cleared bytes are not recoverable",
         );
         Ok(lines)
     }
@@ -3505,6 +3598,20 @@ impl AgentApi {
             mk(
                 "storage_clear_cache_plan",
                 "Two-step clear-cache plan naming exact cache/log targets and bytes; plan only, deletes nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_measure",
+                "Live-measure one app's storage roots under the store home (bounded, symlinks never followed) and record present categories into the usage snapshot (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_clear_cache",
+                "Execute confirmed clear of cache/logs contents only under canonical per-app roots; preflighted, symlinks/escapes/out-of-bounds refuse with nothing deleted; app data, documents, downloads and binaries never touched (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),
@@ -6597,6 +6704,61 @@ mod tests {
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         assert!(names.contains(&"library_audit"));
         assert!(names.contains(&"reclaim_library"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_measure_and_clear_cache_verbs_gate_and_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-storage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("app-storage/com.crabbyfiles.notes/cache");
+        let data = dir.join("app-storage/com.crabbyfiles.notes/data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![b'x'; 64]).unwrap();
+        std::fs::write(data.join("state.txt"), b"keep").unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        // Unconfirmed measure/clear refuse, nothing changes.
+        assert!(api
+            .storage_measure("com.crabbyfiles.notes", false, 10)
+            .is_err());
+        assert!(api
+            .storage_clear_cache("com.crabbyfiles.notes", false, 11)
+            .is_err());
+        assert!(cache.join("a.bin").exists());
+        let lines = api
+            .storage_measure("com.crabbyfiles.notes", true, 12)
+            .unwrap();
+        assert!(lines[0].contains("measured live"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("cache: 64 B")), "{lines:?}");
+        let plan = api
+            .storage_clear_cache_plan("com.crabbyfiles.notes", true, 13)
+            .unwrap();
+        assert!(plan.iter().any(|l| l.contains("64 B")), "{plan:?}");
+        assert!(cache.join("a.bin").exists(), "planning deletes nothing");
+        let cleared = api
+            .storage_clear_cache("com.crabbyfiles.notes", true, 14)
+            .unwrap();
+        assert!(cleared[0].contains("64 B removed"), "{cleared:?}");
+        assert!(!cache.join("a.bin").exists());
+        assert_eq!(std::fs::read(data.join("state.txt")).unwrap(), b"keep");
+        // Snapshot re-measured: cache now recorded as 0.
+        let listed = api.storage_usage_list("com.crabbyfiles.notes", 15).unwrap();
+        assert!(
+            listed.iter().any(|l| l.contains("cache: 0 B")),
+            "{listed:?}"
+        );
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"storage_measure"));
+        assert!(names.contains(&"storage_clear_cache"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
