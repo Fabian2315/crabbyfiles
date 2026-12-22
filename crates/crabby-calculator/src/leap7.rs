@@ -461,10 +461,11 @@ impl Dual {
             return None;
         }
         let v = self.v.powi(n);
+        // v^(n-1) as v^n / v: n - 1 overflows for n = i32::MIN.
         let d = if n == 0 {
             0.0
         } else {
-            n as f64 * self.v.powi(n - 1) * self.d
+            n as f64 * (v / self.v) * self.d
         };
         Self { v, d }.ok()
     }
@@ -669,7 +670,9 @@ impl Dual {
 /// Value and exact derivative of `f` at `x` by dual seeding.
 pub fn derivative_of<F: Fn(Dual) -> Option<Dual>>(f: F, x: f64) -> Option<(f64, f64)> {
     let y = f(Dual::variable(x)?)?;
-    Some((y.v, y.d))
+    // Same finite-result invariant as gradient_of: a closure
+    // can construct a Dual with non-finite fields directly.
+    (fin(y.v) && fin(y.d)).then_some((y.v, y.d))
 }
 
 /// Gradient of a scalar function of up to
@@ -1087,7 +1090,12 @@ pub fn frobenius_number(a: u64, b: u64) -> Option<i128> {
     if a == 0 || b == 0 || gcd_i128(a as i128, b as i128) != 1 {
         return None;
     }
-    Some(a as i128 * b as i128 - a as i128 - b as i128)
+    // Checked: a*b overflows i128 for coprime u64 extremes
+    // (panic in debug, wrapped negative in release).
+    (a as i128)
+        .checked_mul(b as i128)?
+        .checked_sub(a as i128)?
+        .checked_sub(b as i128)
 }
 
 fn valid_denominations(denoms: &[u64]) -> Option<Vec<u64>> {
@@ -1180,10 +1188,29 @@ pub fn coin_system_is_canonical(denoms: &[u64]) -> Option<bool> {
     if bound > MAX_COIN_AMOUNT {
         return None;
     }
+    // One DP table for every amount, not optimal_change
+    // recomputed per amount (quadratic: ~6e10 cells at the
+    // bound cap), and greedy counted by division.
+    let bound = bound as usize;
+    const INF: u32 = u32::MAX;
+    let mut optimal = vec![INF; bound + 1];
+    optimal[0] = 0;
     for amount in 1..=bound {
-        let greedy = greedy_change(&denoms, amount)?.len();
-        let optimal = optimal_change(&denoms, amount)?.0;
-        if greedy != optimal {
+        for &d in &denoms {
+            let d = d as usize;
+            if d <= amount && optimal[amount - d] != INF {
+                optimal[amount] = optimal[amount].min(optimal[amount - d] + 1);
+            }
+        }
+    }
+    for amount in 1..=bound {
+        let mut rest = amount as u64;
+        let mut greedy = 0u64;
+        for &d in denoms.iter().rev() {
+            greedy += rest / d;
+            rest %= d;
+        }
+        if greedy != optimal[amount] as u64 {
             return Some(false);
         }
     }
@@ -1357,18 +1384,43 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     {
         return None;
     }
+    // Equilibrate before the tableau: the absolute pivot eps
+    // below read a 1e-12 constraint coefficient as no
+    // constraint (false Unbounded) and a 1e-12 objective as
+    // zero (false Optimal at x = 0). Scaling each row by
+    // its largest |a_ij| and the objective by max |c| does
+    // not change x; objective/shadow prices are unscaled at
+    // the end (shadow_i scales by c_scale / row_scale_i).
+    let c_scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let c_scale = if c_scale > 0.0 { c_scale } else { 1.0 };
+    let row_scale: Vec<f64> = a
+        .iter()
+        .map(|row| {
+            let s = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if s > 0.0 {
+                s
+            } else {
+                1.0
+            }
+        })
+        .collect();
     // Tableau rows: m constraint rows + 1 objective row.
     // Columns: n vars + m slacks + RHS.
     let cols = n + m + 1;
     let rhs = cols - 1;
     let mut t = vec![vec![0.0f64; cols]; m + 1];
     for i in 0..m {
-        t[i][..n].copy_from_slice(&a[i]);
+        for j in 0..n {
+            t[i][j] = a[i][j] / row_scale[i];
+        }
         t[i][n + i] = 1.0;
-        t[i][rhs] = b[i];
+        t[i][rhs] = b[i] / row_scale[i];
+        if !fin(t[i][rhs]) {
+            return None;
+        }
     }
     for j in 0..n {
-        t[m][j] = -c[j];
+        t[m][j] = -c[j] / c_scale;
     }
     // basis[i] = column index basic in row i.
     let mut basis: Vec<usize> = (0..m).map(|i| n + i).collect();
@@ -1441,10 +1493,10 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     }
     let objective: f64 = c.iter().zip(&x).map(|(cj, xj)| cj * xj).sum();
     // Shadow prices are the objective-row entries under the
-    // slack columns at optimality.
+    // slack columns at optimality, unscaled (see above).
     let shadow_prices: Vec<f64> = (0..m)
         .map(|i| {
-            let v = t[m][n + i];
+            let v = t[m][n + i] * (c_scale / row_scale[i]);
             if v.abs() < 1e-12 {
                 0.0
             } else {
@@ -1452,7 +1504,13 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
             }
         })
         .collect();
-    if !fin(objective) || !x.iter().all(|v| fin(*v)) {
+    // Every field finite: a shadow price past f64 range used
+    // to ride along as inf inside an Optimal solution.
+    if !fin(objective)
+        || !x.iter().all(|v| fin(*v))
+        || !slack.iter().all(|v| fin(*v))
+        || !shadow_prices.iter().all(|v| fin(*v))
+    {
         return None;
     }
     Some(LpSolution {
@@ -1497,10 +1555,12 @@ impl TriangularFuzzy {
         if x == self.b {
             return 1.0;
         }
+        // Halve before subtracting: b - a overflows for
+        // opposite-signed extremes and the ratio read 0.
         if x < self.b {
-            (x - self.a) / (self.b - self.a)
+            (x / 2.0 - self.a / 2.0) / (self.b / 2.0 - self.a / 2.0)
         } else {
-            (self.c - x) / (self.c - self.b)
+            (self.c / 2.0 - x / 2.0) / (self.c / 2.0 - self.b / 2.0)
         }
     }
 
@@ -1509,9 +1569,11 @@ impl TriangularFuzzy {
         if !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
             return None;
         }
+        // Lerp form: a + alpha*(b - a) overflows when b - a
+        // does, returning an infinite endpoint.
         Some((
-            self.a + alpha * (self.b - self.a),
-            self.c - alpha * (self.c - self.b),
+            self.a * (1.0 - alpha) + self.b * alpha,
+            self.c * (1.0 - alpha) + self.b * alpha,
         ))
     }
 
@@ -1566,7 +1628,9 @@ impl TriangularFuzzy {
     /// Centroid (centre-of-gravity) defuzzification,
     /// `(a + b + c) / 3` for a triangle.
     pub fn centroid(self) -> f64 {
-        (self.a + self.b + self.c) / 3.0
+        // Divide first: a + b + c overflows for a crisp
+        // 1e308 triangle whose centroid is 1e308.
+        self.a / 3.0 + self.b / 3.0 + self.c / 3.0
     }
 
     /// Mean-of-maxima defuzzification (the core point).
@@ -1576,7 +1640,7 @@ impl TriangularFuzzy {
 
     /// Graded-mean integration value `(a + 4b + c) / 6`.
     pub fn graded_mean(self) -> f64 {
-        (self.a + 4.0 * self.b + self.c) / 6.0
+        self.a / 6.0 + self.b / 3.0 * 2.0 + self.c / 6.0
     }
 
     pub fn support_width(self) -> f64 {
@@ -1626,9 +1690,9 @@ impl TrapezoidalFuzzy {
             return 1.0;
         }
         if x < self.b {
-            (x - self.a) / (self.b - self.a)
+            (x / 2.0 - self.a / 2.0) / (self.b / 2.0 - self.a / 2.0)
         } else {
-            (self.d - x) / (self.d - self.c)
+            (self.d / 2.0 - x / 2.0) / (self.d / 2.0 - self.c / 2.0)
         }
     }
 
@@ -1637,8 +1701,8 @@ impl TrapezoidalFuzzy {
             return None;
         }
         Some((
-            self.a + alpha * (self.b - self.a),
-            self.d - alpha * (self.d - self.c),
+            self.a * (1.0 - alpha) + self.b * alpha,
+            self.d * (1.0 - alpha) + self.c * alpha,
         ))
     }
 
@@ -1687,7 +1751,12 @@ pub fn stirling_second(n: u32, k: u32) -> Option<u128> {
     row[0] = 1;
     for i in 1..=n {
         let hi = i.min(k);
-        for j in (1..=hi).rev() {
+        // Only j that can still reach k in the remaining
+        // steps: smaller entries (huge near the diagonal,
+        // e.g. S(100, 50) while computing S(100, 99) = 4950)
+        // overflowed the whole computation.
+        let lo = k.saturating_sub(n - i).max(1);
+        for j in (lo..=hi).rev() {
             row[j as usize] = row[j as usize]
                 .checked_mul(j as u128)?
                 .checked_add(row[(j - 1) as usize])?;
@@ -1710,7 +1779,9 @@ pub fn stirling_first_unsigned(n: u32, k: u32) -> Option<u128> {
     row[0] = 1;
     for i in 1..=n {
         let hi = i.min(k);
-        for j in (1..=hi).rev() {
+        // Same near-diagonal pruning as stirling_second.
+        let lo = k.saturating_sub(n - i).max(1);
+        for j in (lo..=hi).rev() {
             row[j as usize] = row[j as usize]
                 .checked_mul((i - 1) as u128)?
                 .checked_add(row[(j - 1) as usize])?;
@@ -1844,7 +1915,10 @@ pub fn harmonic_fraction(n: u32) -> Option<(u128, u128)> {
 // ---------- String metrics ----------
 
 fn metric_chars(s: &str) -> Option<Vec<char>> {
-    let chars: Vec<char> = s.chars().collect();
+    // Collect at most cap + 1 chars: collecting the whole
+    // input first made a hostile megabyte string allocate
+    // 4 bytes per char just to be refused.
+    let chars: Vec<char> = s.chars().take(MAX_METRIC_CHARS + 1).collect();
     (chars.len() <= MAX_METRIC_CHARS).then_some(chars)
 }
 

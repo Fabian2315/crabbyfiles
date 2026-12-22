@@ -35,17 +35,26 @@ pub(crate) fn running_marker(session_path: &Path) -> PathBuf {
 
 /// True when a previous run left its marker behind.
 pub(crate) fn previous_exit_unclean(session_path: &Path) -> bool {
-    running_marker(session_path).is_file()
+    // A planted symlink is not a previous run's marker.
+    std::fs::symlink_metadata(running_marker(session_path)).is_ok_and(|m| m.is_file())
 }
 
 pub(crate) fn mark_running(session_path: &Path) {
     if let Some(parent) = session_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(
-        running_marker(session_path),
-        format!("pid={}\n", std::process::id()),
-    );
+    // Never write through a planted symlink: remove whatever is
+    // there (the link itself) and create the marker fresh.
+    let marker = running_marker(session_path);
+    let _ = std::fs::remove_file(&marker);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        use std::io::Write;
+        let _ = write!(file, "pid={}\n", std::process::id());
+    }
 }
 
 pub(crate) fn mark_clean_exit(session_path: &Path) {
@@ -73,6 +82,30 @@ fn unix_now() -> u64 {
 /// actually panicking. Contains no file contents and is never sent
 /// anywhere; command-line arguments are included because they are
 /// usually just a start folder, and the log is local-only.
+/// One report field on one line: escapes cannot forge the next
+/// field, format/bidi chars are stripped, length is bounded.
+fn report_field(s: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if out.len() >= cap {
+            out.push_str("...");
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn format_crash_report(
     version: &str,
     payload: &str,
@@ -81,6 +114,12 @@ pub(crate) fn format_crash_report(
     backtrace: &str,
 ) -> String {
     let args: Vec<String> = std::env::args().collect();
+    let version = report_field(version, 128);
+    let payload = report_field(payload, 2000);
+    let thread = report_field(thread, 256);
+    let location = report_field(location.unwrap_or("unknown"), 512);
+    let args = report_field(&args.join(" "), 2000);
+    let backtrace: String = backtrace.chars().take(65_536).collect();
     format!(
         "CrabbyFiles crash report\n\
          version: {version}\n\
@@ -98,8 +137,8 @@ pub(crate) fn format_crash_report(
         std::env::consts::OS,
         std::env::consts::ARCH,
         unix_now(),
-        location.unwrap_or("unknown"),
-        args.join(" "),
+        location,
+        args,
     )
 }
 
@@ -132,27 +171,76 @@ pub(crate) fn install_panic_hook(crash_dir: PathBuf) {
             &backtrace,
         );
         let _ = std::fs::create_dir_all(&crash_dir);
-        let path = crash_dir.join(format!("crash-{}.log", unix_now()));
-        if std::fs::write(&path, report).is_ok() {
+        // create_new: a same-second crash (or a planted symlink)
+        // never overwrites/truncates an existing file; the pid
+        // suffix is the fallback name latest_crash_log parses.
+        let mut written = None;
+        for name in [
+            format!("crash-{}.log", unix_now()),
+            format!("crash-{}-{}.log", unix_now(), std::process::id()),
+        ] {
+            let path = crash_dir.join(name);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                if file.write_all(report.as_bytes()).is_ok() {
+                    written = Some(path);
+                }
+                break;
+            }
+        }
+        if let Some(path) = written {
             eprintln!("crabbyfiles: crash log written to {}", path.display());
         }
         previous(info);
     }));
 }
 
-/// Newest crash log in the directory, if any.
+/// Newest crash log in the directory, if any. Only exact
+/// `crash-<unix>.log` / `crash-<unix>-<pid>.log` regular files
+/// count, compared numerically (lexicographic order breaks at
+/// digit-length boundaries and accepts planted names).
 pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(crash_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().starts_with("crash-"))
-                .unwrap_or(false)
-        })
-        .collect();
-    logs.sort();
-    logs.pop()
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(crash_dir).ok()?.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !entry.metadata().is_ok_and(|m| m.is_file())
+            || std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stamp) = name
+            .strip_prefix("crash-")
+            .and_then(|s| s.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        let (unix, pid) = match stamp.split_once('-') {
+            Some((u, p)) => (u, Some(p)),
+            None => (stamp, None),
+        };
+        let canonical = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        if !canonical(unix) || pid.is_some_and(|p| !canonical(p)) {
+            continue;
+        }
+        let Ok(unix) = unix.parse::<u64>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| unix >= *b) {
+            best = Some((unix, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 impl App {
@@ -541,5 +629,55 @@ mod tests {
         // Debug/screenshot hook: deterministic fresh start.
         assert!(!restore_on_startup(false, true));
         assert!(!restore_on_startup(true, true));
+    }
+
+    #[test]
+    fn proof67_crash_hostile() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof67-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Numeric newest, exact crash-<digits>.log regular files only.
+        for name in [
+            "crash-999999999.log",
+            "crash-1000000000.log",
+            "crash-2000000000.log.bak",
+            "crash-evil.log",
+            "crash-3000000000.txt",
+        ] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        std::fs::create_dir(dir.join("crash-4000000000.log")).unwrap();
+        assert_eq!(
+            latest_crash_log(&dir).unwrap().file_name().unwrap(),
+            "crash-1000000000.log"
+        );
+        // Single-line report fields cannot forge report lines.
+        let report = format_crash_report(
+            "0.2.0\nversion: 9.9.9",
+            "boom\nlocation: forged\u{202e}",
+            Some("a.rs:1:1\nargs: x"),
+            "main\rthread: root",
+            "bt",
+        );
+        assert_eq!(report.matches("\nversion:").count(), 1);
+        assert_eq!(report.matches("\nlocation:").count(), 1);
+        assert_eq!(report.matches("\nthread:").count(), 1);
+        assert!(!report.contains('\u{202e}'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof67_marker_symlink_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof67-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let session = dir.join("session.toml");
+        std::os::unix::fs::symlink(&victim, running_marker(&session)).unwrap();
+        mark_running(&session);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

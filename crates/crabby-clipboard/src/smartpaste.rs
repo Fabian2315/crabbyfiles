@@ -274,6 +274,18 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
     if kept_secret {
         return Err("sensitive content is refused".into());
     }
+    // Secrets also ride in the path and fragment
+    // (`/reset/<token>`, `#access_token=…`); the query
+    // check above never sees them. Checked per component
+    // (percent-decoded) for the same reason as query
+    // values: the whole-URL detector flags long URLs.
+    if looks_sensitive(&percent_decode(path, true))
+        || fragment
+            .as_deref()
+            .is_some_and(|f| looks_sensitive(&percent_decode(f, true)))
+    {
+        return Err("sensitive content is refused".into());
+    }
     let mut url = format!("{scheme}://{host}{path}");
     if let Some(q) = kept_query {
         url.push('?');
@@ -582,7 +594,14 @@ pub fn unwrap_paragraphs(input: &str) -> Result<(String, usize), String> {
             _ => out.push(line.trim().to_string()),
         }
     }
-    Ok((out.join("\n"), joins))
+    let joined = out.join("\n");
+    // Hyphen-joining can assemble a secret the input
+    // guard could not see (`ghp_abcdefg-\nhij…`); the
+    // output must be re-checked, not just the input.
+    if looks_sensitive(&joined) {
+        return Err("sensitive content is refused".into());
+    }
+    Ok((joined, joins))
 }
 
 /// Wrap prose lines at `width` columns on word boundaries.
@@ -813,6 +832,12 @@ pub fn run_pipeline(input: &str, steps: &[SmartStep]) -> Result<(String, Pipelin
     };
     for step in steps {
         let (next, changes) = step.apply(&text)?;
+        // A step can assemble a secret from fragments the
+        // input guard passed; never hand back output that
+        // looks sensitive.
+        if looks_sensitive(&next) {
+            return Err("sensitive content is refused".into());
+        }
         report.steps.push((step.token(), changes));
         text = next;
     }

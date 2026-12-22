@@ -4475,9 +4475,12 @@ mod tests {
     #[test]
     fn payload_sensitive_decoding_dropped_silently() {
         // base64 of "password: hunter2secret and more text..."
+        // Proof round 4: an embedded encoding of a secret
+        // assignment makes the whole entry sensitive, so the
+        // scanner refuses it outright (fail-closed) instead
+        // of scanning and dropping the payload.
         let encoded = "cGFzc3dvcmQ6IGh1bnRlcjJzZWNyZXQgYW5kIG1vcmUgdGV4dCBoZXJlIHRvIHBhZCB0aGUgYmxvY2sgb3V0IGZ1bGx5";
-        let report = scan_payloads_text(&format!("note {encoded}")).unwrap();
-        assert!(report.payloads.is_empty(), "{:?}", report.payloads);
+        assert!(scan_payloads_text(&format!("note {encoded}")).is_err());
         assert!(scan_payloads_text(SECRET).is_err());
         assert!(scan_payloads_entry(&secret_entry(9, MON_10)).is_err());
     }

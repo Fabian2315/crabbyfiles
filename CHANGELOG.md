@@ -7,6 +7,724 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer file operations: conflict/progress semantics depth (2026-12-21)
+- Folder-into-folder copy is a merge under Fail/Skip/Overwrite
+  (policy decides conflicting files inside; Rename keeps both
+  trees), instead of Skip/Fail abandoning the whole subtree.
+  Keep-both naming never clobbers a broken symlink and increments
+  an existing ` (n)` counter. Copy reports count only landed
+  files/bytes, not skipped items or partial failed bytes.
+- Cross-volume move (sequential and parallel queue) preserves
+  symlinks as links and in-tree hardlinks as hardlinks, like a
+  same-volume rename; overwrite-copy onto another link to the
+  same inode is a no-op. Windows hardlink identity is not yet
+  detected, so pairs copy independently there.
+- Pause/cancel now land between delete items, trash copy chunks,
+  and verification hash chunks; sequential verification matches
+  the parallel engine (merge leftovers pass, missing fails,
+  folder links verify as trees). Parallel planning treats
+  case/normalization-colliding destination names (NFC/NFD, ß,
+  ligatures) as duplicates and runs them sequentially.
+- Honest limits: conflict prompts are still per top-level item
+  (no per-file prompt inside a merge yet); real Windows/macOS
+  hardware proof for link/hardlink paths is still owed.
+### Browser: HTML form semantics depth (2026-12-21)
+- Constraint validation aligned to spec: WHATWG email grammar
+  (no domain dot required), HTML floating-point grammar for
+  number/min/max/step (invalid step falls back to the default,
+  step base is min else default value, week step counts weeks),
+  strict temporal grammar (fixed-width fields, week-53 years),
+  value sanitization before validation/submission (email/url
+  whitespace, text newline stripping, invalid number/date
+  empty, color/range never suffer constraints), length limits
+  dirty-only and counted in UTF-16 units, bad-input reported
+  only for edited values, required select placeholder rule.
+- Form data: `dirname` direction entries, hidden `_charset_`
+  submits UTF-8, CRLF normalization for every entry name/value,
+  file names submitted as basename only, caller multipart
+  boundaries validated against header injection, submitter
+  overrides only from a real enabled submit button, enumerated
+  attributes (`type`/`method`/`enctype`) no longer trimmed.
+- Reset/defaults: per-control `default_value`/`default_checked`/
+  `default_selected` plus `Form::reset()`; `dirty` tracking on
+  shell edits. Label association: `id` + associated `<label>`
+  texts (`for=` first-id-wins, wrapping, nested labels, hidden
+  inputs not labelable) on every control. `dir=auto` inherits
+  direction rather than resolving content bidi (documented).
+  AI-assisted (Muse, chief lane 2).
+### Mail: MIME/message-format hostile corpus (2026-12-21)
+- New corpus (`crates/crabby-mail/tests/mime_hostile_corpus.rs`,
+  15 tests) over RFC 5322/2045-2049 parsing+generation round
+  trips, and the gaps it found are fixed: group addresses
+  (`Team: a@x, b@y;`, empty `undisclosed-recipients:;`) and
+  comments in address lists/`From:` now parse; bare CR is a
+  header/multipart line break (no smuggled-header
+  disagreement); Content-Type CFWS/comments and
+  token/token validation; Content-Transfer-Encoding comments;
+  `multipart/digest` parts default to `message/rfc822`;
+  Content-Disposition filename wins over Content-Type name;
+  charset label aliases (`latin-1`, `cp819`, `ms1252`,
+  `iso-8859-1:1987`, ...) and UTF-8 BOM stripping;
+  quoted-printable transport-padding decode plus a QP
+  encoder used on compose/.eml export when a body line is
+  over-long or carries trailing WSP/controls.
+- Generation hardening: ASCII display-name specials are
+  quoted (`"Doe, John" <...>`), unfoldable subject/extra-
+  header tokens and non-ASCII extra-header values are
+  encoded-words, extra headers may not spoof
+  Received/Authentication-Results/DKIM/ARC/Resent-*,
+  U+2028/U+2029 injection is refused, Message-ID must be
+  exactly one angle pair, a body quoting the predictable
+  MIME boundary lengthens the boundary instead of refusing
+  to send, Autocrypt folding cannot slice mid-char, and
+  .eml export validates attachment content types, emits
+  RFC 2231 filenames, one Content-Type per part, and a
+  single unspoofable Message-ID.
+- Honest limits: offline corpus only — real-server
+  (IMAP/SMTP) interop and other-client .eml import are
+  still owed; multi-byte charsets (Shift_JIS/GB18030/EUC)
+  still fall back to lossy UTF-8; quoted local parts and
+  domain-literal addresses are still refused; duplicate
+  singleton headers (two `From:`) still read first-wins.
+### Backup retention/scheduling + restore-point integrity (2026-12-21)
+- Retention planners agree on "newest": future-dated snapshots no
+  longer displace daily/weekly/monthly tier winners or consume
+  keep-last slots in the GFS planner or the simple retention
+  executor (the full retention planner already excluded them);
+  duplicate/empty snapshot ids are keep-wins and never emitted
+  for pruning; simple retention sorts its input instead of
+  trusting catalog order. Seeded model tests pin GFS thinning,
+  retention invariants, and schedule `next_after` against naive
+  spec/minute-stepping models; invalid schedules fail closed
+  (`None`) instead of computing a run time from non-clock numbers.
+- Interrupted backups are visible and discardable:
+  `list_partial_snapshots` / `discard_partial_snapshots`
+  (lock-held, real directories with well-formed partial names
+  only, symlinked/malformed refused, optional minimum age,
+  history recorded). Discard is the resume path -- ingested
+  chunks stay in the store and the next backup reuses them; a
+  partial manifest is never promoted. `catalog_consistency`
+  names chain issues, partials, unparseable and
+  symlinked/non-directory entries; after a prefix prune the
+  oldest remaining parent is the expected warning. The
+  retention executor refuses to prune through a duplicate id,
+  a directory/manifest mismatch, another job's manifest, or
+  the newest snapshot.
+- Restore to a non-empty target: a directory/non-regular entry
+  where a file belongs and a file ancestor are named conflicts
+  in the plan (Fail under Overwrite/FailOnConflict, Skip under
+  SkipExisting/KeepNewer, Rename under KeepBoth) instead of
+  failing mid-restore; KeepBoth renames never land on another
+  manifest entry's destination. Execute preflight hash-verifies
+  every chunk and legacy source before any write, so a corrupt
+  (including same-size) or missing chunk refuses the whole
+  restore with no partial tree; duplicate landing destinations
+  in a fabricated plan refuse. Verify classifies missing vs
+  corrupt chunks exactly when both are present.
+- Honest limits: partial discard is explicit (no daemon
+  auto-discard), age gating trusts directory mtime, GUI/CLI/
+  agent surfaces for partial/catalog reports are not wired yet,
+  and real Windows/macOS restore/retention proof is still owed.
+  AI-assisted (Muse).
+### Task Manager: canonical process-tree model (2026-12-21)
+- One model (`proctree`) now decides what a flat snapshot means
+  as a tree for every consumer — tree view, subtree/rollup
+  accounting, ancestor chains, health findings, agent guards
+  and end-tree plans previously each re-derived it and could
+  disagree on hostile snapshots. Rules: first row per pid wins
+  (duplicates never double-count CPU/RSS or appear twice),
+  pid 0 dropped, and a parent link to a pid reused by a
+  process younger than the child (Linux start-time check) is
+  severed — the child is an orphan/root, so ending the reused
+  pid's tree can no longer sweep in an unrelated older process.
+  Unknown start times (Windows/macOS samplers) keep the link.
+- End-task safety: protected rows (kernel/system parentless
+  processes and Windows critical processes such as
+  `lsass.exe`/`csrss.exe`/`smss.exe`, by name) are refused by
+  the GUI kill, the agent guard, and end-tree plans (root or
+  any descendant) with a clear reason, instead of a failed
+  `taskkill` after confirmation. A user process borrowing a
+  critical name only protects itself.
+- CPU sort is a total order with hostile values: NaN counts
+  as 0 and infinities clamp, instead of NaN comparing equal
+  to everything (non-transitive comparator).
+- Verified by a deterministic hostile-snapshot corpus (300
+  generated snapshots with duplicates, cycles, orphans,
+  self-parents, pid 0, reused parents) checked against a
+  naive reference model for tree shape, descendant counts,
+  subtree CPU/RSS/thread aggregation, ancestor chains and
+  children-first end-tree ordering, plus sort/filter
+  stability across every key. Real-Windows process proof
+  (critical-process refusal, start-time availability) still
+  owed; no process was signalled by the new tests.
+
+### Performance: sluggish suite apps (2026-12-21)
+- Frame cost was dominated by per-pixel SDF rasterization:
+  every hover repaint re-rasterized the full-window background
+  scene and every card/button interior. Painter now uses
+  analytic span interiors (SDF only on AA edges), ring-band
+  borders, scanline polygon fill, and a cached-layer path;
+  platform coalesces mouse-move/resize bursts and Windows
+  present skips identical frames. Fast paths are pinned
+  bit-identical to the old rasterizer by test. Headless frame
+  bench (1280x820, this VM): ~990ms -> ~17ms Light/Dark,
+  Glass ~65ms (blur remains the next step). Real-Windows
+  smoothness retest still owed.
+
+### Search reference tests (#822)
+- Search: check 60 unit conversions and eight compound calculations
+  against reference values, and reject a nonsense unit in both quick
+  answer paths (#822, tests only).
+
+### Browser TLS on Windows: native ROOT certificate store
+- Fix for the v0.2.0 real-Windows failure where every HTTPS page
+  (e.g. google.com) failed with "no system CA bundle found (set
+  SSL_CERT_FILE)": `foundation::tls_client::RootStore::from_system`
+  only looked at `$SSL_CERT_FILE` and Unix PEM bundle paths, none
+  of which exist on Windows. On Windows it now loads trust
+  anchors from the OS `ROOT` certificate store (local-machine +
+  current-user, merged and deduplicated) via hand-declared
+  CryptoAPI (`crypt32`) FFI — no new dependency, no embedded
+  roots. `$SSL_CERT_FILE` still wins on every platform; Unix
+  bundle paths remain a later fallback. Because browser, mail,
+  calendar, widgets, and the quarantined rustls prototype all
+  load roots through this one path, they all gain the fix.
+  Honest limit: a Microsoft Trusted Root Program root Windows
+  has not yet cached in `ROOT` (it downloads some on demand
+  during its own chain building) is not enumerated until cached.
+  Real-Windows verification still owed.
+### Mail: blank white window on launch fixed (2026-12-21)
+- Crabby Mail's event loop gated painting on background changes
+  only (sync/poll results, pending sends). On a fresh launch --
+  demo mailbox, no configured account -- all of those are false,
+  and window events never marked the frame dirty, so no frame was
+  ever presented and the window stayed blank white (reported on
+  the v0.2.0 standalone Windows build; other apps painted their
+  first frame unconditionally). The loop now paints the first
+  frame unconditionally and repaints on any window event, like
+  Crabby Calendar; an unhandled key no longer cancels a pending
+  paint, and `present` receives the framebuffer's real (non-zero)
+  size. Regression tests pin the fresh-launch paint decision and
+  assert the first-frame scene is non-blank in Light/Dark/Glass.
+  Real-Windows retest of a rebuilt standalone is still owed.
+### UI library quality pass: neutral OS design system (2026-12-21)
+- **Palette**: suite chrome moves from navy/cream/orange-everywhere
+  to neutral WinUI/Explorer layering (Light: #f3f3f3 mica chrome,
+  #f9f9f9 nav, white content; Dark: #202020/#2b2b2b/#272727
+  charcoal; Glass: neutral frost over a deep neutral gradient,
+  reading surfaces opaque). Crab orange is reserved for primary
+  actions, selection and focus. New tokens: `accent_ink` (accent
+  as AA text, split from the accent fill), `focus`, `divider`,
+  `disabled_ink`, `shadow`; `ui::Theme` gains `control_pressed`,
+  `accent_hover`/`accent_pressed`, `focus_ring`, `divider`,
+  `text_disabled`, `shadow`. Every text ink now meets WCAG AA on
+  every resting surface in all three themes (pinned by test);
+  previously Light faint text measured 3.2:1 and white on the
+  accent gradient top 3.6:1.
+- **Materials**: flat fills + hairline strokes everywhere; the
+  per-panel gradients, white top sheens, card shadows and orange
+  hairlines are gone. Buttons are flat with a stronger bottom
+  stroke, fields get a WinUI accent underline when focused,
+  segmented controls raise a quiet card segment instead of an
+  orange pill, dialogs keep the only real shadow. Radius scale
+  4/6/8/12, title bar 48px, status bar 28px, integer type scale.
+  App windows no longer paint a wallpaper scene under content.
+- **Text**: emphasis uses a real semibold/bold system face
+  (`load_ui_font_semibold`) instead of double-striking the
+  regular face; bold labels are measured/fitted in the drawn
+  weight. Font discovery prefers Segoe UI on Windows and SF on
+  macOS, and never picks a medium/semibold face for body text.
+- **Widgets**: `ui::Button`/`TextField` paint the same rounded
+  flat control material instead of square fills. Notes' forked
+  chrome (hardcoded white-on-navy title/sidebar/status) migrated
+  to the shared tokens; nav selection is soft tint + accent bar.
+### Browser: DOM event-dispatch ordering depth
+- WHATWG DOM dispatch vectors (AI-assisted, Muse Spark):
+  capture from the global node through ancestors, target
+  listeners in registration order, bubble back up;
+  `stopPropagation` in capture now stops before the target
+  (same-node listeners still run), `stopImmediatePropagation`,
+  legacy `cancelBubble`, one shared event object with
+  `eventPhase`/`currentTarget`/`composedPath()` (empty after
+  dispatch), and per-type bubbles/cancelable tables (focus/
+  scroll/mouseenter do not bubble; input/change/scroll
+  cannot be canceled).
+- Listener registration depth: duplicate registrations
+  ignored, `removeEventListener` matches capture and never
+  removes `on*` property handlers, removal/addition during
+  dispatch follows inner-invoke snapshot rules, `once`
+  listeners are removed before invocation, `passive`
+  listeners cannot `preventDefault`, the `signal` option
+  removes on abort (already-aborted registers nothing,
+  non-signal throws), and `handleEvent` listener objects
+  work. Detached `createElement` nodes are their own
+  propagation root instead of leaking onto window.
+- Synthetic dispatch: `dispatchEvent` on elements,
+  document, and window/global reuses the script's event
+  object (init bubbles/cancelable/composed, `CustomEvent`
+  detail, untrusted), returns false exactly when a
+  cancelable event was prevented, and hostile inputs fail
+  explicitly (non-Event argument TypeError, re-dispatch
+  while dispatching InvalidStateError instead of unbounded
+  recursion, non-callable listener TypeError). Honest
+  limits: window/document share one merged global listener
+  node, and there is no shadow DOM yet, so no retargeting.
+
+### Browser: URLSearchParams + Fetch Headers/Request-init spec depth
+- WHATWG URL/Fetch spec vectors (AI-assisted, Muse Spark):
+  urlencoded parse/serialize edge cases (invalid percent/UTF-8
+  to U+FFFD, `;` not a separator, encode set incl. `~`/`*`),
+  header normalization/combining/sort-and-combine iteration,
+  `getSetCookie`, live FormData/URLSearchParams iterators,
+  method normalization (PATCH/custom keep case), and hostile
+  inputs failing explicitly.
+- Fixes the vectors exposed: header names/values are now
+  validated (token names, no CR/LF/NUL/>U+00FF values, no
+  silent trimming); Headers guards implemented (request /
+  response / request-no-cors -- forbidden headers such as
+  Cookie/Host/Content-Length/Sec-*/Proxy-* are dropped and
+  never sent by fetch); missing-argument and pair-length
+  TypeErrors; `has`/`delete` value argument only for
+  URLSearchParams; Request/Response/fetch init validate
+  method (CONNECT/TRACE/TRACK forbidden), mode/credentials/
+  cache/redirect/referrerPolicy enums, GET/HEAD body ban,
+  null-body statuses, and statusText; Request inherits and
+  clones mode/credentials/cache/redirect/referrer/keepalive/
+  integrity/signal; URLSearchParams/FormData bodies set their
+  Content-Type on Request/Response as fetch already did.
+### Settings schema versioning + Notes causal merge (Chief lane 5)
+- Settings: `meta.schema_version` (current 1) gates
+  `settings.toml`. Pre-versioning (v0) files migrate in place:
+  legacy shell-era aliases (`personalization.theme/accent`,
+  `appearance.density_preset`, `display.scale_pct`,
+  `accessibility.text_scale_pct/reduce_motion/large_cursor`,
+  `power.plan`, `update.auto`, `time.language`) fill canonical
+  keys only when absent and exactly valid; canonical wins,
+  invalid aliases are never laundered, legacy/unknown keys are
+  preserved, migration is idempotent. Future or malformed
+  schema versions and corrupt/unreadable/non-regular files fail
+  closed: defaults in memory (`schema_blocked`), the original
+  is preserved, and save refuses to overwrite it (re-checked at
+  save time). `apply_to_config` stamps the version but never
+  downgrades a future stamp.
+- Notes sync: three-way merge now honours causal dominance —
+  when one side's vector clock strictly dominates the other's
+  (both present), the dominated record is an ancestor and the
+  dominating side pushes/pulls (including deletes) instead of
+  manufacturing a conflict copy. Concurrent, equal, or empty
+  clocks still conflict; timestamps never pick a winner.
+  Conflict-copy re-apply dedupe compares the full content hash
+  (tags/pin/reminder/attachments), so a same-name/same-body
+  remote version with different metadata inserts instead of
+  being silently dropped.
+
+### Files: batch-rename + undo journal depth (chief lane 1, AI-assisted)
+- Undo/redo/recovery now assess rename-like journal steps
+  jointly as a mapping instead of per-step: swaps, chains, and
+  cycles (both/middle names occupied) no longer read as
+  ambiguous manual-review, and their inverse/forward moves are
+  ordered and staged through temp names like the planner.
+  Genuinely indistinguishable states (pending swap, both names
+  present) still fail closed to manual; recorded step states
+  break occupancy ties, with `Undone` transactions reading
+  `Done` steps as currently reversed so redo of a swap works.
+- Name collision keys are canonical-equivalence keys (new
+  `unicode_norm` module: Unicode 15.0 canonical decomposition,
+  combining-class ordering, Hangul, case folding beyond
+  lowercase): NFC vs NFD, combining-mark order, final sigma,
+  micro sign, and long s spellings now collide in the batch
+  planner, preview analysis, and journal assessment, matching
+  APFS/NTFS; normalization-only renames stage like case-only.
+- Pattern batch rename (`rename.rs`) no longer flags chain
+  targets that are another row's moving source as conflicts
+  (a1->a2, a2->a3 executes), flags duplicate sources in
+  preview, and rejects superscript reserved names
+  (COM\u{b9}..COM\u{b3}, LPT\u{b9}..LPT\u{b3}).
+- Seeded generated tests: 300 random rename mappings vs a
+  naive no-overwrite model, 40 random permutations through
+  execute + journal undo + redo with content checks, hostile
+  journal truncation/byte-flip decode failing closed.
+### Office + Store: round-trip hostile depth, sealed own formats (chief lane 4)
+- Office own formats are now sealed v2 (`CRABDOC 2`,
+  `CRABSHEET 2`, `CRABWORKBOOK 2`, `CRABDECK 2`): an
+  `end|<lines>|<checksum>` terminator makes any truncation
+  or mutation fail explicitly instead of loading as a
+  shorter, different document. Legacy unsealed v1 files
+  still load. The `CRABSHEET` reader is now strict like
+  Writer/Slides (unknown records, bad addresses defaulting
+  to A1, duplicate cells, `NaN` column widths and orphan
+  records are refused), and a filter top/colour/dynamic
+  record no longer replaces the whole filter column, losing
+  its allowed values and custom criteria. Whitespace-only
+  slide shape text survives `.pptx`/`.odp` import.
+- Seeded generated-document round-trips across all six
+  package formats plus the own formats, package truncation
+  sweeps, and mutation sweeps that must never panic
+  (`crates/crabby-office/src/roundtrip.rs`).
+- Store install journal: canonical decode only (exact field
+  order, LF-terminated; truncation/reorder/CRLF refused),
+  `begin_install` creates the journal no-replace (hard-link)
+  so concurrent begins cannot overwrite each other, and an
+  exhaustive recorded-state x artifact recovery matrix
+  test pins roll-forward/roll-back/refusal + idempotence.
+
+### Files: folder-compare + duplicate detection vs naive model (#826)
+- Model/property tests: 120 generated tree pairs vs a naive
+  classification model (Always/WhenSizeMatches/Never hashing,
+  same-size-different-bytes, case-only spellings, empty
+  files/dirs, type conflicts), 150 generated duplicate-candidate
+  sets vs a naive content model, and 25 generated on-disk trees
+  for the duplicate finder. Symlink policy pinned: links inside
+  a tree are compared by target and never followed; duplicate
+  finder never follows or counts links, including a linked root.
+- Fixes the model exposed: cross-side case-only spellings
+  (`Case.txt` vs `case.txt`) are reported and sync planning
+  conflicts them in every mode instead of copy-then-delete
+  destroying the survivor on case-insensitive volumes;
+  `Always` hashing now covers right-only and type-conflict
+  files; a hash failure never reads Identical; symlink mtimes
+  drive update/two-way planning; an empty folder at the depth
+  bound no longer claims truncation; non-UTF-8 names mark the
+  scan partial instead of lossy-merging entries.
+- Duplicate planner: proven-distinct pending copies are no
+  longer provisional deletes (jointly-possible set only),
+  provisional keeper prefers a known-hash anchor that can
+  duplicate another member, duplicate-path ties resolve
+  input-order-independently, extended-length Windows system
+  paths (`\\?\C:\Windows`) are system paths, and keeper
+  mtime ranking is exact at i64 extremes. Finder: deterministic
+  walk/group order regardless of root order, unreadable folders
+  reported as skipped, cap counts only new files, partial hash
+  refuses changed files, wasted-byte and cleanup reclaim sums
+  saturate.
+### Browser: URLPattern spec vectors + semantics fixes (#828)
+- 50+ WHATWG URLPattern spec vectors (string patterns, init
+  dictionaries, base-URL inheritance, getters, invalid
+  patterns, pathological-pattern bounds) in
+  `crates/crabby-browser/src/urlpattern.rs`, cross-checked
+  against a spec-conformant implementation.
+- Fixes: optional/repeated groups claim their preceding
+  `/`/`.` prefix and repeated captures join with it;
+  absent port/pathname/search/hash default per spec
+  (default port `""`, pathname/search/hash `*`, hash-only
+  pins search `""`); default-port, dot-segment and
+  percent-encoding canonicalization; init delimiter
+  stripping (`https:`, `?q`, `#h`) and base-inheritance
+  matrix; duplicate/invalid group names, empty/non-ASCII/
+  capturing custom-regex groups, stray braces and doubled
+  modifiers are constructor errors; `hasRegExpGroups` only
+  for custom-regex groups; `ignoreCase` option wired
+  through the JS `URLPattern` binding, with spec
+  init-input and `inputs` echo behaviour.
+- Known gaps: no IDNA/punycode; pathname-only string
+  pattern without a base and IPv6 literals in constructor
+  strings are accepted where the spec throws.
+### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
+- Calendar: 18-zone VTIMEZONE round-trip corpus (southern
+  hemisphere, half/quarter-hour, seconds-precision LMT,
+  negative-DST, dateline-skip) and 19-zone JSCalendar corpus pin
+  offsets, 2026 transitions and UTC instants across
+  import/export/re-import with empty warnings/losses. Embedded
+  tz table gains Kathmandu, Tehran, Kabul, Yangon, Pyongyang,
+  Eucla, Lord Howe (half-hour DST), Norfolk, Apia, Kiritimati,
+  Marquesas, Niue, Asuncion and Punta Arenas, which previously
+  imported as offset-unresolved.
+- Calendar fixes: JSCalendar unknown/empty `timeZone` is now a
+  named loss (non-string is malformed) instead of silently
+  floating/unresolved, and a custom zone's VTIMEZONE definition
+  rides in a `crabbyfiles.com:vtimezone` vendor property so it
+  round-trips. Hostile VTIMEZONEs warn explicitly: absurd
+  offsets outside -12:00..=+14:00 (kept as written), repeated
+  singleton properties, observance without DTSTART, floating
+  LAST-MODIFIED (dropped, not re-exported as UTC), RDATE/EXDATE
+  with TZID or non-DATE-TIME VALUE, nested VTIMEZONE, and
+  RDATE/definition floods (capped).
+- Mail: Sieve corpus of 14 RFC 5228-shaped scripts pinned to
+  AST/action shapes, every-prefix truncation + seeded mutation
+  sweep, and nesting/string/script bombs plus unsupported
+  extension commands/tests/tags failing explicitly.
+### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
+- **Store:** 400 seeded generated catalogs (cycles, diamonds,
+  conflicts, prerelease-only satisfiers, revoked offers) now
+  check `resolve_install_full` against brute-force enumeration
+  of every installed/offered assignment. Real gaps the model
+  found and fixed: two required ranges could pin the installed
+  build and block instead of updating to the offered build
+  satisfying both; a prerelease-only app could not be requested
+  (the synthetic any-range applied the `*` prerelease gate);
+  a plain-pulled app's own ranged relations were unexamined
+  (mixed plain/ranged cycles invisible, required ranges
+  unchecked); a conflict declared only by an installed app did
+  not block; a revoked offered build blocked a dependency the
+  installed build already satisfied, while a revoked installed
+  build counted as satisfied; duplicate installed records were
+  last-wins in the batch resolver; a recommended inclusion
+  could block a later required conflict instead of dropping;
+  and `plan_optional` recursed without a depth bound
+  (`MAX_OPTIONAL_DEPTH` 128 now refuses by name). Range
+  semantics themselves are unchanged (`*` still excludes
+  prereleases for declared relations).
+- **Backup:** restore onto a clean tree is now diffed entry by
+  entry against the source (kind, bytes/link target, mode,
+  mtime, empty dirs, hard-link inode sharing, anchored /
+  dir-only / negated excludes) on Linux. No fidelity gap
+  found; symlink mtimes remain the documented unrecorded limit.
+### Search quick answers vs reference values (#822) + Task Manager units
+- 65 unit-conversion reference cases (NIST SP 811 exact factors,
+  IEC decimal-vs-binary data units, temperature offsets pinned)
+  and 32 compound calculator cases; nonsense (`5 blorks to kg`)
+  yields no answer card. Fixes found by the audit: bare `ton`
+  silently meant tonne, so it is now refused as ambiguous
+  (`short ton`/`long ton`/`metric ton` answer exactly); spaced
+  fractions (`1 / 2 inch in mm`) parse; digit-free math (`cos(pi)`) evaluates; compound measures
+  (`5 ft 6 in in cm`, `1 h 30 min in minutes`) convert; US
+  volume and thermochemical calorie labels say so. Known calc
+  gaps pinned: `(-8)^(1/3)` has no answer, `200+10%` is postfix
+  percent (200.1), not shopping percent.
+- Task Manager `human_kb`/`human_bytes`: rounding promotion
+  (never `1024 MiB`), TiB/PiB units, and byte counts no longer
+  truncated to KiB before formatting.
+
+### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
+- **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), detailed below:
+  Terminal VT chunk-boundary equivalence (PR #812), Editor rope
+  model sweep (PR #813), Calculator numeric corpus (PR #814),
+  Office formula corpus (PR #815), Browser CSS fixtures (PR #816),
+  Clock DST vs tzdata (PR #817), Calendar RRULE reference cases
+  (PR #818). Nineteen merged PRs total; credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- **Two PRs merged from [ItsYoshiSaikono](https://github.com/ItsYoshiSaikono)**:
+  Notes search on a 5,000-note corpus (PR #802) and ZIP/TAR
+  extraction verified with Python (PR #819); credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- Remy proof round 5 (hostile/false-ready depth) merged across
+  Paint, Calculator, Clock, Text Editor, Shell, Archive, Terminal,
+  Clipboard, and Image Viewer (PRs #803–#811).
+
+### Office formula corpus: *IFS, MATCH/INDEX, wildcards (#759)
+- `sheet` tests pin 72 formula cases against Excel/LibreOffice
+  documented semantics (hand-computed, not run in either):
+  SUMIFS/COUNTIFS/AVERAGEIFS criteria operators (`>=`, `<>`, text,
+  concatenated), `*`/`?`/`~` wildcard escapes, empty ranges, shape
+  and type mismatches, error cells; MATCH exact/approximate
+  (ascending and descending)/wildcard; INDEX 2-D; error propagation.
+  Four known gaps are pinned at their current result for follow-up
+  (blank cells vs numeric and `<>` criteria, `"#N/A"` text
+  criteria, 2-D MATCH).
+- Fix: an error in a matched value cell of SUMIF/AVERAGEIF/SUMIFS/
+  AVERAGEIFS/MAXIFS/MINIFS is now the result (as in Excel); before,
+  it was silently skipped, so `SUMIFS` over a `#N/A` returned a
+  partial sum.
+
+### Clock DST rules vs system tzdata (#769)
+- `dst.rs` tests now check 2024-2027 DST transitions for 10 catalogue
+  zones (Europe/London, America/New_York, Africa/Cairo,
+  Australia/Sydney, Australia/Adelaide, Pacific/Auckland,
+  Asia/Jerusalem, America/Santiago, America/Havana, America/St_Johns):
+  78 instants to the second with offsets before/after and the DST
+  flag, plus 312 wall-time probes that pin the gap/fold policy
+  (`Nonexistent` names the spring-forward instant, `Ambiguous` lists
+  the daylight occurrence first, one hour apart). Expected values were
+  generated with Python `zoneinfo` against system tzdata 2026f.
+- Fix: Havana no longer falls back on 2026-11-01. tzdata 2026f keeps
+  Cuba on -04 until 2027-11-07; the engine had it back on -05 from
+  November 2026 to March 2027.
+- Known gaps, documented in the tests: Australia/Lord_Howe (30-minute
+  DST), Pacific/Chatham (+12:45) and Asia/Beirut (no Lebanon rule
+  family) are not in the catalogue and cannot be represented by this
+  rule engine.
+
+### Calendar RRULE reference cases (#763)
+- `ics` tests pin 31 dated recurrence expansions against
+  python-dateutil output (BYWEEKNO, BYYEARDAY, BYSETPOS, WKST,
+  leap-year Feb 29 series, EXDATE removing the first instance, and
+  DST-adjacent New York / Berlin local times with UTC instants),
+  including the RFC 5545 section 3.8.5.3 examples they reproduce,
+  plus COUNT+UNTIL in one rule (refused per RFC; the event imports
+  without recurrence, documented as a known gap).
+- Fix: a UTC `UNTIL` (the form RFC 5545 requires with a `TZID`
+  DTSTART) and UTC `EXDATE`/`RDATE` values on a zoned series were
+  compared as wall times, so `UNTIL=...T130000Z` on a New York 09:00
+  series kept one occurrence too many and a UTC EXDATE never removed
+  its instance. They are now converted into the series' zone.
+
+### Community contributor: ezherulutas, second round (2026-12-20)
+- **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), each claimed from the
+  agent-ready issues and detailed below: Paint codec sweeps
+  (PR #787, closes #767), Browser public-suffix vectors + exception
+  fix (PR #790, closes #761), Store version-range corpus + non-ASCII
+  refusal (PR #791, closes #772), PDF CMap sweep + bfrange fix
+  (PR #799, closes #756), Mail TNEF/RTF sweep + panic fix
+  (PR #800, closes #760), Media subtitle/lyrics sweep + dropped-line
+  counting (PR #801, closes #758). Twelve merged PRs in one day;
+  credited in `CONTRIBUTORS.md` and `README.md`.
+
+### Terminal VT stream chunk-boundary equivalence (#766)
+- `vt_stream` tests feed a 30-entry corpus (CSI incl. C1/private/
+  flood/DEL padding, OSC/DCS/APC/PM/SOS with BEL/ST/C1 ST, ESC
+  intermediates, CAN/SUB/ESC aborts, UTF-8 of every length and
+  grapheme clusters) split at every byte offset, byte-at-a-time, and
+  at seeded multi-cut points, and assert identical events (text runs
+  coalesced), stats and pending parser state.
+- Invalid UTF-8 inside OSC payloads, CSI parameters and ESC
+  intermediates has asserted behaviour; every truncated prefix
+  finishes without panic and reports exactly one end-of-stream abort.
+
+### Editor rope vs String model sweep (#765)
+- `rope` tests now run a seeded (in-test SplitMix64) sweep of
+  7,000 random insert/delete/replace/split+concat/rebalance ops
+  over 5 seeds, from an empty doc and from a multi-chunk CRLF +
+  multi-byte document, asserting byte-identical text and agreeing
+  char/line/column/slice queries plus offset round-trips after
+  every op.
+- Fix: deleting a span that covered a whole chunk (e.g. from a
+  chunk seam to the end) left an empty chunk among others, so
+  `Rope::validate` failed; empty chunks are now dropped after a
+  delete.
+
+### Calculator numeric correctness corpus (#768)
+- `engine` and `convert` tests pin 74 results against high-precision
+  references (Python mpmath at 50 digits on the exact binary64 input,
+  or `decimal` from the unit definitions), each citing its source and
+  tolerance: trig near poles in radians and degrees, erf/erfc into the
+  tail, lgamma/gamma, population statistics, frequency (rpm/Hz),
+  temperature absolute and difference, length/mass.
+- 22 out-of-domain inputs (`ln(-1)`, `asin(2)`, `atanh(1)`,
+  `lgamma(-1)`, `tan(90)` in degrees, ...) are asserted to be
+  `CalcError::Domain`, never a NaN result. No divergence needed a fix;
+  `gamma(170.5)` is ~2.2e-13 relative off (exp of lgamma), pinned at
+  1e-12 and below the 12-digit display.
+
+### Browser CSS var()/calc()/border-radius fixtures (#762)
+- 26 inline fixture pages in `engine.rs` tests assert computed and
+  laid-out values through the real cascade: `var()` fallbacks,
+  inheritance and cycles (11), `calc()`/`min()`/`max()`/`clamp()`
+  with mixed units (9), and `border-radius` resolution, overlap
+  scaling and rounded overflow clipping (6). Each expected value
+  carries its arithmetic in a comment.
+- var() cycles resolve per CSS Variables 1: every member is
+  guaranteed-invalid, a use-site fallback applies, and without one
+  the declaration unsets (no earlier cascaded value revives).
+- Fix: `em` in other properties now resolves against the element's
+  final `font-size` wherever it sits in the rule;
+  `width: calc(10em + 5px); font-size: 20px` gave 165px, now 205px.
+- Known gaps pinned as current behaviour: a substituted value invalid
+  for its property keeps the earlier value; `min()`/`clamp()` needing
+  the percentage basis are dropped; declaration-level `rem` uses a
+  fixed 16px root and `vw` a fixed 1200px viewport; a mixed
+  `calc(% - px)` radius is rejected.
+
+### Browser public-suffix test vectors (#761)
+- `public_suffix` tests now embed 53 canonical Public Suffix List
+  vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
+  trailing-dot / IP-literal / private-suffix vectors, assert
+  `same_site` symmetry, and list the 25 canonical vectors that
+  depend on unshipped rules as known gaps with reasons.
+- Fix: PSL exception rules now also apply to hosts under the
+  exception (`www.city.kobe.jp` -> `city.kobe.jp`,
+  `www.www.ck` -> `www.ck`); before, only the exact exception
+  host matched.
+
+### Store version-range edge corpus (#772)
+- `version_range` tests pin 52 match and 66 error cases (prerelease
+  ordering, `^`/`~`/wildcards, overflow, whitespace, non-ASCII), assert
+  that a match-everything range needs an explicit spelling, and sample
+  `Version` ordering for total-order laws.
+- Fix: `VersionRange::parse` refuses non-ASCII input; Unicode whitespace
+  was trimmed or split on, so `"\u{3000}*"` silently became `*`.
+
+### PDF ToUnicode CMap mutation sweep (#756)
+- `parse_cmap` tests: every prefix truncation of three valid CMaps,
+  600 seeded byte-flips with bounded entries/codespaces/decode
+  output, declared-count and 2^32 range bombs, unterminated
+  sections and strings.
+- Fix: an array `bfrange` ending at `<FFFFFFFF>` no longer lets
+  extra array elements overwrite the range's last code.
+
+### Mail TNEF (winmail.dat) mutation sweep (#760)
+- `decode_tnef` / `decompress_rtf` gain seeded (in-test xorshift)
+  sweeps: raw byte-flips, checksum-valid mutations and prefix
+  truncations inside every attribute value (so they reach the MAPI
+  property parser and the RTF decoder), compressed-RTF prefix and
+  flip sweeps, an LZFu back-reference expansion bomb capped at the
+  declared size / `MAX_RTF_BYTES`, and attachment length fields
+  that lie (attribute length, MAPI `PR_ATTACH_DATA` length,
+  `PR_ATTACH_SIZE`) refused.
+- Fix: `rtf_to_text` no longer panics when a control symbol or
+  `\'x` escape is followed by a multi-byte UTF-8 character (it
+  sliced mid-char); reachable from a hostile TNEF RTF body.
+
+### Media subtitle/lyrics parser mutation sweep (#758)
+- SRT/WebVTT/ASS and LRC parsers gain every-byte truncation
+  sweeps (cuts inside multibyte chars) and seeded byte-flip
+  sweeps with invariant checks (finite, in-range, sorted,
+  capped cues/lines; lookup never panics).
+- Defined outcomes asserted for end<start and zero-span cues,
+  the one-week stamp bound, out-of-range/negative LRC stamps,
+  clamped offsets, overlapping cues/duplicate stamps, and
+  10k-cue/10k-line files (bounded by the existing caps).
+- Fix: `parse_lrc` stopped scanning at 4000 raw lines, so the
+  truncation notice under-reported dropped lines (10k-line
+  sheet said "2000 dropped", 8000 were). It now scans every
+  line and the count is exact.
+
+### Explorer file-operations safety (2026-12-20, chief lane1)
+- Parallel copy/move now routes files through the partial-file +
+  rename-over path (never writes through a destination symlink,
+  no torn file under the final name on cancel, fifo refusal,
+  broken-link recreation), refuses copy/move into its own
+  subfolder, bounds expansion depth and directory-link cycles,
+  and stages a replaced destination aside during parallel move
+  so a failed cross-device leg restores the old item.
+- Self-copy and trash-into-itself refusals create nothing;
+  unique/rename-suffix names fit the 255-byte component limit;
+  progress fraction is clamped.
+- Batch rename: bounded `{n:width}`, saturating sequence,
+  Unicode-expansion-safe case-insensitive replace, reserved
+  `CONIN$`/`CONOUT$`/`CLOCK$` and bidi/format name refusal,
+  squatter-proof temp names, phase-2 rollback.
+- Trash: saturating ages/prune sums, prune fingerprint binds
+  original path and apply revalidates the live set,
+  `directorysizes` stamp/traversal validation and create-new
+  temp, entry bound counted while queueing.
+- Transfer planner: confirmation token binds bandwidth, lanes,
+  schedule, checkpoints, verify plan and full summary;
+  source-equals-destination blocks; directory-over-file is
+  never scheduled for creation.
+
+### Community contributor: ezherulutas (2026-12-20)
+- **Three fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed),
+  closing the follow-ups their earlier test PRs surfaced: Task
+  Manager history span now measures latest minus earliest sample
+  timestamp instead of last minus first arrival, so a backwards
+  wall-clock step no longer under-reports or clamps to zero
+  (PR #784, closes #783), and Clipboard punycode now ends
+  all-ASCII labels with the RFC 3492 delimiter so they round-trip
+  instead of decoding as digits (PR #785, closes #781; IDNA
+  behaviour unchanged), and Clipboard quoted-printable encode now
+  refuses only when the real encoded length exceeds the output
+  cap instead of a worst-case estimate, with byte-identical
+  output for previously accepted inputs (PR #786, closes #782). Chief integrator verified on the merged
+  tree: all touched crates compile offline, proof3/external
+  targeted tests pass (history, codec/punycode). Credited in
+  `CONTRIBUTORS.md`.
+- **Three test-only PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed) —
+  the first merges through the agent-ready issue funnel, claimed and
+  landed the day the issues opened: Task Manager history
+  boundary/retention/non-finite tests (PR #778, closes #773),
+  Clipboard codec and history-store round-trip/truncation/cap sweeps
+  (PR #779, closes #770; surfaced ASCII-only punycode round-trip and
+  quoted-printable cap findings, filed as follow-ups), and Image
+  Viewer hostile EXIF cases in both byte orders (PR #780, closes
+  #757). Verified locally on main before merge: fmt clean;
+  crabby-clipboard 939+16, crabby-image-viewer 263+22,
+  crabby-task-manager 148+12 tests passing. Credited in
+  `CONTRIBUTORS.md`.
+
 ### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
 - **All five chief lanes landed on main** (merge commits, one
   push): Task Manager refuses reused-pid inspection and
@@ -227,6 +945,1163 @@ version (currently 0.2.0, pre-release; packaging prep on
   2,154 claims in README/architecture/checklist/draft notes
   fixed and duplicated count lines from merges removed.
 
+### Explorer depth: operation journal + recovery (2026-12-19)
+- **Persistent operation journal**: the core `opjournal`
+  model is now wired end to end. The journal loads at startup
+  (recovery decode: torn tail dropped and counted, unreadable
+  file disables recording and is left untouched), is pruned to
+  the newest 200 transactions (interrupted ones never pruned),
+  and is saved atomically on every change. Every undoable GUI
+  action journals as a committed transaction through one
+  funnel: ops-queue copy/move/trash, inline/properties
+  renames, organize and name-audit rename batches;
+  duplicate-cleanup trash (per-file outcomes) and new-folder
+  creation journal directly. Chmod (no journal step kind), OS
+  Recycle Bin/Trash deletes, and sync-apply (counts-only
+  report) are not journaled rather than journaled dishonestly.
+- **Batch rename on the journal planner**: execution now runs
+  the explicit-mapping planner (chains/cycles ordered, temp
+  staging, no-overwrite) with a write-ahead transaction
+  persisted before the first rename, then Committed /
+  PartiallyApplied / Aborted with step states and the failure
+  recorded; a failed write-ahead aborts before touching disk.
+  The batch is one undo step.
+- **Journal browser/recovery dialog** (menu/palette):
+  All / Needs-recovery / Undoable filters, transaction rows
+  with state/date/step tallies, step detail with live
+  applied/not-applied/manual-review verdicts for interrupted
+  transactions, two-step-confirmed rollback and roll-forward
+  (ambiguous steps never guessed, copy/create undo goes to
+  trash), journal undo/redo, prune, reload, copyable report,
+  Enter opens the step location. Startup surfaces interrupted
+  transactions in the status bar; recovery is never automatic.
+  Ctrl+Z/Ctrl+Y fall through to the journal when the in-memory
+  stack is empty, so undo survives restart, and in-memory
+  undo/redo keep the matching journal transaction in step.
+- **Agent**: read-only `files.journal_status` (catalog
+  728 -> 729, measured pin); counts and recent transaction
+  metadata only, recorded paths/labels never disclosed,
+  credential-named transactions excluded and counted. 59 new
+  i18n keys x 7 languages; a11y rows/buttons/actions for the
+  journal dialog.
+
+### Explorer depth: storage/links/organize/duplicates (2026-12-19)
+- **Storage analyzer dialog** (menu/palette): worker
+  `scan_storage_with` with cancel/progress replacing the
+  synchronous treemap-only view; categories, folder rollups
+  with share, extensions, largest, stale (30/90/365/1095-day
+  threshold), age buckets, include-hidden, logical-vs-unique
+  byte honesty, partial-scan note, copyable report, and growth
+  comparison against a per-root snapshot persisted in the
+  config dir. Enter opens the selected folder/file location.
+- **Links and shortcuts dialog**: create symbolic/hard links
+  for the selection (target style, conflict policy,
+  allow-broken; a real file is never replaced), inspect link
+  state/stored/final target/chain/hard-link count, and scan
+  the folder for broken/looping links with repair candidates
+  and two-step-confirmed repoint.
+- **Organize on the rules planner**: preview runs on a worker
+  over a bounded candidate/existing snapshot; collision policy
+  (block/skip/plan-time rename-suffix previewed, never silent
+  at execute time), per-rule matched/ready/shadowed/unused
+  diagnostics, blocked rows with reasons, folders-to-create,
+  optional date+sequence rename template, confirmation token
+  binding execution to the preview, two-step confirmation,
+  live re-validation with no-overwrite guard, temp staging for
+  cycles, one `RenameBatch` undo step. Blocked/truncated
+  plans never execute.
+- **Duplicate finder depth**: hashing moved to a worker with
+  cancel/progress (Esc cancels, partial results discarded);
+  the core detection plan over confirmed groups shows keeper
+  policy, name grouping (N cycles size+affinity/size+name/
+  size-only), safety gates, and confirmed reclaim; C copies
+  the detection report. Trash execution unchanged (two-step,
+  re-hash validated).
+- **Agent**: read-only `files.link_scan` (catalog 727 -> 728,
+  measured pin); credential-named links and credential-named
+  targets are excluded and counted, never named. Storage,
+  organize-plan, and duplicate-detect agent reads already
+  existed and are now matched by GUI surfaces. 87 new i18n
+  keys x 7 languages; a11y rows/buttons/actions for the
+  storage and links dialogs.
+
+### Explorer depth: compare/sync + name audit dialogs (2026-12-19)
+- **Compare/Sync on the core model**: the dialog no longer runs
+  the older library diff synchronously on the UI thread. Compare
+  and apply run on worker threads with cooperative cancel and
+  progress; all five core sync modes (mirror/update both ways,
+  two-way newest), hash modes (size+date / SHA-256 if same size /
+  always), include-hidden, show-identical, verify-copies,
+  type conflicts, case-collision groups, unreadable-item and
+  truncated/cancelled-scan honesty, per-row planned-action
+  badges, plan bytes, dry-run report, copyable report, and a
+  full apply report with diff refresh. Mirror deletes keep the
+  two-step red confirmation and are refused from a partial scan.
+- **Filename portability dialog**: the status-line name audit is
+  now a full dialog (worker scan, per-path rows with localized
+  issue kinds and safe-rename suggestions, fixable/unfixable
+  filter, rename selected, fix-all behind two-step confirmation,
+  rescan, copyable report). Fixes re-validate against the live
+  folder and never overwrite; a fix-all is one `RenameBatch`
+  undo step (new core undo action, partial failures keep the
+  record).
+- **Container archives open in Explorer**: `.iso`, `.cpio`,
+  `.deb`, and `.a` names now pass the archive gate (core already
+  listed/extracted ar/cpio/ISO 9660; magic bytes still verify).
+- **Agent**: read-only `files.compare_folders`,
+  `files.sync_plan`, and `files.name_audit` (catalog 724 -> 727,
+  measured pin); credential-named entries are excluded and
+  counted, never named, and sync-plan summaries are recomputed
+  over disclosed actions only. 62 new i18n keys x 7 languages;
+  a11y rows/buttons/actions for both dialogs.
+
+### Explorer depth: properties/preview/queue/trash/drag-clipboard/a11y (2026-12-19)
+- **Properties Metadata tab** (fifth tab): embedded-tag editing
+  (Title/Artist/Album/Year/Track/Genre/Composer/Comment) over
+  the core ID3v2/FLAC/PNG/JPEG model, batch edits with counted
+  failures, only user-edited fields apply (edited-empty removes,
+  untouched blank never mass-removes), preserve-modified-time
+  toggle, confirmation-gated Remove personal info, and
+  Copy properties as text. Tab/Ctrl+1..5/Enter/Esc keyboard.
+- **Preview handlers**: pane and quick look name the handler
+  that claimed the file (magic-first), shown line count, and
+  truncation; Copy Preview Text command; accessibility value
+  carries the capped preview text.
+- **Transfer queue depth**: copy/move preflight line from the
+  transfer planner (bytes, conflicts that will prompt,
+  identical skips, capped-scan honesty), openable empty from
+  the palette, full keyboard (select/pause/cancel/retry
+  finished copy-move/clear finished), retry buttons.
+- **Trash depth**: filter field (`/` focuses), sort cycle
+  (newest/oldest/name/size/original path), aggregate stats,
+  restore into the current folder, health check, orphan purge
+  and 30-day retention prune (reviewed plan bound to its core
+  fingerprint), all destructive actions confirmation-gated.
+- **Clipboard inspector + keyboard drag** (command palette):
+  session clipboard effect/count/size/missing, offered wire
+  formats for the platform, paste here / copy paths / copy
+  file URIs / two-step clear; keyboard/AT drag destination
+  picker over the same drop planner as pointer drag
+  (Move/Copy/Link, rejected count before drop).
+- **Accessibility/keyboard audit**: modal text no longer leaks
+  into type-ahead behind saved-search/trash/clipboard/
+  keyboard-drag/index/open-with/volumes dialogs; a11y tree +
+  actions for trash, transfer queue, clipboard inspector,
+  keyboard drag, properties tabs/tag fields/buttons, and
+  preview copy.
+- **Agent verbs** `files.properties`, `files.preview`,
+  `files.trash_status`, `files.drop_plan` (read-only,
+  granted-root only, credential-named refused, trash counts
+  only); bus catalog measured 724 (693 pin was stale by 27 pre-existing verbs; +4 new here).
+
+### Explorer index/cache + saved-search managers (2026-12-18)
+- **Search index & thumbnail cache dialog** (command palette):
+  index state, roots, exclusions, index file/size, entry/file/
+  folder/hidden counts, content docs/terms, indexed bytes,
+  in-memory estimate, built date/staleness, truncation honesty;
+  Update now, confirmation-gated Rebuild, real cooperative
+  Cancel build (previous index restored on cancel/failure,
+  including watch-triggered runs), confirmation-gated Delete
+  index; thumbnail occupancy vs budget with usage bar,
+  hit/miss/eviction counters, Clear cache reporting exactly
+  what was freed, persisted 4/8/16/32 MiB budget cycle applied
+  live. Keyboard + mouse + accessibility tree/buttons.
+- **Saved searches & collections manager** (command palette;
+  the collections command now opens it): name/query/scope with
+  live result counts against the current index (honestly
+  unknown until ready), open, rename, edit query, duplicate,
+  confirmation-gated delete, Alt+Up/Down reorder, and export
+  to the current folder as Windows `.search-ms` or macOS
+  `.savedSearch` with collision naming and unexpressible
+  clauses counted/reported. Empty/duplicate names and empty
+  queries refuse without changing anything.
+- **Global search keyboard depth**: PageUp/PageDown,
+  Ctrl+Home/End, Ctrl+Enter opens the containing folder with
+  the result selected, Ctrl+Shift+C copies the result path.
+- **Agent verbs** `files.index_status` and
+  `files.saved_searches` (read-only, granted-root files only,
+  counts/names/queries with root paths never disclosed);
+  bus catalog 691 -> 693.
+- **Network hint honesty**: delete/rename/new-folder/upload
+  progress dialogs now say a change already sent to the server
+  finishes and is reported done, not discarded (only
+  listings/downloads discard on cancel).
+
+### Backup + Office + Store Leap-47 (2026-12-19)
+- Substitution audit of Leap-46 partial-base rows: sheets
+  solver, writer text boxes, equations, array formulas,
+  backup catalog search and store ratings histogram had
+  bases but no manager layer; all six built as recorded
+  models (GUI + CLI + agent verbs + en/es/fr/de i18n +
+  tests + Light/Dark/Glass screenshots, strict atomic
+  0600 sidecars, bounds/duplicates refuse, demo refuses).
+  Writer TOC manager remains the one partial-base row.
+- Office: `office.sheets_solver{,_record}`,
+  `office.writer_text_boxes{,_record}`,
+  `office.writer_equations{,_record}`,
+  `office.sheets_array_formulas{,_record}` with
+  feasibility/overflow/numbering/spill audits and plans.
+  No cell/document is read and nothing is solved,
+  placed, typeset or evaluated.
+- Backup: `backup.catalog_search_plan` +
+  `backup.catalog_search_record` with stale/truncated/
+  wildcard audit; no catalog is searched or restored.
+- Store: `store.ratings_histogram_list` +
+  `store.ratings_histogram_record` with average,
+  low-sample and skew audit; no rating is fetched.
+- Agent catalog +12 verbs, pin 922 -> 934.
+
+### Backup + Office + Store Leap-46 (2026-12-19)
+- Fresh substitution audit first (candidate table in
+  `docs/CORE_SUITE_GAPS.md`): of 24 audited candidates,
+  18 already had whole wired surfaces (scenarios,
+  mail merge, handouts, bandwidth windows, integrity
+  repair, retention, job templates, wishlists,
+  pre-orders, sandbox grants, reviews, ...) and were
+  not rebuilt; six were genuinely absent and built.
+- **Writer master document**: recorded subdocuments
+  (name/source/order/pages/words/state) with
+  duplicate-order, order-gap, locked, no-words,
+  self-reference and over-target audit and an
+  expand-order page plan, behind the Writer Insert
+  "Master doc" panel, `--master-document` CLI and
+  `office.writer_master_document{,_record}`. Locked
+  subdocuments must unlock to included before they
+  can be excluded. Nothing is read, merged or
+  expanded.
+- **Slides custom shows**: recorded named slide
+  subsets (slides/loop/advance/state) with
+  beyond-deck, draft, single-slide, timed-no-loop
+  and uncovered-slide audit and a sequence plan,
+  behind the Slides Design "Custom shows" panel,
+  `--custom-shows` CLI and
+  `office.slides_custom_shows{,_record}`. Nothing
+  is played.
+- **Sheets sparklines manager**: recorded in-cell
+  definitions (cell/kind/range/supplied
+  values/markers/state) with computed min/max/
+  first/last/trend, flat, single-point, stale,
+  point-count and winloss-zero audit and a render
+  plan, behind the Sheets Insert "Sparklines"
+  panel, `--sparklines` CLI and
+  `office.sheets_sparklines{,_record}`. No cell is
+  read and nothing is drawn.
+- **Backup notification rules**: recorded per-job
+  rules (event/severity/channel label/quiet
+  window/throttle/enabled) with no-failure-alert,
+  disabled, long-quiet, unthrottled-success and
+  duplicate-route audit and a dispatch plan, in
+  the health dialog (fourth row),
+  `--notification-rules` CLI and
+  `backup.notification_rules_plan` +
+  `backup.notification_rules_record`. Critical
+  rules refuse quiet windows and one-step disable;
+  channels are labels only and nothing is sent.
+- **Store download history**: recorded finished
+  downloads (app/version/day/size/result/verified)
+  with unverified, recent-failure, past-retention
+  and large audit, totals and a prune plan, behind
+  the detail "Download history" dialog,
+  `--download-history` CLI and
+  `store.download_history_list` +
+  `store.download_history_record`. Completed
+  downloads cannot become failed/cancelled; nothing
+  is downloaded or deleted.
+- **Store developer verification plan**: recorded
+  checklist (identity/tax/payout/signing/support/
+  privacy; evidence label/state/expiry/reviewer
+  role) with legal transitions, unrecorded,
+  missing, rejected, lapsed and expiring-soon
+  audit and a submit-readiness plan, behind the
+  detail "Developer verification" dialog (new
+  eighth button row, About body shifted down),
+  `--developer-verification` CLI and
+  `store.developer_verification_list` +
+  `store.developer_verification_record`. Evidence
+  is a label only; nothing is submitted.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo
+  previews refuse recording and persist nothing,
+  en/es/fr/de i18n, Light/Dark/Glass screenshots.
+  Agent catalog +12 verbs, pin measured 922 (was
+  910). Remaining BOS candidates from this audit:
+  the 18 already-wired candidates stay wired; no
+  audited candidate remains unbuilt, so the BOS
+  backlog is empty again and a fresh audit is owed
+  before naming more (see `docs/CORE_SUITE_GAPS.md`).
+
+### Backup + Office + Store Leap-45 (2026-12-19)
+- **Sheets data-validation manager depth**: recorded
+  rules in priority order (range/kind/operand, input
+  message, error alert, allow-blank) over the Leap-22
+  DV rules, with duplicate-priority, no-input-message,
+  no/soft error-alert, overlapping-range and
+  invalid-cell findings over supplied values, behind
+  the Sheets Insert "DV mgr" panel, `--dv-manager`
+  CLI and `office.sheets_dv_manager{,_record}`. No
+  cell is read or changed.
+- **Sheets external data connections**: recorded
+  connection kind/source/refresh/state with
+  broken/stale/overdue-refresh and duplicate-source
+  audit and a refresh plan, behind the Sheets Insert
+  "Data conn" panel, `--data-connections` CLI and
+  `office.sheets_data_connections{,_record}`.
+  Credential-shaped sources are refused; nothing is
+  fetched or contacted.
+- **Slides presenter view depth**: recorded presenter
+  notes word counts, next-slide pointers, timers and
+  rehearsal seconds over the existing presenter
+  drawing/timing estimate, with missing-notes,
+  next-mismatch, early-end and rehearsal-over audit
+  and a show plan, behind the Slides Design
+  "Presenter" panel, `--presenter-view` CLI and
+  `office.slides_presenter_view{,_record}`. Nothing
+  is played.
+- **Backup restore-point comparison depth**: recorded
+  restore points (day/size/files/added/removed/
+  changed/tags/pinned) compared as a named pair with
+  size/file deltas, tag-only-on and pin-state diff,
+  size-shrink/pin-dropped/backwards audit and a diff
+  plan, over the existing snapshot diff and restore
+  tags. Behind the health dialog restore-compare
+  section (fourth button row), `--restore-compare`
+  CLI and `backup.restore_compare_plan` +
+  `backup.restore_compare_record`. No snapshot is
+  read, restored or deleted.
+- **Store update scheduling depth**: recorded per-app
+  update windows with metered/battery rules, mode and
+  next day over the Leap-4 schedule planner, with
+  overnight-window, metered-auto, no-battery-floor,
+  overdue and manual-only audit and a due plan,
+  behind the detail "Update scheduling" dialog,
+  `--update-scheduling` CLI and
+  `store.update_scheduling_list` +
+  `store.update_scheduling_record`. Nothing is
+  downloaded or installed.
+- **Store family purchase approvals depth**: recorded
+  approval requests (profile/app/approver role/state/
+  requested/expiry/price) over the Leap-39 parental
+  gate, with expired-pending, expiring-soon,
+  approved-past-expiry, high-price and
+  duplicate-pending audit and an expiry-ordered
+  queue; decide steps refuse the wrong role, expired
+  requests and illegal transitions. Behind the
+  detail "Family approvals" dialog,
+  `--family-approvals` CLI and
+  `store.family_approvals_list` +
+  `store.family_approvals_record`. No PIN or payment
+  is taken and nothing is charged.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 910 (was 898). The six
+  Leap-44 depth candidates are now built; a fresh
+  audit is owed before naming further BOS candidates
+  (see `docs/CORE_SUITE_GAPS.md`).
+
+### Backup + Office + Store Leap-44 (2026-12-19)
+- **Slides transitions**: recorded per-slide transition
+  kind (none/fade/push/wipe/zoom/morph/cut), duration,
+  on-click or timed advance, sound and loop flags, with
+  long-transition, advance-overlap, looping-sound and
+  missing-transition audit and a show-timing plan,
+  behind the Slides Design "Transition" panel,
+  `--slide-transitions` CLI (`--add-transition` plan
+  unless `--confirm`, retime/advance steps,
+  `--save-sidecar`) and
+  `office.slides_slide_transitions{,_record}`. Editor
+  model only: nothing is played or exported.
+- **Writer sections/headers-footers**: recorded sections
+  with page ranges, orientation, paper, header/footer
+  text, page numbering and columns, with missing
+  header/footer, numbering-restart, landscape, overlap
+  and page-gap audit and a page-setup plan, behind the
+  Writer Insert "Sections" panel, `--writer-sections`
+  CLI and `office.writer_sections{,_record}`. The
+  source document is unchanged.
+- **Writer footnote/endnote manager**: recorded notes
+  with anchor page, marker, text and state, with
+  orphaned, duplicate-marker, beyond-document and
+  long-note audit and a numbering plan; reanchor and
+  resolve steps refuse illegal transitions. Behind the
+  Writer Insert "Notes" panel, `--footnote-manager`
+  CLI and `office.writer_footnote_manager{,_record}`.
+- **Office document properties**: recorded standard and
+  custom typed properties (text/number/date/yes-no,
+  standard names restricted) with missing-standard,
+  blank-value and locked audit and a metadata plan;
+  locked properties refuse edits. Behind the Writer
+  Insert "Props" panel, `--doc-properties` CLI and
+  `office.writer_doc_properties{,_record}`. Nothing is
+  written into any file.
+- **Store subscriptions**: recorded subscriptions with
+  plan, period, price, state, renewal day, auto-renew
+  and seats, with paid-trial, paused-auto-renew,
+  cancelled-until and monthly-equivalent audit and a
+  renewal plan; pause/resume/cancel/expire/renew steps
+  refuse illegal transitions. Behind the detail
+  "Subscriptions" dialog, `--subscriptions` CLI and
+  `store.subscriptions_list` + `store.subscriptions_record`.
+  Local model only: no server is contacted and nothing
+  is charged, renewed or cancelled.
+- **Backup job health scoring**: recorded per-job
+  success/failure days, 30-day outcomes, verify/drill
+  age and target free space scored 0-100 with a band,
+  stale/latest-failed/verify/drill/target findings and
+  a worst-first attention plan; outcome steps refuse
+  predated days. Behind the health dialog job-health
+  section, `--job-health` CLI and
+  `backup.job_health_plan` + `backup.job_health_record`.
+  Scores come from recorded facts; no job is run,
+  verified or repaired.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 898 (was 886). Fresh audit
+  leaves six depth candidates (sheets DV manager,
+  sheets external connections, slides presenter view,
+  backup restore-point comparison, store update
+  scheduling, store family approvals); see
+  `docs/CORE_SUITE_GAPS.md`.
+
+### Backup + Office + Store Leap-43 (2026-12-19)
+- **Office theme variants**: recorded theme colour/font/
+  effects variants (light/dark/high-contrast/custom, any
+  slot may be recorded missing) with missing-slot,
+  missing-kind and WCAG contrast audit and an apply-theme
+  plan, behind the Slides Design "Themes" panel,
+  `--theme-variants` CLI (`--add-variant` plan unless
+  `--confirm`, `apply:<name>` refuses missing slots,
+  `--save-sidecar`) and
+  `office.slides_theme_variants{,_record}`. Editor model
+  only: nothing is rendered or exported beyond the
+  existing paths.
+- **Sheets conditional-format manager**: recorded rules
+  in priority order with stop-if-true, move/toggle-stop
+  steps, an invalid-ref/overlap/duplicate-priority range
+  audit and a preview over supplied values, behind the
+  Sheets Insert "CF mgr" panel, `--cf-manager` CLI and
+  `office.sheets_cf_manager{,_record}`. Manager layer
+  over the existing CF rendering: no cell is read or
+  formatted.
+- **Writer cross-references/bookmarks**: recorded
+  heading/figure/table/page/bookmark targets and the
+  references pointing at them, with dangling,
+  duplicate-label, unreferenced and forward-reference
+  audit and an insert-reference plan naming the exact
+  text, behind the Writer Insert "X-ref" panel,
+  `--cross-refs` CLI and `office.writer_cross_refs{,_record}`.
+  The source document is unchanged.
+- **Slides animation/triggers**: recorded per-object
+  animations (appear/fade/fly-in/zoom/spin/wipe;
+  on-click/with-previous/after-previous) with
+  orphan-trigger, duplicate-order, click-delay,
+  long-effect and beyond-deck audit and a preview
+  timeline plan, behind the Slides Design "Animate"
+  panel, `--slide-animation` CLI and
+  `office.slides_slide_animation{,_record}`. Nothing is
+  played or exported.
+- **Store bundle depth**: bundle updates
+  (update/apply-update), partial-refund plans (owned
+  item only, pro-rata capped) and bundle-gifting plans
+  (complete active bundles only, gift/confirm-gift) over
+  the Leap-35 bundles and complete-my-bundle quote,
+  behind the detail-view dialog (sixth row),
+  `--bundle-depth` CLI and
+  `store.bundle_depth_{list,record}`. Honest
+  no-checkout: nothing is charged, refunded or sent.
+- **Store currency/region pricing**: recorded per-region
+  prices with tax-inclusive and availability flags,
+  conversion estimates labelled with the recorded rate
+  source and date, and an unavailable-priced/tax-mixed/
+  variance/thin-coverage price audit, behind the
+  detail-view dialog, `--region-pricing` CLI and
+  `store.region_pricing_{list,record}`. No server is
+  contacted and nothing is charged.
+- All six: strict atomic 0600 sidecars
+  (`theme-variants.txt`, `cf-manager.txt`,
+  `cross-refs.txt`, `slide-animation.txt`,
+  `bundle-depth.txt`, `region-pricing.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 874 -> 886 measured
+  (+12 Leap-43 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2352 -> 2370 exact. This
+  builds the last six audited BOS candidates from
+  Leap-42; the named BOS candidate backlog is now empty
+  (newly noticed possible surfaces are listed in
+  `docs/CORE_SUITE_GAPS.md`, not yet audited candidates).
+
+### Backup + Office + Store Leap-42 (2026-12-19)
+- **Office slide master editor**: recorded master layouts
+  (title/title-content/section/two-content/blank/caption,
+  placeholders, slides using each) plus theme colours
+  (#RRGGBB) and heading/body fonts, with missing-
+  placeholder, unused-layout and WCAG contrast audit and
+  an apply-to-slides plan, behind the Slides "Master"
+  panel, `--slide-master` CLI (`--add-layout` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.slides_slide_master{,_record}`. The export
+  writer still emits its fixed master; this adds the
+  missing editor layer as a recorded model only — no
+  deck is read and nothing is rendered, changed or
+  exported.
+- **Office print titles**: recorded repeat rows/columns,
+  print area and page setup (orientation, paper, scaling,
+  margins, header/footer, stated sheet dimensions) with a
+  page-setup audit and a print-preview page plan (stated
+  per-page estimate), behind the Sheets Home "Print
+  titles" panel, `--print-titles` CLI
+  (`--add-print-setup field=value` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.sheets_print_titles{,_record}`. Nothing is
+  rendered or printed.
+- **Backup restore-point tagging/pinning**: recorded
+  restore points (day, size, tags, pinned, note) with
+  pin/unpin/tag steps, untagged/future/expiry-candidate
+  findings and a retention plan (pinned kept), behind
+  the health dialog, `--restore-tags` CLI (`--tags-add`,
+  `--tags-as-of`) and `backup.restore_tags_{plan,record}`.
+  Recorded points only: no snapshot is pinned, created
+  or deleted on any backend.
+- **Backup job priority/queue**: recorded priorities
+  (critical/high/normal/low), weights, queued day,
+  estimates and queue states with legal transitions, a
+  computed run order with cumulative minutes, and
+  starvation/critical-paused/long-job findings, behind
+  the health dialog (buttons now 160px, four across),
+  `--job-priority` CLI and
+  `backup.job_priority_{plan,record}`. Queue model only:
+  no scheduler is touched.
+- **Store developer responses**: recorded response
+  lifecycle (unanswered/draft/published/edited/
+  moderated/removed), response templates
+  (thanks/apology/fix-coming/support) and an audit of
+  unanswered low-rating reviews, behind the detail-view
+  dialog (new sixth button row), `--dev-responses` CLI
+  and `store.dev_responses_{list,record}`. Local only:
+  nothing is published and no reviewer is contacted.
+- **Store search filters/facets**: recorded catalog
+  entries (category, rating, price, size, age rating,
+  platforms) with a strict filter model
+  (category/free-paid/max-price/min-rating/platform/
+  max-age, contradictions refuse) and facet counts over
+  the filtered set, behind the detail-view dialog,
+  `--search-facets` CLI and
+  `store.search_facets_{list,record}`. Recorded model
+  only: no server is searched.
+- All six: strict atomic 0600 sidecars
+  (`slide-master.txt`, `print-titles.txt`,
+  `restore-tags.txt`, `job-priority.txt`,
+  `dev-responses.txt`, `search-facets.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 862 -> 874 measured
+  (+12 Leap-42 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2334 -> 2352 exact. This
+  closes the last three named BOS candidates (slide
+  master, print titles, developer responses); the audit
+  candidates built alongside were restore tagging,
+  job priority and search facets.
+
+### Backup + Office + Store Leap-41 (2026-12-19)
+- **Office defined-names manager**: manager/audit surface
+  over recorded defined names (sheet, reference validated
+  against the grid, workbook/sheet scope, recorded use
+  count, comment) with unused, overlap and large-range
+  findings and a guarded delete plan (in-use names refuse
+  without `force:`), behind the Sheets Formulas "Names"
+  panel, `--defined-names` CLI (`--add-name`/`--delete-name`
+  plan unless `--confirm`, `--save-sidecar`) and
+  `office.sheets_defined_names{,_record}`. The sheet model
+  already defined/deleted/renamed names and the inspector
+  showed chips; this adds the missing manager layer.
+  Recorded model only: no cells or formulas are rewritten.
+- **Office data consolidation**: recorded source rows
+  combined by label across sources (sum/count/average/
+  min/max) with per-label source coverage, missing-source
+  findings and a write-to-target plan naming exact cells,
+  behind the Sheets Formulas "Consolidate" panel,
+  `--consolidation` CLI and
+  `office.sheets_consolidation{,_record}`. No sheet cells
+  are read or written.
+- **Office slide handouts**: recorded handout layout
+  (slides per page 1/2/3/4/6/9, ruled notes lines, header/
+  footer, slide titles with notes word counts) with a
+  preview page plan and print-readiness findings, behind
+  the Slides Show "Handouts" panel, `--handouts` CLI and
+  `office.slides_handouts{,_record}`. Nothing is rendered,
+  printed or exported.
+- **Backup encryption audit**: recorded encryption posture
+  per job (algorithm incl. weak des/3des/rc4 detection,
+  key size consistency, key age, coverage percent, last
+  verified day, enabled) with severity findings, a posture
+  score and a remediation plan, behind the health dialog,
+  `--encryption-audit` CLI (`--audit-add`, `--audit-as-of`)
+  and `backup.encryption_audit_{plan,record}`. Recorded
+  facts only: no key material is accepted or stored and
+  nothing is re-encrypted or probed.
+- **Store update-notes diff**: recorded release notes for
+  two versions (category + text) with added/removed/
+  unchanged diff and security-note highlighting; backwards
+  versions and duplicates refuse, behind the detail-view
+  dialog, `--update-notes-diff` CLI and
+  `store.update_notes_diff_{list,record}`. Local only: no
+  server is asked and no update is installed.
+- **Store sandbox grants**: recorded per-app permission
+  grants (filesystem/network/camera/microphone/location/
+  contacts/notifications/clipboard/background, scope,
+  granted/denied/pending/revoked legal transitions, expiry
+  day) with expired, over-scoped-sensitive and pending
+  findings, behind the detail-view dialog,
+  `--sandbox-grants` CLI and
+  `store.sandbox_grants_{list,record}`. Local decisions
+  only: no live host grant is issued or revoked.
+- All six: strict atomic 0600 sidecars
+  (`defined-names.txt`, `consolidation.txt`,
+  `handouts.txt`, `encryption-audit.txt`,
+  `update-notes-diff.txt`, `sandbox-grants.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 850 -> 862 measured (+12
+  Leap-41 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2316 -> 2334 exact.
+
+### Backup + Office + Store Leap-40 (2026-12-19)
+- **Office readability + writing goals**: recorded word
+  goal, target grade and progress snapshots (counts only,
+  never text) plus Flesch reading ease / Flesch-Kincaid
+  grade, sentence statistics, long-sentence and adverb
+  counts and reading time over supplied text, behind the
+  Writer Home "Readability" panel, `--readability` CLI
+  (`--analyse-text`, `--record-snapshot` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.writer_readability{,_record}`. Analysis measures
+  supplied text only; no document is scanned or edited and
+  syllables are a labelled vowel-group estimate.
+- **Office subtotals + outline groups**: recorded data
+  rows with per-group subtotals (sum/count/average/min/
+  max), grand total, nested outline levels with collapse
+  state, a visible-row plan and an insert-subtotal-rows
+  plan naming exact positions, behind the Sheets Data
+  "Subtotals" panel, `--subtotals` CLI (`--add-outline`
+  plan unless `--confirm`) and
+  `office.sheets_subtotals{,_record}`. Recorded model
+  only: no sheet cells are read, inserted or hidden.
+- **Backup job hooks**: recorded pre/post/on-failure hook
+  definitions (program label, timeout, abort/continue
+  failure policy, enabled, environment variable names
+  only) with an exact run-order plan, behind the health
+  dialog, `--job-hooks` CLI and
+  `backup.job_hooks_{plan,record}`. Shell metacharacters,
+  secret-shaped material, env values and destructive
+  program labels refuse. Plan only: nothing is executed
+  and the daemon does not run hooks yet.
+- **Backup media rotation**: recorded removable-media
+  pool (tape/disk/USB, capacity, available/in-use/
+  offsite/retired, last-used day, writes) with cadence,
+  offsite window, oldest-available-first next-media plan
+  and offsite-due warnings, behind the health dialog,
+  `--media-rotation` CLI and
+  `backup.media_rotation_{plan,record}`. Recorded facts
+  only: no drive is probed and nothing is mounted,
+  written or ejected.
+- **Store pre-orders**: recorded offers (release date
+  validated as a real calendar date, price, deposit not
+  over price, announced/open/closed/released/cancelled
+  lifecycle) and local reservations (edition,
+  auto-download, reserved/cancelled) with a release
+  readiness plan naming the exact amount due, behind the
+  detail-view dialog, `--preorder*` CLI (transition plan
+  unless `--confirm`) and `store.preorder_{list,record}`.
+  Local only: nothing is charged, reserved with a
+  publisher or downloaded.
+- **Store add-ons / DLC**: recorded add-on catalog (dlc/
+  content-pack/season-pass/theme/soundtrack, price,
+  required base version, listed/unlisted/retired) and
+  ownership (owned/wishlist/refunded legal transitions,
+  unlisted addons cannot become owned) with a
+  complete-the-collection quote and a base-version
+  install plan, behind the detail-view dialog,
+  `--addons`/`--addon-*` CLI (ownership plan unless
+  `--confirm`) and `store.addons_{list,record}`. Local
+  only: nothing is bought, granted or installed.
+- All six: strict atomic 0600 sidecars
+  (`readability.txt`, `subtotals.txt`, `job-hooks.txt`,
+  `media-rotation.txt`, `preorder.txt`, `addons.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 838 -> 850 measured (+12 Leap-40 verbs, sensitive reads, confirmation-gated writes with approver plans naming exact targets).
+  Gallery 2298 -> 2316 exact.
+
+### Backup + Office + Store Leap-39 (2026-12-19)
+- **Office table of figures + index generator**: recorded
+  figure/table/equation captions and index terms with
+  numbering-gap, page-order and dangling see-also audit,
+  generated table of figures and alphabetically grouped
+  index, and an insert plan (tof/index/both) naming the
+  exact document, from one shared model behind the Writer
+  Home "Figures" panel, `--figures-index` CLI (plan unless
+  `--confirm`, `--save-sidecar`) and the
+  `office.writer_figures_index{,_insert}` bus verbs.
+  Recorded captions/pages only: nothing is scanned or
+  paginated and the source file is unchanged.
+- **Office autocorrect / autotext manager**: recorded
+  corrections, abbreviations and autotext with duplicate/
+  conflict and self-replacement refusal, a looping-entry
+  audit and a named-change preview (whole-token,
+  leading-capital preserved, two-initial-capitals fix,
+  sentence capitalisation) that edits no document, behind
+  the Writer Home "Correct" panel, `--autocorrect` CLI
+  (`--preview-text`, `--add-entry` plan unless `--confirm`)
+  and `office.writer_autocorrect{,_add}`. Nothing is
+  learned automatically.
+- **Backup alternate-location restore remap**: recorded
+  restore plans mapping recorded snapshot files through
+  longest-prefix path rules with per-rule conflict strategy
+  (skip/rename/overwrite-plan), naming every mapped target,
+  unmapped file and target collision, behind the health
+  dialog, `--restore-remap` CLI and
+  `backup.restore_remap_{plan,record}`. Plan only: nothing
+  is restored, copied or overwritten and the alternate
+  location is never probed.
+- **Backup job dependency / order graph**: recorded job
+  nodes with dependencies, exclusive groups and minute
+  estimates; cycle-closing records/links refuse and roll
+  back, unknown dependencies refuse, and the order plan
+  names topological waves, group serialisation, disabled/
+  blocked jobs and the critical-path estimate, behind the
+  health dialog, `--job-deps` CLI and
+  `backup.job_deps_{order,record}`. Plan only: the daemon
+  does not enforce these dependencies yet.
+- **Store editorial collections**: recorded curated
+  collections (draft/published/archived, featured flag,
+  ordered apps) with legal-transition and publish-
+  readiness refusal (published needs apps + blurb), behind
+  the detail-view dialog, `--editorial*` CLI (transition
+  plan unless `--confirm`) and
+  `store.editorial_{list,record}`. Local only: no store
+  server publishes or features anything.
+- **Store parental controls / age-rating gate**: recorded
+  family profiles, per-app age ratings and approval
+  requests/decisions checked as a local gate naming every
+  blocker (age, blocked category, purchase gate, missing/
+  pending/denied approval), behind the detail-view dialog,
+  `--parental*` CLI (decision plan unless `--confirm`) and
+  `store.parental_{check,approve}`. No age or identity is
+  verified, no PIN exists in the model and nothing is
+  installed or bought.
+- All six: strict atomic 0600 sidecars
+  (`figures-index.txt`, `autocorrect.txt`,
+  `restore-remap.txt`, `job-deps.txt`, `editorial.txt`,
+  `parental.txt`; symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 826 -> 838 measured
+  (+12 Leap-39 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2283 -> 2298 exact.
+### Backup + Office + Store Leap-38 (2026-12-19)
+- **Office bibliography / citations manager**: recorded
+  sources (book/article/web/report/chapter, authors, title,
+  year, locator, citation count) with APA/MLA/Chicago
+  entries and in-text markers, an uncited-source audit and
+  an insert-citation plan naming the exact marker, from one
+  shared model (`src/bibliography.rs`, strict atomic 0600).
+  Credential-bearing locators refuse. Writer Review >
+  Citations modal (two-step cite, en/es/fr/de; demo
+  refuses), CLI `--bibliography <document> --sources
+  <spec> [--style apa|mla|chicago] [--cite <key>
+  [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_bibliography` (sensitive read) +
+  `office.writer_bibliography_cite` (sensitive,
+  confirmation-gated). Recorded sources only: nothing is
+  fetched or verified and citing rewrites no document file.
+- **Office PDF export options**: page range, metadata
+  (title/author/subject/keywords), tagged-structure and
+  font-embedding plans (core-only/subset/full), image dpi,
+  grayscale, bookmarks and annotation handling with an
+  export plan naming the exact output, from one shared
+  model (`src/pdf_options.rs`, strict atomic 0600).
+  Password protection refuses outright (no secret is
+  accepted or stored). Writer Review > PDF opts modal
+  (two-step record, en/es/fr/de; demo refuses), CLI
+  `--pdf-options <document> --options <spec> [--output
+  <file.pdf>] [--confirm] [--save-sidecar <dir>]`, bus
+  `office.writer_pdf_options` (sensitive read) +
+  `office.writer_pdf_options_set` (sensitive,
+  confirmation-gated). Tagged structure and embedded fonts
+  are labelled plans only (the model exporter writes core
+  Helvetica); recording options exports nothing.
+- **Backup set export / import**: portable JSON job
+  definitions (format/version pinned, strict parser:
+  unknown or secret-like fields, duplicates and
+  out-of-bounds values refuse the whole import) with a
+  conflict plan (refuse/skip/rename naming every exact
+  set/job), from one shared model (`src/backup_set.rs`,
+  strict atomic 0600). Health dialog backup-set section +
+  two-step record of the selected job (en/es/fr/de; demo
+  fixture refuses), CLI `--backup-set <dir> [--set-add
+  <spec>] [--set-export <name>] [--set-import <json>
+  [--set-strategy refuse|skip|rename] [--set-confirm]]`,
+  bus `backup.backup_set_export` (sensitive read) +
+  `backup.backup_set_import` (confirmation-gated).
+  Secrets are excluded by construction; importing records
+  the set only — no job is created, no jobs file is
+  written, no backup runs.
+- **Store install size + device compatibility**: recorded
+  per-app requirements (download/install/peak bytes, OS +
+  minimum version, architectures, memory, display, touch)
+  checked against a recorded device profile with every
+  blocker named at exact numbers, from one shared model
+  (`src/compat.rs`, strict atomic 0600). Detail > Size +
+  compatibility dialog (en/es/fr/de; demo refuses), CLI
+  `--compat/--compat-device/--compat-require/
+  --compat-check`, bus `store.app_compat_check`
+  (sensitive read) + `store.app_compat_record`
+  (confirmation-gated). Recorded facts only: no device is
+  probed, nothing is downloaded or installed, and the
+  verified-install preflight still runs before any
+  download. Agent catalog 818 -> 826
+  measured; gallery 2271 -> 2283.
+
+### Backup + Office + Store Leap-37 (2026-12-19)
+- **Office document inspector**: recorded hidden metadata /
+  comments / revisions / hidden text / custom XML /
+  embedded-object findings with per-category totals and a
+  remove plan naming the exact document, categories and
+  item counts, from one shared model (`src/inspector.rs`,
+  strict atomic 0600). Writer Review > Inspector modal
+  (two-step remove, en/es/fr/de; demo refuses), CLI
+  `--inspector <document> --findings <spec> [--remove
+  <categories> [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_inspector_report` (sensitive read) +
+  `office.writer_inspector_remove` (sensitive,
+  confirmation-gated). Findings are recorded only — the
+  importer does not yet extract hidden parts from
+  packages, and applying clears the record, never rewrites
+  or claims to sanitise a source file.
+- **Office external links manager**: recorded workbook /
+  image / data / hyperlink / media links (linked/stale/
+  broken, legal transitions only; broken revives only to
+  stale via update, never claimed verified) with break and
+  update plans naming exact targets, from one shared model
+  (`src/external_links.rs`, strict atomic 0600).
+  Credential- or token-bearing targets refuse, so secrets
+  are never stored. Writer Review > Links modal (two-step
+  break, en/es/fr/de; demo refuses), CLI
+  `--external-links <document> --links <spec> [--break
+  <name>|--update <name>=<target> [--confirm]]
+  [--save-sidecar <dir>]`, bus
+  `office.writer_external_links` (sensitive read) +
+  `office.writer_external_link_update` (sensitive,
+  confirmation-gated). Nothing is fetched or contacted;
+  a source file is unchanged.
+- **Backup job cloning / templates**: recorded templates
+  (sources, destination, schedule, retention, exclusion
+  count; secret-like labels refuse) with clone and
+  instantiate plans naming the exact template and new job,
+  from one shared model (`src/job_templates.rs`, strict
+  atomic 0600). Health dialog template section + two-step
+  clone of the selected job (en/es/fr/de; demo fixture
+  refuses), CLI `--job-templates <dir>
+  [--template-clone <spec>] [--template-instantiate
+  <template>=<job>]`, bus `backup.job_templates_list`
+  (sensitive read) + `backup.job_template_clone`
+  (confirmation-gated). Instantiating is a plan only: no
+  job is created, no jobs file is written, no backup runs.
+- **Store app detail media + declarations**: recorded
+  media gallery items (kind, local label, required alt
+  text, dimensions; remote URLs refuse), permission
+  declarations (purpose, required/optional) and privacy
+  declarations (collected/shared/not-collected, purpose
+  required unless not-collected) with a completeness plan
+  naming gaps, from one shared model
+  (`src/detail_media.rs`, strict atomic 0600). Detail >
+  Media + privacy dialog (en/es/fr/de; demo refuses), CLI
+  `--app-detail/--detail-media/--detail-permission/
+  --detail-privacy/--detail-plan`, bus
+  `store.app_detail_list` (sensitive read) +
+  `store.app_detail_declare` (confirmation-gated).
+  Declarations only: no store server, review process or
+  permission backend exists, so nothing is verified,
+  published or granted. Agent catalog 810 -> 818 measured;
+  gallery 2259 -> 2271.
+
+### Backup + Office + Store Leap-36 (2026-12-19)
+- **Backup stated-zone daemon tick**: the Leap-32 local
+  assessment now executes — schedules read as local
+  wall-clock in a stated zone (fixed offset, US/EU DST;
+  spring-forward gap shifts forward, fall-back overlap
+  takes the earlier occurrence, so a daily job runs
+  exactly once per local day) through the same per-job
+  lock + persisted failure-backoff path as the UTC tick,
+  from one shared model (`src/zone_tick.rs`). Service
+  dialog zone-tick plan + two-step run (en/es/fr/de;
+  demo jobs refuse), CLI `--daemon-zone-plan <jobs>
+  --tz <zone>` / `--daemon-zone-once <jobs> --tz <zone>
+  [--skip-missed]`, bus `backup.zone_tick_plan`
+  (sensitive read) + `backup.zone_tick_run`
+  (confirmation-gated, approver text names the exact
+  jobs). The host zone is never guessed; retention is
+  never run implicitly.
+- **Backup target health**: recorded targets (local /
+  removable / network, capacity/used, last success,
+  last check, reachability states with legal transitions
+  only) with stale, capacity-pressure (75%/90%),
+  never-checked and unreachable warnings from one shared
+  model (`src/target_health.rs`, strict atomic 0600).
+  Health dialog target section + two-step destination
+  check (en/es/fr/de; demo fixture refuses), CLI
+  `--target-health <dir> [--target-record <spec>]
+  [--target-check <id>]`, bus
+  `backup.target_health_list` (sensitive read) +
+  `backup.target_health_check` (confirmation-gated).
+  Local/removable checks are real metadata probes that
+  write nothing; network targets refuse — no probe
+  backend exists and nothing is contacted.
+- **Office what-if analysis**: scenario manager, goal
+  seek (bisection inside stated bounds; unbracketed
+  targets refuse, never extrapolates) and one/two-
+  variable data tables over a safe formula model
+  (variables, arithmetic, min/max/abs/sqrt; unknown
+  variables, division by zero and non-finite results
+  refuse; strict atomic 0600 sidecar). Sheets Data >
+  What-if modal (scenarios/goal/table views, two-step
+  scenario apply, en/es/fr/de; demo refuses), CLI
+  `--whatif <formula> --vars x=1,y=2 [--scenario
+  Name:x=2] [--goal var:target:lo:hi] [--table
+  var:v1,v2 [--table2 var:v1,v2]] [--save-sidecar
+  <dir>]`, bus `office.sheets_what_if_evaluate` +
+  `office.sheets_what_if_goal_seek` (both sensitive
+  reads). Preview only: applying writes model values,
+  not sheet cells; Excel scenario/goal-seek interop is
+  not implemented.
+- **Store price history + sale alerts**: recorded price
+  observations (exact cents/currency/source/time,
+  current/lowest/highest per app) and sale-alert rules
+  (armed/triggered/paused/expired, terminal states never
+  re-arm; an observation at/below target triggers
+  locally, an expired alert lapses instead of firing)
+  from one shared model (`src/price_history.rs`, strict
+  atomic 0600). Detail > Price history dialog
+  en/es/fr/de, CLI `--price-history/--price-record/
+  --price-alert [--confirm]`, bus
+  `store.price_history_list` (sensitive read) +
+  `store.price_alert_plan` (confirmation-gated). Local
+  records only: no price feed, account or notification
+  backend exists, so nobody is notified and nothing is
+  bought. Agent catalog 802 -> 810 measured; gallery
+  2247 -> 2259.
+
+### Backup + Office + Store Leap-35 (2026-12-19)
+- **Office tracked changes + redline**: two drafts align
+  into pending insert/delete/replace/format changes with
+  authors; accept/reject one, all, or by author (already
+  resolved, unknown id, or nothing pending in scope all
+  refuse; rejecting everything reproduces the original
+  exactly) from one shared model
+  (`src/tracked_changes.rs`, strict atomic 0600 sidecar).
+  Writer Review > Changes modal (labelled demo revision,
+  accept/reject-all, en/es/fr/de; demo applies nothing),
+  CLI `--tracked-changes <base> --revised <file> --author
+  <name> [--resolve scope] [--save-sidecar <dir>]`, bus
+  `office.writer_tracked_changes_preview` (sensitive
+  read) + `office.writer_tracked_changes_apply`
+  (sensitive, confirmation-gated). Word/LibreOffice
+  revision interop (w:ins/w:del) is not implemented.
+- **Backup bandwidth + schedule windows**: per-job
+  throttle (KiB/s), allowed hours (may wrap midnight),
+  metered policy (allow/pause/throttle) and battery
+  pause, with a pure assessment (allowed/paused with
+  reasons, effective rate, ETA, next allowed hour) from
+  one shared model (`src/transfer_window.rs`, strict
+  atomic 0600 in the job directory). GUI Window dialog
+  (preset cycle + two-step record, en/es/fr/de), CLI
+  `--transfer-window <job-id> [--window-spec ...]
+  [--window-at HH:MM] [--window-metered]
+  [--window-battery] [--window-bytes n]
+  [--window-record]`, bus `backup.transfer_window_assess`
+  (sensitive read) + `backup.set_transfer_window`
+  (confirmation-gated). Assessment only: the daemon does
+  not yet enforce throttling or windows during a run.
+- **Store library/family sharing**: owned / shared-out
+  (family members, cap 6) / shared-in / borrowed /
+  revoked records with legal transitions only (revoked
+  is terminal; borrowed apps cannot be shared out) and a
+  share plan naming the exact app and member (strict
+  atomic 0600 `sharing.txt`). Detail > Sharing dialog
+  en/es/fr/de, CLI `--sharing/--sharing-record/
+  --sharing-plan [--confirm]`, bus `store.sharing_list`
+  (sensitive read) + `store.sharing_plan`
+  (confirmation-gated). Local records only: no store
+  account or family backend exists, so nobody is invited
+  or granted access.
+- **Store app bundles**: recorded bundles (items with
+  individual prices, bundle price below the parts sum)
+  with complete-my-bundle quotes (owned credit, exact
+  missing apps, saving vs buying separately, negative
+  saving reported) and recorded plans (strict atomic
+  0600 `bundles.txt`). Detail > Bundles dialog
+  en/es/fr/de, CLI `--bundles/--bundle-record/
+  --bundle-quote/--bundle-plan [--confirm]`, bus
+  `store.bundle_quote` (sensitive read) +
+  `store.bundle_plan` (confirmation-gated). Quote/plan
+  only: no checkout or payment backend exists, so plans
+  buy nothing. Agent catalog 794 -> 802 measured;
+  gallery 2235 -> 2247.
+
+### Backup + Office + Store Leap-34 (2026-12-19)
+- **Office mail merge**: template `{{field}}` placeholders
+  merged against a CSV/contacts data source with explicit
+  field mapping (`field=column`), per-record preview
+  (missing values named, never silently blank) and a
+  merge-to-documents plan (document names, missing list,
+  size estimate) from one shared model
+  (`src/mail_merge.rs`); Writer Review > Mail merge modal
+  (document template + sheet records, record cycling,
+  en/es/fr/de), CLI `--mail-merge <template> --source
+  <data.csv> [--map ...] [--record n]`, bus
+  `office.writer_mail_merge_preview` (sensitive read).
+  Saved merge jobs keep mapping + labels only, never
+  record values (strict atomic 0600). Plan/preview only:
+  nothing is sent, printed or written; bounds refuse.
+- **Backup recovery-kit export plan**: printable summary
+  (job, target, key fingerprint, escrow choice
+  print/trusted-person/institution/split-shares, recovery
+  steps) from one shared model (`src/recovery_kit.rs`);
+  GUI Recovery kit dialog (escrow cycle + two-step
+  re-record, en/es/fr/de), CLI `--recovery-kit <job-id>
+  --kit-fingerprint <hex> [--kit-escrow ...]
+  [--kit-record]`, bus `backup.recovery_kit_plan`
+  (sensitive read) + `backup.recovery_kit_record`
+  (confirmation-gated). Fingerprint is hex-groups only;
+  passphrase/key material is never stored, printed or
+  transmitted and no escrow service is contacted
+  (split-share generation is plan-only and says so).
+- **Store per-app storage usage + clear-cache plan**:
+  recorded sizes by category (app/cache/logs/data/
+  documents/downloads) with safe/unsafe clear
+  classification; only cache/logs ever enter the two-step
+  clear plan naming exact targets and bytes (strict
+  atomic 0600 `storage-usage.txt`). Detail > Storage
+  dialog en/es/fr/de, CLI `--storage/--storage-record/
+  --storage-clear-plan [--confirm]`, bus
+  `store.storage_usage_list` (sensitive read) +
+  `store.storage_clear_cache_plan`
+  (confirmation-gated). Plan only: nothing is measured
+  live or deleted; no clear executor yet.
+- **Store gift/redeem code plan**: `CRAB-XXXX-XXXX-XXXX`
+  format + checksum validation and recorded redeem plans
+  (planned/cancelled/redeemed-elsewhere, legal moves
+  only; strict atomic 0600 `gift-redeem-plans.txt`).
+  Detail > Gift code dialog en/es/fr/de, CLI
+  `--gift-validate/--gift-plan/--gift-plans`, bus
+  `store.gift_code_validate` (sensitive read) +
+  `store.gift_redeem_plan` (confirmation-gated). Codes
+  are never stored or logged (masked form only); no
+  account/balance backend exists, so nothing is redeemed
+  or credited. Agent catalog 787 -> 794 measured;
+  gallery 2223 -> 2235.
+
+### Backup + Office + Store Leap-33 (2026-12-19)
+- **Office chart analytics**: trendlines (linear, log,
+  exponential, power, quadratic, moving average), forecast
+  both directions, error bars (fixed/percent/std-dev/
+  std-err) and data labels over a sheet range from one
+  shared model (`src/chart.rs`); Sheets Data > Chart modal
+  with drawn bars/trendline/error caps and preset cycling
+  en/es/fr/de, CLI `--chart <file.csv|.crabsheet> --range
+  A1:B7 --spec 'trend:linear forecast:2 error:percent:5
+  labels:value'`, bus `office.sheets_chart` (sensitive
+  read). Analytics only: no editable chart part is written
+  to .xlsx/.ods/.pptx; bounds refuse, never clamp.
+- **Backup verification schedule + integrity history**:
+  per-job schedule (daily/weekly/monthly/off/
+  every:<days>d[:tier][@HH:MM+<mins>m], manifest vs
+  full-hash tiers labelled honestly) with due/overdue
+  assessment and an append-only integrity record history
+  (strict atomic 0600 `verify-schedule.txt`,
+  symlink/corrupt/oversized refused, full history refuses
+  rather than dropping evidence). GUI Verify... dialog
+  with schedule cycling and two-step verify-and-record
+  en/es/fr/de, CLI `--verify-schedule/--verify-set/
+  --verify-record/--verify-tier/--verify-snapshot`, bus
+  `backup.verification_schedule` (sensitive read) +
+  `backup.set_verification_schedule` +
+  `backup.record_verification` (confirmation-gated).
+  Assessment only: no background daemon verifies anything;
+  history is unsigned local evidence.
+- **Store ratings/reviews + moderation**: local-only
+  reviews (pending/approved/flagged/rejected with legal
+  transitions only, one active review per author per app,
+  approved-only aggregates; strict atomic 0600
+  `reviews.txt`). Detail > Reviews dialog en/es/fr/de,
+  CLI `--reviews/--review-submit/--review-moderate`, bus
+  `store.reviews_list` (sensitive read) +
+  `store.review_submit` + `store.review_moderate`
+  (confirmation-gated). Nothing is published, transmitted
+  or synced; no account/server backend.
+- **Store download queue**: persisted queue state
+  (queued/active/paused/verifying/ready/failed/cancelled,
+  size/hash integrity states, pause/resume/retry, priority
+  + concurrency bounds, ETA; strict atomic 0600
+  `download-queue.txt`, forged Ready without hash-ok
+  refused). Detail > Download queue dialog en/es/fr/de,
+  CLI `--download-queue/--download-queue-apply`, bus
+  `store.download_queue_list` (sensitive read) +
+  `store.download_queue_apply` (confirmation-gated).
+  State only: bytes still move through the
+  verified-manifest download path; install is separate.
+  Agent catalog 778 -> 787 measured; gallery 2211 -> 2223.
+
+### Backup + Office + Store Leap-32 (2026-12-19)
+- **Store batch install/uninstall GUI + bus**: Batch dialog
+  (Updates/Library) with mode toggle, pick list, whole-batch
+  plan and two-step Plan -> Confirm bound to mode + picks +
+  plan summary; install executes the journaled on-disk batch
+  from Downloads artifacts verified size/SHA-256 against the
+  signed entry, uninstall executes the journaled on-disk
+  batch, demo/preview/malformed state refuse. Six facade
+  batch verbs registered on the bus (destructive,
+  confirmation-gated, approver plan names apps/artifacts).
+- **Store wishlist / collections**: local-only wished apps
+  grouped by collection (strict atomic 0600 persistence,
+  symlink/corrupt refused), Detail > Wishlist dialog
+  en/es/fr/de, CLI `--wishlist` / `--wishlist-toggle`, bus
+  `store.wishlist_list` + `store.wishlist_toggle`. Wishing
+  downloads, installs and transmits nothing; no account or
+  sharing backend.
+- **Backup local-time due + orchestrated tick bus**:
+  `assess_job_local` stated-zone due assessment incl. DST
+  gap shift (CLI `--tz-due`, bus `backup.local_due`, service
+  dialog zone cycling en/es/fr/de) and bus registration for
+  `backup.run_orchestrated_tick` with optional fingerprint
+  binding. Daemon tick still assesses on the UTC template.
+- **Office pivot materialise verb**:
+  `office.sheets_pivot_materialise` writes pivot values into
+  an empty target rectangle (non-empty/overlapping target
+  refuses whole, 1M-cell cap); materialised values, not a
+  live pivotTable part. Agent catalog 767 -> 778 measured;
+  gallery 2199 -> 2211.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,
@@ -290,6 +2165,1967 @@ version (currently 0.2.0, pre-release; packaging prep on
   first-wins, and a path match never overrides a sealed
   serial. Fixture evidence only; execution remains
   gate-refused, QEMU/hardware recovery proof still owed.
+
+### Mail focus/waiting/attachments/forecast; Calendar load/focus/RSVP/series; Notes health (2026-12-19)
+- **Mail Leap-34** (`--view focus|waiting|attachaudit|forecast`):
+  focused-inbox queue with explainable per-message scores
+  (every point listed; snoozed mail hidden until due via
+  the existing snooze queue) and confirmed batch actions
+  (archive/flag/snooze/mark-read, never delete);
+  waiting-on tracker over all Sent mail (no stored reply
+  referencing it, nudge draft text only, watch adds a
+  follow-up reminder); attachment audit (risky/disguised
+  double-extension/large/duplicate by name+size, files
+  never opened); per-folder growth forecast (30-day
+  stored-size extrapolation, quota ETA unknown unless a
+  quota is recorded).
+- **Calendar Leap-34** (`--dialog load|focusblocks|rsvp|series`):
+  meeting-load analytics (union minutes, back-to-back,
+  longest gap, work share; visible calendars, all-day/free
+  excluded); focus-block finder with confirmed booking
+  that re-checks the slot is free; RSVP tracker from
+  stored PARTSTATs with stale flags and free-alternative
+  suggestions; recurring-series health (orphan overrides,
+  exception load, ending within 30 days).
+- **Notes Leap-34** (Health panel): library health score
+  aggregating orphan/broken-link/duplicate-title/stale/
+  untagged/empty/unfiled detection with click-to-note
+  rows; tag taxonomy near-duplicate suggestions
+  (plural/separator/typo) with two-click confirmed merge
+  (live notes only); hub notes by link graph; checklist
+  and reminder rollup.
+- Sixteen agent verbs (Mail 5, Calendar 6, Notes 5;
+  mutating always-confirm, sensitive; P1 pin 402 -> 418).
+  Audit substitutions: snooze/follow-up queues, link
+  primitives already existed; Leap-34 aggregates and
+  automates over them.
+
+### Mail query/retention/source/identities; Calendar picker/attachments/planner/travel/escalation (2026-12-19)
+- **Leap-32 GUI gaps closed**: smart-folder query text
+  editing with live operator validation (inline error names
+  the bad operator, save only when valid); mailbox import
+  GUI apply bound to the dry-run file hash (changed file
+  refuses) with quarantine list and dedupe counts; export
+  GUI writes mbox + manifest and diagnostics export writes
+  a redacted report + copy-summary, both overwrite-confirm
+  and never silent; resource booking event picker with
+  conflict check before confirm and sharing new-invitee
+  creation (address + role, Owner excluded).
+- **Mail**: per-folder retention/archive policies (age/size
+  rules, legal-hold/flagged/unread exemptions, dry-run
+  report, confirmed apply to Archive/Trash only, never
+  permanent delete, never auto-run); message source/header
+  inspector (headers reconstructed from stored fields --
+  raw RFC 5322 block is not retained, stated in the UI --
+  authentication summary, redacted copy to clipboard);
+  print preview model with escaped standalone HTML export
+  (printing itself is the OS dialog); identity/signatures
+  manager (multiple identities, signature + reply-to +
+  S/MIME/PGP crypto defaults linked to readiness, preview,
+  validated JSON, persisted re-validated, no private keys;
+  GUI add creates a validated placeholder identity, full
+  field editing is via JSON/agent upsert).
+- **Calendar**: event attachments (file references + inline
+  small files with caps, ATTACH URI/inline export, scan
+  state honest unknown until a scanner reports); advanced
+  search filters (text/attendee/location/category/date
+  range) with saved filter sets; week planner move/resize
+  plan with conflict re-check and keyboard alternative
+  (arrows move, Shift+arrows resize; GUI target is the next
+  event from focus); timezone travel mode (home + travel
+  dual display, all-day/floating never converted,
+  departure/arrival leg model with airport codes);
+  reminder escalation (multiple reminders per event,
+  snooze raises level, dismiss/overdue states persisted).
+- Eighteen agent verbs (Mail 8, Calendar 10; mutating
+  always-confirm, rest assess/plan, all sensitive, agent
+  file writes none); P1 pin 384 -> 402.
+
+### Mail contacts/import/smart/diagnostics; Calendar resources/sharing/year (2026-12-19)
+- **Contacts completion**: BDAY/ANNIVERSARY (incl. yearless
+  `--MM-DD`), distinct CATEGORIES and PHOTO reference
+  modelling on contacts with vCard round-trip (binary PHOTO
+  preserved verbatim, never decoded); group rename and
+  membership editing, compose-to-group expansion with
+  dedupe and named no-e-mail skips, duplicate detection
+  with a field-level merge plan (conflicts need explicit
+  choices, never auto-merge), and birthday/anniversary
+  records sourced from the real address book (Leap-31 demo
+  records stay labelled).
+- **Mailbox import/export**: mbox Content-Length handling
+  (mboxo/mboxrd `From_` escaping already existed), .eml
+  import with per-message validation, dry-run preview,
+  Message-ID dedupe against the account and within the
+  file, malformed-message quarantine, caps; export
+  folder/thread/selection to mbox or an .eml set with a
+  manifest (counts, byte sizes, FNV-1a integrity
+  checksums). Agent verbs write no files.
+- **Smart folders**: manager over operator searches
+  (from/to/subject/body/date/flag/attachment/size) with
+  live count badges, pin-to-sidebar, edit/duplicate/
+  delete-with-confirm, validated JSON import/export,
+  persisted and re-validated on load (Leap-25 saved
+  searches remain).
+- **Account diagnostics**: redacted per-account health
+  panel (reachability plan states, last sync, folder
+  counts, quota, auth method, TLS version/cipher when
+  recorded else honestly unknown, error history with
+  plain-language explanations and fixes), connection-test
+  plan (DNS/TCP/TLS/auth, session-gated, credentials never
+  shown/logged), exportable redacted report.
+- **Rooms & resources**: local directory (rooms/equipment,
+  capacity, location, features), bookings attached to
+  events, conflict detection, per-resource availability
+  timeline, booking-request plan (iTIP-free local model,
+  nothing sent automatically).
+- **Shared calendar permissions**: owner/editor/viewer/
+  free-busy-only invitees with role + status, permission
+  decision preview (free-busy hides details), delegation
+  (act-on-behalf, editor+), revoke plan; local records
+  only, no server sync claimed.
+- **Year view + activity heatmap**: 12 mini months with
+  today marker and density cells, per-day intensity,
+  busiest-day/active-day/streak stats, click-through to
+  month, category filter honoured.
+- Agent verbs +17 (Mail 9, Calendar 8; mutating
+  always-confirm, all sensitive). Screenshots +21
+  (Mail contacts32/importexport/smart32/diagnostics and
+  Calendar resources/sharing32/year32 trios).
+
+### Mail S/MIME certs/templates/reminders; Calendar categories/work-hours/agenda (2026-12-19)
+- **S/MIME certificate store + CMS signing construction**:
+  public-certificate-only store (PEM/DER import; any
+  private-key block refuses the whole import and is never
+  stored or logged; signing key is an opaque OS-keychain
+  handle), subject/issuer/serial/validity/KeyUsage/EKU/
+  email-SAN parsing, expiry/not-yet-valid/wrong-usage
+  warnings, per-identity default cert, recipient lookup
+  feeding the Leap-30 compose readiness matrix with real
+  store state. CMS SignedData construction for opaque
+  (`application/pkcs7-mime`) and clear-signed
+  (`multipart/signed`) via a signer callback, verified in
+  tests through the existing S/MIME assessor. Live GUI
+  signing is plan-only until the host binds an OS-keychain
+  signer; the exact missing piece is named. Chain trust
+  and revocation are not validated.
+- **Canned responses**: template library with categories,
+  `{name}`/`{sender}`/`{subject}`/`{date}`/
+  `{sender_email}`/`{my_name}`/`{my_email}`/`{greeting}`
+  placeholders, validation, sample-value preview, insert
+  into a draft (never sends), JSON import/export with
+  per-row validation, persisted and re-validated on load.
+- **Snooze + follow-up reminders**: unified reminder list
+  over the existing snooze/follow-up queues, thread-aware
+  (JWZ) reply detection, due/overdue/replied/resurfaced
+  states with an injected clock, badge counts. Nothing is
+  sent automatically.
+- **Calendar categories/colours/sets**: category book with
+  contrast-checked label text, standard + Okabe-Ito
+  colour-blind-safe palettes, per-event assignment (plain
+  name in ICS `CATEGORIES`), filter chips, named calendar
+  sets with one-click visibility switching, persisted in
+  store meta and re-validated on load.
+- **Working hours / OOO / locations / travel**:
+  per-calendar working hours with outside-hours flagging
+  (all-day exempt), out-of-office decline-new plan with a
+  message template (declines/auto-replies go to Crabby
+  Mail for review; Calendar sends nothing), typed event
+  locations (room/link/address, links never fetched),
+  travel-time buffers widening events for conflict checks
+  with departure-reminder plans.
+- **Agenda print/export + birthdays**: printable agenda
+  grouped by day (all-day first, category colours, typed
+  locations) with escaped plain-text/HTML export;
+  birthday/anniversary annual events generated from
+  host-supplied contact dates (the mail address book has
+  no BDAY field yet) with age/years labels, reminder
+  defaults, and dedupe. Real OS printing is owed.
+- Agent verbs: Mail `smime_cert_list`, `smime_cert_assess`,
+  `template_list`, `template_render_plan`,
+  `reminder_assess`, `snooze_plan` (sensitive reads) and
+  `smime_cert_import`, `smime_cert_remove`, `snooze_apply`
+  (sensitive, always-confirm); Calendar `category_list`,
+  `working_hours_assess`, `ooo_plan`, `travel_assess`,
+  `agenda_assess`, `agenda_export_plan`, `birthday_plan`
+  (sensitive reads, assess/plan only). P1 pin 351 -> 367
+  (measured from registry output; see AGENT_API_MATRIX).
+- Gallery 2223 -> 2241 (+18 Light/Dark/Glass trios).
+
+### Mail list/Autocrypt/compose-crypto; Calendar polls/templates/scope (2026-12-19)
+- **Mailing-list actions (RFC 2369/2919/8058)**: List-Id/
+  Post/Help/Subscribe/Unsubscribe parsing, reading-pane
+  banner, list dialog with draft/confirm/refused rows.
+  Mailto targets open a reviewable compose draft; HTTPS
+  targets are never fetched automatically; HTTP/exotic
+  targets are refused. One-click unsubscribe builds the
+  exact POST plan and requires explicit confirmation of
+  the exact host; the live POST is session-gated and is
+  not sent from the dialog. Never auto-unsubscribes.
+- **Autocrypt Level 1 readiness**: Autocrypt/Gossip header
+  summaries (fingerprint/user IDs/created/expiry when
+  parseable, secret keydata refused, never trusted),
+  gossip collection only for actual recipients, peer
+  last-seen/freshness with stale warnings, and a
+  per-recipient mutual/nopreference/gossip-only/stale/
+  missing readiness dialog.
+- **Compose crypto plan**: per-recipient PGP/S-MIME
+  readiness matrix (present/expired/missing/untrusted/
+  revoked), sign-only vs encrypt+sign decision,
+  blocked plaintext downgrade until explicitly confirmed,
+  memory-hole-style subject-protection header plan, and
+  secret-free draft crypto state. PGP uses the existing
+  verified compose path; S/MIME compose is plan-only.
+- **Scheduling polls**: local candidate slots/invitees,
+  yes/if-needed/no votes, ranked tally, timezone-correct
+  slot display, deadline/reminder plan, JSON export/import
+  with re-validation, and confirm-to-finalize into a real
+  event (invitations are not sent automatically).
+- **Event templates + duplication**: template library
+  (title/location/duration/reminders/attendees/categories,
+  simple recurrence shape), apply-to-new-event with
+  confirmation, duplicate single event/whole series with
+  date shift, JSON import/export validation, persisted in
+  store meta and re-validated on load.
+- **Recurring occurrence scope editor**: this occurrence /
+  this and following / entire series plan and confirmed
+  apply, EXDATE + RECURRENCE-ID overrides, series split
+  with COUNT/UNTIL recomputation and fresh UID, exception
+  list with revert, ICS round-trip tests. The GUI edit
+  apply currently demonstrates a location change; the
+  model carries the full occurrence-edit fields.
+- Agent verbs: Mail 3 assess/plan, Calendar 6
+  (poll finalize always-confirm; scope apply not exposed).
+  P1 pin 342 -> 351 (see AGENT_API_MATRIX for measurement).
+
+### Mail ManageSieve/threading/duplicates; Calendar VTIMEZONE/conflicts/import dedupe (2026-12-19)
+- **ManageSieve client (RFC 5804)**: capability/banner
+  parsing, AUTHENTICATE planning (PLAIN/LOGIN only over
+  TLS or loopback, credentials session-only, never stored
+  or logged), LISTSCRIPTS/GETSCRIPT/PUTSCRIPT/SETACTIVE/
+  DELETESCRIPT/RENAMESCRIPT/CHECKSCRIPT/HAVESPACE command
+  builders + response parsers incl. literals, NO/BYE
+  taxonomy, name/size validation, active tracking. Server
+  Scripts dialog lists scripts with the active badge,
+  view/edit, activate/deactivate, two-click delete, check
+  result, and honest not-connected states. No live server
+  proof is claimed.
+- **Conversation threading (JWZ)**: References/In-Reply-To
+  graph with missing-parent placeholders, cycle breaking,
+  subject fallback only when headers are absent, flatten
+  with depth, unread/flagged/attachment rollups, and
+  persisted collapse/expand. Conversation toggle, threaded
+  rows with count badges, thread summary header.
+- **Duplicate detection**: exact Message-ID plus
+  near-duplicate (normalized subject/sender/body hash)
+  groups with a keep recommendation; never auto-deletes.
+  Review dialog with keep selection and a confirmed
+  move-to-trash plan; agent verb is assess-only.
+- **VTIMEZONE generation + observance engine**:
+  STANDARD/DAYLIGHT observances for UTC, America/New_York/
+  Chicago/Denver/Los_Angeles, Europe/London/Paris/Berlin,
+  Asia/Kolkata/Tokyo/Shanghai, Australia/Sydney and
+  Pacific/Auckland; offset lookup with documented,
+  selectable DST gap (shift forward) / overlap (earlier)
+  policies; local<->UTC conversion wired to the editor
+  timezone picker; export includes VTIMEZONE for non-UTC
+  named zones, import parses foreign observances (a
+  definition identical to the generated one canonicalizes
+  back to the named zone); DST transitions tested
+  2024-2027.
+- **Conflict detection + reschedule suggestions**: overlap
+  per calendar/attendee with all-day and TRANSP handling,
+  editor conflict banner, working-hours-aware suggestion
+  engine (duration preserved, free-busy honoured when
+  present, ranked, honest when none), GUI panel with
+  apply. Agent verb is assess/plan only.
+- **Import dedupe + conflict resolution**: ICS preview
+  classifying new/duplicate (UID+SEQUENCE)/updated/
+  conflicting, per-item keep existing/replace/keep both
+  (new UID), bulk choices, report summary, preview dialog.
+  Nothing is silently overwritten.
+
+### Mail TNEF/DKIM/S-MIME; Calendar CalDAV scheduling/WebCal (2026-12-19)
+- **TNEF (winmail.dat) decoding**: `application/ms-tnef`
+  parts expand at import into the real attachments and
+  body Outlook hid inside them (MAPI properties, LZFu
+  RTF decompression to text, checksum-verified
+  attributes, OLE named never executed), with a
+  reading-pane banner.
+- **DKIM cryptographic verification**: every
+  `DKIM-Signature` checked over raw bytes (body hash,
+  header signature, identity/expiry/query rules, From
+  alignment reported separately); keys caller-supplied or
+  DNS on explicit request, no DNSSEC, pass is not trust.
+- **S/MIME assessment**: CMS SignedData/EnvelopedData
+  parsing, certificate summaries, and signature
+  verification against embedded certificates (chain not
+  validated); encrypted mail is summarised, never
+  decrypted. Import records a banner summary and recovers
+  opaque signed content as the body.
+- **CalDAV scheduling (RFC 6638)**: schedule inbox/outbox
+  discovery, freebusy-query, confirm-gated iTIP outbox
+  delivery with per-recipient schedule-response parsing,
+  and schedule-inbox listing; hrefs origin-pinned,
+  credentials session-only.
+- **WebCal subscriptions**: webcal/https feeds as
+  read-only calendars with conditional refresh
+  (ETag/Last-Modified), same-origin redirect pinning,
+  clamped refresh intervals, and failure keeping the
+  previous events; Subscriptions dialog in the sidebar.
+
+### Mail CardDAV incremental/ARC verify; Calendar CalDAV components/presence publishing (2026-12-19)
+- **CardDAV incremental sync**: stored sync tokens drive
+  RFC 6578 sync-collection rounds (multiget for changed
+  cards, tombstones honoured, expired/unsupported/
+  truncated rounds fall back to a full listing by name,
+  credential refusals never do, token advances only on
+  clean rounds).
+- **ARC cryptographic verification**: RFC 8617 chain
+  signatures (highest AMS + every seal) verify in pure
+  Rust over raw message bytes with caller-supplied or
+  explicitly fetched DNS keys; missing keys are
+  Unverifiable, never a pass, and the stored-mail banner
+  stays structural.
+- **CalDAV tasks/journal sync**: VTODO/VJOURNAL sync in
+  the event collection behind the server's supported-
+  component-set gate, with conflicts reported and deletes
+  propagated only through explicit sync.
+- **Presence publishing gates**: off by default, named
+  audience, per-field opt-ins, custom location names
+  never exported, exact redacted preview, confirm-to-
+  export ICS; nothing is sent.
+
+### Mail SRV/contacts/CardDAV/delivery; Calendar presence/tasks/journal (2026-12-19)
+- **RFC 6186 SRV autodiscovery**: Find settings now falls
+  back to `_imaps`/`_imap`/`_submissions`/`_submission`/
+  `_pop3s` SRV records via a pure-Rust bounded DNS wire
+  client reading the system resolver config (no guessed
+  public resolver, UDP only, no DNSSEC claim, truncated
+  answers refused by name). Only the service name leaves
+  the machine; no address local-part or credential is
+  sent, `.` targets are honoured as not offered, and the
+  resulting hosts fill the form for user confirmation.
+- **Contacts + CardDAV**: persisted address book with a
+  Contacts dialog (search, edit, confirm-delete, write
+  mail, vCard/CSV import with duplicate/invalid counted,
+  vCard export, mailbox-history suggestions reviewed
+  before adding) and HTTPS CardDAV sync (principal ->
+  home-set -> collection discovery, every href pinned to
+  the configured origin, authenticated redirects not
+  followed, password session-only and never persisted or
+  logged, conflicts reported never auto-resolved, deletes
+  only behind an explicit toggle). Full listing each sync;
+  real-server proof owed.
+- **Delivery center + ARC**: DSN/MDN report parts and ARC
+  headers are captured at MIME import (bounded). The
+  Delivery dialog lists reports matched against Sent
+  recipients (unmatched flagged as possible forged/
+  mismatched), hard bounces, and a confirm-then-draft
+  path that never auto-resends; a displayed MDN is
+  labeled display evidence, not proof of reading.
+  Reading-pane banners show report summaries and ARC
+  chain structure; ARC signatures are not
+  cryptographically verified and are never called
+  authentication.
+- **Calendar presence/tasks/journal**: Presence dialog
+  (working-location today/weekly pattern, out-of-office
+  blocks with policy and overlap list - nothing declined
+  or sent, focus windows with audit, day brief), Tasks
+  dialog (VTODO add/complete-reopen incl. recurring
+  advance, priority/due, confirm-delete, overdue count)
+  and Journal dialog (VJOURNAL draft/publish/search/
+  confirm-delete, streak), all persisted in store meta
+  (presence text record, tasks/journal ICS records).
+  Local only: no CalDAV VTODO/VJOURNAL sync claimed.
+- **Agent bus**: 19 new verbs (Mail contacts x4,
+  delivery_reports, arc_assessment, carddav_status;
+  Calendar tasks x4, journal x3, presence mutations x5),
+  sensitive-classified, confirmation-gated mutations with
+  undo; P1 catalog pin 303 -> 322. New chrome strings
+  localized en/es/fr/de; detailed notices remain English.
+
+### Mail autodiscovery/rules/search/attachments; Calendar sharing/free-busy/split (2026-12-19)
+- **Find settings**: the account dialog discovers IMAP/SMTP
+  settings via Mozilla autoconfig and Microsoft
+  Autodiscover over HTTPS with domain-pinned hosts, bounded
+  XML parsing, ranked secure servers, and named warnings.
+  No password is sent; plaintext and POP3 results are shown
+  as unusable rather than selected. SRV discovery is not
+  queried yet and live-provider proof is still owed.
+- **Rules manager + search depth**: create, edit, reorder,
+  dry-run, and confirm-delete filter rules; operator
+  queries run through the inverted index; up to four custom
+  saved searches persist and keep operator semantics.
+  Save-all attachments reports saved/skipped/failed parts
+  and total size honestly.
+- **Calendar sharing**: persisted local free-busy/viewer/
+  editor-delegate grants with expiry and confirm-revoke,
+  next-7-days VFREEBUSY export with busy spans only, and
+  "this and following" recurrence split from occurrence
+  detail. Local grants do not claim server ACL changes.
+- **Agent bus**: `autodiscovery_plan`,
+  `parse_discovery_document`, `list_shares`, `grant_share`,
+  `revoke_share`, and `export_freebusy`; P1 catalog pin
+  297 -> 303. New chrome strings localized en/es/fr/de.
+
+### Mail JMAP edit push, quota, vacation, push; Calendar drag (2026-12-18)
+- **JMAP local edits now push**: flag/move/delete edits
+  made offline queue persistently and push via
+  `Email/set` with state checks; conflicts (another
+  client filed the mail elsewhere, read-only account,
+  per-object refusal) stay queued and named, never
+  reported applied. Deleted server mailboxes prune
+  locally. Initial sync pages past 200 per mailbox with
+  progress and a footer Cancel. Sending reuses the
+  imported server draft on retry and suppresses a
+  duplicate submission when one already exists.
+- **Quota, vacation, push**: server quota (RFC 9425)
+  feeds the accounts quota strip and the agent quota
+  verb; a vacation reply dialog (Accounts panel) reads
+  and queues `VacationResponse` updates, always labeled
+  cached vs queued; new mail arrives via the session
+  EventSource when offered, else labeled 5-minute
+  polling. New strings localized en/es/fr/de.
+- **Agent bus**: `vacation_response`,
+  `queue_vacation_response` (always confirms, undo
+  restores the previous queue) and `pending_jmap_edits`;
+  P1 catalog pin 294 -> 297.
+- **Calendar drag**: week/day timeline events drag to
+  move (across days) and bottom-edge drag resizes, with
+  15-minute snapping and a ghost preview; recurring and
+  all-day events refuse by name and point at the editor.
+
+### Mail JMAP transport, safety banner, quota strip, agent verbs (2026-12-18)
+- **JMAP is a working account type**: HTTPS-only session
+  discovery (downgrade refused by name), Bearer token or
+  Basic app-password auth with the credential kept out of
+  errors/logs and the mailbox file, requests pinned to the
+  session endpoints, Mailbox/Email sync into the local
+  store (initial newest 200 per mailbox, then
+  Email/changes), attachment blob download on demand, and
+  send via EmailSubmission filed into Sent - or refused by
+  name with mail staying queued when the server does not
+  offer submission. The account dialog gains an
+  IMAP/SMTP | JMAP segmented control. Scripted-transport
+  tests only; live provider proof still owed, and local
+  flag/move/delete edits are not pushed yet.
+- **Message-safety banner + quota strip**: caution/
+  dangerous mail now banners in the reading pane with
+  expandable sender/attachment/link reasons (heuristic
+  triage, not antivirus), and the accounts panel shows
+  server-reported mailbox quota with pressure bar and
+  staleness - unknown stated, never shown as ok. New
+  strings localized en/es/fr/de.
+- **Agent bus**: the last four Mail facade verbs
+  (`pgp_key_summaries`, `pgp_assess_message`,
+  `pgp_import_key`, `mailbox_quota`) are wired with
+  body/control gates, confirmation, sensitive audit
+  redaction and import undo; P1 catalog pin 290 -> 294.
+  Mail and Calendar facades are registered exactly once
+  in full (backup/store verbs remain other lanes').
+
+### Shell host next7-depth legs: indexer rank/D-Bus variant/Wayland input/WASM globals/IPP finishing/logind schedule/a11y collection/kiosk allowlist (2026-12-19)
+- **Ninth depth layer** over the shell-next28..36 host
+  legs (new `host_next7` module, all eight next7-depth
+  candidates built, no substitution, no new dependency):
+  indexer ranking depth (generated 600-document scoped
+  corpus, labelled generated, no user files read; BM25
+  ranking execution with monotone top-10, positional
+  phrase-query execution, prefix expansion and bounded
+  edit-distance fuzzy expansion over the term dictionary;
+  summary 0600); D-Bus depth (variant/dict signature
+  depth: complete-type parsing with dict-entry placement
+  and basic-key rules, variant unwrap model with contents
+  redacted to lengths, match-rule parser/validator,
+  error-name classification; no live bus connection,
+  subscription or mutating call); Wayland depth (keyboard
+  repeat delay/rate schedule model, relative-pointer
+  accumulation, pointer-lock region clamping, layer-shell
+  anchor geometry model with margins/stretch; no
+  compositor binding or input injection); extension
+  runtime depth 8 (i64/f64 arithmetic and mutable globals
+  executed, memory.grow/size over a bounded 4-page cap,
+  table get/set and ref.null subset, atomics/threads
+  refusal; audit 0600; first-party checksum allowlist
+  only, third-party refused before any opcode); IPP depth
+  (finishing/media-source/document-format negotiation
+  with named substitutions, printer-state-reasons parsing
+  with severity tally and unknown counting,
+  Get-Printer-Attributes read-only roundtrip against a
+  loopback fake server; encoder refuses mutating ops and
+  non-loopback URIs, nothing prints/cancels/subscribes);
+  logind depth (inhibit delay/block/block-weak assessment
+  model, scheduled-shutdown assessment only, cgroup
+  session path shape validation, session class/type
+  model; summary 0600; no power/lock/switch/inhibit-take
+  /schedule execution); AT-SPI depth (collection
+  match-rule query execution over a fixture tree, table
+  cell/header model, hypertext link-span model by offsets
+  only, value/range clamp/step/percent model;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (app allowlist policy execution in a scoped
+  registry with nothing launched, https-only URL filter
+  model with subdomain matching and spoof-suffix denial,
+  IME composition state machine over lengths only with
+  nothing retained, OSK layer model, allowlist audit
+  hash-chain verification with tamper detection, 0600
+  counts-only). Card buttons (Rank / D-Bus variant /
+  Wayland input / WASM globals / IPP finishing /
+  Inhibit/schedule / A11y collection / Kiosk allowlist;
+  chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer rank|rank-counts | dbus variant | wayland input
+  | wasm global | ipp finish | session schedule | a11y
+  collection | kiosk allowlist`, agent verbs
+  `hostlegs10_state` (sensitive, counts/journal tails) and
+  `hostlegs10_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 863 to 865 measured
+  from the pin test. 24 screenshots (hostnext7 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback-fake-server execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next6-depth legs: indexer scale/D-Bus fd/Wayland output/WASM vector/IPP progress/logind users/a11y action/kiosk watchdog (2026-12-19)
+- **Eighth depth layer** over the shell-next28..35 host
+  legs (new `host_next6` module, all eight next6-depth
+  candidates built, no substitution, no new dependency):
+  indexer scale depth (generated 5000-document scoped
+  corpus, labelled generated, no user files read;
+  inverted-index AND queries with measured latency
+  percentiles over 200 queries, segment compaction policy
+  execution 8->1, tombstone GC of 250 docs, integrity
+  audit hash chain with tamper detection; summary 0600);
+  D-Bus depth (fd-passing fixture model: header field 9
+  count + body indices parsed, SCM_RIGHTS never
+  sent/received and no live fd exists; serial/reply
+  correlation model with duplicate/unknown/expired
+  counting; fake-bus multi-call roundtrip over a scoped
+  Unix socket; recursive signature validator depth; names
+  redacted, no mutating live call); Wayland depth
+  (wl_output mode/transform model with preferred-mode
+  pick and rotated effective size, fractional-scale
+  120ths model, presentation-time feedback buckets,
+  tablet/touch counts-only models, fake-compositor depth
+  roundtrip over a scoped Unix socket); extension runtime
+  depth 7 (SIMD depth executed: f32x4 splat/add/mul/
+  extract lane0=7, i16x8 splat/add/extract lane3=123,
+  v128 store/load over bounded 64KiB linear memory;
+  relaxed-simd and memory64 refusal depth; custom
+  annotations parse with name-section hash only; audit
+  0600; first-party checksum allowlist only, third-party
+  refused before any opcode); IPP depth (job progress
+  polling against a loopback fake server, 3 read-only
+  Get-Job-Attributes polls to completed 10/10, supply
+  levels model with low/empty/unknown counting,
+  media/copies negotiation with named substitutions,
+  subscription event parse fixture; encoder refuses
+  mutating ops and non-loopback URIs, nothing
+  prints/cancels/subscribes); logind depth (user/session
+  enumeration fixture with names redacted to len+hash,
+  linger model, seat multi-session model with
+  switch assessment only, idle action schedule
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (action/keybinding models with conflict
+  counting, state-change diff execution over a fixture
+  tree, text boundary model by offsets only,
+  magnification tracking with viewport clamping;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (watchdog/restart policy execution in a scoped
+  registry with backoff and restart cap, decisions
+  recorded and nothing launched/killed, IME candidate
+  learning refusal model with nothing retained, OSK swipe
+  model by path lengths only, session audit verification
+  execution with tamper detection, 0600 counts-only).
+  Card buttons (Scale / D-Bus FD / Wayland output / WASM
+  vector / IPP progress / Users/seat / A11y actions /
+  Kiosk watchdog; chrome i18n en/es/fr/de/ar), CLI
+  `surfaces hostexec indexer scale|scale-counts | dbus fd
+  | wayland output | wasm vector | ipp progress | session
+  users | a11y action | kiosk watchdog`, agent verbs
+  `hostlegs9_state` (sensitive, counts/journal tails) and
+  `hostlegs9_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 861 to 863 measured
+  from the pin test. 24 screenshots (hostnext6 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback/fake-socket execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next5-depth legs: indexer query/D-Bus signal/Wayland DnD/WASM SIMD/IPP template/logind session/a11y hyperlink/kiosk multi (2026-12-19)
+- **Seventh depth layer** over the shell-next28..34 host
+  legs (new `host_next5` module, all eight next5-depth
+  candidates built, no substitution, no new dependency):
+  indexer query depth (phrase/prefix/field query execution
+  over a scoped positional corpus with a fixed grammar and
+  malformed-query refusal, snippet model with offsets/
+  lengths/hash only, index stats, segment merge execution
+  over 0600 segment files with collision resolution,
+  watch-driven incremental update via snapshot diff;
+  document names hashed, contents never stored beyond the
+  scoped corpus, queries never logged); D-Bus depth
+  (signal emission encoder model for allowlisted signals,
+  never sent to a live bus, Properties.Set refusal encoder
+  refusing before any byte exists, peer-to-peer fake-socket
+  roundtrip over a scoped Unix socket, nested variant depth
+  parsing a{sv} holding ao and a nested variant, error-name
+  mapping model with unknown names never echoed; names
+  redacted, no mutating live call); Wayland depth
+  (wl_data_device drag-and-drop model with mime allowlist
+  and drop contents hashed+counted never stored,
+  wl_subsurface stacking model with ancestor-cycle refusal,
+  xdg_popup positioning model with anchor/gravity/constraint
+  flip+slide, keyboard repeat and pointer axis models,
+  fake-compositor depth roundtrip over a scoped Unix
+  socket); extension runtime depth 6 (SIMD v128 subset
+  executed: v128.const, i32x4.splat/add/sub/mul,
+  extract/replace lane, i8x16.shuffle; tail-call
+  return_call subset executed; exception-handling
+  try/catch, threads/atomics prefix and GC prefix refusal
+  depth; audit log 0600; first-party generated modules only
+  by checksum allowlist, third-party refused before any
+  opcode); IPP depth (job template attributes model
+  validated against printer-supported sets, printer
+  defaults negotiation with named substitutions,
+  subscription renewal lease model with create/renew send
+  refusal, scoped fake-server Get-Printer-Attributes
+  typed-groups roundtrip on 127.0.0.1 ephemeral; encoder
+  refuses mutating ops and non-loopback URIs, nothing
+  prints/subscribes/cancels); logind depth (session
+  class/type model with invalid-combination refusal, user
+  runtime dir model with hashed paths, inhibitor who/why
+  redaction model, scheduled power plan assessment only
+  with calendar-spec next-elapse model; no power/lock/
+  switch execution); AT-SPI depth (hyperlink/image/value
+  interface models with contents never stored, document
+  attributes model over an allowlist, focus tracking
+  execution in a fixture tree, announcement dedupe depth
+  with hashed text; fixture-executed); kiosk/IME depth
+  (multi-app session policy execution in a scoped registry
+  with concurrency cap and denied counting, IME language
+  switching model with RTL detection, OSK prediction model
+  with lengths only, lockdown audit export with hash chain
+  to a 0600 counts-only file).
+  Card buttons (Query / D-Bus signal / Wayland DnD / WASM
+  SIMD / IPP template / Session class / A11y links / Kiosk
+  multi; chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer query|query-counts | dbus signal | wayland dnd |
+  wasm simd | ipp template | session class | a11y hyperlink
+  | kiosk multi`, agent verbs `hostlegs8_state` (sensitive,
+  counts/journal tails) and `hostlegs8_assess`
+  (host-confirmation-only, plan/assess only; no credential/
+  unlock/power/print/extension-execute verb or CLI op
+  exists). Catalog 859 to 861 measured from the pin test.
+  24 screenshots (hostnext5 x Light/Dark/Glass). No live
+  enforcement beyond scoped/fixture/loopback/fake-socket
+  execution is claimed; real-host proof owed per
+  TESTING_BACKLOG.
+
+### Shell host next4-depth legs: indexer persistence/D-Bus introspection/Wayland surface/WASM bulk/IPP jobs/logind inhibitors/a11y component/kiosk policy (2026-12-19)
+- **Sixth depth layer** over the shell-next28..33 host legs
+  (new `host_next4` module, all eight next4-depth
+  candidates built, no substitution, no new dependency):
+  indexer persistence (on-disk index format v2 executed
+  scoped: write/read/checksum-verify, v1-to-v2 migration,
+  corruption quarantine by rename-aside with nothing
+  deleted, tombstone compaction with measured byte
+  shrinkage, ranked query execution with verified ordering,
+  watch+index snapshot integration over a scoped corpus;
+  document names hashed, contents never stored, queries
+  never logged, symlinks refused); D-Bus depth
+  (method-return/error fixture parsing incl. error-name
+  header field with sender redacted, introspection XML
+  subset parser restricted to allowlisted interfaces with
+  DOCTYPE/ENTITY refusal, object-path and bus-name
+  validators, scoped fake-bus Properties.GetAll roundtrip
+  over a Unix socket with a{sv} counts only; no mutating
+  call); Wayland depth (wl_surface attach/commit state
+  machine with released-buffer reattach refusal,
+  damage/frame sequencing with out-of-order refusal,
+  xdg_toplevel configure states with serial ack discipline,
+  pointer/keyboard event models with contents never
+  stored, scoped fake-compositor create/attach/damage/
+  frame/commit roundtrip with frame-done + buffer release);
+  extension runtime depth 5 (multi-value returns via block
+  type-index arity, sign-extension ops, saturating
+  truncation, bulk memory copy/fill with bounds traps,
+  funcref table with call_indirect/ref.null/table.size,
+  component-model refusal distinct from third-party
+  refusal, audit log 0600; first-party generated modules
+  only by checksum allowlist, third-party refused before
+  any opcode); IPP depth (Validate-Job/Create-Job plan-only
+  builders with executed send refusal, Print-Job plan and
+  non-loopback URI refusal, printer-state-reasons severity
+  model with unknown reasons counted never retained,
+  document-format negotiation model with octet-stream
+  auto-sense skipped, scoped fake-server
+  Get-Job-Attributes roundtrip on 127.0.0.1 ephemeral;
+  nothing prints or creates jobs); logind depth (inhibitor
+  block/delay timing execution in scoped state with delay
+  cap, session idle/lock hint propagation, seat device
+  model from fixtures with sysfs paths hashed, power plan
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (component bounds containment/intersection/
+  point-hit, selection and table interface models with
+  contents never stored, event listener registration model
+  over allowlisted event classes, cache refresh plan;
+  fixture-executed); kiosk/IME depth (session policy
+  enforcement execution in a scoped registry with
+  confirm-token policy changes, IME candidate paging model
+  with lengths only, on-screen keyboard layout model, exit
+  audit journal 0600 with token-gated plan-only exit).
+  Card buttons (Persist / D-Bus introspect / Wayland
+  surface / WASM bulk / IPP jobs / Inhibitors / A11y
+  component / Kiosk policy; chrome i18n en/es/fr/de/ar),
+  CLI `surfaces hostexec indexer persist|persist-counts |
+  dbus introspect | wayland surface | wasm bulk | ipp jobs |
+  session inhibit-depth | a11y component | kiosk policy`,
+  agent verbs `hostlegs7_state` (sensitive, counts/journal
+  tails) and `hostlegs7_assess` (host-confirmation-only,
+  plan/assess only; no credential/unlock/power/print/
+  extension-execute verb or CLI op exists). Catalog 857 to
+  859 measured from the pin test. 24 screenshots
+  (hostnext4 x Light/Dark/Glass). No live enforcement
+  beyond scoped/fixture/loopback/fake-socket execution is
+  claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next3-depth legs: recursive inotify/D-Bus live/Wayland live/WASM control/IPP attrs/logind/a11y registry/kiosk IME (2026-12-19)
+- **Fifth depth layer** over the shell-next28/29/30/31/32
+  host legs (new `host_next3` module, all eight next3-depth
+  candidates built, no substitution, no new dependency):
+  recursive inotify (scoped tree scan with depth/dir/file
+  caps and symlink refusal, watch-limit accounting with
+  whole-plan refusal over the limit, real recursive kernel
+  watches via the own-code syscall subset, dir create/delete
+  watch add/remove executed, rename cookie pairing,
+  coalescing, overflow-triggered rescan executed; names
+  counted, never stored); D-Bus live-if-present (session-bus
+  socket connect with timeouts + AUTH EXTERNAL / Hello /
+  GetNameOwner read-only execution when a socket exists,
+  honest unavailable otherwise, the same client executed
+  against a scoped fake bus on a Unix socket, signal
+  delivery queue with backpressure/coalescing and priority
+  retention; unique names/guid counted and redacted, no
+  mutating call); Wayland live-if-present (display socket
+  connect + wl_display.get_registry/sync roundtrip when
+  present, honest unavailable otherwise, the same client
+  executed against a scoped fake compositor, wl_shm pool
+  model with overlap/format/extent refusals, wl_buffer
+  lifecycle state machine, frame callback model);
+  extension runtime depth 4 (typed WASM interpreter depth:
+  i64/f32/f64 ops and conversions, block/loop/if/br control
+  flow, tables + call_indirect with exact type checks and
+  undefined-element traps, memory load/store bounds, fuel
+  accounting per opcode class, audit log 0600; first-party
+  generated modules only by checksum allowlist, third-party
+  and mutated modules refused before any opcode, FNV-1a
+  checksum with no cryptographic claim); IPP depth
+  (Get-Printer-Attributes and Get-Jobs request builders +
+  typed response parsers executed against a scoped fake
+  server on 127.0.0.1 with an ephemeral port, loopback
+  asserted both sides, subscription lease/event/sequence
+  model, job hold/release plan only with confirm-token
+  binding; the encoder refuses mutating ops, no real CUPS
+  contacted, nothing prints/holds/releases/cancels);
+  logind depth (session/seat property fixture model with
+  names counted/redacted and non-allowlisted keys refused,
+  inhibitor delay-lock timing execution in scoped state,
+  idle-hint propagation model, user-switching plan; no
+  power/lock/switch/credential execution); AT-SPI depth
+  (registry/application tree model with role/state/relation
+  allowlists, orphan/duplicate/cycle guards, editable-text
+  lengths model with contents never stored, announcement
+  priority queue with coalescing/expiry/counted drops);
+  kiosk/IME depth (app allowlist enforcement over a scoped
+  registry + process-launch plan with exec-prefix and
+  shell-metacharacter refusals, nothing launched, IME
+  composition state machine with preedit lengths only,
+  gesture sequence verifier with timing windows and replay
+  refusal). Card buttons run the legs (Recursive / D-Bus
+  live / Wayland live / WASM control / IPP attrs / Logind /
+  A11y registry / Kiosk IME, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer
+  recursive|recursive-counts`, `dbus live`, `wayland live`,
+  `wasm control`, `ipp attrs`, `session logind`,
+  `a11y registry`, `kiosk ime`, `assess <next3-plan>`. Two
+  agent verbs `hostlegs6_state` (sensitive, counts/journal
+  tails only) and `hostlegs6_assess`
+  (host-confirmation-only, plan/assess only; catalog 855
+  to 857, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback/fake-socket execution
+  above is claimed.
+
+### Shell host next2-depth legs: inotify/D-Bus signals/Wayland xdg/WASM interp/IPP localhost/lock-seat/a11y events/kiosk gate (2026-12-19)
+- **Fourth depth layer** over the shell-next28/29/30/31
+  host legs (new `host_next2` module, all eight next2-depth
+  candidates built, no substitution, no new dependency):
+  inotify watch (own-code inotify_init1/add_watch syscall
+  subset via the C library std already links, scoped demo
+  corpus, real create/modify/rename/delete kernel events
+  parsed and batched by kind, queue-overflow rescan model,
+  polling-diff fallback executed; names counted, never
+  stored); D-Bus signals (match-rule validation with a
+  fixed allowlist, eavesdrop/arg-filter/method-call rules
+  refused, subscription model with duplicate/cap refusals,
+  PropertiesChanged sa{sv}as and NameOwnerChanged sss
+  fixture parse plus owner-change model, truncation
+  hardening; live bus socket stat-only, unavailable on
+  this VM); Wayland xdg depth (wl_output/wl_seat/
+  xdg_wm_base event sequence model, xdg_surface
+  configure/ack state machine with stale/duplicate ack
+  refusals, fractional-scale numerator/120 model,
+  clipboard-offer model with mime allowlist and byte cap,
+  contents never stored; fixture-executed); extension
+  runtime depth 3 (fuel-metered WASM interpreter subset:
+  i32 arithmetic/locals, gated capability calls,
+  memory.grow cap, unreachable/divide traps, audit log
+  0600; first-party generated test modules only by
+  checksum allowlist, third-party code never executes,
+  FNV-1a checksum with no cryptographic claim); IPP/CUPS
+  depth (job/printer state-transition models,
+  attribute-group parser depth, real HTTP IPP
+  Get-Printer-Attributes framing executed against a
+  scoped fake server on 127.0.0.1 with an ephemeral port,
+  loopback asserted both sides; no real CUPS contacted,
+  nothing prints/cancels); logind/session depth
+  (inhibitor fd model with close-releases/dup-refcount/
+  delay-timeout, idle-action model, seat-attach fixture
+  model, session lock state machine; no power/session/
+  lock execution); AT-SPI depth (focus/state-change event
+  coalescing model, text-interface lengths/ranges model
+  with contents never stored, action-interface plan only);
+  kiosk/IME depth (launch-gate execution over a scoped
+  app registry with allow/deny reasons, IME candidate
+  commit model with composition lengths only and no typed
+  content retained, exit-gesture timing model). Card
+  buttons run the legs (Inotify watch / D-Bus signals /
+  Wayland xdg / WASM interp / IPP localhost / Lock +
+  seats / A11y events / Kiosk gate, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec indexer
+  inotify|inotify-counts`, `dbus signals`, `wayland xdg`,
+  `wasm interp`, `ipp localhost`, `session lockseat`,
+  `a11y events`, `kiosk gate`, `assess <next2-plan>`. Two
+  agent verbs `hostlegs5_state` (sensitive, counts/journal
+  tails only) and `hostlegs5_assess`
+  (host-confirmation-only, plan/assess only; catalog 853
+  to 855, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback execution above is
+  claimed.
+
+### Shell host next-depth legs: watch/D-Bus props/Wayland/WASM/IPP hardening/inhibitors/a11y tree (2026-12-19)
+- **Third depth layer** over the shell-next28/29/30 host
+  legs (new `host_next` module, all seven next-depth
+  candidates built, no substitution, no new dependency):
+  indexer watch (scoped polling watcher with bounded
+  snapshot diff incl. rename detection, debounce
+  coalescing model, query-cache invalidation execution,
+  generated 600-file corpus scale run with measured
+  timing labelled, index corruption detection by checksum
+  and rebuild recovery with the corrupt copy renamed
+  aside, never deleted; queries never logged, agent
+  counts only); D-Bus properties depth (own-code wire
+  subset extended to org.freedesktop.DBus.Properties
+  Get/GetAll for a fixed read-only allowlist covering
+  org.freedesktop.DBus, login1 Manager read properties
+  and a11y Status, a{sv} variant parser with string
+  values length-only, AddMatch signal-subscription model
+  for allowlisted signals, truncation/mutation no-panic
+  hardening; fixture-executed, a live bus socket is
+  stat-only in this leg and absent on this VM); Wayland/
+  X11 protocol depth (wl_registry globals encode/parse,
+  wl_output geometry/mode/scale/done model with refused
+  out-of-range scale, wl_seat capability decode, xdg
+  ping/pong serial model, handshake state machine with
+  refused illegal transitions, X11 setup-reply fixture
+  parse counts-only; live sockets stat-only, no
+  compositor control); extension WASM depth (section
+  order, import/export tables, start-function refusal,
+  memory-limit refusal over a 64-page cap,
+  non-allowlisted import refusal, function/code count
+  match; capability-gate audit-log execution in scoped
+  state; update/rollback execution over scoped version
+  slots with hash verification and tamper refusal;
+  third-party code never executes, first-party test
+  modules only, no cryptographic signature claim); IPP
+  hardening (deep response parser with printer/job state
+  enums and state-reasons models incl. additional-value
+  reasons, every truncation prefix refused, single-byte
+  mutation sweep no-panic, localhost HTTP framing fixture
+  with content-length verification and chunked refusal,
+  127.0.0.1:631 connect probe; no IPP sent live, nothing
+  prints/cancels, names counted never shown); session
+  inhibitor depth (inhibitor lock model execution in
+  scoped state with allowlisted what/mode and
+  block/delay/allowed decisions, idle-hint model,
+  seat/session property diff execution from fixtures,
+  guest-switching plan depth; no real lock, switch or
+  power action); accessibility tree depth (AT-SPI
+  tree-walk model from a fixture with node/depth caps and
+  labelled truncation, announcement priority queue with
+  assertive preemption/expiry/coalescing, magnification
+  viewport model with scale and screen clamping; no typed
+  content stored). Card buttons run the legs (Watch index
+  / D-Bus props / Wayland proto / WASM deep / IPP hardened
+  / Inhibitors / A11y tree, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer watch|watch-counts`,
+  `dbus props`, `wayland proto`, `wasm deep`, `ipp
+  hardened`, `session inhibit`, `a11y tree`, `assess
+  <next-plan>`. Two agent verbs `hostlegs4_state`
+  (sensitive, counts/journal tails only) and
+  `hostlegs4_assess` (host-confirmation-only, plan/assess
+  only; catalog 851 to 853, measured from the pin test).
+  On this VM the D-Bus/Wayland/IPP legs report honest
+  unavailable; no live enforcement beyond the
+  scoped/fixture execution above is claimed.
+
+### Shell host-depth legs: indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19)
+- **Second depth layer** over the shell-next28/29 host legs
+  (new `host_deep` module, all seven depth candidates
+  built, no substitution, no new dependency): indexer
+  depth (scoped v2 index with mtime/size/hash change
+  detection, rename detection by hash, tombstones for
+  removals, compaction execution with backup copy,
+  term-frequency + recency ranked query, integrity
+  re-hash verify and rebuild-plan execution in the scoped
+  demo corpus; queries never logged, agent counts only);
+  a D-Bus read-only client in own-code pure-Rust wire
+  subset over a Unix socket (AUTH EXTERNAL, Hello,
+  ListNames, GetNameOwner of org.freedesktop.DBus only,
+  strict caps/timeouts, counts-only redaction; no mutating
+  method-call encoder exists; absent bus is unavailable,
+  never fake-healthy); CUPS IPP read-only depth
+  (Get-Printer-Attributes/Get-Jobs request encoding and
+  response parsing executed over recorded-shape fixtures,
+  localhost-only 127.0.0.1:631 connect probe, no IPP sent
+  live, printer/job names counted never shown; no
+  print/cancel); extension runtime depth (WASM core-module
+  validation model with component-model refusal, manifest
+  validation, in-process capability gate for first-party
+  test modules only: declared vs granted vs attempted,
+  deny-by-default, fuel/memory/call counter caps,
+  revocation enforced in the gate; third-party code still
+  never executes); compositor protocol depth (Wayland/X11
+  socket stat depth, wl_display get_registry handshake
+  encode/parse over a recorded fixture, DRM connector
+  mode counts from sysfs with no serials, window sync
+  diff execution in scoped state); session depth (logind
+  seat/session property parsing from recorded fixtures
+  plus live read-only counts, idle/inhibitor model
+  execution in scoped state, lock/session action journal;
+  no power/session execution); accessibility depth
+  (AT-SPI registry fixture app-tree counts, screen-reader
+  announcement queue model, magnification/focus tracking
+  model in scoped state; no typed content stored). Card
+  buttons run the legs (Deep index / Probe D-Bus / Probe
+  IPP / Runtime gate / Deep compositor / Deep session /
+  Deep access, chrome i18n en/es/fr/de/ar); CLI `surfaces
+  hostexec indexer deep|deep-counts`, `dbus probe`, `ipp
+  probe`, `ext-runtime gate`, `compositor deep`, `session
+  deep`, `a11y deep`, `assess <deep-plan>`. Two agent
+  verbs `hostlegs3_state` (sensitive, counts/journal tails
+  only) and `hostlegs3_assess` (host-confirmation-only,
+  plan/assess only; catalog 849 to 851, measured from the
+  pin test). On this VM the D-Bus/IPP/Wayland/AT-SPI legs
+  report honest unavailable; no live enforcement beyond
+  the scoped/fixture execution above is claimed.
+
+### Shell host legs: session/CUPS/indexer/IME/compositor/kiosk/sandbox executors (2026-12-19)
+- **Next executor layer** behind the remaining host legs
+  (`host_exec`, all seven legs built, no substitution):
+  session/power read-only probes (fixed-argv `loginctl
+  list-sessions/list-seats --no-legend` parsed to counts
+  only, `/run/user` and seat entry counts, environment
+  presence redacted, sysfs power-supply type counts and
+  sleep-state capability tokens; action plans stay
+  non-executing, no power/session execution exists);
+  CUPS/print read-only probes (fixed-argv `lpstat
+  -r/-p/-o/-d` parsed to printer/queue counts with names,
+  owners and titles redacted, CUPS socket stat, PPD count;
+  no print/pause/cancel execution); a real scoped indexer
+  (walk with file/depth/size caps and skip rules, symlinks
+  counted and never followed, hidden/VCS/build dirs
+  skipped, token index written 0600 in the scoped state
+  dir, incremental added/changed/unchanged/removed counts,
+  measured build/query timing, panel query rows with
+  relative paths and counts-only agent form, queries never
+  logged or sent to a web provider); IME/accessibility
+  (input-method and AT-SPI environment presence redacted,
+  AT-SPI bus socket stat, candidate-window model execution
+  in scoped state with counts only and no typed input ever
+  accepted or stored, accessibility shortcut conflict
+  re-check execution over panel state); compositor
+  read-only probes (display/session environment presence
+  redacted, DRM card/connector/connected/EDID-presence
+  counts with serials never parsed, window/desktop sync
+  plan; no compositor control execution); kiosk lockdown
+  model execution in scoped state (launch-plan
+  allowed/denied decisions incl. deny-by-default unknown
+  apps, exit-gesture verification model with persisted
+  counters; no real session lockdown); and the extension
+  sandbox capability proof harness (declared vs granted vs
+  simulated attempted access for panel/actions/tray/
+  search/network/filesystem/credentials, deny by default,
+  credentials always denied, attempt log 0600; nothing
+  executes third-party code). Card buttons run the legs
+  (Probe session / Probe CUPS / Build index / Probe IME /
+  Probe display / Kiosk proof / Sandbox proof, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec session|cups|
+  indexer|ime|compositor|kiosk|sandbox|assess`. Two agent
+  verbs `hostlegs2_state` (sensitive, counts/journal tails
+  only) and `hostlegs2_assess` (host-confirmation-only,
+  plan/assess only; agents cannot run probes, power
+  actions, printing, indexing, composition, compositor
+  control, kiosk lockdown or third-party code; catalog
+  847 to 849, measured from the pin test). Absent host
+  services report unavailable/degraded, never fake-healthy
+  (on this VM: loginctl degraded with no logind, CUPS and
+  IME/AT-SPI unavailable, no compositor session). Remaining
+  shell backlog: real-host proof of every leg (live
+  logind/CUPS/compositor/IME/kiosk/accessibility bus,
+  display-manager guest enforcement, extension runtime
+  with cryptographic verification). No live enforcement
+  beyond the scoped execution above is claimed.
+
+### Shell host-leg executors: repair/probes/layout/measured-perf/extension-verify/guest-isolation (2026-12-19)
+- **First real host legs** behind the shell-next27 panels
+  (`host_exec`, all six candidates built, no substitution):
+  state-repair integrity scan of the actual guarded panel
+  state files in a scoped directory with schema detection,
+  rename-aside quarantine execution (never deletes),
+  migration execution to canonical current schema and
+  per-surface reset-to-default, backup copy first;
+  diagnostics probes from a fixed read-only allowlist
+  (`/proc`/sysfs facts, environment presence redacted,
+  D-Bus socket stat, fixed-argv `lpstat -r` /
+  `systemctl --version`, no shell, 2s timeout, output cap
+  and redaction; absent services report unavailable, never
+  fake-healthy); layout export/diff/apply/rollback
+  execution on scoped state files (diff counts and changed
+  pref keys only); a measured performance harness (panel
+  parse/serialize, scoped state load/save, search-corpus
+  query; labelled methodology, percentiles, budget
+  comparison labelled proxy, no telemetry); extension
+  manifest signature-structure and checksum-chain
+  verification offline with trust states, revocation-list
+  handling and a capability grant ledger that records host
+  decisions (FNV-1a checksum evidence, explicitly not a
+  cryptographic signature; nothing executes third-party
+  code); guest per-user state-dir isolation proof,
+  shared-device rule enforcement and scoped guest wipe
+  execution (no credentials). Destructive execution needs
+  a confirm token bound to the exact plan hash shown
+  (scan/diff/verify/proof), via CLI `surfaces hostexec
+  repair|probes|layout|perf|extensions|guest|assess`;
+  card buttons run only the non-destructive legs
+  (Run scan / Run probes / Measure / Verify / Layout diff /
+  Isolation proof, chrome i18n en/es/fr/de/ar, Arabic
+  next27 chrome strings corrected from German). Two agent
+  verbs `hostexec_state` (sensitive, counts/journal tails
+  only) and `hostexec_assess` (host-confirmation-only,
+  plan/assess only; agents cannot execute probes, repairs,
+  resets, applies or wipes or grant capabilities; catalog
+  845 to 847, measured from the pin test). Executors touch
+  only a scoped state directory (absolute, symlinked
+  components refused), journal counts/module names only,
+  state files 0600. Remaining shell backlog: compositor/
+  session/CUPS/indexer/IME/kiosk/accessibility legs,
+  extension runtime/sandbox enforcement, display-manager
+  guest enforcement and real-host proof. No live
+  enforcement beyond the scoped execution above is claimed.
+
+### Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session panels (2026-12-19)
+- **Six whole shell panels end-to-end**, the layer below
+  the panels, from an audit of base a4c8436b: no extension/
+  plugin host existed (first-party applet backends only),
+  host-leg execution was scattered per-surface plans with
+  no leg registry, state repair was a diagnostics report
+  row, and there was no consistency audit, resource-budget
+  or guest/multi-user model; all six candidates built, no
+  substitution. One shared model each (`shell_panels`)
+  across the shell cards "extension-host-depth" /
+  "host-leg-executor-depth" / "state-repair-depth" /
+  "consistency-audit-depth" / "perf-budget-depth" /
+  "guest-session-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  extensions|hostlegs|staterepair|consistency|perfbudget|
+  guestsession state|plan|set|add|remove|move|reset`, and
+  twelve agent verbs (catalog 833 to 845, measured from
+  the pin test; state sensitive, host-confirmation-only,
+  tighten-only). Extension host: manifest model
+  (id/version/declared capabilities), deny-by-default
+  sandbox (no network/filesystem/credential access by
+  default, credentials never declarable), install/enable/
+  disable/remove plans, signed/unsigned/revoked/unknown
+  trust states, inventory; nothing executes third-party
+  code and agents cannot grant capabilities or enable
+  extensions. Host-leg executor: per-leg registry
+  (compositor, session/power, CUPS, indexer, IME, kiosk,
+  accessibility, layout, diagnostics) with health states,
+  exact probe commands/D-Bus names as plan data (never
+  executed from the panel), per-leg fallback and an
+  append-only redacted journal model. State repair:
+  integrity scan model across panel state files,
+  rename-aside quarantine plan (never deletes), schema
+  migration registry, per-surface reset-to-default with
+  confirm, backup-before-repair. Consistency audit:
+  card/CLI/agent/i18n/screenshot seam completeness,
+  orphan state files, duplicate-verb detection, i18n key
+  parity and gallery coverage findings with severity,
+  report-only, auto-fix always refused. Performance
+  budgets: per-surface memory/CPU/startup estimates,
+  startup and frame budgets, warning thresholds, all
+  labelled estimates with no fake measurements. Guest/
+  multi-user: guest session model (off by default),
+  per-user state isolation, shared-device rules, account
+  switching linked to session/power, no credential
+  handling. Guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused,
+  strict parsers, bounds refuse, never clamp). No
+  credential, unlock, power-execute, extension-execute,
+  probe-execute, repair-execute, reset-execute or delete
+  verb or CLI op exists (asserted in tests); agents
+  cannot fake leg health, state integrity, audit
+  findings or budget status, and labels are redacted in
+  agent rows. Remaining shell backlog: panel and
+  design-surface backlog empty; only the real host legs
+  themselves (extension runtime/sandbox enforcement,
+  executor probes, repair/migration execution, measured
+  performance, guest session enforcement) and real-host
+  proof remain. No live enforcement is claimed.
+
+### Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts panels (2026-12-19)
+- **Seven whole shell panels end-to-end** from a full shell
+  audit of base 5a4781dc: session/power existed only as the
+  core SessionAction model plus greeter/power settings,
+  window rules and kiosk/assigned-access did not exist,
+  input methods were keyboard settings rows, layout backup
+  covered workspace layouts only, diagnostics were scattered
+  graphics/privacy rows, and accessibility shortcuts were
+  settings rows; no substitution, existing surfaces not
+  rebuilt. One shared model each (`shell_panels`) across the
+  shell cards "session-power-depth" / "window-rules-depth" /
+  "input-method-depth" / "layout-backup-depth" /
+  "kiosk-depth" / "shell-diagnostics-depth" /
+  "accessibility-shortcuts-depth" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  sessionpower|windowrules|inputmethod|layoutbackup|kiosk|
+  shelldiag|a11yshortcuts state|plan|set|add|remove|move|
+  clear|reset`, and fourteen agent verbs (catalog 819 to
+  833, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Session/power:
+  sign-out/switch/lock/sleep/restart/shutdown plans (never
+  executed), confirmations, menu ordering, fast user
+  switching, restore list. Window rules: per-app desktop,
+  always-on-top, opacity floor, position/size memory, focus,
+  conflict detection, apply preview. Input methods: methods,
+  candidate window, composition, per-app memory, switching
+  shortcuts; typed content never stored or logged. Layout
+  backup: validated JSON export/import plan, diff preview,
+  conflict strategies, secrets/contents excluded. Kiosk:
+  single/multi-app model, allowed apps, exit plan, lockdown
+  toggles, honest enforcement notes. Diagnostics: component
+  inventory, state-file health report, counters labelled
+  estimates, redacted export plan. Accessibility shortcuts:
+  magnifier/narrator/contrast/sticky bindings with Input
+  conflict detection and high-contrast toggle plan. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse,
+  never clamp). No credential, unlock, power-execute,
+  sign-out, launch or kiosk-exit verb exists; agents cannot
+  enable/disable kiosk or weaken lockdown, enable session
+  restore of sensitive apps, or expose layout contents
+  beyond counts; app/user/snapshot labels are redacted in
+  agent rows. Execution is preview plans with honest
+  host-leg refusals. Remaining shell backlog: the panel
+  backlog is empty; only host-leg depth, the extension/
+  plugin host product decision and real-host proof remain.
+
+### Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth panels (2026-12-19)
+- **The four depth candidates named by shell-next24 are now
+  dedicated panels**: audit of base bb93129e found Start
+  recommendations only as StartSurface pinned/Recommended
+  rows, tray overflow only as tray/taskbar overflow flyouts,
+  notification grouping only as the notification center/digest
+  model, and search providers only as the search overlay/
+  federation model; none had a depth card/CLI/agent seam, so
+  no substitution was needed and existing surfaces were not
+  rebuilt. They now share one model each (`shell_panels`)
+  across the shell cards "start-recommendations-depth" /
+  "taskbar-overflow-depth" / "notification-grouping-depth" /
+  "search-provider-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  startrecs|trayoverflow|notifgroups|searchproviders
+  state|plan|set|add|remove|move|clear|reset`, and eight
+  agent verbs `shell.startrecs_state`/`startrecs_apply`,
+  `trayoverflow_state`/`trayoverflow_apply`,
+  `notifgroups_state`/`notifgroups_apply`,
+  `searchproviders_state`/`searchproviders_apply` (catalog
+  811 to 819, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Start
+  recommendations: recent/most-used/pinned model with
+  per-type apps/files/websites toggles, pinned folders,
+  most-used management, clear history (confirm token),
+  Personalization layout link, reasons labelled heuristic,
+  no telemetry. Taskbar overflow: tray show/hide/always-show
+  per icon, overflow corner behaviour, combine mode/labels/
+  badges, jump-list recent/pinned counts with clear,
+  alignment link, multi-monitor rules. Notification
+  grouping: per-app group priority/expand-collapse/
+  breakthrough rules, priority ordering, quiet-hours Focus
+  link, history-retention link, banner-action counts,
+  critical breakthrough list; contents never stored or
+  returned. Search providers: apps/files/settings/web/
+  calendar/mail/contacts registry with per-provider enable/
+  order/caps, web privacy (queries never logged, provider
+  choice, safe search), indexing-scope Search link,
+  highlights/tips toggles. Guarded applet-backend state
+  files (canonicalized, atomic 0600, symlink/corrupt
+  refused, strict parsers, bounds refuse, never clamp). No
+  credential, unlock, launch, open-file or search-execute
+  verb exists; agents cannot enable recommendations/history
+  exposure, always-show sensitive tray indicators, enable
+  notification breakthrough, or enable the web provider/
+  query logging; file names, jump-list paths, notification
+  contents and search queries are redacted or never stored.
+  Execution is preview plans with honest host-leg refusals
+  (compositor Start/taskbar, notification daemon, search/
+  indexer owed). Remaining shell backlog: no named
+  dedicated-panel/depth candidate from the shell-next24
+  audit remains; host-leg depth (compositor Start/taskbar/
+  notifications/search, CUPS, flyouts/desktop, installer/
+  OOBE session) and real-host proof remain.
+
+### Shell print-queue/flyout/desktop-menu/OOBE depth panels (2026-12-19)
+- **Host-leg depth for the four already-covered surfaces is
+  now dedicated panels**: audit of base 5672f6b1 found print
+  queue only as Devices/CUPS settings rows, battery/network/
+  volume only as Power/Network/Sound surfaces plus tray,
+  desktop arrangement only as DesktopSurface icons, and OOBE
+  only as installer/first-boot surfaces; none had a depth
+  card/CLI/agent seam, so no substitution was needed and
+  existing surfaces were not rebuilt. They now share one
+  model each (`shell_panels`) across the shell cards
+  "print-queue-depth" / "flyout-depth" /
+  "desktop-menu-depth" / "oobe-depth" (search deep links,
+  chrome i18n en/es/fr/de/ar), CLI `surfaces
+  printqueue|flyout|desktopmenu|oobe
+  state|plan|set|add|remove|move|clear|reset`, and eight
+  agent verbs `shell.printqueue_state`/`printqueue_apply`,
+  `flyout_state`/`flyout_apply`,
+  `desktopmenu_state`/`desktopmenu_apply`,
+  `oobe_state`/`oobe_apply` (catalog 803 to 811, measured
+  from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Print queue: jobs
+  model (queued/printing/paused/error/done, pages, copies,
+  duplex/colour), pause/resume/cancel/reorder plans, honest
+  modelled printer status, default printer + Devices link,
+  toner/paper warnings; nothing prints or cancels without
+  the CUPS leg. Flyout: one unified card, per-device battery
+  levels with labelled time-remaining estimate and Power
+  link, known networks/data-usage link to Network with
+  airplane/VPN states, output/input devices, per-app mixer
+  link to Sound, spatial state, volume cap; no divergent
+  state. Desktop menu: sort/group/auto-arrange, icon
+  size/spacing, show/hide system icons, desktop folder
+  location, context-menu entries model with new folder/file
+  templates and display/personalize deep links, alignment
+  grid. OOBE: steps model (language, keyboard, network,
+  account, privacy, apps, finish), skip rules with privacy
+  never skippable, completion/resume state and progress
+  persistence, never blocks existing users, account step
+  presence-flags only. Guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused,
+  strict parsers, bounds refuse, never clamp). No
+  credential, unlock, PIN, print-execute, cancel-execute or
+  power-execute verb exists; agents cannot enable printer
+  sharing, network discoverability, desktop icon exposure of
+  system locations, or OOBE privacy skips, or raise
+  volume/brightness beyond caps; document titles and
+  device/network labels are redacted in agent rows.
+  Execution is preview plans with honest host-leg refusals
+  (CUPS, compositor flyouts/desktop, installer/OOBE session
+  owed). Remaining shell backlog: no named dedicated-panel
+  or depth gap from the shell-next23 audit; Start
+  recommendations, taskbar overflow, notification grouping
+  and search-provider depth plus real-host proof remain.
+
+### Shell task-view/quick-tile/share/greeter panels (2026-12-19)
+- **Shell-next22's four remaining dedicated panels are shared
+  surfaces**: task-view desktop overview, quick-settings
+  tile-edit, share sheet with nearby sharing, and lock-screen
+  greeter now share one model each (`shell_panels`) across the
+  shell cards "task-view-overview" / "quick-tile-edit" /
+  "share-sheet" / "lock-greeter" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  taskview|quickedit|share|greeter
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.taskview_state`/`taskview_apply`,
+  `quickedit_state`/`quickedit_apply`, `share_state`/
+  `share_apply`, `greeter_state`/`greeter_apply` (catalog 795
+  to 803, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Task view: window
+  thumbnails modelled per desktop, desktop strip
+  create/rename/close with window-migration plan, timeline
+  integration, shortcuts, per-desktop wallpaper link. Quick
+  tiles: catalogue grid add/remove/reorder, brightness/volume
+  sliders linked to Display/Sound, per-tile state sourced from
+  existing surfaces, edit-mode persistence. Share: targets
+  model, nearby discovery plan with honest no-radio state,
+  PIN/QR accept flow (auto-accept always refused), encrypted
+  transfer plan; nothing sent. Greeter: user list, sign-in
+  option presence flags only (no credential handling), lock
+  notification privacy, accessibility entry points, power menu
+  plan, wallpaper/status link to Personalization. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, bounds refuse, never clamp). No
+  share-send, unlock, credential, PIN, pairing or
+  power-execute verb exists; agents cannot enable nearby
+  discoverability, lock-screen exposure or share targets.
+  Execution is preview plans with honest host-leg refusals
+  (compositor overview/tiles, nearby radio, greeter/session
+  owed).
+
+### Shell widgets/clipboard/emoji/snip panels (2026-12-19)
+- **Four non-Settings shell panels are shared surfaces**: with
+  the Settings model-only backlog empty (shell-next21), an audit
+  of the non-Settings shell surfaces found Start, tray/overflow,
+  notification center, taskbar progress/pins, quick settings,
+  Alt-Tab switcher, desktop icons, lock policy, window/workspace
+  and search-privacy already wired (shell-next10..15, not
+  rebuilt), standalone crabby-widgets/crabby-clipboard/
+  crabby-lock/crabby-login/crabby-quicksettings apps present,
+  but no shell seam for the widgets board, clipboard history
+  panel, emoji/symbol/GIF picker or snipping tool. They now
+  share one model each (`shell_panels`) across the shell cards
+  "widgets-board" / "clipboard-history" / "emoji-picker" /
+  "snipping-tool" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces widgets|clipboard|emoji|snip
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.widgets_state`/`widgets_apply`,
+  `clipboard_state`/`clipboard_apply`, `emoji_state`/
+  `emoji_apply`, `snip_state`/`snip_apply` (catalog 787 to 795,
+  measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Widgets: catalogue
+  (clock/weather/calendar/tasks/photos/system/news/traffic),
+  add/remove/resize/reorder, per-widget refresh, board layout
+  persistence; weather/news/traffic are seeded local data
+  labelled no-network, precise location refuses (coarse city
+  only, redacted for agents), telemetry refuses. Clipboard:
+  text/image/file entries, pin/delete/clear-all with confirm
+  token, sensitive-content masking (preview never persisted),
+  password-manager entries never stored, caps/retention,
+  history/sync toggles linked to Advanced, keyboard plan;
+  agent rows are counts/metadata only, contents never returned.
+  Emoji: categories, local search, recents/favourites,
+  skin-tone variants, symbols/kaomoji tabs, insert plan, local
+  seeded GIFs (no network fetch); glyphs are picker data, card
+  shows names (no tofu), chrome stays SVG. Snip:
+  rectangle/window/fullscreen/freeform modes, delay timer,
+  annotation toolbar model (pen/highlighter/eraser/crop),
+  save/copy/share and recording preview plans, capture
+  metadata only (no pixels). Persistence is guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse with
+  out-of-bounds wording, never clamp). No capture-execute,
+  paste, insert, share-send, credential, PIN or unlock verb
+  exists; agents cannot enable clipboard history/sync, widget
+  news/location, recording audio or cursor capture, unmask
+  sensitive entries, or grow caps/retention. Execution is
+  preview plans with honest host-leg refusals (compositor,
+  clipboard portal, input method, capture pipeline owed).
+
+### Shell fonts/colour/speech/remote/storage/advanced surfaces (2026-12-19)
+- **The remaining applet/registry models are shared surfaces**:
+  a fresh audit of every `settings_*` module found sixteen
+  models with no Settings-card / surfaces-CLI / agent-verb
+  entry point (twelve with no surface reference at all, four
+  only read by the applet-plans preview or for a shared type).
+  They are grouped into six coherent surfaces, every model key
+  reachable via the canonical `<module>:<key>` grammar plus
+  `surface.<extra>` preferences and add-lines/remove-line for
+  list entries, over guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused, strict
+  parsers refuse unknown/duplicate/non-canonical keys, bounds
+  refuse with out-of-bounds wording, never clamp):
+  Fonts & text (`settings_fonts` + `settings_charmap`; UI/mono/
+  serif families, smoothing/hinting, variable-font axes,
+  fallback order, install/remove preview plans), Colour &
+  effects (`settings_color`; ICC profiles/assignments/intent
+  with a Display link, accent history, transparency/animation/
+  visual effects, cursor theme/size), Speech & typing
+  (`settings_speech`; recognizer profiles, dictation/voice
+  commands, recognition/dictation language, TTS voice/rate
+  with a narrator link, typing suggestions/autocorrect/
+  multilingual/hardware-keyboard suggestions, voice-typing
+  plan, recordings never retained), Remote & casting
+  (`settings_remote` + `settings_phone_modem`; remote desktop
+  enable/port/network-level-auth/allowed users, assistance
+  invitations, casting discoverable/PIN-requirement plan,
+  nearby-sharing link, phone-link/cross-device plan),
+  Storage & maintenance (`settings_storage` +
+  `settings_storage_spaces` + `settings_optimize`; volumes,
+  storage-sense cleanup rules preview that never deletes,
+  save locations, pools, optimize schedule), and Advanced &
+  system (`settings_env`, `settings_config_editor`,
+  `settings_explorer_options`, `settings_scheduler`,
+  `settings_troubleshoot`, `settings_power_plans`, report-only
+  `settings_graphics_diag`; about/device specs read-only and
+  honest, clipboard history/sync, sensor/rotation lock,
+  tablet mode, developer options with tighten-only agent
+  rules). Settings cards "fonts-text" / "colour-effects" /
+  "speech-typing" / "remote-casting" / "storage-maintenance"
+  / "advanced-system" (search/category deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces fonts-text|colour|
+  speech|remote|storage|advanced ...`, and twelve agent verbs
+  `shell.fonts_text_state`/`fonts_text_apply`,
+  `colour_state`/`colour_apply`, `speech_state`/
+  `speech_apply`, `remote_state`/`remote_apply`,
+  `storage_state`/`storage_apply`, `advanced_state`/
+  `advanced_apply` (catalog 775 to 787, measured from the pin
+  test; state sensitive, apply host-confirmation-only,
+  tighten-only: remote/casting/developer-mode/discovery/
+  clipboard-sync/speech/dictation/scheduler/optimize/
+  storage-sense cannot be enabled by an agent, speech
+  protections cannot be weakened, cleanup retention cannot
+  be shortened, env/config values and agent-permission keys
+  are user-only; no credential/unlock/remote-secret/PIN verb
+  exists, credential-shaped keys/names refuse everywhere and
+  env/config/task-arg values are redacted in state rows).
+  Execution is preview plans with honest refusals: nothing
+  installs a font, applies a profile, speaks, records,
+  connects, casts, dials, deletes, trims, pools, runs a task
+  or applies a fix. With this bundle the settings model-only
+  backlog is empty; host backend legs remain owed per surface.
+
+### Shell gaming/accessibility/multitasking/input surfaces (2026-12-19)
+- **Gaming & captures is a shared surface**: the 4,017-line
+  `settings_gaming` model had no shared entry point (verified:
+  only lib/registry rows and the compat crate's own parser
+  referenced it). `GamingSurface` drives game mode, game bar
+  and overlay toggles with shortcuts, captures (background
+  recording, max length, audio source, HDR capture plan,
+  replay buffer estimate), GPU preference with a Display
+  surface link, per-game profiles with launch-plan previews,
+  controller settings, FPS limiter, compat profiles, honest
+  anti-cheat notes and an unmeasured (never fabricated)
+  network-latency row, over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse, never clamp). Settings "gaming-captures" card, CLI
+  `surfaces gaming ...`, agent `shell.gaming_state`
+  (sensitive) / `gaming_apply` (host-confirmation-only,
+  tighten-only: an agent cannot enable overlay/game-bar/
+  capture/recording or lengthen recording; no launch or
+  recording verb exists; recordings are never retained by
+  settings).
+- **Accessibility & vision is a shared surface**: the
+  2,434-line `settings_accessibility` model was model-only
+  (the ui/app a11y types are separate models).
+  `AccessibilitySurface` drives vision (text size with a
+  Display density link, magnifier zoom/increment/mode/follow,
+  colour filters including protanopia/deuteranopia/
+  tritanopia/achromatopsia with intensity, high-contrast
+  themes, cursor size/colour, text-cursor indicator),
+  hearing (mono audio with a Sound link, captions style with
+  contrast-checked preview, visual alerts/flash), interaction
+  (sticky/filter/toggle keys, on-screen keyboard, eye-control
+  and voice-access plans) and narrator settings (voice/rate/
+  pitch/verbosity) with honest backend notes, behind the
+  Settings "accessibility-vision" card, CLI
+  `surfaces accessibility ...`, and agent
+  `shell.accessibility_state` (sensitive) /
+  `accessibility_apply` (tighten-only: an agent cannot
+  disable or weaken accessibility features, enable flash
+  alerts or destructive voice commands).
+- **Multitasking & windows is a shared surface**: the
+  4,273-line `settings_multitasking` model was reached only
+  by the switcher's Alt-Tab prefs read. `MultitaskingSurface`
+  drives snap windows/layouts with snap assist and computed
+  snap-plan rects, Alt-Tab scope/order plus open-windows-vs-
+  tabs counts, virtual desktop count/names/rename with a
+  Personalization background link, tiling, shake and
+  title-bar minimise behaviours, timeline/activity and
+  cross-device resume prefs, and a Focus surface link,
+  behind the Settings "multitasking-windows" card, CLI
+  `surfaces multitasking ...`, and agent
+  `shell.multitasking_state` (sensitive) /
+  `multitasking_apply` (tighten-only: timeline/resume cannot
+  be enabled by an agent; no window-move or desktop-switch
+  verb exists).
+- **Input & devices is a shared surface**: the 2,716-line
+  `settings_input` model had host-executor helpers nothing
+  drove. `InputSurface` drives keyboard (repeat delay/rate,
+  cursor blink, shortcut remap with conflict detection,
+  touch keyboard), mouse (primary button, pointer
+  speed/precision, scroll lines/page, inactive-window
+  scroll), touchpad (taps, 3/4-finger gestures, sensitivity,
+  palm rejection), pen (handedness, button shortcuts,
+  pressure-curve preview) and touch (feedback, gestures),
+  bounds refusing, behind the Settings "input-devices" card,
+  CLI `surfaces input ...`, and agent `shell.input_state`
+  (sensitive) / `input_apply` (tighten-only: an agent cannot
+  enable devices or remap shortcuts; no credential, unlock
+  or remote-secret verb exists). Catalog pin 767 to 775.
+  No live enforcement is claimed: compositor, libinput,
+  magnifier/filter/narrator, capture and controller host
+  legs are owed (see docs/TESTING_BACKLOG.md).
+
+### Shell personalization/network/time-language/privacy surfaces (2026-12-19)
+- **Personalization & theme is a shared surface**: the
+  6,649-line `settings_personalization` model had no shared
+  entry point. `PersonalizationSurface` drives theme
+  (Light/Dark/System/Glass), contrast-checked accent colour
+  (low-contrast accents refuse with the measured ratio),
+  wallpaper picture/slideshow/solid with fit modes and
+  per-monitor choices, lock screen picture/status app/fun
+  facts (off by default), Start layout with pinned/
+  recommended toggles, taskbar alignment/badges/widgets/
+  weather/overflow pins, fonts via the density scales,
+  colours/transparency/title-bar accent, and saved themes
+  with export/import plans, over the guarded backend state
+  file (canonicalized, atomic 0600, corrupt state refuses,
+  bounds refuse). Settings "personalization-theme" card, CLI
+  `surfaces personalization ...`, agent
+  `shell.personalization_state` (sensitive) /
+  `personalization_apply` (host-confirmation-only; an agent
+  cannot grow lock/Start exposure).
+- **Network & internet is a shared surface**:
+  `NetworkSurface` drives the connection inventory model
+  (ethernet/Wi-Fi/VPN/cellular counts and link states,
+  honest no-backend states, no addresses shown), known
+  Wi-Fi network management (forget/auto-connect/metered;
+  no passwords stored or shown), VPN profiles and connect
+  plans (no credentials), validated proxy manual/script
+  settings, data usage with limits, airplane mode, hotspot
+  plan and read-only adapter properties, behind the
+  Settings "network-internet" card, CLI
+  `surfaces network ...`, and agent `shell.network_state`
+  (sensitive) / `network_apply` (tighten-only; an agent
+  cannot enable radios, hotspot or proxy, and no connect or
+  password verb exists). Nothing connects or disconnects
+  without the NetworkManager/wpa_supplicant host leg.
+- **Time & language is a shared surface**:
+  `TimeLanguageSurface` drives date/time (auto set/timezone
+  from the named zone list, manual plan, 12/24h, first day
+  of week), region/format previews (locale, currency/date/
+  number), display/input languages with add/remove/move
+  plans, keyboard layouts and switching, speech/typing
+  (dictation, suggestions, autocorrect) and additional
+  clocks, behind the Settings "time-language" card, CLI
+  `surfaces time-language ...`, and agent
+  `shell.time_language_state` (sensitive) /
+  `time_language_apply` (tighten-only; clock sync cannot be
+  weakened). Precise location is never stored.
+- **Privacy & security is a shared surface**:
+  `PrivacySurface` drives per-capability app permissions
+  (camera/microphone/location/files/contacts/calendar)
+  with decision previews, diagnostics level, activity
+  history, advertising ID, app-launch tracking, a
+  search-permissions link to the Search surface,
+  find-my-device plan, device-encryption state and
+  firewall/antivirus status (read-only honest), behind the
+  Settings "privacy-security" card, CLI
+  `surfaces privacy ...`, and agent `shell.privacy_state`
+  (sensitive) / `privacy_apply` (tighten-only; granting is
+  user-only, telemetry stays locked off). Catalog pin
+  759 to 767.
+
+### Shell update/apps/display/accounts surfaces (2026-12-19)
+- **Update & recovery is a shared surface**: the 3,602-line
+  `settings_system_update` model had no shared entry point.
+  `UpdateSurface` drives channel, auto check/download, check
+  interval, active hours, restart policy, metered updates,
+  bounded pause windows, restart scheduling with pending-
+  restart state, delivery-optimization preferences and the
+  optional/driver list over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with check history recorded honestly (a check
+  records the attempt and reports unavailable, never "up to
+  date") and recovery as preview plans only (reset keep/
+  remove files, reset settings, advanced startup, restore
+  points list/create, go-back; gates reported, nothing
+  installs, reboots or resets). Settings "update-recovery"
+  card, CLI `surfaces update ...`, agent
+  `shell.update_state` (sensitive) / `update_apply`
+  (host-confirmation-only; an agent cannot shorten pause
+  protection or force a restart).
+- **Apps & default apps is a shared surface**:
+  `AppsSurface` drives the installed-apps inventory model
+  (size, install date, source; caller-registered records
+  labelled as such), capability-checked per-extension/
+  protocol/MIME defaults with conflict detection (orphans,
+  slot-vs-default disagreement, alias shadowing),
+  browser/mail/music/video/photo/maps slots,
+  reset-to-recommended preview plan, startup apps with
+  impact ratings and delays, execution aliases and per-app
+  offline storage, behind the Settings "apps-defaults" card,
+  CLI `surfaces apps ...`, and agent `shell.apps_state`
+  (sensitive) / `apps_apply` (tighten-only; granting a
+  default or alias is user-only). Uninstall/modify are
+  preview plans; nothing is installed or removed.
+- **Display & graphics is a shared surface**:
+  `DisplaySurface` drives the per-monitor arrangement model
+  (position, resolution, refresh, scale, orientation, main
+  display; overlap, gap and missing-main arrangements
+  refused with reasons), duplicate/extend/second-only modes
+  as a stored plan with the compositor host leg named,
+  night-light schedule, strength and location mode
+  (approximate only; precise location is never stored), HDR
+  per display (refused without panel support), colour
+  profile assignment, per-app graphics preference
+  (power-saving/high-performance) and text-size/density
+  presets using the existing density system's presets and
+  bounds, behind the Settings "display-graphics" card, CLI
+  `surfaces display ...`, and agent `shell.display_state`
+  (sensitive) / `display_apply` (tighten-only,
+  host-confirmation-only; nothing is reconfigured).
+- **Accounts & sign-in is a shared surface**:
+  `AccountsSurface` shows the read-only local account list
+  and roles, your-info name/picture plan, sign-in options as
+  presence flags only (password/PIN/picture/security key/
+  fingerprint/face; no credential material ever, credential-
+  shaped state keys refuse), require-sign-in policy, dynamic
+  lock, guest toggle, family list linked to the Family
+  surface, sync preference toggles (master switch honestly
+  unavailable, no sync service) and work/school connection
+  state (pending only until a provider leg exists), behind
+  the Settings "accounts-signin" card, CLI
+  `surfaces accounts ...`, and agent `shell.accounts_state`
+  (sensitive) / `accounts_apply` (tighten-only,
+  host-confirmation-only; no credential/unlock verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  751 to 759. Host backend legs (package manager/update
+  backend and snapshot backend, default-apps registry/
+  xdg-mime, compositor display apply, accountsservice/
+  logind) remain owed and are named in every outcome.
+
+### Shell sound/power/focus/devices surfaces (2026-12-19)
+- **Sound & microphone is a shared surface**: the 6,800-line
+  `settings_sound` model had registry rows over defaults but no
+  shared entry point. `SoundSurface` drives output/input device
+  selection, master/input/per-app volume and mute, spatial,
+  system/alert sounds, mono audio and microphone privacy
+  (access mode, per-app grants, capture indicator, capture
+  decision preview) over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with the Settings "sound-mic" card, CLI
+  `surfaces sound ...`, and agent `shell.sound_state`
+  (sensitive) / `sound_apply` (mic loosening user-only,
+  host-confirmation-only; no test tone, no capture).
+- **Power & battery is a shared surface**: `PowerSurface`
+  shows the live sysfs battery/AC readout (honest no-battery
+  state), effective profile, AC/battery screen/sleep timeouts,
+  lid/power-button actions, battery-saver threshold/override,
+  critical/charge-limit settings, sign-in/dynamic lock and
+  per-app policies, plus an energy-recommendations audit,
+  behind the Settings "power-battery" card, CLI
+  `surfaces power ...`, and agent `shell.power_state`
+  (sensitive) / `power_apply` (tighten-only; nothing sleeps,
+  hibernates or shuts down).
+- **Notifications & focus is a shared surface**:
+  `FocusSurface` drives global banners/sounds/badges/history/
+  grouping, per-app enabled/banner/breakthrough/minimum
+  priority, lock-screen preview, focus profiles, focus
+  sessions and manual do-not-disturb, with a delivery-decision
+  preview (no notification content read), behind the Settings
+  "focus" card, CLI `surfaces focus ...`, and agent
+  `shell.focus_state` (sensitive) / `focus_apply`
+  (exposure loosening user-only, host-confirmation-only).
+- **Devices & autoplay is a shared surface**:
+  `DevicesSurface` shows read-only sysfs inventory (Bluetooth
+  adapters/radio block, USB/printer/scanner/camera/pen counts,
+  honest no-adapter state) and drives Bluetooth/discoverable/
+  scan timeout, autoplay per media class, default
+  printer/scanner/camera/pen/Bluetooth-audio, pen and camera
+  indicator prefs, with pair/test-page/scan plan previews that
+  refuse without inventory, behind the Settings "devices"
+  card, CLI `surfaces devices ...`, and agent
+  `shell.devices_state` (sensitive) / `devices_apply`
+  (discoverable/autoplay loosening user-only,
+  host-confirmation-only; nothing pairs, connects, prints or
+  scans, no pairing-secret verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  743 to 751. Host backend legs (PulseAudio/PipeWire + mic
+  portal, power-profiles-daemon/logind, notification daemon,
+  BlueZ/CUPS/SANE) remain owed and are named in every outcome.
+
+### Shell family/policy/search/plans surfaces (2026-12-19)
+- **Family safety is a shared surface**: child profiles were
+  readable only through the family-gate seam. `FamilySurface`
+  drives add/remove child, screen-time/bedtime limits, blocked
+  categories, web filter and purchase approval over the applet
+  backend state file (canonicalized, atomic 0600, corrupt state
+  refuses writes), with a decision preview (enforcement stays
+  the family-gate login/lock seam), the Settings "family"
+  card, CLI `surfaces family ...`, and agent
+  `shell.family_state` (sensitive) / `family_apply`
+  (tighten-only, host-confirmation-only at the bus).
+- **Group policy is editable through one entry point**: the
+  policy catalog was consumed by `policy_gate` but editable
+  nowhere shared. `PolicySurface` shows effective state +
+  winning scope + shadowed entries and sets catalog policies
+  in computer/user scope behind the Settings "policy" card,
+  CLI `surfaces policy ...`, and agent `shell.policy_state` /
+  `policy_apply` (tighten-only: an agent cannot re-enable its
+  own access; host-confirmation-only).
+- **Search privacy prefs are a shared surface**:
+  `SearchSurface` exposes allowlisted index/web/history/agent
+  toggles and bounded numbers (bounds refuse, never clamp),
+  index root/exclusion counts and validation, and an
+  agent-action decision preview - never queries, paths or
+  history content - behind the Settings "search-privacy"
+  card, CLI `surfaces search-privacy ...`, and agent
+  `shell.search_prefs_state` (sensitive) / `search_prefs_apply`
+  (tighten-only). Writes persist as `ext.search.*` overrides
+  via atomic merge-save.
+- **Applet plans have a preview consumer**: the pure
+  optimize/pool/color/remote/modem/speech planners had no
+  consumer at all. `PlansSurface` previews stored-state
+  summary, optimize and pool plans over caller-supplied facts
+  (labelled as such; system/boot pool members and unknown
+  media refuse/skip honestly), remote session decisions
+  (key-only assumption stated; no connection), and dial/speech
+  refusals where no backend inventory exists. Preview only:
+  nothing spawns, trims, pools, assigns, dials, speaks or
+  connects. Settings "plans" card, CLI `surfaces plans ...`,
+  agent `shell.plans_preview`.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  736 to 743.
+
+### Shell quick/switcher/idle/audit surfaces + taskbar close (2026-12-19)
+- **Quick Settings is a shared surface**: the panel was
+  GUI-only and layout edits bypassed any shared entry point.
+  `QuickSurface` drives tile show/hide/move/reset (atomic
+  0600 layout store), toggle/slider as stored preferences
+  with an honest Partial host-backend leg (agent/CLI never
+  spawn radio/volume commands; the GUI panel still runs the
+  real backends), panel state with availability honesty and
+  settings-health findings, the Settings "quick" card, CLI
+  `surfaces quick state|show|hide|move|reset|toggle|slider`,
+  and agent `shell.quick_state`/`quick_apply`.
+- **Alt-Tab switcher prefs are shared**: `SwitcherSurface`
+  persists grouping/scope/order/minimized/wrap/thumbnails/
+  quick-switch/width atomic 0600 (bounds refuse), previews
+  the exact tiles the strip would show (thumbnails stay
+  descriptor-only without a compositor channel), and drives
+  the Settings "switcher" card, CLI `surfaces switcher ...`,
+  and agent `shell.switcher_state` (sensitive: titles) /
+  `switcher_apply`. Strip chips write through the same store.
+- **Idle/session-services state is readable**: `IdleSurface`
+  reports display/lock/sleep/hibernate deadlines from the
+  power plan + lock policy, an allowlisted actuator argv
+  preview (plan only, never executed here; Wayland
+  display-off refused honestly), and the session-services
+  loop status seam counts, behind the Settings "idle" card,
+  CLI `surfaces idle state|lock`, and agent
+  `shell.idle_state`/`idle_apply` (tighten-only; still no
+  credential/unlock verb anywhere).
+- **Policy audit log has a read side**: the session loop
+  recorded decisions nothing could read. `PolicyAuditSurface`
+  summarizes by verdict/policy, filters newest-first, and
+  prunes to the newest N (corrupt logs refuse, evidence
+  preserved) behind the Settings "audit" card, CLI
+  `surfaces audit state|prune`, and agent
+  `shell.policy_audit_state` (sensitive) /
+  `policy_audit_apply` (host-confirmation-only at the bus).
+- **Taskbar close-window menu entries**: right-click menus
+  now include Close window / Close all N windows when the
+  app has WM-model windows (previously dropped); closing is
+  model state, Partial without a compositor channel.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  728 to 736.
+
+### Shell workspace layouts + session restore GUI (2026-12-19)
+- **Workspace layouts are a shared surface**: the Leap-10
+  layout model was agent-only over an in-memory store (saves
+  vanished with the adapter; no GUI/CLI path). `LayoutSurface`
+  persists it atomic 0600, refuses writes over a corrupt
+  store instead of resetting it, and drives the Settings
+  "layouts" card (capture current windows, restore preview
+  with diff vs current, duplicate, rename text entry,
+  delete), CLI `surfaces layouts list|export|diff|preview|
+  capture|restore|duplicate|rename|delete|hotkey`, and the
+  existing agent layout verbs (now reload/persist the same
+  store) plus `shell.layout_restore_apply`. Restore moves
+  open windows in the shared WM model; missing-app launches
+  are an honest Partial host leg, never spawned here.
+- **Session restore is live**: the Leap-13 planner had no
+  snapshot persistence. Saved sessions + restore policy now
+  serialize bounded/escaped (corruption refuses whole with
+  line numbers, control characters stripped on capture) in
+  atomic 0600 stores behind `SessionSurface`: Settings
+  "session" card (health score/notes, restore preview with
+  skips, save/clear snapshot, minimized/focus toggles), CLI
+  `surfaces session state|preview|capture|clear|restore|
+  minimized|focus`, agent `shell.session_state` (counts/
+  health only, no titles) and `shell.session_apply`.
+  Capture reads the live WM model (focus rank from MRU, no
+  invented crash history); restore places running windows,
+  launches stay a Partial paced-wave host leg.
+- **Search/Settings find them**: Personalization rows for
+  layouts/session open the cards and are in the search
+  overlay corpus (deep-link lands on the card); chrome
+  strings localized en/fr/es/de/ar.
+- Catalog pin 725 to 728 (layout restore apply, session
+  state/apply; session state is a sensitive routine read).
+
+### Shell journal buttons, taskbar pins, digest, search federation (2026-12-19)
+- **Settings journal GUI closed**: the Settings "history"
+  panel gains real Undo/Redo buttons (plus Ctrl+Z /
+  Ctrl+Shift+Z / Ctrl+Y while the panel is open) sharing one
+  journal step with the agent verbs and new
+  `crabby-shell settings undo|redo --confirm`. Redacted and
+  bulk reset/import/profile entries are skipped and counted,
+  never guessed; a refusal restores the cursor exactly, and
+  bulk markers can no longer block earlier undo entries.
+  GUI, quick-settings sliders and CLI settings writes now
+  journal like agent writes. No credential/unlock verb.
+- **Taskbar pins are a shared surface**: `TaskbarSurface`
+  wraps the pin store + jump lists (atomic 0600, legacy
+  config pins migrated on first load, model cap 64 instead
+  of the GUI's old 10). GUI pin/unpin/move, the pinned-app
+  menu (jump recents/tasks, clear recents, move left/right;
+  close-window omitted, no compositor channel), unread
+  badges derived from the notification center, CLI
+  `surfaces taskbar ...` and agent
+  `shell.taskbar_pins`/`shell.taskbar_pin_apply` all use it.
+  Pinning validates against known apps; nothing launches.
+- **Notification digest is live**: persisted opt-in policy
+  (off by default; schedules, per-app immediate/digest/
+  exclude rules, critical bypass), held state, toast
+  holding, scheduled + manual release with per-app summary,
+  Notifications digest bar (turn on/off, release now), CLI
+  `surfaces notifications digest ...` and agent
+  `shell.digest_state`/`shell.digest_apply`. Disabling
+  releases everything held; invalid policies refuse.
+- **Search federation reaches the overlay**: the federation
+  planner now breaks overlay score ties within groups
+  (tier, pinned boost from Start/taskbar pins, cross-source
+  app/recent dedup) without shrinking recall, and Settings
+  > Search private mode / record-queries off suppresses
+  recents and history display/recording in the GUI. The
+  agent search path still receives no recents or files.
+- Catalog pin 721 to 725 (taskbar pins x2, digest x2;
+  pin reads are sensitive: recent paths and routine).
+
+### Shell surfaces shared-model: wm/desktop parity, lock enforcement, settings journal (2026-12-19)
+- **One window model, no bypass**: `WindowSurface` loses
+  `DerefMut` and its public manager field; launch/seed/
+  Alt-Tab/workspace writes all go through
+  `WindowAction::AddWindow`/apply with persistence.
+  `wm.*` live registration now attaches the same persisted
+  window-session file as `shell.window_*` and the GUI
+  (reload before each call, bounded commit after each
+  mutation), instead of an empty adapter-local model;
+  `shell.window_state/apply`, desktop and lock verbs likewise
+  reload shared stores before reading/writing. Model-only
+  close stays refused on `wm.close` / Partial on
+  `shell.window_apply` (no compositor channel).
+- **Desktop grid/metas parity**: suite icons, metas
+  construction (suite first, colliding file shadowed,
+  512 bound) and viewport grid geometry are single shared
+  functions in `shell_surfaces`; GUI, agent bus and CLI all
+  use them. The bus/CLI no longer scan files only or assume
+  a fixed 12x8 grid (stored resolution + UI/icon scale).
+- **Lock/login policy enforcement**: new
+  `crabby-auth::lock_policy` reads the shell
+  `lock-policy.txt` fail-closed (exact header or restrictive
+  defaults; bounded read; corrupt fields default safe).
+  crabby-lock applies idle/lock-on-sleep/preview-privacy/
+  media visibility and lockout backoff from it; crabby-login
+  applies the lockout backoff. No credential/unlock/sign-in
+  verb was added and none exists on the agent bus.
+- **Settings change journal wired** (was model-only):
+  agent set/reset/import record into the journal (sensitive
+  values never stored), persisted atomically 0600 in live
+  mode; `settings.history` returns journal entries plus
+  can-undo/can-redo, and new host-confirmed
+  `settings.undo_change`/`redo_change` re-validate through
+  the settings set path (redacted changes skipped, never
+  guessed). Catalog pin 719 to 721. Settings search
+  "history" shows the journal panel (opaque card, Chrome
+  strings in en/fr/es/de/ar).
+- Lock-policy and journal stores now save through the
+  shared atomic-replace 0600 writer.
+
+### Shell surfaces next: Start drag/rename/letter-jump, desktop/lock/window surfaces (2026-12-19)
+- **Start closes its shell-next10 GUI gaps**: folder rename
+  text entry (Enter commits, Esc cancels, through
+  `StartSurface::apply`), drag-to-group/reorder (press arms a
+  drag and defers launch to release; centre drop groups or
+  adds to a folder, edge drop reorders), and an all-apps
+  letter-jump overlay over the alphabetical group order.
+  Notification history gains a search field plus All/Unread/
+  Critical filter chips through the shared notification
+  surface search.
+- **Tray status cluster + calendar agenda are wired**: the
+  taskbar status pill and its tooltip render the
+  `system_tray_model` status-indicator cluster (absent
+  battery stays absent), tray icons can register/unregister
+  through the surface (built-ins refuse unregister), and the
+  Calendar agenda pane reads real Calendar-store occurrences
+  merged through the tray agenda model (all-day first, next
+  timed event), cached outside draw.
+- **Desktop icons deduplicated**: `DesktopSurface` is the one
+  shared entry point; `core::DesktopLayout` stays the
+  persisted position store and `desktop_icon_layout` the
+  arrange/sort engine. GUI drop/sort/mode/show-icons, agent
+  verbs and CLI all write through it (auto-arrange and ghost
+  drops refuse honestly).
+- **Lock policy and window management surfaces**:
+  `LockSurface` persists the shell lock policy with
+  tighten-only agent writes (weakening needs the user in
+  Settings or a confirmed CLI call, warnings surfaced; no
+  credential/unlock verb exists) and drives lock-preview
+  redaction. `WindowSurface` wraps the single WM model for
+  Alt-Tab/workspace/agent/CLI writes; model-only close is
+  Partial, never fake Applied.
+- **Agent bus host wiring + real timezone**: live shell
+  registration attaches persisted surfaces (not in-memory
+  copies), seven new verbs (`shell.desktop_state/apply`,
+  `shell.lock_policy_state/apply`, `shell.window_state/apply`,
+  `shell.tray_status`; catalog pin 712 to 719), sensitive and
+  host-confirmation classification for the new reads/writes,
+  and DND schedule / tomorrow-morning snooze use the real
+  local UTC offset (TZif zoneinfo, DST-aware, no spawn)
+  instead of 0. `crabby-shell surfaces` CLI gains
+  tray register/unregister/status, desktop, lock and windows
+  commands behind the same confirmation gates.
+
+### Shell surfaces wiring: Start, tray/DND, notifications, taskbar progress (2026-12-18)
+- **Model-only shell surfaces are now wired end to end**
+  through single shared entry points
+  (`shell_surfaces::{Start,Tray,Notification,Progress}Surface::apply`)
+  shared by the GUI, eight new agent verbs
+  (`shell.start_state/start_apply/tray_state/tray_apply/
+  snooze_notification/notification_groups/taskbar_progress/
+  report_taskbar_progress`, catalog pin corrected to actual 712 (base pin 691 was stale by 13; +8 new verbs)), and the
+  `crabby-shell surfaces` CLI, with honest
+  Applied/Partial/Refused outcomes per leg. Start gains
+  persisted pins/folders/layout modes, Recommended frecency
+  with dismiss/block, and label-tier search ranking; the tray
+  gains visibility prefs, overflow flyout, attention badges,
+  and a Do Not Disturb schedule that gates toasts (critical
+  always shows); the notification center gains grouped
+  summaries, snooze/remind-later, and toast coalescing;
+  taskbar buttons gain a progress bar fed by a bounded
+  cross-process seam with stale expiry.
+- **Windows winget uninstall discovery**: the Settings Apps
+  picker now discovers winget portable packages from
+  `%LOCALAPPDATA%\Microsoft\WinGet\Packages` (filesystem only,
+  no spawn while rendering, allowlisted ids), with protected
+  system packages (Windows/VCLibs/UI.Xaml/.NET/Edge/Store/
+  WebView2 and friends) refusing in both picker and executor;
+  same danger confirmation as Flatpak, user data kept. macOS
+  uninstall stays honestly unavailable.
+- **Settings steppers are spec-driven**: native step/min/max/
+  unit per row (multitasking + time/language tables), so
+  ms/px/min/days rows write real values instead of refusing,
+  speaking-rate/master-ratio clamp to their native ranges,
+  and host-apply replay uses native step sizes instead of a
+  blanket 5% assumption.
 
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the

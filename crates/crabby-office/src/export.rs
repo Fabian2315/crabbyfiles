@@ -572,15 +572,30 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
             .name
             .chars()
             .map(|c| {
-                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || (c as u32) < 0x20 {
+                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')
+                    || (c as u32) < 0x20
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'
+                            | '\u{feff}'
+                    )
+                {
                     '_'
                 } else {
                     c
                 }
             })
             .collect();
-        let mut base: String = cleaned.trim().chars().take(31).collect();
-        if base.is_empty() {
+        let mut base: String = cleaned
+            .trim()
+            .trim_matches('\'')
+            .trim()
+            .chars()
+            .take(31)
+            .collect();
+        if base.is_empty() || base.eq_ignore_ascii_case("History") {
             base = format!("Sheet{}", i + 1);
         }
         let mut name = base.clone();

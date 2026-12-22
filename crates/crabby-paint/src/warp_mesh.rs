@@ -381,7 +381,9 @@ impl MeshWarp {
                 return None;
             }
             let cap = (MAX_DISPLACEMENT * 1000.0) as i64;
-            if dx.abs() > cap || dy.abs() > cap {
+            // Range test, not abs(): i64::MIN.abs() overflows
+            // (debug panic; release wrap bypasses the cap).
+            if !(-cap..=cap).contains(&dx) || !(-cap..=cap).contains(&dy) {
                 return None;
             }
             displacements.push((dx as f32 / 1000.0, dy as f32 / 1000.0));

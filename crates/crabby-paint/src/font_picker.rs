@@ -70,6 +70,32 @@ pub const MAX_CATALOG_FAMILIES: usize = 16_384;
 pub const MAX_FONT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest search query kept, in chars.
 pub const MAX_QUERY_CHARS: usize = 128;
+/// Preview faces retained at once. Each load is bounded by
+/// [`MAX_FONT_FILE_BYTES`], but scrolling a large catalog
+/// must not retain every face it ever previewed.
+pub const MAX_PREVIEW_FACES: usize = 32;
+
+/// Insert into a cache bounded to `cap` entries, evicting
+/// an arbitrary older entry when full (proof round 6).
+fn bounded_insert<K: Eq + std::hash::Hash + Copy, V>(
+    cache: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    cap: usize,
+) {
+    if cap == 0 {
+        return;
+    }
+    if !cache.contains_key(&key) {
+        while cache.len() >= cap {
+            let Some(&oldest) = cache.keys().next() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, value);
+}
 /// `FontPicker::selected` when the query matches nothing:
 /// there is no row to confirm, so Enter must not silently
 /// confirm a family the filter is hiding.
@@ -139,7 +165,13 @@ pub fn sanitize_family_name(raw: &str) -> String {
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
-                | '\u{feff}')
+                | '\u{feff}'
+                // Invisible payload carriers: variation
+                // selectors, Hangul fillers, tag characters.
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
         {
             continue;
         }
@@ -643,7 +675,7 @@ impl FontCatalog {
             let family = self.families.get(index)?;
             family.db_face?;
             let font = self.load_family(index)?;
-            self.preview_cache.insert(index, font);
+            bounded_insert(&mut self.preview_cache, index, font, MAX_PREVIEW_FACES);
         }
         self.preview_cache.get(&index)
     }
@@ -912,6 +944,18 @@ mod tests {
             is_color: false,
             is_variable: false,
         }
+    }
+
+    #[test]
+    fn preview_cache_is_bounded() {
+        // Scrolling a 16k-family catalog previews every row;
+        // retention must stay at the cap, not grow per row.
+        let mut cache: HashMap<usize, usize> = HashMap::new();
+        for i in 0..1_000 {
+            bounded_insert(&mut cache, i, i, MAX_PREVIEW_FACES);
+            assert!(cache.len() <= MAX_PREVIEW_FACES);
+        }
+        assert_eq!(cache.get(&999), Some(&999));
     }
 
     #[test]

@@ -254,19 +254,12 @@ pub fn prefs_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl SwitcherPrefs {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| SwitcherPrefs::from_text(&t))
-            .unwrap_or_default()
+        SwitcherPrefs::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
     /// Atomic-ish save (temp + rename) so a crash mid-write
     /// keeps the previous prefs.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.to_text().as_bytes())
     }
 }
 
@@ -813,7 +806,7 @@ impl SwitcherSession {
         match self.scope {
             SwitcherScope::All => true,
             SwitcherScope::CurrentWorkspace => {
-                w.workspace.is_none() || w.workspace == Some(self.current_workspace)
+                w.sticky || w.workspace == Some(self.current_workspace)
             }
             SwitcherScope::App => self.scope_app.as_deref() == Some(w.app.as_str()),
         }
@@ -1542,6 +1535,7 @@ mod tests {
             title: title.into(),
             app: app.into(),
             workspace: ws,
+            sticky: ws.is_none(),
             minimized: false,
             urgent: false,
         }

@@ -139,7 +139,6 @@ const MAX_JSON_DEPTH: usize = 128;
 // ------------------------------------------------------------------ JSON
 
 /// Minimal JSON value: enough for JSON-RPC, bounded on parse.
-#[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
@@ -147,6 +146,122 @@ pub enum Json {
     Str(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
+}
+
+// Iterative Clone/PartialEq/Drop and depth-guarded Debug:
+// the enum is public, so a host-built deep value must not
+// overflow the stack when cloned, compared, formatted, or
+// dropped (server-parsed values are depth-capped).
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        let mut stack: Vec<(&Json, bool)> = vec![(self, false)];
+        let mut done: Vec<Json> = Vec::new();
+        while let Some((value, visited)) = stack.pop() {
+            match value {
+                Json::Null => done.push(Json::Null),
+                Json::Bool(b) => done.push(Json::Bool(*b)),
+                Json::Num(n) => done.push(Json::Num(*n)),
+                Json::Str(s) => done.push(Json::Str(s.clone())),
+                Json::Array(items) => {
+                    if visited {
+                        let children = done.split_off(done.len() - items.len());
+                        done.push(Json::Array(children));
+                    } else {
+                        stack.push((value, true));
+                        for item in items.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+                Json::Object(entries) => {
+                    if visited {
+                        let values = done.split_off(done.len() - entries.len());
+                        let cloned = entries.iter().map(|(k, _)| k.clone()).zip(values).collect();
+                        done.push(Json::Object(cloned));
+                    } else {
+                        stack.push((value, true));
+                        for (_, item) in entries.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+            }
+        }
+        done.pop().unwrap_or(Json::Null)
+    }
+}
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        let mut stack: Vec<(&Json, &Json)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Json::Null, Json::Null) => {}
+                (Json::Bool(x), Json::Bool(y)) if x == y => {}
+                (Json::Num(x), Json::Num(y)) if x == y => {}
+                (Json::Str(x), Json::Str(y)) if x == y => {}
+                (Json::Array(xs), Json::Array(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (Json::Object(xs), Json::Object(ys)) if xs.len() == ys.len() => {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl std::fmt::Debug for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("\u{2026}");
+        }
+        match self {
+            Json::Null => f.write_str("Null"),
+            Json::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Json::Num(n) => f.debug_tuple("Num").field(n).finish(),
+            Json::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Json::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Json::Object(entries) => f.debug_tuple("Object").field(entries).finish(),
+        }
+    }
+}
+impl Drop for Json {
+    fn drop(&mut self) {
+        let mut stack: Vec<Json> = Vec::new();
+        match self {
+            Json::Array(items) => stack.append(items),
+            Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+            _ => {}
+        }
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Json::Array(items) => stack.append(items),
+                Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Json {
@@ -217,44 +332,60 @@ impl Json {
     }
 
     fn write(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(true) => out.push_str("true"),
-            Json::Bool(false) => out.push_str("false"),
-            Json::Num(n) => {
-                if !n.is_finite() {
-                    // Never emit `inf`/`NaN`: that is not JSON
-                    // and would corrupt the frame (command
-                    // arguments are echoed back to the server).
-                    out.push_str("null");
-                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                    out.push_str(&format!("{}", *n as i64));
-                } else {
-                    out.push_str(&format!("{n}"));
-                }
-            }
-            Json::Str(s) => write_json_string(s, out),
-            Json::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            Json::Object(fields) => {
-                out.push('{');
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
+        // Iterative: forged deep values must not overflow.
+        enum Work<'a> {
+            Value(&'a Json),
+            Close(char),
+            Comma,
+            Key(&'a str),
+        }
+        let mut stack: Vec<Work> = vec![Work::Value(self)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Comma => out.push(','),
+                Work::Close(ch) => out.push(ch),
+                Work::Key(k) => {
                     write_json_string(k, out);
                     out.push(':');
-                    v.write(out);
                 }
-                out.push('}');
+                Work::Value(value) => match value {
+                    Json::Null => out.push_str("null"),
+                    Json::Bool(true) => out.push_str("true"),
+                    Json::Bool(false) => out.push_str("false"),
+                    Json::Num(n) => {
+                        if !n.is_finite() {
+                            // Never emit `inf`/`NaN`: that is not
+                            // JSON and would corrupt the frame.
+                            out.push_str("null");
+                        } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                            out.push_str(&format!("{}", *n as i64));
+                        } else {
+                            out.push_str(&format!("{n}"));
+                        }
+                    }
+                    Json::Str(s) => write_json_string(s, out),
+                    Json::Array(items) => {
+                        out.push('[');
+                        stack.push(Work::Close(']'));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Value(item));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                    Json::Object(fields) => {
+                        out.push('{');
+                        stack.push(Work::Close('}'));
+                        for (i, (k, v)) in fields.iter().enumerate().rev() {
+                            stack.push(Work::Value(v));
+                            stack.push(Work::Key(k));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -303,8 +434,8 @@ fn parse_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, Stri
             }
             loop {
                 skip_ws(bytes, pos);
-                let key = match parse_value(bytes, pos, depth + 1)? {
-                    Json::Str(s) => s,
+                let key = match &mut parse_value(bytes, pos, depth + 1)? {
+                    Json::Str(s) => std::mem::take(s),
                     _ => return Err("object key is not a string".into()),
                 };
                 skip_ws(bytes, pos);
@@ -1665,60 +1796,19 @@ impl Diagnostic {
     }
 }
 
-/// Strict LSP position -> byte offset for edit application.
-/// Unlike [`position_to_offset`] (navigation: clamp and snap),
-/// an out-of-document line/column or a column inside a surrogate
-/// pair is an error: the edit set was computed against some other
-/// text and must not be applied to this one. The position just
-/// past a trailing newline (start of the empty final line) and
-/// the end of the last line are valid, per spec.
-fn strict_position_to_offset(
-    text: &str,
-    line_starts: &[usize],
-    position: Position,
-) -> Result<usize, String> {
-    // Line starts are indexed once per edit set: resolving
-    // each edit by rescanning from the document start made
-    // applying N edits O(N * document).
-    let Some(&line_start) = line_starts.get(position.line as usize) else {
-        return Err(format!(
-            "edit line {} is past the end of the document",
-            position.line + 1
-        ));
-    };
-    let line_end = line_starts
-        .get(position.line as usize + 1)
-        .map(|next| next - 1)
-        .unwrap_or(text.len());
-    let mut units = 0u32;
-    for (i, ch) in text[line_start..line_end].char_indices() {
-        if units == position.character {
-            return Ok(line_start + i);
-        }
-        let width = ch.len_utf16() as u32;
-        if units + width > position.character {
-            return Err(format!(
-                "edit column {} on line {} lands inside a surrogate pair",
-                position.character + 1,
-                position.line + 1
-            ));
-        }
-        units += width;
-    }
-    if units == position.character {
-        return Ok(line_end);
-    }
-    Err(format!(
-        "edit column {} on line {} is past the end of the line",
-        position.character + 1,
-        position.line + 1
-    ))
-}
-
 /// Validate `edits` against `text` and resolve them to sorted
 /// byte ranges: (start, end, server index, normalised
 /// replacement). Shared by [`apply_text_edits`] and
 /// [`map_offset_through_edits`] so both see the same edit set.
+///
+/// Strict position rules: unlike [`position_to_offset`]
+/// (navigation: clamp and snap), an out-of-document
+/// line/column or a column inside a surrogate pair is an
+/// error — the edit set was computed against some other
+/// text and must not be applied to this one. Endpoints are
+/// resolved in one sorted pass per line: resolving each
+/// endpoint by rescanning its line from the start was
+/// quadratic for many edits on one long line.
 fn resolve_text_edits(
     text: &str,
     edits: &[TextEdit],
@@ -1745,12 +1835,75 @@ fn resolve_text_edits(
             .filter(|(_, b)| *b == b'\n')
             .map(|(i, _)| i + 1),
     );
+    // (line, character, edit index, is_end)
+    let mut endpoints: Vec<(u32, u32, usize, bool)> = Vec::with_capacity(edits.len() * 2);
+    for (i, edit) in edits.iter().enumerate() {
+        endpoints.push((edit.range.start.line, edit.range.start.character, i, false));
+        endpoints.push((edit.range.end.line, edit.range.end.character, i, true));
+    }
+    endpoints.sort_by_key(|&(line, character, i, is_end)| (line, character, i, is_end));
+    let mut offsets: Vec<(usize, usize)> = vec![(0, 0); edits.len()];
+    let mut idx = 0usize;
+    while idx < endpoints.len() {
+        let line = endpoints[idx].0;
+        let group_start = idx;
+        while idx < endpoints.len() && endpoints[idx].0 == line {
+            idx += 1;
+        }
+        let group = &endpoints[group_start..idx];
+        let Some(&line_start) = line_starts.get(line as usize) else {
+            return Err(format!(
+                "text edit {}: edit line {} is past the end of the document",
+                group[0].2,
+                u64::from(line) + 1
+            ));
+        };
+        let line_end = line_starts
+            .get(line as usize + 1)
+            .map(|next| next - 1)
+            .unwrap_or(text.len());
+        let mut next = 0usize;
+        let mut units = 0u32;
+        let assign =
+            |offsets: &mut Vec<(usize, usize)>, ep: (u32, u32, usize, bool), off: usize| {
+                if ep.3 {
+                    offsets[ep.2].1 = off;
+                } else {
+                    offsets[ep.2].0 = off;
+                }
+            };
+        for (i, ch) in text[line_start..line_end].char_indices() {
+            while next < group.len() && group[next].1 == units {
+                assign(&mut offsets, group[next], line_start + i);
+                next += 1;
+            }
+            let width = ch.len_utf16() as u32;
+            if next < group.len() && group[next].1 < units + width {
+                return Err(format!(
+                    "text edit {}: edit column {} on line {} lands inside a surrogate pair",
+                    group[next].2,
+                    u64::from(group[next].1) + 1,
+                    u64::from(line) + 1
+                ));
+            }
+            units += width;
+        }
+        while next < group.len() && group[next].1 == units {
+            assign(&mut offsets, group[next], line_end);
+            next += 1;
+        }
+        if next < group.len() {
+            return Err(format!(
+                "text edit {}: edit column {} on line {} is past the end of the line",
+                group[next].2,
+                u64::from(group[next].1) + 1,
+                u64::from(line) + 1
+            ));
+        }
+    }
     let mut resolved: Vec<(usize, usize, usize, String)> = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
-        let start = strict_position_to_offset(text, &line_starts, edit.range.start)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
-        let end = strict_position_to_offset(text, &line_starts, edit.range.end)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
+        let (start, end) = offsets[i];
         if end < start {
             return Err(format!("text edit {i} ends before it starts"));
         }
@@ -2072,7 +2225,16 @@ pub fn uri_for_path(path: &Path) -> String {
 /// Inverse of [`uri_for_path`]; `None` for non-file URIs.
 pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    // Authority must be empty or exactly "localhost":
+    // "file://evil/path" and "file://localhostevil/path"
+    // otherwise strip to a relative path inside the cwd.
+    let rest = if rest.starts_with("localhost/") {
+        &rest["localhost".len()..]
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0;
@@ -2386,13 +2548,13 @@ impl LspClient {
     }
 
     fn answer_server_request(&mut self, id: i64, method: &str, params: &Json) {
-        let reply = |client: &mut LspClient, body: Json| {
+        let reply = |client: &mut LspClient, mut body: Json| {
             let mut fields = vec![
                 ("jsonrpc".to_string(), Json::Str("2.0".into())),
                 ("id".to_string(), Json::Num(id as f64)),
             ];
-            if let Json::Object(extra) = body {
-                fields.extend(extra);
+            if let Json::Object(extra) = &mut body {
+                fields.append(extra);
             }
             let _ = client.send(&Json::Object(fields));
         };
@@ -2816,14 +2978,30 @@ impl LspClient {
             ),
         ]);
         let result = self.call("initialize", params, timeout)?;
-        self.capabilities = result.get("capabilities").cloned().unwrap_or(Json::Null);
+        // A non-object result (or one without a capabilities
+        // object) is a broken server, not a successful
+        // initialize with null capabilities.
+        let Some(capabilities) = result.get("capabilities") else {
+            return Err("initialize result has no capabilities object".into());
+        };
+        if !matches!(capabilities, Json::Object(_)) {
+            return Err("initialize capabilities is not an object".into());
+        }
+        self.capabilities = capabilities.clone();
         self.sync_kind = SyncKind::from_capabilities(&self.capabilities);
         if let Some(info) = result.get("serverInfo") {
-            self.server_name = info.get("name").and_then(Json::as_str).map(str::to_string);
-            self.server_version = info
-                .get("version")
-                .and_then(Json::as_str)
-                .map(str::to_string);
+            // Server-controlled strings: cap and strip control
+            // characters before they reach UI/logs.
+            let clean = |v: Option<&Json>| {
+                v.and_then(Json::as_str).map(|s| {
+                    s.chars()
+                        .filter(|c| !c.is_control())
+                        .take(256)
+                        .collect::<String>()
+                })
+            };
+            self.server_name = clean(info.get("name"));
+            self.server_version = clean(info.get("version"));
         }
         self.notify("initialized", Json::obj(vec![]))?;
         self.initialized = true;
@@ -5413,5 +5591,66 @@ mod proof_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn proof7b_uri_authority_and_edit_extremes() {
+        assert_eq!(path_for_uri("file://evil/path"), None);
+        assert_eq!(path_for_uri("file://localhostevil/path"), None);
+        assert_eq!(
+            path_for_uri("file://localhost/home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        assert_eq!(
+            path_for_uri("file:///home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        let bad = TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+                end: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+            },
+            new_text: "x".into(),
+        };
+        assert!(apply_text_edits("abc", &[bad]).is_err());
+        // Many inserts on one long line resolve in one pass.
+        let text = "a".repeat(50_000);
+        let edits: Vec<TextEdit> = (0..50_000u32)
+            .map(|c| TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: c,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: c,
+                    },
+                },
+                new_text: "b".into(),
+            })
+            .collect();
+        let out = apply_text_edits(&text, &edits).unwrap();
+        assert_eq!(out.len(), 100_000);
+        assert!(out.starts_with("babab"));
+    }
+
+    #[test]
+    fn proof7b_deep_json_traits() {
+        let mut v = Json::Null;
+        for _ in 0..100_000 {
+            v = Json::Array(vec![v]);
+        }
+        let cloned = v.clone();
+        assert!(cloned == v);
+        assert!(format!("{v:?}").contains('\u{2026}'));
+        assert!(v.to_string_compact().starts_with("[[["));
+        drop(cloned);
+        drop(v);
     }
 }

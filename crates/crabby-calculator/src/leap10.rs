@@ -217,7 +217,11 @@ pub fn max_flow(nodes: usize, edges: &[FlowEdge], source: usize, sink: usize) ->
             edge: usize::MAX,
         });
     }
-    let eps = 1e-12;
+    // Relative to the largest capacity: an absolute 1e-12
+    // erased tiny-capacity arcs entirely and the reachable
+    // set then falsely certified a minimum cut.
+    let max_cap = edges.iter().map(|e| e.capacity).fold(0.0f64, f64::max);
+    let eps = max_cap * f64::EPSILON * 4.0;
     let mut value = 0.0f64;
     // Edmonds-Karp needs at most O(VE) augmentations.
     let max_augmentations = nodes.saturating_mul(edges.len().max(1)).min(4_000_000);
@@ -498,7 +502,10 @@ fn directed_adjacency(nodes: usize, edges: &[(usize, usize)]) -> Option<Vec<Vec<
 /// L1 change is below 1e-13 (bounded budget; refusal instead
 /// of an unconverged vector).
 pub fn pagerank(nodes: usize, edges: &[(usize, usize)], damping: f64) -> Option<Vec<f64>> {
-    if nodes == 0 {
+    // Cap before allocating the teleport vector: a hostile
+    // node count must be refused, not allocated (usize::MAX
+    // panicked on capacity overflow).
+    if nodes == 0 || nodes > MAX_FLOW_NODES {
         return None;
     }
     let teleport = vec![1.0 / nodes as f64; nodes];
@@ -1211,21 +1218,31 @@ pub fn markov_hit_probability_before(
         return None;
     }
     let n = p.len();
-    if good.iter().chain(bad).any(|&s| s >= n)
-        || good.iter().any(|s| bad.contains(s))
-        || good.is_empty()
-    {
+    // Deduplicate via state flags first: the overlap check
+    // was good x bad `contains`, quadratic on duplicate-
+    // padded lists (1e10 comparisons for a 2-state chain).
+    if good.is_empty() || good.iter().chain(bad).any(|&s| s >= n) {
         return None;
     }
-    if good.contains(&start) {
+    let mut is_good = vec![false; n];
+    let mut is_bad = vec![false; n];
+    for &s in good {
+        is_good[s] = true;
+    }
+    for &s in bad {
+        if is_good[s] {
+            return None;
+        }
+        is_bad[s] = true;
+    }
+    let good: Vec<usize> = (0..n).filter(|&s| is_good[s]).collect();
+    if is_good[start] {
         return Some(1.0);
     }
-    if bad.contains(&start) {
+    if is_bad[start] {
         return Some(0.0);
     }
-    let interior: Vec<usize> = (0..n)
-        .filter(|s| !good.contains(s) && !bad.contains(s))
-        .collect();
+    let interior: Vec<usize> = (0..n).filter(|s| !is_good[*s] && !is_bad[*s]).collect();
     let m = interior.len();
     let a: Vec<Vec<f64>> = (0..m)
         .map(|i| {
@@ -1476,9 +1493,14 @@ pub fn erlang_b(offered_load: f64, servers: u32) -> Option<f64> {
     if !fin(offered_load) || offered_load < 0.0 || servers == 0 || servers > MAX_SERVERS {
         return None;
     }
+    if offered_load == 0.0 {
+        return Some(0.0);
+    }
+    // Stable form b = 1 / (1 + k/(a*b)): a*b overflowed to
+    // inf/inf at huge offered load although B -> 1.
     let mut b = 1.0f64;
     for k in 1..=servers {
-        b = offered_load * b / (k as f64 + offered_load * b);
+        b = 1.0 / (1.0 + (k as f64 / offered_load) / b);
     }
     some_fin(b)
 }
@@ -1959,15 +1981,18 @@ impl QuadraticIrrational {
     }
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    // unsigned_abs: i128::MIN has no positive i128 absolute
+    // value. The gcd itself only reaches 2^127 when both
+    // inputs are i128::MIN/0, where saturating is the honest
+    // i128 answer and callers' checked divisions refuse.
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         let r = a % b;
         a = b;
         b = r;
     }
-    a
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// Exact value of a purely periodic continued fraction
@@ -2276,11 +2301,21 @@ pub fn level_payment(principal: f64, annual_rate_percent: f64, months: u32) -> O
     if r == 0.0 {
         return some_fin(principal / months as f64);
     }
-    let factor = (1.0 + r).powi(months as i32);
-    if !fin(factor) || factor <= 1.0 {
+    // expm1(months * log1p(r)) keeps factor - 1 accurate for
+    // tiny r, where (1 + r)^months rounds to exactly 1.0 and
+    // the payment was refused. Payment = P*r*(1 + 1/(f-1)).
+    // For large exponents growth overflows although the
+    // payment tends to P*r: use the discount form
+    // P*r / (1 - exp(-months*log1p(r))) there.
+    let exponent = months as f64 * r.ln_1p();
+    if exponent > 700.0 {
+        return some_fin(principal * r / (1.0 - (-exponent).exp()));
+    }
+    let growth = exponent.exp_m1();
+    if !fin(growth) || growth <= 0.0 {
         return None;
     }
-    some_fin(principal * r * factor / (factor - 1.0))
+    some_fin(principal * r * (1.0 + 1.0 / growth))
 }
 
 fn schedule_totals(rows: &[ExtendedAmortRow]) -> Option<(f64, f64)> {

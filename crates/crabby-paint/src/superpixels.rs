@@ -36,7 +36,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
 /// Most pixels one superpixel/watershed pass processes.
@@ -49,10 +49,14 @@ pub const MAX_SLIC_ITERATIONS: usize = 50;
 pub const MAX_WATERSHED_SEEDS: usize = 65_536;
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Premultiplied: stored RGB under alpha 0 is invisible and
+    // must not steer clustering, watershed gradients, region
+    // growing, or mean colours.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * a,
+        ((px >> 8) & 0xff) as f32 * a,
+        (px & 0xff) as f32 * a,
     ]
 }
 
@@ -93,6 +97,8 @@ impl SuperpixelMap {
     fn consistent(&self) -> bool {
         self.width >= 1
             && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
             && self.labels.len() as u64 == self.width as u64 * self.height as u64
             && self.labels.len() <= MAX_SUPERPIXEL_PIXELS
     }
@@ -485,6 +491,9 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
         ((gx * gx + gy * gy).sqrt() * 16.0) as u32
     };
     let mut labels = vec![u32::MAX; w * h];
+    // Visited is tracked separately: u32::MAX is a legitimate
+    // caller label, not only the unfilled sentinel.
+    let mut visited = vec![false; w * h];
     // (gradient, insertion order, index, label) min-heap via Reverse.
     let mut heap: BinaryHeap<Reverse<(u32, u64, usize, u32)>> = BinaryHeap::new();
     let mut order = 0u64;
@@ -494,9 +503,10 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
             continue;
         }
         let idx = y as usize * w + x as usize;
-        if labels[idx] != u32::MAX {
+        if visited[idx] {
             continue;
         }
+        visited[idx] = true;
         labels[idx] = label;
         heap.push(Reverse((
             gradient(x as usize, y as usize),
@@ -525,7 +535,8 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
                 continue;
             }
             let nidx = ny * w + nx;
-            if labels[nidx] == u32::MAX {
+            if !visited[nidx] {
+                visited[nidx] = true;
                 labels[nidx] = label;
                 heap.push(Reverse((gradient(nx, ny), order, nidx, label)));
                 order += 1;

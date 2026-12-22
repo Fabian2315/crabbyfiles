@@ -697,21 +697,30 @@ pub fn plan_federation(
             .then_with(|| a.result.id.cmp(&b.result.id))
     });
 
-    // Cross-source dedup: explicit key, same id, same
-    // title+subtitle, or a Recent row naming an item another
-    // source already returned (the canonical row survives and
-    // records the merge).
+    // Cross-source dedup. Identity must actually identify
+    // the same target: an explicit dedup key, the same id
+    // within the same source (ids are per-source namespaces
+    // — a bare "x" from Apps and from Files are unrelated),
+    // the exact same activation intent corroborated by id
+    // or title+subtitle, or a Recent row naming an item
+    // another source already returned (the canonical row
+    // survives and records the merge). Same bare id and/or
+    // same title+subtitle across sources with different
+    // intents are distinct targets and both survive.
     let mut kept: Vec<Scored> = Vec::new();
     let mut duplicates_removed = 0usize;
     for item in scored {
         let dup = kept.iter_mut().find(|k| {
             (item.dedup_key.is_some() && item.dedup_key == k.dedup_key)
-                || item.result.id == k.result.id
+                || (item.result.source == k.result.source && item.result.id == k.result.id)
+                || (item.result.intent == k.result.intent
+                    && (item.result.id == k.result.id
+                        || (item.title_fold == k.title_fold
+                            && item.subtitle_fold == k.subtitle_fold
+                            && !item.subtitle_fold.is_empty())))
                 || (item.title_fold == k.title_fold
-                    && item.subtitle_fold == k.subtitle_fold
-                    && !item.subtitle_fold.is_empty())
-                || (item.title_fold == k.title_fold
-                    && (item.result.source == Source::Recent || k.result.source == Source::Recent))
+                    && (item.result.source == Source::Recent || k.result.source == Source::Recent)
+                    && item.result.source != k.result.source)
         });
         match dup {
             Some(existing) => {
@@ -1426,5 +1435,28 @@ mod tests {
             .collect();
         assert_eq!(terminals.len(), 1);
         assert!(p.duplicates_removed >= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_cross_source_bare_id_and_title_do_not_collapse_distinct_targets() {
+        let mut app = Candidate::new(Source::Apps, "x", "Report");
+        app.subtitle = "Documents".into();
+        app.intent = FederatedIntent::LaunchApp { id: "x".into() };
+        let mut file = Candidate::new(Source::Files, "x", "Report");
+        file.subtitle = "Documents".into();
+        file.intent = FederatedIntent::OpenFile { id: "x".into() };
+        let p = plan_federation(
+            "report",
+            &[app, file],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_797_372_330,
+        );
+        assert_eq!(p.flat.len(), 2, "distinct targets collapsed: {:?}", p.flat);
+        assert_eq!(p.duplicates_removed, 0);
     }
 }
