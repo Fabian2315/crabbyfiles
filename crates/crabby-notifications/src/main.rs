@@ -27,7 +27,7 @@ use crabby_notifications::model::{
     future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
     Notification, Source, Urgency,
 };
-use crabby_notifications::{all_bridges, encode_png_argb, Locale};
+use crabby_notifications::{all_bridges, encode_png_argb, LocalClock, Locale};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -71,8 +71,11 @@ struct App {
     /// by the periodic fingerprint).
     store_stat: Option<(Option<std::time::SystemTime>, u64, bool)>,
     last_store_check: Instant,
-    /// Local UTC offset (minutes) for quiet hours/schedules.
-    offset_min: i32,
+    /// Local clock for quiet hours/schedules: a DST-aware
+    /// timezone when zone data is available, else the legacy
+    /// fixed offset. Re-evaluated every tick, so a DST
+    /// transition applies without a restart.
+    clock: LocalClock,
     /// Shared-store reload failed; retry next tick and never
     /// persist over a store we could not read.
     store_reload_failed: bool,
@@ -90,7 +93,7 @@ impl App {
         demo: bool,
         store_path: Option<PathBuf>,
         focus: Option<FocusMode>,
-        offset_min: i32,
+        clock: LocalClock,
     ) -> Self {
         let mut center = Center::default();
         let mut status: String;
@@ -123,13 +126,13 @@ impl App {
             status =
                 "Session only. Start with --store PATH to persist, --demo for sample data.".into();
         }
-        center.set_clock_from_unix(
+        center.set_clock(
             if demo {
                 DEMO_NOW_UNIX
             } else {
                 crabby_notifications::now_unix()
             },
-            offset_min,
+            &clock,
         );
         if let Some(mode) = focus {
             center.focus = mode;
@@ -180,7 +183,7 @@ impl App {
             store_stat,
             // First tick checks the fingerprint immediately.
             last_store_check: Instant::now() - Duration::from_secs(60),
-            offset_min,
+            clock,
             store_reload_failed: false,
         }
     }
@@ -282,10 +285,9 @@ impl App {
             }
         }
         let now = self.now();
-        // Weekday + minute-of-day for quiet hours/schedules at
-        // the discovered/explicit local offset (fixed offset,
-        // no DST database).
-        self.center.set_clock_from_unix(now, self.offset_min);
+        // Weekday + minute-of-day for quiet hours/schedules
+        // from the local clock (DST-aware zone when available).
+        self.center.set_clock(now, &self.clock);
         let expired = self.center.expire_due(now);
         let woken = self.center.wake_due(now);
         if expired > 0 || !woken.is_empty() {
@@ -2025,6 +2027,7 @@ struct Args {
     summary: bool,
     dump_a11y: bool,
     offset_min: Option<i32>,
+    tz_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -2054,6 +2057,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         summary: false,
         dump_a11y: false,
         offset_min: None,
+        tz_name: None,
     };
     // Bounded argv: count and per-argument length caps, and
     // error messages never echo a hostile value wholesale.
@@ -2221,6 +2225,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 }
                 a.offset_min = Some(n);
             }
+            "--tz" => {
+                dup(a.tz_name.is_some(), "--tz")?;
+                let v = value(&mut it, "--tz", false)?;
+                if !crabby_notifications::valid_zone_name(&v) {
+                    return Err(format!(
+                        "--tz needs a zone name like America/New_York, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.tz_name = Some(v);
+            }
             "--app-id" => {
                 let v = post_field!("--app-id");
                 a.post.get_or_insert_with(PostArgs::default).app_id = v;
@@ -2359,10 +2374,15 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --summary        Print store counts (no bodies) and exit
   --dump-a11y      Print semantic accessibility tree and exit
   --locale <name>  Chrome locale en|fr|de|es (content untranslated)
-  --offset-min <n> Local UTC offset in minutes for quiet
-                   hours/focus schedules (default: env
-                   CRABBY_TZ_OFFSET_SECS, else system date,
-                   else UTC; fixed offset, no DST database)
+  --tz <name>      Timezone for quiet hours/focus schedules,
+                   e.g. America/New_York (host zoneinfo;
+                   DST-aware). Default: env TZ, else
+                   /etc/localtime, else a fixed offset.
+  --offset-min <n> Fixed local UTC offset in minutes for
+                   quiet hours/focus schedules (mutually
+                   exclusive with --tz; env
+                   CRABBY_TZ_OFFSET_SECS also pins a fixed
+                   offset, else system date, else UTC)
   --help           This text
 
 GUI, --serve-dbus and --post share one store file (writers
@@ -2375,7 +2395,7 @@ stubs with tested payload conversion; see the Platform tab.
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2442,7 +2462,7 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
             return 1;
         }
     };
-    center.set_clock_from_unix(crabby_notifications::now_unix(), offset_min);
+    center.set_clock(crabby_notifications::now_unix(), &clock);
     let mut server = crabby_notifications::NotificationServer::new(center);
     loop {
         // Reload-before-serve: pick up external writes (new
@@ -2511,7 +2531,7 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
             }
         }
         let now = crabby_notifications::now_unix();
-        server.center.set_clock_from_unix(now, offset_min);
+        server.center.set_clock(now, &clock);
         match transport::serve_once(
             &mut server,
             &mut conn,
@@ -2545,7 +2565,8 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
+    let _ = clock;
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
@@ -2570,11 +2591,18 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let offset_min = args
-        .offset_min
-        .unwrap_or_else(crabby_notifications::discover_offset_min);
+    let clock = match crabby_notifications::discover_local_clock(
+        args.offset_min,
+        args.tz_name.as_deref(),
+    ) {
+        Ok(clock) => clock,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus(args.store.clone(), offset_min));
+        std::process::exit(run_serve_dbus(args.store.clone(), clock));
     }
     // Explicit --store/env wins; otherwise the absolute-XDG
     // default, or None (session-only GUI; --post/--summary
@@ -2619,11 +2647,11 @@ fn main() {
         if let Some(c) = &post.category {
             new = new.category(c);
         }
-        match crabby_notifications::post_to_store_with_offset(
+        match crabby_notifications::post_to_store_with_clock(
             &require_store(&shared_store),
             new,
             crabby_notifications::now_unix(),
-            offset_min,
+            &clock,
         ) {
             Ok(out) => {
                 println!(
@@ -2643,10 +2671,10 @@ fn main() {
         }
     }
     if args.summary {
-        match crabby_notifications::store_summary_line_with_offset(
+        match crabby_notifications::store_summary_line_with_clock(
             &require_store(&shared_store),
             crabby_notifications::now_unix(),
-            offset_min,
+            &clock,
         ) {
             Ok(line) => {
                 println!("{line}");
@@ -2694,12 +2722,14 @@ fn main() {
     // GUI shares the default store with --post/--serve-dbus
     // unless demo/render (seeded, never persisted).
     let store = if demo { None } else { shared_store.clone() };
-    let app_offset = if demo && args.offset_min.is_none() {
-        -300
+    // Demo/render stay deterministic (frozen clock at UTC-5)
+    // unless the user explicitly pinned an offset or zone.
+    let app_clock = if demo && args.offset_min.is_none() && args.tz_name.is_none() {
+        LocalClock::FixedOffsetMin(-300)
     } else {
-        offset_min
+        clock
     };
-    let mut app = App::new(kind, demo, store, args.focus, app_offset);
+    let mut app = App::new(kind, demo, store, args.focus, app_clock);
     if let Some(locale) = args.locale {
         app.locale = locale;
     }
@@ -2841,7 +2871,13 @@ mod tests {
     use super::*;
 
     fn demo() -> App {
-        App::new(ThemeKind::Light, true, None, None, -300)
+        App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+        )
     }
 
     #[test]
@@ -2906,6 +2942,8 @@ mod tests {
     fn strict_args_offset_utf8_render_guard() {
         let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
         assert!(p(&["--offset-min", "-300"]).is_ok());
+        assert!(p(&["--tz", "America/New_York"]).is_ok());
+        assert!(p(&["--tz=Europe/London"]).is_ok());
         assert!(p(&["--post", "--app-id", "a", "--title", "t"]).is_ok());
         for bad in [
             vec!["--demo", "--demo"],
@@ -2916,6 +2954,10 @@ mod tests {
             vec!["--render", "--demo"],
             vec!["--render="],
             vec!["--offset-min", "9999"],
+            vec!["--tz", "../../etc/passwd"],
+            vec!["--tz", "/etc/passwd"],
+            vec!["--tz", "America/New_York", "--tz", "UTC"],
+            vec!["--tz"],
             vec!["--help", "--demo"],
             vec!["--bogus"],
         ] {
@@ -2957,7 +2999,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("notifications.crabby");
         crabby_notifications::save(&Center::default(), &store).unwrap();
-        let mut app = App::new(ThemeKind::Light, false, Some(store.clone()), None, -300);
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            Some(store.clone()),
+            None,
+            LocalClock::FixedOffsetMin(-300),
+        );
         // External writer corrupts the store; reload fails
         // closed and the sync fingerprint must NOT advance, so
         // the next tick retries instead of consuming the change.
@@ -3002,7 +3050,7 @@ mod tests {
             false,
             Some(store.clone()),
             Some(FocusMode::Focus),
-            -300,
+            LocalClock::FixedOffsetMin(-300),
         );
         // Unsaved local edit (card click marks read, no persist).
         assert!(app.center.mark_read(1));

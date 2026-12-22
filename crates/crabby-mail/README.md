@@ -521,12 +521,15 @@ stateful ISO-2022-JP), Chinese (GBK with the `gb2312` label
 decoding as GBK, GB18030 incl. its four-byte astral plane,
 Big5-HKSCS incl. its four two-scalar sequences), and Korean
 (Windows-949 with the `euc-kr` label decoding as 949,
-ISO-2022-KR) mail now decodes in bodies, RFC 2047
+ISO-2022-KR), plus ISO-2022-CN(-EXT) (GB2312-80 and CNS 11643
+planes 1-7, SO/SI locking shifts and SS2/SS3 single-shifts;
+ISO-IR-165 recognised but unmapped), mail now decodes in
+bodies, RFC 2047
 encoded-words, and RFC 2231 parameters instead of falling
 back to lossy UTF-8. Tables are packed sorted
 `(code << 16) | scalar` entries, binary-searched; invalid
 or truncated sequences yield U+FFFD and resync one byte
-later. Honest limits: decode-only, no ISO-2022-CN, no
+later. Honest limits: decode-only, no ISO-IR-165 mapping, no
 JIS X 0213 plane-2 state in ISO-2022-JP (ESC $ ( Q/P is
 refused as an unknown escape, resyncing), CP932
 user-defined gaiji decode to private-use scalars as in

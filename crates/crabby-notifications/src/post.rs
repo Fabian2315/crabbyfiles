@@ -159,7 +159,9 @@ pub fn post_to_store(
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
-    post_to_store_with_offset(store, new, now_unix, crate::schedule::discover_offset_min())
+    let clock = crate::tz::discover_local_clock(None, None)
+        .unwrap_or(crate::tz::LocalClock::FixedOffsetMin(0));
+    post_to_store_with_clock(store, new, now_unix, &clock)
 }
 
 /// Like [`post_to_store`] with an explicit local UTC offset
@@ -169,6 +171,22 @@ pub fn post_to_store_with_offset(
     new: NewNotification,
     now_unix: i64,
     offset_min: i32,
+) -> Result<PostOutcome, String> {
+    post_to_store_with_clock(
+        store,
+        new,
+        now_unix,
+        &crate::tz::LocalClock::FixedOffsetMin(offset_min),
+    )
+}
+
+/// Like [`post_to_store`] with an explicit [`crate::tz::LocalClock`]
+/// (DST-aware zone or fixed offset).
+pub fn post_to_store_with_clock(
+    store: &Path,
+    new: NewNotification,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
 ) -> Result<PostOutcome, String> {
     // Serialize load-post-save on the store lock: no
     // cooperating poster/GUI/server can rename the store
@@ -188,7 +206,7 @@ pub fn post_to_store_with_offset(
             Err(e) if persist::store_entry_exists(store) => return Err(e),
             Err(_) => Center::default(),
         };
-        center.set_clock_from_unix(now_unix, offset_min);
+        center.set_clock(now_unix, clock);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
         if let Some(parent) = store.parent() {
             if !parent.as_os_str().is_empty() {
@@ -208,7 +226,9 @@ pub fn post_to_store_with_offset(
 /// One-line machine-readable summary of a store, for `--summary`
 /// and other lanes' health checks. Counts only, no bodies.
 pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
-    store_summary_line_with_offset(store, now_unix, crate::schedule::discover_offset_min())
+    let clock = crate::tz::discover_local_clock(None, None)
+        .unwrap_or(crate::tz::LocalClock::FixedOffsetMin(0));
+    store_summary_line_with_clock(store, now_unix, &clock)
 }
 
 pub fn store_summary_line_with_offset(
@@ -216,12 +236,24 @@ pub fn store_summary_line_with_offset(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<String, String> {
+    store_summary_line_with_clock(
+        store,
+        now_unix,
+        &crate::tz::LocalClock::FixedOffsetMin(offset_min),
+    )
+}
+
+pub fn store_summary_line_with_clock(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<String, String> {
     let mut center = match persist::load(store) {
         Ok(center) => center,
         Err(e) if persist::store_entry_exists(store) => return Err(e),
         Err(_) => Center::default(),
     };
-    center.set_clock_from_unix(now_unix, offset_min);
+    center.set_clock(now_unix, clock);
     center.expire_due(now_unix);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",

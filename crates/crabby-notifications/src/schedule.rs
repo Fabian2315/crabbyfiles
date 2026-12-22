@@ -23,10 +23,10 @@
 //!   `QuietHours::is_active`.
 //! - When several windows overlap, Do Not Disturb (stricter:
 //!   critical only) wins over Focus (critical + allow-list).
-//! - Everything is pure and caller-clocked: no system time,
-//!   no timezone database. Callers convert Unix time with
-//!   [`weekday_minute_from_unix`] and their local UTC offset;
-//!   DST rules remain the caller's/suite's job (honest limit).
+//! - Everything is pure and caller-clocked: no system time.
+//!   Callers convert Unix time with
+//!   [`weekday_minute_from_unix`] and a fixed offset, or with
+//!   `crate::tz::LocalClock` for DST-aware zone conversion.
 
 use crate::model::FocusMode;
 
@@ -385,9 +385,9 @@ pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
 
 /// Discover the local fixed UTC offset in minutes (suite
 /// pattern): `CRABBY_TZ_OFFSET_SECS` env (range-checked),
-/// else `/bin/date +%z` on Unix, else UTC. No timezone
-/// database, so DST transitions are not applied; callers
-/// may override with `--offset-min`.
+/// else `/bin/date +%z` on Unix, else UTC. This is the
+/// fallback when no timezone data is available; the
+/// DST-aware path is `crate::tz::discover_local_clock`.
 pub fn discover_offset_min() -> i32 {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
         if let Some(min) = parse_env_offset_secs(&v) {
