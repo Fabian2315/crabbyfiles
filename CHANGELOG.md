@@ -7,6 +7,40 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: schemeful SameSite, Lax-Allow-Unsafe grace, navigation first-party cookies (2026-12-22)
+- **Schemeful same-site end to end** (AI-assisted, Roshan-directed):
+  the cookie site is now (scheme, registrable domain). The engine
+  plumbs the initiator/client scheme through `RequestContext` into
+  the jar, so an http top level embedding https on one domain (and
+  vice versa) is cross-site: `SameSite=Strict` is withheld and the
+  third-party block applies. CHIPS partition keys are schemeful
+  top-level sites too. A caller with no top-level scheme falls back
+  to the domain-only comparison (the engine always supplies it).
+- **Lax-Allow-Unsafe grace**: a Lax-by-default cookie (no explicit
+  `SameSite` attribute) set or refreshed within 2 minutes is sent on
+  a cross-site top-level unsafe-method navigation, matching the
+  form-POST login flow in Chrome; explicit `SameSite=Lax` never gets
+  the grace, subresource POSTs never do, and a future/garbage set
+  time in a crafted profile earns nothing. Cookie persistence is v3
+  (set time + explicit-SameSite flag) with v1/v2 read compat;
+  pre-v3 cookies fail closed on the grace.
+- **Two navigation bugs fixed**: with third-party blocking on (the
+  default), a cross-site top-level navigation was treated as
+  third-party, so Lax navigation cookies were never sent and the
+  navigation response could not set cookies; the navigation target
+  is now first-party for the block while SameSite still compares
+  against the initiator. Form POSTs (shell and `forms::submit_form`)
+  now go through the new `fetch_request_from`, carrying the
+  submitting document as initiator -- previously a cross-site form
+  POST looked like a typed navigation and `SameSite=Strict` rode
+  along. Lax top-level navigation now keys on safe methods
+  (GET/HEAD/OPTIONS/TRACE), not GET alone.
+- **Honest limits**: no trustworthy-localhost scheme exception yet
+  (http vs https on localhost counts cross-site); pre-schemeful
+  CHIPS partitions stop matching until re-set; full upstream PSL
+  refresh and partitioned `document.cookie` in cross-site iframes
+  remain owed; VM tests only, no real-Windows proof (Browser TLS
+  retest still owed from the Dec 21 Windows P0).
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

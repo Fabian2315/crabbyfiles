@@ -32,15 +32,31 @@ what is real today; this file is the owed list.
   (`src/public_suffix.rs`, exact/wildcard/exception rules,
   private suffixes like `github.io`, US state second-level)
   drives same-site and `Domain=` rejection; CHIPS
-  partitioned cookies (`Partitioned; Secure`, top-level-site
-  key, persistence v2 with v1 read compat) store/send under
-  the third-party block only within their partition. Still
-  owed: full upstream PSL refresh (unlisted multi-label
-  registries fall back to last-two-labels), partitioned
+  partitioned cookies (`Partitioned; Secure`, schemeful
+  top-level-site key, persistence v3 with v1/v2 read compat)
+  store/send under the third-party block only within their
+  partition. Schemeful same-site landed (2026-12-22): the
+  site is (scheme, registrable domain) end to end (engine
+  plumbs the initiator/client scheme into the jar), so an
+  http top level embedding https on one domain is cross-site
+  (Strict withheld, third-party block applies) and vice
+  versa; the Lax-Allow-Unsafe grace is modeled (Lax-by-default
+  cookies only, 2 minutes from set/refresh, cross-site
+  top-level unsafe-method navigation; explicit `SameSite=Lax`
+  never); a top-level navigation target is first-party for
+  the third-party block (previously Lax navigation cookies
+  were refused wholesale under the default block, and form
+  POSTs carried no initiator, so Strict rode cross-site
+  posts -- both fixed, `fetch_request_from`). Still owed:
+  full upstream PSL refresh (unlisted multi-label registries
+  fall back to last-two-labels), partitioned
   `document.cookie` in cross-site iframes (no iframe model),
-  schemeful same-site (http top-level vs https subresource on
-  one registrable domain still counts as same-site), and the
-  Lax POST grace window.
+  a trustworthy-localhost scheme exception (http vs https on
+  localhost counts cross-site today), pre-v3 profile files
+  lose the Lax grace (set time was not recorded; fail-closed)
+  and pre-schemeful CHIPS partitions do not match the new
+  schemeful keys (those cookies simply stop being sent until
+  re-set), and real-Windows proof of the cookie path.
 - Redirects/cache (2026-12-21 depth): 20-hop cap (fetch
   spec), 303/301/302 method rewriting per spec (only POST
   becomes GET on 301/302; PUT/PATCH/DELETE keep method+body),
