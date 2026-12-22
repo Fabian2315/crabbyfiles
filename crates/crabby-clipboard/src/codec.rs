@@ -670,10 +670,19 @@ pub fn idna_label_encode(label: &str) -> Result<String, String> {
     if label.starts_with('-') || label.ends_with('-') {
         return Err("label must not start or end with a hyphen".into());
     }
+    // ASCII characters in a non-ASCII label must still
+    // be LDH: otherwise the encoder emits an A-label
+    // (`xn--a_b-…`) its own decoder refuses. Bidi/format
+    // controls are spoofing shapes, not label text.
     if label.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
-            || matches!(c, '.' | '/' | '\\' | ':' | '@' | '#' | '?' | '[' | ']')
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    | '\u{61c}' | '\u{feff}' | '\u{200b}' | '\u{2060}'
+            )
+            || (c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))
     }) {
         return Err("label contains characters invalid in DNS".into());
     }

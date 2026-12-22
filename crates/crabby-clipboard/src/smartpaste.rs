@@ -212,8 +212,14 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
 
     // Redirect unwrapping: a lone url/u/redirect/target
     // param whose decoded value is itself an http(s) URL.
+    // "Lone" is enforced: with other parameters present
+    // the URL is a real page that merely carries a
+    // redirect-shaped parameter, and unwrapping would
+    // silently replace its host with an attacker-chosen
+    // one.
     if let Some(q) = &query {
-        for pair in q.split('&') {
+        let pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
+        for pair in pairs.iter().filter(|_| pairs.len() == 1) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -326,6 +332,23 @@ pub fn clean_urls_in_text(input: &str) -> Result<(String, usize), String> {
     let mut changed = 0usize;
     let mut out = String::with_capacity(input.len());
     for token in split_keep_whitespace(input) {
+        // Wrapped URLs (`[x](https://…)`, `"https://…"`,
+        // `<https://…>`) are cleaned too: peel the
+        // wrapper prefix, clean, and re-wrap.
+        let prefix_len = token
+            .find("http://")
+            .or_else(|| token.find("https://"))
+            .filter(|at| {
+                let prefix = &token[..*at];
+                prefix
+                    .chars()
+                    .all(|c| matches!(c, '[' | '(' | '<' | '"' | '\'' | '`'))
+                    // Markdown link destination: `[label](url)`.
+                    || (prefix.starts_with('[') && prefix.ends_with("]("))
+            })
+            .unwrap_or(0);
+        let (prefix, token) = token.split_at(prefix_len);
+        out.push_str(prefix);
         let trimmed = token.trim_end_matches(['.', ',', ';', ')', ']', '>', '"', '\'']);
         let suffix = &token[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();

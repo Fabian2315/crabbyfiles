@@ -85,6 +85,19 @@ impl Table {
         if self.rows.len() + 1 > MAX_TABLE_ROWS {
             return Err(format!("table exceeds {MAX_TABLE_ROWS} rows"));
         }
+        // Cell bytes are bounded in validation, from
+        // lengths alone: a hand-built table must not
+        // materialise gigabytes in a serializer before
+        // the output cap is consulted.
+        let mut total = 0usize;
+        for cell in self.header.iter().chain(self.rows.iter().flatten()) {
+            total = total.saturating_add(cell.len());
+            if total > MAX_STRUCTURED_OUTPUT_BYTES {
+                return Err(format!(
+                    "table cells exceed {MAX_STRUCTURED_OUTPUT_BYTES} bytes"
+                ));
+            }
+        }
         for (i, row) in self.rows.iter().enumerate() {
             if row.len() != self.header.len() {
                 return Err(format!(
@@ -488,9 +501,23 @@ impl<'a> JsonReader<'a> {
                 }
                 0x00..=0x1F => return Err("control character in JSON string".into()),
                 _ => {
-                    // Copy the full UTF-8 sequence.
+                    // Copy the full UTF-8 sequence, decoding
+                    // only its bounded bytes: validating the
+                    // whole remaining suffix per character
+                    // made multibyte strings quadratic.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    let lead = self.bytes[start];
+                    let width = if lead >= 0xF0 {
+                        4
+                    } else if lead >= 0xE0 {
+                        3
+                    } else if lead >= 0xC0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let end = (start + width).min(self.bytes.len());
+                    let rest = std::str::from_utf8(&self.bytes[start..end])
                         .map_err(|_| "invalid UTF-8 in JSON")?;
                     let c = rest.chars().next().ok_or("invalid UTF-8 in JSON")?;
                     out.push(c);

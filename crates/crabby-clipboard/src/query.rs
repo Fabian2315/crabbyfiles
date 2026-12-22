@@ -158,6 +158,27 @@ impl QueryNode {
             }
             match node {
                 QueryNode::Term(text) | QueryNode::Prefix(text) | QueryNode::Phrase(text) => {
+                    // Representability: render() must
+                    // reparse to the same tree, so a term
+                    // carrying grammar (`a OR b`,
+                    // `kind:url`, quotes, parens) or a
+                    // phrase carrying a quote refuses
+                    // validation instead of silently
+                    // changing semantics when saved.
+                    let representable = match node {
+                        QueryNode::Phrase(_) => !text.contains('"') && !text.contains('\\'),
+                        _ => {
+                            !text.contains(char::is_whitespace)
+                                && !text.contains(['"', '(', ')', '*', ':'])
+                                && !matches!(
+                                    text.to_ascii_uppercase().as_str(),
+                                    "AND" | "OR" | "NOT"
+                                )
+                        }
+                    };
+                    if !representable {
+                        return Err("query clause is not representable in the query grammar".into());
+                    }
                     clauses += 1;
                     if clauses > MAX_QUERY_CLAUSES {
                         return Err(format!("query has more than {MAX_QUERY_CLAUSES} clauses"));

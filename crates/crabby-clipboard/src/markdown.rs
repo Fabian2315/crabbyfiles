@@ -104,8 +104,15 @@ fn escape_html(text: &str) -> String {
 /// text stays plain text).
 fn escape_md_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']') {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // `<` only needs escaping when tag-like
+        // (`<img`, `</p>`, `<!--`); `<3` is plain text.
+        let tag_like = c == '<'
+            && chars
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?'));
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '>') || tag_like {
             out.push('\\');
         }
         out.push(c);
@@ -899,7 +906,8 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
             let text = clean(&decode_entities(&rest[..end]));
             // Collapse whitespace runs outside code.
             let mut last_space = out.ends_with(' ') || out.ends_with('\n');
-            for c in text.chars() {
+            let text_chars: Vec<char> = text.chars().collect();
+            for (idx, c) in text_chars.iter().copied().enumerate() {
                 if c.is_whitespace() && code_depth == 0 {
                     if !last_space {
                         out.push(' ');
@@ -909,7 +917,16 @@ pub fn html_to_markdown(html: &str) -> Result<String, String> {
                     // Escape Markdown-significant characters
                     // in text (outside code) so plain text
                     // cannot inject a link.
-                    if code_depth == 0 && matches!(c, '\\' | '`' | '[' | ']') {
+                    // Tag-like `<` and `>` too:
+                    // entity-escaped markup
+                    // (`&lt;img onerror&gt;`) is inert
+                    // text and must not be resurrected as
+                    // raw HTML; `<3` stays plain.
+                    let tag_like = c == '<'
+                        && text_chars.get(idx + 1).is_some_and(|n| {
+                            n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')
+                        });
+                    if code_depth == 0 && (matches!(c, '\\' | '`' | '[' | ']' | '>') || tag_like) {
                         out.push('\\');
                     }
                     out.push(c);

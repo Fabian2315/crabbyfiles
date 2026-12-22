@@ -152,11 +152,23 @@ impl Representation {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BundlePayload {
     pub representation: Representation,
     pub text: String,
     pub checksum: Checksum,
+}
+
+/// Hand-written `Debug`: payload text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for BundlePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundlePayload")
+            .field("representation", &self.representation)
+            .field("text_bytes", &self.text.len())
+            .field("checksum", &self.checksum)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,6 +273,22 @@ pub fn pack_bundle(
     let mut bundle_entries = Vec::with_capacity(entries.len());
     let mut total = 0usize;
     for entry in entries {
+        // Length first, from the size alone: every
+        // representation renders at least the entry text
+        // (plain is the text; HTML escaping and Markdown
+        // fencing only grow it), so an entry over the
+        // payload cap can never bundle. Refusing here
+        // avoids sensitivity-scanning and rendering a
+        // multi-megabyte hand-built entry, and the
+        // refusal cannot double as a sensitivity oracle
+        // for entries too large to bundle at all.
+        if entry.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
+            return Err(format!(
+                "entry {} payload is {} bytes; the limit is {MAX_BUNDLE_PAYLOAD_BYTES}",
+                entry.id,
+                entry.text.len()
+            ));
+        }
         if entry.is_sensitive() {
             return Err(format!(
                 "refused: entry {} is sensitive and cannot be bundled",

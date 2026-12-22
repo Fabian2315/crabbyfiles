@@ -688,6 +688,22 @@ pub fn announce(op: ClipboardOp, entry: Option<&Entry>, count: usize) -> String 
     let describe = |entry: &Entry| -> String {
         if entry.is_sensitive() {
             "sensitive entry (masked)".to_string()
+        } else if entry.preview().split_whitespace().any(|token| {
+            // An email address is a normal non-sensitive
+            // entry but still personal data; announcements
+            // speak the kind only, never the address.
+            let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@');
+            match token.split_once('@') {
+                Some((local, domain)) => {
+                    !local.is_empty()
+                        && domain.rsplit_once('.').is_some_and(|(_, tld)| {
+                            tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                        })
+                }
+                None => false,
+            }
+        }) {
+            format!("{} entry", entry.kind.label())
         } else {
             format!("{} entry: {}", entry.kind.label(), entry.preview())
         }
