@@ -239,6 +239,17 @@ app, the testing still owed before the app can be called done.
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
 
+## Explorer per-volume Trash browser (2026-12-22, chief lane1)
+- [ ] Real removable-volume proof: USB/SD volume with
+      `.Trash-<uid>` and sticky `.Trash/<uid>` items listed
+      beside home trash, restore/delete/empty/prune routed to
+      the owning volume, volume unmounted mid-browse reported
+      without hiding home items, GNOME/KDE interop on the
+      same per-volume roots (VM seeded/hostile tests only)
+- [ ] Live-UI proof: volume origin label + unavailable-root
+      count in Light/Dark/Glass, same-name items on two
+      volumes checked/restored independently
+
 ## Explorer file-operations safety (2026-12-20, chief lane1)
 - [ ] Real-Windows/macOS proof: parallel copy/move replace over
       destination symlinks and junctions, staged-replace restore

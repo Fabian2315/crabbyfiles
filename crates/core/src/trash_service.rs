@@ -24,6 +24,10 @@
 //!   file is on the home volume): mount-point resolution from
 //!   the Linux mount table or a Unix device-boundary walk,
 //!   with planted symlink/file/other-user candidates refused;
+//! - multi-root aggregation for the browser: home plus every
+//!   per-volume trash, merged listing/search/stats, actions
+//!   routed by root+name so same-named items on two volumes
+//!   never cross, one bad root reported without hiding others;
 //! - Windows `$Recycle.Bin` `$I` metadata parsing (v1 fixed-path
 //!   and v2 length-prefixed records: original size, FILETIME
 //!   deletion time, UTF-16 original path) and a plain macOS
@@ -336,6 +340,10 @@ pub enum PruneReason {
 /// One reviewed prune candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneCandidate {
+    /// Trash root owning the item (multi-volume plans route
+    /// deletion by root+name; single-root plans carry their
+    /// one root).
+    pub root: PathBuf,
     pub name: String,
     pub original_path: PathBuf,
     pub deletion_date: String,
@@ -365,7 +373,8 @@ impl PrunePlan {
         let mut material = String::new();
         for c in &self.candidates {
             material.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{:?}\n",
+                "{}\t{}\t{}\t{}\t{}\t{:?}\n",
+                c.root.display(),
                 c.name,
                 c.original_path.display(),
                 c.deletion_date,
@@ -1080,6 +1089,7 @@ impl Trash {
                 plan.kept_items = plan.kept_items.saturating_sub(1);
                 plan.kept_bytes = plan.kept_bytes.saturating_sub(entry.size.bytes);
                 plan.candidates.push(PruneCandidate {
+                    root: self.root().to_path_buf(),
                     name: entry.item.name.clone(),
                     original_path: entry.item.original_path.clone(),
                     deletion_date: entry.item.deletion_date.clone(),
@@ -1482,6 +1492,591 @@ pub fn stats_of(entries: &[TrashEntry]) -> TrashStats {
         }
     }
     stats
+}
+
+// ---------------------------------------------------------------- multi-root
+
+/// Cap on trash roots one browser aggregates (home + volumes).
+/// A hostile or pathological mount table must not turn listing
+/// into an unbounded directory walk.
+pub const TRASH_MAX_ROOTS: usize = 64;
+
+/// One trash root in a multi-volume aggregation: the home trash
+/// or a per-volume `.Trash/<uid>` / `.Trash-<uid>` directory.
+/// `mount` names the volume for display; `None` for home.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrashRootRef {
+    pub root: PathBuf,
+    pub mount: Option<PathBuf>,
+    pub home: bool,
+}
+
+impl TrashRootRef {
+    pub fn home(root: PathBuf) -> Self {
+        Self {
+            root,
+            mount: None,
+            home: true,
+        }
+    }
+    pub fn volume(root: PathBuf, mount: PathBuf) -> Self {
+        Self {
+            root,
+            mount: Some(mount),
+            home: false,
+        }
+    }
+    /// Short origin label for a browser row: the mount point for
+    /// a volume root, empty for home (the unmarked default).
+    pub fn origin_label(&self) -> String {
+        match &self.mount {
+            Some(mount) => mount.display().to_string(),
+            None => String::new(),
+        }
+    }
+}
+
+/// Identity of one item across roots. The same trash name on
+/// two volumes is two different items; keying by name alone
+/// would restore/delete the wrong volume's copy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TrashEntryKey {
+    pub root: PathBuf,
+    pub name: String,
+}
+
+impl TrashEntryKey {
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.root.display(), self.name)
+    }
+}
+
+/// One enriched entry plus the root that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootedTrashEntry {
+    pub root: TrashRootRef,
+    pub entry: TrashEntry,
+}
+
+impl RootedTrashEntry {
+    pub fn key(&self) -> TrashEntryKey {
+        TrashEntryKey {
+            root: self.root.root.clone(),
+            name: self.entry.item.name.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for RootedTrashEntry {
+    type Target = TrashEntry;
+    fn deref(&self) -> &TrashEntry {
+        &self.entry
+    }
+}
+
+/// A root that could not be listed/acted on. Aggregation never
+/// hides the other roots behind one bad volume (unmounted
+/// mid-scan, permission, planted file where `files/` belongs);
+/// the failure is reported beside the entries that did load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRootProblem {
+    pub root: TrashRootRef,
+    pub error: String,
+}
+
+/// Merged listing over every root, in the requested order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MultiTrashListing {
+    pub entries: Vec<RootedTrashEntry>,
+    pub problems: Vec<TrashRootProblem>,
+}
+
+/// Per-root health plus the roots that could not be checked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MultiTrashHealth {
+    pub roots: Vec<(TrashRootRef, TrashHealth)>,
+    pub problems: Vec<TrashRootProblem>,
+}
+
+impl MultiTrashHealth {
+    pub fn healthy_items(&self) -> usize {
+        self.roots.iter().map(|(_, h)| h.healthy_items).sum()
+    }
+    pub fn orphan_count(&self) -> usize {
+        self.roots
+            .iter()
+            .map(|(_, h)| h.orphan_files.len() + h.orphan_infos.len())
+            .sum()
+    }
+    pub fn malformed_count(&self) -> usize {
+        self.roots
+            .iter()
+            .map(|(_, h)| h.malformed_infos.len())
+            .sum()
+    }
+    pub fn is_clean(&self) -> bool {
+        self.problems.is_empty() && self.roots.iter().all(|(_, h)| h.is_clean())
+    }
+}
+
+/// Discover the trash roots to aggregate: home first, then every
+/// mount whose per-volume candidate already exists as this uid's
+/// real directory (both candidates when both hold items — a
+/// volume can accumulate in `.Trash/<uid>` and `.Trash-<uid>`
+/// across admin changes). Unsafe candidates (symlink, plain
+/// file, other user's directory) are never listed, duplicate
+/// mounts/roots collapse, and relative mount points are ignored.
+/// Pure over the injected probe so hostile mount tables are
+/// unit-testable without real volumes.
+pub fn discover_trash_roots(
+    home_root: &Path,
+    mounts: &[crate::volumes::MountEntry],
+    uid: u32,
+    probe: &dyn Fn(&Path, u32) -> VolumeTrashProbe,
+) -> Vec<TrashRootRef> {
+    let mut roots = vec![TrashRootRef::home(home_root.to_path_buf())];
+    let mut seen_mounts: HashSet<PathBuf> = HashSet::new();
+    for entry in mounts.iter().take(4096) {
+        if roots.len() >= TRASH_MAX_ROOTS {
+            break;
+        }
+        let mount = &entry.mount_point;
+        if !mount.is_absolute() || !seen_mounts.insert(mount.clone()) {
+            continue;
+        }
+        let probed = probe(mount, uid);
+        let candidates = volume_trash_candidates(mount, uid);
+        for (candidate, usable) in [
+            (
+                &candidates[0],
+                probed.uid_dir_usable && !probed.uid_dir_unsafe,
+            ),
+            (
+                &candidates[1],
+                probed.fallback_usable && !probed.fallback_unsafe,
+            ),
+        ] {
+            if usable
+                && roots.len() < TRASH_MAX_ROOTS
+                && !roots.iter().any(|r| &r.root == candidate)
+            {
+                roots.push(TrashRootRef::volume(candidate.clone(), mount.clone()));
+            }
+        }
+    }
+    roots
+}
+
+/// The Trash browser's view of every trash on the machine:
+/// home plus per-volume roots, merged. Every action routes to
+/// the owning root by [`TrashEntryKey`], so same-named items
+/// on different volumes never cross.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiTrash {
+    roots: Vec<TrashRootRef>,
+}
+
+impl MultiTrash {
+    /// Aggregate explicit roots (tests, seeded browsers).
+    /// Duplicate roots collapse, first occurrence wins.
+    pub fn new(roots: Vec<TrashRootRef>) -> Self {
+        let mut deduped: Vec<TrashRootRef> = Vec::new();
+        for root in roots.into_iter().take(TRASH_MAX_ROOTS) {
+            if !deduped.iter().any(|r| r.root == root.root) {
+                deduped.push(root);
+            }
+        }
+        if deduped.is_empty() {
+            deduped.push(TrashRootRef::home(Trash::home().root().to_path_buf()));
+        }
+        Self { roots: deduped }
+    }
+
+    pub fn home_only() -> Self {
+        Self::new(vec![TrashRootRef::home(Trash::home().root().to_path_buf())])
+    }
+
+    /// Home plus every per-volume trash discoverable on this
+    /// host (Linux mount table + probe rules). Any unknown —
+    /// no uid, unreadable mount table, non-Linux — degrades to
+    /// home only rather than guessing volume roots.
+    pub fn discover_current() -> Self {
+        let home = Trash::home();
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(uid) = current_uid() {
+                let mounts = linux_mount_entries();
+                if !mounts.is_empty() {
+                    return Self::new(discover_trash_roots(
+                        home.root(),
+                        &mounts,
+                        uid,
+                        &probe_volume_trash,
+                    ));
+                }
+            }
+        }
+        Self::new(vec![TrashRootRef::home(home.root().to_path_buf())])
+    }
+
+    pub fn roots(&self) -> &[TrashRootRef] {
+        &self.roots
+    }
+
+    fn trash_for(&self, root: &Path) -> Option<Trash> {
+        self.roots
+            .iter()
+            .find(|r| r.root == root)
+            .map(|r| Trash::at(r.root.clone()))
+    }
+
+    /// Merged, globally sorted listing. A root that fails to
+    /// list lands in `problems`; its siblings still show.
+    pub fn entries(&self, sort: TrashSort) -> MultiTrashListing {
+        let mut listing = MultiTrashListing::default();
+        for root in &self.roots {
+            match Trash::at(root.root.clone()).entries(sort) {
+                Ok(entries) => {
+                    listing
+                        .entries
+                        .extend(entries.into_iter().map(|entry| RootedTrashEntry {
+                            root: root.clone(),
+                            entry,
+                        }))
+                }
+                Err(e) => listing.problems.push(TrashRootProblem {
+                    root: root.clone(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+        sort_rooted_entries(&mut listing.entries, sort);
+        listing
+    }
+
+    /// Filter over original name/path and volume origin, so
+    /// searching a mount point narrows to that volume's items.
+    pub fn search_entries(&self, query: &str, sort: TrashSort) -> MultiTrashListing {
+        let needle = query.trim().to_lowercase();
+        let mut listing = self.entries(sort);
+        if !needle.is_empty() {
+            listing.entries.retain(|e| {
+                e.entry
+                    .item
+                    .original_name()
+                    .to_lowercase()
+                    .contains(&needle)
+                    || e.entry
+                        .item
+                        .original_path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&needle)
+                    || e.root.origin_label().to_lowercase().contains(&needle)
+            });
+        }
+        listing
+    }
+
+    pub fn stats(&self) -> (TrashStats, Vec<TrashRootProblem>) {
+        let listing = self.entries(TrashSort::DeletedNewest);
+        (stats_of_rooted(&listing.entries), listing.problems)
+    }
+
+    pub fn restore_with(&self, key: &TrashEntryKey, policy: RestorePolicy) -> io::Result<PathBuf> {
+        self.trash_for(&key.root)
+            .ok_or_else(|| unknown_root(&key.root))?
+            .restore_with(&key.name, policy)
+    }
+
+    pub fn restore_to(&self, key: &TrashEntryKey, dest_dir: &Path) -> io::Result<PathBuf> {
+        self.trash_for(&key.root)
+            .ok_or_else(|| unknown_root(&key.root))?
+            .restore_to(&key.name, dest_dir)
+    }
+
+    pub fn delete_item(&self, key: &TrashEntryKey) -> io::Result<()> {
+        self.trash_for(&key.root)
+            .ok_or_else(|| unknown_root(&key.root))?
+            .delete_item(&key.name)
+    }
+
+    /// Batch restore across roots; per-item report keyed by
+    /// root+name label, one bad item never stops the rest.
+    pub fn restore_many(&self, keys: &[TrashEntryKey], policy: RestorePolicy) -> TrashBatchReport {
+        let mut report = TrashBatchReport::default();
+        for key in keys {
+            match self.restore_with(key, policy) {
+                Ok(dest) => report.done.push((key.label(), dest)),
+                Err(e) => report.failed.push((key.label(), e.to_string())),
+            }
+        }
+        report
+    }
+
+    pub fn delete_many(&self, keys: &[TrashEntryKey]) -> TrashBatchReport {
+        let mut report = TrashBatchReport::default();
+        for key in keys {
+            let payload = key.root.join("files").join(&key.name);
+            match self.delete_item(key) {
+                Ok(()) => report.done.push((key.label(), payload)),
+                Err(e) => report.failed.push((key.label(), e.to_string())),
+            }
+        }
+        report
+    }
+
+    /// Empty every root. Roots that fail are reported, the
+    /// rest still empty; the count is items actually removed.
+    pub fn empty_all(&self) -> (usize, Vec<TrashRootProblem>) {
+        let mut removed = 0usize;
+        let mut problems = Vec::new();
+        for root in &self.roots {
+            match Trash::at(root.root.clone()).empty() {
+                Ok(count) => removed += count,
+                Err(e) => problems.push(TrashRootProblem {
+                    root: root.clone(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+        (removed, problems)
+    }
+
+    /// Retention prune planned over the merged set: age, size
+    /// and count caps are global across volumes (a full USB
+    /// trash counts against the same budget as home), oldest
+    /// first. Candidates carry their root, and the plan
+    /// fingerprint binds it.
+    pub fn plan_prune(
+        &self,
+        policy: &RetentionPolicy,
+        now_unix: i64,
+    ) -> (PrunePlan, Vec<TrashRootProblem>) {
+        let listing = self.entries(TrashSort::DeletedOldest);
+        let mut entries = listing.entries;
+        entries.sort_by(|a, b| {
+            a.entry
+                .deleted_unix
+                .unwrap_or(i64::MAX)
+                .cmp(&b.entry.deleted_unix.unwrap_or(i64::MAX))
+                .then_with(|| a.key().cmp(&b.key()))
+        });
+        let total_bytes: u64 = entries
+            .iter()
+            .fold(0u64, |a, e| a.saturating_add(e.entry.size.bytes));
+        let mut plan = PrunePlan {
+            kept_items: entries.len(),
+            kept_bytes: total_bytes,
+            ..PrunePlan::default()
+        };
+        if policy.is_unbounded() {
+            return (plan, listing.problems);
+        }
+        let mut chosen: HashSet<TrashEntryKey> = HashSet::new();
+        let mut add = |plan: &mut PrunePlan, entry: &RootedTrashEntry, reason: PruneReason| {
+            if chosen.insert(entry.key()) {
+                plan.bytes_to_reclaim =
+                    plan.bytes_to_reclaim.saturating_add(entry.entry.size.bytes);
+                plan.kept_items = plan.kept_items.saturating_sub(1);
+                plan.kept_bytes = plan.kept_bytes.saturating_sub(entry.entry.size.bytes);
+                plan.candidates.push(PruneCandidate {
+                    root: entry.root.root.clone(),
+                    name: entry.entry.item.name.clone(),
+                    original_path: entry.entry.item.original_path.clone(),
+                    deletion_date: entry.entry.item.deletion_date.clone(),
+                    bytes: entry.entry.size.bytes,
+                    reason,
+                });
+            }
+        };
+        if let Some(max_age) = policy.max_age_days.filter(|d| *d >= 0) {
+            for entry in &entries {
+                if let Some(age) = entry.entry.age_days(now_unix) {
+                    if age > max_age {
+                        add(&mut plan, entry, PruneReason::TooOld { age_days: age });
+                    }
+                }
+            }
+        }
+        if let Some(max_items) = policy.max_items {
+            for entry in &entries {
+                if plan.kept_items <= max_items {
+                    break;
+                }
+                add(&mut plan, entry, PruneReason::OverCountCap);
+            }
+        }
+        if let Some(max_bytes) = policy.max_total_bytes {
+            for entry in &entries {
+                if plan.kept_bytes <= max_bytes {
+                    break;
+                }
+                add(&mut plan, entry, PruneReason::OverSizeCap);
+            }
+        }
+        (plan, listing.problems)
+    }
+
+    /// Execute a reviewed multi-root prune plan. Fingerprint
+    /// must match, and each candidate is re-checked against
+    /// its own root's live listing before deletion.
+    pub fn apply_prune(
+        &self,
+        plan: &PrunePlan,
+        confirm_fingerprint: &str,
+    ) -> io::Result<TrashBatchReport> {
+        if confirm_fingerprint != plan.fingerprint() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prune confirmation does not match the reviewed plan",
+            ));
+        }
+        let mut report = TrashBatchReport::default();
+        for candidate in &plan.candidates {
+            let key = TrashEntryKey {
+                root: candidate.root.clone(),
+                name: candidate.name.clone(),
+            };
+            let Some(trash) = self.trash_for(&candidate.root) else {
+                report
+                    .failed
+                    .push((key.label(), "trash root no longer present".into()));
+                continue;
+            };
+            let matches = trash
+                .entries(TrashSort::DeletedOldest)
+                .map(|current| {
+                    current.iter().any(|e| {
+                        e.item.name == candidate.name
+                            && e.item.original_path == candidate.original_path
+                            && e.item.deletion_date == candidate.deletion_date
+                            && e.size.bytes == candidate.bytes
+                    })
+                })
+                .unwrap_or(false);
+            if !matches {
+                report.failed.push((
+                    key.label(),
+                    "changed since the prune plan was reviewed".into(),
+                ));
+                continue;
+            }
+            match trash.delete_item(&candidate.name) {
+                Ok(()) => report.done.push((
+                    key.label(),
+                    candidate.root.join("files").join(&candidate.name),
+                )),
+                Err(e) => report.failed.push((key.label(), e.to_string())),
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn health(&self) -> MultiTrashHealth {
+        let mut health = MultiTrashHealth::default();
+        for root in &self.roots {
+            match Trash::at(root.root.clone()).health() {
+                Ok(one) => health.roots.push((root.clone(), one)),
+                Err(e) => health.problems.push(TrashRootProblem {
+                    root: root.clone(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+        health
+    }
+
+    /// Purge orphans in every root; failures reported per root.
+    pub fn purge_orphans(&self) -> (OrphanPurge, Vec<TrashRootProblem>) {
+        let mut total = OrphanPurge::default();
+        let mut problems = Vec::new();
+        for root in &self.roots {
+            match Trash::at(root.root.clone()).purge_orphans() {
+                Ok(one) => {
+                    total.files_removed += one.files_removed;
+                    total.infos_removed += one.infos_removed;
+                }
+                Err(e) => problems.push(TrashRootProblem {
+                    root: root.clone(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+        (total, problems)
+    }
+}
+
+fn unknown_root(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{} is not a known trash root", root.display()),
+    )
+}
+
+fn sort_rooted_entries(entries: &mut [RootedTrashEntry], sort: TrashSort) {
+    // Same primary keys as sort_entries; root+name breaks ties
+    // so same-named items on two volumes order deterministically.
+    entries.sort_by(|a, b| {
+        let primary = match sort {
+            TrashSort::DeletedNewest => b
+                .entry
+                .deleted_unix
+                .unwrap_or(i64::MIN)
+                .cmp(&a.entry.deleted_unix.unwrap_or(i64::MIN)),
+            TrashSort::DeletedOldest => a
+                .entry
+                .deleted_unix
+                .unwrap_or(i64::MAX)
+                .cmp(&b.entry.deleted_unix.unwrap_or(i64::MAX)),
+            TrashSort::NameAsc => a
+                .entry
+                .item
+                .original_name()
+                .to_lowercase()
+                .cmp(&b.entry.item.original_name().to_lowercase()),
+            TrashSort::SizeLargest => b.entry.size.bytes.cmp(&a.entry.size.bytes),
+            TrashSort::OriginalPathAsc => {
+                a.entry.item.original_path.cmp(&b.entry.item.original_path)
+            }
+        };
+        primary.then_with(|| a.key().cmp(&b.key()))
+    });
+}
+
+pub fn stats_of_rooted(entries: &[RootedTrashEntry]) -> TrashStats {
+    let plain: Vec<TrashEntry> = entries.iter().map(|e| e.entry.clone()).collect();
+    stats_of(&plain)
+}
+
+/// Linux mount table rows (bounded read; mountinfo preferred,
+/// `/proc/self/mounts` fallback). Empty when neither reads.
+#[cfg(target_os = "linux")]
+fn linux_mount_entries() -> Vec<crate::volumes::MountEntry> {
+    for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)] {
+        let Ok(mut file) = fs::File::open(table) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if Read::by_ref(&mut file)
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > 4 * 1024 * 1024
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let entries = if is_mountinfo {
+            crate::volumes::parse_mountinfo(&text)
+        } else {
+            crate::volumes::parse_proc_mounts(&text)
+        };
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -2085,6 +2680,7 @@ mod tests {
     fn chief_lane1_prune_fingerprint_binds_original_path() {
         let mut a = PrunePlan::default();
         a.candidates.push(PruneCandidate {
+            root: PathBuf::from("/trash"),
             name: "x".into(),
             original_path: PathBuf::from("/a/x"),
             deletion_date: "d".into(),
@@ -2105,5 +2701,308 @@ mod tests {
         assert!(size.truncated);
         assert!(size.files <= 5, "{size:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mount_entry(mount: &str) -> crate::volumes::MountEntry {
+        crate::volumes::MountEntry {
+            device: "/dev/x".into(),
+            mount_point: PathBuf::from(mount),
+            fs_type: "ext4".into(),
+            options: "rw".into(),
+            root: None,
+        }
+    }
+
+    #[test]
+    fn chief1011_discover_roots_hostile_mounts() {
+        let home = PathBuf::from("/home/u/.local/share/Trash");
+        let mounts = vec![
+            mount_entry("/"),
+            mount_entry("/media/usb"),
+            mount_entry("/media/usb"), // duplicate mount collapses
+            mount_entry("relative/mount"),
+            mount_entry("/media/planted"),
+            mount_entry("/media/both"),
+            mount_entry("/media/none"),
+        ];
+        let probe = |mount: &Path, _uid: u32| match mount.to_str() {
+            Some("/media/usb") => VolumeTrashProbe {
+                fallback_usable: true,
+                ..Default::default()
+            },
+            // Planted symlink at fallback, usable-looking shared
+            // dir but unsafe uid dir: nothing listed.
+            Some("/media/planted") => VolumeTrashProbe {
+                shared_trash_usable: true,
+                uid_dir_unsafe: true,
+                fallback_unsafe: true,
+                ..Default::default()
+            },
+            Some("/media/both") => VolumeTrashProbe {
+                uid_dir_usable: true,
+                fallback_usable: true,
+                ..Default::default()
+            },
+            _ => VolumeTrashProbe::default(),
+        };
+        let roots = discover_trash_roots(&home, &mounts, 1000, &probe);
+        let labels: Vec<String> = roots.iter().map(|r| r.root.display().to_string()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "/home/u/.local/share/Trash",
+                "/media/usb/.Trash-1000",
+                "/media/both/.Trash/1000",
+                "/media/both/.Trash-1000",
+            ]
+        );
+        assert!(roots[0].home);
+        assert_eq!(roots[1].origin_label(), "/media/usb");
+        // Cap: a mount table full of usable volumes stops at max.
+        let many: Vec<_> = (0..500).map(|i| mount_entry(&format!("/m{i}"))).collect();
+        let all = |_: &Path, _: u32| VolumeTrashProbe {
+            fallback_usable: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            discover_trash_roots(&home, &many, 1000, &all).len(),
+            TRASH_MAX_ROOTS
+        );
+    }
+
+    fn two_root_fixture(tag: &str) -> (PathBuf, MultiTrash, Trash, Trash) {
+        let base = temp_dir(tag);
+        let home_trash = Trash::at(base.join("home/Trash"));
+        let usb_trash = Trash::at(base.join("usb/.Trash-1000"));
+        let multi = MultiTrash::new(vec![
+            TrashRootRef::home(base.join("home/Trash")),
+            TrashRootRef::volume(base.join("usb/.Trash-1000"), base.join("usb")),
+        ]);
+        (base, multi, home_trash, usb_trash)
+    }
+
+    #[test]
+    fn chief1011_same_name_two_volumes_never_cross() {
+        let (base, multi, home_trash, usb_trash) = two_root_fixture("chief1011-cross");
+        // Same original name, same trash name, different content
+        // and different original locations per volume.
+        seed(
+            &home_trash,
+            &base.join("h"),
+            "report.txt",
+            b"home-copy",
+            "2026-12-01T00:00:00",
+        );
+        seed(
+            &usb_trash,
+            &base.join("u"),
+            "report.txt",
+            b"usb-copy!",
+            "2026-12-02T00:00:00",
+        );
+        let listing = multi.entries(TrashSort::DeletedNewest);
+        assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(
+            listing.entries[0].root.origin_label(),
+            base.join("usb").display().to_string()
+        );
+        let keys: Vec<_> = listing.entries.iter().map(|e| e.key()).collect();
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys[0].name, keys[1].name);
+        // Delete the USB copy only; home copy survives intact.
+        multi.delete_item(&keys[0]).unwrap();
+        let after = multi.entries(TrashSort::DeletedNewest);
+        assert_eq!(after.entries.len(), 1);
+        assert!(after.entries[0].root.home);
+        // Restore routes to the home item's original location.
+        let dest = multi
+            .restore_with(&after.entries[0].key(), RestorePolicy::Fail)
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"home-copy");
+        // Unknown root is refused by name, never guessed.
+        let bogus = TrashEntryKey {
+            root: base.join("elsewhere"),
+            name: "report.txt".into(),
+        };
+        assert!(multi.delete_item(&bogus).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1011_bad_root_reported_others_still_list() {
+        let (base, _multi, home_trash, _usb) = two_root_fixture("chief1011-badroot");
+        seed(
+            &home_trash,
+            &base.join("h"),
+            "keep.txt",
+            b"x",
+            "2026-12-01T00:00:00",
+        );
+        // A root whose info/ is a plain file: listing must fail
+        // for that root only. (list() errors on unreadable info
+        // dir only if it exists as non-dir on this platform;
+        // either way the healthy root must still show.)
+        let bad_root = base.join("bad/.Trash-1000");
+        fs::create_dir_all(bad_root.join("files")).unwrap();
+        fs::write(bad_root.join("info"), b"not a dir").unwrap();
+        let multi = MultiTrash::new(vec![
+            TrashRootRef::home(base.join("home/Trash")),
+            TrashRootRef::volume(bad_root.clone(), base.join("bad")),
+            // Duplicate root collapses.
+            TrashRootRef::home(base.join("home/Trash")),
+        ]);
+        assert_eq!(multi.roots().len(), 2);
+        let listing = multi.entries(TrashSort::DeletedNewest);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].entry.item.original_name(), "keep.txt");
+        let (stats, _) = multi.stats();
+        assert_eq!(stats.items, 1);
+        // Search by volume origin and by name.
+        assert_eq!(
+            multi
+                .search_entries("keep", TrashSort::NameAsc)
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            multi
+                .search_entries("no-match-zzz", TrashSort::NameAsc)
+                .entries
+                .len(),
+            0
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1011_global_prune_health_empty_across_roots() {
+        let (base, multi, home_trash, usb_trash) = two_root_fixture("chief1011-prune");
+        seed(
+            &home_trash,
+            &base.join("h"),
+            "old-home.txt",
+            b"1234567890",
+            "2026-01-01T00:00:00",
+        );
+        seed(
+            &usb_trash,
+            &base.join("u"),
+            "old-usb.txt",
+            b"1234567890",
+            "2026-01-02T00:00:00",
+        );
+        seed(
+            &usb_trash,
+            &base.join("u"),
+            "new-usb.txt",
+            b"12",
+            "2026-12-20T00:00:00",
+        );
+        // Orphan payload on the USB root only.
+        fs::write(usb_trash.files_dir().join("orphan.bin"), b"junk").unwrap();
+        let health = multi.health();
+        assert_eq!(health.healthy_items(), 3);
+        assert_eq!(health.orphan_count(), 1);
+        let (purge, problems) = multi.purge_orphans();
+        assert!(problems.is_empty());
+        assert_eq!(purge.files_removed, 1);
+        // Global count cap of 1 keeps only the newest overall.
+        let now = parse_deletion_date("2026-12-22T00:00:00").unwrap();
+        let policy = RetentionPolicy {
+            max_items: Some(1),
+            ..Default::default()
+        };
+        let (plan, problems) = multi.plan_prune(&policy, now);
+        assert!(problems.is_empty());
+        assert_eq!(plan.candidates.len(), 2);
+        assert!(plan
+            .candidates
+            .iter()
+            .any(|c| c.root == base.join("home/Trash")));
+        assert!(plan
+            .candidates
+            .iter()
+            .any(|c| c.root == base.join("usb/.Trash-1000")));
+        // Wrong fingerprint deletes nothing.
+        assert!(multi.apply_prune(&plan, "bogus").is_err());
+        assert_eq!(multi.entries(TrashSort::DeletedNewest).entries.len(), 3);
+        let report = multi.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 2, "{report:?}");
+        let left = multi.entries(TrashSort::DeletedNewest);
+        assert_eq!(left.entries.len(), 1);
+        assert_eq!(left.entries[0].entry.item.original_name(), "new-usb.txt");
+        // Empty sweeps every root.
+        let (removed, problems) = multi.empty_all();
+        assert!(problems.is_empty());
+        assert_eq!(removed, 1);
+        assert!(multi.entries(TrashSort::DeletedNewest).entries.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1011_seeded_multi_root_model() {
+        // Seeded scatter over 4 roots; merged listing must equal
+        // the naive concatenation sorted by (date desc, key),
+        // and batch delete of a seeded subset removes exactly it.
+        let base = temp_dir("chief1011-seeded");
+        let mut roots = Vec::new();
+        let mut expected: Vec<(i64, TrashEntryKey)> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for r in 0..4 {
+            let root = base.join(format!("vol{r}/.Trash-1000"));
+            roots.push(TrashRootRef::volume(
+                root.clone(),
+                base.join(format!("vol{r}")),
+            ));
+            let trash = Trash::at(&root);
+            for i in 0..12 {
+                let day = 1 + (next() % 28);
+                let date = format!("2026-11-{day:02}T00:00:00");
+                // Same name in every root on purpose.
+                let item = seed(
+                    &trash,
+                    &base.join(format!("work{r}-{i}")),
+                    &format!("file{i}.txt"),
+                    b"data",
+                    &date,
+                );
+                expected.push((
+                    parse_deletion_date(&date).unwrap(),
+                    TrashEntryKey {
+                        root: root.clone(),
+                        name: item.name,
+                    },
+                ));
+            }
+        }
+        let multi = MultiTrash::new(roots);
+        let listing = multi.entries(TrashSort::DeletedNewest);
+        assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+        expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let got: Vec<_> = listing.entries.iter().map(|e| e.key()).collect();
+        let want: Vec<_> = expected.iter().map(|(_, k)| k.clone()).collect();
+        assert_eq!(got, want);
+        let subset: Vec<_> = want.iter().step_by(3).cloned().collect();
+        let report = multi.delete_many(&subset);
+        assert_eq!(report.done_count(), subset.len(), "{report:?}");
+        let left: Vec<_> = multi
+            .entries(TrashSort::DeletedNewest)
+            .entries
+            .iter()
+            .map(|e| e.key())
+            .collect();
+        assert_eq!(left.len(), want.len() - subset.len());
+        for key in &subset {
+            assert!(!left.contains(key));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

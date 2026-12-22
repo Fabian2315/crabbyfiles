@@ -451,13 +451,15 @@ pub use transfer_plan::{
 pub use trash::{Trash, TrashItem};
 pub use trash_service::{
     choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
+    discover_trash_roots, stats_of_rooted as trash_stats_of_rooted, MultiTrash,
     encode_recycle_info_v2, filetime_to_unix, format_directorysizes, mount_point_for_path,
     parse_deletion_date, parse_directorysizes, parse_proc_status_uid, parse_recycle_info,
     probe_volume_trash, scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of,
     trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
     OrphanPurge, PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo,
-    RestorePolicy, RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize,
-    TrashSort, TrashStats, VolumeTrashProbe, TRASH_SIZE_MAX_ENTRIES,
+    MultiTrashHealth, MultiTrashListing, RestorePolicy, RetentionPolicy, RootedTrashEntry,
+    TrashBatchReport, TrashEntry, TrashEntryKey, TrashHealth, TrashRootProblem, TrashRootRef,
+    TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS, TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,

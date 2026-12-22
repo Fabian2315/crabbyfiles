@@ -133,6 +133,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   explicit flush), suite agent-bus wiring of the new facade
   verbs still owed, shell scheduled-digest planner not
   unified, VM/unit proof only.
+### Files: per-volume Trash browser (2026-12-22)
+- **Trash browser now lists every volume's trash, not just
+  home** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented Files/Trash gap. Core
+  `trash_service::MultiTrash` discovers the home trash plus
+  per-volume `.Trash/<uid>` / `.Trash-<uid>` roots from the
+  Linux mount table under the existing probe rules (planted
+  symlink/file/other-user candidates never listed, duplicate
+  mounts collapse, 64-root cap), merges listing/search/stats
+  with each entry tagged by its owning root, and routes
+  restore, restore-here, delete, empty, retention prune
+  (age/size/count caps global across volumes, root bound
+  into the reviewed-plan fingerprint), health check and
+  orphan purge by root+name -- the same trash name on two
+  volumes is two items and never crosses. One unreadable
+  root is reported in the summary instead of hiding the
+  others. Explorer rows name their volume mount; the checked
+  set is root+name keyed (7 locales). Honest limits: app
+  delete paths still target home/fallback trash, Windows/
+  macOS keep the OS bin, no real removable-volume proof yet
+  (VM seeded/hostile tests only).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -185,12 +185,27 @@ nothing here claims real-Windows/Mac proof.
   control/`..` injection, symlinked info, orphan info);
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
-- Still open: Trash browser + app delete paths are
-  home-trash only (per-volume items not yet listed in UI);
-  Windows/macOS use the OS bin (read-only `$I`/`.Trash`
-  scans only); non-UTF-8 names lossy in `.trashinfo`;
-  `DeletionDate` written in UTC, not local time. No
-  real-hardware (removable volume) proof yet.
+- Still open: app delete paths (cleanup/duplicate execution,
+  op-queue trash) still target the home/fallback trash rather
+  than the file's per-volume root; Windows/macOS use the OS
+  bin (read-only `$I`/`.Trash` scans only); non-UTF-8 names
+  lossy in `.trashinfo`; `DeletionDate` written in UTC, not
+  local time. No real-hardware (removable volume) proof yet.
+- Closed (2026-12-22, chief lane 1, same day): Trash browser
+  per-volume aggregation. Core `trash_service::MultiTrash`
+  discovers home + per-volume `.Trash/<uid>`/`.Trash-<uid>`
+  roots from the Linux mount table under the existing probe
+  safety rules (unsafe candidates never listed, duplicates
+  collapse, root cap), merges listing/search/stats with each
+  entry tagged by its owning root, and routes restore /
+  restore-here / delete / empty / retention prune (global
+  caps, root bound into the plan fingerprint) / health /
+  orphan purge by root+name, so same-named items on two
+  volumes never cross; one unreadable root is reported
+  without hiding the others. Explorer Trash browser rows
+  name their volume mount, checked set is root+name keyed,
+  unavailable-root count shows in the summary (7 locales).
+  VM tests only.
 ## Closed 2026-12-22 (Store resolver vs brute-force model, #823)
 - 400 seeded generated catalogs check `resolve_install_full`
   against brute-force enumeration (satisfiable/unsatisfiable
