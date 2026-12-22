@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: IMAP NOTIFY push notifications (2026-12-22)
+- **RFC 5465 NOTIFY protocol surface** (AI-assisted,
+  Roshan-directed; chief lane 3), previously zero code —
+  push was IDLE on the selected folder plus polling
+  every other folder. New `crates/crabby-mail/src/
+  imap_notify.rs`: event-group subscription model
+  (selected/selected-delayed/personal/subscribed/
+  subtree/mailboxes; all eight RFC events plus vendor
+  events preserved by name; validated MessageNew/
+  FlagChange fetch attributes with UID required;
+  STATUS initial-status request; duplicate/conflict
+  refusals by name, explicit `normalized()` dedupe),
+  `notify_set`/`notify_none` capability-gated on
+  `NOTIFY` (unadvertised refused locally, nothing
+  sent), and bounded typed parsing of the untagged
+  notifications (NOTIFICATIONOVERFLOW, EXISTS/EXPUNGE,
+  VANISHED, FETCH UID/FLAGS/MODSEQ, LIST, STATUS,
+  METADATA; unknown lines preserved verbatim, hostile
+  lines refused by name). Honest limits: protocol
+  layer only — sync/GUI still IDLE+poll, no
+  NOTIFY-driven resync or GUI surface yet, no
+  real-server proof; mock-stream tests only.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

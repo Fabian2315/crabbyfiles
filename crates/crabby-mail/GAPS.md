@@ -231,3 +231,16 @@ proof (advertisement variants, server refusal codes for
 over-limit holds/deadlines, REQUIRETLS behaviour across a
 real relay chain), and the MT-PRIORITY message header is not
 added for the caller (envelope parameter only).
+
+IMAP NOTIFY notes (2026-12-22): RFC 5465 protocol support
+in `src/imap_notify.rs` (event-group subscription model
+with validation/normalisation, `NOTIFY SET [STATUS]` /
+`NOTIFY NONE`, typed bounded parsing of the untagged
+notifications incl. `NOTIFICATIONOVERFLOW`;
+capability-gated, mock-stream tests). Still owed/honest:
+sync/GUI still IDLE on the selected folder and poll the
+rest (no NOTIFY-driven resync wiring, no GUI surface),
+notifications arriving during other commands are not
+routed out of the command loop, and real
+Cyrus/Dovecot/Gmail proof (incl. overflow behaviour and
+`selected-delayed` timing) is still owed.

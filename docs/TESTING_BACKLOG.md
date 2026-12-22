@@ -640,6 +640,21 @@ app, the testing still owed before the app can be called done.
       shared-folder GUI/sharing dialog with
       Light/Dark/Glass screenshots, and the Mail
       real-Windows launch retest.
+- [ ] Mail IMAP NOTIFY owed proof (2026-12-22, chief
+      lane 3): offline mock-stream tests cover RFC 5465
+      NOTIFY SET wire forms (all filters/events, STATUS,
+      fetch-attribute lists), validation refusals and
+      normalisation, typed parsing of overflow/EXISTS/
+      EXPUNGE/VANISHED/FETCH/LIST/STATUS/METADATA
+      notifications, capability gate sending nothing,
+      and a hostile prefix/mutation sweep; still owed a
+      real Cyrus/Dovecot/Gmail account (initial STATUS
+      flood shape, cross-folder MessageNew/FlagChange
+      delivery during IDLE, NOTIFICATIONOVERFLOW under
+      load, selected-delayed timing, vendor-event BAD
+      handling), NOTIFY-driven sync/GUI wiring with
+      Light/Dark/Glass screenshots, and the Mail
+      real-Windows launch retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
