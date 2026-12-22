@@ -184,10 +184,12 @@ impl ViewerPrefs {
         let mut seen_preserved: std::collections::HashSet<String> = Default::default();
         let mut emitted = 0usize;
         // Cap emitted lines, not examined ones: 256 forged
-        // duplicates crowded out the valid line after them.
-        // Examination is bounded too (a forged vec is not a
-        // licence to scan forever).
-        for line in p.preserved.iter().take(8192) {
+        // duplicates crowded out the valid line after them,
+        // and an 8192-line examination cap silently dropped
+        // a valid line after junk while save reported Ok.
+        // The vec is already in memory; scanning it is
+        // linear and emission stays capped.
+        for line in p.preserved.iter() {
             if emitted >= 256 {
                 break;
             }

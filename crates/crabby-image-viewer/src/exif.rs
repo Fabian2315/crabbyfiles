@@ -635,6 +635,110 @@ impl<'a> Tiff<'a> {
         }
         None
     }
+
+    /// Ranges of every directory reachable from IFD0
+    /// (chain + Exif/GPS/Interop/SubIFD pointers): an
+    /// external value overlapping ANY directory reads
+    /// parser geometry as field data, not just its own
+    /// IFD (Make pointing into the GPS directory
+    /// reported "GPS" as the camera make).
+    fn directory_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let ifd0 = if self.big {
+            self.u64(8).and_then(|v| usize::try_from(v).ok())
+        } else {
+            self.u32(4).map(|v| v as usize)
+        };
+        let Some(ifd0) = ifd0 else {
+            return ranges;
+        };
+        let mut queue = vec![ifd0];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(ifd) = queue.pop() {
+            if ifd < if self.big { 16 } else { 8 }
+                || ifd >= self.data.len()
+                || !visited.insert(ifd)
+                || visited.len() > 64
+            {
+                continue;
+            }
+            let (count, entry_size, header_size, next_size) = if self.big {
+                match self.u64(ifd) {
+                    Some(n) if n <= 512 => (n as usize, 20usize, 8usize, 8usize),
+                    _ => continue,
+                }
+            } else {
+                match self.u16(ifd) {
+                    Some(n) if n <= 512 => (n as usize, 12usize, 2usize, 4usize),
+                    _ => continue,
+                }
+            };
+            let Some(end) = ifd
+                .checked_add(header_size + count * entry_size + next_size)
+                .filter(|&e| e <= self.data.len())
+            else {
+                continue;
+            };
+            ranges.push((ifd, end));
+            for i in 0..count {
+                let e = ifd + header_size + i * entry_size;
+                let Some(tag) = self.u16(e) else { continue };
+                if !matches!(tag, 330 | 0x8769 | 0x8825 | 0xA005) {
+                    continue;
+                }
+                let ty = self.u16(e + 2).unwrap_or(0);
+                let n = if self.big {
+                    self.u64(e + 4).unwrap_or(0)
+                } else {
+                    self.u32(e + 4).unwrap_or(0) as u64
+                };
+                let unit = match ty {
+                    3 => 2usize,
+                    4 | 13 => 4,
+                    16 | 18 => 8,
+                    _ => continue,
+                };
+                if n == 0 || n > 64 {
+                    continue;
+                }
+                let field = self.field_at(e);
+                let total = unit * n as usize;
+                let at = if total <= if self.big { 8 } else { 4 } {
+                    field
+                } else if self.big {
+                    match self.u64(field).and_then(|v| usize::try_from(v).ok()) {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    match self.u32(field) {
+                        Some(v) => v as usize,
+                        None => continue,
+                    }
+                };
+                for j in 0..n as usize {
+                    let v = match unit {
+                        2 => self.u16(at + j * 2).map(|v| v as usize),
+                        4 => self.u32(at + j * 4).map(|v| v as usize),
+                        _ => self.u64(at + j * 8).and_then(|v| usize::try_from(v).ok()),
+                    };
+                    if let Some(v) = v.filter(|&v| v != 0) {
+                        queue.push(v);
+                    }
+                }
+            }
+            let next_at = ifd + header_size + count * entry_size;
+            let next = if self.big {
+                self.u64(next_at).and_then(|v| usize::try_from(v).ok())
+            } else {
+                self.u32(next_at).map(|v| v as usize)
+            };
+            if let Some(next) = next.filter(|&v| v != 0) {
+                queue.push(next);
+            }
+        }
+        ranges
+    }
     fn entries(&self, ifd: usize) -> Vec<(u16, u16, u64, usize)> {
         // The whole IFD must be present: declared entries
         // plus the next-IFD pointer. A truncated IFD that
@@ -711,7 +815,10 @@ impl<'a> Tiff<'a> {
                     match off {
                         Some(off)
                             if off < header_len
-                                || (off < ifd_end && off.saturating_add(total) > ifd) =>
+                                || (off < ifd_end && off.saturating_add(total) > ifd)
+                                || self.directory_ranges().iter().any(|&(ds, de)| {
+                                    off < de && ds < off.saturating_add(total)
+                                }) =>
                         {
                             continue;
                         }

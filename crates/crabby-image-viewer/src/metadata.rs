@@ -1333,14 +1333,37 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
     // HashSet dedup: Vec::contains made a packet of repeated
     // near-identical keywords quadratic in the cap.
     let mut seen = std::collections::HashSet::new();
-    for inner in element_inners(xml, tag) {
+    let inners = element_inners(xml, tag);
+    if inners.len() > 128 {
+        return Vec::new(); // occurrence cap: partial list
+    }
+    for inner in inners {
         let Some(inner) = inner else {
             return Vec::new();
         };
         // Dedupe before the keyword cap: 64 copies of one
         // keyword crowded a distinct one out. Scan wider
-        // (bounded) and cap unique results.
-        for (_, text) in li_entries_limited(inner, 4096) {
+        // (bounded) and cap unique results. Past the
+        // scan cap a distinct keyword could hide: a
+        // partial list reported as complete is false, so
+        // return none (unless the unique cap already
+        // filled, where truncation changes nothing).
+        let entries = li_entries_limited(inner, 4097);
+        if entries.len() > 4096 && out.len() < MAX_KEYWORDS {
+            // Still scan the capped prefix: it may fill
+            // the unique cap, making the list complete.
+            let mut prefix_unique = seen.clone();
+            let mut count = out.len();
+            for (_, text) in &entries[..4096] {
+                if prefix_unique.insert(text.clone()) {
+                    count += 1;
+                }
+            }
+            if count < MAX_KEYWORDS {
+                return Vec::new();
+            }
+        }
+        for (_, text) in entries.into_iter().take(4096) {
             if out.len() >= MAX_KEYWORDS {
                 return out;
             }
@@ -1583,15 +1606,29 @@ fn iptc_from_tiff(data: &[u8]) -> IptcMetadata {
 }
 
 fn jpeg_iptc(data: &[u8]) -> Option<&[u8]> {
+    // Both Photoshop headers embed/strip recognise:
+    // the legacy Adobe_Photoshop2.5: carrier was
+    // invisible here, including as a conflicting
+    // second carrier beside a 3.0 block.
     const NS: &[u8] = b"Photoshop 3.0\0";
+    const LEGACY: &[u8] = b"Adobe_Photoshop2.5:";
     let mut found: Option<&[u8]> = None;
     let mut ambiguous = false;
+    let mut carriers = 0usize;
     let ok = walk_jpeg_segments_pub(data, &mut |marker, seg| {
-        if marker == 0xED && seg.starts_with(NS) {
-            if found.is_some() {
+        let irb = if marker == 0xED && seg.starts_with(NS) {
+            Some(&seg[NS.len()..])
+        } else if marker == 0xED && seg.starts_with(LEGACY) {
+            Some(&seg[LEGACY.len()..])
+        } else {
+            None
+        };
+        if let Some(irb) = irb {
+            carriers += 1;
+            if carriers > 1 {
                 ambiguous = true;
             }
-            found = photoshop_irb_iptc(&seg[NS.len()..]);
+            found = photoshop_irb_iptc(irb);
             if found.is_none() {
                 ambiguous = true;
             }
@@ -1733,6 +1770,15 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         };
         pos += len;
         if record != 2 {
+            continue;
+        }
+        if dataset == 0 {
+            // Record version, when present, is exactly
+            // [0, 2] once: version 99 / duplicates were
+            // ignored and fields reported as IPTC.
+            if !seen_singletons.insert(0) || value != [0, 2] {
+                return IptcMetadata::default();
+            }
             continue;
         }
         // Singleton datasets (everything but keywords):
@@ -2001,32 +2047,197 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
     Ok(())
 }
 
-/// Cross-segment JPEG coding state for strip/embed: SOS
-/// components must be SOF components. (Table-definedness
-/// is audit's stricter check; strip/embed certify the
-/// frame/scan agreement decoders require.)
+/// Cross-segment JPEG coding state for strip/embed,
+/// at parity with audit: SOS components are SOF
+/// components, every referenced DQT/DHT/DAC table is
+/// already defined (tables after a scan serve only a
+/// later scan), redefinition with different values
+/// refuses, DAC belongs to arithmetic processes and
+/// DHT to Huffman ones, spectral selection follows
+/// the SOF process, scan coverage is complete, and
+/// no defined table is left unreferenced (unaccounted
+/// payload a privacy strip carried verbatim).
 #[derive(Default)]
 struct JpegCodingState {
+    sof_marker: Option<u8>,
     sof_ids: Vec<u8>,
+    sof_quant: Vec<u8>,
+    dqt: std::collections::HashMap<u8, Vec<u8>>,
+    dht: std::collections::HashMap<u8, Vec<u8>>,
+    dac: std::collections::HashMap<u8, u8>,
+    scanned: std::collections::HashSet<u8>,
+    referenced_dqt: std::collections::HashSet<u8>,
+    referenced_dht: std::collections::HashSet<u8>,
+    referenced_dac: std::collections::HashSet<u8>,
 }
 
 impl JpegCodingState {
+    fn arithmetic(&self) -> bool {
+        matches!(
+            self.sof_marker,
+            Some(0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF)
+        )
+    }
+    fn progressive(&self) -> bool {
+        matches!(self.sof_marker, Some(0xC2 | 0xC6 | 0xCA | 0xCE))
+    }
+    fn lossless(&self) -> bool {
+        matches!(self.sof_marker, Some(0xC3 | 0xC7 | 0xCB | 0xCF))
+    }
+
     fn observe(&mut self, marker: u8, seg: &[u8], what: &str) -> Result<(), String> {
-        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            if seg.len() >= 6 {
-                self.sof_ids = (0..seg[5] as usize)
-                    .filter_map(|c| seg.get(6 + 3 * c).copied())
-                    .collect();
+        match marker {
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                self.sof_marker = Some(marker);
+                if seg.len() >= 6 {
+                    self.sof_ids = (0..seg[5] as usize)
+                        .filter_map(|c| seg.get(6 + 3 * c).copied())
+                        .collect();
+                    self.sof_quant = (0..seg[5] as usize)
+                        .filter_map(|c| seg.get(8 + 3 * c).copied())
+                        .collect();
+                }
             }
-        }
-        if marker == 0xDA && !seg.is_empty() {
-            for c in 0..seg[0] as usize {
-                if let Some(id) = seg.get(1 + 2 * c) {
-                    if !self.sof_ids.contains(id) {
-                        return Err(format!("{what}: JPEG SOS component {id} is not in SOF"));
+            0xDB => {
+                let mut at = 0usize;
+                while at < seg.len() {
+                    let (precision, id) = (seg[at] >> 4, seg[at] & 0x0F);
+                    let table = if precision == 0 { 64 } else { 128 };
+                    let Some(values) = seg.get(at + 1..at + 1 + table) else {
+                        break;
+                    };
+                    if let Some(prev) = self.dqt.get(&id) {
+                        if prev != values {
+                            return Err(format!(
+                                "{what}: JPEG DQT {id} redefined with different values"
+                            ));
+                        }
+                    } else {
+                        self.dqt.insert(id, values.to_vec());
+                    }
+                    at += 1 + table;
+                }
+            }
+            0xC4 => {
+                let mut at = 0usize;
+                while at + 17 <= seg.len() {
+                    let symbols: usize = seg[at + 1..at + 17].iter().map(|&c| c as usize).sum();
+                    let Some(table) = seg.get(at..at + 17 + symbols) else {
+                        break;
+                    };
+                    if let Some(prev) = self.dht.get(&seg[at]) {
+                        if prev != table {
+                            return Err(format!(
+                                "{what}: JPEG DHT {:02X} redefined with different values",
+                                seg[at]
+                            ));
+                        }
+                    } else {
+                        self.dht.insert(seg[at], table.to_vec());
+                    }
+                    at += 17 + symbols;
+                }
+            }
+            0xCC => {
+                for pair in seg.chunks_exact(2) {
+                    if let Some(prev) = self.dac.get(&pair[0]) {
+                        if *prev != pair[1] {
+                            return Err(format!(
+                                "{what}: JPEG DAC {:02X} redefined with different values",
+                                pair[0]
+                            ));
+                        }
+                    } else {
+                        self.dac.insert(pair[0], pair[1]);
                     }
                 }
             }
+            0xDA if !seg.is_empty() => {
+                let n = seg[0] as usize;
+                if n > 4 {
+                    return Err(format!(
+                        "{what}: JPEG scan has {n} components (max 4 interleaved)"
+                    ));
+                }
+                // Spectral selection by process.
+                if seg.len() >= 4 + 2 * n {
+                    let (ss, se, ah_al) = (seg[1 + 2 * n], seg[2 + 2 * n], seg[3 + 2 * n]);
+                    let ok = if self.lossless() {
+                        ss <= 7 && se == 0 && ah_al >> 4 == 0
+                    } else if self.progressive() {
+                        // DC scan (Ss=0) or single-component
+                        // AC scan (Ss>=1).
+                        ss == 0 || n == 1
+                    } else {
+                        ss == 0 && se == 63 && ah_al == 0
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "{what}: JPEG SOS spectral selection does not match its process"
+                        ));
+                    }
+                }
+                for selector in &self.sof_quant {
+                    if !self.dqt.contains_key(selector) {
+                        return Err(format!(
+                            "{what}: JPEG SOF quant table {selector} never defined"
+                        ));
+                    }
+                    self.referenced_dqt.insert(*selector);
+                }
+                if self.arithmetic() && !self.dht.is_empty() && self.dac.is_empty() {
+                    return Err(format!(
+                        "{what}: arithmetic JPEG scan has no DAC definitions"
+                    ));
+                }
+                if !self.arithmetic() && !self.dac.is_empty() {
+                    return Err(format!("{what}: DAC segment in a Huffman JPEG process"));
+                }
+                for c in 0..n {
+                    let (Some(&id), Some(&selectors)) = (seg.get(1 + 2 * c), seg.get(2 + 2 * c))
+                    else {
+                        continue;
+                    };
+                    if !self.sof_ids.contains(&id) {
+                        return Err(format!("{what}: JPEG SOS component {id} is not in SOF"));
+                    }
+                    self.scanned.insert(id);
+                    for (class, table) in [(0u8, selectors >> 4), (1u8, selectors & 0x0F)] {
+                        let key = (class << 4) | table;
+                        if self.arithmetic() {
+                            if !self.dac.contains_key(&key) {
+                                return Err(format!(
+                                    "{what}: JPEG arithmetic table {key:02X} never defined"
+                                ));
+                            }
+                            self.referenced_dac.insert(key);
+                        } else {
+                            if !self.dht.contains_key(&key) {
+                                return Err(format!(
+                                    "{what}: JPEG Huffman table {key:02X} never defined"
+                                ));
+                            }
+                            self.referenced_dht.insert(key);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&self, what: &str) -> Result<(), String> {
+        if self.sof_ids.iter().any(|id| !self.scanned.contains(id)) {
+            return Err(format!(
+                "{what}: JPEG scan coverage is incomplete (unscanned frame components)"
+            ));
+        }
+        if self.dqt.keys().any(|id| !self.referenced_dqt.contains(id))
+            || self.dht.keys().any(|id| !self.referenced_dht.contains(id))
+            || self.dac.keys().any(|id| !self.referenced_dac.contains(id))
+        {
+            return Err(format!("{what}: JPEG defines tables no scan references"));
         }
         Ok(())
     }
@@ -2608,6 +2819,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     if !seen_sof || !seen_sos || !seen_eoi {
         return Err("strip metadata: JPEG has no complete frame/scan".into());
     }
+    coding.finish("strip metadata")?;
     let bytes_after = out.len();
     Ok((
         out,
@@ -2663,9 +2875,36 @@ fn png_iccp_profile_exact(body: &[u8]) -> bool {
 /// (and the acsp signature): a tail past `declared` is
 /// not profile data.
 pub(crate) fn profile_exact(profile: &[u8]) -> bool {
-    profile.len() >= 132
-        && &profile[36..40] == b"acsp"
-        && u32::from_be_bytes(profile[0..4].try_into().unwrap()) as usize == profile.len()
+    if profile.len() < 132
+        || &profile[36..40] != b"acsp"
+        || u32::from_be_bytes(profile[0..4].try_into().unwrap()) as usize != profile.len()
+    {
+        return false;
+    }
+    // Every byte accounted: header + tag table + tag
+    // data ranges, zero alignment padding elsewhere.
+    // Nonzero gap bytes between table and tag data
+    // survived extraction and ICC-keeping strip.
+    let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+    if count > 256 || 132 + count * 12 > profile.len() {
+        return false;
+    }
+    let mut ranges: Vec<(usize, usize)> = vec![(0, 132 + count * 12)];
+    for i in 0..count {
+        let e = &profile[132 + i * 12..144 + i * 12];
+        let off = u32::from_be_bytes(e[4..8].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
+        match off.checked_add(size) {
+            Some(end) if off >= 132 + count * 12 && end <= profile.len() => {
+                ranges.push((off, end));
+            }
+            _ => return false,
+        }
+    }
+    profile
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| b == 0 || ranges.iter().any(|&(start, end)| i >= start && i < end))
 }
 
 fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
@@ -3610,6 +3849,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     if !seen_sof || !seen_sos || !seen_eoi {
         return Err("embed XMP: JPEG has no complete frame/scan".into());
     }
+    coding.finish("embed XMP")?;
     let bytes_after = out.len();
     Ok((
         out,
@@ -4383,6 +4623,23 @@ mod tests {
         jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
         jpeg.extend(seg(0xE1, b"Exif\0\0gps-data-here"));
         jpeg.extend(seg(0xFE, b"a comment"));
+        jpeg.extend(seg(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        }));
+        jpeg.extend(seg(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        jpeg.extend(seg(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         jpeg.extend(seg(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0])); // SOF0
         jpeg.extend(seg(0xDA, &[1, 1, 0, 0, 63, 0]));
         jpeg.extend_from_slice(&[0x11, 0x22, 0xFF, 0xD9]);
@@ -4454,6 +4711,12 @@ mod tests {
         jpeg.extend([0; 9]);
         jpeg.extend([0xFF, 0xE1, 0, 8]);
         jpeg.extend(b"Exif\0\0");
+        jpeg.extend([0xFF, 0xDB, 0, 67, 0]);
+        jpeg.extend([16u8; 64]);
+        jpeg.extend([0xFF, 0xC4, 0, 20, 0, 1]);
+        jpeg.extend([0u8; 16]);
+        jpeg.extend([0xFF, 0xC4, 0, 20, 0x10, 1]);
+        jpeg.extend([0u8; 16]);
         jpeg.extend([0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]); // SOF0
         jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0, 0x11, 0xFF, 0xD9]);
         let (out, report) = embed_xmp(&jpeg, &meta).unwrap();

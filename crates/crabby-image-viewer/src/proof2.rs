@@ -267,9 +267,47 @@ mod tests {
         v.extend([0x11, 0x22, 0xFF, 0x00, 0x33]); // entropy incl. stuffed FF
         v
     }
+    fn jpeg_tables() -> Vec<u8> {
+        let mut v = jpeg_segment(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        });
+        v.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        v.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        v
+    }
     fn minimal_jpeg(extra_before: &[u8]) -> Vec<u8> {
         let mut v = vec![0xFF, 0xD8];
         v.extend(extra_before);
+        // Proof15: strip/embed require defined tables.
+        v.extend(jpeg_segment(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        }));
+        v.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        v.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         v.extend(sof0(2, 2));
         v.extend(sos());
         v.extend([0xFF, 0xD9]);
@@ -383,6 +421,7 @@ mod tests {
         // audit and strip must agree it exists — and strip
         // removes it.
         let mut prog = vec![0xFF, 0xD8];
+        prog.extend(jpeg_tables());
         prog.extend(sof0(2, 2));
         prog.extend(sos());
         prog.extend(xmp_app1("Interleaved"));
@@ -405,6 +444,7 @@ mod tests {
         };
         // Old packet between scans.
         let mut prog = vec![0xFF, 0xD8];
+        prog.extend(jpeg_tables());
         prog.extend(sof0(2, 2));
         prog.extend(sos());
         prog.extend(xmp_app1("Old"));
@@ -452,6 +492,7 @@ mod tests {
         let mut adobe = b"Adobe".to_vec();
         adobe.extend([0, 100, 0, 0, 0, 0, 2]);
         jpeg.extend(jpeg_segment(0xEE, &adobe));
+        jpeg.extend(jpeg_tables());
         jpeg.extend(sof0(2, 2));
         jpeg.extend(sos());
         jpeg.extend([0xFF, 0xD9]);
@@ -614,8 +655,22 @@ mod tests {
         padded[65] = 3;
         padded[68] = 1;
         padded[66] = 200; // bpl 200 for w=1
+                          // Proof15: padding bytes must be zero (nonzero
+                          // padding is a secret carrier); bpl itself stays
+                          // heavily padded.
         for _ in 0..3 {
-            padded.extend([0xC0 | 63, 7, 0xC0 | 63, 7, 0xC0 | 63, 7, 0xC0 | 11, 7]);
+            padded.extend([
+                0xC1,
+                7,
+                0xC0 | 63,
+                0,
+                0xC0 | 63,
+                0,
+                0xC0 | 63,
+                0,
+                0xC0 | 10,
+                0,
+            ]);
         }
         assert!(crate::decode_pcx(&padded).is_ok());
 

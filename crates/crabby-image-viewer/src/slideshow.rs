@@ -63,6 +63,14 @@ impl ShuffleBag {
     pub fn next(&mut self, len: usize, current: usize) -> usize {
         let len = len.min(crate::gallery::MAX_GALLERY);
         if len < 2 {
+            // A shrink below 2 ends the cycle: remaining()
+            // kept reporting the stale bag and a regrown
+            // gallery resumed it as if nothing happened.
+            if self.bag_len != len {
+                self.order.clear();
+                self.pos = 0;
+                self.bag_len = len;
+            }
             return current.min(len.saturating_sub(1));
         }
         // A current past the gallery end (stale selection)
@@ -141,7 +149,9 @@ impl SlideshowSettings {
         );
         let mut seen_preserved: std::collections::HashSet<String> = Default::default();
         let mut emitted = 0usize;
-        for line in self.preserved.iter().take(8192) {
+        // No examination cap (see prefs): junk lines must
+        // not silently drop a later valid preserved line.
+        for line in self.preserved.iter() {
             if emitted >= 256 {
                 break;
             }
