@@ -202,8 +202,10 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
     for m in 1..=MAX_ITER {
         let m = m as f64;
         let m2 = 2.0 * m;
-        // Even step.
-        let mut aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        // Even step. Ratio form: (qam+m2)(a+m2) overflowed
+        // to inf at a = 1e308 (and the odd step read
+        // inf/inf = NaN), refusing beta_cdf(x, 1e308, 1).
+        let mut aa = (m / (qam + m2)) * ((b - m) / (a + m2)) * x;
         d = 1.0 + aa * d;
         if d.abs() < TINY {
             d = TINY;
@@ -215,7 +217,7 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
         d = 1.0 / d;
         h *= d * c;
         // Odd step.
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        aa = -x * ((a + m) / (a + m2)) * ((qab + m) / (qap + m2));
         d = 1.0 + aa * d;
         if d.abs() < TINY {
             d = TINY;
@@ -1043,7 +1045,10 @@ pub fn pareto_quantile(p: f64, xm: f64, alpha: f64) -> Option<f64> {
     if !(positive(xm) && positive(alpha) && (0.0..1.0).contains(&p)) {
         return None;
     }
-    fin(xm / (1.0 - p).powf(1.0 / alpha))
+    // Log form: (1-p)^(1/alpha) underflowed to 0 for tiny
+    // alpha although xm rescues a representable quantile;
+    // ln_1p keeps tiny p accurate too.
+    fin((xm.ln() - (-p).ln_1p() / alpha).exp())
 }
 
 /// Rayleigh pdf/cdf/quantile (scale sigma > 0), x >= 0.
@@ -1166,7 +1171,9 @@ pub fn gumbel_pdf(x: f64, mu: f64, beta: f64) -> Option<f64> {
     if z < -700.0 {
         return Some(0.0);
     }
-    fin((-(z + (-z).exp())).exp() / beta)
+    // Log form: exp(-z) underflowed at z = 800 before the
+    // 1/beta factor could rescue the density at tiny beta.
+    fin((-(z + (-z).exp()) - beta.ln()).exp())
 }
 
 pub fn gumbel_cdf(x: f64, mu: f64, beta: f64) -> Option<f64> {

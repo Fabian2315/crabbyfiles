@@ -2369,10 +2369,13 @@ impl Copula {
             Copula::Gaussian { rho } => {
                 let x = normal_quantile_approx(u)?;
                 let y = normal_quantile_approx(v)?;
-                let r2 = rho * rho;
-                let exponent = -(x * x - 2.0 * rho * x * y + y * y) / (2.0 * (1.0 - r2))
-                    + 0.5 * (x * x + y * y);
-                exponent.exp() / (1.0 - r2).sqrt()
+                // (1-rho)(1+rho) and (x-y)^2 + 2(1-rho)xy:
+                // 1 - rho^2 and x^2 - 2 rho xy + y^2 both
+                // cancelled at rho = 1 - 1e-13, x = y.
+                let one_minus_r2 = (1.0 - rho) * (1.0 + rho);
+                let quad = (x - y) * (x - y) + 2.0 * (1.0 - rho) * x * y;
+                let exponent = -quad / (2.0 * one_minus_r2) + 0.5 * (x * x + y * y);
+                exponent.exp() / one_minus_r2.sqrt()
             }
             Copula::Clayton { theta } => {
                 // Log-space like cdf: raw powers overflowed
@@ -2386,19 +2389,26 @@ impl Copula {
                     .exp()
             }
             Copula::Gumbel { theta } => {
+                // Log form with max-scaled a (as in cdf):
+                // x^theta underflowed at large theta with
+                // x, y < 1, reading a = 0 and pdf NaN.
                 let x = -u.ln();
                 let y = -v.ln();
-                let a = (x.powf(theta) + y.powf(theta)).powf(1.0 / theta);
-                let big_c = (-a).exp();
-                big_c / (u * v)
-                    * (x * y).powf(theta - 1.0)
-                    * a.powf(1.0 - 2.0 * theta)
-                    * (a + theta - 1.0)
+                let m = x.max(y);
+                let a = m * ((x / m).powf(theta) + (y / m).powf(theta)).powf(1.0 / theta);
+                (-a - u.ln() - v.ln()
+                    + (theta - 1.0) * (x.ln() + y.ln())
+                    + (1.0 - 2.0 * theta) * a.ln()
+                    + (a + theta - 1.0).ln())
+                .exp()
             }
             Copula::Frank { theta } => {
-                let num = theta * (1.0 - (-theta).exp()) * (-theta * (u + v)).exp();
-                let inner = (1.0 - (-theta).exp())
-                    - (1.0 - (-theta * u).exp()) * (1.0 - (-theta * v).exp());
+                // expm1: 1 - exp(-theta) rounded to 0 at
+                // tiny theta, reading the density 0/0
+                // instead of the independence limit 1.
+                let a = -(-theta).exp_m1();
+                let num = theta * a * (-theta * (u + v)).exp();
+                let inner = a - (-(-theta * u).exp_m1()) * (-(-theta * v).exp_m1());
                 num / (inner * inner)
             }
         };
@@ -2437,23 +2447,25 @@ impl Copula {
             Copula::Gaussian { rho } => {
                 let x = normal_quantile_approx(u)?;
                 let y = normal_quantile_approx(v)?;
-                normal_cdf_approx((y - rho * x) / (1.0 - rho * rho).sqrt())?
+                normal_cdf_approx((y - rho * x) / ((1.0 - rho) * (1.0 + rho)).sqrt())?
             }
             Copula::Clayton { theta } => {
                 let ln_s = clayton_ln_s(theta, u, v);
                 ((-theta - 1.0) * u.ln() + (-1.0 / theta - 1.0) * ln_s).exp()
             }
             Copula::Gumbel { theta } => {
+                // Log form with max-scaled a, as in pdf.
                 let x = -u.ln();
                 let y = -v.ln();
-                let a = (x.powf(theta) + y.powf(theta)).powf(1.0 / theta);
-                (-a).exp() * a.powf(1.0 - theta) * x.powf(theta - 1.0) / u
+                let m = x.max(y);
+                let a = m * ((x / m).powf(theta) + (y / m).powf(theta)).powf(1.0 / theta);
+                (-a + (1.0 - theta) * a.ln() + (theta - 1.0) * x.ln() - u.ln()).exp()
             }
             Copula::Frank { theta } => {
+                // expm1: den cancelled to 0 at tiny theta.
                 let eu = (-theta * u).exp();
-                let ev = (-theta * v).exp();
-                let den = ((-theta).exp() - 1.0) + (eu - 1.0) * (ev - 1.0);
-                eu * (ev - 1.0) / den
+                let den = (-theta).exp_m1() + (-theta * u).exp_m1() * (-theta * v).exp_m1();
+                eu * (-theta * v).exp_m1() / den
             }
         };
         if !c.is_finite() || c < -1e-9 || c > 1.0 + 1e-9 {
@@ -2476,11 +2488,18 @@ impl Copula {
             Copula::Countermonotonic => -1.0,
             Copula::Gaussian { rho } => 2.0 / std::f64::consts::PI * rho.asin(),
             Copula::Clayton { theta } => theta / (theta + 2.0),
-            Copula::Gumbel { theta } => 1.0 - 1.0 / theta,
+            Copula::Gumbel { theta } => (theta - 1.0) / theta,
             Copula::Frank { theta } => {
                 let sign = theta.signum();
                 let t = theta.abs();
-                sign * (1.0 - 4.0 / t + 4.0 * debye1(t)? / t)
+                if t < 0.05 {
+                    // Series t/9 - t^3/900 + t^5/52920: the
+                    // Debye form cancels ~4/t against itself
+                    // (terms 4e8 at t = 1e-8, tau ~ 1e-9).
+                    sign * t * (1.0 / 9.0 + t * t * (-1.0 / 900.0 + t * t / 52920.0))
+                } else {
+                    sign * (1.0 - 4.0 / t + 4.0 * debye1(t)? / t)
+                }
             }
         };
         fin(tau)
@@ -2516,7 +2535,12 @@ impl Copula {
         let pair = match *self {
             Copula::Independence | Copula::Gaussian { .. } | Copula::Frank { .. } => (0.0, 0.0),
             Copula::Clayton { theta } => (2.0f64.powf(-1.0 / theta), 0.0),
-            Copula::Gumbel { theta } => (0.0, 2.0 - 2.0f64.powf(1.0 / theta)),
+            Copula::Gumbel { theta } => (
+                0.0,
+                // 2 - 2^(1/theta) = -2 expm1(-(theta-1)/theta ln 2):
+                // no cancellation at theta near 1.
+                -2.0 * (-(theta - 1.0) / theta * std::f64::consts::LN_2).exp_m1(),
+            ),
             Copula::Comonotonic => (1.0, 1.0),
             Copula::Countermonotonic => (0.0, 0.0),
         };

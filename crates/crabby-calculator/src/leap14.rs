@@ -1013,6 +1013,23 @@ impl Default for Tape {
     }
 }
 
+/// Neumaier-compensated adjoint accumulation: plain
+/// `adj += term` erased the true gradient of
+/// `1e308 a - 1e308 a + a` (1 - 1e308 + 1e308 read 0).
+fn accumulate_adjoint(adj: &mut [f64], comp: &mut [f64], index: usize, term: f64) -> Option<()> {
+    let total = adj[index] + term;
+    if !total.is_finite() {
+        return None;
+    }
+    if adj[index].abs() >= term.abs() {
+        comp[index] += (adj[index] - total) + term;
+    } else {
+        comp[index] += (term - total) + adj[index];
+    }
+    adj[index] = total;
+    fin(adj[index] + comp[index]).map(|_| ())
+}
+
 impl Tape {
     pub fn new() -> Tape {
         Tape {
@@ -1270,21 +1287,19 @@ impl Tape {
     fn adjoints(&self, output: Var) -> Option<Vec<f64>> {
         self.value_of(output)?;
         let mut adj = vec![0.0f64; self.nodes.len()];
+        let mut comp = vec![0.0f64; self.nodes.len()];
         adj[output.index] = 1.0;
         for i in (0..=output.index).rev() {
             let node = self.nodes[i];
-            let a = adj[i];
+            let a = adj[i] + comp[i];
             if a == 0.0 {
                 continue;
             }
             for &(parent, partial) in &node.parents[..node.n_parents] {
-                adj[parent] += a * partial;
-                if !adj[parent].is_finite() {
-                    return None;
-                }
+                accumulate_adjoint(&mut adj, &mut comp, parent, a * partial)?;
             }
         }
-        Some(adj)
+        Some(adj.iter().zip(&comp).map(|(a, c)| a + c).collect())
     }
 
     /// Gradient of `output` w.r.t. each of `inputs`, in
@@ -1325,28 +1340,28 @@ impl Tape {
             self.value_of(v)?;
         }
         let mut adj = vec![0.0f64; self.nodes.len()];
+        let mut comp = vec![0.0f64; self.nodes.len()];
         for (&o, &s) in outputs.iter().zip(seeds) {
-            adj[o.index] += s;
             // Repeated outputs accumulate seeds here; a leaf
             // has no parents for the sweep below to check.
-            if !adj[o.index].is_finite() {
-                return None;
-            }
+            accumulate_adjoint(&mut adj, &mut comp, o.index, s)?;
         }
         for i in (0..self.nodes.len()).rev() {
             let node = self.nodes[i];
-            let a = adj[i];
+            let a = adj[i] + comp[i];
             if a == 0.0 {
                 continue;
             }
             for &(parent, partial) in &node.parents[..node.n_parents] {
-                adj[parent] += a * partial;
-                if !adj[parent].is_finite() {
-                    return None;
-                }
+                accumulate_adjoint(&mut adj, &mut comp, parent, a * partial)?;
             }
         }
-        Some(inputs.iter().map(|v| adj[v.index]).collect())
+        Some(
+            inputs
+                .iter()
+                .map(|v| adj[v.index] + comp[v.index])
+                .collect(),
+        )
     }
 }
 
@@ -2599,14 +2614,19 @@ impl YieldCurve {
         if years == 0 || years > MAX_CURVE_POINTS {
             return None;
         }
-        let mut annuity = 0.0f64;
+        // Annuity in units of the largest discount factor:
+        // 1e308 + 1e308 overflowed and the par rate read
+        // -0 instead of ~-1/2.
+        let mut discounts = Vec::with_capacity(years);
         for i in 1..=years {
-            annuity += self.discount(i as f64)?;
+            discounts.push(self.discount(i as f64)?);
         }
-        if annuity <= 0.0 {
+        let scale = discounts.iter().fold(0.0f64, |m, d| m.max(*d));
+        if scale <= 0.0 {
             return None;
         }
-        fin((1.0 - self.discount(years as f64)?) / annuity)
+        let annuity: f64 = discounts.iter().map(|d| d / scale).sum();
+        fin((1.0 / scale - discounts[years - 1] / scale) / annuity)
     }
 
     /// Present value of `(time_years, amount)` cash flows.

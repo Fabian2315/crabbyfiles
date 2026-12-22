@@ -1800,16 +1800,49 @@ impl Hmm {
         Some(beta)
     }
 
+    /// Row-normalised backward pass for internal use:
+    /// gamma/xi renormalise per time step, so any per-row
+    /// scale works. The public scaled `backward` refuses
+    /// subnormal forward scales (1/scale = inf) although
+    /// gamma is perfectly representable — posterior and
+    /// expected transitions must not inherit that refusal.
+    fn backward_normalised(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
+        self.check_observations(observations)?;
+        let n = self.n_states();
+        let t_len = observations.len();
+        let mut beta = vec![vec![1.0; n]; t_len];
+        for t in (0..t_len - 1).rev() {
+            let obs = observations[t + 1];
+            let mut row_max = 0.0f64;
+            for i in 0..n {
+                let sum: f64 = (0..n)
+                    .map(|j| self.transition[i][j] * self.emission[j][obs] * beta[t + 1][j])
+                    .sum();
+                if !sum.is_finite() {
+                    return None;
+                }
+                beta[t][i] = sum;
+                row_max = row_max.max(sum.abs());
+            }
+            if row_max > 0.0 {
+                for v in beta[t].iter_mut() {
+                    *v /= row_max;
+                }
+            }
+        }
+        Some(beta)
+    }
+
     /// Posterior state probabilities gamma[t][i] =
     /// P(state_t = i | all observations).
     pub fn posterior(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
         let fwd = self.forward(observations)?;
-        let beta = self.backward(observations, &fwd.scales)?;
+        let beta = self.backward_normalised(observations)?;
         let mut gamma = vec![vec![0.0; self.n_states()]; observations.len()];
         for t in 0..observations.len() {
             let mut sum = 0.0;
             for i in 0..self.n_states() {
-                gamma[t][i] = fwd.alpha[t][i] * beta[t][i] * fwd.scales[t];
+                gamma[t][i] = fwd.alpha[t][i] * beta[t][i];
                 sum += gamma[t][i];
             }
             if !sum.is_finite() || sum <= 0.0 {
@@ -1828,7 +1861,7 @@ impl Hmm {
     /// visits to i before the last time step).
     pub fn expected_transitions(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
         let fwd = self.forward(observations)?;
-        let beta = self.backward(observations, &fwd.scales)?;
+        let beta = self.backward_normalised(observations)?;
         let n = self.n_states();
         let mut xi_sum = vec![vec![0.0; n]; n];
         for t in 0..observations.len().saturating_sub(1) {

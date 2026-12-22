@@ -2706,8 +2706,11 @@ pub fn second_order_metrics(omega_n: f64, zeta: f64) -> Option<SecondOrderMetric
         return None;
     }
     if zeta < 1.0 {
-        let wd = omega_n * (1.0 - zeta * zeta).sqrt();
-        let overshoot = 100.0 * (-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+        // (1-zeta)(1+zeta): 1 - zeta^2 cancelled at
+        // zeta = 1 - 1e-13, corrupting wd and peak time.
+        let root = ((1.0 - zeta) * (1.0 + zeta)).sqrt();
+        let wd = omega_n * root;
+        let overshoot = 100.0 * (-std::f64::consts::PI * zeta / root).exp();
         // Rise time (0-100%): (π - acos ζ)/ωd.
         let rise = (std::f64::consts::PI - zeta.acos()) / wd;
         Some(SecondOrderMetrics {
@@ -2766,8 +2769,9 @@ pub fn second_order_step(t: f64, omega_n: f64, zeta: f64) -> Option<f64> {
         return fin(1.0 - (-wn * t).exp() * (1.0 + wn * t));
     }
     if zeta < 1.0 {
-        let wd = wn * (1.0 - zeta * zeta).sqrt();
-        let env = (-zeta * wn * t).exp() / (1.0 - zeta * zeta).sqrt();
+        let root = ((1.0 - zeta) * (1.0 + zeta)).sqrt();
+        let wd = wn * root;
+        let env = (-zeta * wn * t).exp() / root;
         // y = 1 - env * sin(wd t + acos ζ)
         return fin(1.0 - env * (wd * t + zeta.acos()).sin());
     }
@@ -2794,7 +2798,8 @@ pub fn damping_from_pole(re: f64, im: f64) -> Option<(f64, f64)> {
     if !re.is_finite() || !im.is_finite() || re >= 0.0 {
         return None;
     }
-    let wn = fin((re * re + im * im).sqrt())?;
+    // hypot: re^2 + im^2 overflowed for im = 1e200.
+    let wn = fin(re.hypot(im))?;
     if wn == 0.0 {
         return None;
     }

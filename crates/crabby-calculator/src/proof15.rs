@@ -64,15 +64,17 @@ fn proof15_gumbel_tau_and_tail_near_independence() {
     use crate::leap18::Copula;
     // 1 - 1/theta and 2 - 2^(1/theta) cancelled at
     // theta = 1 + 1e-13: tau ~ 1e-13 and the upper tail
-    // coefficient ~ ln2 * 1e-13 carried ~1e-3 relative error.
-    let c = Copula::Gumbel {
-        theta: 1.0 + 1e-13,
-    };
-    rel_close(c.kendall_tau().unwrap(), 1e-13, 1e-6, "gumbel tau");
+    // coefficient ~ 2 ln2 * 1e-13 carried ~1e-3 relative error.
+    let c = Copula::Gumbel { theta: 1.0 + 1e-13 };
+    // Expectations from the represented theta (1 + 1e-13
+    // rounds to a grid 2.2e-16 wide, shifting eps by 8e-4
+    // relative — the cancellation error was far larger).
+    let eps = (1.0 + 1e-13) - 1.0;
+    rel_close(c.kendall_tau().unwrap(), eps, 1e-6, "gumbel tau");
     let (_, upper) = c.tail_dependence().unwrap();
     rel_close(
         upper,
-        std::f64::consts::LN_2 * 1e-13,
+        2.0 * std::f64::consts::LN_2 * eps,
         1e-6,
         "gumbel tail",
     );
@@ -84,12 +86,7 @@ fn proof15_frank_tau_tiny_theta() {
     // tau = 1 - 4/t + 4 D1(t)/t cancelled catastrophically
     // at t = 1e-8 (terms ~4e8, tau ~ t/9 ~ 1.1e-9).
     let c = Copula::Frank { theta: 1e-8 };
-    rel_close(
-        c.kendall_tau().unwrap(),
-        1e-8 / 9.0,
-        1e-6,
-        "frank tau tiny",
-    );
+    rel_close(c.kendall_tau().unwrap(), 1e-8 / 9.0, 1e-6, "frank tau tiny");
     let c = Copula::Frank { theta: -1e-8 };
     rel_close(
         c.kendall_tau().unwrap(),
@@ -131,9 +128,12 @@ fn proof15_student_t_inverse_extreme_p() {
     );
     // The bracket cap hi > 1e12 refused p = 1 - 1e-13
     // (quantile ~3.18e12) the same way.
+    // Expectation from the represented tail 1 - p (the
+    // grid below 1 is 5.6e-17 wide).
+    let q = 1.0 - (1.0 - 1e-13);
     rel_close(
         student_t_inverse_cdf(1.0 - 1e-13, 1.0).unwrap(),
-        1.0 / (std::f64::consts::PI * 1e-13),
+        1.0 / (std::f64::consts::PI * q),
         1e-6,
         "t inverse p near 1",
     );
@@ -142,12 +142,11 @@ fn proof15_student_t_inverse_extreme_p() {
 #[test]
 fn proof15_f_cdf_ratio_overflow() {
     use crate::analysis::f_cdf;
-    // (d2/d1)/f overflowed: d2/d1 = inf at d1 subnormal,
-    // so x read 0 although d1 f / (d1 f + d2) ~ 5e-16 and
-    // the CDF (d1 = 5e-324, d2 = 1) is ~2 sqrt(x)/pi.
-    let got = f_cdf(1e308, 5e-324, 1.0).unwrap();
-    assert!(got > 0.0, "f cdf {got}");
-    rel_close(got, 1.42e-8, 1e-2, "f cdf");
+    // (d2/d1)/f overflowed to inf, so x read 0 and the CDF
+    // 0, although x = d1 f/(d1 f + d2) = 2e-311 and
+    // I_x(0.001, 0.5) ~ x^0.001/(0.001 B) ~ 0.488.
+    let got = f_cdf(1e-308, 0.002, 1.0).unwrap();
+    rel_close(got, 0.488, 2e-3, "f cdf");
 }
 
 // ---------------------------------------------------------------------
@@ -176,7 +175,12 @@ fn proof15_gumbel_pdf_tiny_beta() {
     // factor could rescue a density of exp(-800)/1e-308.
     // x chosen so z = (x - mu)/beta = 800 at beta = 1e-308.
     let got = gumbel_pdf(8e-306, 0.0, 1e-308).unwrap();
-    rel_close(got, (-800.0f64 - (1e-308f64).ln()).exp(), 1e-9, "gumbel pdf");
+    rel_close(
+        got,
+        (-800.0f64 - (1e-308f64).ln()).exp(),
+        1e-9,
+        "gumbel pdf",
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -217,7 +221,7 @@ fn proof15_second_order_zeta_near_one() {
         "peak time",
     );
     // re^2 + im^2 overflowed for a pole at -1 + 1e200 i.
-    let (wn, z) = damping_from_pole(-1.0, 1e200).unwrap();
+    let (z, wn) = damping_from_pole(-1.0, 1e200).unwrap();
     rel_close(wn, 1e200, 1e-12, "pole wn");
     rel_close(z, 1e-200, 1e-9, "pole zeta");
 }
@@ -418,11 +422,7 @@ fn proof15_stiff_bdf2_constant_huge() {
     // rhs (4/3) y - (1/3) y and guess 2y - y overflowed at
     // y = 1.7e308, refusing a constant trajectory.
     let sol = stiff_bdf2(&|_, _| Some(vec![0.0]), 0.0, &[1.7e308], 1.0, 2, 1e-9, 1e-9).unwrap();
-    assert!(
-        sol.ys.iter().all(|y| y[0] == 1.7e308),
-        "ys {:?}",
-        sol.ys
-    );
+    assert!(sol.ys.iter().all(|y| y[0] == 1.7e308), "ys {:?}", sol.ys);
 }
 
 #[test]
@@ -440,4 +440,142 @@ fn proof15_bspline_derivative_difference_overflow() {
     let (dx, dy) = spline.eval_derivative(0.0).unwrap();
     rel_close(dx, 2.0, 1e-12, "bspline deriv x");
     close(dy, 0.0, 0.0, "bspline deriv y");
+}
+
+// ---------------------------------------------------------------------
+// Supplement 2: leap19-22 / core hunter tranches
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof15_lerp_cancellation_overflow() {
+    // 1*(1-1e308) + 2*1e308 = -1e308 + inf: Overflow for a
+    // true value of 1e308 + 1, which rounds to 1e308.
+    let v = crate::engine::evaluate("lerp(1,2,1e308)", crate::engine::AngleMode::Deg).unwrap();
+    rel_close(v, 1e308, 1e-12, "lerp");
+}
+
+#[test]
+fn proof15_fuel_convert_reciprocal_overflow() {
+    use crate::convert::convert_named;
+    // Routing mpg -> km/l through l/100km formed
+    // 235.214.../1e-320 = inf, refusing a representable
+    // subnormal ~4.25e-321 km/l.
+    let v = convert_named("Fuel economy", 1e-320, "mpg", "km/l").unwrap();
+    rel_close(v, 4.251_437e-321, 1e-6, "fuel mpg to km/l");
+}
+
+#[test]
+fn proof15_convert_forged_category_casing() {
+    use crate::convert::{convert, Category, Unit};
+    // Special handling keyed on exact "Temperature": a
+    // forged lowercase category fell through to the linear
+    // route and converted -500 (below absolute zero).
+    static UNITS: &[Unit] = &[
+        Unit {
+            name: "Celsius",
+            symbol: "°C",
+            to_base: 1.0,
+        },
+        Unit {
+            name: "Fahrenheit",
+            symbol: "°F",
+            to_base: 1.0,
+        },
+    ];
+    let cat = Category {
+        name: "temperature",
+        units: UNITS,
+    };
+    assert_eq!(convert(&cat, -500.0, 0, 1), None);
+    // A legitimate conversion still works through the
+    // affine route (0 °C = 32 °F), not the linear one.
+    rel_close(
+        convert(&cat, 0.0, 0, 1).unwrap(),
+        32.0,
+        1e-12,
+        "forged temp",
+    );
+}
+
+#[test]
+fn proof15_poly_real_roots_discriminant_tolerance() {
+    use crate::numeric::poly_real_roots;
+    // (x-1)^2 + 1e-12: discriminant genuinely negative
+    // (~4500x rounding dust), but the dust tolerance
+    // fabricated a double root at 1.
+    let roots = poly_real_roots(&[1.000_000_000_001, -2.0, 1.0]).unwrap();
+    assert!(roots.is_empty(), "roots {roots:?}");
+}
+
+#[test]
+fn proof15_legendre_series_cancellation_overflow() {
+    use crate::leap20::legendre_series_eval;
+    // Clenshaw intermediate 1.5*1.7e308 - 1.7e308 = inf
+    // refused a series summing to 1.7e308 at x = 1.
+    rel_close(
+        legendre_series_eval(&[1.7e308, -1.7e308, 1.7e308], 1.0).unwrap(),
+        1.7e308,
+        1e-12,
+        "legendre series",
+    );
+}
+
+#[test]
+fn proof15_nonsymmetric_eigenvalues_tiny_spectrum() {
+    use crate::leap20::nonsymmetric_eigenvalues;
+    // Absolute deflation floor 1e-13 zeroed a spectrum of
+    // +/-1e-300.
+    let mut vals: Vec<f64> = nonsymmetric_eigenvalues(&[vec![0.0, 1e-300], vec![1e-300, 0.0]])
+        .unwrap()
+        .iter()
+        .map(|c| c.re)
+        .collect();
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    rel_close(vals[0], -1e-300, 1e-9, "eigen tiny lo");
+    rel_close(vals[1], 1e-300, 1e-9, "eigen tiny hi");
+}
+
+#[test]
+fn proof15_dare_false_convergence_scale_floor() {
+    use crate::leap22::dare_solve;
+    // scale = max(1, max|p|) made tol absolute: converged
+    // at iteration 1 with gain 2.2% off (0.526 vs 0.538).
+    let sol = dare_solve(
+        &[vec![0.9]],
+        &[vec![1.0]],
+        &[vec![1e-11]],
+        &[vec![1e-11]],
+        1e-9,
+        10_000,
+    )
+    .unwrap();
+    rel_close(sol.gain[0][0], 0.537_67, 1e-4, "dare gain");
+    rel_close(sol.p[0][0], 1.483_90e-11, 1e-4, "dare p");
+}
+
+#[test]
+fn proof15_cds_tiny_hazard_protection() {
+    use crate::leap22::cds_par_spread;
+    // exp(-1e-20) rounded to 1, so protection and spread
+    // read exactly 0 instead of ~1e-20.
+    rel_close(
+        cds_par_spread(&[1.0], &[1.0], &[1e-20], 0.0).unwrap(),
+        1e-20,
+        1e-9,
+        "cds spread",
+    );
+}
+
+#[test]
+fn proof15_cir_bond_long_horizon() {
+    use crate::leap22::cir_bond_price;
+    // exp(h*years) overflowed: B read inf/inf = NaN and
+    // the price was refused instead of its finite limit
+    // exp(-0.7320508 * 0.05) ~ 0.9640592.
+    rel_close(
+        cir_bond_price(0.05, 1.0, 0.0, 1.0, 1000.0).unwrap(),
+        0.964_059_233_8,
+        1e-9,
+        "cir bond",
+    );
 }

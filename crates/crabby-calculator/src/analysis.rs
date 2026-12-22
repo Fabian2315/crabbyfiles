@@ -1807,26 +1807,29 @@ pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
     if p == 0.5 {
         return Some(0.0);
     }
-    if p < 0.5 {
-        return student_t_inverse_cdf(1.0 - p, df).map(|v| -v);
-    }
+    // Bisect on the tail probability q = min(p, 1-p) via
+    // cdf(-t): recursing on 1 - p rounded to 1 for
+    // p = 1e-17 (refusing a Cauchy quantile of -3.18e16),
+    // and the old hi cap refused p = 1 - 1e-13 outright.
+    // 1 - p is exact for p > 1/2 (Sterbenz), so q is exact.
+    let (q, sign) = if p < 0.5 { (p, -1.0) } else { (1.0 - p, 1.0) };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    while student_t_cdf(hi, df)? < p {
+    while student_t_cdf(-hi, df)? > q {
         lo = hi;
         hi *= 2.0;
-        if hi > 1e12 {
+        if !hi.is_finite() {
             return None;
         }
     }
     for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if student_t_cdf(mid, df)? < p {
+        let mid = lo + 0.5 * (hi - lo);
+        if student_t_cdf(-mid, df)? > q {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Some(0.5 * (lo + hi))
+    Some(sign * (lo + 0.5 * (hi - lo)))
 }
 
 /// Chi-square CDF at `x` with `df` degrees of freedom.
@@ -2207,9 +2210,17 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
     if f <= 0.0 {
         return Some(0.0);
     }
-    // x = d1 f / (d1 f + d2), formed as a ratio so d1 * f
-    // cannot overflow at representable extremes.
-    let x = 1.0 / (1.0 + (d2 / d1) / f);
+    // x = d1 f / (d1 f + d2) via the log ratio: (d2/d1)/f
+    // overflowed to inf (x read 0) for small d1 and tiny f,
+    // although x itself is a representable subnormal and
+    // the CDF is moderate.
+    let e = d2.ln() - d1.ln() - f.ln();
+    let x = if e > 0.0 {
+        let t = (-e).exp();
+        t / (1.0 + t)
+    } else {
+        1.0 / (1.0 + e.exp())
+    };
     regularized_beta(x, d1 / 2.0, d2 / 2.0)
 }
 

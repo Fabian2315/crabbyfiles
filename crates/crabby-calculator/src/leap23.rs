@@ -443,6 +443,16 @@ pub fn euler_buckling_load(
         .div(eff.mul(eff))
         .to_f64()
 }
+/// `lambda / lambda_c` for the Johnson/Euler tangent point
+/// `lambda_c = sqrt(2 pi^2 E / yield)`, in ScaledFloat:
+/// yield^2 underflowed to 0 while slenderness^2 overflowed
+/// to inf (0 * inf refused a representable stress), and
+/// lambda_c itself overflowed for subnormal yield.
+fn johnson_ratio(yield_strength: f64, e_modulus: f64, slenderness: f64) -> ScaledFloat {
+    ScaledFloat::from_f64(slenderness)
+        .mul(ScaledFloat::from_f64(yield_strength).sqrt())
+        .div(ScaledFloat::from_f64(SF_PI).mul(ScaledFloat::from_f64(2.0 * e_modulus).sqrt()))
+}
 /// Johnson parabolic critical stress (Pa) for intermediate columns: `sigma_y - (sigma_y^2 / (4 pi^2 E)) lambda^2`. Refused beyond the
 /// tangent slenderness `sqrt(2 pi^2 E / sigma_y)`, where Euler governs.
 pub fn johnson_parabolic_critical_stress(
@@ -453,13 +463,14 @@ pub fn johnson_parabolic_critical_stress(
     if !sf_pos_bounded(yield_strength) || !sf_pos_bounded(e_modulus) || !nonneg(slenderness) {
         return None;
     }
-    let lambda_c = (2.0 * SF_PI * SF_PI * e_modulus / yield_strength).sqrt();
-    if slenderness > lambda_c {
+    // sigma = yield (1 - r^2/2), r = lambda/lambda_c;
+    // r > 1 is past the tangent point.
+    let r = johnson_ratio(yield_strength, e_modulus, slenderness);
+    if r.cmp_abs(ScaledFloat::from_f64(1.0)) == std::cmp::Ordering::Greater {
         return None;
     }
-    ok(yield_strength
-        - yield_strength * yield_strength * slenderness * slenderness
-            / (4.0 * SF_PI * SF_PI * e_modulus))
+    let r = r.to_f64()?;
+    ok(yield_strength * (1.0 - 0.5 * r * r))
 }
 /// Column critical stress (Pa) selecting Johnson below the tangent slenderness and Euler above it; the two agree at the transition (both equal `sigma_y / 2`).
 pub fn column_critical_stress(
@@ -470,11 +481,21 @@ pub fn column_critical_stress(
     if !sf_pos_bounded(yield_strength) || !sf_pos_bounded(e_modulus) || !nonneg(slenderness) {
         return None;
     }
-    let lambda_c = (2.0 * SF_PI * SF_PI * e_modulus / yield_strength).sqrt();
-    if slenderness <= lambda_c {
+    // Ratio form, as in Johnson: lambda_c overflowed to
+    // inf for subnormal yield, routing every slenderness
+    // to Johnson (which then refused past the tangent
+    // point instead of Euler governing).
+    let r = johnson_ratio(yield_strength, e_modulus, slenderness);
+    if r.cmp_abs(ScaledFloat::from_f64(1.0)) != std::cmp::Ordering::Greater {
         johnson_parabolic_critical_stress(yield_strength, e_modulus, slenderness)
     } else {
-        ok(SF_PI * SF_PI * e_modulus / (slenderness * slenderness))
+        // Euler pi^2 E / lambda^2 in ScaledFloat: lambda^2
+        // overflowed before the division could shrink it.
+        let lambda = ScaledFloat::from_f64(slenderness);
+        ScaledFloat::from_f64(SF_PI * SF_PI)
+            .mul(ScaledFloat::from_f64(e_modulus))
+            .div(lambda.mul(lambda))
+            .to_f64()
     }
 }
 // ---- Structural mechanics: 2D truss finite-element solver ----

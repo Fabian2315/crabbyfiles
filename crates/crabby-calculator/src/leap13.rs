@@ -2845,6 +2845,19 @@ pub struct LuFactorization {
     perm: Vec<usize>,
     sign: f64,
     n: usize,
+    /// Row equilibration exponents: the factorised matrix
+    /// is `D·A` with `D = diag(2^row_exp)`.
+    row_exp: Vec<i32>,
+}
+
+/// `v * 2^e` in chunks (e can exceed the powi range).
+fn scale_pow2(mut v: f64, mut e: i32) -> f64 {
+    while e != 0 {
+        let chunk = e.clamp(-512, 512);
+        v *= 2f64.powi(chunk);
+        e -= chunk;
+    }
+    v
 }
 
 /// Factor a square matrix. `None` if non-square, oversized,
@@ -2857,7 +2870,25 @@ pub fn lu_factor(a: &[Vec<f64>]) -> Option<LuFactorization> {
     if m != n {
         return None;
     }
+    // Row equilibration by exact powers of two: without
+    // it the elimination factor 1e-308/1e308 underflowed
+    // to 0 and the row was never eliminated, solving
+    // [[1e308,1e308],[1e-308,-1e-308]] x = [1e308,0] as
+    // [1, 0] instead of [1/2, 1/2] (det -1, not -2).
+    // Scaling rows by 2^e is exact and leaves the solution
+    // unchanged; determinant/condition adjust for it.
+    let mut row_exp = vec![0i32; n];
     let mut lu = a.to_vec();
+    for (i, row) in lu.iter_mut().enumerate() {
+        let max_abs = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if max_abs > 0.0 {
+            let e = -max_abs.log2().floor() as i32;
+            row_exp[i] = e;
+            for v in row.iter_mut() {
+                *v = scale_pow2(*v, e);
+            }
+        }
+    }
     let mut perm: Vec<usize> = (0..n).collect();
     let mut sign = 1.0;
     for k in 0..n {
@@ -2890,7 +2921,13 @@ pub fn lu_factor(a: &[Vec<f64>]) -> Option<LuFactorization> {
             }
         }
     }
-    Some(LuFactorization { lu, perm, sign, n })
+    Some(LuFactorization {
+        lu,
+        perm,
+        sign,
+        n,
+        row_exp,
+    })
 }
 
 impl LuFactorization {
@@ -2903,8 +2940,14 @@ impl LuFactorization {
         if !validate_vector(b, self.n) {
             return None;
         }
-        // Apply permutation, then unit-L forward substitution.
-        let mut y: Vec<f64> = self.perm.iter().map(|&i| b[i]).collect();
+        // Apply permutation and row equilibration (the
+        // factorised system is D·A·x = D·b), then unit-L
+        // forward substitution.
+        let mut y: Vec<f64> = self
+            .perm
+            .iter()
+            .map(|&i| scale_pow2(b[i], self.row_exp[i]))
+            .collect();
         for i in 0..self.n {
             for j in 0..i {
                 y[i] -= self.lu[i][j] * y[j];
@@ -2977,6 +3020,9 @@ impl LuFactorization {
         // f64 range is a refusal, not inf/0 laundering —
         // except a true subnormal/zero rounding, which
         // the chunked multiply produces naturally.
+        // Undo the row equilibration: det(D·A) =
+        // 2^(sum row_exp) det(A).
+        exponent -= self.row_exp.iter().sum::<i32>();
         let mut det = mantissa;
         let mut remaining = exponent;
         while remaining != 0 {
@@ -3026,7 +3072,7 @@ impl LuFactorization {
                     prod += l * u;
                     scale += (l * u).abs();
                 }
-                let want = a[self.perm[i]][j];
+                let want = scale_pow2(a[self.perm[i]][j], self.row_exp[self.perm[i]]);
                 if !prod.is_finite()
                     || (prod - want).abs() > 1e-9 * scale.max(want.abs()).max(1e-300)
                 {
@@ -3859,10 +3905,16 @@ pub fn stiff_bdf2(
     for k in 1..steps {
         let t_new = t0 + (k + 1) as f64 * h;
         let (y_prev, y_curr) = (&ys[k - 1], &ys[k]);
+        // Grouped as y_curr + (y_curr - y_prev)/3 and
+        // y_curr + (y_curr - y_prev): the direct forms
+        // overflowed for a constant huge solution
+        // (y = 1.7e308), refusing the whole solve.
         let rhs: Vec<f64> = (0..n)
-            .map(|i| (4.0 / 3.0) * y_curr[i] - (1.0 / 3.0) * y_prev[i])
+            .map(|i| y_curr[i] + (y_curr[i] - y_prev[i]) / 3.0)
             .collect();
-        let guess: Vec<f64> = (0..n).map(|i| 2.0 * y_curr[i] - y_prev[i]).collect();
+        let guess: Vec<f64> = (0..n)
+            .map(|i| y_curr[i] + (y_curr[i] - y_prev[i]))
+            .collect();
         let (y_new, it) = implicit_solve(f, t_new, 2.0 * h / 3.0, &rhs, &guess, atol, rtol, &work)?;
         newton_total += it;
         ts.push(t_new);

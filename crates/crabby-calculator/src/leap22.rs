@@ -1566,7 +1566,10 @@ pub fn dare_solve(
             .zip(&p)
             .flat_map(|(rn, rp)| rn.iter().zip(rp).map(|(x, y)| (x - y).abs()))
             .fold(0.0f64, f64::max);
-        let scale = next.iter().flatten().fold(1.0f64, |s, v| s.max(v.abs()));
+        // No absolute floor: max(1, max|p|) made tol
+        // absolute and certified a gain 2.2% off at
+        // p ~ 1e-11 scale.
+        let scale = next.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
         p = next;
         if delta <= tol * scale {
             let gain = lqr_gain_from_p(a, b, r, &p, true)?;
@@ -2458,14 +2461,22 @@ pub fn cir_bond_price(
         return ok((-integral).exp());
     }
     let h = (kappa * kappa + 2.0 * sigma * sigma).sqrt();
-    let exp_ht = (h * years).exp_m1() + 1.0;
-    let denom = (kappa + h) * (exp_ht - 1.0) + 2.0 * h;
+    // exp(-hT) form: exp(hT) overflowed at long horizons,
+    // reading B as inf/inf = NaN instead of its finite
+    // limit 2/(kappa + h). With e = exp(-hT):
+    //   B = 2(1-e) / ((kappa+h)(1-e) + 2h e)
+    //   A = [2h exp((kappa+h)T/2) / denom']^pow, and
+    //   denom' = exp(hT) * denom_e, so the bracket is
+    //   2h exp(-(h-kappa)T/2) / denom_e.
+    let e = (-h * years).exp();
+    let one_minus_e = -(-h * years).exp_m1();
+    let denom = (kappa + h) * one_minus_e + 2.0 * h * e;
     if !(denom > 0.0) || !fin(denom) {
         return None;
     }
-    let b = 2.0 * (exp_ht - 1.0) / denom;
-    let a_factor = (2.0 * h * (0.5 * (kappa + h) * years).exp() / denom)
-        .powf(2.0 * kappa * theta / (sigma * sigma));
+    let b = 2.0 * one_minus_e / denom;
+    let a_base = 2.0 * h * (-0.5 * (h - kappa) * years).exp() / denom;
+    let a_factor = a_base.powf(2.0 * kappa * theta / (sigma * sigma));
     ok(a_factor * (-b * short_rate).exp())
 }
 
@@ -2495,9 +2506,12 @@ pub fn cds_legs(
     }
     let (mut annuity, mut protection, mut survival) = (0.0, 0.0, 1.0);
     for i in 0..accruals.len() {
-        let next_survival = survival * (-hazards[i] * accruals[i]).exp();
+        // expm1: exp(-1e-20) rounded to 1, zeroing the
+        // protection leg for tiny hazards.
+        let default_prob = survival * -(-hazards[i] * accruals[i]).exp_m1();
+        let next_survival = survival - default_prob;
         annuity += accruals[i] * discounts[i] * next_survival;
-        protection += (1.0 - recovery) * discounts[i] * (survival - next_survival);
+        protection += (1.0 - recovery) * discounts[i] * default_prob;
         survival = next_survival;
     }
     if fin(annuity) && fin(protection) {

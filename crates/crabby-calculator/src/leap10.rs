@@ -2936,7 +2936,10 @@ pub fn apr_with_fees(
         if monthly == 0.0 {
             payment * months as f64
         } else {
-            payment * (1.0 - (1.0 + monthly).powi(-(months as i32))) / monthly
+            // -expm1(-months ln1p(r)): 1 - (1+r)^-months
+            // cancelled for the tiny monthly rates a tiny
+            // fee implies, walking bisection to a wrong APR.
+            payment * (-(-(months as f64) * monthly.ln_1p()).exp_m1()) / monthly
         }
     };
     // PV decreases in the rate; bracket and bisect.

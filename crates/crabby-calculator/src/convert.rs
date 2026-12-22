@@ -554,13 +554,13 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     // non-positive/non-finite factor or an unknown temperature
     // symbol is forged, not a unit. (Fuel symbols are checked
     // by `fuel_convert` itself.)
-    if cat.name == "Temperature" {
+    if cat.name.eq_ignore_ascii_case("Temperature") {
         if !matches!(f.symbol, "°C" | "°F" | "K" | "°R")
             || !matches!(t.symbol, "°C" | "°F" | "K" | "°R")
         {
             return None;
         }
-    } else if cat.name == "Fuel economy" {
+    } else if cat.name.eq_ignore_ascii_case("Fuel economy") {
         // Identity included: a forged fuel unit must not
         // convert to itself just because from == to.
         if !matches!(f.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
@@ -579,15 +579,17 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
         // Identity is exact and must not overflow through
         // the affine/reciprocal route (f64::MAX °F to °F),
         // but the domain refusals still apply.
-        if cat.name == "Temperature" && !temperature_ok(to_celsius(value, f.symbol)) {
+        if cat.name.eq_ignore_ascii_case("Temperature")
+            && !temperature_ok(to_celsius(value, f.symbol))
+        {
             return None;
         }
-        if cat.name == "Fuel economy" && value <= 0.0 {
+        if cat.name.eq_ignore_ascii_case("Fuel economy") && value <= 0.0 {
             return None;
         }
         return Some(value);
     }
-    let result = if cat.name == "Temperature" {
+    let result = if cat.name.eq_ignore_ascii_case("Temperature") {
         let celsius = to_celsius(value, f.symbol);
         if !temperature_ok(celsius) {
             return None;
@@ -595,7 +597,7 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
         // Clamp the tolerance hair so 0 K never prints as -0 K
         // or a tiny negative Rankine.
         from_celsius(celsius.max(ABSOLUTE_ZERO_C), t.symbol)
-    } else if cat.name == "Fuel economy" {
+    } else if cat.name.eq_ignore_ascii_case("Fuel economy") {
         fuel_convert(value, f.symbol, t.symbol)?
     } else {
         // Divide before multiplying when the target unit is the
@@ -856,10 +858,12 @@ pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> R
     if !value.is_finite() {
         return Err("value is not finite".into());
     }
-    if cat.name == "Temperature" && !temperature_ok(to_celsius(value, cat.units[from_idx].symbol)) {
+    if cat.name.eq_ignore_ascii_case("Temperature")
+        && !temperature_ok(to_celsius(value, cat.units[from_idx].symbol))
+    {
         return Err("temperature is below absolute zero".into());
     }
-    if cat.name == "Fuel economy" && value <= 0.0 {
+    if cat.name.eq_ignore_ascii_case("Fuel economy") && value <= 0.0 {
         return Err("fuel economy value must be positive".into());
     }
     convert(cat, value, from_idx, to_idx)
@@ -884,23 +888,25 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
     const US_MPG_L100: f64 = 235.214_583_333_333_34;
     const IMP_MPG_L100: f64 = 282.480_936_331_822_2;
+    // ScaledFloat route: the l/100km intermediate
+    // overflowed for subnormal mpg although the km/l
+    // result is a representable subnormal (and mirror).
+    use crate::numeric::ScaledFloat;
+    let sf = ScaledFloat::from_f64;
     let l_per_100 = match from {
-        "l/100km" => value,
-        "mpg" => US_MPG_L100 / value,
-        "mpg imp" => IMP_MPG_L100 / value,
-        "km/l" => 100.0 / value,
+        "l/100km" => sf(value),
+        "mpg" => sf(US_MPG_L100).div(sf(value)),
+        "mpg imp" => sf(IMP_MPG_L100).div(sf(value)),
+        "km/l" => sf(100.0).div(sf(value)),
         _ => return None,
     };
-    if !l_per_100.is_finite() {
-        return None;
+    match to {
+        "l/100km" => l_per_100.to_f64(),
+        "mpg" => sf(US_MPG_L100).div(l_per_100).to_f64(),
+        "mpg imp" => sf(IMP_MPG_L100).div(l_per_100).to_f64(),
+        "km/l" => sf(100.0).div(l_per_100).to_f64(),
+        _ => None,
     }
-    Some(match to {
-        "l/100km" => l_per_100,
-        "mpg" => US_MPG_L100 / l_per_100,
-        "mpg imp" => IMP_MPG_L100 / l_per_100,
-        "km/l" => 100.0 / l_per_100,
-        _ => return None,
-    })
 }
 
 /// Every unit in a category converted from one value, in
@@ -926,7 +932,10 @@ pub fn best_unit(cat: &Category, value: f64, from: usize) -> Option<(&'static Un
     let source = cat.units.get(from)?;
     // Validates finiteness / absolute zero / fuel positivity.
     convert(cat, value, from, from)?;
-    if cat.name == "Temperature" || cat.name == "Fuel economy" || value == 0.0 {
+    if cat.name.eq_ignore_ascii_case("Temperature")
+        || cat.name.eq_ignore_ascii_case("Fuel economy")
+        || value == 0.0
+    {
         return Some((source, value));
     }
     let all = convert_all(cat, value, from);
