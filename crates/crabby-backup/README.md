@@ -68,7 +68,21 @@ temp directories:
   files (boundaries resync after an insertion) are stored once;
   run reports count new vs reused chunk bytes. Built in a
   `.partial-` folder and renamed into place, so an interrupted run
-  never looks complete (chunks it wrote are unreferenced, see GC).
+  never looks complete. Each run also journals a `checkpoint.txt`
+  in the partial (one record per fully-ingested file, batched
+  fsync): after a crash/kill/power loss the next run of the same
+  job shape (sources + excludes fingerprint) adopts the partial,
+  completes it under the interrupted snapshot id, and reuses
+  checkpointed files without re-ingesting when the fresh scan
+  hash matches and every recorded chunk is still present
+  (`resumed_files`/`resumed_bytes` in the run report, CLI suffix,
+  history note; partial listing shows the checkpointed count).
+  Changed sources, missing chunks, and foreign/corrupt
+  checkpoints fall through to normal ingest or a fresh partial;
+  non-matching partials are never adopted or deleted implicitly.
+  Cooperative cancel and ordinary errors still remove the
+  partial. The scan still hashes every source -- resume saves
+  the second read (chunking) of already-ingested files.
   Symlinks are preserved as links, never followed: verbatim
   target (relative/absolute/dangling) plus file/dir kind in a
   `symlink` manifest record, materialized under `files/` where

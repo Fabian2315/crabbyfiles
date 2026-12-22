@@ -350,6 +350,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   wording updated honestly. Limits: mock-stream tests only;
   POP3 account kind, setup GUI wiring, seen-uidl
   persistence, and real-server proof owed.
+### Backup: interrupted-backup resume (2026-12-22)
+- **A crashed/killed backup is continued, not restarted**
+  (AI-assisted, Roshan-directed). Every run journals a
+  `checkpoint.txt` in its `.partial-` folder (one record per
+  fully-ingested file, batched fsync, removed before the
+  snapshot lands). The next run of the same job shape (sources
+  + excludes fingerprint) adopts the newest matching partial,
+  completes it under the interrupted snapshot id, and reuses
+  checkpointed files without re-ingesting when the fresh scan
+  SHA-256 matches and every recorded chunk is still present.
+  Torn final records drop; corrupt/foreign/symlinked
+  checkpoints are left untouched for list/discard; changed
+  sources and missing chunks re-ingest. `RunReport` gains
+  `resumed_from_snapshot_id`/`resumed_files`/`resumed_bytes`;
+  CLI, history, and partial listing name the resume. Honest
+  limits: cancel/ordinary errors still remove the partial;
+  the scan still hashes every source (resume saves the ingest
+  re-read); GUI/agent-bus resume surfaces and real
+  power-loss/Windows/macOS proof owed.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
