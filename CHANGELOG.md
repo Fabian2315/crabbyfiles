@@ -130,6 +130,40 @@ version (currently 0.2.0, pre-release; packaging prep on
   previous-version usability is marker self-consistency
   (unsigned), the same bar as the library audit.
   AI-assisted (Muse, chief lane 4).
+### Shell: window/taskbar model depth, hostile snapshots (2026-12-21)
+- Window grouping: app ids canonicalize like pin ids across
+  taskbar groups, Alt-Tab ByApp tiles and the pinned/running
+  merge (padded reports fold into their pin, no second
+  button); windows with no app id are separate orphan groups
+  instead of one phantom app. Exactly one focused
+  window/button wins (first MRU report), a focused-but-
+  minimized report restores on click instead of minimizing,
+  and the focused window/button is never also urgent.
+- Alt-Tab/MRU: duplicate window ids are one window (first
+  report) in every order/grouping, duplicate/closed MRU ids
+  collapse, live windows missing from the MRU append in
+  snapshot order, minimized windows stay reachable and
+  commit restores them, grouped quick-switch skips the tile
+  containing the focused window, and committing an orphan
+  window (missing monitor/workspace) refuses instead of
+  focusing an invisible window. Orphan tiles no longer claim
+  to be on all workspaces.
+- Virtual desktops: moving the focused window to a hidden
+  workspace repairs focus to the most recent visible window
+  (the user stays; sticky windows keep focus); deleting a
+  workspace re-homes sticky windows and gives each affected
+  monitor a distinct unshown workspace when one exists;
+  switching to a workspace shown on several monitors swaps
+  one and re-homes extras instead of duplicating; a monitor
+  added with a stale workspace id falls back to a real one.
+- Pinning persistence: pin records use strict escapes
+  (foreign escapes drop the line, trailing fields ignored
+  for forward compatibility),
+  duplicate/junk prefixes cannot hide later pins within a
+  bounded scan, first occurrence fixes order, and prune
+  canonicalizes installed ids. AI-assisted (Muse, chief
+  lane 5). Real compositor/hardware proof still owed.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
