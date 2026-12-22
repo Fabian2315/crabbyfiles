@@ -51,10 +51,26 @@ nothing here claims real-Windows/Mac proof.
   bare-digest sidecars by file name; lookup is strongest-first;
   weak cleans are labelled weak in Explorer status (7 locales)
   and counted in the agent `weak_ok` field. VM tests only.
-- Still open: no SHA-224/BLAKE2 manifest support; create UI
-  still offers SHA-256 only (core can build the others);
-  no verification against a real-download manifest corpus
-  (Debian/Ubuntu release files) yet.
+- Closed (2026-12-22, chief lane 1, same day): SHA-224 and
+  BLAKE2 manifests. `ChecksumAlg` gains Sha224 (unique 56-hex),
+  Blake2b512 and Blake2s256; the BLAKE2 digest lengths collide
+  with SHA-512/SHA-256, so GNU lines are disambiguated by
+  manifest name (`B2SUMS`/`BLAKE2SUMS`/`*.b2`/`*.b2s` hint,
+  length-checked per line, unnamed defaults to the SHA-2
+  reading) and BSD tags (`BLAKE2B512`/`BLAKE2S256`), never by
+  guessing from the digest. Candidates/sidecars cover
+  `SHA224SUMS`/`B2SUMS`/`*.sha224`/`*.b2`/`*.b2s`; lookup stays
+  strongest-first (SHA256SUMS over B2SUMS over legacy). Hashing
+  via foundation `Sha224` (existing `sha2`) and
+  `Blake2b512`/`Blake2s256` (`blake2 =0.11.0` promoted from the
+  argon2 backend, no new package). Explorer/agent verify gain
+  it through the existing named-parse path; weak accounting
+  unchanged (none of the three is weak). VM tests only.
+- Still open: create UI still offers SHA-256 only (core can
+  build the others, BLAKE2 create round-trips only under a
+  BLAKE2 manifest name, like GNU `b2sum -c`); no verification
+  against a real-download manifest corpus (Debian/Ubuntu
+  release files, a GNU `b2sum` producer file) yet.
 ## Files/Folder customization (2026-12-22, chief lane 1)
 
 - Closed: `desktop.ini` / `.directory` folder customization

@@ -39,7 +39,13 @@ app, the testing still owed before the app can be called done.
       with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
       Offline chief0411 tests cover known vectors, mixed/BSD/
       SFV/sidecar parsing, hostile lines, and weak accounting
-      on Linux only.
+      on Linux only. SHA-224/BLAKE2 (2026-12-22, chief lane 1):
+      also cross-check a GNU `b2sum`-produced `B2SUMS` and
+      `sha224sum` output against Crabby verify, and Crabby-built
+      BLAKE2/SHA-224 manifests against `b2sum -c`/`sha224sum -c`;
+      offline tests cover FIPS/RFC vectors, hint disambiguation
+      (incl. hint/length disagreement and unnamed SHA-2
+      default), BSD tags, and sidecars on Linux only.
 - [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
       and a selected `.sfv`/`.md5` sidecar verify from the
       Explorer menu on real Windows/macOS.
