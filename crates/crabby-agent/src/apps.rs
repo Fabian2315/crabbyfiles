@@ -739,6 +739,7 @@ fn response_json(r: &AgentResponse) -> Json {
             failed,
             parse_errors,
             clean,
+            weak_ok,
             failures,
         } => Json::obj(vec![
             ("root", Json::s(root.to_string_lossy())),
@@ -747,6 +748,7 @@ fn response_json(r: &AgentResponse) -> Json {
             ("failed", Json::Num(*failed as f64)),
             ("parse_errors", Json::Num(*parse_errors as f64)),
             ("clean", Json::Bool(*clean)),
+            ("weak_ok", Json::Num(*weak_ok as f64)),
             (
                 "failures",
                 Json::Arr(failures.iter().map(Json::s).collect()),

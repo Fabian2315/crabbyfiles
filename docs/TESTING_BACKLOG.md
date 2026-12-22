@@ -30,6 +30,20 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
+- [ ] Real-corpus proof: verify against producer manifests from
+      real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
+      Ubuntu SHA256SUMS + .gpg-adjacent sidecars, an SFV from a
+      Windows tool, BSD `shasum -a 512` output from macOS) and
+      cross-check Crabby-written MD5/SHA1/SHA512/SFV manifests
+      with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
+      Offline chief0411 tests cover known vectors, mixed/BSD/
+      SFV/sidecar parsing, hostile lines, and weak accounting
+      on Linux only.
+- [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
+      and a selected `.sfv`/`.md5` sidecar verify from the
+      Explorer menu on real Windows/macOS.
+
 ## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
 - [ ] Real-host proof: Replace staging/undo/redo on Windows
       (case-insensitive volume name spellings, folder onto
