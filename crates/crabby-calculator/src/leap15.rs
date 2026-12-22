@@ -415,44 +415,67 @@ impl AffineForm {
         f: F,
         critical: impl Fn(f64, f64, f64) -> Vec<f64>,
     ) -> Option<AffineForm> {
+        self.unary_shifted(fresh, 0.0, f, critical)
+    }
+
+    /// Like `unary`, for `f(x - shift)`: the linearisation
+    /// is formed in shifted coordinates `t = x - shift`
+    /// around `center - shift`, so a large centre does not
+    /// cancel in `f(x) - alpha * x` (sin over
+    /// [1e15, 1e15+2] enclosed almost nothing). Critical
+    /// points are supplied in `t` coordinates.
+    fn unary_shifted<F: Fn(f64) -> f64>(
+        &self,
+        fresh: u32,
+        shift: f64,
+        f: F,
+        critical: impl Fn(f64, f64, f64) -> Vec<f64>,
+    ) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if self.is_constant() {
-            return AffineForm::constant(f(self.center)).filter(|v| fin(v.center));
+            return AffineForm::constant(f(self.center - shift)).filter(|v| fin(v.center));
         }
         if self.uses(fresh) {
             return None;
         }
-        let (flo, fhi) = (f(lo), f(hi));
+        let (tlo, thi) = (lo - shift, hi - shift);
+        let tcenter = self.center - shift;
+        let (flo, fhi) = (f(tlo), f(thi));
         if !fin(flo) || !fin(fhi) || hi == lo {
             return None;
         }
-        let alpha = (fhi - flo) / (hi - lo);
+        let alpha = if (hi - lo).is_finite() {
+            (fhi - flo) / (hi - lo)
+        } else {
+            (fhi / 2.0 - flo / 2.0) / (hi / 2.0 - lo / 2.0)
+        };
         if !fin(alpha) {
             return None;
         }
-        let mut dev_lo = flo - alpha * lo;
+        let mut dev_lo = flo - alpha * (tlo - tcenter);
         let mut dev_hi = dev_lo;
-        for x in std::iter::once(hi).chain(critical(alpha, lo, hi)) {
-            if x < lo || x > hi || !fin(x) {
+        for t in std::iter::once(thi).chain(critical(alpha, tlo, thi)) {
+            if t < tlo || t > thi || !fin(t) {
                 continue;
             }
-            let d = f(x) - alpha * x;
+            let d = f(t) - alpha * (t - tcenter);
             if !fin(d) {
                 return None;
             }
             dev_lo = dev_lo.min(d);
             dev_hi = dev_hi.max(d);
         }
-        // f(x) in alpha*x + [dev_lo, dev_hi]; centre the
-        // deviation interval and carry its radius afresh.
-        let beta = (dev_lo + dev_hi) / 2.0;
-        let delta = (dev_hi - dev_lo) / 2.0;
-        let scaled = self.scale(alpha)?.add_const(beta)?;
-        let mut terms = scaled.terms.clone();
+        // f in alpha*(x - center) + [dev_lo, dev_hi]; centre
+        // the deviation interval and carry its radius afresh,
+        // widened a few ulps for rounding in the deviation.
+        let beta = dev_lo / 2.0 + dev_hi / 2.0;
+        let delta = (dev_hi / 2.0 - dev_lo / 2.0)
+            + 8.0 * f64::EPSILON * (1.0 + dev_lo.abs() + dev_hi.abs());
+        let mut terms: Vec<(u32, f64)> = self.terms.iter().map(|(i, c)| (*i, c * alpha)).collect();
         if delta != 0.0 {
             terms.push((fresh, delta));
         }
-        AffineForm::build(scaled.center, terms)
+        AffineForm::build(beta, terms)
     }
 
     /// Reciprocal; refused if the interval contains 0.
@@ -524,13 +547,39 @@ impl AffineForm {
         })
     }
 
+    /// Phase of the centre modulo 2pi, by double-double
+    /// argument reduction, plus the shift that maps the
+    /// form's interval to `phase +/- radius`. `None` past
+    /// the range where the quotient is an exact integer;
+    /// callers then fall back to the full [-1, 1] range.
+    fn phase_shift(&self) -> Option<f64> {
+        if self.center.abs() > 1e16 {
+            return None;
+        }
+        let q = (self.center / std::f64::consts::TAU).round();
+        // 2pi in double-double: hi is f64 TAU, lo the rest.
+        let phase =
+            (-q).mul_add(std::f64::consts::TAU, self.center) - q * 2.449_293_598_294_706_4e-16;
+        fin(phase).then_some(self.center - phase)
+    }
+
+    fn full_range(&self, fresh: u32) -> Option<AffineForm> {
+        if self.uses(fresh) {
+            return None;
+        }
+        AffineForm::build(0.0, vec![(fresh, 1.0)])
+    }
+
     pub fn sin(&self, fresh: u32) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if hi - lo > 64.0 * std::f64::consts::PI {
             return None;
         }
-        self.unary(fresh, f64::sin, |alpha, lo, hi| {
-            // cos x = alpha
+        let Some(shift) = self.phase_shift() else {
+            return self.full_range(fresh);
+        };
+        self.unary_shifted(fresh, shift, f64::sin, |alpha, lo, hi| {
+            // cos t = alpha
             if alpha.abs() > 1.0 {
                 return Vec::new();
             }
@@ -552,8 +601,11 @@ impl AffineForm {
         if hi - lo > 64.0 * std::f64::consts::PI {
             return None;
         }
-        self.unary(fresh, f64::cos, |alpha, lo, hi| {
-            // -sin x = alpha
+        let Some(shift) = self.phase_shift() else {
+            return self.full_range(fresh);
+        };
+        self.unary_shifted(fresh, shift, f64::cos, |alpha, lo, hi| {
+            // -sin t = alpha
             if alpha.abs() > 1.0 {
                 return Vec::new();
             }

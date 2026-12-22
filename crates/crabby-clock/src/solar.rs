@@ -61,6 +61,9 @@ impl SunTimes {
     /// Whether local minute-of-day falls between sunrise
     /// and sunset (for the day/night marker).
     pub fn is_daylight(&self, minute_of_day: f64) -> bool {
+        if !minute_of_day.is_finite() {
+            return false;
+        }
         match *self {
             SunTimes::RiseSet {
                 sunrise_min,

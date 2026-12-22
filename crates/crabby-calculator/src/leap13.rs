@@ -662,7 +662,16 @@ impl BigDecimal {
         if approx.abs() > 2_300.0 {
             return None; // result would exceed the digit cap
         }
-        let work = scale + 20;
+        // Guard digits must cover the integer part too:
+        // exp(100) at scale 0 needs ~44 integer digits
+        // correct, and 20 fractional guard digits left it
+        // wrong after ~24 digits.
+        let int_digits = if approx > 0.0 {
+            (approx / std::f64::consts::LN_10).floor() as usize + 1
+        } else {
+            0
+        };
+        let work = scale + int_digits + 20;
         let mut halvings = 0u32;
         let mut x = self.clone();
         let half = BigDecimal::parse("0.5")?;
@@ -681,7 +690,7 @@ impl BigDecimal {
                 &BigDecimal::from_i64(k),
                 work,
                 RoundingMode::HalfEven,
-                cap + 20,
+                work.max(cap + 20),
             )?;
             if term.is_zero() {
                 break;

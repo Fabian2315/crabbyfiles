@@ -674,13 +674,27 @@ impl Calculator {
         }
         self.just_evaluated = false;
         let trimmed = self.expr.trim_end().to_string();
+        // Inside a typed exponent the sign belongs to the
+        // number (`1e-5`, `1e+5`): dropping it turned 1e-5
+        // into 1e5. A second sign replaces the first.
+        if matches!(op, '+' | '-') && self.ends_with_incomplete_exponent() {
+            self.expr = trimmed;
+            if matches!(self.expr.chars().last(), Some('+' | '-')) {
+                self.expr.pop();
+            }
+            self.expr.push(op);
+            return;
+        }
         // After `mod`, a minus starts a negative operand
-        // (`5 mod -3`); any other operator replaces `mod`.
+        // (`5 mod -3`, typed `5mod-3`); any other operator
+        // replaces `mod`. A bare leading `mod` is the
+        // function name being typed, not the infix keyword.
         if trimmed.ends_with("mod")
-            && trimmed[..trimmed.len() - 3]
-                .chars()
-                .last()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            && (mod_is_infix(&trimmed, trimmed.len() - 3)
+                || trimmed[..trimmed.len() - 3]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c == ' '))
         {
             if op == '-' {
                 self.expr = format!("{trimmed} -");
@@ -1160,34 +1174,84 @@ pub fn error_label(e: &CalcError) -> String {
 /// newlines and other whitespace into plain spaces.)
 /// Output is capped at [`MAX_SANITIZED_CHARS`] characters.
 pub fn sanitize(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::new();
-    for c in input.chars() {
-        match c {
-            c if c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ' ' | ',' | '_'
-                ) =>
-            {
-                out.push(c)
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        // Superscript exponent run (`5²`, `5⁻¹`): a power,
+        // not a droppable edge glyph.
+        if matches!(c, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻') {
+            out.push('^');
+            let mut c = c;
+            loop {
+                out.push(match c {
+                    '⁰' => '0',
+                    '¹' => '1',
+                    '²' => '2',
+                    '³' => '3',
+                    '⁻' => '-',
+                    _ => (b'0' + (c as u32 - '⁰' as u32) as u8) as char,
+                });
+                match chars.get(i) {
+                    Some(&n) if matches!(n, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹') => {
+                        c = n;
+                        i += 1;
+                    }
+                    _ => break,
+                }
             }
-            '×' | '✕' | '✖' | '·' | '＊' => out.push('*'),
-            '÷' | '／' => out.push('/'),
-            '−' | '–' | '—' | '－' => out.push('-'),
-            '＋' => out.push('+'),
-            '．' => out.push('.'),
-            '，' => out.push(','),
-            '（' => out.push('('),
-            '）' => out.push(')'),
-            '％' => out.push('%'),
-            '！' => out.push('!'),
-            '＾' => out.push('^'),
-            'π' => out.push_str("pi"),
-            'τ' => out.push_str("tau"),
-            'φ' => out.push_str("phi"),
-            '√' => out.push_str("sqrt"),
-            '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
-            _ => out.push(' '),
+        } else {
+            match c {
+                c if c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ',' | '_'
+                    ) =>
+                {
+                    out.push(c)
+                }
+                // Spaces separate tokens but carry no value:
+                // collapse runs and drop leading padding so
+                // padding cannot eat the whole cap.
+                ' ' => {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+                '×' | '✕' | '✖' | '·' | '＊' => out.push('*'),
+                '÷' | '／' => out.push('/'),
+                '−' | '–' | '—' | '－' => out.push('-'),
+                '＋' => out.push('+'),
+                '．' => out.push('.'),
+                '，' => out.push(','),
+                '（' => out.push('('),
+                '）' => out.push(')'),
+                '％' => out.push('%'),
+                '！' => out.push('!'),
+                '＾' => out.push('^'),
+                'π' => out.push_str("pi"),
+                'τ' => out.push_str("tau"),
+                'φ' => out.push_str("phi"),
+                // `√(9)` is sqrt(9); a bare `√9` must
+                // stay the engine's bare-root glyph, not merge
+                // into the unknown identifier `sqrt9`.
+                '√' => {
+                    let next = chars[i..].iter().find(|n| **n != ' ');
+                    if matches!(next, Some('(') | Some('（')) {
+                        out.push_str("sqrt");
+                    } else {
+                        out.push('√');
+                    }
+                }
+                '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
+                _ => {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+            }
         }
         if out.len() > MAX_SANITIZED_CHARS {
             break;

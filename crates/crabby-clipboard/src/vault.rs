@@ -1245,6 +1245,41 @@ pub fn restore_text(
     tokenized: &TokenizedText,
     originals: &[(&str, &str)],
 ) -> Result<String, String> {
+    // A forged vault is bounded like a real one: text and
+    // span caps first, before any fingerprinting or
+    // expansion (an over-cap vault previously restored
+    // without bound).
+    if tokenized.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "tokenised text is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            tokenized.text.len()
+        ));
+    }
+    if tokenized.vault.len() > MAX_VAULT_SPANS || originals.len() > MAX_VAULT_SPANS {
+        return Err(format!(
+            "vault has {} entries; the limit is {MAX_VAULT_SPANS}",
+            tokenized.vault.len().max(originals.len())
+        ));
+    }
+    // Duplicate vault tokens are ambiguous: one supplied
+    // original must not satisfy two entries while an
+    // unrelated extra original is silently ignored.
+    {
+        let mut seen = std::collections::HashSet::new();
+        for entry in &tokenized.vault {
+            if !seen.insert(entry.token.as_str()) {
+                return Err(format!("duplicate vault token {}", entry.token));
+            }
+        }
+        let mut supplied = std::collections::HashSet::new();
+        for (token, _) in originals {
+            if !supplied.insert(*token) || !seen.contains(token) {
+                return Err(format!(
+                    "supplied original for unknown or duplicate token {token}"
+                ));
+            }
+        }
+    }
     if originals.len() != tokenized.vault.len() {
         return Err(format!(
             "supplied {} originals for {} vault entries",
@@ -1269,11 +1304,16 @@ pub fn restore_text(
             ));
         }
         let original = supplied[0];
+        // Length before fingerprint: a forged byte_len /
+        // oversized original is refused without hashing it.
+        if entry.byte_len > MAX_ENTRY_BYTES || original.len() != entry.byte_len {
+            return Err(format!(
+                "original for {} does not match the vault fingerprint; refusing restore",
+                entry.token
+            ));
+        }
         let (fnv, crc) = fingerprint(original);
-        if original.len() != entry.byte_len
-            || fnv != entry.fingerprint_fnv1a64
-            || crc != entry.fingerprint_crc32
-        {
+        if fnv != entry.fingerprint_fnv1a64 || crc != entry.fingerprint_crc32 {
             return Err(format!(
                 "original for {} does not match the vault fingerprint; refusing restore",
                 entry.token
@@ -1299,10 +1339,22 @@ pub fn restore_text(
         let Some((_, original)) = verified.iter().find(|(t, _)| *t == token) else {
             return Err(format!("token {token} has no vault entry"));
         };
+        // Restored text is an entry again: cap the output
+        // during expansion, and stop at the vault size, so
+        // a text repeating one token cannot expand without
+        // bound before the final count check.
+        if restored >= tokenized.vault.len()
+            || out.len() + (start - cursor) + original.len() > MAX_ENTRY_BYTES
+        {
+            return Err("restored text exceeds the entry size limit".into());
+        }
         out.push_str(&text[cursor..start]);
         out.push_str(original);
         cursor = start + close + 2;
         restored += 1;
+    }
+    if out.len() + (text.len() - cursor) > MAX_ENTRY_BYTES {
+        return Err("restored text exceeds the entry size limit".into());
     }
     out.push_str(&text[cursor..]);
     if restored != tokenized.vault.len() {

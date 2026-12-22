@@ -269,7 +269,13 @@ fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<S
 fn sanitize_label(label: &str, fallback: &str) -> String {
     let cleaned: String = label
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if crate::unicode_audit::is_display_hostile(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(MAX_LABEL_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -728,5 +734,10 @@ mod tests {
         assert_eq!(merge("", "\n", "\n").text, "\n");
         assert_eq!(merge("", "", "\n").text, "\n");
         assert_eq!(merge("\n", "", "").text, "");
+    }
+    #[test]
+    fn proof9_label_strips_format_spoofing() {
+        assert_eq!(sanitize_label("ours\u{202e}evil", "ours"), "ours evil");
+        assert_eq!(sanitize_label("\u{e0041}\u{13430}", "ours"), "ours");
     }
 }

@@ -74,10 +74,13 @@
 //! JS `fetch()` ([`fetch_api`]) carries a real request init:
 //! method, custom headers (forbidden hop-by-hop/identity headers
 //! refused), string/`URLSearchParams`/`FormData` bodies, and
-//! `redirect: follow|manual|error`; the `Response` exposes
-//! status/statusText/headers and resolves (not rejects) on
-//! non-2xx, as in browsers. Fetch-API requests bypass the HTTP
-//! cache (custom headers make cache reuse unsafe here).
+//! `redirect: follow|manual|error` and `cache:` modes; the
+//! `Response` exposes status/statusText/headers and resolves
+//! (not rejects) on non-2xx, as in browsers. GET/HEAD
+//! Fetch-API requests use the HTTP cache like navigations
+//! (request `Cache-Control`, RFC 5861 stale windows and the
+//! authorized-reuse exceptions all apply; ranged, conditional
+//! and body-carrying requests bypass reuse).
 //!
 //! Cookies and the HTTP cache live in [`crate::netstate`] and are
 //! wired into fetch: `Set-Cookie` is stored (including on
@@ -133,7 +136,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::transport_security::{nosniff_block, referrer_header, NosniffKind, ReferrerPolicy};
+use crate::transport_security::{
+    embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
+    PermissionsPolicy, ReferrerPolicy, XFrameOptions,
+};
 use crate::url::parse_absolute;
 use crate::web_security::{CspSet, ResourceKind};
 
@@ -579,6 +585,18 @@ pub struct Document {
     /// and policy-suppressed navigations. Set by the shell
     /// from the actual navigation, never by page content.
     pub referrer: String,
+    /// `Cross-Origin-Opener-Policy` from the document
+    /// response (header only; no meta equivalent exists).
+    pub coop: Coop,
+    /// `Cross-Origin-Embedder-Policy` from the document
+    /// response. Enforced on cross-origin subresource use
+    /// via [`Document::embedding_block_for`].
+    pub coep: Coep,
+    /// `Permissions-Policy` from the document response.
+    pub permissions_policy: PermissionsPolicy,
+    /// `X-Frame-Options` from the document response, when
+    /// a valid value arrived.
+    pub x_frame_options: Option<XFrameOptions>,
 }
 
 impl Document {
@@ -617,16 +635,68 @@ impl Document {
 
     /// Attach response security headers before subresources
     /// or scripts run: CSP (as [`Document::apply_csp_headers`])
-    /// plus `Referrer-Policy`, which overrides any
-    /// `<meta name="referrer">` policy from parse. HSTS is
-    /// handled in the fetch layer itself (it must apply to
-    /// redirect hops and non-document responses too).
-    /// Returns the number of enforced CSP header policies.
+    /// plus `Referrer-Policy` (overrides any
+    /// `<meta name="referrer">` policy from parse), COOP,
+    /// COEP, `Permissions-Policy`, and `X-Frame-Options`.
+    /// HSTS is handled in the fetch layer itself (it must
+    /// apply to redirect hops and non-document responses
+    /// too). Returns the number of enforced CSP header
+    /// policies.
     pub fn apply_response_security_headers(&mut self, headers: &[(String, String)]) -> usize {
         if let Some(policy) = ReferrerPolicy::from_headers(headers) {
             self.referrer_policy = policy;
         }
+        self.coop = Coop::from_headers(headers);
+        self.coep = Coep::from_headers(headers);
+        self.permissions_policy = PermissionsPolicy::from_headers(headers);
+        self.x_frame_options = XFrameOptions::from_headers(headers);
         self.apply_csp_headers(headers)
+    }
+
+    /// `window.isSecureContext` for this document.
+    pub fn is_secure_context(&self) -> bool {
+        crate::transport_security::is_secure_context_url(&self.source_url)
+    }
+
+    /// `window.crossOriginIsolated` for this document:
+    /// secure context + COOP `same-origin` + COEP
+    /// `require-corp`/`credentialless`.
+    pub fn cross_origin_isolated(&self) -> bool {
+        crate::transport_security::cross_origin_isolated(&self.source_url, self.coop, self.coep)
+    }
+
+    /// CORP/COEP decision for a fetched subresource of
+    /// this document: `Some(reason)` means the response
+    /// must not be used (not applied, executed, or
+    /// decoded). Callers check before use; the bytes were
+    /// already downloaded by the synchronous fetch layer.
+    pub fn embedding_block_for(
+        &self,
+        resource_url: &str,
+        response_headers: &[(String, String)],
+        mode: EmbedMode,
+    ) -> Option<String> {
+        embedding_block(
+            &self.source_url,
+            self.coep,
+            resource_url,
+            response_headers,
+            mode,
+        )
+    }
+
+    /// Framing decision for this document under the given
+    /// ancestor chain (empty = top-level). CSP
+    /// `frame-ancestors` takes precedence over
+    /// `X-Frame-Options`. No iframe model enforces this
+    /// yet; it is the evaluated decision, labeled as such.
+    pub fn framing_block(&self, ancestors: &[&str]) -> Option<String> {
+        crate::transport_security::framing_block(
+            &self.source_url,
+            &self.csp,
+            self.x_frame_options,
+            ancestors,
+        )
     }
 
     /// Re-apply current CSP to parsed DOM/cascade (base URI,
@@ -812,6 +882,7 @@ impl Document {
             base: &str,
             source_url: &str,
             csp: &CspSet,
+            coep: Coep,
             referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
@@ -858,7 +929,15 @@ impl Document {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
-                                    .is_none() =>
+                                    .is_none()
+                                && embedding_block(
+                                    source_url,
+                                    coep,
+                                    &fetched.final_url,
+                                    &fetched.headers,
+                                    EmbedMode::NoCors,
+                                )
+                                .is_none() =>
                         {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
@@ -869,6 +948,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 source_url,
                                 csp,
+                                coep,
                                 referrer_policy,
                                 depth + 1,
                                 visited,
@@ -959,6 +1039,7 @@ impl Document {
                         &base,
                         &source_url,
                         &csp,
+                        self.coep,
                         self.referrer_policy,
                         0,
                         &mut visited,
@@ -991,6 +1072,13 @@ impl Document {
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
                                     .is_none()
+                                && self
+                                    .embedding_block_for(
+                                        &fetched.final_url,
+                                        &fetched.headers,
+                                        EmbedMode::NoCors,
+                                    )
+                                    .is_none()
                                 && integrity.as_deref().is_none_or(|i| {
                                     crate::web_security::verify_integrity(i, &fetched.bytes).is_ok()
                                 }) =>
@@ -1011,6 +1099,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 &source_url,
                                 &csp,
+                                self.coep,
                                 self.referrer_policy,
                                 0,
                                 &mut visited,
@@ -1078,29 +1167,44 @@ impl Document {
                 }
             };
             let policy = element_policy.unwrap_or(self.referrer_policy);
-            match fetch_binary_with_referrer(&fetch_url, Some(&self.source_url.clone()), policy) {
-                Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
-                    Ok(img) if img.width <= 4096 && img.height <= 4096 => {
-                        // Downscale huge decodes so layout/paint stay
-                        // cheap; aspect is preserved by thumbnail().
-                        let img = if img.width > 1600 || img.height > 1600 {
-                            img.thumbnail(1600, 1600)
-                        } else {
-                            img
-                        };
-                        self.images.insert(url, Arc::new(img));
-                        loaded += 1;
-                    }
-                    Ok(_) => {
-                        self.image_errors
-                            .insert(url, "image larger than 4096x4096".into());
+            match fetch_binary_fetched_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
+                Ok(fetched) => {
+                    if let Some(reason) = self.embedding_block_for(
+                        &fetched.final_url,
+                        &fetched.headers,
+                        EmbedMode::NoCors,
+                    ) {
+                        self.image_errors.insert(url, reason);
                         failed += 1;
+                        continue;
                     }
-                    Err(e) => {
-                        self.image_errors.insert(url, e.to_string());
-                        failed += 1;
+                    match render::decode_image(&fetched.bytes) {
+                        Ok(img) if img.width <= 4096 && img.height <= 4096 => {
+                            // Downscale huge decodes so layout/paint stay
+                            // cheap; aspect is preserved by thumbnail().
+                            let img = if img.width > 1600 || img.height > 1600 {
+                                img.thumbnail(1600, 1600)
+                            } else {
+                                img
+                            };
+                            self.images.insert(url, Arc::new(img));
+                            loaded += 1;
+                        }
+                        Ok(_) => {
+                            self.image_errors
+                                .insert(url, "image larger than 4096x4096".into());
+                            failed += 1;
+                        }
+                        Err(e) => {
+                            self.image_errors.insert(url, e.to_string());
+                            failed += 1;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     self.image_errors.insert(url, e.to_string());
                     failed += 1;
@@ -1211,12 +1315,27 @@ impl Document {
                         continue;
                     }
                 };
-                match fetch_binary_with_referrer(
+                match fetch_binary_fetched_with_referrer(
                     &url,
                     Some(&self.source_url.clone()),
                     self.referrer_policy,
                 ) {
-                    Ok((final_url, _mime, bytes)) => {
+                    Ok(fetched) => {
+                        let final_url = fetched.final_url.clone();
+                        let bytes = &fetched.bytes;
+                        // Webfonts load in CORS mode in
+                        // browsers: a cross-origin font needs
+                        // Access-Control-Allow-Origin (which
+                        // also satisfies COEP); CORP alone
+                        // does not approve a font.
+                        if let Some(reason) = self.embedding_block_for(
+                            &fetched.final_url,
+                            &fetched.headers,
+                            EmbedMode::Cors,
+                        ) {
+                            last_error = reason;
+                            continue;
+                        }
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
                                 "font is {} bytes, over the {MAX_WEBFONT_BYTES}-byte cap",
@@ -1721,6 +1840,10 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         csp,
         referrer_policy,
         referrer: String::new(),
+        coop: Coop::default(),
+        coep: Coep::default(),
+        permissions_policy: PermissionsPolicy::default(),
+        x_frame_options: None,
     }
 }
 
@@ -15694,6 +15817,7 @@ fn redirect_next_request(status: u16, request: &HttpRequest, cross_origin: bool)
         get.credentials = request.credentials;
         get.referrer_url = request.referrer_url.clone();
         get.referrer_policy = request.referrer_policy;
+        get.cache = request.cache;
         get
     } else {
         request.clone()
@@ -16044,6 +16168,9 @@ pub fn set_document_cookie(url: &str, value: &str) -> bool {
 #[derive(Clone, Debug)]
 struct RequestContext {
     top_level_host: Option<String>,
+    /// Scheme of the top-level/initiator document, for
+    /// schemeful same-site cookie decisions.
+    top_level_scheme: Option<String>,
     top_level_navigation: bool,
     /// Agent downloads: every hop must stay on a public host
     /// (literal and, when resolvable without a proxy, DNS).
@@ -16070,6 +16197,7 @@ impl RequestContext {
     fn navigation() -> Self {
         RequestContext {
             top_level_host: None,
+            top_level_scheme: None,
             top_level_navigation: true,
             require_public: false,
             client_url: None,
@@ -16085,10 +16213,10 @@ impl RequestContext {
         top_level_url: Option<&str>,
         referrer_policy: ReferrerPolicy,
     ) -> Self {
+        let top_parsed = top_level_url.and_then(|u| parse_absolute(u));
         RequestContext {
-            top_level_host: top_level_url
-                .and_then(|u| parse_absolute(u))
-                .map(|u| u.host),
+            top_level_host: top_parsed.as_ref().map(|u| u.host.clone()),
+            top_level_scheme: top_parsed.map(|u| u.scheme),
             top_level_navigation: false,
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
@@ -16182,6 +16310,9 @@ pub struct HttpRequest {
     /// Explicit referrer policy (fetch() `referrerPolicy`
     /// init, form document). `None` uses the context's.
     pub referrer_policy: Option<ReferrerPolicy>,
+    /// fetch() cache mode; navigations/subresources use the
+    /// default (normal HTTP cache behaviour).
+    pub cache: crate::netstate::CacheMode,
 }
 
 impl HttpRequest {
@@ -16196,6 +16327,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -16209,6 +16341,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     /// Ranged GET for download resume (Leap-19): `Range:
@@ -16241,6 +16374,13 @@ impl HttpRequest {
     }
     fn is_get_or_head(&self) -> bool {
         self.is_get() || self.method.eq_ignore_ascii_case("HEAD")
+    }
+    /// Safe method (RFC 9110): GET/HEAD/OPTIONS/TRACE. Drives
+    /// the Lax top-level-navigation cookie rule.
+    fn is_safe_method(&self) -> bool {
+        ["GET", "HEAD", "OPTIONS", "TRACE"]
+            .iter()
+            .any(|m| self.method.eq_ignore_ascii_case(m))
     }
 }
 
@@ -16318,8 +16458,10 @@ pub fn fetch_from_with_policy(
     initiator_url: &str,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
     let ctx = RequestContext {
-        top_level_host: parse_absolute(initiator_url).map(|u| u.host),
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
@@ -16339,6 +16481,33 @@ pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
         request,
         &RequestContext::navigation(),
     )
+}
+
+/// [`fetch_request`] for a top-level navigation initiated by
+/// another document (form POST): SameSite compares against the
+/// initiator, so Strict cookies are withheld cross-site and
+/// Lax-by-default cookies get only the Lax-Allow-Unsafe grace
+/// window, exactly as a browser treats a cross-site form post.
+/// Without this the POST looked like a typed navigation and
+/// every cookie rode along.
+pub fn fetch_request_from(
+    url: &str,
+    request: &HttpRequest,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
+    let ctx = RequestContext {
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
+        top_level_navigation: true,
+        require_public: false,
+        client_url: None,
+        bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
+    };
+    fetch_kind(url, FetchKind::Document, request, &ctx)
 }
 
 /// Ranged download-resume fetch (Leap-19): a real
@@ -16447,13 +16616,24 @@ pub fn fetch_binary_with_referrer(
     top_level_url: Option<&str>,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<(String, String, Vec<u8>)> {
-    let fetched = fetch_kind(
+    let fetched = fetch_binary_fetched_with_referrer(url, top_level_url, referrer_policy)?;
+    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+}
+
+/// [`fetch_binary_with_referrer`] keeping the whole
+/// [`Fetched`] (response headers included), for callers
+/// that must run CORP/COEP checks before using the bytes.
+pub fn fetch_binary_fetched_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
         &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
-    )?;
-    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+    )
 }
 
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -17444,24 +17624,56 @@ fn fetch_http_via_ctx(
         }
     }
 
-    // HTTP cache: fresh GET entries never touch the network;
-    // stale ones revalidate with their validators.
-    let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
-    // Fetch-API requests bypass the cache: custom headers/body
-    // make a stored GET response the wrong answer. Ranged
-    // GETs bypass too (Leap-19): a fresh full-body cache hit
-    // is not a 206, and revalidation validators must not
-    // fight If-Range. Authorized GETs bypass as well (RFC 9111
-    // 3.5): a stored response must not be replayed to a request
-    // carrying Authorization, and its validators must not be
-    // sent either. (This used to pass `false` for
-    // request_had_authorization at store time, caching
-    // authorized responses for later unauthenticated reuse.)
+    // HTTP cache decision (netstate::HttpCache::decide):
+    // fresh entries never touch the network, stale ones
+    // revalidate with their validators, RFC 5861 stale
+    // windows and fetch() cache modes / request directives
+    // are all honored there. Ranged GETs bypass reuse
+    // (Leap-19: a fresh full-body hit is not a 206, and
+    // validators must not fight If-Range), as do requests
+    // carrying their own conditionals or a body. Authorized
+    // requests only reuse section 3.5-marked responses.
     let authorized = request_has_authorization(request);
-    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() && !authorized {
-        let lookup = lock_net().cache.lookup(url, now);
-        match lookup {
-            crate::netstate::CacheLookup::Fresh(entry) => {
+    let directives = crate::netstate::RequestCacheDirectives::parse(&request.headers);
+    let may_store = request.cache != crate::netstate::CacheMode::NoStore && !directives.no_store;
+    let has_conditional = request.headers.iter().any(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "if-none-match" | "if-modified-since" | "if-match" | "if-unmodified-since"
+        )
+    });
+    let cache_eligible = request.is_get_or_head()
+        && request.body.is_empty()
+        && !request.has_range()
+        && !has_conditional;
+    let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
+    if cache_eligible {
+        use crate::netstate::CacheDecision;
+        let decision = lock_net()
+            .cache
+            .decide(url, now, request.cache, &directives, authorized);
+        match decision {
+            CacheDecision::Serve {
+                entry,
+                stale,
+                revalidate_after,
+            } => {
+                let mut warning_failed = false;
+                if revalidate_after {
+                    // stale-while-revalidate: the caller gets
+                    // the stale body; revalidate synchronously
+                    // (fetch is synchronous; no background
+                    // thread) so the next request is fresh.
+                    // Reload mode cannot recurse into SWR.
+                    let mut revalidate = request.clone();
+                    revalidate.cache = crate::netstate::CacheMode::Reload;
+                    revalidate.headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("cache-control")
+                            && !name.eq_ignore_ascii_case("pragma")
+                    });
+                    warning_failed =
+                        fetch_http_via_ctx(url, redirects, proxy, kind, &revalidate, ctx).is_err();
+                }
                 // A cached https response's STS header still
                 // counts (browsers process it from cache);
                 // observe_response itself refuses non-https.
@@ -17471,12 +17683,44 @@ fn fetch_http_via_ctx(
                         state.save_hsts();
                     }
                 }
+                let entry = if stale {
+                    entry.with_stale_warning(warning_failed)
+                } else {
+                    entry
+                };
+                let entry = if request.is_get() {
+                    entry
+                } else {
+                    // HEAD from cache: headers only, no body.
+                    let mut head = entry;
+                    head.body = Vec::new();
+                    head
+                };
                 return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
             }
-            crate::netstate::CacheLookup::Stale(entry) => stale_entry = Some(entry),
-            crate::netstate::CacheLookup::Miss => {}
+            CacheDecision::Revalidate { entry } => stale_entry = Some(entry),
+            CacheDecision::Network { stale_fallback } => stale_entry = stale_fallback,
+            CacheDecision::OnlyIfCachedMiss => {
+                return Err(FetchError::Unsupported(
+                    "only-if-cached: no cached response for this URL".into(),
+                ));
+            }
         }
     }
+    // stale-if-error rescue for the network attempt below.
+    let stale_rescue = |status: Option<u16>| -> Option<crate::netstate::CacheEntry> {
+        stale_entry
+            .as_ref()
+            .filter(|e| e.stale_if_error_applies(now, status))
+            .cloned()
+            .map(|e| {
+                let mut e = e.with_stale_warning(true);
+                if !request.is_get() {
+                    e.body = Vec::new(); // HEAD rescue: headers only
+                }
+                e
+            })
+    };
 
     let mut path = parsed.path.clone();
     if let Some(q) = &parsed.query {
@@ -17524,8 +17768,9 @@ fn fetch_http_via_ctx(
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         state.cookies.cookie_header(url, &cookie_ctx, now)
     };
@@ -17589,34 +17834,53 @@ fn fetch_http_via_ctx(
     let mut wire = head.into_bytes();
     wire.extend_from_slice(&request.body);
 
-    let raw = if secure {
-        // Existing foundation TLS 1.3 client: system roots,
-        // hostname verification, ALPN http/1.1. No downgrade.
-        let roots = foundation::tls_client::RootStore::system_cached()
-            .map_err(|e| FetchError::Tls(e.to_string()))?;
-        let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
-        config.timeout = Some(FETCH_TIMEOUT);
-        let mut stream = match proxy {
-            Some(proxy) => {
-                let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
-                foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
-                    .map_err(|e| FetchError::Tls(e.to_string()))?
+    let raw_result: FetchResult<Vec<u8>> = (|| {
+        if secure {
+            // Existing foundation TLS 1.3 client: system roots,
+            // hostname verification, ALPN http/1.1. No downgrade.
+            let roots = foundation::tls_client::RootStore::system_cached()
+                .map_err(|e| FetchError::Tls(e.to_string()))?;
+            let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
+            config.timeout = Some(FETCH_TIMEOUT);
+            let mut stream = match proxy {
+                Some(proxy) => {
+                    let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
+                    foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
+                        .map_err(|e| FetchError::Tls(e.to_string()))?
+                }
+                None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
+                    .map_err(|e| FetchError::Tls(e.to_string()))?,
+            };
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        } else {
+            let (connect_host, connect_port) = match proxy {
+                Some(p) => (p.host.as_str(), p.port),
+                None => (parsed.host.as_str(), port),
+            };
+            let mut stream = tcp_connect(connect_host, connect_port)?;
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        }
+    })();
+    let raw = match raw_result {
+        Ok(raw) => raw,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
             }
-            None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
-                .map_err(|e| FetchError::Tls(e.to_string()))?,
-        };
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
-    } else {
-        let (connect_host, connect_port) = match proxy {
-            Some(p) => (p.host.as_str(), p.port),
-            None => (parsed.host.as_str(), port),
-        };
-        let mut stream = tcp_connect(connect_host, connect_port)?;
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
+            None => return Err(e),
+        },
     };
-    let response = parse_http_response(&raw)?;
+    let response = match parse_http_response(&raw) {
+        Ok(response) => response,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
 
     // HSTS is observed from every https response, redirects
     // included, before status handling (a login redirect
@@ -17635,8 +17899,9 @@ fn fetch_http_via_ctx(
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         let mut stored_any = false;
         for (name, value) in &response.headers {
@@ -17651,8 +17916,23 @@ fn fetch_http_via_ctx(
         }
     }
 
-    if response.status == 304 && kind != FetchKind::FetchApi {
+    // stale-if-error: a 500/502/503/504 answer is replaced by
+    // the stale entry inside its window (cookies/HSTS above
+    // still processed, as browsers do). The error response is
+    // not stored over the entry it failed to replace.
+    if let Some(entry) = stale_rescue(Some(response.status)) {
+        return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
+    }
+
+    if response.status == 304 && stale_entry.is_some() {
         if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
+            let entry = if request.is_get() {
+                entry
+            } else {
+                let mut head = entry;
+                head.body = Vec::new();
+                head
+            };
             return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
         }
         return Err(FetchError::Http {
@@ -17683,8 +17963,9 @@ fn fetch_http_via_ctx(
                 // this hop entirely (netstate decides freshness;
                 // temporary 302/303/307 are refused there).
                 if request.is_get()
-                    && kind != FetchKind::FetchApi
+                    && may_store
                     && !request.has_range()
+                    && !has_conditional
                     && crate::netstate::cacheable_status(response.status)
                 {
                     if let Ok(decoded) = decode_response_body(&response) {
@@ -17719,10 +18000,26 @@ fn fetch_http_via_ctx(
     // non-2xx refusal: an explicitly-fresh 404 is cacheable
     // even though this load fails, and the next load must
     // reproduce the failure from cache (cached_entry_result).
-    let response_body = decode_response_body(&response)?;
+    let response_body = match decode_response_body(&response) {
+        Ok(body) => body,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
+    if request.method.eq_ignore_ascii_case("HEAD") && may_store && !authorized {
+        // HEAD updates/removes the stored GET entry; it never
+        // creates one (no body to serve later).
+        lock_net()
+            .cache
+            .head_update(url, response.status, &response.headers, now);
+    }
     if request.is_get()
-        && kind != FetchKind::FetchApi
+        && may_store
         && !request.has_range()
+        && !has_conditional
         && crate::netstate::cacheable_status(response.status)
         && response_body.len() <= MAX_BODY_BYTES
     {
@@ -18656,6 +18953,80 @@ mod tests {
     }
 
     #[test]
+    fn coep_corp_gate_cross_origin_stylesheet_use() {
+        // Document response carries COOP/COEP/Permissions-
+        // Policy/XFO; a cross-origin stylesheet without CORP
+        // must not be applied under require-corp, one with
+        // CORP cross-origin must.
+        let (port, server) = serve_n(2, |request| {
+            let (body, corp) = if request.contains("/allowed.css") {
+                (
+                    ".allowed { color: red }",
+                    "Cross-Origin-Resource-Policy: cross-origin\r\n",
+                )
+            } else {
+                (".blocked { color: blue }", "")
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n{corp}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let html = format!(
+            "<html><head>\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/blocked.css\">\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/allowed.css\">\
+             </head><body>hi</body></html>"
+        );
+        let mut doc = parse_html(&html, "https://example.com/page");
+        // http subresources on an https page would hit mixed
+        // content first; use an http document on another
+        // origin (different host) so CORP/COEP is the gate.
+        doc.source_url = "http://example.com/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        doc.apply_response_security_headers(&[
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            ("Cross-Origin-Embedder-Policy".into(), "require-corp".into()),
+            (
+                "Permissions-Policy".into(),
+                "camera=(), geolocation=(self)".into(),
+            ),
+            ("X-Frame-Options".into(), "DENY".into()),
+        ]);
+        assert_eq!(doc.coop, Coop::SameOrigin);
+        assert_eq!(doc.coep, Coep::RequireCorp);
+        // http public host is not a secure context, so not
+        // isolated despite COOP+COEP.
+        assert!(!doc.is_secure_context());
+        assert!(!doc.cross_origin_isolated());
+        assert!(!doc.permissions_policy.feature_allowed(
+            "camera",
+            &doc.source_url,
+            &doc.source_url
+        ));
+        assert!(doc.framing_block(&["https://example.com/wrap"]).is_some());
+        assert!(doc.framing_block(&[]).is_none());
+        // Load from a loopback document origin (different
+        // port = cross-origin): a public document fetching
+        // 127.0.0.1 would be refused by the private-address
+        // guard before CORP/COEP ever applies.
+        doc.source_url = "http://127.0.0.1:9/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        assert_eq!(server.join().unwrap().len(), 2);
+        // The allowed sheet is in the cascade; the blocked
+        // one never reached it.
+        let css_text = format!("{:?}", doc.stylesheets);
+        assert!(css_text.contains("allowed"), "{css_text}");
+        assert!(!css_text.contains("blocked"), "{css_text}");
+        // Same headers on https: isolated.
+        doc.source_url = "https://example.com/page".to_string();
+        assert!(doc.is_secure_context());
+        assert!(doc.cross_origin_isolated());
+    }
+
+    #[test]
     fn put_302_preserved_and_post_302_becomes_get_on_wire() {
         for (method, expect_second) in [("PUT", "PUT /final"), ("POST", "GET /final")] {
             let (port, server) = serve_n(2, |request| {
@@ -19537,6 +19908,73 @@ mod tests {
     }
 
     #[test]
+    fn cross_site_navigation_cookie_rules_against_local_server() {
+        // Plant Strict / explicit-Lax / Lax-by-default cookies,
+        // then arrive cross-site: a GET navigation carries both
+        // Lax cookies but not Strict (and the default
+        // third-party block must not refuse the navigation), a
+        // form POST carries only the freshly set Lax-by-default
+        // cookie (Lax-Allow-Unsafe grace).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                requests.push(req);
+                let body = "<html><body>ok</body></html>";
+                let cookies = if i == 0 {
+                    "Set-Cookie: lane2_strict=1; Path=/; SameSite=Strict\r\n\
+                     Set-Cookie: lane2_lax=1; Path=/; SameSite=Lax\r\n\
+                     Set-Cookie: lane2_default=1; Path=/\r\n"
+                } else {
+                    ""
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookies}\
+                             Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        fetch(&format!("http://127.0.0.1:{port}/plant")).unwrap();
+        fetch_from(
+            &format!("http://127.0.0.1:{port}/landing"),
+            "https://news.example.com/article",
+        )
+        .unwrap();
+        let mut request = HttpRequest::post("application/x-www-form-urlencoded", b"a=b".to_vec());
+        request.credentials = CredentialsMode::Include;
+        fetch_request_from(
+            &format!("http://127.0.0.1:{port}/callback"),
+            &request,
+            "https://news.example.com/form",
+            ReferrerPolicy::default(),
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /landing "), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_lax=1"), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_default=1"), "{}", requests[1]);
+        assert!(!requests[1].contains("lane2_strict"), "{}", requests[1]);
+        assert!(
+            requests[2].starts_with("POST /callback "),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains("lane2_default=1"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_lax"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_strict"), "{}", requests[2]);
+    }
+
+    #[test]
     fn cache_revalidates_with_etag_and_304() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -19573,6 +20011,161 @@ mod tests {
         assert!(revalidated.body.contains("versioned"));
         // Now fresh again: no third request reaches the server.
         assert!(fetch(&url).unwrap().from_cache);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cache_stale_windows_modes_and_head_against_local_server() {
+        use crate::netstate::CacheMode;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let respond = |stream: &mut TcpStream, status: &str, cc: &str, body: &str| {
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n\
+                             Cache-Control: {cc}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            };
+            // 1: /swr first fill, immediately stale but in window.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(
+                &mut s,
+                "200 OK",
+                "max-age=0, stale-while-revalidate=600",
+                "v1",
+            );
+            // 2: SWR revalidation (caller still got v1).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(&mut s, "200 OK", "max-age=600", "v2");
+            // 3: /sie first fill.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "200 OK", "max-age=0, stale-if-error=600", "good");
+            // 4: /sie refetch fails 503 -> stale rescue.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "503 Service Unavailable", "no-store", "down");
+            // 5: /mode fill via fetch_api.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m1");
+            // 6: reload bypasses the fresh entry.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m2");
+            // 7: request Cache-Control: no-cache revalidates.
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_request(&mut s);
+            assert!(req.contains("GET /mode "), "{req}");
+            assert!(
+                req.to_ascii_lowercase().contains("cache-control: no-cache"),
+                "{req}"
+            );
+            respond(&mut s, "200 OK", "max-age=600", "m3");
+            // 8: /nostore fill is not stored.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /nostore "));
+            respond(&mut s, "200 OK", "max-age=600", "n1");
+            // 9: /head GET fill, stale with validator.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=0\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\nhead",
+            )
+            .unwrap();
+            // 10: HEAD refreshes freshness (no body on the wire).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("HEAD /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=600\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        // SWR: stale v1 served, revalidation refreshes to v2.
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v1");
+        let stale = fetch(&format!("{base}/swr")).unwrap();
+        assert_eq!(stale.body, "v1", "SWR serves stale first");
+        assert!(stale.from_cache);
+        assert!(stale
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("110")));
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v2");
+        // SIE: 503 replaced by stale entry with Warning 111.
+        assert_eq!(fetch(&format!("{base}/sie")).unwrap().body, "good");
+        let rescued = fetch(&format!("{base}/sie")).unwrap();
+        assert_eq!(rescued.body, "good");
+        assert!(rescued.from_cache);
+        assert!(rescued
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("111")));
+        // fetch_api cache modes.
+        let mut req = HttpRequest::get();
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m1"
+        );
+        let hit = fetch_api(&format!("{base}/mode"), &base, &req).unwrap();
+        assert_eq!(hit.body, "m1");
+        assert!(hit.from_cache, "fetch() GET uses the HTTP cache");
+        req.cache = CacheMode::Reload;
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m2"
+        );
+        req.cache = CacheMode::Default;
+        req.headers = vec![("Cache-Control".into(), "no-cache".into())];
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m3"
+        );
+        req.headers = Vec::new();
+        req.cache = CacheMode::NoStore;
+        assert_eq!(
+            fetch_api(&format!("{base}/nostore"), &base, &req)
+                .unwrap()
+                .body,
+            "n1"
+        );
+        req.cache = CacheMode::OnlyIfCached;
+        assert!(
+            fetch_api(&format!("{base}/nostore"), &base, &req).is_err(),
+            "no-store response must not be stored"
+        );
+        assert!(
+            fetch_api(&format!("{base}/never"), &base, &req).is_err(),
+            "only-if-cached miss is an error, not a request"
+        );
+        // HEAD update: stale GET entry becomes fresh.
+        assert_eq!(fetch(&format!("{base}/head")).unwrap().body, "head");
+        let mut head = HttpRequest::get();
+        head.method = "HEAD".into();
+        head.cache = CacheMode::Reload;
+        let head_res = fetch_api(&format!("{base}/head"), &base, &head).unwrap();
+        assert_eq!(head_res.status, 200);
+        let after = fetch(&format!("{base}/head")).unwrap();
+        assert_eq!(after.body, "head");
+        assert!(after.from_cache, "HEAD refreshed the GET entry");
         server.join().unwrap();
     }
 
@@ -19701,6 +20294,7 @@ mod tests {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),

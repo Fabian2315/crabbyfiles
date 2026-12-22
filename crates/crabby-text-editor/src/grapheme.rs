@@ -12,6 +12,11 @@
 //! stepped through in smaller pieces.
 
 fn is_extend(c: char) -> bool {
+    // ZWNJ is GCB Extend and Egyptian format controls join
+    // the preceding hieroglyph (proof9).
+    if matches!(c, '\u{200c}' | '\u{13430}'..='\u{1343f}') {
+        return true;
+    }
     matches!(c,
         // Combining diacriticals and common Mn/Me blocks.
         '\u{0300}'..='\u{036f}'
@@ -339,5 +344,10 @@ mod tests {
         assert_eq!(prev_grapheme("éx", 1), 0);
         assert_eq!(next_grapheme("a🦀b", 3), 5);
         assert_eq!(prev_grapheme("a🦀b", 3), 1);
+    }
+    #[test]
+    fn proof9_zwnj_and_egyptian_format_extend_cluster() {
+        assert_eq!(next_grapheme("a\u{200c}b", 0), 4);
+        assert_eq!(next_grapheme("a\u{13430}b", 0), 5);
     }
 }

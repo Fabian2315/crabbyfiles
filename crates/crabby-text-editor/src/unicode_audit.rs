@@ -45,9 +45,10 @@ impl Severity {
 pub enum FindingKind {
     /// U+202A–202E, U+2066–2069: reorder displayed text.
     BidiControl,
-    /// U+200B, U+2060, U+FEFF (not at offset 0), U+180E.
+    /// Zero-width and other invisible format characters
+    /// (see [`is_invisible_format`]).
     ZeroWidth,
-    /// U+E0000–E007F tag characters (invisible payload).
+    /// U+E0000–E0FFF tag characters (invisible payload).
     TagCharacter,
     /// Variation selectors (legitimate after emoji/CJK;
     /// reported at info level, and medium in runs).
@@ -133,6 +134,49 @@ impl UnicodeAudit {
     }
 }
 
+/// The canonical invisible-format set for the whole crate:
+/// every scalar that renders as nothing (or only reorders /
+/// annotates surrounding text) and so can spoof names, labels
+/// and source. Sanitizers, name validators, width tables and
+/// the bidi classifier all consult this one set — proof9
+/// found each site carrying its own partial copy (Egyptian
+/// format controls U+13430–1343F, specials U+FFF0–FFF8,
+/// interlinear annotation U+FFF9–FFFB, the tags-plane tail,
+/// noncharacters and the smaller Cf blocks were missing from
+/// some or all of them). Variation selectors are excluded:
+/// they legitimately follow emoji/CJK. ZWJ/ZWNJ are included;
+/// document stripping keeps them explicitly.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F
+        | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F
+        | 0x0890..=0x0891 | 0x08E2
+        | 0x115F..=0x1160 | 0x17B4..=0x17B5
+        | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F
+        | 0x3164 | 0xFEFF | 0xFFA0
+        | 0xFFF0..=0xFFFB
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D182
+        | 0xE0000..=0xE00FF | 0xE0200..=0xE0FFF) // tags plane, minus VS supplement
+        || is_noncharacter(c)
+}
+
+/// U+FDD0–FDEF and the plane-final U+xFFFE/U+xFFFF
+/// noncharacters: permanently unassigned, never valid text.
+pub fn is_noncharacter(c: char) -> bool {
+    let n = c as u32;
+    (0xFDD0..=0xFDEF).contains(&n) || (n >= 0xFFFE && n & 0xFFFE == 0xFFFE)
+}
+
+/// Controls plus the canonical invisible-format set: what
+/// must never reach a label, name or status line from
+/// untrusted text.
+pub fn is_display_hostile(c: char) -> bool {
+    c.is_control() || is_invisible_format(c)
+}
+
 /// ASCII skeleton of a confusable character, if it is a known
 /// lookalike (Cyrillic/Greek/Armenian/fullwidth).
 pub fn confusable_skeleton_char(c: char) -> Option<char> {
@@ -206,7 +250,11 @@ pub fn confusable_skeleton_char(c: char) -> Option<char> {
 /// characters pass through. Two identifiers whose skeletons
 /// match but whose bytes differ are homoglyphs of each other.
 pub fn skeleton(text: &str) -> String {
+    // Invisible format chars drop out: `admin` and
+    // `admin\u{e0041}` look identical and must skeletonise
+    // identically (proof9).
     text.chars()
+        .filter(|c| !is_invisible_format(*c))
         .map(|c| confusable_skeleton_char(c).unwrap_or(c))
         .collect()
 }
@@ -264,17 +312,33 @@ fn classify_char(c: char, offset: usize) -> Option<(FindingKind, Severity, &'sta
             Severity::High,
             "bidi control reorders displayed text (Trojan Source)",
         ),
-        0x200B | 0x2060 | 0x180E => (
+        0x200B
+        | 0x2060..=0x2065
+        | 0x180B..=0x180F
+        | 0x034F
+        | 0x0600..=0x0605
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x115F..=0x1160
+        | 0x17B4..=0x17B5
+        | 0x3164
+        | 0xFFA0
+        | 0xFFF0..=0xFFFB
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D182 => (
             FindingKind::ZeroWidth,
             Severity::Medium,
-            "zero-width character is invisible in the editor",
+            "zero-width/format character is invisible in the editor",
         ),
         0xFEFF if offset > 0 => (
             FindingKind::ZeroWidth,
             Severity::Medium,
             "byte-order mark in the middle of the text",
         ),
-        0xE0000..=0xE007F => (
+        0xE0000..=0xE00FF | 0xE0200..=0xE0FFF => (
             FindingKind::TagCharacter,
             Severity::High,
             "tag character carries invisible payload text",
@@ -469,13 +533,18 @@ pub fn audit_unicode(text: &str) -> UnicodeAudit {
 }
 
 fn is_dangerous(offset: usize, c: char) -> bool {
-    let n = c as u32;
-    matches!(n, 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F
-        | 0x200B | 0x2060 | 0x180E | 0x00AD
-        // Bidi marks and deprecated format chars: invisible
-        // direction overrides in the same Trojan-Source family.
-        | 0x200E | 0x200F | 0x061C | 0x206A..=0x206F)
-        || (c == '\u{feff}' && offset > 0)
+    // The canonical set, minus the joiners real text needs
+    // and a leading BOM (a file signature, not payload).
+    // Controls other than \n/\r/\t go too: the audit rates
+    // them Medium, so leaving them made "stripped" text
+    // still audit dirty (proof9).
+    if matches!(c, '\u{200c}' | '\u{200d}') {
+        return false;
+    }
+    if c == '\u{feff}' {
+        return offset > 0;
+    }
+    is_invisible_format(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 /// Where a byte offset in `text` lands after stripping:
@@ -499,11 +568,11 @@ fn map_offset_through_strip(text: &str, offset: usize) -> usize {
     mapped
 }
 
-/// Remove the dangerous invisible characters: bidi controls,
-/// tag characters, zero-width space/joiner-mark (U+200B,
-/// U+2060, U+180E), mid-text BOMs and soft hyphens. ZWJ/ZWNJ
-/// (U+200D/U+200C) are kept — emoji and Persian/Arabic text
-/// need them — as are variation selectors and all visible
+/// Remove the dangerous invisible characters: the whole
+/// canonical format set ([`is_invisible_format`]) plus
+/// controls other than \n/\r/\t. ZWJ/ZWNJ (U+200D/U+200C)
+/// are kept — emoji and Persian/Arabic text need them — as
+/// are variation selectors, a leading BOM and all visible
 /// text. Returns the cleaned text and the removal count.
 pub fn strip_dangerous(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
@@ -672,5 +741,70 @@ mod tests {
             assert_eq!(removed, 1, "U+{:04X}", mark as u32);
             assert!(!stripped.contains(mark));
         }
+    }
+    #[test]
+    fn proof9_canonical_format_set_audit_and_strip() {
+        // Every invisible-format family, not just the classic
+        // bidi/tag/zero-width set: Egyptian format controls,
+        // invisible operators, specials, interlinear annotation,
+        // tags-plane tail, noncharacters, other Cf, invisible Mn.
+        let hostile = [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{2061}',
+            '\u{2065}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0080}',
+            '\u{e0fff}',
+            '\u{fdd0}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+            '\u{034f}',
+            '\u{0600}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{0890}',
+            '\u{08e2}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{115f}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{206a}',
+            '\u{00ad}',
+            '\u{180e}',
+            '\u{1b}',
+        ];
+        for c in hostile {
+            let text = format!("a{c}b");
+            assert!(
+                !audit_unicode(&text).is_clean(),
+                "U+{:04X} audits clean",
+                c as u32
+            );
+            let (stripped, removed) = strip_dangerous(&text);
+            assert_eq!(
+                (stripped.as_str(), removed),
+                ("ab", 1),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        // Joiners and variation selectors are legitimate text.
+        let (kept, removed) = strip_dangerous("a\u{200d}\u{200c}\u{fe0f}\u{e0100}b");
+        assert_eq!(removed, 0);
+        assert_eq!(kept, "a\u{200d}\u{200c}\u{fe0f}\u{e0100}b");
+        // Post-strip text must not still audit dirty for the
+        // dangerous families (false "cleaned" claim).
+        let dirty: String = hostile.iter().collect();
+        let (stripped, _) = strip_dangerous(&format!("x{dirty}y"));
+        assert_eq!(stripped, "xy");
+        assert!(audit_unicode(&stripped).is_clean());
+        assert!(are_confusable("admin", "admin\u{e0041}"));
     }
 }

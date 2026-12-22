@@ -169,7 +169,10 @@ pub fn beta_function(a: f64, b: f64) -> Option<f64> {
 }
 
 fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
-    const MAX_ITER: usize = 500;
+    // Near the mean with large shapes the fraction needs
+    // O(sqrt(a)) terms (a = b = 1e8 takes ~2,300); the old
+    // 500 cap returned the unconverged value as if exact.
+    const MAX_ITER: usize = 20_000;
     const EPS: f64 = 3e-16;
     const TINY: f64 = 1e-300;
     let qab = a + b;
@@ -214,7 +217,8 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
             return fin(h);
         }
     }
-    fin(h)
+    // Unconverged: refuse rather than report a wrong CDF.
+    None
 }
 
 /// Regularized incomplete beta I_x(a, b) in [0, 1] — the beta
@@ -231,6 +235,11 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     }
     if x == 1.0 {
         return Some(1.0);
+    }
+    if a == b && x == 0.5 {
+        // Exact by symmetry; the general route loses this
+        // to lgamma cancellation at large shapes.
+        return Some(0.5);
     }
     if !(a + b).is_finite() {
         // Both shapes huge: the distribution is a step at its
@@ -250,7 +259,25 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     // for tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but
     // the front factor is ~2.5e-324 and the continued
     // fraction / a term that rescues it is ~1/a).
-    let ln_front = -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln();
+    let ln_front = if a.min(b) >= 32.0 {
+        // Stirling form with the huge cancelling terms
+        // combined analytically:
+        //   a ln(xs/a) + b ln((1-x)s/b) + (1/2) ln(ab/(2 pi s))
+        //   - (1/12)(1/a + 1/b - 1/s) + (1/360)(1/a^3 + ...)
+        // where s = a + b. The direct lgamma difference
+        // carries ~1e-7 absolute error at a = b = 1e8,
+        // which lands straight in the CDF. fma keeps
+        // xs - a exact when x is near the mean.
+        let s = a + b;
+        let term = |shape: f64, d: f64| shape * (d / shape).ln_1p();
+        term(a, x.mul_add(s, -a))
+            + term(b, (1.0 - x).mul_add(s, -b))
+            + 0.5 * (a.ln() + b.ln() - s.ln() - (2.0 * std::f64::consts::PI).ln())
+            - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
+    } else {
+        -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln()
+    };
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
         let cf = beta_continued_fraction(a, b, x)?;

@@ -54,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::canonical::is_invisible_name_char;
 use crabby_text::{embedded_fallback_font, load_ui_font, Font, FontDatabase};
 
 /// Longest family name kept, in bytes. Matches the project
@@ -158,21 +159,7 @@ pub fn sanitize_family_name(raw: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if c.is_control()
-            || matches!(c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-                // Invisible payload carriers: variation
-                // selectors, Hangul fillers, tag characters.
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
-                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}')
-        {
+        if c.is_control() || is_invisible_name_char(c) || matches!(c, '\u{200c}' | '\u{200d}') {
             continue;
         }
         if pending_space {
@@ -834,13 +821,8 @@ impl FontPicker {
             .chars()
             .filter(|c| {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
+                    && !is_invisible_name_char(*c)
+                    && !matches!(c, '\u{200c}' | '\u{200d}')
             })
             .take(MAX_QUERY_CHARS)
             .collect();

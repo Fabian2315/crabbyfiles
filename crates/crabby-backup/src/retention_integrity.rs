@@ -17,10 +17,12 @@
 //!   directories directly under `snapshots/` whose names are
 //!   well-formed partial names. A symlinked or malformed
 //!   "partial" is refused and reported, never followed or
-//!   deleted. Discarding is the resume story, honestly:
-//!   chunks the interrupted run already ingested stay in the
-//!   content-addressed store, so the next backup reuses them
-//!   and only ingests what is missing. A partial manifest is
+//!   deleted. Discarding remains available, but the primary
+//!   resume story is now [`crate::resume`]: a checkpointed
+//!   partial is adopted and completed by the next run, reusing
+//!   every file the interrupted run already ingested; chunks
+//!   also stay in the content-addressed store either way. A
+//!   partial manifest is
 //!   never trusted or promoted -- a half-written snapshot
 //!   must not become a restore point by renaming.
 //! * **Catalog consistency after prune.** [`catalog_consistency`]
@@ -87,6 +89,12 @@ pub struct PartialSnapshot {
     /// Directory mtime, unix seconds; `None` when unreadable
     /// or before the epoch.
     pub modified_unix: Option<u64>,
+    /// Files recorded in a parseable resume checkpoint inside
+    /// the partial (see [`crate::resume`]); `None` when there
+    /// is no checkpoint or it does not parse. A backup partial
+    /// with a checkpoint matching the job is adopted and
+    /// completed by the next run instead of restarted.
+    pub checkpoint_files: Option<usize>,
 }
 
 impl PartialSnapshot {
@@ -106,7 +114,10 @@ impl PartialSnapshot {
             } else {
                 "not a real directory -- refused"
             }
-        )
+        ) + &match self.checkpoint_files {
+            Some(files) => format!("; resumable: {files} file(s) checkpointed"),
+            None => String::new(),
+        }
     }
 }
 
@@ -174,6 +185,11 @@ pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
                 && fs::symlink_metadata(dir.join(MANIFEST_NAME))
                     .map(|m| m.is_file() && !m.file_type().is_symlink())
                     .unwrap_or(false),
+            checkpoint_files: if is_real_dir {
+                crate::resume::load_checkpoint(&dir).map(|c| c.files.len())
+            } else {
+                None
+            },
             modified_unix: modified_unix_of(&dir),
             name,
             snapshot_id,

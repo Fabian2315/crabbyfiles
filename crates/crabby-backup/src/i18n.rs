@@ -804,7 +804,7 @@ const EN: &[(&str, &str)] = &[
     ("status.kit_demo", "Demo recovery-kit preview (in-memory only): recording is disabled and nothing persists"),
     ("action.transfer_window", "Window"),
     ("dialog.window_title", "Bandwidth + schedule window"),
-    ("window.note", "Throttle, allowed hours, metered and battery policy for this job. Assessment only: the daemon does not yet enforce throttling or windows during a run."),
+    ("window.note", "Throttle, allowed hours, metered and battery policy for this job. The stated-zone daemon tick enforces the hours/pause gate and runs are paced at the throttle; manual runs are paced, not hours-gated."),
     ("window.cycle", "Preset: {preset}"),
     ("window.record", "Record window..."),
     ("window.record_confirm", "Confirm record window"),

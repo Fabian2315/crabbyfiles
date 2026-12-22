@@ -290,9 +290,15 @@ pub mod recovery_kit;
 pub mod restore_compare;
 pub mod restore_remap;
 pub mod restore_tags;
+pub mod resume;
+pub use resume::{
+    find_resumable, job_fingerprint, load_checkpoint, parse_checkpoint, Checkpoint, CheckpointFile,
+    ResumablePartial, CHECKPOINT_NAME, MAX_CHECKPOINT_BYTES,
+};
 pub mod shared_store;
 pub mod target_health;
 pub mod timeline;
+pub mod transfer_enforce;
 pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
@@ -303,7 +309,8 @@ pub use backup_set::{
 };
 pub use catalog_search::{
     catalog_search_path, load_catalog_search, pattern_matches as catalog_pattern_matches,
-    save_catalog_search, CatalogQuery, CatalogSearchBook,
+    save_catalog_search, search_across_jobs, CatalogQuery, CatalogSearchBook, CrossJobHit,
+    CrossJobSearch,
 };
 pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
@@ -371,6 +378,7 @@ pub use timeline::{
     SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
     TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
 };
+pub use transfer_enforce::{pacing_rate_kib, window_gate, EnvState, Pacer, ThrottleBucket};
 pub use transfer_window::{
     clock_label, load_window, parse_clock, save_window, window_path, MeteredPolicy, TransferWindow,
     WindowAssessment,
@@ -1948,7 +1956,7 @@ pub(crate) fn is_lower_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -1962,7 +1970,7 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> Option<String> {
+pub(crate) fn unescape(s: &str) -> Option<String> {
     // Strict inverse of escape(): only %25/%09/%0A/%0D decode.
     // Any other %XX (%2F separator, %2e dot, %00, lowercase
     // spellings) is a forged second spelling of a manifest
@@ -2975,6 +2983,15 @@ pub struct RunReport {
     /// configured with `signing-key-file` (Leap-25); the
     /// snapshot's `manifest.sig` was written before landing.
     pub signed_key_id: Option<String>,
+    /// Snapshot id of the interrupted run this run resumed
+    /// (see [`resume`]), when a checkpointed `.partial-` was
+    /// adopted. The landed snapshot carries that id.
+    pub resumed_from_snapshot_id: Option<String>,
+    /// Files reused from the interrupted run's checkpoint
+    /// without re-ingesting (scan hash matched, chunks present).
+    pub resumed_files: usize,
+    /// Bytes those resumed files hold.
+    pub resumed_bytes: u64,
 }
 
 /// Phase of a running backup, reported through
@@ -3047,6 +3064,27 @@ pub fn run_backup_with_progress(
     // ingest so a missing/corrupt key file fails the run
     // with no snapshot created, never an unsigned snapshot
     // the operator believes is signed.
+    // Transfer-window pacing (transfer_enforce): a recorded
+    // throttle paces newly ingested bytes in every run,
+    // manual included; the hours/pause gate is the daemon
+    // tick's, so a human standing here is never trapped.
+    // A corrupt/mismatched policy fails closed before ingest
+    // rather than running unpaced against recorded intent.
+    // Metered state is unknown (no host probe yet), which
+    // fails slow to the metered rate, never fast.
+    let mut pacer = match transfer_enforce::pacing_rate_kib(
+        &job.job_dir(),
+        &job.id,
+        transfer_enforce::EnvState::UNKNOWN,
+    ) {
+        Ok(Some(rate)) => transfer_enforce::Pacer::new(rate),
+        Ok(None) => None,
+        Err(e) => {
+            return invalid(format!(
+                "transfer window policy unusable, backup not started: {e}"
+            ))
+        }
+    };
     let signing_seed = match &job.signing_key_file {
         Some(path) => Some(signing::load_signing_seed(path).map_err(|e| {
             BackupError::Invalid(format!(
@@ -3107,22 +3145,52 @@ pub fn run_backup_with_progress(
     // planted symlink redirects every snapshot outside the
     // destination the user chose.
     ensure_real_dir(&snapshots_dir)?;
-    let mut snapshot_id = base_id.clone();
-    let mut n = 2;
-    while fs::symlink_metadata(snapshots_dir.join(&snapshot_id)).is_ok() {
-        snapshot_id = format!("{base_id}-{n}");
-        n += 1;
-    }
-    let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
-    if fs::symlink_metadata(&partial).is_ok() {
-        return invalid(format!(
-            "leftover partial snapshot {} - discard it (discard_partial_snapshots) and retry; ingested chunks are reused",
-            partial.display()
-        ));
-    }
+    // Interrupted-backup resume: adopt the newest checkpointed
+    // partial for this exact job shape, completing into it
+    // under the interrupted run's snapshot id. Non-matching
+    // partials are left untouched (list/discard surfaces own
+    // them); a fresh run never deletes one implicitly.
+    let resumable = resume::find_resumable(job, &snapshots_dir);
+    let (snapshot_id, partial, checkpoint_files, resumed_from) = match resumable {
+        Some(found) => {
+            let id = found.checkpoint.snapshot_id.clone();
+            (
+                id.clone(),
+                found.partial_dir,
+                found.checkpoint.files,
+                Some(id),
+            )
+        }
+        None => {
+            let mut snapshot_id = base_id.clone();
+            let mut n = 2;
+            while fs::symlink_metadata(snapshots_dir.join(&snapshot_id)).is_ok() {
+                snapshot_id = format!("{base_id}-{n}");
+                n += 1;
+            }
+            let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
+            if fs::symlink_metadata(&partial).is_ok() {
+                return invalid(format!(
+                    "leftover partial snapshot {} - discard it (discard_partial_snapshots) and retry; ingested chunks are reused",
+                    partial.display()
+                ));
+            }
+            fs::create_dir(&partial)?;
+            (snapshot_id, partial, Default::default(), None)
+        }
+    };
     let files_root = partial.join("files");
-    fs::create_dir(&partial)?;
-    fs::create_dir(&files_root)?;
+    ensure_real_dir(&files_root)?;
+    // Checkpoint journal: created before ingest on a fresh
+    // partial, reopened (torn tail truncated) on an adopted
+    // one. A journal that cannot be written fails the run
+    // before ingest rather than silently losing resumability.
+    let mut checkpoint_writer = if resumed_from.is_some() {
+        resume::CheckpointWriter::resume(&partial)?
+    } else {
+        resume::CheckpointWriter::create(&partial, job, &snapshot_id, now_unix)?
+    };
+    let (mut resumed_files, mut resumed_bytes) = (0usize, 0u64);
 
     let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
     let store = job.chunk_store_dir();
@@ -3135,6 +3203,10 @@ pub fn run_backup_with_progress(
                  stats: &mut dedup::IngestStats,
                  copied_files: &mut usize,
                  fully_deduped_files: &mut usize,
+                 pacer: &mut Option<transfer_enforce::Pacer>,
+                 checkpoint_writer: &mut resume::CheckpointWriter,
+                 resumed_files: &mut usize,
+                 resumed_bytes: &mut u64,
                  progress: &mut dyn FnMut(&BackupProgress) -> bool|
      -> Result<()> {
         let mut files_done = 0usize;
@@ -3170,6 +3242,25 @@ pub fn run_backup_with_progress(
             }
             files_done += 1;
             bytes_done += entry.size;
+            // Resumed file: the interrupted run already ingested
+            // it, the fresh scan just proved the source bytes are
+            // identical (size + SHA-256), and every recorded
+            // chunk is still in the store. Reuse the references
+            // without re-reading/re-chunking the source. Already
+            // in the journal, so no new checkpoint record.
+            if let Some(done) = checkpoint_files.get(&entry.rel_path).filter(|done| {
+                done.size == entry.size
+                    && done.sha256_hex == entry.sha256_hex
+                    && dedup::chunks_present(&store, &done.chunks)
+            }) {
+                entry.chunks = done.chunks.clone();
+                stats.reused_chunks += done.chunks.len();
+                stats.reused_bytes += entry.size;
+                *fully_deduped_files += 1;
+                *resumed_files += 1;
+                *resumed_bytes += entry.size;
+                continue;
+            }
             // Unchanged file whose previous references are still
             // in the store: reuse them without re-reading the
             // source. A missing chunk falls through to ingest,
@@ -3189,6 +3280,7 @@ pub fn run_backup_with_progress(
                     stats.reused_chunks += prev.chunks.len();
                     stats.reused_bytes += entry.size;
                     *fully_deduped_files += 1;
+                    checkpoint_writer.record(entry)?;
                     continue;
                 }
             }
@@ -3200,6 +3292,11 @@ pub fn run_backup_with_progress(
                 ));
             }
             entry.chunks = refs;
+            // Pace only bytes actually written to the store;
+            // deduped/reused content transfers nothing.
+            if let Some(pacer) = pacer.as_mut() {
+                pacer.pace(file_stats.new_bytes);
+            }
             stats.new_chunks += file_stats.new_chunks;
             stats.reused_chunks += file_stats.reused_chunks;
             stats.new_bytes += file_stats.new_bytes;
@@ -3211,6 +3308,7 @@ pub fn run_backup_with_progress(
             } else {
                 *fully_deduped_files += 1;
             }
+            checkpoint_writer.record(entry)?;
         }
         Ok(())
     };
@@ -3220,6 +3318,10 @@ pub fn run_backup_with_progress(
         &mut stats,
         &mut copied_files,
         &mut fully_deduped_files,
+        &mut pacer,
+        &mut checkpoint_writer,
+        &mut resumed_files,
+        &mut resumed_bytes,
         progress,
     ) {
         // Best-effort cleanup of the partial we just created.
@@ -3263,6 +3365,30 @@ pub fn run_backup_with_progress(
             },
         );
         return invalid(format!("backup of {:?} cancelled", job.name));
+    }
+    // Ingest is complete: sync and remove the checkpoint so
+    // the landed snapshot is exactly its manifest. A failure
+    // here fails the run like a signing failure -- landing a
+    // snapshot that still carries a resume journal would make
+    // verify report unexplained content.
+    if let Err(e) = checkpoint_writer
+        .finish()
+        .and_then(|()| fs::remove_file(partial.join(resume::CHECKPOINT_NAME)).map_err(Into::into))
+    {
+        remove_partial_dir(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: format!("checkpoint finalization failed: {e}"),
+            },
+        );
+        return Err(e);
     }
     let manifest = SnapshotManifest {
         version: MANIFEST_VERSION,
@@ -3335,9 +3461,17 @@ pub fn run_backup_with_progress(
             snapshot_id: snapshot_id.clone(),
             files: manifest.files.len(),
             bytes: manifest.total_bytes(),
-            message: match &signed_key_id {
-                Some(key) => format!("{}; manifest signed (key {key})", diff.summary()),
-                None => diff.summary(),
+            message: {
+                let mut message = diff.summary();
+                if let Some(from) = &resumed_from {
+                    message.push_str(&format!(
+                        "; resumed interrupted backup {from}: {resumed_files} files ({resumed_bytes} bytes) reused from checkpoint"
+                    ));
+                }
+                if let Some(key) = &signed_key_id {
+                    message.push_str(&format!("; manifest signed (key {key})"));
+                }
+                message
             },
         },
     )?;
@@ -3378,6 +3512,9 @@ pub fn run_backup_with_progress(
         skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
         signed_key_id,
+        resumed_from_snapshot_id: resumed_from,
+        resumed_files,
+        resumed_bytes,
     })
 }
 
@@ -6357,6 +6494,13 @@ pub struct Args {
     /// recompute recorded query counts from the job's real
     /// snapshot manifests and save the refreshed book.
     pub catalog_refresh: bool,
+    /// `--catalog-search-all <pattern> [--jobs <path>]
+    /// [--catalog-limit <n>]`: search one pattern across every
+    /// job's snapshot manifests in the jobs file (Leap-47
+    /// cross-job completion); exact totals, bounded hits,
+    /// deleted-since marking. Read-only; nothing restored.
+    pub catalog_search_all: Option<String>,
+    pub catalog_limit: Option<u64>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -7086,7 +7230,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--notification-rules"
             | "--notification-add"
             | "--catalog-search"
-            | "--catalog-add" => {
+            | "--catalog-add"
+            | "--catalog-search-all"
+            | "--catalog-limit" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -7153,6 +7299,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--notification-add" => a.notification_add = Some(v),
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
+                    "--catalog-search-all" => a.catalog_search_all = Some(v),
+                    "--catalog-limit" => {
+                        a.catalog_limit = Some(parse_canonical_u64(&v).ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "--catalog-limit needs a count, got {v:?}"
+                            ))
+                        })?)
+                    }
                     "--window-bytes" => {
                         a.window_bytes = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
@@ -7461,6 +7615,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     }
     if a.catalog_refresh && a.catalog_search.is_none() {
         return invalid("--catalog-refresh needs --catalog-search <job-dir>");
+    }
+    if a.catalog_limit.is_some() && a.catalog_search_all.is_none() {
+        return invalid("--catalog-limit needs --catalog-search-all <pattern>");
+    }
+    if a.catalog_search_all.is_some()
+        && (a.catalog_search.is_some() || a.catalog_add.is_some() || a.catalog_refresh)
+    {
+        return invalid(
+            "--catalog-search-all cannot be combined with --catalog-search/--catalog-add/--catalog-refresh",
+        );
     }
     if a.catalog_refresh && a.catalog_add.is_some() {
         return invalid(
@@ -7809,6 +7973,16 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    (dir = job dir) recomputes counts
                    from real snapshot manifests and
                    saves them; nothing is restored
+  --catalog-search-all <pattern> [--jobs <path>]
+                   [--catalog-limit <n>]
+                   Search one pattern across every
+                   job's snapshot manifests in the
+                   jobs file: distinct (job, path,
+                   kind) matches, newest snapshot,
+                   deleted-since marking, exact
+                   totals with bounded hits
+                   (default limit 100). Read-only;
+                   nothing is restored
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
@@ -9635,6 +9809,27 @@ mod tests {
         assert_eq!(a.theme, Some(ThemeChoice::Dark));
         assert!(a.once);
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        let a = parse_args(
+            ["--catalog-search-all", "invoice", "--catalog-limit", "25"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.catalog_search_all.as_deref(), Some("invoice"));
+        assert_eq!(a.catalog_limit, Some(25));
+        assert!(parse_args(["--catalog-limit", "25"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(
+            ["--catalog-search-all", "x", "--catalog-search", "dir"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            ["--catalog-search-all", "x", "--catalog-limit", "01"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
         let a = parse_args(
             [
                 "--add-job",

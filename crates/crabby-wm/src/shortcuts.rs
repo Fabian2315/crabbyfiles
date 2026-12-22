@@ -255,9 +255,9 @@ impl WmAction {
         match self {
             WmAction::AltTabNext => "Alt-Tab switcher (next)".into(),
             WmAction::AltTabPrev => "Alt-Tab switcher (previous)".into(),
-            WmAction::SwitchWorkspace(i) => format!("Switch to workspace {}", i + 1),
+            WmAction::SwitchWorkspace(i) => format!("Switch to workspace {}", i.saturating_add(1)),
             WmAction::MoveWindowToWorkspace(i) => {
-                format!("Move window to workspace {}", i + 1)
+                format!("Move window to workspace {}", i.saturating_add(1))
             }
             WmAction::FocusDirection(d) => format!("Focus {d:?}"),
             WmAction::Snap(z) => format!("Snap: {}", z.label()),
@@ -302,8 +302,14 @@ impl ShortcutRegistry {
     }
 
     /// Rebind: replace any existing binding for the chord.
+    /// An invalid chord (empty / modifier-only, as `register`
+    /// refuses) is a no-op: rebind must not become the
+    /// back door that installs un-fireable bindings.
     pub fn rebind(&mut self, chord: Chord, action: WmAction) {
         let chord = chord.canonical();
+        if !chord.is_valid() {
+            return;
+        }
         self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.push((chord, action));
     }
@@ -555,5 +561,27 @@ mod proof170_tests {
         ] {
             assert_eq!(Chord::parse(ok).unwrap().format(), ok);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_rebind_refuses_invalid_chords_and_describe_saturates() {
+        let mut r = ShortcutRegistry::new();
+        r.rebind(Chord::new("Shift"), WmAction::Minimize);
+        r.rebind(Chord::new(""), WmAction::Minimize);
+        assert!(r.lookup(&Chord::new("Shift")).is_none());
+        assert!(r.lookup(&Chord::new("")).is_none());
+        assert!(r.entries().is_empty());
+        // Valid rebind still replaces.
+        r.rebind(Chord::sup("1"), WmAction::Minimize);
+        r.rebind(Chord::sup("1"), WmAction::ToggleMaximize);
+        assert_eq!(r.entries().len(), 1);
+        assert!(!WmAction::SwitchWorkspace(usize::MAX).describe().is_empty());
+        assert!(!WmAction::MoveWindowToWorkspace(usize::MAX)
+            .describe()
+            .is_empty());
     }
 }

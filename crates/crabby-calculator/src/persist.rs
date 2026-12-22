@@ -105,9 +105,25 @@ fn sanitized_expanded_len(text: &str) -> usize {
             'π' => 2,
             'τ' | 'φ' => 3,
             '√' => 4,
+            // Superscript run expands to `^` plus digits.
+            '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻' => 2,
             _ => 1,
         })
         .sum()
+}
+
+/// A ui-unit record is only meaningful if the category
+/// exists and both unit indices are inside it; `63 63 63`
+/// is a forged record, not a selection.
+fn valid_ui_unit(cat: usize, from: usize, to: usize) -> bool {
+    crate::convert::CATEGORIES
+        .get(cat)
+        .is_some_and(|c| from < c.units.len() && to < c.units.len())
+}
+
+/// A ui-prog value must fit its word size.
+fn valid_ui_prog(bits: u32, value: u64) -> bool {
+    matches!(bits, 8 | 16 | 32 | 64) && (bits == 64 || value < (1u64 << bits))
 }
 
 fn angle_key(mode: AngleMode) -> &'static str {
@@ -297,24 +313,48 @@ pub fn serialize_full(
         out.push_str(&format!("history {result:?} {expression}\n"));
     }
     if let Some(graph) = graph {
-        let functions: Vec<&GraphFunction> =
-            graph.functions.iter().take(MAX_GRAPH_FUNCTIONS).collect();
+        // Skip overlong functions whole, like history: a
+        // truncated graph function is a different function.
+        let functions: Vec<(usize, &GraphFunction, String)> = graph
+            .functions
+            .iter()
+            // Bounded scan: later valid functions fill the
+            // cap when earlier ones are skipped whole.
+            .take(MAX_GRAPH_FUNCTIONS * 16)
+            .enumerate()
+            .filter_map(|(i, f)| {
+                if sanitized_expanded_len(&f.expr) > MAX_GRAPH_EXPRESSION {
+                    return None;
+                }
+                let expr = crate::calc::sanitize(&f.expr);
+                (expr.len() <= MAX_GRAPH_EXPRESSION).then_some((i, f, expr))
+            })
+            .take(MAX_GRAPH_FUNCTIONS)
+            .collect();
         // An empty graph writes no graph records: a bare
         // graph-selected/graph-range is (rightly) refused by
         // the loader as orphaned.
         if !functions.is_empty() {
-            for f in &functions {
-                let expr: String = crate::calc::sanitize(&f.expr)
-                    .chars()
-                    .take(MAX_GRAPH_EXPRESSION)
-                    .collect();
+            for (_, f, expr) in &functions {
                 out.push_str(&format!(
                     "graph {} {}\n",
                     if f.visible { 1 } else { 0 },
                     expr
                 ));
             }
-            let selected = graph.selected.min(functions.len() - 1);
+            // Remap the selection onto the kept functions:
+            // its own position if kept, else the next kept
+            // function (or the last).
+            let selected = functions
+                .iter()
+                .position(|(i, _, _)| *i == graph.selected)
+                .unwrap_or_else(|| {
+                    functions
+                        .iter()
+                        .filter(|(i, _, _)| *i < graph.selected)
+                        .count()
+                        .min(functions.len() - 1)
+                });
             out.push_str(&format!("graph-selected {selected}\n"));
             if graph.range.is_finite() {
                 let range = graph.range.clamp(MIN_GRAPH_RANGE, MAX_GRAPH_RANGE);
@@ -341,7 +381,7 @@ pub fn serialize_full(
             out.push_str(&format!("ui-lang {lang}\n"));
         }
         if let Some((cat, from, to, value)) = &ui.unit {
-            if *cat < 64 && *from < 64 && *to < 64 && value.len() <= 32 && !value.is_empty() {
+            if valid_ui_unit(*cat, *from, *to) && value.len() <= 32 && !value.is_empty() {
                 out.push_str(&format!(
                     "ui-unit {cat} {from} {to} {}\n",
                     encode_text(value)
@@ -350,7 +390,7 @@ pub fn serialize_full(
         }
         if let Some((base, bits, value)) = &ui.prog {
             if matches!(base.as_str(), "hex" | "dec" | "oct" | "bin")
-                && matches!(bits, 8 | 16 | 32 | 64)
+                && valid_ui_prog(*bits, *value)
             {
                 out.push_str(&format!("ui-prog {base} {bits} {value}\n"));
             }
@@ -619,7 +659,7 @@ pub fn deserialize_full_into(
                 }
                 let num = |i: usize| fields[i].parse::<usize>().ok();
                 let (cat, from, to) = match (num(0), num(1), num(2)) {
-                    (Some(a), Some(b), Some(c)) if a < 64 && b < 64 && c < 64 => (a, b, c),
+                    (Some(a), Some(b), Some(c)) if valid_ui_unit(a, b, c) => (a, b, c),
                     _ => return Err(bad("ui-unit")),
                 };
                 let value = decode_text(fields[3])
@@ -642,6 +682,7 @@ pub fn deserialize_full_into(
                 let value: u64 = it
                     .next()
                     .and_then(|v| v.parse().ok())
+                    .filter(|v| valid_ui_prog(bits, *v))
                     .ok_or_else(|| bad("ui-prog value"))?;
                 if !matches!(base, "hex" | "dec" | "oct" | "bin") || it.next().is_some() {
                     return Err(bad("ui-prog"));
@@ -1037,7 +1078,9 @@ mod tests {
         assert_eq!(back_calc.history[HISTORY_CAP - 1].result, 209.0);
         assert_eq!(back.functions.len(), MAX_GRAPH_FUNCTIONS);
         assert_eq!(back.selected, MAX_GRAPH_FUNCTIONS - 1);
-        assert_eq!(back.functions[0].expr.len(), MAX_GRAPH_EXPRESSION);
+        // Overlong first function skipped whole, not
+        // truncated; later valid functions fill the cap.
+        assert_eq!(back.functions[0].expr, "x+1");
         assert_eq!(back.range, MIN_GRAPH_RANGE);
         // Range above the cap clamps down; non-finite omits.
         for (range, expected) in [(5000.0, Some(MAX_GRAPH_RANGE)), (f64::NAN, None)] {

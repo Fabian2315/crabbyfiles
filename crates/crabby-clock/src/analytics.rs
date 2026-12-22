@@ -151,10 +151,13 @@ pub struct MeetingSlot {
 /// 07:00 or after 20:00 count quadruple. A stated heuristic
 /// for ranking/rotation, not a physiological claim.
 pub fn meeting_pain(local_start_min: u32, duration_min: u32) -> u32 {
-    let start = local_start_min.min(1440);
-    if start >= 1440 {
-        return 0;
+    // 1440 is midnight (start of day), not a free slot; a
+    // start beyond that is forged and saturates instead of
+    // claiming a perfectly comfortable meeting.
+    if local_start_min > 1440 {
+        return u32::MAX;
     }
+    let start = local_start_min % 1440;
     // Whole days contribute the same band total (3240);
     // the remainder is walked minute-by-minute across
     // midnight instead of truncating at 24:00, so a 23:00
@@ -219,7 +222,9 @@ pub fn plan_meetings(
     }
     let limit = limit.clamp(1, 200);
     let step_secs = step_min as i64 * 60;
-    let horizon = from_unix + days as i64 * 86_400;
+    // Slots may not end past the supported instant range,
+    // even when the requested horizon crosses it.
+    let horizon = (from_unix + days as i64 * 86_400).min(MAX_ANALYTICS_UNIX + 1);
     // First candidate aligned to the step grid at/after from.
     let mut t = from_unix.div_euclid(step_secs) * step_secs;
     if t < from_unix {
@@ -1001,7 +1006,8 @@ pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i
                 if from < win_end {
                     let available = win_end - from;
                     if remaining <= available {
-                        return Some(from + remaining);
+                        let result = from + remaining;
+                        return unix_in_range(result).then_some(result);
                     }
                     remaining -= available;
                 }
@@ -1011,7 +1017,8 @@ pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i
                 if from > win_start {
                     let available = from - win_start;
                     if remaining <= available {
-                        return Some(from - remaining);
+                        let result = from - remaining;
+                        return unix_in_range(result).then_some(result);
                     }
                     remaining -= available;
                 }
@@ -1908,6 +1915,6 @@ mod tests {
         assert_eq!(season_events(i64::MAX), None);
         // Pain at boundaries.
         assert_eq!(meeting_pain(0, 1440), 4 * 420 + 2 * 120 + 2 * 180 + 4 * 240);
-        assert_eq!(meeting_pain(u32::MAX, u32::MAX), 0);
+        assert_eq!(meeting_pain(u32::MAX, u32::MAX), u32::MAX);
     }
 }

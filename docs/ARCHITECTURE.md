@@ -92,7 +92,7 @@ failure learning) — each under `crates/<name>`.
 | Crate | Role |
 |---|---|
 | `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
-| `crates/crabby-agent` | Semantic action bus: unified registry (1292 typed actions), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent` | Semantic action bus: unified registry (1295 typed actions), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
 | `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
 
 Excluded from the workspace (quarantined, own lockfiles):
@@ -151,10 +151,10 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
 **3,117 screenshots** in `screenshots/`, agent registry at
-**1292 typed actions** (measured recount 2026-12-19 integrator
-landing: 739 fold-in measure + 6 office verbs + process_report
-+ write_metadata_copy + 14 facade descriptors auto-counted
-from main/Remy Leap-12/13;
+**1295 typed actions** (1292 measured recount 2026-12-19
+integrator landing, +1 `search.explain_query` 2026-12-22,
++1 `files.folder_customization` 2026-12-22;
+catalog pin test in `crates/crabby-agent/src/apps.rs`;
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Historical
 2026-12-16 snapshot (superseded, not a current count): ~528k lines
@@ -183,7 +183,7 @@ Silicon. Live detail: `docs/TRACKER.md`.
 | macOS | Cocoa backend runs in CI on Apple Silicon (full tests + GUI smoke); unsigned `.app` via `packaging/macos/make-app.sh`; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Suite apps (18 standalone apps; 19 core apps including Files, see crate map) | In tree on shared engine, screenshot-verified Light/Dark/Glass (`screenshots/apps/`); depth varies by app, not yet a daily-driver suite on real hardware |
 | Shell layer + Settings/Control Panel | In tree (taskbar/launcher/notifications/quick settings/search/widgets/wm, lock/login previews); VM/screenshot-verified, not a replacement session on real hardware yet |
-| Agent semantic API | Registry 1292 typed actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
+| Agent semantic API | Registry 1295 typed actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
 | Distro spin + installer | Debian live-ISO prototype, CI-built/QEMU boot-tested; installer prototype is dry-run only, never writes disks (`docs/DISTRO.md`) |
 | Compatibility (Proton/Wine/VM) | Detection + dry-run launch/seamless-VM plans (`crabby-compat`); no real Proton/Wine/VM launch verified yet |
 | Rust kernel | Quarantined research (`research/kernel`, excluded from workspace); long-term, not a shipped OS |

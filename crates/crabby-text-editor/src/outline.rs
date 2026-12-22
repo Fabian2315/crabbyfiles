@@ -99,17 +99,10 @@ fn sanitize_name(name: &str) -> Option<String> {
     let mut out = String::new();
     let mut last_space = true; // also trims the front
     for ch in name.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{061c}'
-                    | '\u{feff}'
-                    | '\u{00ad}'
-            )
-        {
+        // Canonical invisible-format set (proof9): the local
+        // copy missed word joiner, invisible operators,
+        // deprecated formats, tags, Egyptian, noncharacters.
+        if crate::unicode_audit::is_display_hostile(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -1495,5 +1488,11 @@ mod hardening_tests {
         );
         let names: Vec<String> = d.outline().into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["main#x", "section#app"]);
+    }
+    #[test]
+    fn proof9_sanitize_name_canonical_format_set() {
+        assert_eq!(sanitize_name("\u{e0041}\u{2060}"), None);
+        assert_eq!(sanitize_name("a\u{13430}b"), Some("ab".to_string()));
+        assert_eq!(sanitize_name("a\u{2061}\u{fff9}b"), Some("ab".to_string()));
     }
 }

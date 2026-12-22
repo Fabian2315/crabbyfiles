@@ -1513,7 +1513,7 @@ impl App {
                 },
             ],
             warnings: vec![
-                "POP3 server pop.example.com:995 offered; Crabby has no POP3 client, so it cannot be used".into(),
+                "POP3 server pop.example.com:995 offered; POP3 account setup is not wired yet, so it cannot be selected".into(),
             ],
         };
         let _ = form.apply_discovery(&found);

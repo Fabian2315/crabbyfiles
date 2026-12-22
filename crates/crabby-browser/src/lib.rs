@@ -80,9 +80,16 @@
 //! socket wiring are still owed (see GAPS.md).
 //! [`extensions`] adds the web-extension manifest model
 //! (MV2/MV3 `manifest.json` parse/validate, Chrome match
-//! patterns, permission-risk/install-consent inventory);
-//! there is no extension runtime, install, or `chrome.*` API
-//! yet (see GAPS.md).
+//! patterns, permission-risk/install-consent inventory), and
+//! [`extension_package`] the package layer above it: CRX3
+//! (RSA/ECDSA proof verification, `crx_id` binding, extension
+//! ID derivation), legacy CRX2, and plain-zip sideload
+//! packages opened under zip-slip/bomb guards, cross-checked
+//! against their manifest (referenced files, declarativeNet-
+//! Request rulesets, `_locales` `__MSG_` resolution), with a
+//! contained unpack writer. Inspecting/unpacking grants and
+//! executes nothing; there is still no extension runtime or
+//! `chrome.*` API (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -127,6 +134,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_package;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -208,10 +216,12 @@ pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, computed_style_at,
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
-    fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
-    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
+    fetch_binary_fetched_with_referrer, fetch_binary_from, fetch_binary_with_referrer,
+    fetch_download, fetch_from, fetch_from_with_policy, fetch_range, fetch_request,
+    fetch_request_from, fetch_subresource, fetch_subresource_from,
     fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
-    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
+    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document,
+    layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
     open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
@@ -226,6 +236,13 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extension_package::{
+    extension_id_from_crx_id, extension_id_from_public_key, inspect_package,
+    is_valid_extension_id, unpacked_extension_id, ExtensionPackage, LoadedRuleset,
+    PackageEntry, PackageFormat, PackageReport, SignatureStatus, UnpackReport,
+    MAX_CRX_HEADER_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES,
+    MAX_PACKAGE_PATH_CHARS, MAX_PACKAGE_RATIO, MAX_PACKAGE_TOTAL_BYTES,
 };
 pub use extensions::{
     glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
@@ -290,7 +307,10 @@ pub use mirror::{
     AboutLayout, AutofillLayout, AutofillRowLayout, DialogButtons, FindBarLayout, MRect,
     PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
-pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
+pub use netstate::{
+    schemeful_site, CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext,
+    CookieJar, HttpCache, NetState, RequestCacheDirectives, SameSite, LAX_ALLOW_UNSAFE_SECS,
+};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{
     apply_expiry_sweep, canonical_origin, parent_origins, plan_expiry_sweep, plan_reset,
@@ -382,8 +402,9 @@ pub use webapi::{
 };
 
 pub use transport_security::{
-    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore, NosniffKind,
-    ReferrerPolicy,
+    content_type_essence, cross_origin_isolated, embedding_block, framing_block, has_nosniff,
+    is_secure_context_url, nosniff_block, referrer_header, schemeful_same_site, Coep, Coop, Corp,
+    EmbedMode, HstsStore, NosniffKind, PermissionsPolicy, ReferrerPolicy, XFrameOptions,
 };
 pub use urlpattern::{
     ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,

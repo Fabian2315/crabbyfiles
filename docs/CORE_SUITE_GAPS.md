@@ -8,6 +8,86 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Notes preferences / Organize reach (2026-12-22, chief lane 5)
+
+- Closed: sort order and panel state were session-only, and
+  Organize move covered Unfiled + first three notebooks (tag
+  rows busiest three). Theme/sort/panel/view/locale/selection
+  now persist in a strict, atomic, corrupt-never-overwritten
+  `<store>.prefs` sidecar (explicit CLI/env wins, vanished
+  targets fall back, unknown lines preserved); move targets
+  and tag rows page through everything. VM tests only.
+- Still open: window size/position and list scroll not
+  persisted; reminders still do not fire while closed; no
+  real-hardware proof.
+## Files/PDF info dictionary (2026-12-22, chief lane 1)
+
+- Closed: PDF metadata was read-only in Properties (documented
+  honest gap in `docs/EXPLORER_PROPERTIES.md`). Core `properties`
+  now reads/edits/strips the document-information dictionary
+  (Title/Author/Subject/Keywords/CreationDate) via an appended
+  incremental update — original bytes untouched, unknown keys
+  preserved, info created when absent, classic-xref and
+  xref-stream trailers, PDFDocEncoding/UTF-16BE strings, XMP
+  catalog reference removed on strip — through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain it with no catalog change. VM tests
+  only.
+- Still open: encrypted/signed PDFs refused; Album/Track/
+  Composer have no info equivalent; XMP packet contents not
+  edited and earlier revisions retain stripped values until a
+  rewrite; one Ghostscript-produced PDF verified via poppler
+  `pdfinfo`, broader producer corpus still owed.
+
+## Files/Checksum manifests (2026-12-22, chief lane 1)
+
+- Closed: checksum create/verify was SHA-256-only, so the
+  `MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`/`*.sfv`/sidecar manifests
+  real downloads ship failed to parse or were not recognized.
+  Core `checksum` now carries per-entry `ChecksumAlg`
+  (SHA-256/512/384 + legacy SHA-1/MD5/CRC-32), parses GNU by
+  digest length, BSD tags, SFV, mixed manifests, and
+  bare-digest sidecars by file name; lookup is strongest-first;
+  weak cleans are labelled weak in Explorer status (7 locales)
+  and counted in the agent `weak_ok` field. VM tests only.
+- Still open: no SHA-224/BLAKE2 manifest support; create UI
+  still offers SHA-256 only (core can build the others);
+  no verification against a real-download manifest corpus
+  (Debian/Ubuntu release files) yet.
+## Files/Folder customization (2026-12-22, chief lane 1)
+
+- Closed: `desktop.ini` / `.directory` folder customization
+  was unreadable. Core `folder_custom` now parses both
+  (bounded, hostile-input diagnostics, UTF-16/UTF-8/legacy
+  decoding), classifies icon references without loading
+  them, merges desktop.ini over .directory, refuses symlinked
+  customization files, and writes desktop.ini
+  merge-preservingly and atomically. Read-only agent verb
+  `files.folder_customization` (catalog 1293). VM tests only.
+- Still open: GUI wiring (listing display names/icons,
+  Properties > Customize tab) not done; `@module,-id`
+  resource strings reported, not resolved; icons classified,
+  not decoded/rendered; Windows hidden/system attributes +
+  folder read-only bit not set on non-Windows hosts; no
+  real-Windows/Dolphin proof yet.
+## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
+- Closed: the filename portability audit compared siblings
+  only under Windows equivalence, so NFC/NFD pairs (one name
+  on APFS/HFS+) audited clean and safe-rename suggestions
+  could collide by normalization alone. `namecheck` now also
+  checks canonical equivalence and reports a distinct
+  `normalization-collision` issue through the existing
+  `files.name_audit` verb and Explorer dialog; suggestions
+  and fix-row destination checks avoid both equivalences.
+  VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table (ligature over-fold documented in `namecheck`);
+  folder-compare's relative-path equivalence key is still
+  Windows-only, so compare/sync does not yet flag a pair
+  differing only by normalization; non-UTF-8 names are still
+  lossy in the tree walk. No real APFS/NTFS proof yet.
+
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 
 - Closed: archive-as-folder rows were rebuilt per navigation
@@ -488,7 +568,7 @@ whole wired surfaces and were NOT rebuilt:
 | Sheets array formulas manager | Partial base (import.rs array-formula handling, spill.rs); no manager — remains unaudited depth, not built |
 | Writer TOC manager | Wired in part (contents/live-contents actions, export TOC); no recorded TOC manager — remains unaudited depth, not built |
 | Slides handout master | Wired (handouts.rs Leap-41 layout/page plan) |
-| Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
+| Backup bandwidth schedule execution | Enforced 2026-12-22 (transfer_enforce.rs: stated-zone tick hours/pause gate + run pacing; OS metered/battery probe still owed, unknown fails closed/slow) |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
 | Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |

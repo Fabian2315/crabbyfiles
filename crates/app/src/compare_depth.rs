@@ -1399,8 +1399,8 @@ impl App {
     /// Rename the given rows to their suggestions. Each target is
     /// re-validated against the live folder: source must still
     /// exist with that exact name, destination must be free
-    /// (exact and Windows-equivalence), suggestion must itself
-    /// audit clean. Failures are counted, never overwritten.
+    /// (exact, Windows- and normalization-equivalence),
+    /// suggestion must itself audit clean. Failures are counted, never overwritten.
     /// Successful renames become one RenameBatch undo step.
     fn name_audit_fix_rows(&mut self, rows: Vec<NaRow>) {
         let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1422,10 +1422,12 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
-            let key = crabby_core::windows_equivalence_key(suggestion);
+            // Both equivalences: a destination that only differs
+            // from a sibling by normalization is taken on APFS
+            // even though the Windows key keeps it apart.
             let collides = siblings
                 .iter()
-                .any(|name| name != &row.name && crabby_core::windows_equivalence_key(name) == key);
+                .any(|name| name != &row.name && crabby_core::names_collide(name, suggestion));
             if row.path.symlink_metadata().is_err()
                 || dest.symlink_metadata().is_ok()
                 || collides

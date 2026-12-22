@@ -11,10 +11,13 @@
 //! power pauses transfers. Assessment is pure: given the
 //! minute of day, metered/battery state and a byte count
 //! it says allowed or paused, the effective rate, an ETA
-//! and the next allowed minute. Honest scope: this records
-//! and assesses the policy; the daemon does not yet enforce
-//! throttling or windows during a run, and the assessment
-//! says so. Persistence is strict atomic owner-only (0600)
+//! and the next allowed minute. Enforcement lives in
+//! `transfer_enforce`: the stated-zone daemon tick gates on
+//! the hours/pause policies and `run_backup` paces ingested
+//! bytes at the throttle; a manual run is paced but not
+//! hours-gated, and metered/battery state is caller-supplied
+//! (unknown fails closed/slow) until a host probe exists.
+//! Persistence is strict atomic owner-only (0600)
 //! in the job directory; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
@@ -278,6 +281,7 @@ impl TransferWindow {
             allowed,
             effective_kib_per_sec: effective,
             reasons,
+            notes: Vec::new(),
             eta_seconds,
             next_allowed_minute: next_allowed,
         })
@@ -314,7 +318,7 @@ impl TransferWindow {
         vec![
             self.summary(),
             format!("Spec: {}", self.spec()),
-            "Assessment only: the daemon does not yet enforce throttling or windows during a run."
+            "Enforced by the stated-zone daemon tick (hours/pause gate) and run pacing (throttle); manual runs are paced, not hours-gated."
                 .into(),
         ]
     }
@@ -391,6 +395,9 @@ pub struct WindowAssessment {
     pub allowed: bool,
     pub effective_kib_per_sec: u64,
     pub reasons: Vec<String>,
+    /// Non-blocking notes (e.g. unknown metered state paced
+    /// at the metered rate); empty for a plain assessment.
+    pub notes: Vec<String>,
     pub eta_seconds: Option<u64>,
     pub next_allowed_minute: Option<u32>,
 }

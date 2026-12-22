@@ -96,6 +96,17 @@ fn is_int(v: &V) -> bool {
 fn type_ok(name: &str, v: &V) -> bool {
     v.type_name() == name || (name == "integer" && is_int(v))
 }
+/// Extended numeric view: a valid JSON number lexeme whose
+/// magnitude overflows f64 (`1e999`) views as ±∞ instead of
+/// vanishing, so bounds comparisons stay honest (proof9:
+/// `as_f64` filtered non-finite to None and the numeric
+/// keywords then treated the instance as non-numeric).
+fn num_ext(v: &V) -> Option<f64> {
+    match v {
+        V::Number(raw) if crate::leap17::valid_json_number(raw) => raw.parse::<f64>().ok(),
+        _ => None,
+    }
+}
 fn uint(v: &V) -> Option<u64> {
     let n = v.as_f64()?;
     (n >= 0.0 && n.fract() == 0.0 && n <= 9.0e15).then_some(n as u64)
@@ -341,7 +352,7 @@ impl<'a> Ctx<'a> {
     }
     fn num_kw(&mut self, k: &str, v: &V, s: &V, n: f64) -> bool {
         if k == "multipleOf" {
-            return match v.as_f64() {
+            return match num_ext(v) {
                 Some(d) if d > 0.0 => {
                     let q = n / d;
                     (q - q.round()).abs() <= 1e-9 * q.abs().max(1.0)
@@ -352,9 +363,9 @@ impl<'a> Ctx<'a> {
         }
         seq!(let (is_min, excl) = (k.contains("inimum"), k.starts_with("exclusive")); let base = if is_min { "minimum" } else { "maximum" };);
         let bound = match v {
-            V::Bool(true) if excl => s.get(base).and_then(|x| x.as_f64()),
+            V::Bool(true) if excl => s.get(base).and_then(num_ext),
             V::Bool(false) if excl => None,
-            _ => match v.as_f64() {
+            _ => match num_ext(v) {
                 Some(b) => Some(b),
                 None => return self.fail(k, format!("{k} must be a number")),
             },
@@ -395,7 +406,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let plen = s.get("prefixItems").and_then(as_arr).map_or(0, |a| a.len());
-        seq!(let (obj, arr, text, num) = (as_obj(i), as_arr(i), i.as_str(), i.as_f64()); let mut ok = true;);
+        seq!(let (obj, arr, text, num) = (as_obj(i), as_arr(i), i.as_str(), num_ext(i)); let mut ok = true;);
         macro_rules! chk {
             ($k:expr, $cond:expr, $msg:expr) => {
                 ok &= $cond || self.fail($k, $msg)
@@ -427,7 +438,16 @@ impl<'a> Ctx<'a> {
                     _ => ok &= self.fail(k, "type must be a known type name or array of them"),
                 },
                 "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
-                    ok &= num.is_none_or(|n| self.num_kw(k, v, s, n));
+                    // A forged non-lexeme Number fails the
+                    // keyword instead of skipping it as
+                    // "not numeric" (proof9).
+                    ok &= match num {
+                        Some(n) => self.num_kw(k, v, s, n),
+                        None if matches!(i, V::Number(_)) => {
+                            self.fail(k, "instance number lexeme is invalid")
+                        }
+                        None => true,
+                    };
                 }
                 "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
                 | "maxProperties" => {
@@ -791,7 +811,14 @@ fn infer_values(values: &[&V], opts: &InferOptions, steps: &mut u64) -> Result<V
         seq!(let found = formats .split_whitespace() .find(|f| strings.iter().all(|t| fmt_ok(f, t) == Some(true))););
         seq!(when!( found.is_some(), members.push(kv("format", js(found.unwrap_or_default()))) ););
     }
-    if opts.include_numeric_bounds {
+    // Bounds are claimed only when every numeric sample is
+    // representable: dropping a `1e999` sample produced a
+    // schema that rejected its own sample (proof9).
+    if opts.include_numeric_bounds
+        && !values
+            .iter()
+            .any(|v| matches!(v, V::Number(_)) && v.as_f64().is_none())
+    {
         let nums: Vec<f64> = values.iter().filter_map(|v| v.as_f64()).collect();
         seq!(let lo = nums.iter().copied().reduce(f64::min); let hi = nums.iter().copied().reduce(f64::max););
         seq!(when!( lo.is_some(), members.push(kv("minimum", V::Number(fmt_num(lo.unwrap_or_default())))) ););
@@ -1424,5 +1451,19 @@ mod tests {
             assert!(!ok(r#"{"format":"time"}"#, &format!(r#""{v}""#)), "{v}");
         }
         assert!(ok(r#"{"format":"time"}"#, r#""12:00:00+01:00""#));
+    }
+    #[test]
+    fn proof9_overflow_lexeme_not_exempt_from_numeric_keywords() {
+        // 1e999 is a JSON number whose f64 view is non-finite;
+        // it must not slip past bounds as "not numeric".
+        assert!(!ok(r#"{"maximum":10}"#, "1e999"));
+        assert!(!ok(r#"{"minimum":0}"#, "-1e999"));
+        assert!(!ok(r#"{"multipleOf":2}"#, "1e999"));
+        assert!(ok(r#"{"minimum":0}"#, "1e999"));
+        assert!(ok(r#"{"maximum":10}"#, "\"x\""));
+        // Inference must not claim bounds its own samples break.
+        let schema = infer_schema(&samples("5;; 1e999")).unwrap();
+        assert!(schema.get("maximum").is_none(), "{schema:?}");
+        assert!(validate(&schema, &j("1e999")).unwrap().valid);
     }
 }

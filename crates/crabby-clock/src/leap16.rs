@@ -542,48 +542,71 @@ pub fn ntp_decode16(bytes: &[u8]) -> Option<NtpPacket16> {
         extensions: Vec::new(),
         mac: None,
     };
-    let mut at = 48usize;
-    while at < bytes.len() {
-        let remaining = bytes.len() - at;
-        let field_type = if remaining >= 2 {
-            u16::from_be_bytes([bytes[at], bytes[at + 1]])
-        } else {
-            0
-        };
-        let field_len = if remaining >= 4 {
-            u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize
-        } else {
-            0
-        };
-        let well_formed =
-            remaining >= 4 && field_len >= 4 && field_len % 4 == 0 && field_len <= remaining;
-        if !well_formed {
-            // MAC trailer: key id (4) + digest (16 or 20).
-            if remaining == 20 || remaining == 24 {
-                packet.mac = Some(bytes[at..].to_vec());
-                break;
+    // Parse the tail as extension fields, optionally with
+    // the MAC trailer starting at `mac_at`. A MAC whose
+    // first bytes look like a short extension field makes
+    // the greedy parse fail partway; backtrack and retry
+    // with the MAC at each position where a 20/24-byte
+    // trailer fits, as the doc comment promises.
+    let parse_tail = |mac_at: Option<usize>| -> Option<(Vec<NtpExtension16>, Option<Vec<u8>>)> {
+        let mut extensions = Vec::new();
+        let mut at = 48usize;
+        loop {
+            if Some(at) == mac_at {
+                return Some((extensions, Some(bytes[at..].to_vec())));
             }
-            return None;
-        }
-        if packet.extensions.len() >= MAX_NTP_EXTENSIONS16 {
-            return None;
-        }
-        // Strip at most the 0-3 alignment padding bytes:
-        // trailing zeros beyond that are real value bytes
-        // (cookie material), and stripping them shrank the
-        // field on re-encode.
-        let mut value = bytes[at + 4..at + field_len].to_vec();
-        for _ in 0..3 {
-            if value.last() == Some(&0) {
-                value.pop();
+            if at >= bytes.len() {
+                return (at == bytes.len()).then_some((extensions, None));
+            }
+            let remaining = bytes.len() - at;
+            let field_type = if remaining >= 2 {
+                u16::from_be_bytes([bytes[at], bytes[at + 1]])
             } else {
-                break;
+                0
+            };
+            let field_len = if remaining >= 4 {
+                u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize
+            } else {
+                0
+            };
+            let limit = mac_at.map_or(remaining, |m| m.saturating_sub(at));
+            let well_formed =
+                remaining >= 4 && field_len >= 4 && field_len % 4 == 0 && field_len <= limit;
+            if !well_formed {
+                // MAC trailer: key id (4) + digest (16 or 20).
+                if mac_at.is_none() && (remaining == 20 || remaining == 24) {
+                    return Some((extensions, Some(bytes[at..].to_vec())));
+                }
+                return None;
             }
+            if extensions.len() >= MAX_NTP_EXTENSIONS16 {
+                return None;
+            }
+            // Strip at most the 0-3 alignment padding bytes:
+            // trailing zeros beyond that are real value
+            // bytes (cookie material), and stripping them
+            // shrank the field on re-encode.
+            let mut value = bytes[at + 4..at + field_len].to_vec();
+            for _ in 0..3 {
+                if value.last() == Some(&0) {
+                    value.pop();
+                } else {
+                    break;
+                }
+            }
+            extensions.push(NtpExtension16 { field_type, value });
+            at += field_len;
         }
-        let _ = field_type;
-        packet.extensions.push(NtpExtension16 { field_type, value });
-        at += field_len;
-    }
+    };
+    let (extensions, mac) = parse_tail(None).or_else(|| {
+        [20usize, 24]
+            .iter()
+            .filter_map(|&mac_len| bytes.len().checked_sub(mac_len))
+            .filter(|&mac_at| mac_at >= 48 && (mac_at - 48) % 4 == 0)
+            .find_map(|mac_at| parse_tail(Some(mac_at)))
+    })?;
+    packet.extensions = extensions;
+    packet.mac = mac;
     Some(packet)
 }
 
@@ -1414,7 +1437,8 @@ pub fn nmea_parse_gsv16(sentence: &NmeaSentence16) -> Option<NmeaGsv16> {
                 }
             };
             let prn = parse_u32_field16(sentence, i)?;
-            if prn == 0 || prn > 999 {
+            if prn == 0 || prn > 999 || satellites.iter().any(|s: &NmeaSatellite16| s.prn == prn) {
+                // Duplicate PRNs refuse, as in GSA.
                 return None;
             }
             satellites.push(NmeaSatellite16 {
@@ -2751,6 +2775,10 @@ pub struct TokenBucket16 {
     capacity_milli: i64,
     refill_milli_per_sec: i64,
     tokens_milli: i64,
+    /// Sub-milli-token refill numerator carried between
+    /// polls, so polling faster than one milli-token per
+    /// interval does not discard fractional progress.
+    refill_remainder: i128,
     last_ms: Option<i64>,
 }
 
@@ -2770,6 +2798,7 @@ impl TokenBucket16 {
             capacity_milli: i64::from(capacity) * 1_000,
             refill_milli_per_sec,
             tokens_milli: i64::from(capacity) * 1_000,
+            refill_remainder: 0,
             last_ms: None,
         })
     }
@@ -2779,10 +2808,22 @@ impl TokenBucket16 {
             let elapsed = now_ms.saturating_sub(last);
             if elapsed > 0 {
                 // milli-tokens gained = elapsed_ms *
-                // refill_milli_per_sec / 1000, widened.
-                let gained = (elapsed as i128 * self.refill_milli_per_sec as i128 / 1_000)
-                    .min(i128::from(self.capacity_milli)) as i64;
-                self.tokens_milli = (self.tokens_milli + gained).min(self.capacity_milli);
+                // refill_milli_per_sec / 1000, widened, with
+                // the sub-milli remainder carried forward:
+                // truncating it each poll starved slow
+                // refills polled frequently. Once the bucket
+                // is full the excess (and remainder) is
+                // discarded, as refill while full is wasted.
+                let numerator =
+                    elapsed as i128 * self.refill_milli_per_sec as i128 + self.refill_remainder;
+                let gained = numerator / 1_000;
+                if i128::from(self.tokens_milli) + gained >= i128::from(self.capacity_milli) {
+                    self.tokens_milli = self.capacity_milli;
+                    self.refill_remainder = 0;
+                } else {
+                    self.tokens_milli += gained as i64;
+                    self.refill_remainder = numerator % 1_000;
+                }
             }
         }
         if self.last_ms.is_none_or(|last| now_ms > last) {
@@ -2921,6 +2962,17 @@ impl FixedWindow16 {
             return None;
         }
         let start = now_ms - now_ms.rem_euclid(self.window_ms);
+        if let Some(current) = self.window_start_ms {
+            if start < current {
+                // Clock oscillation must not reset the
+                // window and mint a fresh allowance.
+                return Some(LimitDecision16 {
+                    allowed: false,
+                    retry_after_ms: current + self.window_ms - now_ms,
+                    remaining: 0,
+                });
+            }
+        }
         if self.window_start_ms != Some(start) {
             self.window_start_ms = Some(start);
             self.count = 0;
@@ -2969,7 +3021,11 @@ impl SlidingWindow16 {
 
     fn prune16(&mut self, now_ms: i64) {
         let cutoff = now_ms.saturating_sub(self.window_ms);
-        self.events_ms.retain(|&at| at > cutoff && at <= now_ms);
+        // Only aged-out events drop. A backwards timestamp
+        // must not prune events recorded "in the future"
+        // relative to it, or clock oscillation mints a
+        // fresh allowance.
+        self.events_ms.retain(|&at| at > cutoff);
     }
 
     /// Admissions in the trailing window at `now_ms`.
@@ -2978,7 +3034,10 @@ impl SlidingWindow16 {
             return None;
         }
         self.prune16(now_ms);
-        Some(self.events_ms.len() as u32)
+        // Count only admissions at or before now_ms;
+        // later-stamped events stay in the log (they still
+        // occupy the limiter) but are not counted here.
+        Some(self.events_ms.iter().filter(|&&at| at <= now_ms).count() as u32)
     }
 
     pub fn try_acquire16(&mut self, now_ms: i64) -> Option<LimitDecision16> {
@@ -3275,11 +3334,17 @@ impl CircuitBreaker16 {
 
     pub fn record_success16(&mut self, now_ms: i64) -> Option<()> {
         self.state16(now_ms)?;
-        self.consecutive_failures = 0;
-        if self.state == BreakerState16::HalfOpen {
-            self.state = BreakerState16::Closed;
-            self.probes_in_flight = 0;
-            self.opened_at_ms = None;
+        match self.state {
+            BreakerState16::Closed => self.consecutive_failures = 0,
+            BreakerState16::HalfOpen if self.probes_in_flight > 0 => {
+                self.consecutive_failures = 0;
+                self.state = BreakerState16::Closed;
+                self.probes_in_flight = 0;
+                self.opened_at_ms = None;
+            }
+            // Open, or HalfOpen with no probe admitted: a
+            // stray outcome drives no transition.
+            _ => {}
         }
         Some(())
     }
@@ -3293,7 +3358,8 @@ impl CircuitBreaker16 {
                     self.open16(now_ms);
                 }
             }
-            BreakerState16::HalfOpen => self.open16(now_ms),
+            BreakerState16::HalfOpen if self.probes_in_flight > 0 => self.open16(now_ms),
+            BreakerState16::HalfOpen => {}
             BreakerState16::Open => {}
         }
         Some(())

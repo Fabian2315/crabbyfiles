@@ -116,9 +116,16 @@ impl Key {
             "space" | "spc" => Key::Space,
             _ => {
                 if let Some(rest) = lower.strip_prefix('f') {
-                    if let Ok(n) = rest.parse::<u8>() {
-                        if (1..=24).contains(&n) {
-                            return Some(Key::F(n));
+                    // Canonical digits only: `F+5`/`F05` are
+                    // aliases Rust's parser accepts (proof9).
+                    let canonical = !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && (rest.len() == 1 || !rest.starts_with('0'));
+                    if canonical {
+                        if let Ok(n) = rest.parse::<u8>() {
+                            if (1..=24).contains(&n) {
+                                return Some(Key::F(n));
+                            }
                         }
                     }
                 }
@@ -265,8 +272,8 @@ pub fn parse_stroke(text: &str) -> Result<KeyStroke, String> {
     }
     let key = if rest.chars().count() == 1 {
         let c = rest.chars().next().unwrap();
-        if c.is_control() {
-            return Err("control character is not a key name".into());
+        if crate::unicode_audit::is_display_hostile(c) {
+            return Err("control/format character is not a key name".into());
         }
         // Emacs spellings of named keys as characters.
         match c {
@@ -299,7 +306,10 @@ impl KeySequence {
     /// True when `self` is a proper prefix of `other` — the
     /// chord-ambiguity relation binding analysis reports.
     pub fn is_prefix_of(&self, other: &KeySequence) -> bool {
-        self.strokes.len() < other.strokes.len() && other.strokes.starts_with(&self.strokes)
+        // An empty (forged) sequence shadows nothing.
+        !self.strokes.is_empty()
+            && self.strokes.len() < other.strokes.len()
+            && other.strokes.starts_with(&self.strokes)
     }
 
     pub fn format(&self) -> String {
@@ -1826,7 +1836,9 @@ pub struct BindingReport {
 
 impl BindingReport {
     pub fn is_clean(&self) -> bool {
-        self.duplicates.is_empty() && self.prefix_shadowed.is_empty()
+        // Truncated analysis examined only part of the table;
+        // calling it clean was false-ready (proof9).
+        !self.truncated && self.duplicates.is_empty() && self.prefix_shadowed.is_empty()
     }
 }
 
@@ -1927,12 +1939,30 @@ pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
         truncated,
         ..BindingReport::default()
     };
+    // Forged bindings bypass parse-time normalisation
+    // (proof9): strokes are re-normalised and modes compared
+    // case-insensitively, so `{shift:false, Char('A')}` vs
+    // `{shift:true, Char('A')}` and `"Normal"` vs `"normal"`
+    // cannot hide a duplicate.
+    let normalized: Vec<KeySequence> = bindings
+        .iter()
+        .map(|b| {
+            KeySequence::new(
+                b.sequence
+                    .strokes
+                    .iter()
+                    .map(|s| KeyStroke::new(s.ctrl, s.alt, s.shift, s.meta, s.key))
+                    .collect(),
+            )
+        })
+        .collect();
     for (i, a) in bindings.iter().enumerate() {
-        for b in bindings.iter().skip(i + 1) {
-            if a.profile != b.profile || a.mode != b.mode {
+        for (j, b) in bindings.iter().enumerate().skip(i + 1) {
+            if a.profile != b.profile || !a.mode.eq_ignore_ascii_case(&b.mode) {
                 continue;
             }
-            if a.sequence == b.sequence {
+            let (a_seq, b_seq) = (&normalized[i], &normalized[j]);
+            if a_seq == b_seq {
                 if a.command != b.command {
                     report.duplicates.push((
                         format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
@@ -1940,15 +1970,15 @@ pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
                         b.command.clone(),
                     ));
                 }
-            } else if a.sequence.is_prefix_of(&b.sequence) {
+            } else if a_seq.is_prefix_of(b_seq) {
                 report.prefix_shadowed.push((
-                    format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
-                    format!("{} {} {}", b.profile.name(), b.mode, b.sequence.format()),
+                    format!("{} {} {}", a.profile.name(), a.mode, a_seq.format()),
+                    format!("{} {} {}", b.profile.name(), b.mode, b_seq.format()),
                 ));
-            } else if b.sequence.is_prefix_of(&a.sequence) {
+            } else if b_seq.is_prefix_of(a_seq) {
                 report.prefix_shadowed.push((
-                    format!("{} {} {}", b.profile.name(), b.mode, b.sequence.format()),
-                    format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
+                    format!("{} {} {}", b.profile.name(), b.mode, b_seq.format()),
+                    format!("{} {} {}", a.profile.name(), a.mode, a_seq.format()),
                 ));
             }
         }
@@ -2384,5 +2414,45 @@ default global Ctrl+Shift+P = command-palette
         assert!(report.truncated);
         assert_eq!(report.total, 5_000);
         assert!(report.duplicates.len() <= MAX_BINDINGS * MAX_BINDINGS);
+    }
+    #[test]
+    fn proof9_is_clean_and_forged_strokes() {
+        // Truncated analysis is not clean.
+        let many: Vec<Binding> = (0..=MAX_BINDINGS)
+            .map(|i| Binding {
+                profile: KeymapProfile::Vim,
+                mode: format!("m{i}"),
+                sequence: KeySequence::new(vec![KeyStroke::plain(Key::Char('a'))]),
+                command: "x".into(),
+            })
+            .collect();
+        let report = analyze_bindings(&many);
+        assert!(report.truncated);
+        assert!(!report.is_clean());
+        // Forged strokes that format identically are duplicates,
+        // and mode case cannot hide a duplicate either.
+        let forged = |shift: bool, mode: &str, command: &str| Binding {
+            profile: KeymapProfile::Vim,
+            mode: mode.into(),
+            sequence: KeySequence::new(vec![KeyStroke {
+                ctrl: false,
+                alt: false,
+                shift,
+                meta: false,
+                key: Key::Char('A'),
+            }]),
+            command: command.into(),
+        };
+        let report = analyze_bindings(&[
+            forged(false, "Normal", "one"),
+            forged(true, "normal", "two"),
+        ]);
+        assert_eq!(report.duplicates.len(), 1, "{report:?}");
+        // Non-canonical F-key numbers and invisible keys refuse.
+        assert!(parse_stroke("F+5").is_err());
+        assert!(parse_stroke("F05").is_err());
+        assert!(parse_stroke("\u{202e}").is_err());
+        assert!(parse_stroke("\u{e0041}").is_err());
+        assert!(parse_stroke("F5").is_ok());
     }
 }

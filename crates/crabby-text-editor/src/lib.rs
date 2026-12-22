@@ -196,8 +196,8 @@ pub use table::{
     TableDiagnostic, TableReport,
 };
 pub use unicode_audit::{
-    are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
-    FindingKind, Severity, UnicodeAudit,
+    are_confusable, audit_unicode, is_display_hostile, is_invisible_format, is_noncharacter,
+    skeleton as confusable_skeleton, strip_dangerous, Finding, FindingKind, Severity, UnicodeAudit,
 };
 
 pub use grammar::{

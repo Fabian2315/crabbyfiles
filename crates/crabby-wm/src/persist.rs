@@ -828,8 +828,42 @@ pub const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     use std::io::Write;
+    // Never report success for a session load_wm would refuse
+    // whole as oversized: check before touching the old file.
+    let text = serialize_wm(wm);
+    if text.len() as u64 > MAX_SESSION_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "serialized session is {} bytes, over the {MAX_SESSION_BYTES} load cap; refusing to save an unloadable session",
+                text.len()
+            ),
+        ));
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
+        // Refuse a symlinked config dir: the session file's
+        // parent is our data dir, and create_dir_all + rename
+        // through a link there writes the session wherever it
+        // points, not where the caller named. Ancestors above
+        // the config dir may legitimately be symlinks (macOS
+        // /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share), so the check is scoped to the
+        // config dir itself; anything below it is the parent
+        // of a deeper session path and is checked the same
+        // way. Residual TOCTOU: the config dir could still be
+        // swapped for a symlink between this check and the
+        // rename by someone with write access to its parent;
+        // the create-new temp + rename below at least never
+        // follows a symlinked final file.
+        if let Ok(md) = std::fs::symlink_metadata(parent) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("session parent {} is a symlink; refusing", parent.display()),
+                ));
+            }
+        }
         std::fs::create_dir_all(parent)?;
     }
     // Unpredictable create-new temp (0600 on Unix): a
@@ -843,7 +877,6 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let text = serialize_wm(wm);
     let mut last_err = None;
     for attempt in 0..16u32 {
         let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{attempt}", std::process::id());
@@ -867,9 +900,18 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
-                return std::fs::rename(&tmp, path).inspect_err(|_| {
+                std::fs::rename(&tmp, path).inspect_err(|_| {
                     let _ = std::fs::remove_file(&tmp);
-                });
+                })?;
+                // Durability: fsync the parent so the rename
+                // itself survives a crash, not just the bytes.
+                #[cfg(unix)]
+                if let Some(parent) = parent {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
             Err(e) => return Err(e),
@@ -1268,5 +1310,78 @@ mod proof7b_tests {
         let dup = format!("{text}policy\t{}\n", "click");
         let (_, report2) = deserialize_wm(&dup);
         assert!(!report2.is_clean(), "duplicate singleton reported clean");
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-wm-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn proof9_save_refuses_oversize_session_it_could_not_load() {
+        let dir = tmpdir("oversize");
+        let path = dir.join("session.txt");
+        std::fs::write(&path, "previous-good").unwrap();
+        let mut wm = crate::model::demo_wm();
+        let proto = wm.windows[0].clone();
+        for i in 0..4000u64 {
+            let mut w = proto.clone();
+            w.id = 100_000 + i;
+            w.title = "t".repeat(600);
+            wm.windows.push(w);
+        }
+        assert!(serialize_wm(&wm).len() as u64 > MAX_SESSION_BYTES);
+        assert!(save_wm(&wm, &path).is_err(), "unloadable session saved Ok");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous-good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9_save_refuses_symlinked_parent() {
+        let dir = tmpdir("linkparent");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let wm = crate::model::demo_wm();
+        assert!(save_wm(&wm, &link.join("session.txt")).is_err());
+        assert!(!victim.join("session.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9r_save_allows_symlinked_ancestor_above_config_dir() {
+        // Legit setups symlink ancestors above our data dir
+        // (macOS /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share): only the config dir itself (the
+        // session file's parent) and below are checked.
+        let dir = tmpdir("linkancestor");
+        let real = dir.join("real");
+        let config = real.join("crabby-shell");
+        std::fs::create_dir_all(&config).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let wm = crate::model::demo_wm();
+        save_wm(&wm, &link.join("crabby-shell").join("session.txt")).unwrap();
+        assert!(config.join("session.txt").exists());
+        // A symlinked component at/below the config dir (here
+        // the session's immediate parent inside it) refuses.
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, config.join("sub")).unwrap();
+        assert!(save_wm(&wm, &config.join("sub").join("session.txt")).is_err());
+        assert!(!victim.join("session.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

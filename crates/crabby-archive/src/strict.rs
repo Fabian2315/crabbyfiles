@@ -799,7 +799,9 @@ fn judge_extra_singletons(
     where_: &str,
     f: &mut Findings,
 ) {
-    const SINGLETONS: [u16; 6] = [0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855];
+    const SINGLETONS: [u16; 8] = [
+        0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855, 0x756e, 0x000d,
+    ];
     // Set membership, not a linear scan per tag, and a
     // capped display name: formatting a 60 KB name into
     // every duplicate finding the cap discards was
@@ -928,6 +930,15 @@ fn judge_extra_singletons(
                     f.refusal(
                         "zip.unicode-comment-malformed",
                         format!("entry {name:?} {where_} Unicode-comment extra is not valid UTF-8"),
+                    );
+                }
+            }
+            0x7855 => {
+                // Old Unix UID/GID: exactly two 2-byte ids.
+                if body.len() != 4 {
+                    f.refusal(
+                        "zip.extra-malformed",
+                        format!("entry {name:?} {where_} Unix UID/GID (0x7855) extra is malformed"),
                     );
                 }
             }
@@ -1722,6 +1733,54 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     data.get(local + 30 + local_nl..local + 30 + local_nl + local_el)
                 {
                     judge_extra_singletons(local_extra, name_bytes, None, &name, "local", &mut f);
+                    // Singleton extras present in both headers
+                    // must agree: central-only and local-only
+                    // readers otherwise see different
+                    // timestamps/ownership/mode metadata.
+                    {
+                        fn bodies<'a>(extra: &'a [u8], want: u16) -> Vec<&'a [u8]> {
+                            let mut out = Vec::new();
+                            let mut at = 0usize;
+                            while at + 4 <= extra.len() {
+                                let tag = u16le(extra, at).unwrap_or(0);
+                                let len = u16le(extra, at + 2).unwrap_or(0) as usize;
+                                if at + 4 + len > extra.len() {
+                                    break;
+                                }
+                                if tag == want {
+                                    out.push(&extra[at + 4..at + 4 + len]);
+                                }
+                                at += 4 + len;
+                            }
+                            out
+                        }
+                        for tag in [0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d] {
+                            let central = bodies(extra, tag);
+                            let local_b = bodies(local_extra, tag);
+                            if let (Some(c), Some(l)) = (central.first(), local_b.first()) {
+                                // UT central copies may carry
+                                // only mtime; compare the
+                                // mtime claim, not raw length.
+                                let agree = if tag == 0x5455 {
+                                    let cm = (c.first().is_some_and(|b| b & 1 != 0))
+                                        .then(|| c.get(1..5));
+                                    let lm = (l.first().is_some_and(|b| b & 1 != 0))
+                                        .then(|| l.get(1..5));
+                                    cm == lm
+                                } else {
+                                    c == l
+                                };
+                                if !agree {
+                                    f.warning(
+                                        "zip.extra-local-mismatch",
+                                        format!(
+                                            "entry {name:?} extra {tag:#06x} disagrees between local and central headers; readers split on the metadata"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let local_comp_field = u32le(data, local + 18).unwrap_or(0);
                     let local_uncomp_field = u32le(data, local + 22).unwrap_or(0);
                     let mut at = 0usize;
@@ -2095,7 +2154,20 @@ fn pax_time_ok(text: &str) -> bool {
 }
 
 pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let pairs = parse_pax_pairs(data)?;
     let mut out = BTreeMap::new();
+    for (key, value) in pairs {
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+/// Raw pax records in order, repeats preserved: sparse 0.0
+/// chunk pairs repeat offset/numbytes keys, and collapsing
+/// them into a map loses pairing/count the audit must judge.
+pub(crate) fn parse_pax_pairs(data: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let mut pos = 0usize;
     while pos < data.len() {
         if out.len() >= 1024 {
@@ -2158,10 +2230,11 @@ pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String
         // pairs (one per chunk); those two keys may repeat,
         // with the map keeping the last pair and the audit
         // validating the values it can see.
-        if out.contains_key(key) && !matches!(key, "GNU.sparse.offset" | "GNU.sparse.numbytes") {
+        if seen_keys.contains(key) && !matches!(key, "GNU.sparse.offset" | "GNU.sparse.numbytes") {
             return Err(format!("pax record at {pos} duplicates key {key:?}"));
         }
-        out.insert(key.to_string(), value.to_string());
+        seen_keys.insert(key.to_string());
+        out.push((key.to_string(), value.to_string()));
         pos += len;
     }
     Ok(out)
@@ -2240,6 +2313,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     let mut global_link: Option<String> = None;
     let mut global_pax_size: Option<u64> = None;
     let mut global_sparse_realsize: Option<u64> = None;
+    let mut global_applied = false;
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     let mut aggregate: Option<u64> = Some(0);
@@ -2546,10 +2620,12 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             map.split(',').map(|v| pax_u64(v.trim())).collect();
                         match nums {
                             Some(nums) if nums.len() % 2 == 0 => {
+                                let mut prev_end = 0u64;
                                 for chunk in nums.chunks(2) {
-                                    if chunk[0]
-                                        .checked_add(chunk[1])
-                                        .is_none_or(|end| sparse.is_some_and(|real| end > real))
+                                    if chunk[0] < prev_end
+                                        || chunk[0]
+                                            .checked_add(chunk[1])
+                                            .is_none_or(|end| sparse.is_some_and(|real| end > real))
                                     {
                                         f.refusal(
                                             "tar.sparse-map",
@@ -2558,6 +2634,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                                         );
                                         break;
                                     }
+                                    prev_end = chunk[0].saturating_add(chunk[1]);
                                 }
                             }
                             _ => f.refusal(
@@ -2566,12 +2643,49 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             ),
                         }
                     }
-                    for key in ["GNU.sparse.offset", "GNU.sparse.numbytes"] {
-                        if let Some(value) = records.get(key) {
-                            if pax_u64(value).is_none() {
+                    // Sparse 0.0 repeated offset/numbytes
+                    // pairs: counts must pair up, chunks must
+                    // be ordered, non-overlapping, and inside
+                    // the realsize. The map-collapsed view
+                    // hid all of this.
+                    {
+                        let pairs = parse_pax_pairs(body).unwrap_or_default();
+                        let offsets: Vec<Option<u64>> = pairs
+                            .iter()
+                            .filter(|(k, _)| k == "GNU.sparse.offset")
+                            .map(|(_, v)| pax_u64(v))
+                            .collect();
+                        let numbytes: Vec<Option<u64>> = pairs
+                            .iter()
+                            .filter(|(k, _)| k == "GNU.sparse.numbytes")
+                            .map(|(_, v)| pax_u64(v))
+                            .collect();
+                        if !offsets.is_empty() || !numbytes.is_empty() {
+                            let mut bad = offsets.len() != numbytes.len()
+                                || offsets.iter().any(|v| v.is_none())
+                                || numbytes.iter().any(|v| v.is_none());
+                            let mut prev_end = 0u64;
+                            if !bad {
+                                for (off, num) in offsets.iter().zip(&numbytes) {
+                                    let (off, num) = (off.unwrap(), num.unwrap());
+                                    match off.checked_add(num) {
+                                        Some(end)
+                                            if off >= prev_end
+                                                && sparse.is_none_or(|real| end <= real) =>
+                                        {
+                                            prev_end = end;
+                                        }
+                                        _ => {
+                                            bad = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if bad {
                                 f.refusal(
                                     "tar.sparse-map",
-                                    format!("{key} {value:?} is not a number"),
+                                    "GNU.sparse offset/numbytes pairs are unpaired, overlapping, or run past the sparse size".into(),
                                 );
                             }
                         }
@@ -2591,6 +2705,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         global_link = cap_override(link.take(), &mut f);
                         global_pax_size = size;
                         global_sparse_realsize = sparse;
+                        global_applied = false;
                     }
                 }
                 Err(why) => f.refusal("tar.pax-malformed", why),
@@ -2637,6 +2752,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 );
             }
             _ => {
+                global_applied = true;
                 if matches!(typeflag, b'5' | b'D') && effective_size > 0 {
                     f.warning(
                         "tar.dir-with-data",
@@ -2871,6 +2987,49 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
             "pax/GNU override header with no following entry; the override names nothing".into(),
         );
     }
+    // A global pax no entry ever consumed: judge its
+    // overrides themselves, not just their absence. A
+    // hostile global path/link/size with no following entry
+    // audited clean while the x equivalent at least warned.
+    if !global_applied
+        && (global_name.is_some()
+            || global_link.is_some()
+            || global_pax_size.is_some()
+            || global_sparse_realsize.is_some())
+    {
+        f.warning(
+            "tar.dangling-global-pax",
+            "global pax header with no following entry; its overrides name nothing".into(),
+        );
+        if let Some(name) = &global_name {
+            if let NameClass::Unsafe(why) = classify_entry_name(name) {
+                f.refusal(
+                    "tar.unsafe-name",
+                    format!("unsafe global pax path {name:?}: {why}"),
+                );
+            }
+        }
+        if let Some(link) = &global_link {
+            let class = classify_link_target("", Some("symlink"), link);
+            if class.escapes() {
+                f.refusal(
+                    "tar.escaping-link",
+                    format!("global pax linkpath {link:?} escapes the destination"),
+                );
+            }
+        }
+        let declared = global_pax_size
+            .unwrap_or(0)
+            .max(global_sparse_realsize.unwrap_or(0));
+        if declared > crate::extraction_limits().max_total_bytes {
+            f.refusal(
+                "tar.aggregate-total",
+                format!(
+                    "dangling global pax declares {declared} bytes, over the extraction budget"
+                ),
+            );
+        }
+    }
     match aggregate {
         Some(total) if total > crate::extraction_limits().max_total_bytes => f.refusal(
             "tar.aggregate-total",
@@ -2942,7 +3101,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                     Some(extra) => {
                         // Subfields: SI1 SI2 LEN(2) data[LEN].
                         let mut at = 0usize;
-                        let mut seen_subfields: Vec<[u8; 2]> = Vec::new();
+                        let mut seen_subfields: HashSet<[u8; 2]> = HashSet::new();
                         while at < extra.len() {
                             if at + 4 > extra.len() {
                                 f.refusal(
@@ -2961,7 +3120,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                     ),
                                 );
                             }
-                            seen_subfields.push(sub_id);
+                            seen_subfields.insert(sub_id);
                             let sub_len = u16le(extra, at + 2).unwrap_or(0) as usize;
                             if at + 4 + sub_len > extra.len() {
                                 f.refusal(
@@ -2992,6 +3151,16 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                     "gzip.field-too-long",
                     format!("{what} field over 4096 bytes"),
                 );
+                // Advance to the real terminator: leaving
+                // pos mid-field made header_len point inside
+                // the name and the next field parse from its
+                // tail (a coerced parse).
+                while *pos < data.len() && data[*pos] != 0 {
+                    *pos += 1;
+                }
+                if *pos < data.len() {
+                    *pos += 1;
+                }
                 return None;
             }
         }
@@ -3015,6 +3184,22 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             f.warning(
                 "gzip.field-control",
                 format!("{what} field contains control bytes"),
+            );
+        }
+        // Bidi/format controls repaint the name/comment
+        // exactly as in ZIP comments (judged there).
+        if std::str::from_utf8(&data[start..*pos]).is_ok_and(|text| {
+            text.chars().any(|c| {
+                matches!(c,
+                    '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{061c}'
+                    | '\u{feff}')
+            })
+        }) {
+            f.warning(
+                "gzip.field-control",
+                format!("{what} field contains bidi/format control characters"),
             );
         }
         let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
@@ -3116,7 +3301,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                         match data.get(at + 2..at + 2 + xlen) {
                             Some(extra) => {
                                 let mut sub_at = 0usize;
-                                let mut seen_subfields: Vec<[u8; 2]> = Vec::new();
+                                let mut seen_subfields: HashSet<[u8; 2]> = HashSet::new();
                                 while sub_at < extra.len() {
                                     if sub_at + 4 > extra.len() {
                                         f.refusal(
@@ -3136,7 +3321,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                             ),
                                         );
                                     }
-                                    seen_subfields.push(sub_id);
+                                    seen_subfields.insert(sub_id);
                                     let sub_len = u16le(extra, sub_at + 2).unwrap_or(0) as usize;
                                     if sub_at + 4 + sub_len > extra.len() {
                                         f.refusal(
@@ -3286,7 +3471,9 @@ pub struct ArAudit {
 fn ar_decimal(field: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(field).ok()?.trim();
     if text.is_empty() {
-        return Some(0);
+        // Blank is not zero: a blank size walked into the
+        // next member as if the header were well-formed.
+        return None;
     }
     if !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -3418,8 +3605,25 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             }
         }
         // Resolve the member name across the three spellings.
-        if matches!(raw_name.as_str(), "//" | "/" | "/SYM64/") {
+        if matches!(
+            raw_name.as_str(),
+            "//" | "/" | "/SYM64/" | "__.SYMDEF" | "__.SYMDEF SORTED"
+        ) {
             table_starts.insert(pos);
+            // Both GNU and SYM64 (or BSD) symbol tables in
+            // one archive: linkers split on which index
+            // counts.
+            let symbol_table = raw_name != "//";
+            if symbol_table
+                && tables_seen
+                    .iter()
+                    .any(|t| *t != "//" && *t != raw_name.as_str())
+            {
+                f.warning(
+                    "ar.duplicate-table",
+                    "multiple symbol tables (GNU/SYM64/BSD) in one archive; linkers split on which index counts".into(),
+                );
+            }
             if tables_seen.contains(&raw_name.as_str()) {
                 f.warning(
                     "ar.duplicate-table",
@@ -3431,7 +3635,8 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             tables_seen.push(match raw_name.as_str() {
                 "//" => "//",
                 "/" => "/",
-                _ => "/SYM64/",
+                "/SYM64/" => "/SYM64/",
+                _ => "__.SYMDEF",
             });
         }
         // Raw header name bytes that are not UTF-8 (long/BSD
@@ -3454,6 +3659,42 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             // offset resolution from the previous table.
             long_name_cache.clear();
             name = String::new();
+        } else if raw_name == "__.SYMDEF" || raw_name == "__.SYMDEF SORTED" {
+            name = String::new();
+            // BSD ranlib table: LE u32 byte size of the
+            // (string-offset, member-offset) struct array,
+            // the array, LE u32 string-table size, strings.
+            let read_le = |at: usize| -> Option<u32> {
+                body.get(at..at + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            };
+            let malformed = match read_le(0) {
+                Some(ranlib_size) => {
+                    let ranlib_size = ranlib_size as usize;
+                    if ranlib_size % 8 != 0
+                        || 4 + ranlib_size + 4 > body.len()
+                        || read_le(4 + ranlib_size)
+                            .is_none_or(|ss| 4 + ranlib_size + 4 + ss as usize != body.len())
+                    {
+                        true
+                    } else {
+                        for i in 0..ranlib_size / 8 {
+                            if let Some(off) = read_le(4 + i * 8 + 4) {
+                                symbol_offsets.push(off as u64);
+                            }
+                        }
+                        false
+                    }
+                }
+                None => true,
+            };
+            if malformed {
+                f.refusal(
+                    "ar.symbol-table-malformed",
+                    "BSD __.SYMDEF table does not carry the ranlib/string extents it declares"
+                        .into(),
+                );
+            }
         } else if raw_name == "/" || raw_name == "/SYM64/" {
             name = String::new(); // symbol table, not a file
                                   // The table is a big-endian count, that many
@@ -3489,6 +3730,19 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                             .split(|&b| b == 0)
                             .filter(|part| !part.is_empty())
                             .count();
+                        {
+                            let mut seen_syms: HashSet<&[u8]> = HashSet::new();
+                            if strings
+                                .split(|&b| b == 0)
+                                .filter(|part| !part.is_empty())
+                                .any(|part| !seen_syms.insert(part))
+                            {
+                                f.warning(
+                                    "ar.symbol-duplicate",
+                                    "symbol table carries a duplicate symbol name; linkers split on which member provides it".into(),
+                                );
+                            }
+                        }
                         if found as u64 != count
                             || (!strings.is_empty() && strings.last() != Some(&0))
                         {
@@ -3540,6 +3794,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                                 "ar.longname-unterminated",
                                 format!(
                                     "long member name at table offset {offset} has no /\\n terminator"
+                                ),
+                            ),
+                            Some(end) if !scan[..end].ends_with(b"/") => f.refusal(
+                                "ar.longname-unterminated",
+                                format!(
+                                    "long member name at table offset {offset} has no terminating slash before the newline"
                                 ),
                             ),
                             Some(end) if scan[..end].contains(&0) => f.refusal(
@@ -3627,7 +3887,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                 ),
             );
         }
-        if name.is_empty() && !matches!(raw_name.as_str(), "//" | "/" | "/SYM64/") {
+        if name.is_empty()
+            && !matches!(
+                raw_name.as_str(),
+                "//" | "/" | "/SYM64/" | "__.SYMDEF" | "__.SYMDEF SORTED"
+            )
+        {
             // A member with no name (blank header, empty BSD
             // or long-table name) is not a clean member; the
             // symbol/long-name tables above are the only
@@ -3744,6 +4009,13 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
     let mut audit = CpioAudit::default();
     let mut pos = 0usize;
     let mut aggregate: Option<u64> = Some(0);
+    // Hardlink groups keyed by (dev, ino), as in newc:
+    // (members, carrier size, stored sum, claimed nlink,
+    // carrier hash, carriers disagree). Resolved bytes are
+    // carrier x members, not the stored sum.
+    let mut hardlink_groups: HashMap<(u64, u64), (u64, u64, u64, u64, Option<u64>, bool)> =
+        HashMap::new();
+    let mut inodes: HashMap<u64, String> = HashMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
@@ -3783,14 +4055,34 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             );
             break;
         }
+        // Every field must parse, not only the walked ones:
+        // a non-octal dev/uid/gid/rdev/mtime is a forged
+        // header core refuses.
         let fields = (
+            octal(&header[6..12]),  // dev
             octal(&header[12..18]), // ino
             octal(&header[18..24]), // mode
+            octal(&header[24..30]), // uid
+            octal(&header[30..36]), // gid
             octal(&header[36..42]), // nlink
+            octal(&header[42..48]), // rdev
+            octal(&header[48..59]), // mtime
             octal(&header[59..65]), // namesize
             octal(&header[65..76]), // filesize
         );
-        let (Some(ino), Some(mode), Some(nlink), Some(namesize), Some(filesize)) = fields else {
+        let (
+            Some(dev),
+            Some(ino),
+            Some(mode),
+            Some(_uid),
+            Some(_gid),
+            Some(nlink),
+            Some(_rdev),
+            Some(_mtime),
+            Some(namesize),
+            Some(filesize),
+        ) = fields
+        else {
             f.refusal(
                 "cpio.bad-field",
                 format!("odc header at {pos} has a non-octal field"),
@@ -3817,6 +4109,18 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             break;
         }
         let name = String::from_utf8_lossy(&name_bytes[..name_bytes.len() - 1]).into_owned();
+        if std::str::from_utf8(&name_bytes[..name_bytes.len() - 1]).is_err() {
+            f.warning(
+                "cpio.name-encoding-unknown",
+                format!("entry name {name:?} is not valid UTF-8; readers decode it differently"),
+            );
+        }
+        if name_bytes[..name_bytes.len() - 1].contains(&0) {
+            f.refusal(
+                "cpio.name-embedded-nul",
+                format!("odc entry name at {pos} contains an embedded NUL"),
+            );
+        }
         let data_at = name_at + namesize as usize;
         let Some(body) = data.get(data_at..data_at.saturating_add(filesize as usize)) else {
             f.refusal(
@@ -3849,6 +4153,14 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                 pos = next;
                 continue;
             }
+            if data[next..].starts_with(b"070701") || data[next..].starts_with(b"070702") {
+                f.refusal(
+                    "cpio.mixed-variants",
+                    "concatenated cpio segments mix odc and newc variants; core refuses the set"
+                        .into(),
+                );
+                break;
+            }
             let trailing = data[next..].iter().filter(|&&b| b != 0).count();
             f.warning(
                 "cpio.trailing-data",
@@ -3877,6 +4189,40 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                     "directory entry {name:?} carries {filesize} data byte(s) extraction would drop"
                 ),
             );
+        }
+        if mode & 0o170000 == 0o100000 && name.ends_with('/') {
+            f.warning(
+                "cpio.folder-shaped-file",
+                format!("regular entry {name:?} is named like a folder"),
+            );
+        }
+        if nlink > 1 && mode & 0o170000 == 0o100000 && ino != 0 {
+            let group = hardlink_groups.entry((dev, ino)).or_default();
+            group.0 += 1;
+            group.1 = group.1.max(filesize);
+            group.2 = group.2.saturating_add(filesize);
+            if group.3 != 0 && group.3 != nlink {
+                group.5 = true;
+            }
+            group.3 = nlink;
+            if filesize > 0 {
+                let hash = body.iter().fold(0xcbf29ce484222325u64, |acc, &b| {
+                    (acc ^ b as u64).wrapping_mul(0x100000001b3)
+                });
+                match group.4 {
+                    Some(first) if first != hash => group.5 = true,
+                    None => group.4 = Some(hash),
+                    _ => {}
+                }
+            }
+            if let Some(first) = inodes.get(&ino) {
+                f.info(
+                    "cpio.hardlink-set",
+                    format!("{name:?} is a hardlink of {first:?} (inode {ino})"),
+                );
+            } else {
+                inodes.insert(ino, name.clone());
+            }
         }
         names.push(name.clone());
         name_kinds.push((name.clone(), mode & 0o170000 == 0o040000));
@@ -3959,6 +4305,31 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             "cpio.no-trailer",
             "no TRAILER!!! terminator: archive is truncated or not really cpio".into(),
         );
+    }
+    for (members, carrier, stored, claimed, _hash, disagree) in hardlink_groups.values() {
+        if *disagree {
+            f.warning(
+                "cpio.hardlink-carriers",
+                "a hardlink set's data carriers or claimed link counts disagree; members resolve to different contents by reader".into(),
+            );
+        }
+        if *members != *claimed {
+            f.warning(
+                "cpio.hardlink-count",
+                format!(
+                    "hardlink set claims nlink {claimed} but carries {members} member(s) in this archive"
+                ),
+            );
+        }
+        if *members > 1 {
+            let resolved = carrier.checked_mul(*members);
+            aggregate = match (aggregate, resolved) {
+                (Some(total), Some(resolved)) => {
+                    total.checked_add(resolved.saturating_sub(*stored))
+                }
+                _ => None,
+            };
+        }
     }
     match aggregate {
         Some(total) if total > crate::extraction_limits().max_total_bytes => f.refusal(
@@ -4172,6 +4543,14 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                 audit.trailer_seen = false;
                 pos = next;
                 continue;
+            }
+            if data[next..].starts_with(b"070707") {
+                f.refusal(
+                    "cpio.mixed-variants",
+                    "concatenated cpio segments mix newc and odc variants; core refuses the set"
+                        .into(),
+                );
+                break;
             }
             let trailing = data[next..].iter().filter(|&&b| b != 0).count();
             f.warning(

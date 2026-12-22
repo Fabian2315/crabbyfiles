@@ -702,7 +702,10 @@ fn facade_audit_reports_surface_gaps() {
     let audit = crabby_agent::facade_audit_of(&bad);
     assert_eq!(audit.sensitive_mutating, vec!["x.y"]);
     assert_eq!(audit.host_only_without_confirmation, vec!["x.y"]);
-    assert_eq!(audit.mutating_without_confirmation, vec!["x.y"]);
+    // Host-confirmation-only effectively requires confirmation
+    // (fail-closed), so it is not mutating-without-confirmation;
+    // the incoherence is flagged by the host-only list above.
+    assert!(audit.mutating_without_confirmation.is_empty());
     assert_eq!(audit.empty_descriptions, vec!["x.y"]);
     let _ = std::fs::remove_dir_all(&base);
 }

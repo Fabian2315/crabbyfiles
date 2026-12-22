@@ -14,8 +14,9 @@
 //! Honest limits: suggestions are edit-distance over title
 //! words, so they fix typos, not synonyms; grouping preserves
 //! the engine's ranking inside each section and does not
-//! re-rank; the overlay/agent wiring of these helpers is a
-//! follow-up (see README), this module is the tested model.
+//! re-rank; the agent facade wires these helpers behind
+//! `AgentApi::explain_query` (permission-filtered suggestion
+//! vocabulary), overlay chips rendering is still owed.
 
 use crate::model::{parse_query, tokenize_query, Category, QueryToken, ScoredItem};
 use crate::unit_convert;

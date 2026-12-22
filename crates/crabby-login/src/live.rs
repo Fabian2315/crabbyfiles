@@ -50,6 +50,20 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 
 // ---------- Desktop Entry Exec -> argv ----------
 
+/// Programs that are never a session themselves but run
+/// another binary under attacker-chosen options/environment:
+/// `env` and the dynamic loader (`ld-linux*.so*`, `ld.so*`,
+/// `ld-*.so*`). Naming one as the session program is
+/// injection around greetd's environment validation.
+fn is_loader_or_env_program(program: &str) -> bool {
+    let base = program.rsplit('/').next().unwrap_or(program);
+    base == "env"
+        || base == "ld.so"
+        || base.starts_with("ld-linux")
+        || base.starts_with("ld.so.")
+        || (base.starts_with("ld-") && base.contains(".so"))
+}
+
 /// Parse a Desktop Entry `Exec` value into argv.
 ///
 /// Tokenising follows the Desktop Entry spec: whitespace splits,
@@ -121,7 +135,11 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     if has_cur {
         args.push((cur, cur_quoted));
     }
-    // Field-code stripping.
+    // Field-code stripping. The program slot is positional:
+    // if the first argument strips to empty (a bare field code
+    // or quoted ""), the next argument must not be promoted
+    // into the program slot -- that runs a binary the session
+    // file never named as its program.
     let mut out: Vec<String> = Vec::new();
     for (index, (arg, quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
@@ -183,6 +201,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         .unwrap_or(false)
         && !program.starts_with('-')
         && program.rsplit('/').next() != Some("env")
+        && !is_loader_or_env_program(program)
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
             // Leading empty component = absolute path.
@@ -234,6 +253,7 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     // greetd's env validation, `-evil`/`a=b` are not programs.
     let base = program.rsplit('/').next().unwrap_or("");
     let shape_ok = base != "env"
+        && !is_loader_or_env_program(program)
         && !program.contains('=')
         && base
             .chars()
@@ -1242,6 +1262,39 @@ mod proof5_tests {
         )
         .is_err());
         assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl,variant2\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_exec_field_code_cannot_shift_program() {
+        // %f strips to empty; dropping it must not promote the
+        // next argument into the program slot.
+        assert!(parse_exec_argv("%f evil-binary").is_err());
+        assert!(parse_exec_argv("\"\" evil-binary").is_err());
+        assert!(parse_exec_argv("%i --flag").is_err());
+        // A real program with a field-code argument is fine.
+        assert_eq!(
+            parse_exec_argv("gnome-session %f").unwrap(),
+            vec!["gnome-session".to_string()]
+        );
+    }
+    #[test]
+    fn proof9_exec_loader_program_refused() {
+        // The dynamic loader as program is env-style injection:
+        // it runs an arbitrary binary with loader options.
+        assert!(parse_exec_argv("/lib64/ld-linux-x86-64.so.2 /tmp/evil").is_err());
+        assert!(parse_exec_argv("ld-linux-x86-64.so.2 /tmp/evil").is_err());
+        assert!(parse_exec_argv("/usr/bin/env FOO=bar evil").is_err());
+    }
+    #[test]
+    fn proof9_resolve_program_refuses_loader() {
+        assert!(
+            resolve_program(&["/lib64/ld-linux-x86-64.so.2".into(), "/tmp/evil".into()]).is_err()
+        );
+        assert!(resolve_program(&["ld.so".into()]).is_err());
     }
 }
 

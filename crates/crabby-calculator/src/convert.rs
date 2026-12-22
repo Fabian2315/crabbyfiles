@@ -486,19 +486,21 @@ pub fn category(name: &str) -> Option<&'static Category> {
 
 fn to_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
-        "°F" => (value - 32.0) * 5.0 / 9.0,
+        // Divide before multiplying: (1e308 - 32) * 5
+        // overflows although the Celsius value is finite.
+        "°F" => (value - 32.0) / 9.0 * 5.0,
         "K" => value - 273.15,
         // Rankine is absolute Fahrenheit-sized degrees.
-        "°R" => value * 5.0 / 9.0 - 273.15,
+        "°R" => value / 9.0 * 5.0 - 273.15,
         _ => value,
     }
 }
 
 fn from_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
-        "°F" => value * 9.0 / 5.0 + 32.0,
+        "°F" => value / 5.0 * 9.0 + 32.0,
         "K" => value + 273.15,
-        "°R" => (value + 273.15) * 9.0 / 5.0,
+        "°R" => (value + 273.15) / 5.0 * 9.0,
         _ => value,
     }
 }
@@ -541,6 +543,18 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     let t = cat.units.get(to)?;
     if !value.is_finite() {
         return None;
+    }
+    if from == to {
+        // Identity is exact and must not overflow through
+        // the affine/reciprocal route (f64::MAX °F to °F),
+        // but the domain refusals still apply.
+        if cat.name == "Temperature" && !temperature_ok(to_celsius(value, f.symbol)) {
+            return None;
+        }
+        if cat.name == "Fuel economy" && value <= 0.0 {
+            return None;
+        }
+        return Some(value);
     }
     let result = if cat.name == "Temperature" {
         let celsius = to_celsius(value, f.symbol);
@@ -1260,7 +1274,11 @@ pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> 
     for c in trimmed.chars() {
         if matches!(c, ' ' | '_') {
             if prev_sep {
-                return Err(format!("invalid {} value {text:?}", base.label()));
+                return Err(format!(
+                    "invalid {} value {:?}",
+                    base.label(),
+                    echo_bounded(text)
+                ));
             }
             prev_sep = true;
         } else {
@@ -1269,7 +1287,11 @@ pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> 
         }
     }
     if prev_sep && !cleaned.is_empty() {
-        return Err(format!("invalid {} value {text:?}", base.label()));
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if cleaned.is_empty() {
         return Err("empty value".into());
@@ -1278,12 +1300,18 @@ pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> 
         if base != Base::Dec {
             return Err("negative values are entered in DEC".into());
         }
-        let magnitude =
-            u64::from_str_radix(rest, 10).map_err(|_| format!("invalid decimal value {text:?}"))?;
-        return Ok(word.apply((magnitude as i64).wrapping_neg() as u64));
+        let magnitude = u64::from_str_radix(rest, 10)
+            .map_err(|_| format!("invalid decimal value {:?}", echo_bounded(text)))?;
+        // The signed value must fit i64: casting a larger
+        // magnitude through i64 wrapped its sign, so
+        // -18446744073709551615 silently became +1.
+        if magnitude > (1u64 << 63) {
+            return Err(format!("invalid decimal value {:?}", echo_bounded(text)));
+        }
+        return Ok(word.apply(0u64.wrapping_sub(magnitude)));
     }
     let v = u64::from_str_radix(&cleaned, base.radix())
-        .map_err(|_| format!("invalid {} value {text:?}", base.label()))?;
+        .map_err(|_| format!("invalid {} value {:?}", base.label(), echo_bounded(text)))?;
     Ok(word.apply(v))
 }
 
@@ -1538,6 +1566,20 @@ const COMPOUND_ATOMS: &[(&str, f64, [i32; 7])] = &[
 /// (`^2`, `^-2`, `²`, `⁻¹`) are supported; length, term count,
 /// exponent and dimension magnitudes are capped.
 pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
+    let (factor, dim) = parse_compound_unit_scaled(text)?;
+    // The public factor is an f64: a factor outside that
+    // range is refused here, never reported as 0 or inf.
+    // (`convert_compound` uses the scaled form directly, so
+    // a conversion whose result is finite still works.)
+    match factor.to_f64() {
+        Some(f) if f != 0.0 => Ok((f, dim)),
+        _ => Err("unit factor out of range".into()),
+    }
+}
+
+fn parse_compound_unit_scaled(
+    text: &str,
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     // Cap before trimming: whitespace padding must not
     // bypass the bound (the padded text was later echoed
     // whole into dimension-mismatch errors).
@@ -1628,7 +1670,7 @@ fn parse_compound_expr(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     if depth > 8 {
         return Err("unit expression nested too deeply".into());
     }
@@ -1637,18 +1679,21 @@ fn parse_compound_expr(
         let divide = chars[*pos] == '/';
         *pos += 1;
         let (f, d) = parse_compound_factor(chars, pos, terms, depth)?;
+        // Scaled factor: (day^-24)/(GHz^24) is ~10^-335,
+        // outside f64, but conversions through it can land
+        // comfortably inside the range.
         if divide {
-            factor /= f;
+            factor = factor.div(f);
             dim = dim
                 .combine(d, -1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         } else {
-            factor *= f;
+            factor = factor.mul(f);
             dim = dim
                 .combine(d, 1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         }
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1660,7 +1705,7 @@ fn parse_compound_factor(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     *terms += 1;
     if *terms > 32 {
         return Err("too many unit terms".into());
@@ -1686,7 +1731,7 @@ fn parse_compound_factor(
             .iter()
             .find(|(name, _, _)| *name == symbol)
             .ok_or_else(|| format!("unknown unit symbol {symbol:?}"))?;
-        (*f, Dimension(*d))
+        (crate::numeric::ScaledFloat::from_f64(*f), Dimension(*d))
     };
     if *pos < chars.len() && chars[*pos] == '^' {
         *pos += 1;
@@ -1716,11 +1761,19 @@ fn parse_compound_factor(
         if exponent.abs() > 24 {
             return Err("unit exponent out of range".into());
         }
-        factor = factor.powi(exponent);
+        let base = factor;
+        factor = crate::numeric::ScaledFloat::from_f64(1.0);
+        for _ in 0..exponent.unsigned_abs() {
+            factor = if exponent >= 0 {
+                factor.mul(base)
+            } else {
+                factor.div(base)
+            };
+        }
         dim = dim
             .scaled(exponent)
             .ok_or_else(|| "dimension exponent out of range".to_string())?;
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1734,8 +1787,8 @@ pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String>
     if !value.is_finite() {
         return Err("value is not finite".into());
     }
-    let (from_factor, from_dim) = parse_compound_unit(from)?;
-    let (to_factor, to_dim) = parse_compound_unit(to)?;
+    let (from_factor, from_dim) = parse_compound_unit_scaled(from)?;
+    let (to_factor, to_dim) = parse_compound_unit_scaled(to)?;
     if from_dim != to_dim {
         return Err(format!(
             "incompatible dimensions: {} is {}, {} is {}",
@@ -1749,8 +1802,8 @@ pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String>
     // to 0 (day^-24 -> GHz^24, ratio ~10^-334) or overflow
     // although value * ratio is comfortably finite.
     let result = crate::numeric::ScaledFloat::from_f64(value)
-        .mul(crate::numeric::ScaledFloat::from_f64(from_factor))
-        .div(crate::numeric::ScaledFloat::from_f64(to_factor))
+        .mul(from_factor)
+        .div(to_factor)
         .to_f64();
     match result {
         Some(result) => Ok(result),

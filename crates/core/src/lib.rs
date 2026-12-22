@@ -11,11 +11,17 @@
 //! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
 //!   collapsed-group state, multi-key sort specs, structured filter queries,
 //!   selection summaries
-//! - [`checksum`]: SHA-256 manifest (`SHA256SUMS`) create/verify,
-//!   GNU/BSD format interop, traversal/symlink-safe verification
+//! - [`folder_custom`]: folder customization interop (Windows
+//!   `desktop.ini` + KDE `.directory` parse/merge/write, icon
+//!   reference classification without loading, symlink refusal)
+//! - [`checksum`]: checksum manifest create/verify (SHA-256
+//!   default; SHA-512/384 and legacy SHA-1/MD5/SFV CRC-32
+//!   verify), GNU/BSD/SFV/sidecar interop, weak-algorithm
+//!   accounting, traversal/symlink-safe verification
 //! - [`namecheck`]: filename portability audit (Windows reserved
-//!   names, invalid chars, trailing dots/spaces, case collisions,
-//!   component/path length) with safe-rename suggestions
+//!   names, invalid chars, trailing dots/spaces, case and
+//!   canonical-normalization sibling collisions, component/path
+//!   length) with safe-rename suggestions
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
@@ -166,6 +172,7 @@ pub mod duplicates;
 pub mod entry;
 pub mod file_tools;
 pub mod folder_compare;
+pub mod folder_custom;
 pub mod grouping;
 pub mod index;
 pub mod library;
@@ -237,9 +244,9 @@ pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
     build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
-    verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions, ManifestParse,
-    SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport, VerifyStatus,
-    MANIFEST_CANDIDATES, MANIFEST_NAME,
+    parse_manifest_named, verify_manifest, ChecksumAlg, ManifestBuild, ManifestEntry,
+    ManifestError, ManifestOptions, ManifestParse, SkipReason, SkippedEntry, VerifyEntry,
+    VerifyOptions, VerifyReport, VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
     classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
@@ -306,8 +313,9 @@ pub use lzma::{
     encode_lzma_alone, lzma2_dict_size, LzmaProps,
 };
 pub use namecheck::{
-    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
-    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
+    audit_name, audit_names, audit_tree, names_collide, normalization_equivalence_key,
+    suggest_safe_name, windows_equivalence_key, NameAudit, NameAuditOptions, NameIssue,
+    NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,

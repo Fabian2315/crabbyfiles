@@ -179,13 +179,24 @@ impl Pattern {
         {
             return false;
         }
-        // Exact/Suffix compare whole strings: a truncated
-        // pattern or an over-cap subject would compare
-        // prefixes and false-match a different window.
-        if matches!(self.kind, MatchKind::Exact | MatchKind::Suffix)
-            && (self.truncated
-                || self.text.chars().count() > MAX_PATTERN_CHARS
-                || subject.chars().count() > MAX_SUBJECT_CHARS)
+        // A truncated (or forged over-cap) pattern must never
+        // match for ANY kind: Prefix/Contains/Glob comparing
+        // only the retained prefix fire for windows the full
+        // pattern would not match. Bounded count so a forged
+        // megabyte pattern is refused without scanning/cloning
+        // it whole. Exact/Suffix/Glob also refuse an over-cap
+        // subject (a truncated subject can false-match);
+        // Prefix/Contains matches inside the retained subject
+        // prefix are genuinely true regardless of the tail.
+        if self.truncated
+            || self.text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS
+        {
+            return false;
+        }
+        if matches!(
+            self.kind,
+            MatchKind::Exact | MatchKind::Suffix | MatchKind::Glob
+        ) && subject.chars().take(MAX_SUBJECT_CHARS + 1).count() > MAX_SUBJECT_CHARS
         {
             return false;
         }
@@ -209,13 +220,17 @@ impl Pattern {
 /// Worst case O(pattern * subject) with both capped, and no
 /// recursion, so hostile input cannot blow the stack.
 pub fn glob_match(pattern: &str, subject: &str) -> bool {
+    // Over-cap pattern/subject or hostile pattern: refuse
+    // rather than match on a silently truncated prefix
+    // (proof9 subject cap + main hostile-text check).
     if pattern.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS
+        || subject.chars().take(MAX_SUBJECT_CHARS + 1).count() > MAX_SUBJECT_CHARS
         || has_hostile_text(pattern)
     {
         return false;
     }
     let p: Vec<char> = pattern.chars().collect();
-    let s: Vec<char> = subject.chars().take(MAX_SUBJECT_CHARS).collect();
+    let s: Vec<char> = subject.chars().collect();
     let (mut pi, mut si) = (0usize, 0usize);
     // Position of the last '*' seen and the subject index it
     // had consumed up to; on mismatch we let it eat one more.
@@ -1103,6 +1118,38 @@ mod proof7b_tests {
         );
         set.mark_fired(&r2);
         assert!(set.resolve("bbb", "t").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_truncated_prefix_contains_glob_never_false_match() {
+        let a256 = "a".repeat(256);
+        // Full patterns would not match these subjects; only
+        // their 256-char prefixes do.
+        assert!(!Pattern::new(MatchKind::Prefix, &format!("{a256}b")).matches(&format!("{a256}c")));
+        assert!(!Pattern::contains(&format!("{a256}b")).matches(&a256));
+        assert!(!Pattern::glob(&format!("{a256}b*")).matches(&a256));
+        // Forged over-cap pattern text (truncated flag lied).
+        let forged = Pattern {
+            kind: MatchKind::Contains,
+            text: "x".repeat(5000),
+            case_sensitive: false,
+            truncated: false,
+        };
+        assert!(!forged.matches(&"x".repeat(300)));
+        // A pattern exactly at the cap still matches honestly.
+        assert!(Pattern::new(MatchKind::Prefix, &a256).matches(&format!("{a256}b")));
+    }
+    #[test]
+    fn proof9_glob_match_refuses_over_cap_inputs() {
+        let pat = format!("{}*", "a".repeat(MAX_PATTERN_CHARS));
+        assert!(!glob_match(&pat, &"a".repeat(MAX_PATTERN_CHARS)));
+        let subj = "a".repeat(MAX_SUBJECT_CHARS + 1);
+        assert!(!glob_match("*", &subj));
+        assert!(glob_match("a*", "abc"));
     }
 }
 

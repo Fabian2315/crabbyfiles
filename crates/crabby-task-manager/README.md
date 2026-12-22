@@ -48,7 +48,12 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   problem named, `TryExec` existence is not checked, and
   dedupe/shadowing is deterministic regardless of listing
   order. The Run-record parser is a pure model — the registry
-  itself is still not read.
+  itself is still not read. Binary LaunchAgent plists
+  (`bplist00`) parse and toggle in binary form, and `.lnk`
+  targets resolve for display (LinkInfo local/network,
+  environment-block verbatim, relative path) into the
+  command field; an unreadable shortcut stays listed and
+  labelled, never with a guessed target.
 - **Insights** — threshold health findings over the live
   snapshot (total CPU/memory/swap/load-per-core, pressure
   stall where PSI exists, single-process CPU/RSS hot spots,
@@ -211,8 +216,7 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 Known limits unchanged: no pidfd (check-then-signal window
 narrowed, not eliminated), Windows/macOS start-time not
 mapped, registry Run keys/LaunchDaemons/Login Items not
-read, `.lnk` targets unresolved, binary plists counted as
-skipped. A state file swapped between the no-clobber check
+read. A state file swapped between the no-clobber check
 and the atomic rename can still be replaced (rename is
 atomic; there is no compare-and-swap for files).
 
@@ -251,7 +255,13 @@ DEFLATE) is in the crate — no image dependencies.
   convention, never overwriting), common entries are
   read-only. Registry Run keys and `StartupApproved` are not
   read, so an app Windows itself suppressed may show enabled
-  here, and `.lnk` targets are not resolved.
+  here. `.lnk` targets are resolved for display by the
+  MS-SHLLINK parser (`src/startup_binary.rs`): LinkInfo
+  local-base or network (UNC + mapped device) target plus
+  common suffix, environment-block target verbatim when
+  preferred/present, else the relative path; arguments are
+  redacted like any command line, and a malformed shortcut
+  stays listed as unreadable.
   Process/system sampler via
   `NtQuerySystemInformation`; network counters via IP Helper
   `GetIfTable2` (64-bit per-interface octets, loopback listed but
@@ -266,13 +276,16 @@ DEFLATE) is in the crate — no image dependencies.
   not yet verified on real Windows hardware.
 - **macOS**: Startup reads LaunchAgents
   (`~/Library/LaunchAgents`, `/Library/LaunchAgents`,
-  `/System/Library/LaunchAgents`) with a pure XML-plist parser;
+  `/System/Library/LaunchAgents`) with pure XML- and
+  binary-plist (`bplist00`) parsers;
   trigger keys (`RunAtLoad`, `KeepAlive`, intervals, calendar,
   watch paths) are reported as written and an agent with no
   trigger is labelled on-demand. Only the user's own agents
-  toggle (the `Disabled` key rewritten in place, atomically);
-  system agents are read-only here, duplicate labels are both
-  listed, and binary/malformed plists are counted as skipped.
+  toggle (the `Disabled` key rewritten in place, atomically,
+  in the file's own format — a binary plist stays binary
+  with every modelled value preserved); system agents are
+  read-only here, duplicate labels are both listed, and
+  malformed plists are counted as skipped.
   LaunchDaemons and Login Items are not shown. Process sampler
   via libproc (`proc_listpids` +
   `proc_pidinfo` `PROC_PIDTASKALLINFO`, executable path from
@@ -303,6 +316,12 @@ DEFLATE) is in the crate — no image dependencies.
   parsing/shadowing/override writes, macOS LaunchAgent XML-plist
   parsing (depth/element-capped, entities/CDATA) and `Disabled`
   rewriting, honest unsupported/skipped reporting.
+- `src/startup_binary.rs` — binary startup formats: `bplist00`
+  reader/writer (budgeted, duplicate-key refusing, round-trip
+  verified) for binary LaunchAgents, and the MS-SHLLINK
+  `.lnk` parser (IDList, LinkInfo local/network, StringData,
+  extra-data environment/icon blocks) for Startup-folder
+  shortcut targets.
 - `src/resource.rs` — Resource Monitor model: strict
   `/proc/net/dev` + `/proc/diskstats` parsers (malformed rows drop
   whole), the Windows counter mapping, per-source availability

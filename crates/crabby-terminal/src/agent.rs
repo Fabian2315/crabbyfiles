@@ -2162,13 +2162,28 @@ fn resolve_program(program: &str) -> Option<String> {
                 .unwrap_or(false)
         };
         if program.contains('/') {
+            // Canonicalise the checked path and spawn exactly
+            // that: a relative `./helper` checked in the
+            // process cwd would otherwise execute the tab
+            // cwd's `./helper`, a different program than the
+            // one validated (proof round 9).
             let path = Path::new(program);
-            return executable(path).then(|| program.to_string());
+            if !executable(path) {
+                return None;
+            }
+            return std::fs::canonicalize(path)
+                .ok()
+                .map(|p| p.display().to_string());
         }
         let paths = std::env::var_os("PATH")?;
         std::env::split_paths(&paths)
+            // Relative/empty PATH entries resolve against a
+            // cwd that differs between check and spawn; the
+            // profile resolver already skips them.
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(program))
             .find(|candidate| executable(candidate))
+            .and_then(|candidate| std::fs::canonicalize(candidate).ok())
             .map(|candidate| candidate.display().to_string())
     }
     #[cfg(not(unix))]
@@ -2183,6 +2198,7 @@ fn resolve_program(program: &str) -> Option<String> {
 const REFUSED_PROGRAMS: &[&str] = &[
     // shells
     "sh",
+    "ash",
     "bash",
     "zsh",
     "fish",
@@ -2317,13 +2333,38 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "lldb",
     "make",
     "tar",
+    // More shell-equivalents (proof round 9): interpreters
+    // and launchers under other names, exec-capable tools,
+    // and openers that dispatch to arbitrary handlers.
+    "pypy",
+    "pypy3",
+    "r",
+    "go",
+    "npm",
+    "yarn",
+    "pnpm",
+    "bun",
+    "rg",
+    "scp",
+    "sftp",
+    "xdg-open",
+    "open",
+    "start",
+    "openssl",
+    "aria2c",
+    "nmap",
+    "ansible",
+    "terraform",
+    "kubectl",
+    "helm",
 ];
 
 /// Extensions that are scripts, not programs: running one is
 /// running a shell/interpreter string from a file.
 const REFUSED_EXTENSIONS: &[&str] = &[
     "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash",
-    "zsh", "fish", "py", "pyw", "pl", "rb", "php", "lua", "tcl", "awk",
+    "zsh", "fish", "py", "pyw", "pl", "rb", "php", "lua", "tcl", "awk", "command", "mjs", "cjs",
+    "jar", "desktop", "appimage", "workflow", "scpt",
 ];
 
 fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
@@ -2341,6 +2382,17 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     }
     if args.iter().any(|a| a.contains('\0')) {
         return Err("args must not contain NUL".into());
+    }
+    // Args are shown in the confirmation the user approves:
+    // control/spoof-format characters there can make the
+    // displayed argv differ from the executed one, exactly
+    // as in the program name (proof round 9). Tab is the one
+    // control with an honest rendering.
+    if args.iter().any(|a| {
+        a.chars()
+            .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+    }) {
+        return Err("args must not contain control or spoof-format characters".into());
     }
     // The Windows ConPTY spawn builds a quoted command line;
     // refuse quotes rather than risk argument splitting there.

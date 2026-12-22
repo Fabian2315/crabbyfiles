@@ -37,9 +37,10 @@
 //!   diagnostics always, relaxations only when the caller
 //!   reports zero results.
 //!
-//! Honest limits: this is the tested model; overlay rendering
-//! of diagnostics/relaxation chips is integrator wiring, like
-//! `explain`. Validation mirrors the index grammar as of this
+//! Honest limits: the agent facade wires this behind
+//! `AgentApi::explain_query`; overlay rendering of
+//! diagnostics/relaxation chips is still integrator wiring,
+//! like `explain`. Validation mirrors the index grammar as of this
 //! writing — if the index gains an operator, add it to
 //! [`KNOWN_OPERATORS`] and the value validator together, or
 //! this layer will (safely, but noisily) call it unknown.

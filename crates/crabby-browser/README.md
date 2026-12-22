@@ -329,16 +329,24 @@ Real today:
 - **Cookies + HTTP cache** (`src/netstate.rs`, pure Rust, no new
   dependencies): real cookie jar (Domain/Path scoping, Secure,
   HttpOnly, SameSite Strict/Lax/None with Lax-by-default,
+  schemeful same-site (scheme + registrable domain),
+  Lax-Allow-Unsafe 2-minute grace for Lax-by-default cookies
+  on cross-site top-level POST navigations, CHIPS partitioned
+  cookies under a schemeful top-level-site key,
   `__Secure-`/`__Host-` prefixes, Max-Age/Expires with a 400-day
   cap, per-domain and total caps, third-party blocking enforced
-  from the privacy setting, `document.cookie` on the same jar)
+  from the privacy setting (top-level navigations are
+  first-party), `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
   must-revalidate incl. repeated header lines and field-name
   forms, Expires, Age/Date corrected-age, Last-Modified heuristic
   freshness capped at 24h, ETag/Last-Modified revalidation with
   304 reuse, cacheable statuses beyond 200 incl. permanent
-  redirects followed from cache, Vary handling, authorized GETs
-  neither served from nor stored in cache, unsafe-method
+  redirects followed from cache, Vary handling, RFC 5861
+  stale-while-revalidate/stale-if-error, request Cache-Control
+  and fetch() cache modes, authorized GETs served/stored only
+  under the RFC 9111 section 3.5 exceptions, HEAD cache
+  updates, unsafe-method
   invalidation, Set-Cookie never stored or replayed, LRU eviction
   to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
@@ -395,9 +403,21 @@ Real today:
   with its JSON path), Chrome match-pattern grammar and
   matching (`<all_urls>`, `*.host`, include/exclude globs),
   and an install-consent inventory (permission risk tiers,
-  host-access breadth, plain-language warnings). Parse/
-  validate layer only: no extension runtime, install, or
-  `chrome.*` API yet (see GAPS.md).
+  host-access breadth, plain-language warnings).
+- **Extension package layer** (`src/extension_package.rs`):
+  opens real `.crx`/`.zip` packages -- CRX3 RSA/ECDSA proof
+  verification over the signed data with `crx_id` binding
+  and extension-ID derivation, legacy CRX2, unsigned zip
+  sideload (ID from the manifest `key` when present) -- over
+  a bounded zip reader (zip64, stored/deflate, CRC-32,
+  encrypted/symlink/traversal/duplicate/case-collision
+  refusal, entry/size/ratio caps), cross-checked against
+  the manifest (root `manifest.json`, referenced files
+  present, declarativeNetRequest rulesets loaded and
+  validated from the package, `_locales` `__MSG_`
+  resolution), with a contained unpack writer. Inspecting
+  or unpacking grants and executes nothing: no extension
+  runtime or `chrome.*` API yet (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -409,6 +429,23 @@ Real today:
   redirect resolution. Model only: not wired into the network
   stack, no dynamic/session rules or compiled index yet (see
   GAPS.md).
+- **Cross-origin isolation + embedding policies**
+  (`src/transport_security.rs`, with HSTS/Referrer-Policy/
+  nosniff): COOP/COEP parsed from the document response,
+  `window.crossOriginIsolated` (secure context + COOP
+  `same-origin` + COEP `require-corp`/`credentialless`) and
+  `window.isSecureContext` exposed to script; CORP/COEP
+  enforced before a cross-origin stylesheet/`@import`,
+  script, image, or webfont is used (fonts and module
+  scripts are CORS loads: cross-origin needs
+  `Access-Control-Allow-Origin`); `Permissions-Policy`
+  allowlists evaluated (header, else known-feature
+  defaults) as `document.permissionsPolicy`;
+  `X-Frame-Options` evaluated with CSP `frame-ancestors`
+  precedence. Honest limits: no opener severing, COEP
+  `credentialless` credential omission unmodeled, no
+  reporting client, no iframe model to refuse framing in,
+  Permissions-Policy gates no API yet (none exists).
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -549,8 +586,15 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   (handshake, frame codec, reassembly, state machine).
 - `src/extensions.rs` -- MV2/MV3 extension manifest
   parse/validate, match patterns, consent inventory.
+- `src/extension_package.rs` -- CRX3/CRX2/zip extension
+  package verification, bounded unpack, manifest
+  cross-checks.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate + request evaluation model.
+- `src/transport_security.rs` -- HSTS, Referrer-Policy,
+  nosniff, COOP/COEP/CORP, Permissions-Policy,
+  X-Frame-Options.
+- `src/web_security.rs` -- CSP, mixed content, CORS, SRI.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,

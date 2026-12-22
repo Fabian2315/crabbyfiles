@@ -583,6 +583,11 @@ fn has_secret_marker(text: &str) -> bool {
         "sessid",
         "session",
         "psk",
+        // Reversed spellings (`drowssap=…`): the key
+        // written backwards still names the secret.
+        "drowssap",
+        "terces",
+        "nekot",
         // Non-English password words (the accent-folded
         // spellings; `contraseña` folds to `contrasena`).
         "passwort",
@@ -1000,6 +1005,13 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             | "credential"
             | "credentials"
             | "psk"
+            // Reversed secret names.
+            | "drowssap"
+            | "dwssap"
+            | "esarhpssap"
+            | "terces"
+            | "nekot"
+            | "yekipa"
             | "clientsecret"
             | "appsecret"
             | "apisecret"
@@ -1077,6 +1089,8 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                     | "wep"
                     | "hmac"
                     | "wifi"
+                    // Azure APIM `Ocp-Apim-Subscription-Key`.
+                    | "subscription"
             )
     }) {
         // A public key is not a secret.
@@ -1185,6 +1199,40 @@ fn is_placeholder_value(value: &str) -> bool {
         // (`${HUNTER}2secret`, `{{hunter2secret}}`) is a
         // value, not a reference.
         || placeholder_reference(v)
+        // Angle-bracket placeholder as the whole value
+        // (`<token>`, `<your-token-here>`): the bracketed
+        // words must name a placeholder and carry no digit,
+        // so a bracketed real value (`<hunter2xyz>`) still
+        // counts as a value. Glued material after the
+        // bracket is a value, not a placeholder.
+        || (v.len() >= 3
+            && v.len() <= 34
+            && v.starts_with('<')
+            && v.ends_with('>')
+            && {
+                let inner = v[1..v.len() - 1].to_ascii_lowercase();
+                !inner.bytes().any(|b| b.is_ascii_digit())
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | ' '))
+                    && [
+                        "token",
+                        "password",
+                        "passwd",
+                        "secret",
+                        "key",
+                        "your",
+                        "example",
+                        "placeholder",
+                        "redacted",
+                        "insert",
+                        "replace",
+                        "credential",
+                        "auth",
+                    ]
+                    .iter()
+                    .any(|w| inner.contains(w))
+            })
         || v.starts_with("{\"")
         || v.starts_with("{'")
         || v == "{}"
@@ -1468,7 +1516,17 @@ fn assignment_value_counts(
             }
             // `pass: the salt`, `auth: Alice` are prose;
             // a credential value is longer or digit-mixed.
-            token.len() >= 6 || (token.len() >= 4 && token.bytes().any(|b| b.is_ascii_digit()))
+            // A home/relative path value (`pwd =
+            // /home/bob/project`) is a working directory,
+            // not a credential; a bare slash-led token
+            // (`pass = /hunter2xyz`) still counts.
+            !token.starts_with("/home/")
+                && !token.starts_with("/Users/")
+                && !token.starts_with("~/")
+                && !token.starts_with("./")
+                && !token.starts_with("../")
+                && (token.len() >= 6
+                    || (token.len() >= 4 && token.bytes().any(|b| b.is_ascii_digit())))
         }
         SecretKeyStrength::Code => {
             (3..=8).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())
@@ -1855,6 +1913,29 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             // Numbered mnemonic lists (`1) abandon 2) …`).
             "1)",
             "1.",
+            // Round-9 CLI/protocol credential shapes.
+            "dscl",
+            "ldapsearch",
+            "ldapmodify",
+            "ldapadd",
+            "ldapdelete",
+            "smbclient",
+            "etcdctl",
+            "rabbitmqctl",
+            "jenkins",
+            "veracrypt",
+            "influx",
+            "lftp",
+            "nickserv",
+            "requirepass",
+            "addauth",
+            "net user",
+            "-auth",
+            "-password",
+            "login",
+            "identify",
+            "auth",
+            "pass",
         ],
     ) {
         return false;
@@ -2229,6 +2310,95 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 }
             }
         }
+        // Protocol transcripts: IMAP `a001 LOGIN user
+        // pass`, POP3 `USER u` / `PASS p`, IRC NickServ
+        // `IDENTIFY p`, Redis `AUTH [user] p` /
+        // `CONFIG SET requirepass p`, ZooKeeper
+        // `addauth digest user:pass`. The value must be
+        // credential-shaped so prose (`login page is
+        // down`, `auth is required`, `pass the salt`)
+        // stays visible.
+        {
+            let bare = tok.trim_start_matches(':');
+            let credential_shaped = |v: &str| {
+                // A `key=value` field or an email address
+                // after `login` is a log line, not the
+                // password positional.
+                !v.contains(['=', '@'])
+                    && v.len() >= 6
+                    && (v.bytes().any(|b| b.is_ascii_digit())
+                        || v.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (v.bytes().any(|b| b.is_ascii_lowercase())
+                            && v.bytes().any(|b| b.is_ascii_uppercase())))
+            };
+            if bare == "login" {
+                if let (Some(_user), Some(value)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                    let value = value.trim_end_matches(['.', ',', ';']);
+                    if credential_shaped(value) && real_value(value) {
+                        return true;
+                    }
+                }
+            }
+            if bare == "pass" && (i == 0 || (i >= 2 && word(i - 2) == "user")) {
+                if let Some(value) = tokens.get(i + 1) {
+                    let value = value.trim_end_matches(['.', ',', ';']);
+                    if value.len() >= 4 && credential_shaped(value) && real_value(value) {
+                        return true;
+                    }
+                }
+            }
+            if bare == "identify"
+                && i > 0
+                && lower[i - 1].contains("nickserv")
+                && tokens.get(i + 1).is_some_and(|v| real_value(v))
+            {
+                return true;
+            }
+            if bare == "requirepass" && tokens.get(i + 1).is_some_and(|v| real_value(v)) {
+                return true;
+            }
+            if bare == "auth" {
+                // `AUTH user pass` and Redis `AUTH pass`.
+                let two = tokens
+                    .get(i + 2)
+                    .map(|v| v.trim_end_matches(['.', ',', ';']));
+                let one = tokens
+                    .get(i + 1)
+                    .map(|v| v.trim_end_matches(['.', ',', ';']));
+                if two.is_some_and(|v| credential_shaped(v) && real_value(v))
+                    || one.is_some_and(|v| credential_shaped(v) && real_value(v))
+                {
+                    return true;
+                }
+            }
+            if bare == "addauth" && word(i + 1) == "digest" {
+                if let Some(candidate) = tokens.get(i + 2) {
+                    if let Some((user, pass)) = candidate.split_once(':') {
+                        if !user.is_empty() && pass.len() >= 4 && real_or_hash(pass) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Generic single-dash credential flags (influx
+            // `-password`, jenkins-cli `-auth user:token`).
+            if matches!(bare, "-password" | "-passphrase")
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|v| !v.starts_with('-') && real_value(v))
+            {
+                return true;
+            }
+            if matches!(bare, "-auth" | "--auth") {
+                if let Some(candidate) = tokens.get(i + 1) {
+                    if let Some((user, pass)) = candidate.split_once(':') {
+                        if !user.is_empty() && pass.len() >= 4 && real_or_hash(pass) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         // CLI password flags.
         match tok {
             "sshpass" => {
@@ -2443,6 +2613,134 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                         }
                     }
                     j += 1;
+                }
+            }
+            // `net user bob <pw> /add` (Windows): the
+            // positional after the user name is the new
+            // password; flag-only forms (`net user bob
+            // /domain`, bare `net user`) stay visible.
+            "net" if word(i + 1) == "user" => {
+                if let Some(value) = tokens.get(i + 3) {
+                    if !value.starts_with('/') && value.len() >= 4 && real_value(value) {
+                        return true;
+                    }
+                }
+            }
+            // `dscl . -passwd /Users/bob <pw>`: two
+            // positionals after -passwd; the one-positional
+            // prompting form stays visible.
+            "dscl" => {
+                for j in i + 1..(i + 8).min(tokens.len()) {
+                    if lower[j] == "-passwd" {
+                        if let (Some(_path), Some(value)) = (tokens.get(j + 1), tokens.get(j + 2)) {
+                            if real_value(value) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // `ldapsearch -w <pw>` (simple bind password);
+            // `-W` prompts and `-y file` carries no secret.
+            "ldapsearch" | "ldapmodify" | "ldapadd" | "ldapdelete" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-w" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-w") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // `smbclient //host/share -U user%pass`.
+            "smbclient" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    let candidate = if matches!(lower[j].as_str(), "-u" | "--user") {
+                        tokens.get(j + 1).copied()
+                    } else if let Some(v) = lower[j].strip_prefix("--user=") {
+                        Some(&tokens[j][tokens[j].len() - v.len()..])
+                    } else if lower[j].starts_with("-u") && lower[j].len() > 2 {
+                        Some(&tokens[j][2..])
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = candidate {
+                        if let Some((user, pass)) = candidate.split_once('%') {
+                            if !user.is_empty() && pass.len() >= 4 && real_value(pass) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // `etcdctl user add root:pass`,
+            // `etcdctl --user root:pass …`.
+            "etcdctl" => {
+                for j in i + 1..(i + 12).min(tokens.len()) {
+                    let candidate = if word(j) == "user" && word(j + 1) == "add" {
+                        tokens.get(j + 2).copied()
+                    } else if matches!(lower[j].as_str(), "--user" | "-u") {
+                        tokens.get(j + 1).copied()
+                    } else if let Some(v) = lower[j].strip_prefix("--user=") {
+                        Some(&tokens[j][tokens[j].len() - v.len()..])
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = candidate {
+                        if let Some((user, pass)) = candidate.split_once(':') {
+                            if !user.is_empty() && pass.len() >= 4 && real_value(pass) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // `rabbitmqctl add_user bob <pw>` /
+            // `change_password bob <pw>`.
+            "rabbitmqctl" => {
+                if matches!(word(i + 1), "add_user" | "change_password") {
+                    if let (Some(_user), Some(value)) = (tokens.get(i + 2), tokens.get(i + 3)) {
+                        if value.len() >= 4 && real_value(value) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // `veracrypt --mount vol /mnt -p <pw>` (glued
+            // `-p<pw>` too); bare `--list` stays visible.
+            "veracrypt" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // `lftp -u user,pass host`.
+            "lftp" => {
+                for j in i + 1..(i + 12).min(tokens.len()) {
+                    let candidate = if lower[j] == "-u" {
+                        tokens.get(j + 1).copied()
+                    } else if lower[j].starts_with("-u") && lower[j].len() > 2 {
+                        Some(&tokens[j][2..])
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = candidate {
+                        if let Some((user, pass)) = candidate.split_once(',') {
+                            if !user.is_empty() && pass.len() >= 4 && real_value(pass) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3555,6 +3853,50 @@ fn looks_sensitive_core(text: &str) -> bool {
     if lower_early.contains("putty-user-key-file") {
         return true;
     }
+    // minisign secret-key file header (the public-key
+    // header stays visible).
+    if lower_early.contains("minisign encrypted secret key") {
+        return true;
+    }
+    // Databricks personal access tokens (`dapi` + 32
+    // hex) at a token boundary; the bare prefix in prose
+    // stays visible.
+    for (pos, _) in t.match_indices("dapi") {
+        let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let rest = &t[pos + 4..];
+        let hex = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if boundary && hex >= 32 {
+            return true;
+        }
+    }
+    // `0x` + exactly 64 hex digits: an Ethereum-style
+    // private key (a 40-hex address stays visible; a
+    // longer hex run is a different shape, handled by
+    // the long-hex rule when it is the whole text).
+    for prefix in ["0x", "0X"] {
+        for (pos, _) in t.match_indices(prefix) {
+            let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let rest = &t[pos + 2..];
+            let hex = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if boundary && hex == 64 {
+                return true;
+            }
+        }
+    }
+    // Grouped app password as the whole text (WordPress
+    // `abcd efgh ijkl mnop qrst uvwx`): six groups of
+    // four lowercase letters. Ordinary prose does not
+    // have this exact shape.
+    {
+        let groups: Vec<&str> = t.split(' ').collect();
+        if groups.len() == 6
+            && groups
+                .iter()
+                .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
     // Known token shapes anywhere in the text, not only at the
     // start: "token is ghp_...", quoted JSON, URLs with embedded
     // credentials and log lines are common copy sources. The
@@ -4040,7 +4382,8 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
                                 | "placeholder"
                                 | "your-token"
                                 | "your_token"
-                        ) || second.starts_with("${")
+                        ) || is_placeholder_value(second)
+                            || second.starts_with("${")
                             || second.starts_with("$(")
                             || second.starts_with("{{")
                             || (!second.is_empty() && second.chars().all(|c| c == '*'));

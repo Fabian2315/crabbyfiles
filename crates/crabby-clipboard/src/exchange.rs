@@ -99,13 +99,20 @@ impl ExportFormat {
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return ExportFormat::Json;
         }
+        // Stream the cells: a hostile first line of a
+        // million commas must not allocate a String per
+        // comma just to sniff the format.
         let first_line = trimmed.lines().next().unwrap_or("");
-        let cells: Vec<String> = first_line
-            .split(',')
-            .map(|c| c.trim().trim_matches('"').to_ascii_lowercase())
-            .collect();
-        if cells.iter().any(|c| c == "text") && cells.len() > 1 {
-            return ExportFormat::Csv;
+        let mut cells = 0usize;
+        let mut has_text = false;
+        for cell in first_line.split(',') {
+            cells += 1;
+            if cell.trim().trim_matches('"').eq_ignore_ascii_case("text") {
+                has_text = true;
+            }
+            if has_text && cells > 1 {
+                return ExportFormat::Csv;
+            }
         }
         ExportFormat::Text
     }

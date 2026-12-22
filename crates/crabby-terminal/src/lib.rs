@@ -65,6 +65,7 @@ pub mod proof5;
 pub mod proof6;
 pub mod proof7;
 pub mod proof8;
+pub mod proof9;
 pub mod recording;
 pub mod redact;
 pub mod reflow_plan;

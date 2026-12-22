@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 1292); // MEASURED 2026-12-19 five-branch union union pin: 761 measured 2026-12-19 (739 fold-in + 22) + 11 Explorer reads; measured recount done
+    assert_eq!(descriptors.len(), 1295); // MEASURED 2026-12-19 five-branch union union pin: 761 measured 2026-12-19 (739 fold-in + 22) + 11 Explorer reads; measured recount done
     let _ = std::fs::remove_dir_all(&base);
 }
 

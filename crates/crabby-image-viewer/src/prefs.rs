@@ -207,6 +207,11 @@ impl ViewerPrefs {
 
     pub fn from_text(text: &str) -> Self {
         let mut p = Self::default();
+        let d = Self::default();
+        // Duplicate keys are ambiguous: a repeated known key
+        // resets to default (never last-valid-wins), and a
+        // repeated preserved key keeps only its first line.
+        let mut seen: Vec<(String, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -216,7 +221,63 @@ impl ViewerPrefs {
                 continue;
             };
             let v = v.trim();
-            match k.trim() {
+            let key = k.trim();
+            // A later invalid (or identical) value never
+            // clobbers; two different valid values are the
+            // ambiguity that resets to default.
+            let vl0 = v.to_ascii_lowercase();
+            let valid = match key {
+                "theme" => matches!(vl0.as_str(), "light" | "dark" | "glass"),
+                "sort" => parse_sort(&vl0).is_some(),
+                "export_format" => parse_format(&vl0).is_some(),
+                "export_jpeg_quality" => v.parse::<u8>().is_ok(),
+                "export_max_dim" | "contact_cols" => v.parse::<u32>().is_ok(),
+                "resample" => parse_resample(&vl0).is_some(),
+                "info_open" => matches!(
+                    vl0.as_str(),
+                    "on" | "true" | "yes" | "1" | "off" | "false" | "no" | "0"
+                ),
+                "batch_scope" => BatchScope::parse(&vl0).is_some(),
+                _ => false,
+            };
+            if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
+                if !(valid && *first != vl0) {
+                    continue;
+                }
+                match key {
+                    "theme" => p.theme = d.theme.clone(),
+                    "sort" => p.sort = d.sort,
+                    "export_format" => p.export_format = d.export_format,
+                    "export_jpeg_quality" => p.export_jpeg_quality = d.export_jpeg_quality,
+                    "export_max_dim" => p.export_max_dim = d.export_max_dim,
+                    "resample" => p.resample = d.resample,
+                    "info_open" => p.info_open = d.info_open,
+                    "batch_scope" => p.batch_scope = d.batch_scope,
+                    "contact_cols" => p.contact_cols = d.contact_cols,
+                    _ => {}
+                }
+                continue;
+            }
+            if valid
+                || !matches!(
+                    key,
+                    "theme"
+                        | "sort"
+                        | "export_format"
+                        | "export_jpeg_quality"
+                        | "export_max_dim"
+                        | "resample"
+                        | "info_open"
+                        | "batch_scope"
+                        | "contact_cols"
+                )
+            {
+                seen.push((key.to_string(), vl0));
+            }
+            // Enum/bool values fold case like theme always did:
+            // `export_format=JPG` must not revert to PNG.
+            let vl = v.to_ascii_lowercase();
+            match key {
                 // Invalid later values never clobber a valid
                 // earlier one (theme/info_open used to).
                 "theme" => {
@@ -226,12 +287,12 @@ impl ViewerPrefs {
                     }
                 }
                 "sort" => {
-                    if let Some(sort) = parse_sort(v) {
+                    if let Some(sort) = parse_sort(&vl) {
                         p.sort = sort;
                     }
                 }
                 "export_format" => {
-                    if let Some(format) = parse_format(v) {
+                    if let Some(format) = parse_format(&vl) {
                         p.export_format = format;
                     }
                 }
@@ -246,17 +307,17 @@ impl ViewerPrefs {
                     }
                 }
                 "resample" => {
-                    if let Some(resample) = parse_resample(v) {
+                    if let Some(resample) = parse_resample(&vl) {
                         p.resample = resample;
                     }
                 }
-                "info_open" => match v {
+                "info_open" => match vl.as_str() {
                     "on" | "true" | "yes" | "1" => p.info_open = true,
                     "off" | "false" | "no" | "0" => p.info_open = false,
                     _ => {}
                 },
                 "batch_scope" => {
-                    if let Some(scope) = BatchScope::parse(v) {
+                    if let Some(scope) = BatchScope::parse(&vl) {
                         p.batch_scope = scope;
                     }
                 }

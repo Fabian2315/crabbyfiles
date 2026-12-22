@@ -28,8 +28,10 @@
 //! entity expansion), and plaintext (`socketType plain` /
 //! `SSL off` without STARTTLS) servers are recorded with a
 //! warning but never selected - credentials require TLS.
-//! POP3 servers are likewise recorded and named unsupported
-//! (Crabby has no POP3 client) instead of silently dropped.
+//! POP3 servers are likewise recorded and named instead of
+//! silently dropped: a POP3 protocol client exists
+//! (`crate::pop3`), but account setup cannot select a POP3
+//! server yet, so they stay unselectable with that reason.
 //!
 //! Leap-26: RFC 6186 SRV records (`_imaps._tcp` etc.) are
 //! queried through the pure-Rust DNS wire client in
@@ -679,7 +681,7 @@ fn push_server(
     }
     if server.kind == DiscoveredKind::Pop3 {
         warnings.push(format!(
-            "POP3 server {}:{} offered; Crabby has no POP3 client, so it cannot be used",
+            "POP3 server {}:{} offered; POP3 account setup is not wired yet, so it cannot be selected",
             server.host, server.port
         ));
     }
@@ -1125,7 +1127,7 @@ pub fn discover_account_settings(
 /// domain - delegation to a provider host is the point of
 /// SRV - but they must be plausible hostnames, the service
 /// must be a TLS one (`_imaps`, `_submissions`, `_imap` and
-/// `_submission` as STARTTLS; `_pop3s` recorded unsupported),
+/// `_submission` as STARTTLS; `_pop3s` recorded, not selectable),
 /// and a `.` target is honoured as "not offered".
 pub fn discover_account_settings_with_srv(
     email: &str,

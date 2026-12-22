@@ -30,6 +30,46 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
+- [ ] Real-corpus proof: verify against producer manifests from
+      real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
+      Ubuntu SHA256SUMS + .gpg-adjacent sidecars, an SFV from a
+      Windows tool, BSD `shasum -a 512` output from macOS) and
+      cross-check Crabby-written MD5/SHA1/SHA512/SFV manifests
+      with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
+      Offline chief0411 tests cover known vectors, mixed/BSD/
+      SFV/sidecar parsing, hostile lines, and weak accounting
+      on Linux only.
+- [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
+      and a selected `.sfv`/`.md5` sidecar verify from the
+      Explorer menu on real Windows/macOS.
+## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
+- [ ] Real-Windows proof: desktop.ini written by Crabby
+      honored by Explorer (display name/icon/tooltip, folder
+      read-only bit + hidden/system attributes), and
+      Explorer-written UTF-16 desktop.ini with resource-string
+      names read back; Dolphin .directory round-trip on KDE.
+      Offline chief0511 tests cover parse/merge/write,
+      hostile truncation/mutation, symlink refusal, and the
+      agent verb on Linux.
+- [ ] GUI wiring proof: listing display names/icons and a
+      Properties > Customize surface (Light/Dark/Glass),
+      including escaping/UNC/env-var icon gating for
+      untrusted folders.
+## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
+- [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
+      `Disabled` toggle on a real Mac (plutil-written and
+      installer-written agents, launchd honouring the rewritten
+      file at next login), and `.lnk` target resolution against
+      Explorer-written Startup shortcuts on real Windows (local,
+      UNC/mapped-drive, environment-block, relative-only).
+      Offline: startup/startup_binary tests incl. a Python
+      plistlib interop fixture and truncation/mutation sweeps.
+- [ ] Producer corpus: `.lnk` files from third-party installers
+      (property-store / tracker / shim extra blocks in the wild)
+      and binary plists from `plutil`/Xcode, checked in as
+      fixtures if licensing allows.
+
 ## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
 - [ ] Real-host proof: Replace staging/undo/redo on Windows
       (case-insensitive volume name spellings, folder onto
@@ -44,6 +84,18 @@ app, the testing still owed before the app can be called done.
       when undo history is dropped or the app restarts
       (replace/merge actions are not journaled yet), and
       merge folder mode/mtime restoration on undo.
+
+## Files name-audit normalization collisions owed (2026-12-22 06:11 EST, chief/0611-lane1b)
+- [ ] Real-host proof: NFC/NFD sibling pair and safe-rename
+      fix-all on a real APFS volume (pair cannot be created
+      there, so verify the audit of a Linux-created tree copied
+      over, plus rename-onto-NFD-twin refusal in the dialog),
+      and on NTFS (pair coexists; audit must still flag it as
+      a portability issue without claiming NTFS merges it).
+      Offline chief0611 tests cover the model on Linux
+      (NFC/NFD, combining order, Hangul jamo, sigma/micro/
+      long-s/Kelvin folds, sharp-s non-merge, suggestion and
+      fix-row avoidance, both-equivalence dedupe).
 
 ## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
 - [ ] Real-host proof: rename detection and unreadable-folder
@@ -135,6 +187,19 @@ app, the testing still owed before the app can be called done.
 - [ ] Self-review + cross-review by another agent, no self-merge
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
+
+## Explorer PDF info dictionary (2026-12-22, chief lane 1)
+- [ ] Real-producer corpus: PDFs from Acrobat/Chrome/LibreOffice/
+      qpdf (xref streams, object streams, linearized, hybrid)
+      read/edit/strip, then re-opened in a strict reader;
+      Ghostscript 10.02 + poppler pdfinfo verified 2026-12-22,
+      rest still owed
+- [ ] Signed/encrypted real files: refusal wording in Properties
+      dialog; `/ByteRange` text inside a content stream false-
+      positive check
+- [ ] Properties dialog PDF Details tab Light/Dark/Glass +
+      real-Windows/Mac proof; agent `files.properties` on a real
+      profile
 
 ## Explorer file-operations safety (2026-12-20, chief lane1)
 - [ ] Real-Windows/macOS proof: parallel copy/move replace over
@@ -312,6 +377,14 @@ app, the testing still owed before the app can be called done.
 - [ ] Real IMAP/SMTP server interop (IDLE, APPEND, expunge,
       CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
       PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN)
+- [ ] Real POP3 server interop for `src/pop3.rs`
+      (2026-12-22): implicit-TLS and STLS against a real
+      server, APOP/SASL variants per provider, UIDL
+      stability across sessions, delete-after-download
+      commit on QUIT vs disconnect, oversized-message
+      drain; POP3 account kind + setup GUI wiring owed
+      before any of this is user-reachable. VM proof:
+      mock-stream unit tests only.
 - [ ] OAuth sign-in with a real provider account (client ID owed)
 - [ ] PGP/Sieve if implemented; multi-folder sync against a
       second client on the same account
@@ -357,6 +430,11 @@ app, the testing still owed before the app can be called done.
       push/EventSource, vacation GUI and JMAP quota fetch
       landed in Leap-24; live proof for them is the next
       item.)
+- [ ] Mail ISO-2022-CN owed proof (2026-12-22, chief lane 3):
+      offline unit tests cover GB2312/CNS planes 1-7 state
+      machine, single-shifts, hostile resync; still owed a real
+      ISO-2022-CN mailbox corpus (Thunderbird/Apple Mail produced
+      .eml) and ISO-IR-165 mapping if a corpus ever shows it.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
@@ -603,8 +681,15 @@ app, the testing still owed before the app can be called done.
       clean tree and diff (2026-12-21, #771: Linux tree-diff
       test covers all five plus anchored/dir-only/negated
       excludes; Windows/Mac semantics remain the item below)
+- [x] Interrupted-backup resume (2026-12-22, chief lane 4):
+      checkpoint journal in the partial, next run adopts and
+      completes it reusing scan-hash-verified checkpointed
+      files; changed-source/missing-chunk/foreign/corrupt/
+      torn-tail/symlink cases unit-covered in `resume::tests`.
+      Owed: real power-loss/Windows/macOS proof, GUI + agent-bus
+      resume surfaces
 - [ ] Signed manifests / daemon / cloud destination if
-      implemented; interrupted-backup resume
+      implemented
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
       points, extended attributes); real screen reader pass
       for editor text fields; RTL layout mirroring
@@ -632,6 +717,10 @@ app, the testing still owed before the app can be called done.
       LibreOffice; open theirs in Crabby)
 - [ ] Formula correctness cross-check (Sheets *IFS, MATCH/INDEX,
       wildcards) against LibreOffice results
+- [ ] TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the `_xlfn.` /
+      `COM.MICROSOFT.*` spellings and edge semantics (empty
+      delimiter, match_end, blank coercion) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 
@@ -1156,6 +1245,14 @@ app, the testing still owed before the app can be called done.
       Windows toast/macOS UNUserNotificationCenter transport,
       AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
       screenshot trio visual QA
+- [ ] Notifications timezone clock (2026-12-22): quiet hours
+      across a real DST transition on a host with system
+      tzdata (GUI + --serve-dbus + --post agreeing), --tz on
+      Windows/macOS where zoneinfo files may be absent
+      (fixed-offset fallback labelling), and a zone file
+      update picked up without restart (currently read once
+      at startup; offset re-evaluated per tick from the
+      loaded transitions/footer)
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode
@@ -3724,11 +3821,18 @@ app, the testing still owed before the app can be called done.
       for office.writer_tracked_changes_*; Excel/Word
       interop generally; real pointer/screen reader/
       high-DPI, native-speaker review of es/fr/de
-- [ ] Backup transfer windows: daemon enforcement of
-      throttle/allowed hours during real runs, OS
-      metered/battery detection, stated-zone daemon tick;
-      real backup targets/restores on Windows/macOS/
-      Linux; live-host bus grant/confirmation for
+- [x] Backup transfer windows: daemon enforcement landed
+      2026-12-22 (chief lane 4): stated-zone tick hours/pause
+      gate (deferred, no backoff), run pacing of newly
+      ingested bytes, unknown metered/battery fails
+      closed/slow, corrupt/mismatched policy fails closed;
+      VM unit/integration tests only
+- [ ] Backup transfer windows remainder: OS metered/battery
+      detection (host probe feeding EnvState; until then
+      pause policies defer in the zone tick), pacing
+      timing on real backup targets/restores on Windows/
+      macOS/Linux, mid-file pacing for one huge file;
+      live-host bus grant/confirmation for
       set_transfer_window; real pointer/screen reader/
       high-DPI, native review
 - [ ] Store sharing + bundles: production Store server/

@@ -126,11 +126,13 @@ pub struct ListPage {
 }
 
 pub struct AgentApi {
-    pub doc: ArchiveDoc,
-    pub queue: DropQueue,
+    // Private: public fields let any holder re-grant
+    // itself permissions or call the model directly,
+    // unaudited and unconfined, bypassing the facade.
+    doc: ArchiveDoc,
     /// Host-granted root for extract/create destinations.
     allowed_root: Option<PathBuf>,
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -207,12 +209,26 @@ impl AgentApi {
     ) -> Self {
         Self {
             doc,
-            queue: DropQueue::new(),
             allowed_root,
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
         }
+    }
+
+    /// Host-granted permissions (read-only snapshot).
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Display name of the opened archive.
+    pub fn display_name(&self) -> &str {
+        &self.doc.display_name
+    }
+
+    /// Number of listed entries (names need `can_read`).
+    pub fn entry_count(&self) -> usize {
+        self.doc.entries.len()
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -513,13 +529,31 @@ impl AgentApi {
             "allowed inside allowed_root".to_string()
         };
         let control_allowed = self.permissions.can_control && self.allowed_root.is_some();
+        // Extract/convert/edit disclose contents: they also
+        // need can_read, in catalog and verb alike.
+        let read_control_allowed = control_allowed && self.permissions.can_read;
+        let read_control_reason = if !self.permissions.can_read {
+            "permission denied: agent may not read".to_string()
+        } else {
+            control_reason.clone()
+        };
         // Encrypted empty directories carry no data and do
-        // not block convert (model rule).
-        let convert_blocked = self.doc.entries.iter().any(|e| {
+        // not block convert/edit (model rule). Sensitive
+        // entry names block convert/edit/extract verbs, so
+        // the catalog must not call them allowed either.
+        let sensitive = self
+            .doc
+            .entries
+            .iter()
+            .any(|e| sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_some());
+        let encrypted_blocked = self.doc.entries.iter().any(|e| {
             !e.is_dir
                 && (e.encryption.is_encrypted()
                     || matches!(e.encryption, crate::Encryption::Unknown(_)))
         });
+        let convert_blocked = encrypted_blocked || sensitive;
+        let edit_blocked = encrypted_blocked || sensitive;
+        let extract_blocked = sensitive || self.doc.entries.is_empty();
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -592,14 +626,19 @@ impl AgentApi {
             mk(
                 "extract",
                 "Extract entries under allowed_root (Skip/Fail)",
-                control_allowed,
+                read_control_allowed && !extract_blocked,
                 self.permissions.require_confirmation,
-                control_reason.clone(),
+                if extract_blocked {
+                    "permission denied: sensitive entry names or empty archive refuse agent extract"
+                        .to_string()
+                } else {
+                    read_control_reason.clone()
+                },
             ),
             mk(
                 "extract_replace",
                 "Extract replacing existing files",
-                control_allowed && self.permissions.can_overwrite,
+                read_control_allowed && self.permissions.can_overwrite && !extract_blocked,
                 self.permissions.require_confirmation,
                 if !self.permissions.can_overwrite {
                     "permission denied: replacing needs can_overwrite".into()
@@ -617,9 +656,14 @@ impl AgentApi {
             mk(
                 "edit",
                 "Rename/delete/add/replace entries into a new archive under allowed_root (never overwrites; encrypted entries refuse)",
-                control_allowed,
+                read_control_allowed && !edit_blocked,
                 self.permissions.require_confirmation,
-                control_reason.clone(),
+                if edit_blocked {
+                    "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent edit (never strips encryption)"
+                        .to_string()
+                } else {
+                    read_control_reason.clone()
+                },
             ),
             mk(
                 "convert",
@@ -628,13 +672,13 @@ impl AgentApi {
                 // (it holds no password and must not strip
                 // protection), so the catalog must not call
                 // convert allowed on an encrypted archive.
-                control_allowed && !convert_blocked,
+                read_control_allowed && !convert_blocked,
                 self.permissions.require_confirmation,
                 if convert_blocked {
-                    "permission denied: encrypted or unknown-encryption entries refuse agent convert (never strips encryption)"
+                    "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent convert (never strips encryption)"
                         .to_string()
                 } else {
-                    control_reason
+                    read_control_reason
                 },
             ),
         ]
@@ -647,6 +691,30 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<PathBuf, String> {
+        self.gate_dest_read(action, dest, confirmed, now, false)
+    }
+
+    fn gate_dest_read(
+        &mut self,
+        action: &str,
+        dest: &Path,
+        confirmed: bool,
+        now: i64,
+        needs_read: bool,
+    ) -> Result<PathBuf, String> {
+        // Extract/convert/edit disclose full entry contents
+        // into the root: can_control alone (write-only
+        // automation) must not read the archive out.
+        if needs_read && !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -870,7 +938,7 @@ impl AgentApi {
         } else {
             "extract"
         };
-        let dest = self.gate_dest(action, dest, confirmed, now)?;
+        let dest = self.gate_dest_read(action, dest, confirmed, now, true)?;
         if overwrite == Overwrite::Replace && !self.permissions.can_overwrite {
             self.log(
                 now,
@@ -1002,8 +1070,33 @@ impl AgentApi {
                 .expect("gate_dest required a root"),
         );
         let mut confined = Vec::with_capacity(paths.len());
+        // Cumulative across sources, like agent edit: the
+        // per-source walk cap alone let 1000 trees each
+        // walk 100k entries before expand judged the total.
+        let mut cumulative_bytes: u64 = 0;
+        let mut cumulative_items: usize = 0;
         for src in paths {
-            confined.push(self.gate_source("create_archive", &root_abs, src, now)?.0);
+            let (path, src_bytes, src_items) =
+                self.gate_source("create_archive", &root_abs, src, now)?;
+            cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+            cumulative_items = cumulative_items.saturating_add(src_items);
+            if cumulative_bytes > crate::MAX_CREATE_BYTES
+                || cumulative_items > crate::MAX_CREATE_ITEMS
+            {
+                let reason = format!(
+                    "cumulative create sources exceed the create cap ({} bytes, {} items)",
+                    cumulative_bytes, cumulative_items
+                );
+                self.log(
+                    now,
+                    "create_archive",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+            confined.push(path);
         }
         // Ancestor + descendant sources duplicate the
         // subtree under two names silently; all-or-nothing
@@ -1155,7 +1248,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<ConvertReport, String> {
-        let out = self.gate_dest("convert", out, confirmed, now)?;
+        let out = self.gate_dest_read("convert", out, confirmed, now, true)?;
         if indices.is_some_and(|idxs| idxs.len() > crate::MAX_LISTED_ENTRIES) {
             self.log(
                 now,
@@ -1260,7 +1353,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<EditReport, String> {
-        let out = self.gate_dest("edit", out, confirmed, now)?;
+        let out = self.gate_dest_read("edit", out, confirmed, now, true)?;
         if ops.is_empty() || ops.len() > 1000 {
             self.log(
                 now,

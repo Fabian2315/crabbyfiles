@@ -262,7 +262,14 @@ struct JsonParser {
 
 impl JsonParser {
     fn ws(&mut self) {
-        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+        // JSON whitespace only: space/tab/CR/LF. Rust's
+        // `is_whitespace` also admits NBSP and U+2028/29,
+        // which no JSON reader accepts between tokens.
+        while self
+            .chars
+            .get(self.pos)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        {
             self.pos += 1;
         }
     }
@@ -282,22 +289,37 @@ impl JsonParser {
         match self.peek()? {
             '{' => {
                 self.pos += 1;
-                let mut pairs = Vec::new();
+                let mut pairs: Vec<(String, Json)> = Vec::new();
+                // JSONC trailing comma: one comma after the
+                // last pair, never a leading/doubled comma.
+                let mut after_comma = false;
                 loop {
                     match self.peek()? {
                         '}' => {
                             self.pos += 1;
                             return Some(Json::Obj(pairs));
                         }
-                        ',' => self.pos += 1, // also absorbs trailing commas
+                        ',' if !pairs.is_empty() && !after_comma => {
+                            self.pos += 1;
+                            after_comma = true;
+                        }
                         '"' => {
                             let key = self.string()?;
+                            // Duplicate keys are refused, not
+                            // last-wins: a second
+                            // `commandline`/`hidden` must not
+                            // replace the value a reviewer read
+                            // first (proof round 9).
+                            if pairs.iter().any(|(k, _)| *k == key) {
+                                return None;
+                            }
                             if self.peek()? != ':' {
                                 return None;
                             }
                             self.pos += 1;
                             let val = self.value_at(depth + 1)?;
                             pairs.push((key, val));
+                            after_comma = false;
                         }
                         _ => return None,
                     }
@@ -306,14 +328,22 @@ impl JsonParser {
             '[' => {
                 self.pos += 1;
                 let mut items = Vec::new();
+                let mut after_comma = false;
                 loop {
                     match self.peek()? {
                         ']' => {
                             self.pos += 1;
                             return Some(Json::Arr(items));
                         }
-                        ',' => self.pos += 1,
-                        _ => items.push(self.value_at(depth + 1)?),
+                        ',' if !items.is_empty() && !after_comma => {
+                            self.pos += 1;
+                            after_comma = true;
+                        }
+                        _ if items.is_empty() || after_comma => {
+                            items.push(self.value_at(depth + 1)?);
+                            after_comma = false;
+                        }
+                        _ => return None,
                     }
                 }
             }
@@ -321,19 +351,54 @@ impl JsonParser {
             't' => self.literal("true", Json::Bool(true)),
             'f' => self.literal("false", Json::Bool(false)),
             'n' => self.literal("null", Json::Null),
-            _ => {
-                let start = self.pos;
-                while self
-                    .chars
-                    .get(self.pos)
-                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
-                {
+            '-' | '0'..='9' => self.number(),
+            _ => None,
+        }
+    }
+    /// Strict JSON number grammar: `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`,
+    /// finite. Rust's f64 parser also accepts `+1`, `01`,
+    /// `1.`, `.5` and overflow-to-inf `1e999`; none of those
+    /// is a number a settings file may carry.
+    fn number(&mut self) -> Option<Json> {
+        let start = self.pos;
+        if self.chars.get(self.pos) == Some(&'-') {
+            self.pos += 1;
+        }
+        match self.chars.get(self.pos) {
+            Some('0') => self.pos += 1,
+            Some('1'..='9') => {
+                while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
                     self.pos += 1;
                 }
-                let s: String = self.chars[start..self.pos].iter().collect();
-                s.parse::<f64>().ok().map(Json::Num)
+            }
+            _ => return None,
+        }
+        if self.chars.get(self.pos) == Some(&'.') {
+            self.pos += 1;
+            if !self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
             }
         }
+        if matches!(self.chars.get(self.pos), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.chars.get(self.pos), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let s: String = self.chars[start..self.pos].iter().collect();
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Json::Num)
     }
     fn literal(&mut self, word: &str, val: Json) -> Option<Json> {
         let s: String = self.chars
@@ -358,6 +423,9 @@ impl JsonParser {
             self.pos += 1;
             match c {
                 '"' => return Some(out),
+                // Raw control characters are not JSON string
+                // content; they must be escaped.
+                c if (c as u32) < 0x20 => return None,
                 '\\' => {
                     let e = *self.chars.get(self.pos)?;
                     self.pos += 1;
@@ -371,11 +439,17 @@ impl JsonParser {
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         'u' => {
+                            // Exactly four hex digits:
+                            // `from_str_radix` alone also
+                            // accepts a leading `+`.
                             let hex: String = self.chars
                                 [self.pos..self.pos + 4.min(self.chars.len() - self.pos)]
                                 .iter()
                                 .collect();
-                            self.pos += hex.len();
+                            if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            self.pos += 4;
                             let mut code = u32::from_str_radix(&hex, 16).ok()?;
                             // Surrogate pair.
                             if (0xD800..0xDC00).contains(&code)
@@ -386,10 +460,13 @@ impl JsonParser {
                                     [self.pos + 2..self.pos + 6.min(self.chars.len() - self.pos)]
                                     .iter()
                                     .collect();
-                                if let Ok(low) = u32::from_str_radix(&hex2, 16) {
-                                    if (0xDC00..0xE000).contains(&low) {
-                                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                        self.pos += 6;
+                                if hex2.len() == 4 && hex2.chars().all(|c| c.is_ascii_hexdigit()) {
+                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                        if (0xDC00..0xE000).contains(&low) {
+                                            code =
+                                                0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                            self.pos += 6;
+                                        }
                                     }
                                 }
                             }
@@ -410,7 +487,12 @@ fn parse_json(src: &str) -> Option<Json> {
         chars: stripped.chars().collect(),
         pos: 0,
     };
-    p.value()
+    let value = p.value()?;
+    // Nothing but whitespace may follow the root value: a
+    // second document appended to the first is not a
+    // settings file this importer may half-read.
+    p.ws();
+    (p.pos == p.chars.len()).then_some(value)
 }
 
 // ------------------------------------------------------------------
@@ -601,28 +683,39 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
 }
 
 fn toml_string(value: &str) -> Option<String> {
-    let v = value.trim().trim_end_matches(',');
+    let v = value.trim();
     let quote = v.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
     }
-    // First quoted string wins; a trailing `# comment` is ignored.
     let mut inner = String::new();
-    let mut chars = v[1..].chars();
-    while let Some(c) = chars.next() {
+    let mut chars = v[1..].char_indices();
+    while let Some((at, c)) = chars.next() {
         if quote == '"' && c == '\\' {
-            match chars.next()? {
+            match chars.next()?.1 {
                 '"' => inner.push('"'),
                 '\\' => inner.push('\\'),
                 'n' => inner.push('\n'),
                 't' => inner.push('\t'),
+                'r' => inner.push('\r'),
                 other => {
                     inner.push('\\');
                     inner.push(other);
                 }
             }
         } else if c == quote {
-            return Some(inner);
+            // Only a comment may follow the closing quote.
+            // Trailing garbage (`"bash" evil`, `"bash",`) was
+            // silently truncated to the first string, so the
+            // imported command was not the written one
+            // (proof round 9).
+            let rest = v[1 + at + c.len_utf8()..].trim();
+            if rest.is_empty() || rest.starts_with('#') {
+                return Some(inner);
+            }
+            return None;
+        } else if (c as u32) < 0x20 && c != '\t' {
+            return None;
         } else {
             inner.push(c);
         }
@@ -639,10 +732,15 @@ fn toml_string_array(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
+    let mut escaped = false;
     for c in inner.chars() {
         match c {
-            '"' => {
+            '"' if !escaped => {
                 in_str = !in_str;
+                cur.push(c);
+            }
+            '\\' if in_str => {
+                escaped = !escaped;
                 cur.push(c);
             }
             ',' if !in_str => {
@@ -651,7 +749,10 @@ fn toml_string_array(value: &str) -> Vec<String> {
                 }
                 cur.clear();
             }
-            c => cur.push(c),
+            c => {
+                escaped = false;
+                cur.push(c);
+            }
         }
     }
     if let Some(s) = toml_string(&cur) {
@@ -660,29 +761,83 @@ fn toml_string_array(value: &str) -> Vec<String> {
     out
 }
 
+/// Value of `key` in an inline table `{ k = v, … }`, matched
+/// by whole key at entry boundaries. The previous substring
+/// search matched `xprogram =` and a `program =` spelled
+/// inside a string value, importing a command the table did
+/// not declare (proof round 9). Duplicate keys refuse.
 fn inline_value(table: &str, key: &str) -> Option<String> {
     let inner = table.trim().strip_prefix('{')?.strip_suffix('}')?;
-    // Find `key =` then take until the next top-level comma.
-    let needle = format!("{key}");
-    let mut search_from = 0;
-    while let Some(rel) = inner[search_from..].find(&needle) {
-        let at = search_from + rel;
-        let after = inner[at + needle.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix('=') {
-            let rest = rest.trim_start();
-            if rest.starts_with('[') {
-                let end = rest.find(']')?;
-                return Some(rest[..=end].to_string());
+    // Split entries on top-level commas (outside strings and
+    // nested arrays/tables).
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in inner.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
             }
-            if rest.starts_with('"') {
-                let end = rest[1..].find('"')? + 2;
-                return Some(rest[..end].to_string());
-            }
-            return None;
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                ',' if depth == 0 => {
+                    entries.push(std::mem::take(&mut cur));
+                }
+                c => cur.push(c),
+            },
         }
-        search_from = at + needle.len();
     }
-    None
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    entries.push(cur);
+    let mut found: Option<String> = None;
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (raw_key, value) = entry.split_once('=')?;
+        // Bare or quoted key, exactly this key.
+        let raw_key = raw_key.trim();
+        let entry_key = raw_key
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .or_else(|| {
+                raw_key
+                    .strip_prefix('\'')
+                    .and_then(|k| k.strip_suffix('\''))
+            })
+            .unwrap_or(raw_key);
+        if entry_key != key {
+            continue;
+        }
+        if found.is_some() {
+            return None; // duplicate key: refuse the table
+        }
+        found = Some(value.trim().to_string());
+    }
+    found
 }
 
 /// Import kitty's `shell` (and `cwd` via `working_directory` is not
@@ -911,6 +1066,21 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
 /// with a `skipped` note so importing several files never
 /// silently shadows a profile.
 pub fn validate_report(mut report: ImportReport) -> ImportReport {
+    // Incoming skipped notes are untrusted too (a forged
+    // report, or a file with thousands of entries): they are
+    // printed to a terminal, so sanitise and cap each, and
+    // bound the list itself (proof round 9).
+    const MAX_SKIPPED_NOTES: usize = 256;
+    let skipped_over = report.skipped.len() > MAX_SKIPPED_NOTES;
+    report.skipped.truncate(MAX_SKIPPED_NOTES);
+    for note in &mut report.skipped {
+        *note = note_safe(note);
+    }
+    if skipped_over {
+        if let Some(last) = report.skipped.last_mut() {
+            *last = "further skipped notes omitted".to_string();
+        }
+    }
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
     // Bound total work: a forged report with a million
@@ -961,10 +1131,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 if p.name.is_empty() {
                     "(unnamed)".to_string()
                 } else {
-                    p.name
-                        .chars()
-                        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
-                        .collect()
+                    note_safe(&p.name)
                 }
             ));
             continue;
@@ -987,6 +1154,21 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         kept.push(p);
     }
     report.profiles = kept;
+    // Notes generated above are bounded the same way.
+    if report.skipped.len() > MAX_SKIPPED_NOTES {
+        report.skipped.truncate(MAX_SKIPPED_NOTES);
+        if let Some(last) = report.skipped.last_mut() {
+            *last = "further skipped notes omitted".to_string();
+        }
+    }
+    // `default_profile` is echoed and acted on as a kept
+    // profile's name; a declared default that names no kept
+    // profile (or carries escapes) is not a default this
+    // report may claim (proof round 9).
+    report.default_profile = report.default_profile.and_then(|d| {
+        let d = d.trim().to_string();
+        report.profiles.iter().any(|p| p.name == d).then_some(d)
+    });
     report
 }
 

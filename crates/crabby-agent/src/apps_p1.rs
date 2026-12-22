@@ -669,7 +669,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "restore_compare_plan"
                 // Leap-46: notification plan names rules,
                 // channels and quiet windows.
-                | "notification_rules_plan" | "catalog_search_plan"
+                | "notification_rules_plan" | "catalog_search_plan" | "catalog_search_all"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -16360,6 +16360,11 @@ impl SemanticApp for BackupApp {
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
                 verb("catalog_search_plan", false, &[("job_id", "string", true)]),
+                verb(
+                    "catalog_search_all",
+                    false,
+                    &[("pattern", "string", true), ("limit", "integer", false)],
+                ),
                 destructive(
                     "catalog_search_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
@@ -18695,6 +18700,22 @@ impl SemanticApp for BackupApp {
                         Json::s(
                             "recorded queries; counts refresh from snapshot manifests via catalog_search_record refresh; nothing restored",
                         ),
+                    ),
+                ]))
+            }
+            "catalog_search_all" => {
+                let pattern = arg_str(args, "pattern")?.to_string();
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
+                let lines = self
+                    .api
+                    .catalog_search_all(&pattern, limit, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("pattern", Json::s(&pattern)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("manifests only across all jobs; nothing restored"),
                     ),
                 ]))
             }

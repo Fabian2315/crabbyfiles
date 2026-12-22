@@ -74,22 +74,11 @@ fn snap_boundary(s: &str, pos: usize) -> usize {
 }
 
 /// Bidi/format controls that must never reach the entry or
-/// a project file: they reorder or hide text invisibly
-/// (trojan-source style) and no paint text needs them.
-/// ZWJ (U+200D) and ZWNJ (U+200C) are deliberately kept —
-/// Persian/Arabic shaping and emoji sequences need them.
-fn is_format_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
+/// a project file: the canonical set in
+/// [`crate::canonical::is_format_control`] (proof round 9).
+/// ZWJ/ZWNJ and variation selectors are kept — shaping and
+/// emoji sequences need them.
+use crate::canonical::{is_format_control, is_invisible_name_char};
 
 /// Drop control characters (including line breaks: a
 /// composition is one inline run at the entry caret) from
@@ -848,7 +837,7 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
 fn sanitize_family(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars().take(4096) {
-        if c.is_control() || is_format_control(c) {
+        if c.is_control() || is_invisible_name_char(c) {
             continue;
         }
         if out.len() + c.len_utf8() > 256 {

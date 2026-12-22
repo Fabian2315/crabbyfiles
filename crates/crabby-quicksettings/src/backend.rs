@@ -861,6 +861,20 @@ pub fn brightness_value(percent: u8, max: u32) -> u32 {
 
 /// Find the first backlight device under a sysfs root
 /// (`/sys/class/backlight` in production, a temp dir in tests).
+/// A sysfs device dir is usable only if it is a real
+/// directory, or a symlink resolving inside /sys (the real
+/// /sys/class/backlight/* -> /sys/devices/... shape). A
+/// planted link to elsewhere must not redirect brightness
+/// reads/writes to a victim directory.
+fn usable_device_dir(p: &Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(p)
+            .is_ok_and(|target| target.starts_with("/sys") && target.is_dir()),
+        Ok(m) => m.is_dir(),
+        Err(_) => false,
+    }
+}
+
 pub fn find_backlight(sysfs_root: &Path) -> Option<PathBuf> {
     let regular = |p: &Path| {
         std::fs::symlink_metadata(p)
@@ -869,14 +883,10 @@ pub fn find_backlight(sysfs_root: &Path) -> Option<PathBuf> {
     };
     let mut entries: Vec<PathBuf> = std::fs::read_dir(sysfs_root)
         .ok()?
-        .take(256)
+        .take(4096)
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            // A symlinked device dir would redirect the write
-            // outside the backlight root; never select it.
-            std::fs::symlink_metadata(p)
-                .map(|md| !md.file_type().is_symlink() && md.is_dir())
-                .unwrap_or(false)
+            usable_device_dir(p)
                 && regular(&p.join("max_brightness"))
                 && regular(&p.join("brightness"))
         })
@@ -929,6 +939,12 @@ fn read_sysfs_u32(path: &Path) -> Result<u32, String> {
 
 /// Write brightness percent to a backlight device dir.
 pub fn write_brightness(device: &Path, percent: u8) -> Result<u32, String> {
+    if !usable_device_dir(device) {
+        return Err(format!(
+            "{} is not a usable backlight device dir; refusing",
+            device.display()
+        ));
+    }
     let max = read_sysfs_u32(&device.join("max_brightness"))?;
     if max == 0 {
         return Err("max_brightness is 0; no usable backlight".into());
@@ -2191,5 +2207,37 @@ mod proof6_tests {
         );
         assert!(!state.wifi, "rfkill unblock folded as powered on");
         assert!(inverse.is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_backlight_symlinked_device_dir_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-qs-bl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("max_brightness"), "100").unwrap();
+        std::fs::write(victim.join("brightness"), "7").unwrap();
+        let root = dir.join("backlight");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("evil0")).unwrap();
+        // Discovery must not hand back the symlinked device,
+        // and a direct write through it must refuse.
+        assert_eq!(find_backlight(&root), None);
+        assert!(write_brightness(&root.join("evil0"), 50).is_err());
+        assert_eq!(
+            std::fs::read_to_string(victim.join("brightness")).unwrap(),
+            "7"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

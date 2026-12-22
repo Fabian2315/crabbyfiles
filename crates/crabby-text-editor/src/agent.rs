@@ -3909,7 +3909,10 @@ pub(crate) fn valid_basename(name: &str) -> bool {
         && name != ".."
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            // Format chars spoof the displayed name/extension
+            // (report<RTLO>cod.exe); controls alone missed them.
+            crate::unicode_audit::is_display_hostile(c)
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
 }
 
@@ -5213,5 +5216,20 @@ mod leap16_agent_tests {
         let query = "a".repeat(2_000);
         let hits = api2.search(Some(0), &query, true, true, now).unwrap();
         assert!(hits.is_empty());
+    }
+    #[test]
+    fn proof9_basename_rejects_format_spoofing() {
+        for name in [
+            "report\u{202e}cod.exe",
+            "a\u{e0041}.txt",
+            "a\u{13430}.txt",
+            "a\u{2060}.txt",
+            "a\u{fdd0}.txt",
+            "a\u{fff9}.txt",
+            "a\u{00ad}.txt",
+        ] {
+            assert!(!valid_basename(name), "{name:?} accepted");
+        }
+        assert!(valid_basename("résumé.txt"));
     }
 }

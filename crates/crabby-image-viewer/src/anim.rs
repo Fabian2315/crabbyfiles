@@ -319,6 +319,12 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
             }
             frames += 1;
             if body.len() >= 16 {
+                // ANMF flags: only dispose (bit0) and blend
+                // (bit1) are defined; reserved bits set is a
+                // container the decoder played as clean.
+                if body[15] & !0b11 != 0 {
+                    invalid = true;
+                }
                 let fx = (body[0] as u64 | (body[1] as u64) << 8 | (body[2] as u64) << 16) * 2;
                 let fy = (body[3] as u64 | (body[4] as u64) << 8 | (body[5] as u64) << 16) * 2;
                 let fw = (body[6] as u64 | (body[7] as u64) << 8 | (body[8] as u64) << 16) + 1;
@@ -901,8 +907,10 @@ impl Player {
         self.frame = 0;
         self.passes_done = 0;
         self.carry_ms = 0;
-        self.finished = false;
-        self.playing = true;
+        // Zero loops plays zero times even on restart.
+        let zero_plays = self.anim.loop_count == Some(0);
+        self.finished = zero_plays;
+        self.playing = !zero_plays;
     }
 
     /// Step one frame forward/backward (wrapping), pausing
@@ -935,7 +943,25 @@ impl Player {
         if !self.anim.frames.is_empty() {
             self.frame = self.frame.min(self.anim.frames.len() - 1);
         }
-        if !self.playing || self.finished || self.anim.frames.len() < 2 {
+        if !self.playing || self.finished {
+            return false;
+        }
+        if self.anim.frames.len() < 2 {
+            // A single finite frame still finishes after
+            // delay * loops; it never finished before.
+            if self.anim.frames.len() == 1 {
+                if let Some(loops) = self.anim.loop_count.filter(|&n| n > 0) {
+                    let total =
+                        (self.anim.frames[0].delay_ms.max(1) as u64).saturating_mul(loops as u64);
+                    self.carry_ms = self.carry_ms.saturating_add(elapsed_ms);
+                    if self.carry_ms >= total {
+                        self.passes_done = loops;
+                        self.finished = true;
+                        self.playing = false;
+                        return true;
+                    }
+                }
+            }
             return false;
         }
         let before = (self.frame, self.finished, self.passes_done);

@@ -15,9 +15,15 @@ pub const IMAGE_EXTS: &[&str] = &[
 ];
 
 pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        return IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str());
+    }
+    // A file literally named ".jpg" has no Path
+    // extension; it is still an image file in its folder.
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix('.'))
+        .map(|ext| IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
 

@@ -1665,77 +1665,12 @@ fn ln_gamma(x: f64) -> Option<f64> {
     crate::engine::lgamma(x).ok()
 }
 
-/// Continued fraction for the incomplete beta function.
-fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
-    const MAX_ITER: usize = 200;
-    const EPS: f64 = 3e-14;
-    const TINY: f64 = 1e-300;
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < TINY {
-        d = TINY;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..=MAX_ITER {
-        let m = m as f64;
-        let m2 = 2.0 * m;
-        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < EPS {
-            return h.is_finite().then_some(h);
-        }
-    }
-    None
-}
-
 /// Regularised incomplete beta I_x(a, b), a/b > 0, x in [0, 1].
+/// Delegates to the applied kernel, which handles the
+/// large-shape regimes (Stirling front factor, step limit)
+/// this module's old copy overflowed or refused on.
 fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
-    if !(0.0..=1.0).contains(&x) || a <= 0.0 || b <= 0.0 {
-        return None;
-    }
-    if x == 0.0 {
-        return Some(0.0);
-    }
-    if x == 1.0 {
-        return Some(1.0);
-    }
-    let bt =
-        (ln_gamma(a + b)? - ln_gamma(a)? - ln_gamma(b)? + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if !bt.is_finite() {
-        return None;
-    }
-    // Evaluate on whichever side the fraction converges fast.
-    let v = if x < (a + 1.0) / (a + b + 2.0) {
-        bt * beta_continued_fraction(a, b, x)? / a
-    } else {
-        1.0 - bt * beta_continued_fraction(b, a, 1.0 - x)? / b
-    };
-    v.is_finite().then(|| v.clamp(0.0, 1.0))
+    crate::applied::regularized_incomplete_beta(x, a, b)
 }
 
 /// Regularised lower incomplete gamma P(a, x), a > 0, x >= 0:
@@ -1972,7 +1907,9 @@ pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<
     let statistic: f64 = observed
         .iter()
         .zip(expected.iter())
-        .map(|(o, e)| (o - e) * (o - e) / e)
+        // Divide before squaring: (1e200)^2 overflows
+        // although (o-e)^2/e = 1e200 is representable.
+        .map(|(o, e)| (o - e) * ((o - e) / e))
         .sum();
     if !statistic.is_finite() {
         return None;
@@ -2189,7 +2126,9 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
     if f <= 0.0 {
         return Some(0.0);
     }
-    let x = (d1 * f) / (d1 * f + d2);
+    // x = d1 f / (d1 f + d2), formed as a ratio so d1 * f
+    // cannot overflow at representable extremes.
+    let x = 1.0 / (1.0 + (d2 / d1) / f);
     regularized_beta(x, d1 / 2.0, d2 / 2.0)
 }
 

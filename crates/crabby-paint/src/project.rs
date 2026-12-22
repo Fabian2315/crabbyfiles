@@ -38,6 +38,7 @@
 //! directory, so a failed or interrupted save never truncates
 //! the previous project.
 
+use crate::canonical::{is_format_control, is_invisible_name_char};
 use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::document::{sanitize_layer_name, Adjustment, BlendMode, Document, Layer, TextObject};
 use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
@@ -233,9 +234,13 @@ pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
 /// checked encoder reject them. Newline is allowed in text
 /// content only.
 fn has_forbidden_chars(s: &str, allow_newline: bool) -> bool {
+    // Text content: canonical format set. Names/families
+    // (allow_newline == false): also variation selectors
+    // and fillers, like every other name sanitizer.
     s.chars().any(|c| {
         (c.is_control() && !(allow_newline && c == '\n'))
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            || is_format_control(c)
+            || (!allow_newline && is_invisible_name_char(c))
     })
 }
 

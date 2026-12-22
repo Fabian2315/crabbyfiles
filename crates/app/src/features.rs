@@ -2635,7 +2635,11 @@ impl App {
     }
     /// Verify the current folder against its checksum manifest
     /// (Explorer Leap-8): a selected manifest file wins, otherwise
-    /// the conventional name in the folder. Read-only; reports
+    /// the strongest conventional name in the folder (SHA256SUMS
+    /// before MD5SUMS/SFV). Any supported algorithm verifies
+    /// (SHA-512/384, legacy SHA-1/MD5/CRC-32, bare-digest
+    /// sidecars); weak-algorithm cleans are labelled weak.
+    /// Read-only; reports
     /// OK/failed counts plus the first failures. Malformed or
     /// unsafe manifest lines count as failures, never as passes.
     pub(crate) fn run_checksum_verify(&mut self) {
@@ -2660,7 +2664,10 @@ impl App {
             self.tab().status = i18n::tf("checksum.unreadable", &[("detail", &detail)]);
             return;
         };
-        let parse = crabby_core::parse_manifest(&text);
+        let parse = crabby_core::parse_manifest_named(
+            &text,
+            manifest_path.file_name().and_then(|n| n.to_str()),
+        );
         let root = manifest_path
             .parent()
             .map(|p| p.to_path_buf())
@@ -2674,7 +2681,15 @@ impl App {
         let ok = i18n::fmt_int(report.ok_count() as i64);
         let failed_total = report.failed_count() + parse.errors.len();
         if failed_total == 0 && report.is_clean() {
-            self.tab().status = i18n::tf("checksum.clean", &[("count", &ok)]);
+            // A clean MD5/SHA-1/SFV verify proves only that the
+            // bytes are probably uncorrupted; say so instead of
+            // presenting it as SHA-256-grade verification.
+            self.tab().status = if report.weak_ok_count() > 0 {
+                let weak = i18n::fmt_int(report.weak_ok_count() as i64);
+                i18n::tf("checksum.clean_weak", &[("count", &ok), ("weak", &weak)])
+            } else {
+                i18n::tf("checksum.clean", &[("count", &ok)])
+            };
             return;
         }
         let mut examples = report.failure_examples(3);

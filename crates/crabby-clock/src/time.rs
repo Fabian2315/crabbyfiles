@@ -550,6 +550,11 @@ pub fn parse_iso_datetime(s: &str) -> Option<(Civil, i32)> {
     if time.len() == 5 && second != 0 {
         return None;
     }
+    // Internal whitespace before the offset is not ISO;
+    // parse_offset_hhmm trims, so refuse it here first.
+    if offset.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
     let offset_min = parse_offset_hhmm(offset)?;
     let days = checked_days_from_civil(year, month, day)?;
     Some((

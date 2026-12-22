@@ -19,8 +19,10 @@
 //! Kill uses
 //! The Startup tab (`startup` module) reads Linux XDG autostart
 //! `.desktop` files with user-shadows-system precedence and
-//! enables/disables by writing the user override; Windows/macOS
-//! startup backends do not exist yet and say so. Kill uses
+//! enables/disables by writing the user override, macOS
+//! LaunchAgents (XML and binary plists), and the Windows
+//! Startup folders (`.lnk` targets resolved for display by
+//! the `startup_binary` parsers). Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
 //! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
@@ -35,6 +37,7 @@ pub mod proctree;
 pub mod report;
 pub mod resource;
 pub mod startup;
+pub mod startup_binary;
 
 pub use resource::{
     filter_disks,
@@ -111,13 +114,18 @@ pub use report::{
 
 pub use startup::{
     autostart_dirs_from_env, dedupe_windows_run_records, filter_startup,
-    launch_agent_dirs_from_env, parse_desktop_entry, parse_launch_agent, parse_plist_dict,
-    parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command, plist_get,
-    scan_launch_agents_in, scan_startup, scan_startup_in, scan_windows_startup_dirs,
+    launch_agent_dirs_from_env, parse_desktop_entry, parse_launch_agent, parse_launch_agent_bytes,
+    parse_plist_dict, parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command,
+    plist_get, scan_launch_agents_in, scan_startup, scan_startup_in, scan_windows_startup_dirs,
     set_desktop_key, set_plist_disabled, set_startup_enabled, windows_startup_dirs_from_env,
     ParsedDesktop, ParsedLaunchAgent, ParsedStartupCommand, PlistValue, StartupCommandIssue,
     StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus, WindowsRunRecord,
-    WindowsRunScope,
+    WindowsRunScope, MAX_LNK_BYTES,
+};
+
+pub use startup_binary::{
+    parse_binary_plist_dict, parse_windows_shortcut, set_binary_plist_disabled,
+    write_binary_plist_dict, ParsedWindowsShortcut,
 };
 
 /// Windows priority class (platform layer). Re-exported so the UI

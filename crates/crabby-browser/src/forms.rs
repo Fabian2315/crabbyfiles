@@ -2585,13 +2585,24 @@ fn submit_form_inner(
                     .unwrap_or("application/x-www-form-urlencoded"),
                 submission.body,
             );
-            if let Some(document) = document {
-                request.origin = crate::web_security::origin_of(&document.source_url);
-                request.credentials = crate::engine::CredentialsMode::Include;
-                request.referrer_url = Some(document.source_url.clone());
-                request.referrer_policy = Some(document.referrer_policy);
+            match document {
+                Some(document) => {
+                    request.origin = crate::web_security::origin_of(&document.source_url);
+                    request.credentials = crate::engine::CredentialsMode::Include;
+                    request.referrer_url = Some(document.source_url.clone());
+                    request.referrer_policy = Some(document.referrer_policy);
+                    // The submitting document is the navigation
+                    // initiator: SameSite (Strict withheld,
+                    // Lax grace window) compares against it.
+                    crate::engine::fetch_request_from(
+                        &submission.url,
+                        &request,
+                        &document.source_url,
+                        document.referrer_policy,
+                    )
+                }
+                None => crate::engine::fetch_request(&submission.url, &request),
             }
-            crate::engine::fetch_request(&submission.url, &request)
         }
         FormMethod::Dialog => Err(crate::engine::FetchError::Unsupported(
             "method=dialog forms do not submit".into(),

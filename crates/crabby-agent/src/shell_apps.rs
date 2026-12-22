@@ -252,7 +252,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             // counts/notes only and stays a plain read.
             | (
                 "search",
-                "query" | "facets" | "query_grouped" | "federation_plan"
+                "query" | "facets" | "query_grouped" | "explain_query" | "federation_plan"
                     | "plan_index_maintenance"
                     // Leap-14 smart-folder evaluation returns
                     // matched paths/names, like query.
@@ -6761,6 +6761,10 @@ impl SemanticApp for SearchApp {
                         schema(&[("text", "string", true), ("limit", "integer", false)]),
                     ),
                     "execute" => (true, schema(&[("id", "string", true)])),
+                    // explain_query runs the masked search for
+                    // counts and may suggest title words:
+                    // sensitive like facets (is_sensitive).
+                    "explain_query" => (false, schema(&[("text", "string", true)])),
                     // Leap-12 federation planners: read-only
                     // (federation sensitive like query; forget
                     // plan steps/counts only).
@@ -6974,6 +6978,134 @@ impl SemanticApp for SearchApp {
                     "explanation",
                     search_explanation_json(text),
                 )]))
+            }
+            "explain_query" => {
+                let v = self
+                    .api
+                    .explain_query(arg_str(args, "text")?, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(&v.summary)),
+                    (
+                        "scope",
+                        v.scope.as_deref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("terms", strings(&v.terms)),
+                    ("phrases", strings(&v.phrases)),
+                    ("exclusions", strings(&v.exclusions)),
+                    (
+                        "operators",
+                        Json::Arr(
+                            v.operators
+                                .iter()
+                                .map(|(k, val)| {
+                                    Json::obj(vec![
+                                        ("key", Json::s(k)),
+                                        ("value", Json::s(val)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("is_browse", Json::Bool(v.is_browse)),
+                    (
+                        "conversion",
+                        v.conversion.as_deref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("result_count", Json::Num(v.result_count as f64)),
+                    ("results_capped", Json::Bool(v.results_capped)),
+                    (
+                        "facets",
+                        Json::Arr(
+                            v.facets
+                                .iter()
+                                .map(|(label, n)| {
+                                    Json::obj(vec![
+                                        ("category", Json::s(label)),
+                                        ("count", Json::Num(*n as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "groups",
+                        Json::Arr(
+                            v.groups
+                                .iter()
+                                .map(|(label, n, top)| {
+                                    Json::obj(vec![
+                                        ("category", Json::s(label)),
+                                        ("count", Json::Num(*n as f64)),
+                                        (
+                                            "top_score",
+                                            top.map(|t| Json::Num(f64::from(t)))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "diagnostics",
+                        Json::Arr(
+                            v.diagnostics
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(&d.kind)),
+                                        ("severity", Json::s(&d.severity)),
+                                        ("token", Json::s(&d.token)),
+                                        ("message", Json::s(&d.message)),
+                                        (
+                                            "fix",
+                                            d.fix.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "relaxations",
+                        Json::Arr(
+                            v.relaxations
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("label", Json::s(&r.label)),
+                                        ("query", Json::s(&r.query)),
+                                        ("changed", strings(&r.changed)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "suggestions",
+                        Json::Arr(
+                            v.suggestions
+                                .iter()
+                                .map(|sug| {
+                                    Json::obj(vec![
+                                        ("query", Json::s(&sug.query)),
+                                        ("mistyped", Json::s(&sug.mistyped)),
+                                        ("correction", Json::s(&sug.correction)),
+                                        ("distance", Json::Num(sug.distance as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("recovery_summary", Json::s(&v.recovery_summary)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only explanation over visible results; clipboard counts as 0 without its permission and sensitive titles are never suggestion sources without theirs; relaxations/suggestions only on zero visible results, nothing executed",
+                        ),
+                    ),
+                ]))
             }
             "facets" => {
                 let text = arg_str(args, "text")?.to_string();
@@ -11533,7 +11665,11 @@ mod tests {
         assert!(explained.contains("\"scope\":\"File\""), "{explained}");
         assert!(explained.contains("draft"), "{explained}");
         assert!(explained.contains("\"key\":\"ext\""), "{explained}");
-        for action in ["search.facets", "search.query_grouped"] {
+        for action in [
+            "search.facets",
+            "search.query_grouped",
+            "search.explain_query",
+        ] {
             let err = registry
                 .call(
                     "agent",
@@ -11547,6 +11683,7 @@ mod tests {
         }
         registry.grant("search.facets");
         registry.grant("search.query_grouped");
+        registry.grant("search.explain_query");
         let facets = registry
             .call(
                 "agent",
@@ -11600,6 +11737,33 @@ mod tests {
             .unwrap()
             .to_string_compact();
         assert!(typo.contains("\"correction\":\"Terminal\""), "{typo}");
+        // explain_query: diagnostics + relaxations for a
+        // broken operator, counts for a matching query.
+        let broken = registry
+            .call(
+                "agent",
+                "search.explain_query",
+                &Json::obj(vec![("text", Json::s("report exts:pdf"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(broken.contains("misspelled operator"), "{broken}");
+        assert!(broken.contains("report ext:pdf"), "{broken}");
+        assert!(broken.contains("\"relaxations\""), "{broken}");
+        let ok = registry
+            .call(
+                "agent",
+                "search.explain_query",
+                &Json::obj(vec![("text", Json::s("terminal"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(ok.contains("\"result_count\""), "{ok}");
+        assert!(!ok.contains("misspelled operator"), "{ok}");
         // Over-long explain text refuses instead of echoing.
         let long = "x".repeat(crabby_search::agent::MAX_QUERY_CHARS + 1);
         let err = registry

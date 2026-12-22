@@ -118,7 +118,9 @@ pub struct EditPlan {
 
 impl EditPlan {
     pub fn is_ready(&self) -> bool {
-        self.problems.is_empty()
+        // A default/forged plan resolved nothing; a
+        // delete-everything edit legitimately results empty.
+        self.problems.is_empty() && (!self.resulting.is_empty() || self.deleted > 0)
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -310,6 +312,17 @@ impl ArchiveDoc {
         // the directory operation already decides its fate.
         let mut deleted: HashSet<usize> = HashSet::new();
         let mut renames: Vec<(usize, String)> = Vec::new(); // (index, new name) incl. subtree
+                                                            // Cumulative subtree-expansion budget: nested
+                                                            // directory renames each built one string per
+                                                            // descendant with no running total (~100M strings
+                                                            // from a capped ops slice).
+        let mut expansion: usize = 0;
+        // Distinct descendants cannot exceed the listing:
+        // cumulative expansion past it must revisit entries
+        // (overlapping directory ops, already a conflict).
+        let expansion_cap = self.entries.len().max(1);
+        let mut expansion_capped = false;
+        let mut conflict_problems = 0usize;
         let mut replacements: Vec<(usize, Vec<u8>, Option<i64>)> = Vec::new();
         let mut additions: Vec<CreateItem> = Vec::new();
         for op in ops {
@@ -327,9 +340,24 @@ impl ArchiveDoc {
                         // equivalence); a raw prefix match
                         // left the children behind.
                         for (other_pos, other) in self.entries.iter().enumerate() {
+                            if expansion_capped {
+                                break;
+                            }
                             let in_subtree = subtree_suffix(&entry.name, &other.name).is_some();
                             if other_pos != *index && in_subtree {
-                                if targeted.contains(&other_pos) {
+                                expansion += 1;
+                                if expansion > expansion_cap {
+                                    expansion_capped = true;
+                                    plan.problems.insert(
+                                        0,
+                                        format!(
+                                            "too many subtree entries expanded by directory edits (cap {expansion_cap}); split the edit"
+                                        ),
+                                    );
+                                    break;
+                                }
+                                if targeted.contains(&other_pos) && conflict_problems < 64 {
+                                    conflict_problems += 1;
                                     plan.problems.push(format!(
                                         "{} is inside deleted folder {} but also has its own edit operation",
                                         other.name, entry.name
@@ -403,10 +431,25 @@ impl ArchiveDoc {
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
                         for (other_pos, other) in self.entries.iter().enumerate() {
+                            if expansion_capped {
+                                break;
+                            }
                             let suffix = subtree_suffix(&entry.name, &other.name);
                             if other_pos != *index {
                                 if let Some(suffix) = suffix {
-                                    if targeted.contains(&other_pos) {
+                                    expansion += 1;
+                                    if expansion > expansion_cap {
+                                        expansion_capped = true;
+                                        plan.problems.insert(
+                                            0,
+                                            format!(
+                                                "too many subtree entries expanded by directory edits (cap {expansion_cap}); split the edit"
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                    if targeted.contains(&other_pos) && conflict_problems < 64 {
+                                        conflict_problems += 1;
                                         plan.problems.push(format!(
                                             "{} is inside renamed folder {} but also has its own edit operation",
                                             other.name, entry.name
@@ -465,6 +508,14 @@ impl ArchiveDoc {
                 }
             }
         }
+        if expansion_capped {
+            // Refused already: do not build the resulting
+            // set (or overlap-scan 100k renames) for a plan
+            // that cannot run.
+            plan.deleted = deleted.len();
+            plan.renamed = renames.len();
+            return (Vec::new(), plan);
+        }
         plan.deleted = deleted.len();
         plan.renamed = renames.len();
         plan.replaced = replacements.len();
@@ -485,6 +536,7 @@ impl ArchiveDoc {
         let zip_kinds = self.zip_encryptions();
         let mut resulting: Vec<Resulting> = Vec::new();
         let mut shells: Vec<CreateItem> = Vec::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
         let mut budget = ExtractionBudget::default();
         let mut budget_problem: Option<String> = None;
         for (entry_pos, entry) in self.entries.iter().enumerate() {
@@ -495,6 +547,16 @@ impl ArchiveDoc {
                 .get(&entry_pos)
                 .map(|&pos| (replacements[pos].1.clone(), replacements[pos].2));
             let name = rename_of(entry_pos).unwrap_or_else(|| entry.name.clone());
+            // Duplicate directory entries dedupe like
+            // convert/extract instead of blocking the edit.
+            if entry.is_dir
+                && replacement.is_none()
+                && !entry.is_refused_kind()
+                && !entry.dir_carries_payload()
+                && !seen_dirs.insert(destination_key(&name))
+            {
+                continue;
+            }
             let size = match &replacement {
                 Some((data, _)) => data.len() as u64,
                 None if entry.is_dir => 0,
@@ -560,6 +622,7 @@ impl ArchiveDoc {
                             ));
                         }
                     }
+                    Encryption::Unknown(_) if entry.is_dir => {}
                     Encryption::Unknown(why) => {
                         plan.problems.push(format!(
                             "{}: encryption state unknown ({why}); refusing to guess",

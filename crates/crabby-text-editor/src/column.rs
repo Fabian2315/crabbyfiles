@@ -40,6 +40,14 @@ pub const MAX_TAB_WIDTH: usize = 16;
 /// table, not full UAX #11 — the same honesty rule as
 /// `grapheme.rs`.
 pub fn char_width(ch: char) -> usize {
+    // Canonical invisible-format set is zero-width here too
+    // (proof9: isolates, tags, Egyptian, noncharacters were
+    // width 1, misplacing every caret after them).
+    if crate::unicode_audit::is_invisible_format(ch)
+        || matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+    {
+        return 0;
+    }
     let c = ch as u32;
     if c < 0x20 || (0x7f..0xa0).contains(&c) {
         return 0;
@@ -597,5 +605,28 @@ mod tests {
         assert!(sel.replace(&text, "x").is_err());
         assert!(sel.insert_sequence(&text, 1, 1, "").is_err());
         assert!(sel.to_selections(&text).is_err());
+    }
+    #[test]
+    fn proof9_char_width_zero_for_canonical_format_set() {
+        for c in [
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{fff0}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206a}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{00ad}',
+            '\u{2065}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{1fffe}',
+            '\u{e0000}',
+            '\u{034f}',
+        ] {
+            assert_eq!(char_width(c), 0, "U+{:04X}", c as u32);
+        }
+        assert_eq!(char_width('a'), 1);
     }
 }

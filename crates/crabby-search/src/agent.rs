@@ -22,6 +22,9 @@
 
 use crabby_agent_types::SessionQuota;
 
+use crate::explain::{
+    explain_query as explain_model_query, facet_counts, group_results, suggest_corrections,
+};
 use crate::federation::{
     candidates_from_search_items, plan_federation, plan_forget, sanitize_query, Caps, ForgetScope,
     PrivacyPolicy, Source,
@@ -31,6 +34,7 @@ use crate::index_maintenance::{
     RootState,
 };
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
+use crate::query_recovery::{recovery_report, Severity};
 use crate::smart_folder::{
     evaluate_smart_folder, preset_smart_folders, validate_smart_folder, FileEntry, SmartFolder,
 };
@@ -469,6 +473,75 @@ pub struct SmartFolderView {
     pub summary: String,
 }
 
+/// One query diagnostic as an agent may see it: the caller's
+/// own token echoed back sanitised, plus the rewritten fix
+/// when the recovery model has an obvious one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticView {
+    pub kind: String,
+    pub severity: String,
+    pub token: String,
+    pub message: String,
+    pub fix: Option<String>,
+}
+
+/// One zero-result widening rewrite. Built only from the
+/// caller's own tokens; running it is the caller's choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelaxationView {
+    pub label: String,
+    pub query: String,
+    pub changed: Vec<String>,
+}
+
+/// One typo correction. The correction word comes only from
+/// a title the caller is permitted to see (see
+/// [`AgentApi::explain_query`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionView {
+    pub query: String,
+    pub mistyped: String,
+    pub correction: String,
+    pub distance: usize,
+}
+
+/// Query explanation + recovery as an agent may see it:
+/// how the query parses, facet/group counts over the results
+/// the caller is permitted to see, diagnostics always, and
+/// relaxations + typo suggestions only on zero visible
+/// results. Counts are over at most
+/// [`MAX_EXPLAIN_RESULTS`] visible results;
+/// `results_capped` says when that bound was hit, so a
+/// capped count is never presented as a total.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplainView {
+    pub summary: String,
+    pub scope: Option<String>,
+    pub terms: Vec<String>,
+    pub phrases: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub operators: Vec<(String, String)>,
+    pub is_browse: bool,
+    pub conversion: Option<String>,
+    pub result_count: usize,
+    pub results_capped: bool,
+    /// (category label, visible count), every category,
+    /// zeros included. Clipboard is 0 without
+    /// `can_read_clipboard`, never its real count.
+    pub facets: Vec<(String, usize)>,
+    /// (category label, visible count, top score) in the
+    /// grouped order the overlay sections would use.
+    pub groups: Vec<(String, usize, Option<i32>)>,
+    pub diagnostics: Vec<DiagnosticView>,
+    pub relaxations: Vec<RelaxationView>,
+    pub suggestions: Vec<SuggestionView>,
+    pub recovery_summary: String,
+}
+
+/// Visible results the explain verb counts over. Deeper than
+/// a query page so facets are meaningful, still bounded.
+pub const MAX_EXPLAIN_RESULTS: usize = 1_000;
+
 enum Undo {
     RestoreHistory(crate::model::History),
 }
@@ -672,6 +745,17 @@ impl AgentApi {
                 },
             },
             ActionInfo {
+                name: "explain_query",
+                description: "Explain how a query parses, with facet/group counts over visible results, operator diagnostics, and zero-result relaxations + typo suggestions (clipboard withheld and sensitive titles never used as suggestion sources without permission)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
                 name: "federation_plan",
                 description: "Leap-12 Start/search federation plan: tiered ranking over apps/files/settings/commands/recent with privacy gates (clipboard and private items excluded, counts only)",
                 allowed: self.permissions.can_query,
@@ -749,6 +833,126 @@ impl AgentApi {
                 },
             },
         ]
+    }
+
+    /// Explain a query and, on zero visible results, plan its
+    /// recovery. Read-only: runs the same ranked search as
+    /// [`AgentApi::query`] for counts, records no history,
+    /// executes nothing.
+    ///
+    /// Permission rules match `query`, with one addition for
+    /// the suggestion vocabulary: a correction word is drawn
+    /// only from titles the caller may already see.
+    /// Clipboard titles need `can_read_clipboard`; sensitive
+    /// titles need `can_read_sensitive` even then. Without
+    /// those, a mistyped query near a clipboard/sensitive
+    /// word simply gets no suggestion for it, and facet
+    /// counts never reveal how many clipboard items matched.
+    pub fn explain_query(&mut self, text: &str, now: i64) -> Result<ExplainView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        if text.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!(
+                "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
+            ));
+        }
+        let explanation = explain_model_query(text);
+        // Search one past the cap (or, when clipboard is
+        // withheld, to the candidate cap) so `results_capped`
+        // is exact and a wall of withheld clipboard hits can
+        // never fake a zero-result recovery.
+        let depth = if self.permissions.can_read_clipboard {
+            MAX_EXPLAIN_RESULTS + 1
+        } else {
+            crate::model::MAX_CANDIDATES
+        };
+        let mut visible: Vec<ScoredItem> = self
+            .engine
+            .search(text, None, depth, now)
+            .into_iter()
+            .filter(|r| {
+                self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
+            })
+            .collect();
+        let results_capped = visible.len() > MAX_EXPLAIN_RESULTS;
+        visible.truncate(MAX_EXPLAIN_RESULTS);
+        let result_count = visible.len();
+        let facets = facet_counts(&visible)
+            .into_iter()
+            .map(|(cat, n)| (cat.label().to_string(), n))
+            .collect();
+        let groups = group_results(visible)
+            .into_iter()
+            .map(|g| (g.label().to_string(), g.items.len(), g.top_score()))
+            .collect();
+        let recovery = recovery_report(text, result_count);
+        let suggestions = if result_count == 0 && !explanation.is_browse {
+            let titles: Vec<String> = self
+                .engine
+                .candidate_items(explanation.scope)
+                .into_iter()
+                .filter(|item| {
+                    (self.permissions.can_read_clipboard || item.category != Category::Clipboard)
+                        && (self.permissions.can_read_sensitive || !item.sensitive)
+                })
+                .map(|item| item.title)
+                .collect();
+            let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+            suggest_corrections(text, &refs)
+                .into_iter()
+                .map(|s| SuggestionView {
+                    query: s.query,
+                    mistyped: s.mistyped,
+                    correction: s.correction,
+                    distance: s.distance,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ExplainView {
+            summary: explanation.summary(),
+            scope: explanation.scope.map(|c| c.label().to_string()),
+            terms: explanation.terms,
+            phrases: explanation.phrases,
+            exclusions: explanation.exclusions,
+            operators: explanation.operators,
+            is_browse: explanation.is_browse,
+            conversion: explanation.conversion,
+            result_count,
+            results_capped,
+            facets,
+            groups,
+            diagnostics: recovery
+                .diagnostics
+                .iter()
+                .map(|d| DiagnosticView {
+                    kind: d.kind.label().to_string(),
+                    severity: match d.severity {
+                        Severity::Error => "error",
+                        Severity::Warning => "warning",
+                        Severity::Info => "info",
+                    }
+                    .to_string(),
+                    token: d.token.clone(),
+                    message: d.message.clone(),
+                    fix: d.fix.clone(),
+                })
+                .collect(),
+            relaxations: recovery
+                .relaxations
+                .iter()
+                .map(|r| RelaxationView {
+                    label: r.label.to_string(),
+                    query: r.query.clone(),
+                    changed: r.changed.clone(),
+                })
+                .collect(),
+            suggestions,
+            recovery_summary: recovery.summary(),
+        })
     }
 
     /// Leap-12 federation plan over provider items. Read-only:
@@ -1273,6 +1477,332 @@ mod tests {
 
     fn api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(Engine::new(demo_providers(NOW)), perms)
+    }
+
+    // -- explain_query verb -----------------------------------
+
+    struct ExplainFixture(Category);
+
+    fn fixture_item(
+        id: &str,
+        title: &str,
+        category: Category,
+        sensitive: bool,
+    ) -> crate::model::SearchItem {
+        crate::model::SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category,
+            keywords: Vec::new(),
+            provider: "fixture".into(),
+            status: SourceStatus::Demo,
+            action: ItemAction::Info,
+            preview: crate::model::Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: None,
+        }
+    }
+
+    impl crate::model::Provider for ExplainFixture {
+        fn id(&self) -> &'static str {
+            "explain-fixture"
+        }
+        fn label(&self) -> &'static str {
+            "Fixture"
+        }
+        fn category(&self) -> Category {
+            self.0
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Demo
+        }
+        fn note(&self) -> String {
+            "fixture".into()
+        }
+        fn items(&self, _query: &str) -> Vec<crate::model::SearchItem> {
+            vec![
+                fixture_item("apps:report", "Quarterly report", Category::App, false),
+                fixture_item(
+                    "clip:secret",
+                    "zebraunicorn secretphrase",
+                    Category::Clipboard,
+                    true,
+                ),
+                fixture_item("clip:plain", "melonharbor note", Category::Clipboard, false),
+                fixture_item(
+                    "files:vault",
+                    "vaultcombination ledger",
+                    Category::File,
+                    true,
+                ),
+            ]
+            .into_iter()
+            .filter(|item| item.category == self.0)
+            .collect()
+        }
+    }
+
+    fn explain_api(perms: AgentPermissions) -> AgentApi {
+        AgentApi::new(
+            Engine::new(
+                [Category::App, Category::File, Category::Clipboard]
+                    .into_iter()
+                    .map(|c| Box::new(ExplainFixture(c)) as Box<dyn crate::model::Provider>)
+                    .collect(),
+            ),
+            perms,
+        )
+    }
+
+    #[test]
+    fn explain_query_reports_parse_facets_and_groups() {
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade
+            .explain_query("file:report ext:pdf -draft", NOW)
+            .unwrap();
+        assert_eq!(view.scope.as_deref(), Some("Files"));
+        assert_eq!(view.terms, ["report"]);
+        assert_eq!(view.exclusions, ["draft"]);
+        assert_eq!(view.operators, [("ext".into(), "pdf".into())]);
+        assert!(!view.is_browse);
+        assert!(view.summary.contains("Files"), "{}", view.summary);
+        // Facets cover every category; groups only non-empty.
+        assert_eq!(view.facets.len(), Category::ALL.len());
+        assert!(view
+            .groups
+            .iter()
+            .all(|(_, n, top)| *n > 0 && top.is_some()));
+        assert_eq!(
+            view.facets.iter().map(|(_, n)| n).sum::<usize>(),
+            view.result_count
+        );
+        assert!(facade
+            .actions()
+            .iter()
+            .any(|a| a.name == "explain_query" && a.allowed));
+    }
+
+    #[test]
+    fn explain_query_diagnostics_and_zero_result_recovery() {
+        let mut facade = explain_api(AgentPermissions::default());
+        // Near-miss operator: diagnostic with a rewritten fix,
+        // and (zero visible results) relaxations.
+        let view = facade.explain_query("report exts:pdf", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(
+            view.diagnostics.iter().any(|d| {
+                d.kind == "misspelled operator"
+                    && d.severity == "error"
+                    && d.fix.as_deref() == Some("report ext:pdf")
+            }),
+            "{:?}",
+            view.diagnostics
+        );
+        assert!(!view.relaxations.is_empty());
+        assert!(!view.recovery_summary.is_empty());
+        // A matching query is never second-guessed.
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert!(view.result_count > 0);
+        assert!(view.relaxations.is_empty());
+        assert!(view.suggestions.is_empty());
+    }
+
+    #[test]
+    fn explain_query_suggestions_never_leak_withheld_titles() {
+        // Visible typo: corrected from the app title.
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade.explain_query("reprot", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "report" && s.query == "report"),
+            "{:?}",
+            view.suggestions
+        );
+        // Clipboard + sensitive words are not suggestion
+        // sources without their permissions: no correction,
+        // and the withheld words appear nowhere in the view.
+        for typo in ["zebraunicornn", "melonharborr", "vaultcombinationn"] {
+            let view = facade.explain_query(typo, NOW).unwrap();
+            assert_eq!(view.result_count, 0, "{typo}");
+            // The typo itself echoes the caller's own text;
+            // what must never appear is a correction drawn
+            // from a withheld title.
+            for secret in ["zebraunicorn", "melonharbor", "vaultcombination"] {
+                assert!(
+                    view.suggestions.iter().all(|s| s.correction != secret),
+                    "{typo} leaked {secret}: {:?}",
+                    view.suggestions
+                );
+            }
+        }
+        // Clipboard permission alone still withholds the
+        // sensitive clipboard word, but allows the plain one.
+        let mut clip = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let view = clip.explain_query("melonharborr", NOW).unwrap();
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "melonharbor"),
+            "{:?}",
+            view.suggestions
+        );
+        let view = clip.explain_query("zebraunicornn", NOW).unwrap();
+        assert!(view
+            .suggestions
+            .iter()
+            .all(|s| s.correction != "zebraunicorn"));
+        // Both permissions: the sensitive word may be offered.
+        let mut full = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            can_read_sensitive: true,
+            ..AgentPermissions::default()
+        });
+        let view = full.explain_query("zebraunicornn", NOW).unwrap();
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "zebraunicorn"),
+            "{:?}",
+            view.suggestions
+        );
+    }
+
+    #[test]
+    fn explain_query_counts_never_reveal_withheld_clipboard() {
+        // Exact clipboard text matches a withheld item; the
+        // view must read as zero results, clipboard facet 0.
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade.explain_query("zebraunicorn", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(view
+            .facets
+            .iter()
+            .any(|(label, n)| label == "Clipboard" && *n == 0));
+        assert!(view.groups.iter().all(|(label, _, _)| label != "Clipboard"));
+        // Scoped to clipboard without permission: still zero,
+        // no suggestions harvested from the scope.
+        let view = facade.explain_query("clip:melonharborr", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(view.suggestions.is_empty());
+        // With permission the same query counts honestly.
+        let mut clip = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let view = clip.explain_query("zebraunicorn", NOW).unwrap();
+        assert_eq!(view.result_count, 1);
+        assert!(view
+            .facets
+            .iter()
+            .any(|(label, n)| label == "Clipboard" && *n == 1));
+    }
+
+    struct FloodFixture(Category, usize);
+
+    impl crate::model::Provider for FloodFixture {
+        fn id(&self) -> &'static str {
+            "flood-fixture"
+        }
+        fn label(&self) -> &'static str {
+            "Flood"
+        }
+        fn category(&self) -> Category {
+            self.0
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Demo
+        }
+        fn note(&self) -> String {
+            "fixture".into()
+        }
+        fn items(&self, _query: &str) -> Vec<crate::model::SearchItem> {
+            (0..self.1)
+                .map(|i| {
+                    fixture_item(
+                        &format!("flood:{i}"),
+                        &format!("report flood {i}"),
+                        self.0,
+                        false,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn explain_query_capped_counts_and_clipboard_wall() {
+        // Over the cap: count is the cap, flagged capped.
+        let mut facade = AgentApi::new(
+            Engine::new(vec![Box::new(FloodFixture(
+                Category::File,
+                MAX_EXPLAIN_RESULTS + 5,
+            ))]),
+            AgentPermissions::default(),
+        );
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert_eq!(view.result_count, MAX_EXPLAIN_RESULTS);
+        assert!(view.results_capped);
+        assert!(view.relaxations.is_empty());
+        // A wall of withheld clipboard hits must not fake
+        // zero visible results when a file also matches.
+        let mut facade = AgentApi::new(
+            Engine::new(vec![
+                Box::new(FloodFixture(Category::Clipboard, MAX_EXPLAIN_RESULTS + 5)),
+                Box::new(ExplainFixture(Category::App)),
+            ]),
+            AgentPermissions::default(),
+        );
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert_eq!(view.result_count, 1);
+        assert!(!view.results_capped);
+        assert!(view.relaxations.is_empty());
+        assert!(view.suggestions.is_empty());
+    }
+
+    #[test]
+    fn explain_query_gates_permission_cap_and_quota() {
+        let mut denied = explain_api(AgentPermissions {
+            can_query: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.explain_query("report", NOW).is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .any(|a| a.name == "explain_query" && !a.allowed));
+        let mut facade = explain_api(AgentPermissions::default());
+        let long = "x".repeat(MAX_QUERY_CHARS + 1);
+        assert!(facade.explain_query(&long, NOW).is_err());
+        // Hostile control/format characters in the query are
+        // stripped from the rendered summary.
+        let view = facade
+            .explain_query("report\u{202e}\u{0007} ext:pdf", NOW)
+            .unwrap();
+        assert!(!view.summary.contains('\u{202e}'));
+        assert!(!view.summary.contains('\u{0007}'));
+        // Quota: one request, then refused.
+        let mut limited = explain_api(AgentPermissions::default()).with_quota(SessionQuota {
+            max_requests: 1,
+            max_mutations: 0,
+            expires_at_unix: None,
+        });
+        assert!(limited.explain_query("report", NOW).is_ok());
+        let err = limited.explain_query("report", NOW).unwrap_err();
+        assert!(err.contains("quota"), "{err}");
+        // Browse query: no suggestions, no relaxations storm.
+        let view = facade.explain_query("", NOW).unwrap();
+        assert!(view.is_browse);
+        assert!(view.suggestions.is_empty());
     }
 
     #[test]
