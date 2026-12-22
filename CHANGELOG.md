@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: archive-as-folder browsing tree (2026-12-22)
+- **Archive browsing is indexed, not quadratic.** The virtual
+  folder rows were rebuilt per navigation by re-normalizing
+  every entry and linear-searching rows (O(entries x rows) on
+  a flat archive). New core `archive_browse::ArchiveTree`
+  indexes the listing once (hash map + arena, pre-sorted
+  children); the session caches it, so navigation is
+  O(children). Browsing and extraction now share one name
+  normalizer, which also rejects control-character names.
+- **Hostile listings stop lying.** Duplicate file entries show
+  the effective last copy extraction would leave, flagged with
+  a duplicate count, instead of a summed size pointing at the
+  last entry. A path that is both a file and a folder is
+  navigable and flagged either arrival order. Siblings
+  equivalent under case/normalization folding (colliding on
+  Windows/macOS) are flagged. Folder sizes saturate with an
+  overflow flag instead of unchecked `+=` on declared sizes,
+  and the session total saturates too. Depth (256) and node
+  (1M) budgets skip with named reasons in diagnostics.
+- Core gains bounded whole-archive `search`, `lookup`,
+  `is_dir_path`, breadcrumbs/parent helpers. Honest limits:
+  the archive is still read whole into memory; a conflict
+  row's file entry is reachable via extraction selection, not
+  separately openable; equivalence is canonical fold, not NTFS
+  upcase tables. VM tests only, no real-Windows proof.
+
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
   was a stub that always returned the home trash; it now
