@@ -7,6 +7,42 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: CSS selector/cascade depth (2026-12-21)
+- Cascade layers are real: `@layer` named/anonymous/nested/
+  dotted layers and order statements order the cascade before
+  specificity (unlayered beats layered for normal style,
+  `!important` reverses layer order, inline tiers preserved),
+  including `@import ... layer(...)`/`supports(...)`/media
+  conditions and layers inside style rules. CSS nesting works
+  (`&` as `:is(parent)`, implicit descendant, leading
+  combinators, nested `@media`/`@layer`/`@supports`, chunk
+  order around nested rules).
+- Selectors: full ident/string escape decoding (hex escapes,
+  ident-start validation), namespace prefixes, repeated `#id`,
+  forgiving `:is`/`:where` lists (an invalid selector still
+  drops a whole style rule / throws in querySelector),
+  pseudo-element placement/arity validation, strict An+B
+  grammar plus `:nth-child(an+b of S)`, `:lang`, `:dir`,
+  `:scope`, `:read-write`, `:defined`, `:open`,
+  `:placeholder-shown`, fieldset/optgroup-aware
+  `:disabled`/`:enabled`, whitespace-aware `:empty`, HTML's
+  case-insensitive attribute-value list, and the column
+  combinator (parses, never matches without column context).
+  `:root` now matches the root element, not the `#document`
+  wrapper; scoped querySelector binds `:scope` and sees
+  ancestors, and document queries include the root element.
+- Hostile stylesheets recover per spec: EOF closes blocks,
+  stray `}`/`;`/CDO/CDC are skipped, comments are token
+  boundaries (not whitespace), lookalike at-rules are skipped
+  whole, `!important` spacing/escape variants parse and
+  trailing junk drops the declaration, and at-rule/selector
+  nesting stays capped without stack overflow.
+- Honest limits: `@scope` and `@starting-style` blocks are
+  skipped, named namespaces never match (no `@namespace`
+  registry), `revert-layer` still approximates as `inherit`,
+  and layers declared inside a false `@supports` do not
+  register their order.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
