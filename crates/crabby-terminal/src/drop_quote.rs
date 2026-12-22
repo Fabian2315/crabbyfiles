@@ -187,12 +187,13 @@ fn refusal_reason(item: &str) -> Option<&'static str> {
     if item.chars().any(|c| c.is_control()) {
         return Some("contains control characters");
     }
-    // Bidi overrides can make the prompt display a different
-    // path than the one that runs.
-    if item
-        .chars()
-        .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-    {
+    // Bidi overrides and friends can make the prompt display
+    // a different path than the one that runs. Shared
+    // spoof-format set (proof round 3): the private copy
+    // missed zero-width space, U+061C, U+206A–206F and tag
+    // characters; ZWJ/ZWNJ and variation selectors stay
+    // legitimate in filenames.
+    if item.chars().any(crate::proof3::is_spoof_format) {
         return Some("contains bidi/zero-width spoofing characters");
     }
     None
@@ -290,7 +291,14 @@ pub fn percent_decode(text: &str) -> Result<String, &'static str> {
 /// `file://evil/share` must not silently become a UNC path).
 /// Windows drive form `file:///C:/…` loses the leading slash.
 pub fn file_uri_to_path(uri: &str) -> Result<String, &'static str> {
-    let rest = uri.strip_prefix("file://").ok_or("not a file URI")?;
+    // Scheme case is not significant — `classify` already
+    // accepted `FILE://` as a file URI, so the decoder
+    // refusing it made the planner refuse its own kind.
+    let rest = uri
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])
+        .ok_or("not a file URI")?;
     let (host, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -436,7 +444,10 @@ pub fn plan_drop(items: &[&str], dialect: ShellDialect, trailing_space: bool) ->
 fn truncate_for_report(raw: &str) -> String {
     // Refused items are reported back for display; cap and
     // strip controls so the report itself is safe to render.
-    raw.chars().filter(|c| !c.is_control()).take(80).collect()
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(80)
+        .collect()
 }
 
 /// Reference unquoters (test + diagnostics): parse one quoted

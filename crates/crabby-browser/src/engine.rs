@@ -125,10 +125,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::transport_security::{nosniff_block, referrer_header, NosniffKind, ReferrerPolicy};
 use crate::url::parse_absolute;
-use crate::transport_security::{
-    nosniff_block, referrer_header, NosniffKind, ReferrerPolicy,
-};
 use crate::web_security::{CspSet, ResourceKind};
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -611,10 +609,7 @@ impl Document {
     /// handled in the fetch layer itself (it must apply to
     /// redirect hops and non-document responses too).
     /// Returns the number of enforced CSP header policies.
-    pub fn apply_response_security_headers(
-        &mut self,
-        headers: &[(String, String)],
-    ) -> usize {
+    pub fn apply_response_security_headers(&mut self, headers: &[(String, String)]) -> usize {
         if let Some(policy) = ReferrerPolicy::from_headers(headers) {
             self.referrer_policy = policy;
         }
@@ -826,30 +821,19 @@ impl Document {
                     // document: CSP style-src + mixed content
                     // apply exactly as for <link>.
                     let url = hsts_upgraded_url(&url);
-                    let url = match csp.check_load(
-                        ResourceKind::StyleElem,
-                        source_url,
-                        &url,
-                        None,
-                    ) {
+                    let url = match csp.check_load(ResourceKind::StyleElem, source_url, &url, None)
+                    {
                         Ok(url) => url,
                         Err(_) => {
                             *failed += 1;
                             continue;
                         }
                     };
-                    match fetch_subresource_with_referrer(
-                        &url,
-                        source_url,
-                        referrer_policy,
-                    ) {
+                    match fetch_subresource_with_referrer(&url, source_url, referrer_policy) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
-                                && nosniff_block(
-                                    &fetched.headers,
-                                    NosniffKind::Style,
-                                )
-                                .is_none() =>
+                                && nosniff_block(&fetched.headers, NosniffKind::Style)
+                                    .is_none() =>
                         {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
@@ -891,11 +875,10 @@ impl Document {
         for source in sources {
             match source {
                 SheetSource::Inline(css, media, nonce) => {
-                    if !self.csp.allows_inline(
-                        ResourceKind::StyleElem,
-                        nonce.as_deref(),
-                        &css,
-                    ) {
+                    if !self
+                        .csp
+                        .allows_inline(ResourceKind::StyleElem, nonce.as_deref(), &css)
+                    {
                         failed += 1;
                         continue;
                     }
@@ -938,24 +921,13 @@ impl Document {
                         }
                     };
                     let policy = element_policy.unwrap_or(self.referrer_policy);
-                    match fetch_subresource_with_referrer(
-                        &url,
-                        &self.source_url.clone(),
-                        policy,
-                    ) {
+                    match fetch_subresource_with_referrer(&url, &self.source_url.clone(), policy) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
-                                && nosniff_block(
-                                    &fetched.headers,
-                                    NosniffKind::Style,
-                                )
-                                .is_none()
+                                && nosniff_block(&fetched.headers, NosniffKind::Style)
+                                    .is_none()
                                 && integrity.as_deref().is_none_or(|i| {
-                                    crate::web_security::verify_integrity(
-                                        i,
-                                        &fetched.bytes,
-                                    )
-                                    .is_ok()
+                                    crate::web_security::verify_integrity(i, &fetched.bytes).is_ok()
                                 }) =>
                         {
                             let mut sheet = parse_css(&fetched.body);
@@ -1041,11 +1013,7 @@ impl Document {
                 }
             };
             let policy = element_policy.unwrap_or(self.referrer_policy);
-            match fetch_binary_with_referrer(
-                &fetch_url,
-                Some(&self.source_url.clone()),
-                policy,
-            ) {
+            match fetch_binary_with_referrer(&fetch_url, Some(&self.source_url.clone()), policy) {
                 Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
                     Ok(img) if img.width <= 4096 && img.height <= 4096 => {
                         // Downscale huge decodes so layout/paint stay
@@ -1639,9 +1607,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         .find_first("base")
         .and_then(|b| b.attr("href"))
         .and_then(|href| resolve_url(source_url, href))
-        .filter(|candidate| {
-            csp.allows_url(ResourceKind::BaseUri, source_url, candidate, None)
-        })
+        .filter(|candidate| csp.allows_url(ResourceKind::BaseUri, source_url, candidate, None))
         .unwrap_or_else(|| source_url.to_string());
     let mut stylesheets = Vec::new();
     collect_styles_csp(&root, &csp, &mut stylesheets);
@@ -1759,18 +1725,10 @@ pub(crate) fn strip_csp_forbidden_attrs(el: &mut Element, csp: &CspSet) {
     el.attrs.retain(|(name, value)| {
         let lower = name.to_ascii_lowercase();
         if lower.len() > 2 && lower.starts_with("on") {
-            return csp.allows_inline(
-                ResourceKind::ScriptAttr,
-                nonce.as_deref(),
-                value,
-            );
+            return csp.allows_inline(ResourceKind::ScriptAttr, nonce.as_deref(), value);
         }
         if lower == "style" {
-            return csp.allows_inline(
-                ResourceKind::StyleAttr,
-                nonce.as_deref(),
-                value,
-            );
+            return csp.allows_inline(ResourceKind::StyleAttr, nonce.as_deref(), value);
         }
         if (lower == "href" || lower == "xlink:href")
             && value
@@ -1860,11 +1818,7 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
     resolve_url(base, raw)
 }
 
-fn collect_image_urls(
-    el: &Element,
-    base: &str,
-    out: &mut Vec<(String, Option<ReferrerPolicy>)>,
-) {
+fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<(String, Option<ReferrerPolicy>)>) {
     if el.tag == "img" {
         if let Some(url) = image_url_for(el, base) {
             out.push((url, element_referrer_policy(el)));
@@ -6731,6 +6685,34 @@ fn apply_declarations(
         resolve_custom_properties(&mut style.custom_properties, &declared);
     }
     let snapshot = style.clone();
+    // `em` in every other property resolves against this
+    // element's own computed font-size (CSS Values 4 6.1.1),
+    // wherever `font-size` sits in the cascade, so
+    // `width: 10em; font-size: 20px` is 200px. Settle the
+    // final size first on a probe that sees only the
+    // `font-size` declarations (so it never probes again);
+    // those declarations still see the running value in
+    // cascade order, as before.
+    let is_font_size = |name: &str| name == "font-size";
+    let final_font_size = (decls.iter().any(|(n, _)| is_font_size(n))
+        && decls
+            .iter()
+            .any(|(n, _)| !is_font_size(n) && !is_custom_property_name(n)))
+    .then(|| {
+        let font_decls: Vec<(String, String)> = decls
+            .iter()
+            .filter(|(n, _)| is_font_size(n))
+            .cloned()
+            .collect();
+        let mut probe = style.clone();
+        apply_declarations(&mut probe, &font_decls, inherited_custom);
+        probe.font_size
+    });
+    let mut running_font_size = style.font_size;
+    let mut font_size_pending = false;
+    if let Some(size) = final_font_size {
+        style.font_size = size;
+    }
     // Display value before `visibility: hidden` forced it to
     // none in this cascade, so a later `visibility: visible`
     // (higher tier) restores the box instead of leaving the
@@ -6738,8 +6720,17 @@ fn apply_declarations(
     // the visibility one clears this (it wins outright).
     let mut visibility_forced_display: Option<Display> = style.display_before_visibility;
     for (name, value) in decls {
+        if let Some(size) = final_font_size.filter(|_| font_size_pending) {
+            running_font_size = style.font_size;
+            style.font_size = size;
+            font_size_pending = false;
+        }
         if is_custom_property_name(name) {
             continue;
+        }
+        if final_font_size.is_some() && is_font_size(name) {
+            style.font_size = running_font_size;
+            font_size_pending = true;
         }
         let substituted = {
             let props = &style.custom_properties;
@@ -7420,6 +7411,9 @@ fn apply_declarations(
             }
             _ => {}
         }
+    }
+    if let Some(size) = final_font_size {
+        style.font_size = size;
     }
     style.display_before_visibility = visibility_forced_display;
 }
@@ -8990,6 +8984,12 @@ impl ScrollbarHit {
 pub struct ScrollBox {
     /// Stable per-document key for [`ScrollState`].
     pub key: String,
+    /// Child-index DOM path of the scrolling element (the JS
+    /// realm's element addressing), so the shell can sync
+    /// `el.scrollTop`/`scrollHeight` and route programmatic
+    /// element scrolls back to this box. Empty only if layout
+    /// could not address the element (never in practice).
+    pub path: Vec<usize>,
     /// Padding box (scroll viewport).
     pub x: f32,
     pub y: f32,
@@ -9519,6 +9519,12 @@ impl Layout {
     }
     pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
         self.controls.iter().rev().find(|c| c.contains(x, y))
+    }
+    /// The scroll box for the element at a child-index DOM
+    /// path, if that element is a user-scrollable box in this
+    /// layout (JS `el.scrollTop` sync / programmatic scroll).
+    pub fn scroll_box_for_path(&self, path: &[usize]) -> Option<&ScrollBox> {
+        self.scroll_boxes.iter().find(|b| b.path.as_slice() == path)
     }
     /// Topmost scroll box under a point (wheel routing):
     /// innermost/latest wins among stacked boxes.
@@ -11064,6 +11070,11 @@ impl Ctx<'_> {
             }
             pending_scroll_box = Some(ScrollBox {
                 key,
+                path: self
+                    .element_paths
+                    .get(&(el as *const Element as usize))
+                    .cloned()
+                    .unwrap_or_default(),
                 x: pad.x,
                 y: pad.y,
                 w: pad.w,
@@ -14466,6 +14477,31 @@ impl HttpRequest {
             referrer_policy: None,
         }
     }
+    /// Ranged GET for download resume (Leap-19): `Range:
+    /// bytes=<from>-` plus `If-Range: <validator>` when a
+    /// strong validator is held. The validator is cleaned
+    /// by the caller (library::clean_validator); CR/LF
+    /// values are dropped at send time regardless.
+    pub fn range_get(from: u64, if_range: Option<&str>) -> Self {
+        let mut headers = vec![("Range".to_string(), format!("bytes={from}-"))];
+        if let Some(validator) = if_range {
+            headers.push(("If-Range".to_string(), validator.to_string()));
+        }
+        // Inherit the navigation-GET defaults for the fields
+        // main added after this branch diverged (origin: none,
+        // credentials: same-origin, referrer: context default),
+        // matching fetch()/fetch_download; only the Range /
+        // If-Range headers differ.
+        HttpRequest {
+            headers,
+            ..HttpRequest::get()
+        }
+    }
+    fn has_range(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+    }
     fn is_get(&self) -> bool {
         self.method.eq_ignore_ascii_case("GET")
     }
@@ -14568,6 +14604,31 @@ pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
         FetchKind::Document,
         request,
         &RequestContext::navigation(),
+    )
+}
+
+/// Ranged download-resume fetch (Leap-19): a real
+/// `Range`/`If-Range` GET feeding the streaming
+/// `PartDownload` writer. Service-worker interception and
+/// the HTTP cache are bypassed (a cached or worker-synthesized
+/// body must never be spliced onto held bytes; the caller
+/// applies `downloads::range_verdict` to the status/headers
+/// before appending). Only http/https can range; file/data
+/// refuse so the caller restarts honestly.
+pub fn fetch_range(url: &str, from: u64, if_range: Option<&str>) -> FetchResult<Fetched> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(FetchError::Unsupported(
+            "only http/https downloads can resume with Range".into(),
+        ));
+    }
+    let mut ctx = RequestContext::navigation();
+    ctx.bypass_service_worker = true;
+    fetch_kind(
+        url,
+        FetchKind::Document,
+        &HttpRequest::range_get(from, if_range),
+        &ctx,
     )
 }
 
@@ -14726,9 +14787,7 @@ fn fetch_kind(
     if !ctx.top_level_navigation && parsed.scheme == "http" {
         if let Some(client) = &ctx.client_url {
             if let Some(client_parsed) = parse_absolute(client) {
-                if client_parsed.scheme == "https"
-                    && !crate::url::is_local_host(&parsed.host)
-                {
+                if client_parsed.scheme == "https" && !crate::url::is_local_host(&parsed.host) {
                     return Err(FetchError::Unsupported(format!(
                         "mixed content blocked: https page may not load http subresource {}",
                         parsed.display()
@@ -15513,8 +15572,11 @@ fn fetch_http_via_ctx(
     // stale ones revalidate with their validators.
     let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
     // Fetch-API requests bypass the cache: custom headers/body
-    // make a stored GET response the wrong answer.
-    if request.is_get() && kind != FetchKind::FetchApi {
+    // make a stored GET response the wrong answer. Ranged
+    // GETs bypass too (Leap-19): a fresh full-body cache hit
+    // is not a 206, and revalidation validators must not
+    // fight If-Range.
+    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() {
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
@@ -15621,10 +15683,7 @@ fn fetch_http_via_ctx(
     let referrer_source = match &request.referrer_url {
         Some(explicit) if explicit.is_empty() => None,
         Some(explicit) => Some(explicit.as_str()),
-        None => ctx
-            .referrer_url
-            .as_deref()
-            .or(ctx.client_url.as_deref()),
+        None => ctx.referrer_url.as_deref().or(ctx.client_url.as_deref()),
     };
     if let Some(source) = referrer_source {
         let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
@@ -15797,6 +15856,13 @@ fn fetch_http_via_ctx(
                 next_request.headers.retain(|(name, _)| {
                     !name.eq_ignore_ascii_case("authorization")
                         && !name.eq_ignore_ascii_case("proxy-authorization")
+                        // Leap-19: a resume validator belongs to
+                        // the origin that issued it; dropping
+                        // Range/If-Range cross-origin makes the
+                        // target answer 200 and the download
+                        // verdict restarts instead of splicing.
+                        && !name.eq_ignore_ascii_case("range")
+                        && !name.eq_ignore_ascii_case("if-range")
                 });
             }
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
@@ -15830,7 +15896,8 @@ fn fetch_http_via_ctx(
     }
     if request.is_get()
         && kind != FetchKind::FetchApi
-        && (200..300).contains(&response.status)
+        && !request.has_range()
+        && response.status == 200
         && response_body.len() <= MAX_BODY_BYTES
     {
         // Store the decoded body; netstate strips Set-Cookie and
@@ -16440,20 +16507,14 @@ mod tests {
             "https://example.com/",
         );
         assert_eq!(doc.referrer_policy, ReferrerPolicy::NoReferrer);
-        doc.apply_response_security_headers(&[(
-            "Referrer-Policy".into(),
-            "same-origin".into(),
-        )]);
+        doc.apply_response_security_headers(&[("Referrer-Policy".into(), "same-origin".into())]);
         assert_eq!(doc.referrer_policy, ReferrerPolicy::SameOrigin);
         // Unrecognized header value keeps the meta policy.
         let mut doc = parse_html(
             "<meta name=\"referrer\" content=\"origin\"><p>hi</p>",
             "https://example.com/",
         );
-        doc.apply_response_security_headers(&[(
-            "Referrer-Policy".into(),
-            "bogus".into(),
-        )]);
+        doc.apply_response_security_headers(&[("Referrer-Policy".into(), "bogus".into())]);
         assert_eq!(doc.referrer_policy, ReferrerPolicy::Origin);
         // No meta/header: browser default.
         let doc = parse_html("<p>hi</p>", "https://example.com/");
@@ -16497,11 +16558,18 @@ mod tests {
                     .to_string();
                 // Refuse the tunnel: the upgrade is proven by
                 // the CONNECT line alone.
-                let _ = stream
-                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
             }
             first_line
         });
+        // The upgrade itself, independent of whether this host
+        // can build a TLS client (no system CA bundle on
+        // Windows: the fetch then errors before CONNECT, as in
+        // https_via_proxy_connect_tunnel_then_tls).
+        assert_eq!(
+            hsts_upgraded_url(&format!("http://sub.{host}/page")),
+            format!("https://sub.{host}/page")
+        );
         let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
         let result = fetch_http_via(
             &format!("http://sub.{host}/page"),
@@ -16511,7 +16579,14 @@ mod tests {
         );
         assert!(result.is_err(), "proxy refused the tunnel");
         let first_line = server.join().unwrap();
-        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        if first_line.is_empty() {
+            assert!(
+                matches!(result, Err(FetchError::Tls(_))),
+                "no CONNECT and not a pre-connect TLS failure: {result:?}"
+            );
+        } else {
+            assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        }
         // Unpin (max-age=0 from the host itself).
         let mut state = lock_net();
         state.hsts.observe_response(
@@ -16519,9 +16594,7 @@ mod tests {
             &[("Strict-Transport-Security".into(), "max-age=0".into())],
             crate::netstate::now_unix(),
         );
-        assert!(!state
-            .hsts
-            .is_pinned(host, crate::netstate::now_unix()));
+        assert!(!state.hsts.is_pinned(host, crate::netstate::now_unix()));
     }
 
     #[test]
@@ -17450,6 +17523,35 @@ mod tests {
     }
 
     #[test]
+    fn leap19_fetch_range_sends_range_and_if_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.contains("Range: bytes=4-"), "{req}");
+            assert!(req.contains("If-Range: \"v1\""), "{req}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 4-9/10\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\n456789",
+                )
+                .unwrap();
+        });
+        let fetched = fetch_range(
+            &format!("http://127.0.0.1:{port}/file.bin"),
+            4,
+            Some("\"v1\""),
+        )
+        .unwrap();
+        assert_eq!(fetched.status, 206);
+        assert_eq!(fetched.bytes, b"456789");
+        server.join().unwrap();
+        // Non-http schemes refuse instead of faking a range.
+        assert!(fetch_range("file:///tmp/x.bin", 4, None).is_err());
+        assert!(fetch_range("data:text/plain,hello", 2, None).is_err());
+    }
+
+    #[test]
     fn fetch_api_custom_headers_forbidden_dropped_and_manual_redirect() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -17972,6 +18074,46 @@ mod tests {
             (thumb.y + thumb.h - 100.0).abs() < 0.01,
             "thumb ends at track end"
         );
+    }
+
+    #[test]
+    fn scroll_box_carries_dom_path_for_js_sync() {
+        let html = "<html><head><style>body{margin:0}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .kid{width:200px;height:300px}\
+            </style></head><body>\
+            <p>hi</p><div class=\"scroller\" id=\"s\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let doc = parse_html(html, "https://example.com/");
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1);
+        let b = &layout.scroll_boxes[0];
+        // Path addresses the same element the JS realm sees:
+        // root children [head, body], body children [p, div#s]
+        // (child indices include every node, as in the JS paths).
+        let mut found = None;
+        fn walk(el: &Element, path: &mut Vec<usize>, found: &mut Option<Vec<usize>>) {
+            if el.attr("id") == Some("s") {
+                *found = Some(path.clone());
+            }
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    path.push(i);
+                    walk(child, path, found);
+                    path.pop();
+                }
+            }
+        }
+        walk(&doc.root, &mut Vec::new(), &mut found);
+        let expected = found.expect("div#s in DOM");
+        assert_eq!(b.path, expected);
+        assert_eq!(
+            layout
+                .scroll_box_for_path(&expected)
+                .map(|b| b.key.as_str()),
+            Some(b.key.as_str())
+        );
+        assert!(layout.scroll_box_for_path(&[999]).is_none());
     }
 
     #[test]
@@ -19066,6 +19208,511 @@ mod tests {
             _ => None,
         });
         assert_eq!(b, Some(400.0), "left: calc(50% - 50px) of 900px");
+    }
+
+    // ---- CSS var()/calc()/border-radius reference fixtures (#762) ----
+    //
+    // Each fixture is a small inline page laid out through the real
+    // cascade (`parse_html` -> `computed_style_at` / layout). Expected
+    // values are derived by hand in the comment next to each case.
+    // Unless stated otherwise the page has `body{margin:0}` and a
+    // 400px-wide `.c` container, so percentages resolve against 400px
+    // and the 900x800 viewport only matters where vw is tested.
+
+    fn fixture_page(css: &str, body: &str) -> String {
+        format!(
+            "<html><head><style>body{{margin:0}}.c{{width:400px}}{css}</style></head>\
+             <body>{body}</body></html>"
+        )
+    }
+
+    fn fixture_style(html: &str, id: &str) -> ComputedStyle {
+        let doc = parse_html(html, "https://example.com/");
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, id, &mut path), "no #{id}");
+        computed_style_at(&doc, &path).expect("element path").0
+    }
+
+    /// Border box and radii of the first background fill in `color`.
+    fn fixture_fill(html: &str, color: CssColor) -> (f32, f32, f32, f32, CornerRadii) {
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Fill {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: c,
+                    radii,
+                    ..
+                } if *c == color => Some((*x, *y, *w, *h, *radii)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    const FIX_RED: CssColor = CssColor::rgb(200, 0, 0);
+
+    fn fixture_width(css: &str) -> f32 {
+        let html = fixture_page(
+            &format!("#k{{height:10px;background:rgb(200,0,0);{css}}}"),
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        fixture_fill(&html, FIX_RED).2
+    }
+
+    #[test]
+    fn var_fixture_fallback_used_when_undefined() {
+        // --w is never defined, so var(--w, 120px) takes the
+        // fallback: width 120px.
+        assert_eq!(fixture_width("width:var(--w, 120px)"), 120.0);
+        // A defined value wins over the fallback: 250px.
+        assert_eq!(fixture_width("--w:250px;width:var(--w, 120px)"), 250.0);
+    }
+
+    #[test]
+    fn var_fixture_fallback_keeps_commas_and_nests() {
+        // The fallback is everything after the first comma, so a
+        // comma list survives: font-family "Fira Sans", serif.
+        // Nested fallbacks: --m and --m2 are undefined, so margin
+        // becomes 4px 8px -> [top 4, right 8, bottom 4, left 8].
+        let html = fixture_page(
+            "#k{font-family:var(--f, \"Fira Sans\", serif);\
+             margin:var(--m, var(--m2, 4px 8px))}",
+            "<div class=\"c\"><div id=\"k\">x</div></div>",
+        );
+        let style = fixture_style(&html, "k");
+        assert_eq!(
+            style.font_family,
+            vec!["Fira Sans".to_string(), "serif".to_string()]
+        );
+        assert_eq!(style.margin, [4.0, 8.0, 4.0, 8.0]);
+    }
+
+    #[test]
+    fn var_fixture_inherits_and_nearest_override_wins() {
+        // :root sets --w:300px; .mid overrides it to 200px. #in sits
+        // inside .mid and inherits 200px; #out only sees :root's
+        // 300px. Both are inside a 400px container.
+        let html = fixture_page(
+            ":root{--w:300px}.mid{--w:200px}\
+             #in{width:var(--w);height:10px;background:rgb(200,0,0)}\
+             #out{width:var(--w);height:10px;background:rgb(0,0,200)}",
+            "<div class=\"c\"><div class=\"mid\"><div id=\"in\"></div></div>\
+             <div id=\"out\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 200.0);
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 0, 200)).2, 300.0);
+    }
+
+    #[test]
+    fn var_fixture_inherited_calc_resolves_percent_at_use_site() {
+        // .c declares --inner: calc(100% - var(--gap)) with --gap 20px
+        // from :root, so the inherited token stream is
+        // calc(100% - 20px). #k overriding --gap to 100px does not
+        // rewrite it (substitution happened on .c). The percentage
+        // resolves where width is used: #k's containing block is
+        // the 400px .c, so 400 - 20 = 380px.
+        let html = fixture_page(
+            ":root{--gap:20px}.c{--inner:calc(100% - var(--gap))}\
+             #k{--gap:100px;width:var(--inner);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 380.0);
+    }
+
+    #[test]
+    fn var_fixture_two_cycle_takes_use_site_fallback() {
+        // --a -> --b -> --a is a cycle, so both are
+        // guaranteed-invalid (CSS Variables 1 section 2.3) and
+        // var(--a, 150px) falls back to 150px.
+        assert_eq!(
+            fixture_width("--a:var(--b);--b:var(--a);width:var(--a, 150px)"),
+            150.0
+        );
+    }
+
+    #[test]
+    fn var_fixture_cycle_without_fallback_is_invalid_at_computed_value_time() {
+        // .k gives width 100px and color rgb(200,0,0), then #k (higher
+        // specificity) uses the cyclic --a with no fallback. The
+        // declarations are invalid at computed-value time, which acts
+        // as `unset`: width (not inherited) -> initial auto, so the
+        // box fills the 400px container; color (inherited) -> the
+        // parent's rgb(0,0,200). The earlier .k values must not
+        // come back.
+        let html = fixture_page(
+            ".c{color:rgb(0,0,200)}\
+             .k{width:100px;color:rgb(200,0,0);height:10px;background:rgb(0,200,0)}\
+             #k{--a:var(--b);--b:var(--a);width:var(--a);color:var(--a)}",
+            "<div class=\"c\"><div class=\"k\" id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 200, 0)).2, 400.0);
+        let style = fixture_style(&html, "k");
+        assert_eq!(style.color, CssColor::rgb(0, 0, 200));
+        assert_eq!((style.width, style.width_pct), (None, None));
+    }
+
+    #[test]
+    fn var_fixture_self_reference_is_a_cycle_even_when_inherited() {
+        // .c defines --n:10px. #k redeclares --n: calc(var(--n) + 5px).
+        // The var(--n) refers to #k's own --n, not the inherited one,
+        // so this is a self-cycle: --n is guaranteed-invalid on #k
+        // and width: var(--n, 77px) takes the fallback 77px, not
+        // 10 + 5 = 15px.
+        let html = fixture_page(
+            ".c{--n:10px}\
+             #k{--n:calc(var(--n) + 5px);width:var(--n, 77px);height:10px;\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 77.0);
+    }
+
+    #[test]
+    fn var_fixture_cycle_inherits_as_guaranteed_invalid() {
+        // The cycle lives on .c, so .c's --a is guaranteed-invalid and
+        // that is what #k inherits: var(--a, 33px) -> 33px.
+        // #k2 redefines --a:50px itself, which breaks nothing and
+        // wins: 50px.
+        let html = fixture_page(
+            ".c{--a:var(--b);--b:var(--a)}\
+             #k{width:var(--a, 33px);height:10px;background:rgb(200,0,0)}\
+             #k2{--a:50px;width:var(--a, 33px);height:10px;background:rgb(0,0,200)}",
+            "<div class=\"c\"><div id=\"k\"></div><div id=\"k2\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 33.0);
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 0, 200)).2, 50.0);
+    }
+
+    #[test]
+    fn var_fixture_reference_into_cycle_is_not_itself_cyclic() {
+        // --a <-> --b is a cycle. --c references --a but nothing
+        // references --c back, so --c is not in the cycle: its own
+        // fallback applies and --c = 12px. width: calc(var(--c) * 10)
+        // = calc(12px * 10) = 120px.
+        let style = fixture_style(
+            &fixture_page(
+                "#k{--a:var(--b);--b:var(--a);--c:var(--a, 12px);\
+                 width:calc(var(--c) * 10)}",
+                "<div class=\"c\"><div id=\"k\"></div></div>",
+            ),
+            "k",
+        );
+        let c = style
+            .custom_properties
+            .iter()
+            .find(|(n, _)| n == "--c")
+            .map(|(_, v)| v.clone());
+        assert_eq!(c, Some(Some("12px".to_string())));
+        assert_eq!(style.width, Some(120.0));
+    }
+
+    #[test]
+    fn var_fixture_initial_is_guaranteed_invalid() {
+        // :root sets --w:300px; #k resets it with `initial`, the
+        // guaranteed-invalid value, so var(--w, 64px) -> 64px.
+        let html = fixture_page(
+            ":root{--w:300px}\
+             #k{--w:initial;width:var(--w, 64px);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 64.0);
+    }
+
+    #[test]
+    fn var_fixture_invalid_for_property_keeps_earlier_value_known_gap() {
+        // Known gap (module docs): --len substitutes fine, but `20px`
+        // is not a color. Per CSS Variables 1 the declaration is
+        // invalid at computed-value time, so color should unset to the
+        // inherited rgb(0,0,200). The engine instead keeps the earlier
+        // cascaded rgb(200,0,0) from .k. This asserts the current
+        // behaviour so a fix flips it deliberately.
+        let style = fixture_style(
+            &fixture_page(
+                ".c{color:rgb(0,0,200)}.k{color:rgb(200,0,0)}\
+                 #k{--len:20px;color:var(--len)}",
+                "<div class=\"c\"><div class=\"k\" id=\"k\">x</div></div>",
+            ),
+            "k",
+        );
+        assert_eq!(
+            style.color,
+            CssColor::rgb(200, 0, 0),
+            "gap: spec says rgb(0, 0, 200)"
+        );
+    }
+
+    #[test]
+    fn calc_fixture_percent_minus_px() {
+        // calc(50% - 10px) of a 400px container = 200 - 10 = 190px.
+        assert_eq!(fixture_width("width:calc(50% - 10px)"), 190.0);
+        // calc((100% - 30px) / 2) = (400 - 30) / 2 = 185px.
+        assert_eq!(fixture_width("width:calc((100% - 30px) / 2)"), 185.0);
+    }
+
+    #[test]
+    fn calc_fixture_percent_plus_em() {
+        // font-size 10px, so 2em = 20px: calc(25% + 2em) =
+        // 100 + 20 = 120px. 1in = 96px: calc(1in + 10%) = 96 + 40
+        // = 136px.
+        assert_eq!(fixture_width("font-size:10px;width:calc(25% + 2em)"), 120.0);
+        assert_eq!(fixture_width("width:calc(1in + 10%)"), 136.0);
+    }
+
+    #[test]
+    fn calc_fixture_em_uses_own_font_size_in_any_order() {
+        // em in width refers to the element's own computed font-size
+        // (CSS Values 4 section 6.1.1), wherever font-size appears in
+        // the rule: 20px * 10 + 5px = 205px. Before #762 the second
+        // order gave 16 * 10 + 5 = 165px (em read the inherited 16px).
+        assert_eq!(
+            fixture_width("font-size:20px;width:calc(10em + 5px)"),
+            205.0
+        );
+        assert_eq!(
+            fixture_width("width:calc(10em + 5px);font-size:20px"),
+            205.0
+        );
+        // A percentage font-size still resolves against the parent's
+        // 16px: 150% = 24px, so 10em = 240px.
+        assert_eq!(fixture_width("width:10em;font-size:150%"), 240.0);
+        // Padding in em follows the same rule: font-size 10px, padding
+        // 1em = 10px each side, width 100px -> 120px border box.
+        assert_eq!(
+            fixture_width("padding:1em;width:100px;font-size:10px"),
+            120.0
+        );
+    }
+
+    #[test]
+    fn calc_fixture_min_max_mixed_absolute_units() {
+        // font-size 10px: min(30em, 250px) = min(300, 250) = 250px.
+        assert_eq!(
+            fixture_width("font-size:10px;width:min(30em, 250px)"),
+            250.0
+        );
+        // max(100px, 2rem, 1in) = max(100, 32, 96) = 100px.
+        assert_eq!(fixture_width("width:max(100px, 2rem, 1in)"), 100.0);
+        // max(2in, 150px) = max(192, 150) = 192px.
+        assert_eq!(fixture_width("width:max(2in, 150px)"), 192.0);
+    }
+
+    #[test]
+    fn calc_fixture_clamp_mixed_units() {
+        // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)).
+        // 10rem = 160px: max(100, min(160, 150)) = 150px.
+        assert_eq!(fixture_width("width:clamp(100px, 10rem, 150px)"), 150.0);
+        // font-size 10px, 5em = 50px: max(100, min(50, 150)) = 100px.
+        assert_eq!(
+            fixture_width("font-size:10px;width:clamp(100px, 5em, 150px)"),
+            100.0
+        );
+        // 1.25in = 120px sits inside [100, 150]: 120px.
+        assert_eq!(fixture_width("width:clamp(100px, 1.25in, 150px)"), 120.0);
+    }
+
+    #[test]
+    fn calc_fixture_var_inside_calc_with_percent() {
+        // --side:120px, so calc(100% - var(--side) / 2) =
+        // 400 - 120 / 2 = 340px.
+        let html = fixture_page(
+            ":root{--side:120px}\
+             #k{width:calc(100% - var(--side) / 2);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 340.0);
+    }
+
+    #[test]
+    fn calc_fixture_height_and_padding_from_em() {
+        // font-size 10px: height calc(2 * 1.5em) = 30px, padding
+        // calc(4px + 0.5em) = 9px on every side. Width 100px. The
+        // background fills the border box: 100 + 2 * 9 = 118 wide,
+        // 30 + 2 * 9 = 48 tall.
+        let html = fixture_page(
+            "#k{font-size:10px;width:100px;height:calc(2 * 1.5em);\
+             padding:calc(4px + 0.5em);background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let (_, _, w, h, _) = fixture_fill(&html, FIX_RED);
+        assert_eq!((w, h), (118.0, 48.0));
+    }
+
+    #[test]
+    fn calc_fixture_min_with_percent_is_dropped_known_gap() {
+        // Known gap (module docs): min()/clamp() whose ordering needs
+        // the percentage basis are dropped rather than deferred to
+        // layout. Per spec min(50%, 300px) in a 400px container is
+        // min(200, 300) = 200px; the engine drops the declaration, so
+        // width stays auto and fills the 400px container.
+        assert_eq!(
+            fixture_width("width:min(50%, 300px)"),
+            400.0,
+            "gap: spec says 200px"
+        );
+    }
+
+    #[test]
+    fn calc_fixture_rem_and_vw_approximations_known_gap() {
+        // Known gap (calc evaluator docs): declaration-level rem uses
+        // a fixed 16px root and vw a fixed 1200px viewport.
+        // html{font-size:20px}: per spec calc(2rem + 10px) = 40 + 10 =
+        // 50px; the engine computes 2 * 16 + 10 = 42px.
+        let html = fixture_page(
+            "html{font-size:20px}\
+             #k{width:calc(2rem + 10px);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 42.0, "gap: spec says 50px");
+        // 900px viewport: per spec calc(10vw + 5px) = 90 + 5 = 95px;
+        // the engine computes 10 * 12 + 5 = 125px.
+        assert_eq!(
+            fixture_width("width:calc(10vw + 5px)"),
+            125.0,
+            "gap: spec says 95px"
+        );
+    }
+
+    #[test]
+    fn radius_fixture_percent_is_elliptical() {
+        // 200x100 box, border-radius:50%: horizontal radii resolve
+        // against the width (100px), vertical against the height
+        // (50px). Sums are 200 and 100, exactly the sides, so no
+        // overlap scaling: every corner is (100, 50).
+        let html = fixture_page(
+            "#k{width:200px;height:100px;border-radius:50%;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let radii = fixture_fill(&html, FIX_RED).4;
+        assert_eq!(radii.corners, [(100.0, 50.0); 4]);
+    }
+
+    #[test]
+    fn radius_fixture_overlap_scales_every_corner() {
+        // 100x100 box, border-radius:80px: each side wants
+        // 80 + 80 = 160 > 100, so all radii scale by
+        // f = min(100 / 160) = 0.625 -> 50px.
+        let html = fixture_page(
+            "#k{width:100px;height:100px;border-radius:80px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).4.corners, [(50.0, 50.0); 4]);
+        // 200x100 box, border-radius: 100px 20px (TL/BR 100, TR/BL 20).
+        // Top: 100 + 20 = 120 <= 200. Right: TR.y + BR.y = 20 + 100 =
+        // 120 > 100 -> 100/120. Bottom and left likewise 120. So
+        // f = 100 / 120 = 5/6: TL/BR 100 * 5/6 = 83.33, TR/BL
+        // 20 * 5/6 = 16.67.
+        let html = fixture_page(
+            "#k{width:200px;height:100px;border-radius:100px 20px;\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let corners = fixture_fill(&html, FIX_RED).4.corners;
+        let f = 100.0f32 / 120.0;
+        for (i, want) in [100.0 * f, 20.0 * f, 100.0 * f, 20.0 * f]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                (corners[i].0 - want).abs() < 1e-3,
+                "corner {i}: {corners:?}"
+            );
+            assert!(
+                (corners[i].1 - want).abs() < 1e-3,
+                "corner {i}: {corners:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn radius_fixture_calc_and_var_components() {
+        // --r:6px: border-radius: calc(var(--r) * 2) / calc(var(--r) +
+        // 4px) = 12px / 10px on every corner of a 100x60 box (no
+        // overlap: 24 <= 100, 20 <= 60).
+        let html = fixture_page(
+            "#k{--r:6px;width:100px;height:60px;\
+             border-radius:calc(var(--r) * 2) / calc(var(--r) + 4px);\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).4.corners, [(12.0, 10.0); 4]);
+    }
+
+    #[test]
+    fn radius_fixture_mixed_percent_sum_rejected_known_gap() {
+        // Known gap (parse_radius_value docs): a radius is a
+        // <length-percentage>, so calc(50% - 4px) is valid and on a
+        // 100x60 box would be 50 - 4 = 46px horizontal, 30 - 4 = 26px
+        // vertical. The engine cannot store a mixed radius and
+        // rejects the declaration, so the earlier 10px stays.
+        let html = fixture_page(
+            "#k{width:100px;height:60px;border-radius:10px;\
+             border-radius:calc(50% - 4px);background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(
+            fixture_fill(&html, FIX_RED).4.corners,
+            [(10.0, 10.0); 4],
+            "gap: spec says (46, 26)"
+        );
+    }
+
+    #[test]
+    fn radius_fixture_overflow_clip_uses_inner_padding_edge() {
+        // .box: 200x100 content, 5px border, radius 20px,
+        // overflow:hidden, at (0,0). The clip is the padding box:
+        // x = y = 5, 200x100, with inner radii 20 - 5 = 15px.
+        // (6, 6) is outside the 15px top-left curve centred at
+        // (20, 20): ((6-20)/15)^2 * 2 = 1.74 > 1 -> cut.
+        // (12, 12): ((12-20)/15)^2 * 2 = 0.57 -> kept.
+        // (204, 104) sits in the bottom-right corner square
+        // (curve centre (190, 90)): ((204-190)/15)^2 * 2 = 1.74 -> cut.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:200px;height:100px;border:5px solid black;\
+            border-radius:20px;overflow:hidden;background:yellow}\
+            .kid{width:400px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        let shape = clip.rounded_shapes().next().expect("rounded shape");
+        assert_eq!(
+            (shape.x, shape.y, shape.w, shape.h),
+            (5.0, 5.0, 200.0, 100.0)
+        );
+        assert_eq!(shape.radii.corners, [(15.0, 15.0); 4]);
+        assert!(!clip.contains(6.0, 6.0), "top-left curve cuts");
+        assert!(clip.contains(12.0, 12.0), "inside top-left curve");
+        assert!(!clip.contains(204.0, 104.0), "bottom-right curve cuts");
+        assert!(clip.contains(105.0, 55.0), "centre kept");
+        assert!(!clip.contains(210.0, 55.0), "outside the padding box");
+    }
+
+    #[test]
+    fn radius_fixture_percent_circle_clip() {
+        // 100x100 overflow:hidden box with border-radius:50% clips to
+        // a circle of radius 50 centred at (50, 50).
+        // (10, 10): (40/50)^2 * 2 = 1.28 > 1 -> cut.
+        // (20, 20): (30/50)^2 * 2 = 0.72 -> kept.
+        // (50, 1) is on the vertical axis, inside -> kept.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:100px;height:100px;border-radius:50%;overflow:hidden}\
+            .kid{width:300px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        assert_eq!(
+            clip.rounded_shapes().next().expect("shape").radii.corners,
+            [(50.0, 50.0); 4]
+        );
+        assert!(!clip.contains(10.0, 10.0));
+        assert!(clip.contains(20.0, 20.0));
+        assert!(clip.contains(50.0, 1.0));
     }
 
     #[test]

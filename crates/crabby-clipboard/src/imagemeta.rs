@@ -608,7 +608,25 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         match marker {
             0xE0 if data.starts_with(b"JFIF\0") => meta.has_jfif = true,
             0xE1 if data.starts_with(b"Exif\0\0") => {
-                meta.exif = parse_exif(&data[6..]);
+                // Merge, never overwrite: a second malformed
+                // or sparse EXIF segment must not erase
+                // facts (above all GPS presence) from an
+                // earlier one.
+                match (meta.exif.take(), parse_exif(&data[6..])) {
+                    (None, new) => meta.exif = new,
+                    (Some(old), None) => meta.exif = Some(old),
+                    (Some(mut old), Some(new)) => {
+                        old.make = old.make.or(new.make);
+                        old.model = old.model.or(new.model);
+                        old.orientation = old.orientation.or(new.orientation);
+                        old.datetime = old.datetime.or(new.datetime);
+                        old.pixel_width = old.pixel_width.or(new.pixel_width);
+                        old.pixel_height = old.pixel_height.or(new.pixel_height);
+                        old.has_gps = old.has_gps || new.has_gps;
+                        old.entries_read = old.entries_read.saturating_add(new.entries_read);
+                        meta.exif = Some(old);
+                    }
+                }
             }
             0xC0 | 0xC1 | 0xC2 if data.len() >= 6 => {
                 meta.height = u16::from_be_bytes([data[1], data[2]]) as u32;

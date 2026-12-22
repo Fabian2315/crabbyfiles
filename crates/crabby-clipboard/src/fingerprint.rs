@@ -511,7 +511,16 @@ impl DedupeIndex {
             by_address.entry(entry.address).or_default().push(position);
         }
         for positions in by_address.values() {
-            for i in 0..positions.len() {
+            // Same star-pairing guard as the LSH bands:
+            // thousands of identical entries must not
+            // propose O(k²) pairs (exact-address edges all
+            // score 1.0, so the star clusters identically).
+            let pair_range = if positions.len() > 64 {
+                1
+            } else {
+                positions.len()
+            };
+            for i in 0..pair_range {
                 for j in (i + 1)..positions.len() {
                     let pair = (
                         positions[i].min(positions[j]),

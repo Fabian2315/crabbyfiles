@@ -181,7 +181,7 @@ impl Track {
         }
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
-                if let Some(title) = info.title.filter(|t| !t.is_empty()) {
+                if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
                     self.title = cap_tag_field(&title);
                 }
             }
@@ -192,7 +192,7 @@ impl Track {
                 let set = |slot: &mut String, keys: &[&str]| {
                     for key in keys {
                         if let Some(v) = info.tag(key) {
-                            if !v.is_empty() {
+                            if !v.trim().is_empty() {
                                 *slot = cap_tag_field(v);
                                 return;
                             }
@@ -224,17 +224,17 @@ impl Track {
             None
         };
         let Some(meta) = meta else { return };
-        if let Some(v) = meta.get("Title") {
-            self.title = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Artist") {
-            self.artist = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Album") {
-            self.album = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Genre") {
-            self.genre = cap_tag_field(v);
+        // Empty/whitespace tag fields never clobber a
+        // filename value (the documented contract).
+        for (slot, key) in [
+            (&mut self.title, "Title"),
+            (&mut self.artist, "Artist"),
+            (&mut self.album, "Album"),
+            (&mut self.genre, "Genre"),
+        ] {
+            if let Some(v) = meta.get(key).filter(|v| !v.trim().is_empty()) {
+                *slot = cap_tag_field(v);
+            }
         }
         if let Some(v) = meta.get("Year") {
             self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
@@ -253,21 +253,26 @@ impl Track {
     /// defaults. Empty fields never clobber a filename value.
     pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
         let meta = &info.metadata;
-        if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
             self.title = cap_tag_field(title);
         }
+        // A blank artist falls through to album artist.
         if let Some(artist) = meta
             .artist
             .as_deref()
-            .or(meta.album_artist.as_deref())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                meta.album_artist
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+            })
         {
             self.artist = cap_tag_field(artist);
         }
-        if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
+        if let Some(album) = meta.album.as_deref().filter(|a| !a.trim().is_empty()) {
             self.album = cap_tag_field(album);
         }
-        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
+        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.trim().is_empty()) {
             self.genre = cap_tag_field(genre);
         }
         if let Some(year) = meta.year() {
@@ -311,7 +316,7 @@ const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAG_FIELD_CHARS: usize = 512;
 
 fn cap_tag_field(value: &str) -> String {
-    value.chars().take(MAX_TAG_FIELD_CHARS).collect()
+    value.trim().chars().take(MAX_TAG_FIELD_CHARS).collect()
 }
 
 /// Durations past a week from container claims are forged.
@@ -645,7 +650,11 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
 
 /// `3:07`, `1:02:03`, or `--:--` when unknown.
 pub fn format_duration(secs: Option<f64>) -> String {
-    let Some(secs) = secs.filter(|s| s.is_finite() && *s >= 0.0) else {
+    // Past the plausible cap is unknown, not a saturated
+    // u64 hour count presented as a real duration.
+    let Some(secs) =
+        secs.filter(|s| s.is_finite() && *s >= 0.0 && *s <= MAX_PLAUSIBLE_DURATION_SECS)
+    else {
         return "--:--".to_string();
     };
     let total = secs.round() as u64;
@@ -670,8 +679,11 @@ pub fn title_from_filename(path: &Path) -> (String, String, Option<u32>) {
     // Leading "NN" followed by a separator.
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() && digits.len() <= 3 {
-        let after = rest[digits.len()..].trim_start_matches([' ', '-', '.', ')']);
-        if after.len() < rest.len() && !after.is_empty() {
+        // A separator must follow the digits: "123abc" is
+        // a title, not track 123 + "abc".
+        let tail = &rest[digits.len()..];
+        let after = tail.trim_start_matches([' ', '-', '.', ')']);
+        if tail.starts_with([' ', '-', '.', ')']) && !after.is_empty() {
             track_no = digits.parse().ok();
             rest = after.to_string();
         }
@@ -766,32 +778,67 @@ pub fn flac_duration(data: &[u8]) -> Option<f64> {
     if !data.starts_with(b"fLaC") {
         return None;
     }
-    let mut pos = 4usize;
-    loop {
-        let header = *data.get(pos)?;
-        let last = header & 0x80 != 0;
-        let block_type = header & 0x7F;
-        let len = ((data.get(pos + 1).copied()? as usize) << 16)
-            | ((data.get(pos + 2).copied()? as usize) << 8)
-            | (data.get(pos + 3).copied()? as usize);
-        let body = data.get(pos + 4..pos + 4 + len)?;
-        if block_type == 0 && body.len() >= 18 {
-            let rate =
-                ((body[10] as u64) << 12) | ((body[11] as u64) << 4) | ((body[12] as u64) >> 4);
-            let total = (((body[13] & 0x0F) as u64) << 32)
-                | ((body[14] as u64) << 24)
-                | ((body[15] as u64) << 16)
-                | ((body[16] as u64) << 8)
-                | (body[17] as u64);
-            if (1_000..=768_000).contains(&rate) && total > 0 {
-                return plausible_duration(total as f64 / rate as f64);
+    // STREAMINFO is defined as the first metadata block and
+    // is exactly 34 bytes: a type-0 block later in the chain,
+    // or a truncated one, is not a streaminfo to trust.
+    let header = *data.get(4)?;
+    if header & 0x7F != 0 {
+        return None;
+    }
+    let len = ((data.get(5).copied()? as usize) << 16)
+        | ((data.get(6).copied()? as usize) << 8)
+        | (data.get(7).copied()? as usize);
+    if len != 34 {
+        return None;
+    }
+    let body = data.get(8..8 + len)?;
+    let rate = ((body[10] as u64) << 12) | ((body[11] as u64) << 4) | ((body[12] as u64) >> 4);
+    let total = (((body[13] & 0x0F) as u64) << 32)
+        | ((body[14] as u64) << 24)
+        | ((body[15] as u64) << 16)
+        | ((body[16] as u64) << 8)
+        | (body[17] as u64);
+    if (1_000..=768_000).contains(&rate) && total > 0 {
+        plausible_duration(total as f64 / rate as f64)
+    } else {
+        None
+    }
+}
+
+/// Decode an ID3 text frame body (encoding byte + text):
+/// 0 = Latin-1, 1 = UTF-16 with BOM, 2 = UTF-16BE, 3 = UTF-8.
+/// `None` for an unknown encoding or undecodable text.
+fn decode_id3_text(body: &[u8]) -> Option<String> {
+    let (encoding, bytes) = body.split_first()?;
+    match encoding {
+        0 => Some(bytes.iter().map(|b| *b as char).collect()),
+        3 => String::from_utf8(bytes.to_vec()).ok(),
+        1 | 2 => {
+            let (big_endian, bytes) = if *encoding == 1 {
+                match bytes {
+                    [0xFE, 0xFF, rest @ ..] => (true, rest),
+                    [0xFF, 0xFE, rest @ ..] => (false, rest),
+                    _ => return None,
+                }
+            } else {
+                (true, bytes)
+            };
+            if bytes.len() % 2 != 0 {
+                return None;
             }
-            return None;
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| {
+                    if big_endian {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16(&units).ok()
         }
-        pos += 4 + len;
-        if last {
-            return None;
-        }
+        _ => None,
     }
 }
 
@@ -826,16 +873,18 @@ pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
         };
         let body = data.get(pos + 10..pos + 10 + size)?;
         if id == b"TLEN" && !body.is_empty() {
-            // Encoding byte + ASCII/UTF-8 digits (TLEN is numeric).
-            let text: String = body[1..]
-                .iter()
-                .filter(|b| b.is_ascii_digit())
-                .map(|b| *b as char)
-                .collect();
-            if let Ok(ms) = text.parse::<f64>() {
-                return plausible_duration(ms / 1000.0);
+            // TLEN is a numeric string in the frame encoding.
+            // Decode that encoding and require digits only:
+            // filtering digit bytes out of junk fabricated a
+            // duration ("abc123def456" -> 123.456s, "-5000" ->
+            // 5s, "1.5" -> 15ms).
+            let text = decode_id3_text(body)?;
+            let text = text.trim().trim_end_matches('\0').trim();
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-            return None;
+            let ms: f64 = text.parse().ok()?;
+            return plausible_duration(ms / 1000.0);
         }
         pos += 10 + size;
     }
@@ -847,7 +896,7 @@ pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
 /// redundant and forgeable (byte_rate=1 claims days of
 /// audio); duration derives from rate x block_align.
 pub fn wav_duration(data: &[u8]) -> Option<f64> {
-    if data.len() < 12 || !data.starts_with(b"RIFF") {
+    if data.len() < 12 || !data.starts_with(b"RIFF") || &data[8..12] != b"WAVE" {
         return None;
     }
     let le32 = |off: usize| -> Option<u32> {
@@ -883,11 +932,28 @@ pub fn wav_duration(data: &[u8]) -> Option<f64> {
                 {
                     return None;
                 }
+                // A second, conflicting fmt is a forged file,
+                // not a duration to guess between.
+                if let Some(existing) = format {
+                    if existing != (rate, block_align) {
+                        return None;
+                    }
+                }
                 format = Some((rate, block_align));
             }
             b"data" => {
+                if let Some(existing) = data_len {
+                    if existing != size as u32 {
+                        return None;
+                    }
+                }
                 data_len = Some(size as u32);
-                break;
+                // fmt normally precedes data; once both are
+                // known there is nothing more to learn. (Data
+                // first still scans on for a later fmt.)
+                if format.is_some() {
+                    break;
+                }
             }
             _ => {}
         }
@@ -908,8 +974,43 @@ pub fn avi_duration(data: &[u8]) -> Option<f64> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"AVI " {
         return None;
     }
-    let idx = data.windows(4).position(|w| w == b"avih")?;
-    let body = data.get(idx + 8..idx + 8 + 20)?;
+    // Walk RIFF chunks to LIST/hdrl/avih: an "avih" byte
+    // pattern inside a JUNK/metadata payload is data, not the
+    // header, and must not fabricate a duration.
+    fn find_avih(data: &[u8], mut pos: usize, end: usize, depth: usize) -> Option<&[u8]> {
+        if depth > 4 {
+            return None;
+        }
+        let mut chunks = 0usize;
+        while pos + 8 <= end.min(data.len()) {
+            chunks += 1;
+            if chunks > 100_000 {
+                return None;
+            }
+            let id = &data[pos..pos + 4];
+            let size =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            let body = pos + 8;
+            let body_end = body.saturating_add(size).min(data.len());
+            if id == b"avih" && depth > 0 {
+                // Declared avih is 56 bytes; the two fields
+                // used must be present in the window.
+                if size >= 56 && body_end - body >= 20 {
+                    return data.get(body..body + 20);
+                }
+                return None;
+            }
+            if id == b"LIST" && body_end - body >= 4 && &data[body..body + 4] == b"hdrl" {
+                if let Some(found) = find_avih(data, body + 4, body_end, depth + 1) {
+                    return Some(found);
+                }
+            }
+            pos = body.saturating_add(size).saturating_add(size % 2);
+        }
+        None
+    }
+    let body = find_avih(data, 12, data.len(), 0)?;
     let le32 =
         |off: usize| u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
     let usec_per_frame = le32(0) as f64;
@@ -923,8 +1024,76 @@ pub fn avi_duration(data: &[u8]) -> Option<f64> {
 
 /// MP4/MOV: find `mvhd` inside the head window; version 0 and 1.
 pub fn mp4_duration(data: &[u8]) -> Option<f64> {
-    let idx = data.windows(4).position(|w| w == b"mvhd")?;
-    let body = data.get(idx + 4..)?;
+    // Walk top-level boxes to moov, then its children to
+    // mvhd: an "mvhd" pattern inside free/mdat payload is
+    // data, not the movie header.
+    fn box_at(data: &[u8], pos: usize, end: usize) -> Option<(&[u8], usize, usize)> {
+        // (type, body_start, body_end clamped to window)
+        let end = end.min(data.len());
+        if pos + 8 > end {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let kind = &data[pos + 4..pos + 8];
+        let (header, size) = match size32 {
+            1 => {
+                if pos + 16 > end {
+                    return None;
+                }
+                let large = u64::from_be_bytes([
+                    data[pos + 8],
+                    data[pos + 9],
+                    data[pos + 10],
+                    data[pos + 11],
+                    data[pos + 12],
+                    data[pos + 13],
+                    data[pos + 14],
+                    data[pos + 15],
+                ]);
+                (16usize, usize::try_from(large).ok()?)
+            }
+            0 => (8usize, end - pos),
+            n => (8usize, n as usize),
+        };
+        if size < header {
+            return None;
+        }
+        let body_end = pos.saturating_add(size).min(end);
+        Some((kind, pos + header, body_end))
+    }
+    let mut pos = 0usize;
+    let mut moov = None;
+    for _ in 0..100_000 {
+        let Some((kind, body, body_end)) = box_at(data, pos, data.len()) else {
+            break;
+        };
+        if kind == b"moov" {
+            moov = Some((body, body_end));
+            break;
+        }
+        if body_end <= pos {
+            break;
+        }
+        pos = body_end;
+        // A box claiming past the window ends the walk: the
+        // next box header is not in the head.
+        if pos >= data.len() {
+            break;
+        }
+    }
+    let (mut pos, moov_end) = moov?;
+    let body = loop {
+        let (kind, body, body_end) = box_at(data, pos, moov_end)?;
+        if kind == b"mvhd" {
+            // Declared size must cover the fields read; the
+            // window may cut the box after them.
+            break data.get(body..body_end)?;
+        }
+        if body_end <= pos {
+            return None;
+        }
+        pos = body_end;
+    };
     let version = *body.first()?;
     let be32 = |off: usize| -> Option<u32> {
         let b = body.get(off..off + 4)?;
@@ -937,10 +1106,10 @@ pub fn mp4_duration(data: &[u8]) -> Option<f64> {
         ]))
     };
     // body: version/flags(4), then created/modified, timescale, duration.
-    let (timescale, duration) = if version == 1 {
-        (be32(4 + 16)? as u64, be64(4 + 20)?)
-    } else {
-        (be32(4 + 8)? as u64, be32(4 + 12)? as u64)
+    let (timescale, duration) = match version {
+        1 => (be32(4 + 16)? as u64, be64(4 + 20)?),
+        0 => (be32(4 + 8)? as u64, be32(4 + 12)? as u64),
+        _ => return None,
     };
     if timescale == 0 || duration == 0 {
         return None;
@@ -1156,8 +1325,11 @@ mod tests {
         wav.extend_from_slice(&(1764000u32).to_le_bytes());
         assert_eq!(wav_duration(&wav), Some(10.0));
 
-        // MP4 mvhd v0: timescale 600, duration 72000 -> 120s.
-        let mut mp4 = vec![0u8; 8];
+        // MP4 moov>mvhd v0: timescale 600, duration 72000 -> 120s.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&36u32.to_be_bytes()); // moov size
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&28u32.to_be_bytes()); // mvhd size
         mp4.extend_from_slice(b"mvhd");
         mp4.extend_from_slice(&[0, 0, 0, 0]); // version/flags
         mp4.extend_from_slice(&0u32.to_be_bytes()); // created
@@ -1274,5 +1446,150 @@ mod tests {
         let mut track = Track::from_path(1, path, data.len() as u64).expect("video");
         track.apply_tags(&data);
         assert_eq!(track.title, "The Quiet Harbor");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn id3_tlen(body: &[u8]) -> Vec<u8> {
+        let mut frame = b"TLEN".to_vec();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(body);
+        let mut data = b"ID3".to_vec();
+        data.extend_from_slice(&[3, 0, 0]);
+        let size = frame.len();
+        data.extend_from_slice(&[
+            ((size >> 21) & 0x7F) as u8,
+            ((size >> 14) & 0x7F) as u8,
+            ((size >> 7) & 0x7F) as u8,
+            (size & 0x7F) as u8,
+        ]);
+        data.extend_from_slice(&frame);
+        data
+    }
+    #[test]
+    fn proof15_tlen_digits_are_not_fabricated() {
+        // Digits embedded in junk are not a duration.
+        for body in [
+            &b"\x03abc123def456"[..],
+            b"\x03-5000",
+            b"\x031.5",
+            b"\x0312x",
+            b"\x09",
+        ] {
+            assert_eq!(id3_tlen_duration(&id3_tlen(body)), None, "{body:?}");
+        }
+        assert_eq!(id3_tlen_duration(&id3_tlen(b"\x03187000")), Some(187.0));
+        assert_eq!(id3_tlen_duration(&id3_tlen(b"\x03 187000 ")), Some(187.0));
+        // UTF-16BE with BOM (encoding 1) still decodes.
+        let mut body = vec![1u8, 0xFE, 0xFF];
+        for c in "5000".chars() {
+            body.extend_from_slice(&(c as u16).to_be_bytes());
+        }
+        assert_eq!(id3_tlen_duration(&id3_tlen(&body)), Some(5.0));
+    }
+    #[test]
+    fn proof15_flac_streaminfo_must_be_first_and_full() {
+        // A later type-0 block after padding is not STREAMINFO.
+        let mut data = b"fLaC".to_vec();
+        data.push(0x01); // padding, not last
+        data.extend_from_slice(&[0, 0, 4]);
+        data.extend_from_slice(&[0; 4]);
+        data.push(0x80);
+        data.extend_from_slice(&[0, 0, 34]);
+        let mut body = vec![0u8; 34];
+        body[10] = (44100u32 >> 12) as u8;
+        body[11] = (44100u32 >> 4) as u8;
+        body[12] = ((44100u32 & 0xF) << 4) as u8;
+        body[17] = 1;
+        data.extend_from_slice(&body);
+        assert_eq!(flac_duration(&data), None);
+        // Truncated STREAMINFO (18 of 34 bytes) is refused.
+        let mut data = b"fLaC".to_vec();
+        data.push(0x80);
+        data.extend_from_slice(&[0, 0, 18]);
+        data.extend_from_slice(&body[..18]);
+        assert_eq!(flac_duration(&data), None);
+    }
+    #[test]
+    fn proof15_avi_mp4_magic_inside_payload_is_not_a_header() {
+        // "avih" inside a JUNK chunk must not be read as the
+        // AVI header; the real avih in hdrl wins.
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&0u32.to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(b"JUNK");
+        avi.extend_from_slice(&24u32.to_le_bytes());
+        avi.extend_from_slice(b"avih");
+        avi.extend_from_slice(&[0; 20]); // fake: usec=0 would fail; make it plausible
+        let fake_at = avi.len() - 20;
+        avi[fake_at..fake_at + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
+        avi[fake_at + 16..fake_at + 20].copy_from_slice(&999u32.to_le_bytes());
+        avi.extend_from_slice(b"LIST");
+        avi.extend_from_slice(&64u32.to_le_bytes());
+        avi.extend_from_slice(b"hdrl");
+        avi.extend_from_slice(b"avih");
+        avi.extend_from_slice(&56u32.to_le_bytes());
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes()); // 25fps
+        avih[16..20].copy_from_slice(&250u32.to_le_bytes()); // 10s
+        avi.extend_from_slice(&avih);
+        assert_eq!(avi_duration(&avi), Some(10.0));
+        // "mvhd" inside a free box is payload, not the header.
+        let mut mp4 = Vec::new();
+        let mut free = b"free".to_vec();
+        free.extend_from_slice(b"mvhd");
+        free.extend_from_slice(&[0; 4]);
+        free.extend_from_slice(&0u32.to_be_bytes());
+        free.extend_from_slice(&0u32.to_be_bytes());
+        free.extend_from_slice(&600u32.to_be_bytes());
+        free.extend_from_slice(&72000u32.to_be_bytes());
+        mp4.extend_from_slice(&((free.len() + 4) as u32).to_be_bytes());
+        mp4.extend_from_slice(&free);
+        // Real moov>mvhd: timescale 1000, duration 5000 -> 5s.
+        let mut mvhd = b"mvhd".to_vec();
+        mvhd.extend_from_slice(&[0; 4]);
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd.extend_from_slice(&5000u32.to_be_bytes());
+        let mut moov = b"moov".to_vec();
+        moov.extend_from_slice(&((mvhd.len() + 4) as u32).to_be_bytes());
+        moov.extend_from_slice(&mvhd);
+        mp4.extend_from_slice(&((moov.len() + 4) as u32).to_be_bytes());
+        mp4.extend_from_slice(&moov);
+        assert_eq!(mp4_duration(&mp4), Some(5.0));
+        // Bare mvhd with no box structure is not a header.
+        assert_eq!(mp4_duration(&mvhd), None);
+        assert_eq!(format_duration(Some(1.0e30)), "--:--");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_filename_digits_need_a_separator() {
+        // "123abc" is a title, not track 123 + "abc".
+        let (title, _, no) = title_from_filename(Path::new("/m/123abc.mp3"));
+        assert_eq!((title.as_str(), no), ("123abc", None));
+        let (title, _, no) = title_from_filename(Path::new("/m/03 - Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+        let (title, _, no) = title_from_filename(Path::new("/m/03.Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+    }
+    #[test]
+    fn proof24_whitespace_tags_do_not_clobber_filename() {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Real Title.m4a"), 1).unwrap();
+        track.artist = "Real Artist".into();
+        let mut info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        info.metadata.title = Some("   ".into());
+        info.metadata.artist = Some("  ".into());
+        info.metadata.album_artist = Some("Album Artist".into());
+        track.apply_mp4_info(&info);
+        assert_eq!(track.title, "Real Title");
+        assert_eq!(track.artist, "Album Artist", "blank artist falls through");
     }
 }

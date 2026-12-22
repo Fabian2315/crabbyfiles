@@ -102,3 +102,15 @@ declared when advertised) by existing design; charsets beyond
 the listed set still fall back to lossy UTF-8; agent `health`
 is a library facade verb, bus wiring/catalog counts are owned
 outside this crate and unchanged by Leap-2.
+
+MIME corpus notes (2026-12-21): `tests/mime_hostile_corpus.rs`
+pins RFC 5322/2045-2049 parse+generate round trips (groups,
+comments, CFWS, digest defaults, transport padding, QP
+generation, injection refusal). Still owed/honest: real-server
+IMAP/SMTP interop and other clients importing our .eml/mbox;
+multi-byte charset tables (Shift_JIS/GB18030/EUC-JP) fall back
+to lossy UTF-8; quoted-string local parts (`"a b"@x`) and
+domain literals (`a@[127.0.0.1]`) are refused as invalid;
+duplicate singleton headers read first-wins rather than being
+rejected; a multipart with no/invalid boundary is preserved as
+raw body text, not reconstructed.

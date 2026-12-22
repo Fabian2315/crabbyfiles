@@ -359,11 +359,18 @@ pub fn split_sentences(text: &str) -> Vec<(usize, String)> {
             if c == '.' && !is_ellipsis {
                 // Abbreviation / initial check on the word
                 // before the stop.
+                // Bounded scan: abbreviations are at most
+                // 6 chars and initials 1, so a longer word
+                // can be neither. Taking the whole prefix
+                // here made "a.a.a..." quadratic (the word
+                // scan includes '.'), with an allocation
+                // per dot.
                 let before = &text[start..offset];
                 let word: String = before
                     .chars()
                     .rev()
                     .take_while(|ch| ch.is_alphabetic() || *ch == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -991,5 +998,12 @@ mod tests {
         }
         let big = "word ".repeat(300_000);
         assert!(lint_style(&big, &StyleOptions::default()).truncated);
+    }
+
+    #[test]
+    fn proof5_split_sentences_dot_flood_is_linear() {
+        let text = "a.".repeat(100_000);
+        let out = split_sentences(&text);
+        assert_eq!(out.len(), 1);
     }
 }

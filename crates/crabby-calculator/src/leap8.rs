@@ -148,14 +148,25 @@ pub fn black_scholes(
         } else {
             0.0
         };
-        return Some(OptionQuote {
+        // Same finite invariant as the vol > 0 branch:
+        // strike * disc can overflow (put price = inf,
+        // rho = -inf) although every input is finite.
+        let quote = OptionQuote {
             price: forward_intrinsic,
             delta,
             gamma: 0.0,
             vega: 0.0,
             theta: 0.0,
             rho,
-        });
+        };
+        if [quote.price, quote.delta, quote.rho]
+            .iter()
+            .all(|v| fin(*v))
+            && quote.price >= 0.0
+        {
+            return Some(quote);
+        }
+        return None;
     }
     let sqrt_t = years.sqrt();
     let d1 = ((spot / strike).ln() + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t);
@@ -755,7 +766,9 @@ impl Point {
         self.x * o.x + self.y * o.y
     }
     pub fn distance(self, o: Self) -> f64 {
-        self.sub(o).dot(self.sub(o)).sqrt()
+        // hypot: sqrt(dx*dx + dy*dy) overflowed for
+        // dx = dy = 1e308 although the distance is finite.
+        (self.x - o.x).hypot(self.y - o.y)
     }
 }
 
@@ -823,10 +836,14 @@ pub fn polygon_area_abs(polygon: &[Point]) -> Option<f64> {
     if !points_ok(polygon) || polygon.len() < 3 {
         return None;
     }
+    // Translate to the first vertex first: shoelace terms
+    // cancel catastrophically for a small polygon far from
+    // the origin (a 2x2 square at 1e16 reported area 0).
+    let origin = polygon[0];
     let mut sum = 0.0;
     for i in 0..polygon.len() {
-        let a = polygon[i];
-        let b = polygon[(i + 1) % polygon.len()];
+        let a = polygon[i].sub(origin);
+        let b = polygon[(i + 1) % polygon.len()].sub(origin);
         sum += a.x * b.y - b.x * a.y;
         if !fin(sum) {
             return None;
@@ -905,6 +922,20 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     if ![a, b, c, d].iter().all(|p| fin(p.x) && fin(p.y)) {
         return None;
     }
+    // Scale coordinates first: cross products overflowed at
+    // 1e200 scale although the crossing is the origin. t/u
+    // are scale-invariant; the point rescales at the end.
+    let scale = [a, b, c, d]
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled = |p: Point| Point {
+        x: p.x / scale,
+        y: p.y / scale,
+    };
+    let (a, b, c, d) = (scaled(a), scaled(b), scaled(c), scaled(d));
     let r = b.sub(a);
     let s = d.sub(c);
     let denom = r.cross(s);
@@ -915,7 +946,7 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     let t = qp.cross(s) / denom;
     let u = qp.cross(r) / denom;
     if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-        Point::new(a.x + t * r.x, a.y + t * r.y)
+        Point::new((a.x + t * r.x) * scale, (a.y + t * r.y) * scale)
     } else {
         None
     }
@@ -947,8 +978,11 @@ pub fn closest_pair(points: &[Point]) -> Option<(f64, usize, usize)> {
     for i in 0..points.len() {
         for j in (i + 1)..points.len() {
             let d = points[i].distance(points[j]);
+            // A pair farther apart than f64 range is simply
+            // not the closest pair; it must not refuse the
+            // whole query when a finite pair exists.
             if !fin(d) {
-                return None;
+                continue;
             }
             if best.map_or(true, |(bd, _, _)| d < bd) {
                 best = Some((d, i, j));
@@ -1189,18 +1223,21 @@ pub fn huffman_encode(data: &[u8]) -> Option<HuffmanEncoded> {
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut bit_len = 0usize;
-    let mut cur: u32 = 0;
+    // u64 accumulator: cur_bits reaches 7 + 32 (deepest code)
+    // before draining, which truncated a u32 accumulator and
+    // silently corrupted the bitstream for deep codes.
+    let mut cur: u64 = 0;
     let mut cur_bits = 0u32;
     for &b in data {
         let (c, len) = lookup[b as usize]?;
-        cur = (cur << len) | c;
+        cur = (cur << len) | u64::from(c);
         cur_bits += u32::from(len);
         bit_len += usize::from(len);
         while cur_bits >= 8 {
             cur_bits -= 8;
             bytes.push((cur >> cur_bits) as u8);
         }
-        cur &= (1u32 << cur_bits) - 1;
+        cur &= (1u64 << cur_bits) - 1;
     }
     if cur_bits > 0 {
         bytes.push((cur << (8 - cur_bits)) as u8);
@@ -1385,7 +1422,9 @@ pub fn leb128_decode_u64(bytes: &[u8]) -> Option<(u64, usize)> {
 /// Zigzag map signed -> unsigned (small magnitudes stay
 /// small), the usual LEB128 companion.
 pub fn zigzag_encode(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
+    // Shift in u64: value << 1 overflowed i64 at both
+    // extremes (panic in debug).
+    ((value as u64) << 1) ^ ((value >> 63) as u64)
 }
 
 pub fn zigzag_decode(value: u64) -> i64 {

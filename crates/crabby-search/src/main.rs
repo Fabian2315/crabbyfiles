@@ -114,8 +114,15 @@ impl App {
         if demo {
             engine.history = demo_history(now);
         } else if let Some(path) = &store_path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                engine.history = History::deserialize(&text);
+            // Bounded lossy read: a hostile/runaway store file
+            // must not be slurped whole at startup.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::fs::File::open(path)
+                .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
+                .is_ok()
+            {
+                engine.history = History::deserialize(&String::from_utf8_lossy(&bytes));
             }
         }
         let perms = AgentPermissions {
@@ -233,7 +240,8 @@ impl App {
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.selected = (self.selected.min(len - 1) as i64 + i64::from(delta))
+            .clamp(0, len as i64 - 1) as usize;
         self.pending_confirm = None;
     }
 
@@ -1189,13 +1197,19 @@ fn default_index_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
         return PathBuf::from(dir);
     }
+    // Relative env dirs are invalid (XDG spec): never anchor
+    // state under a cwd-planted relative path.
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("crabby-search");
+        let p = PathBuf::from(&xdg);
+        if p.is_absolute() {
+            return p.join("crabby-search");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby-search")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if home.is_absolute() {
+        return home.join(".local/share/crabby-search");
+    }
+    std::env::temp_dir().join("crabby-search-state")
 }
 
 /// Battery discharging, from /sys where present. Unknown

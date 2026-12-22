@@ -44,10 +44,10 @@
 //! that. Rotation deliberately discards old entries, so this
 //! is a recent-decisions trace, not a permanent record.
 //! Read-modify-write takes no lock, so concurrent recorders
-//! can lose an entry. Nothing calls this yet: wiring the
-//! agent facade (and other `policy_gate` consumers) to record
-//! through [`agent_access_audited`] / [`record_decision`] is
-//! still owed.
+//! can lose an entry. The session-services loop records
+//! through [`record_decision`]; shell-next15 wired the read
+//! side (Settings audit card, CLI, sensitive agent verb) and
+//! confirmed pruning through `shell_surfaces`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -89,7 +89,7 @@ pub enum AuditVerdict {
 }
 
 impl AuditVerdict {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             AuditVerdict::Allowed => "allowed",
             AuditVerdict::Denied => "denied",
@@ -104,6 +104,10 @@ impl AuditVerdict {
             "unconfigured" => Some(AuditVerdict::Unconfigured),
             _ => None,
         }
+    }
+
+    pub fn from_id(text: &str) -> Option<Self> {
+        Self::parse(text)
     }
 }
 
@@ -330,6 +334,27 @@ pub fn record_decision(
 /// guessed history.
 pub fn read_decisions(roots: &BackendRoots) -> io::Result<Vec<AuditEntry>> {
     load_entries(roots)
+}
+
+/// Keep only the newest `keep` decisions, returning how many
+/// were removed. A corrupt/hostile log refuses and is left
+/// untouched (evidence is never pruned away by guessing);
+/// `keep` past the line cap refuses instead of silently
+/// meaning "keep everything".
+pub fn prune_decisions(roots: &BackendRoots, keep: usize) -> io::Result<usize> {
+    if keep > MAX_LINES {
+        return Err(invalid_input(format!(
+            "invalid prune keep: {keep} (at most {MAX_LINES})"
+        )));
+    }
+    let mut entries = load_entries(roots)?;
+    if entries.len() <= keep {
+        return Ok(0);
+    }
+    let removed = entries.len() - keep;
+    entries.drain(..removed);
+    write_atomic_0600(&audit_file(roots), &serialize(&entries)).map_err(io::Error::other)?;
+    Ok(removed)
 }
 
 /// Decision counts split by verdict.

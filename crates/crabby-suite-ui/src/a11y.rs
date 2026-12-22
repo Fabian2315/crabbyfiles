@@ -104,8 +104,7 @@ impl SuiteA11y {
     /// overrides: `CRABBY_HIGH_CONTRAST=night-sky|aquatic|desert|
     /// dusk|off`, `CRABBY_REDUCE_MOTION=1|0`.
     pub fn load() -> Self {
-        let text =
-            std::fs::read_to_string(crate::density::shared_settings_path()).unwrap_or_default();
+        let text = crate::density::read_shared_settings_text();
         let mut settings = settings_from_shared_config(&text);
         if let Ok(v) = std::env::var("CRABBY_HIGH_CONTRAST") {
             if let Some(mode) = ContrastMode::from_id(&v) {
@@ -113,11 +112,9 @@ impl SuiteA11y {
             }
         }
         if let Ok(v) = std::env::var("CRABBY_REDUCE_MOTION") {
-            settings.reduced_motion = match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Preference::On,
-                "0" | "false" | "no" | "off" => Preference::Off,
-                _ => settings.reduced_motion,
-            };
+            if let Some(p) = parse_reduce_motion_env(&v) {
+                settings.reduced_motion = p;
+            }
         }
         // Text scale follows the shared density settings (the
         // slider the user actually moved), not a second copy.
@@ -236,11 +233,7 @@ impl SuiteA11y {
     /// preference honoured) in the palette's focus colour.
     pub fn draw_focus_ring(&self, p: &mut Painter, pal: &Pal) {
         if let Some(ring) = self.surface.focus_ring(crate::density::metrics().radius_md) {
-            let color = if self.surface.high_contrast().is_some() {
-                pal.accent
-            } else {
-                crate::chrome::CRAB
-            };
+            let color = pal.focus;
             p.border(ring.rect, ring.radius, ring.thickness, color);
         }
     }
@@ -288,9 +281,14 @@ impl SuiteA11y {
             hover: theme.control_hover,
             pressed: theme.surface_selected,
             accent: theme.accent,
-            accent_top: theme.accent,
+            accent_top: theme.accent_pressed,
             accent_soft: theme.surface_selected,
             on_accent: theme.accent_text,
+            accent_ink: theme.accent,
+            focus: theme.focus_ring,
+            divider: theme.divider,
+            disabled_ink: theme.text_disabled,
+            shadow: theme.shadow,
             info: theme.accent,
             on_chrome: theme.text,
             on_chrome_muted: theme.text_muted,
@@ -354,6 +352,9 @@ impl SuiteA11y {
             match &meta.group {
                 Some(group) => {
                     if let Some((_, g)) = group_nodes.iter_mut().find(|(name, _)| name == group) {
+                        // Group bounds cover every member, not
+                        // just the first one's rect.
+                        g.bounds = g.bounds.union(*rect);
                         g.children.push(node);
                     } else {
                         let role = match meta.role {
@@ -377,7 +378,7 @@ impl SuiteA11y {
         // order for Tab comes from the focus registry, which is
         // exact. AT browse order grouping is the better trade.
         children.extend(group_nodes.into_iter().map(|(_, g)| g));
-        SemanticNode::new(Role::Window, title, bounds)
+        SemanticNode::new(Role::Window, crate::chrome::sanitize_at_text(title), bounds)
             .state(A11yState {
                 focused: true,
                 ..Default::default()
@@ -392,6 +393,10 @@ impl SuiteA11y {
 }
 
 fn opaque_palette(mut pal: Pal) -> Pal {
+    // Every token, not just chrome surfaces: selected rows,
+    // borders, pressed fills and accent-soft left translucent
+    // still let content bleed through under reduced
+    // transparency.
     let bg = pal.bg_bottom.with_alpha(255);
     let solid = |c: Color| c.blend_over(bg).with_alpha(255);
     pal.chrome = solid(pal.chrome);
@@ -401,17 +406,43 @@ fn opaque_palette(mut pal: Pal) -> Pal {
     pal.sidebar_top = solid(pal.sidebar_top);
     pal.sidebar_bottom = solid(pal.sidebar_bottom);
     pal.bg = solid(pal.bg);
+    pal.bg_top = solid(pal.bg_top);
+    pal.bg_bottom = solid(pal.bg_bottom);
     pal.card = solid(pal.card);
     pal.card_top = solid(pal.card_top);
+    pal.card_sel = solid(pal.card_sel);
+    pal.paper = solid(pal.paper);
+    pal.ink = solid(pal.ink);
+    pal.muted = solid(pal.muted);
+    pal.faint = solid(pal.faint);
+    pal.border = solid(pal.border);
+    pal.border_strong = solid(pal.border_strong);
     pal.chip = solid(pal.chip);
     pal.field = solid(pal.field);
     pal.key = solid(pal.key);
     pal.key_op = solid(pal.key_op);
     pal.hover = solid(pal.hover);
+    pal.pressed = solid(pal.pressed);
+    pal.accent = solid(pal.accent);
+    pal.accent_top = solid(pal.accent_top);
+    pal.accent_soft = solid(pal.accent_soft);
+    pal.on_accent = solid(pal.on_accent);
+    pal.accent_ink = solid(pal.accent_ink);
+    pal.focus = solid(pal.focus);
+    pal.divider = solid(pal.divider);
+    pal.disabled_ink = solid(pal.disabled_ink);
+    pal.info = solid(pal.info);
+    pal.on_chrome = solid(pal.on_chrome);
+    pal.on_chrome_muted = solid(pal.on_chrome_muted);
+    pal.good = solid(pal.good);
+    pal.warn = solid(pal.warn);
+    pal.danger = solid(pal.danger);
     pal.surface0 = solid(pal.surface0);
     pal.surface1 = solid(pal.surface1);
     pal.surface2 = solid(pal.surface2);
     pal.surface3 = solid(pal.surface3);
+    pal.selected = solid(pal.selected);
+    pal.stroke_strong = solid(pal.stroke_strong);
     pal.acrylic = solid(pal.acrylic);
     pal
 }
@@ -419,29 +450,54 @@ fn opaque_palette(mut pal: Pal) -> Pal {
 /// Parse accessibility preferences from the shared Crabby
 /// settings file text (Explorer/Shell keys). Unknown/missing
 /// keys keep defaults; the file is forgiving by design.
+/// Canonical QA override only (`CRABBY_REDUCE_MOTION=1|0`, as
+/// documented): trim/case/alias leniency accepted values no
+/// writer emits, unlike the density env parsers.
+fn parse_reduce_motion_env(v: &str) -> Option<Preference> {
+    match v {
+        "1" => Some(Preference::On),
+        "0" => Some(Preference::Off),
+        _ => None,
+    }
+}
+
 pub fn settings_from_shared_config(text: &str) -> AccessibilitySettings {
     let mut s = AccessibilitySettings::default();
     let Ok(cfg) = foundation::Config::parse(text) else {
         return s;
     };
-    // Explorer's existing boolean toggle.
-    if let Some(hc) = cfg.get_bool("accessibility.high_contrast") {
+    // Explorer's existing boolean toggle. An explicit toggle
+    // wins over a stale contrast_theme: the theme only refines
+    // the palette of an explicit on, or decides when the
+    // toggle is absent. It must not re-enable high contrast
+    // the user turned off, nor disable one they turned on.
+    let toggle = cfg.get_bool("accessibility.high_contrast");
+    if let Some(hc) = toggle {
         s.contrast = if hc {
-            // Palette choice may refine this below.
             ContrastMode::Theme(ui::HighContrastTheme::NightSky)
         } else {
             ContrastMode::Off
         };
     }
     if let Some(id) = cfg.get_string("accessibility.contrast_theme") {
-        if let Some(mode) = ContrastMode::from_id(&id) {
-            s.contrast = mode;
+        if let Some(mode @ ContrastMode::Theme(_)) = ContrastMode::from_id(&id) {
+            if toggle != Some(false) {
+                s.contrast = mode;
+            }
+        } else if toggle.is_none() {
+            if let Some(mode) = ContrastMode::from_id(&id) {
+                s.contrast = mode;
+            }
         }
     }
-    if let Some(reduce) = cfg
-        .get_bool("behavior.reduce_motion")
-        .or_else(|| cfg.get_bool("accessibility.reduce_motion"))
-    {
+    // Present-but-malformed primary blocks legacy (proof156,
+    // density parity).
+    let reduce = if cfg.contains("behavior.reduce_motion") {
+        cfg.get_bool("behavior.reduce_motion")
+    } else {
+        cfg.get_bool("accessibility.reduce_motion")
+    };
+    if let Some(reduce) = reduce {
         s.reduced_motion = if reduce {
             Preference::On
         } else {
@@ -674,5 +730,167 @@ mod tests {
         // Garbage keeps defaults, never panics.
         let s3 = settings_from_shared_config("not toml {{{");
         assert_eq!(s3.contrast, ContrastMode::System);
+    }
+
+    #[test]
+    fn proof61_reduced_transparency_opaque_every_token() {
+        // Reduced transparency must opaque-ify the whole Glass
+        // token set, not just chrome surfaces: selected rows,
+        // borders, pressed fills and accent-soft were left
+        // translucent, so content still bled through them.
+        let settings = AccessibilitySettings {
+            reduced_transparency: Preference::On,
+            ..Default::default()
+        };
+        let a = SuiteA11y::new(settings, SystemPreferences::default());
+        let pal = a.palette(ThemeKind::Glass);
+        for c in [
+            pal.chrome,
+            pal.chrome_top,
+            pal.chrome_bottom,
+            pal.sidebar,
+            pal.sidebar_top,
+            pal.sidebar_bottom,
+            pal.bg,
+            pal.bg_top,
+            pal.bg_bottom,
+            pal.card,
+            pal.card_top,
+            pal.card_sel,
+            pal.paper,
+            pal.ink,
+            pal.muted,
+            pal.faint,
+            pal.border,
+            pal.border_strong,
+            pal.chip,
+            pal.field,
+            pal.key,
+            pal.key_op,
+            pal.hover,
+            pal.pressed,
+            pal.accent,
+            pal.accent_top,
+            pal.accent_soft,
+            pal.on_accent,
+            pal.info,
+            pal.on_chrome,
+            pal.on_chrome_muted,
+            pal.good,
+            pal.warn,
+            pal.danger,
+            pal.surface0,
+            pal.surface1,
+            pal.surface2,
+            pal.surface3,
+            pal.selected,
+            pal.stroke_strong,
+            pal.acrylic,
+        ] {
+            assert_eq!(c.a, 255, "reduced-transparency token translucent: {c:?}");
+        }
+    }
+
+    #[test]
+    fn proof61_semantic_group_bounds_cover_all_members() {
+        // The group node carried only the first member's rect,
+        // so AT highlight/bounds for the group missed every
+        // later member.
+        let mut h = Hits::default();
+        h.push_semantic(
+            Rect::new(16.0, 130.0, 180.0, 36.0),
+            "place:Home",
+            HitMeta::button("Home").role(Role::ListItem).group("Places"),
+        );
+        h.push_semantic(
+            Rect::new(16.0, 300.0, 220.0, 40.0),
+            "place:Documents",
+            HitMeta::button("Documents")
+                .role(Role::ListItem)
+                .group("Places"),
+        );
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&h);
+        let tree = a.semantic_tree("Files", Rect::new(0.0, 0.0, 800.0, 600.0));
+        let group = tree
+            .children
+            .iter()
+            .find(|n| n.action_id.as_deref() == Some("group:Places"))
+            .expect("places group");
+        assert_eq!(
+            (
+                group.bounds.x(),
+                group.bounds.y(),
+                group.bounds.width(),
+                group.bounds.height()
+            ),
+            (16.0, 130.0, 220.0, 210.0)
+        );
+    }
+
+    #[test]
+    fn proof74_contrast_theme_cannot_override_explicit_toggle() {
+        // A stale contrast_theme re-enabled high contrast after
+        // the user explicitly turned it off (and "off" as a
+        // theme silently defeated an explicit on).
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = false\ncontrast_theme = \"desert\"\n",
+        );
+        assert_eq!(s.contrast, ContrastMode::Off);
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = true\ncontrast_theme = \"off\"\n",
+        );
+        assert_eq!(
+            s.contrast,
+            ContrastMode::Theme(ui::HighContrastTheme::NightSky)
+        );
+        // Theme still refines an explicit on, and decides alone.
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = true\ncontrast_theme = \"desert\"\n",
+        );
+        assert_eq!(
+            s.contrast,
+            ContrastMode::Theme(ui::HighContrastTheme::Desert)
+        );
+    }
+
+    #[test]
+    fn proof74_reduce_motion_env_is_canonical() {
+        // Documented as 1|0; trim/case/alias leniency accepted
+        // values no writer emits, unlike the density env parsers.
+        assert_eq!(parse_reduce_motion_env("1"), Some(Preference::On));
+        assert_eq!(parse_reduce_motion_env("0"), Some(Preference::Off));
+        for v in [" true ", "TRUE", "yes", "on", "01", "+1", "1\n"] {
+            assert_eq!(parse_reduce_motion_env(v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn proof74_semantic_title_is_sanitized() {
+        let a = SuiteA11y::default();
+        let tree = a.semantic_tree(
+            "Bank\u{2066}login\u{2028}now",
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+        );
+        assert!(
+            !tree.name.contains('\u{2066}') && !tree.name.contains('\u{2028}'),
+            "{:?}",
+            tree.name
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_primary_reduce_motion_blocks_legacy_fallback() {
+        let s = settings_from_shared_config(
+            "[behavior]\nreduce_motion = \"yes\"\n[accessibility]\nreduce_motion = true\n",
+        );
+        assert_eq!(s.reduced_motion, Preference::System);
+        let s = settings_from_shared_config("[accessibility]\nreduce_motion = true\n");
+        assert_eq!(s.reduced_motion, Preference::On);
     }
 }

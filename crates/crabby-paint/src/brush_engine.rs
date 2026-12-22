@@ -91,9 +91,12 @@ impl TextureKind {
         match self {
             TextureKind::None => 1.0,
             TextureKind::Checker => {
-                let cx = (x / s).floor() as i64;
-                let cy = (y / s).floor() as i64;
-                if (cx + cy).rem_euclid(2) == 0 {
+                // Reduce mod 2 before adding: extreme
+                // finite coordinates saturate both casts to
+                // i64::MAX and cx + cy overflowed.
+                let cx = ((x / s).floor() as i64).rem_euclid(2);
+                let cy = ((y / s).floor() as i64).rem_euclid(2);
+                if (cx + cy) % 2 == 0 {
                     1.0
                 } else {
                     0.0
@@ -332,8 +335,16 @@ impl BrushPreset {
                 .ok_or_else(|| format!("line {}: expected key=value", i + 1))?;
             let (key, value) = (key.trim(), value.trim());
             let num = |v: &str| -> Result<f32, String> {
-                v.parse::<f32>()
-                    .map_err(|_| format!("line {}: bad number {v:?}", i + 1))
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("line {}: bad number {v:?}", i + 1))?;
+                if parsed.is_finite() {
+                    Ok(parsed)
+                } else {
+                    // NaN/inf parse as floats in Rust; refuse
+                    // instead of silently substituting defaults.
+                    Err(format!("line {}: non-finite number {v:?}", i + 1))
+                }
             };
             match key {
                 "name" => p.name = value.to_string(),
@@ -369,7 +380,10 @@ impl BrushPreset {
 pub fn sanitize_preset_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|c| !c.is_control())
+        // '#' starts a comment in the preset text format, so
+        // it cannot survive a round-trip; drop it here rather
+        // than truncating the name at parse time.
+        .filter(|c| !c.is_control() && *c != '#')
         .take(MAX_PRESET_NAME_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -487,6 +501,14 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
             Some((px, py)) => {
                 let (dx, dy) = (x - px, y - py);
                 let seg = (dx * dx + dy * dy).sqrt();
+                if !seg.is_finite() {
+                    // Extreme finite endpoints overflowed the
+                    // segment length; break the polyline here
+                    // instead of flooding stamps at t=0.
+                    prev = Some((x, y));
+                    carry = 0.0;
+                    continue;
+                }
                 if seg > 0.0 {
                     let mut travelled = spacing - carry;
                     while travelled <= seg {

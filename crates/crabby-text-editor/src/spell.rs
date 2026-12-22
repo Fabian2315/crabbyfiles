@@ -269,6 +269,12 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
     } else {
         text
     };
+    // Suggestion cache by token: suggest() scans the whole
+    // dictionary, and repeated identical misspellings (up
+    // to MAX_MISSPELLINGS) repeated that scan per occurrence
+    // — dictionary cap x misspelling cap work.
+    let mut suggestion_cache: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     // Walk whitespace-delimited chunks so URL/email chunks
     // can be skipped as a unit; track line/col as we go.
     let mut line = 0usize;
@@ -341,12 +347,16 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
                 }
                 let offset = chunk_start + start;
                 let col = scan[line_start..offset].chars().count();
+                let suggestions = suggestion_cache
+                    .entry(token.to_string())
+                    .or_insert_with(|| dict.suggest(token))
+                    .clone();
                 report.misspellings.push(Misspelling {
                     word: token.to_string(),
                     offset,
                     line,
                     col,
-                    suggestions: dict.suggest(token),
+                    suggestions,
                 });
             }
         }
@@ -859,5 +869,28 @@ mod user_dictionary_tests {
         let (user, report) = UserDictionary::from_wordlist("!\n#\n😀\n");
         assert_eq!(user.personal_len(), 0);
         assert!(report.skipped >= 1);
+    }
+
+    #[test]
+    fn proof6_check_text_repeated_misspelling_cached() {
+        // 500 repeats of one misspelling against a large
+        // same-length dictionary repeated the full
+        // suggestion scan per occurrence.
+        let words: Vec<String> = (0..20_000)
+            .map(|i| {
+                let mut w = String::from("aaaa");
+                w.push((b'a' + (i % 26) as u8) as char);
+                w.push((b'a' + ((i / 26) % 26) as u8) as char);
+                w.push((b'a' + ((i / 676) % 26) as u8) as char);
+                w
+            })
+            .collect();
+        let dict = Dictionary::from_words(words.iter().map(|w| w.as_str()));
+        let report = check_text(&"zzzzz ".repeat(500), &dict);
+        assert_eq!(report.misspellings.len(), MAX_MISSPELLINGS);
+        assert!(report
+            .misspellings
+            .iter()
+            .all(|m| m.suggestions == report.misspellings[0].suggestions));
     }
 }

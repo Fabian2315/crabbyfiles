@@ -38,6 +38,10 @@ use crate::Language;
 pub const MAX_IDENTIFIER_CHARS: usize = 256;
 /// Cap on references returned by one scan.
 pub const MAX_REFERENCES: usize = 10_000;
+/// Cap on bytes one reference scan examines; beyond it the
+/// report is truncated (and rename refuses) instead of
+/// classifying an unbounded document per byte.
+pub const MAX_REFERENCE_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 /// Where an occurrence sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +195,12 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
     );
     let mut i = 0usize;
     let mark = |regions: &mut Vec<Region>, from: usize, to: usize, region: Region| {
-        for slot in regions.iter_mut().take(to.min(text.len())).skip(from) {
-            *slot = region;
+        // Slice fill, not take/skip from the start: the old
+        // form rescanned the prefix for every string/comment
+        // span, quadratic on span-dense text.
+        let to = to.min(text.len());
+        if from < to {
+            regions[from..to].fill(region);
         }
     };
     while i < text.len() {
@@ -210,11 +218,14 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             let end = if lang == Language::Rust {
                 let mut depth = 0usize;
                 let mut j = i;
+                // Compare bytes, never text[j..]: j advances
+                // bytewise through multibyte chars inside the
+                // comment, where slicing panics mid-char.
                 while j < text.len() {
-                    if text[j..].starts_with("/*") {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
                         depth += 1;
                         j += 2;
-                    } else if text[j..].starts_with("*/") {
+                    } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
                         depth -= 1;
                         j += 2;
                         if depth == 0 {
@@ -257,11 +268,22 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             let after = &rest[1..];
             let hashes = after.bytes().take_while(|b| *b == b'#').count();
             if after[hashes..].starts_with('"') {
-                let closer = format!("\"{}", "#".repeat(hashes));
                 let body_start = i + 1 + hashes + 1;
-                let end = text[body_start..]
-                    .find(&closer)
-                    .map_or(text.len(), |j| body_start + j + closer.len());
+                // Find quote + `hashes` '#' by byte scan:
+                // building/searching a closer string of hostile
+                // length (r####...#) was unbounded allocation.
+                let bytes = text.as_bytes();
+                let mut end = text.len();
+                let mut j = body_start;
+                while j < text.len() {
+                    if bytes[j] == b'"'
+                        && bytes[j + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                    {
+                        end = j + 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
                 mark(&mut regions, i, end, Region::Str);
                 i = end;
                 continue;
@@ -344,11 +366,15 @@ fn rust_char_literal_end(text: &str, i: usize) -> Option<usize> {
         let (_, second) = chars.next()?;
         let mut end = i + 1 + 1 + second.len_utf8();
         if second == 'u' && text[end..].starts_with('{') {
-            end += text[end..].find('}').map(|j| j + 1)?;
+            // Bounded: a real \u{…} escape is at most 8 bytes;
+            // searching to EOF per '\u{' was quadratic, and
+            // slicing past EOF panicked on truncated input.
+            let window = &text[end..(end + 10).min(text.len())];
+            end += window.find('}').map(|j| j + 1)?;
         } else if second == 'x' {
             end += 2;
         }
-        if text[end..].starts_with('\'') {
+        if end <= text.len() && text[end..].starts_with('\'') {
             Some(end + 1)
         } else {
             None
@@ -388,7 +414,7 @@ const DEFINITION_KEYWORDS: &[&str] = &[
     "mut",
 ];
 
-fn is_definition_guess(text: &str, start: usize) -> bool {
+fn is_definition_guess(text: &str, start: usize, line_start: usize) -> bool {
     // The identifier-ish word immediately before, skipping
     // whitespace and a `mut`/`pub`-style qualifier chain is
     // overkill; one word back is the honest heuristic, plus
@@ -398,6 +424,7 @@ fn is_definition_guess(text: &str, start: usize) -> bool {
     let prev_word: String = before
         .chars()
         .rev()
+        .take(64)
         .take_while(|c| is_identifier_char(*c))
         .collect::<Vec<_>>()
         .into_iter()
@@ -408,7 +435,6 @@ fn is_definition_guess(text: &str, start: usize) -> bool {
     }
     // `pub fn name` — prev word is fn, covered. `let mut name`
     // — prev is mut, covered.
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
     let at_line_start = text[line_start..start].trim().is_empty();
     if at_line_start {
         let after = text[start..]
@@ -430,8 +456,23 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
     if name.is_empty() || name.chars().count() > MAX_IDENTIFIER_CHARS {
         return report;
     }
+    let scan_end = {
+        let mut end = text.len().min(MAX_REFERENCE_SCAN_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
+    if scan_end < text.len() {
+        report.truncated = true;
+    }
+    let text = &text[..scan_end];
     let regions = classify(text, lang);
     let mut search_from = 0usize;
+    // Incremental (byte pos, line, col, line_start) cursor:
+    // recounting newlines/columns over the whole prefix per
+    // reference was quadratic.
+    let mut cursor = (0usize, 0usize, 0usize, 0usize);
     while let Some(found) = text[search_from..].find(name) {
         let start = search_from + found;
         let end = start + name.len();
@@ -456,15 +497,25 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
             Some(Region::Comment) => ReferenceKind::InComment,
             _ => ReferenceKind::Code,
         };
-        let line = text[..start].bytes().filter(|b| *b == b'\n').count();
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-        let col = text[line_start..start].chars().count();
+        while cursor.0 < start {
+            let ch = text[cursor.0..].chars().next().unwrap_or('\0');
+            cursor.0 += ch.len_utf8();
+            if ch == '\n' {
+                cursor.1 += 1;
+                cursor.2 = 0;
+                cursor.3 = cursor.0;
+            } else {
+                cursor.2 += 1;
+            }
+        }
+        let (line, col, line_start) = (cursor.1, cursor.2, cursor.3);
         report.references.push(Reference {
             range: (start, end),
             line,
             col,
             kind,
-            is_definition_guess: kind == ReferenceKind::Code && is_definition_guess(text, start),
+            is_definition_guess: kind == ReferenceKind::Code
+                && is_definition_guess(text, start, line_start),
         });
     }
     report
@@ -754,5 +805,37 @@ mod tests {
             rename_preview(&text, "x", "y", Language::Plain),
             Err(RenameError::TooManyReferences)
         );
+    }
+    #[test]
+    fn proof4_truncated_char_literal_and_scan_cap() {
+        // '\x at EOF used to slice past the end.
+        let r = find_references("let c = '\\x", "c", Language::Rust);
+        assert_eq!(r.code_count(), 1);
+        let r = find_references("let c = '\\u{", "c", Language::Rust);
+        assert_eq!(r.code_count(), 1);
+        // Scan is capped and truncation is explicit, so rename refuses.
+        let mut text = "count ".to_string();
+        text.push_str(&"x ".repeat(3_000_000));
+        text.push_str("count");
+        let r = find_references(&text, "count", Language::Rust);
+        assert!(r.truncated);
+        assert_eq!(
+            rename_preview(&text, "count", "total", Language::Rust),
+            Err(RenameError::TooManyReferences)
+        );
+    }
+    #[test]
+    fn proof7_block_comment_multibyte_does_not_panic() {
+        // The nested-block-comment scan advanced byte-by-byte and
+        // sliced text[j..], panicking mid-char on any multibyte
+        // char inside a Rust block comment.
+        let r = find_references(
+            "/* café 🦀 /* nested é */ still */ count",
+            "count",
+            Language::Rust,
+        );
+        assert_eq!(r.code_count(), 1);
+        let r = find_references("/* ééé count */ count", "count", Language::Rust);
+        assert_eq!((r.code_count(), r.comment_count()), (1, 1));
     }
 }

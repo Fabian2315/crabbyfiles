@@ -43,8 +43,10 @@ pub struct ListingHealth {
     pub split: usize,
     /// Names appearing more than once (exact).
     pub duplicate_names: Vec<String>,
-    /// Groups that collide only case-insensitively, e.g.
-    /// `Docs/Readme.txt` vs `docs/README.txt`.
+    /// Groups of distinct spellings that denote one
+    /// destination after normalization and case folding,
+    /// e.g. `Docs/Readme.txt` vs `docs/README.txt`, or
+    /// `./usr/bin/tool` vs `usr/bin/tool`.
     pub case_collisions: Vec<Vec<String>>,
     /// Entries extraction would refuse on name alone.
     pub unsafe_names: Vec<String>,
@@ -64,6 +66,26 @@ pub struct ListingHealth {
     /// Names Windows cannot extract as-is (reserved device
     /// names, trailing dot/space, illegal characters).
     pub windows_hostile: Vec<String>,
+    /// A file entry that is also an ancestor of another entry
+    /// (case/normalization-insensitively): extraction and
+    /// conversion refuse this shape, so health must too.
+    pub file_is_parent: Vec<String>,
+    /// Entries whose encryption state is unknown (never
+    /// silently counted as unencrypted/clean).
+    pub unknown_encryption: usize,
+    /// Directory entries declaring data bytes every surface
+    /// would drop (extract/convert create the folder only).
+    pub dirs_with_data: Vec<String>,
+    /// The listing as a whole exceeds the shared extraction
+    /// budget (entry count, total unpacked, or aggregate
+    /// ratio over known packed sizes) even when every entry
+    /// individually sits inside the ratio allowance.
+    pub aggregate_over_budget: bool,
+    /// Packed sizes are unknown for some entries (solid
+    /// folders) and the unpacked total is past the ratio
+    /// allowance, so the aggregate expansion ratio cannot
+    /// be judged from the listing: not clean, never guessed.
+    pub aggregate_ratio_unknown: bool,
 }
 
 impl ListingHealth {
@@ -78,14 +100,22 @@ impl ListingHealth {
             && self.windows_hostile.is_empty()
             && self.nested_archives.is_empty()
             && self.encrypted == 0
+            && self.file_is_parent.is_empty()
+            && self.unknown_encryption == 0
+            && self.dirs_with_data.is_empty()
+            && !self.aggregate_over_budget
+            && !self.aggregate_ratio_unknown
     }
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
         if self.is_clean() {
             return match self.savings_ratio {
-                Some(r) if self.total_unpacked > 0 => {
+                Some(r) if self.total_unpacked > 0 && r >= 0.0 => {
                     format!("Clean · {:.0}% smaller packed", r * 100.0)
+                }
+                Some(r) if self.total_unpacked > 0 => {
+                    format!("Clean · {:.0}% larger packed", -r * 100.0)
                 }
                 _ => "Clean listing".into(),
             };
@@ -124,6 +154,24 @@ impl ListingHealth {
         if !self.nested_archives.is_empty() {
             parts.push(format!("{} nested archive(s)", self.nested_archives.len()));
         }
+        if !self.file_is_parent.is_empty() {
+            parts.push(format!("{} file-is-parent", self.file_is_parent.len()));
+        }
+        if self.unknown_encryption > 0 {
+            parts.push(format!("{} unknown encryption", self.unknown_encryption));
+        }
+        if !self.dirs_with_data.is_empty() {
+            parts.push(format!(
+                "{} folder(s) carrying data",
+                self.dirs_with_data.len()
+            ));
+        }
+        if self.aggregate_over_budget {
+            parts.push("aggregate over extraction budget".to_string());
+        }
+        if self.aggregate_ratio_unknown {
+            parts.push("packed size unknown (aggregate ratio unjudged)".to_string());
+        }
         parts.join(" · ")
     }
 }
@@ -133,12 +181,27 @@ impl ListingHealth {
 /// separators smuggling traversal, and empty names are unsafe.
 pub fn unsafe_entry_name(name: &str) -> bool {
     let n = name.trim();
-    if n.is_empty() {
+    if n.is_empty() || name.len() > 4096 {
+        // Over-long names exceed PATH_MAX on extraction
+        // targets and make ancestor/collision judging
+        // quadratic in the name length; strict audit already
+        // refused them while health/create called them fine.
         return true;
     }
     // NUL/control bytes can truncate or smuggle the name in
     // downstream C/terminal handling; never a real entry name.
-    if n.chars().any(|c| c.is_control()) {
+    // Bidi/zero-width format controls likewise: they make a
+    // name render as a different name (`evil\u{202e}txt.exe`),
+    // which the strict audit already refused while listing
+    // health called it clean.
+    if n.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+                '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}')
+    }) {
         return true;
     }
     if n.starts_with('/') || n.starts_with('\\') {
@@ -147,6 +210,16 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     let bytes = n.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return true; // drive letter
+    }
+    // Depth past the strict audit's cap is unsafe here too, so
+    // health/create/extract never call a name fine that the
+    // audit refuses (and ancestor judging stays bounded).
+    if n.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .count()
+        > 64
+    {
+        return true;
     }
     // Windows strips trailing dots/spaces from each component,
     // so ".. ", ".. ." and ".." are the same traversal there;
@@ -158,14 +231,346 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     })
 }
 
+/// The destination an entry name denotes, with spelling
+/// noise that extraction (and Windows) normalizes away
+/// removed: `./usr/bin` (the normal RPM/DEB payload
+/// spelling), `usr//bin`, `usr/./bin`, and the backslash
+/// spelling `usr\bin` are one destination, and duplicate /
+/// collision / file-is-parent judging must use this key —
+/// raw-string keys let a package carry both spellings past
+/// convert preflight into an archive with two entries for
+/// one destination. Case and trailing dots/spaces are kept:
+/// those are judged separately (case collisions,
+/// Windows-hostile), not silently folded here. The root
+/// spellings (`.`, `./`) key to the empty string.
+pub(crate) fn destination_key(name: &str) -> String {
+    name.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Canonical decomposition of one precomposed Latin letter
+/// into base + combining mark(s), for the destination fold.
+/// Only the letters whose NFC/NFD spellings real filesystems
+/// unify (Latin-1 + Latin Extended-A); anything else is
+/// returned as itself. This is deliberately not a general
+/// Unicode normalizer: it covers the collision shape that
+/// bites on APFS/NTFS without a Unicode table dependency.
+fn decompose_latin(c: char, out: &mut String) {
+    // Hangul syllables decompose algorithmically into
+    // conjoining jamo (Unicode canonical decomposition);
+    // APFS unifies the syllable and jamo spellings.
+    let cp = c as u32;
+    if (0xAC00..0xD7A4).contains(&cp) {
+        let idx = cp - 0xAC00;
+        let lead = 0x1100 + idx / 588;
+        let vowel = 0x1161 + (idx % 588) / 28;
+        let tail = idx % 28;
+        out.push(char::from_u32(lead).unwrap());
+        out.push(char::from_u32(vowel).unwrap());
+        if tail != 0 {
+            out.push(char::from_u32(0x11A7 + tail).unwrap());
+        }
+        return;
+    }
+    // Vietnamese / Latin Extended Additional two-mark
+    // letters: base + shape mark + tone/dot mark. The fold
+    // reorders combining marks by class afterwards, so the
+    // emitted order need only carry the right marks.
+    let viet: Option<(char, char, Option<char>)> = match c {
+        '\u{1ea0}' | '\u{1ea1}' => Some(('a', '\u{0323}', None)),
+        '\u{1ea2}' | '\u{1ea3}' => Some(('a', '\u{0309}', None)),
+        '\u{1ea4}' | '\u{1ea5}' => Some(('a', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ea6}' | '\u{1ea7}' => Some(('a', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ea8}' | '\u{1ea9}' => Some(('a', '\u{0302}', Some('\u{0309}'))),
+        '\u{1eaa}' | '\u{1eab}' => Some(('a', '\u{0302}', Some('\u{0303}'))),
+        '\u{1eac}' | '\u{1ead}' => Some(('a', '\u{0302}', Some('\u{0323}'))),
+        '\u{1eae}' | '\u{1eaf}' => Some(('a', '\u{0306}', Some('\u{0301}'))),
+        '\u{1eb0}' | '\u{1eb1}' => Some(('a', '\u{0306}', Some('\u{0300}'))),
+        '\u{1eb2}' | '\u{1eb3}' => Some(('a', '\u{0306}', Some('\u{0309}'))),
+        '\u{1eb4}' | '\u{1eb5}' => Some(('a', '\u{0306}', Some('\u{0303}'))),
+        '\u{1eb6}' | '\u{1eb7}' => Some(('a', '\u{0306}', Some('\u{0323}'))),
+        '\u{1eb8}' | '\u{1eb9}' => Some(('e', '\u{0323}', None)),
+        '\u{1eba}' | '\u{1ebb}' => Some(('e', '\u{0309}', None)),
+        '\u{1ebc}' | '\u{1ebd}' => Some(('e', '\u{0303}', None)),
+        '\u{1ebe}' | '\u{1ebf}' => Some(('e', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ec0}' | '\u{1ec1}' => Some(('e', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ec2}' | '\u{1ec3}' => Some(('e', '\u{0302}', Some('\u{0309}'))),
+        '\u{1ec4}' | '\u{1ec5}' => Some(('e', '\u{0302}', Some('\u{0303}'))),
+        '\u{1ec6}' | '\u{1ec7}' => Some(('e', '\u{0302}', Some('\u{0323}'))),
+        '\u{1ec8}' | '\u{1ec9}' => Some(('i', '\u{0309}', None)),
+        '\u{1eca}' | '\u{1ecb}' => Some(('i', '\u{0323}', None)),
+        '\u{1ecc}' | '\u{1ecd}' => Some(('o', '\u{0323}', None)),
+        '\u{1ece}' | '\u{1ecf}' => Some(('o', '\u{0309}', None)),
+        '\u{1ed0}' | '\u{1ed1}' => Some(('o', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ed2}' | '\u{1ed3}' => Some(('o', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ed4}' | '\u{1ed5}' => Some(('o', '\u{0302}', Some('\u{0309}'))),
+        '\u{1ed6}' | '\u{1ed7}' => Some(('o', '\u{0302}', Some('\u{0303}'))),
+        '\u{1ed8}' | '\u{1ed9}' => Some(('o', '\u{0302}', Some('\u{0323}'))),
+        '\u{1eda}' | '\u{1edb}' => Some(('o', '\u{031b}', Some('\u{0301}'))),
+        '\u{1edc}' | '\u{1edd}' => Some(('o', '\u{031b}', Some('\u{0300}'))),
+        '\u{1ede}' | '\u{1edf}' => Some(('o', '\u{031b}', Some('\u{0309}'))),
+        '\u{1ee0}' | '\u{1ee1}' => Some(('o', '\u{031b}', Some('\u{0303}'))),
+        '\u{1ee2}' | '\u{1ee3}' => Some(('o', '\u{031b}', Some('\u{0323}'))),
+        '\u{1ee4}' | '\u{1ee5}' => Some(('u', '\u{0323}', None)),
+        '\u{1ee6}' | '\u{1ee7}' => Some(('u', '\u{0309}', None)),
+        '\u{1ee8}' | '\u{1ee9}' => Some(('u', '\u{031b}', Some('\u{0301}'))),
+        '\u{1eea}' | '\u{1eeb}' => Some(('u', '\u{031b}', Some('\u{0300}'))),
+        '\u{1eec}' | '\u{1eed}' => Some(('u', '\u{031b}', Some('\u{0309}'))),
+        '\u{1eee}' | '\u{1eef}' => Some(('u', '\u{031b}', Some('\u{0303}'))),
+        '\u{1ef0}' | '\u{1ef1}' => Some(('u', '\u{031b}', Some('\u{0323}'))),
+        '\u{1ef2}' | '\u{1ef3}' => Some(('y', '\u{0300}', None)),
+        '\u{1ef4}' | '\u{1ef5}' => Some(('y', '\u{0323}', None)),
+        '\u{1ef6}' | '\u{1ef7}' => Some(('y', '\u{0309}', None)),
+        '\u{1ef8}' | '\u{1ef9}' => Some(('y', '\u{0303}', None)),
+        _ => None,
+    };
+    if let Some((base, mark, tone)) = viet {
+        out.push(base);
+        out.push(mark);
+        if let Some(tone) = tone {
+            out.push(tone);
+        }
+        return;
+    }
+    // Two-mark decompositions (Greek dialytika+tonos).
+    match c {
+        '\u{0390}' => {
+            out.push_str("\u{03b9}\u{0308}\u{0301}");
+            return;
+        }
+        '\u{03b0}' => {
+            out.push_str("\u{03c5}\u{0308}\u{0301}");
+            return;
+        }
+        _ => {}
+    }
+    let (base, mark): (char, char) = match c {
+        // Greek tonos/dialytika and Cyrillic precomposed
+        // letters: APFS normalization unifies NFC/NFD for
+        // these exactly as for Latin.
+        '\u{0386}' | '\u{03ac}' => ('\u{03b1}', '\u{0301}'),
+        '\u{0388}' | '\u{03ad}' => ('\u{03b5}', '\u{0301}'),
+        '\u{0389}' | '\u{03ae}' => ('\u{03b7}', '\u{0301}'),
+        '\u{038a}' | '\u{03af}' => ('\u{03b9}', '\u{0301}'),
+        '\u{038c}' | '\u{03cc}' => ('\u{03bf}', '\u{0301}'),
+        '\u{038e}' | '\u{03cd}' => ('\u{03c5}', '\u{0301}'),
+        '\u{038f}' | '\u{03ce}' => ('\u{03c9}', '\u{0301}'),
+        '\u{03aa}' | '\u{03ca}' => ('\u{03b9}', '\u{0308}'),
+        '\u{03ab}' | '\u{03cb}' => ('\u{03c5}', '\u{0308}'),
+        '\u{0401}' | '\u{0451}' => ('\u{0435}', '\u{0308}'),
+        '\u{0419}' | '\u{0439}' => ('\u{0438}', '\u{0306}'),
+        '\u{0407}' | '\u{0457}' => ('\u{0456}', '\u{0308}'),
+        '\u{0403}' | '\u{0453}' => ('\u{0433}', '\u{0301}'),
+        '\u{040c}' | '\u{045c}' => ('\u{043a}', '\u{0301}'),
+        '\u{040e}' | '\u{045e}' => ('\u{0443}', '\u{0306}'),
+        '\u{00c0}' | '\u{00e0}' => ('a', '\u{0300}'),
+        '\u{00c1}' | '\u{00e1}' => ('a', '\u{0301}'),
+        '\u{00c2}' | '\u{00e2}' => ('a', '\u{0302}'),
+        '\u{00c3}' | '\u{00e3}' => ('a', '\u{0303}'),
+        '\u{00c4}' | '\u{00e4}' => ('a', '\u{0308}'),
+        '\u{00c5}' | '\u{00e5}' | '\u{212b}' => ('a', '\u{030a}'),
+        '\u{00c7}' | '\u{00e7}' => ('c', '\u{0327}'),
+        '\u{00c8}' | '\u{00e8}' => ('e', '\u{0300}'),
+        '\u{00c9}' | '\u{00e9}' => ('e', '\u{0301}'),
+        '\u{00ca}' | '\u{00ea}' => ('e', '\u{0302}'),
+        '\u{00cb}' | '\u{00eb}' => ('e', '\u{0308}'),
+        '\u{00cc}' | '\u{00ec}' => ('i', '\u{0300}'),
+        '\u{00cd}' | '\u{00ed}' => ('i', '\u{0301}'),
+        '\u{00ce}' | '\u{00ee}' => ('i', '\u{0302}'),
+        '\u{00cf}' | '\u{00ef}' => ('i', '\u{0308}'),
+        '\u{00d1}' | '\u{00f1}' => ('n', '\u{0303}'),
+        '\u{00d2}' | '\u{00f2}' => ('o', '\u{0300}'),
+        '\u{00d3}' | '\u{00f3}' => ('o', '\u{0301}'),
+        '\u{00d4}' | '\u{00f4}' => ('o', '\u{0302}'),
+        '\u{00d5}' | '\u{00f5}' => ('o', '\u{0303}'),
+        '\u{00d6}' | '\u{00f6}' => ('o', '\u{0308}'),
+        '\u{00d8}' | '\u{00f8}' => ('o', '\u{0338}'),
+        '\u{00d9}' | '\u{00f9}' => ('u', '\u{0300}'),
+        '\u{00da}' | '\u{00fa}' => ('u', '\u{0301}'),
+        '\u{00db}' | '\u{00fb}' => ('u', '\u{0302}'),
+        '\u{00dc}' | '\u{00fc}' => ('u', '\u{0308}'),
+        '\u{00dd}' | '\u{00fd}' => ('y', '\u{0301}'),
+        '\u{00ff}' | '\u{0178}' => ('y', '\u{0308}'),
+        '\u{0100}' | '\u{0101}' => ('a', '\u{0304}'),
+        '\u{0102}' | '\u{0103}' => ('a', '\u{0306}'),
+        '\u{0104}' | '\u{0105}' => ('a', '\u{0328}'),
+        '\u{0106}' | '\u{0107}' => ('c', '\u{0301}'),
+        '\u{0108}' | '\u{0109}' => ('c', '\u{0302}'),
+        '\u{010a}' | '\u{010b}' => ('c', '\u{0307}'),
+        '\u{010c}' | '\u{010d}' => ('c', '\u{030c}'),
+        '\u{010e}' | '\u{010f}' => ('d', '\u{030c}'),
+        '\u{0112}' | '\u{0113}' => ('e', '\u{0304}'),
+        '\u{0114}' | '\u{0115}' => ('e', '\u{0306}'),
+        '\u{0116}' | '\u{0117}' => ('e', '\u{0307}'),
+        '\u{0118}' | '\u{0119}' => ('e', '\u{0328}'),
+        '\u{011a}' | '\u{011b}' => ('e', '\u{030c}'),
+        '\u{011c}' | '\u{011d}' => ('g', '\u{0302}'),
+        '\u{011e}' | '\u{011f}' => ('g', '\u{0306}'),
+        '\u{0120}' | '\u{0121}' => ('g', '\u{0307}'),
+        '\u{0122}' | '\u{0123}' => ('g', '\u{0327}'),
+        '\u{0124}' | '\u{0125}' => ('h', '\u{0302}'),
+        '\u{0128}' | '\u{0129}' => ('i', '\u{0303}'),
+        '\u{012a}' | '\u{012b}' => ('i', '\u{0304}'),
+        '\u{012c}' | '\u{012d}' => ('i', '\u{0306}'),
+        '\u{012e}' | '\u{012f}' => ('i', '\u{0328}'),
+        '\u{0130}' => ('i', '\u{0307}'),
+        '\u{0134}' | '\u{0135}' => ('j', '\u{0302}'),
+        '\u{0136}' | '\u{0137}' => ('k', '\u{0327}'),
+        '\u{0139}' | '\u{013a}' => ('l', '\u{0301}'),
+        '\u{013b}' | '\u{013c}' => ('l', '\u{0327}'),
+        '\u{013d}' | '\u{013e}' => ('l', '\u{030c}'),
+        '\u{0143}' | '\u{0144}' => ('n', '\u{0301}'),
+        '\u{0145}' | '\u{0146}' => ('n', '\u{0327}'),
+        '\u{0147}' | '\u{0148}' => ('n', '\u{030c}'),
+        '\u{014c}' | '\u{014d}' => ('o', '\u{0304}'),
+        '\u{014e}' | '\u{014f}' => ('o', '\u{0306}'),
+        '\u{0150}' | '\u{0151}' => ('o', '\u{030b}'),
+        '\u{0154}' | '\u{0155}' => ('r', '\u{0301}'),
+        '\u{0156}' | '\u{0157}' => ('r', '\u{0327}'),
+        '\u{0158}' | '\u{0159}' => ('r', '\u{030c}'),
+        '\u{015a}' | '\u{015b}' => ('s', '\u{0301}'),
+        '\u{015c}' | '\u{015d}' => ('s', '\u{0302}'),
+        '\u{015e}' | '\u{015f}' => ('s', '\u{0327}'),
+        '\u{0160}' | '\u{0161}' => ('s', '\u{030c}'),
+        '\u{0162}' | '\u{0163}' => ('t', '\u{0327}'),
+        '\u{0164}' | '\u{0165}' => ('t', '\u{030c}'),
+        '\u{0168}' | '\u{0169}' => ('u', '\u{0303}'),
+        '\u{016a}' | '\u{016b}' => ('u', '\u{0304}'),
+        '\u{016c}' | '\u{016d}' => ('u', '\u{0306}'),
+        '\u{016e}' | '\u{016f}' => ('u', '\u{030a}'),
+        '\u{0170}' | '\u{0171}' => ('u', '\u{030b}'),
+        '\u{0172}' | '\u{0173}' => ('u', '\u{0328}'),
+        '\u{0174}' | '\u{0175}' => ('w', '\u{0302}'),
+        '\u{0176}' | '\u{0177}' => ('y', '\u{0302}'),
+        '\u{0179}' | '\u{017a}' => ('z', '\u{0301}'),
+        '\u{017b}' | '\u{017c}' => ('z', '\u{0307}'),
+        '\u{017d}' | '\u{017e}' => ('z', '\u{030c}'),
+        _ => {
+            out.push(c);
+            return;
+        }
+    };
+    out.push(base);
+    out.push(mark);
+}
+
+/// The destination as a case-insensitive, normalization-
+/// insensitive, dot/space-stripping filesystem sees it:
+/// `destination_key` spelling noise removed, trailing
+/// dots/spaces stripped per component, Latin precomposed
+/// letters decomposed (NFC and NFD spellings fold together,
+/// as they do on APFS), then case-folded. Two names with
+/// the same fold are one file on Windows/default macOS, so
+/// duplicate/collision/file-is-parent judging everywhere
+/// (health, create preflight, strict audit, extraction)
+/// uses this one key instead of each surface inventing a
+/// weaker fold the others do not share.
+pub(crate) fn destination_fold(name: &str) -> String {
+    let mut out = String::new();
+    for comp in name.split(['/', '\\']) {
+        let comp = comp.trim_end_matches(['.', ' ']);
+        if comp.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        if comp.is_ascii() {
+            // Fast path: no decomposition or combining marks
+            // exist in ASCII, and ASCII case folding is
+            // to_ascii_lowercase. Listing-scale folds (100k
+            // entries x several surfaces) paid the full
+            // Unicode path for plain names.
+            out.extend(comp.bytes().map(|b| b.to_ascii_lowercase() as char));
+            continue;
+        }
+        let mut decomposed = String::new();
+        for c in comp.chars() {
+            decompose_latin(c, &mut decomposed);
+        }
+        // Full case folding, not just lowercase: final sigma,
+        // long s, micro sign, and dotless i fold onto a
+        // different letter on NTFS/APFS, so lowercase alone
+        // let those collisions through as distinct names.
+        let mut folded: Vec<char> = decomposed
+            .chars()
+            .flat_map(|c| c.to_lowercase())
+            .map(|c| match c {
+                '\u{03c2}' => '\u{03c3}',
+                '\u{017f}' => 's',
+                '\u{00b5}' => '\u{03bc}',
+                '\u{0131}' => 'i',
+                other => other,
+            })
+            .collect();
+        // Canonical combining-mark order: a+acute+cedilla and
+        // a+cedilla+acute are one name after normalization.
+        // Sort each run of combining marks by combining class
+        // (cedilla/hook 202, below marks 220, above marks 230).
+        let class = |c: char| match c {
+            '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
+            '\u{0316}'..='\u{0333}' => 220,
+            _ => 230,
+        };
+        let mut i = 0;
+        while i < folded.len() {
+            if ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+                let start = i;
+                while i < folded.len() && ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+                    i += 1;
+                }
+                // Stable sort by class only: marks of one class
+                // keep their order (a+acute+grave is not
+                // a+grave+acute), different classes reorder
+                // into canonical order.
+                folded[start..i].sort_by_key(|&c| class(c));
+            } else {
+                i += 1;
+            }
+        }
+        out.extend(folded);
+    }
+    out
+}
+
+/// If `name` lies inside directory `dir_name` under the
+/// destination fold (case/normalization/trailing-dot
+/// equivalence, `./` spelling noise), the suffix path below
+/// the directory, in `name`'s own spelling. Edit delete/
+/// rename subtree expansion and the agent's deleted-set
+/// exemption share this so `Docs/` owns `docs/a.txt`
+/// exactly as extraction destinations collide.
+pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
+    fn comps(n: &str) -> Vec<&str> {
+        n.split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect()
+    }
+    let dir = comps(dir_name);
+    let entry = comps(name);
+    if dir.is_empty() {
+        return (!entry.is_empty()).then(|| entry.join("/"));
+    }
+    if entry.len() <= dir.len() {
+        return None;
+    }
+    let owns = dir
+        .iter()
+        .zip(entry.iter())
+        .all(|(d, e)| destination_fold(d) == destination_fold(e));
+    owns.then(|| entry[dir.len()..].join("/"))
+}
+
 /// Archive-looking entry name (by extension only; content is
 /// not inspected, so this is a hint, never a verdict).
 pub fn looks_like_nested_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const EXTS: [&str; 21] = [
+    const EXTS: [&str; 27] = [
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
         ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio", ".cab", ".rpm",
-        ".lz4",
+        ".lz4", ".jar", ".war", ".apk", ".epub", ".dmg", ".img",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }
@@ -179,16 +584,26 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     for e in entries {
         let key = e.name.trim_end_matches('/');
         *exact.entry(key).or_default() += 1;
-        // HashSet membership, not a linear scan of the group:
-        // an archive of case-variants of one name (a/A combos)
-        // must not make listing analysis quadratic.
-        let fold = key.to_lowercase();
+        // Collision fold is destination-equivalence + case:
+        // `./a`, `a//b`-style spellings and `A` all denote the
+        // destination `a`/`a/b` (see `destination_key`), so
+        // distinct spellings of one destination land in one
+        // collision group even though they are not exact
+        // duplicates. HashSet membership, not a linear scan
+        // of the group: an archive of case-variants of one
+        // name (a/A combos) must not make analysis quadratic.
+        let canonical = destination_key(&e.name);
+        let fold = destination_fold(&e.name);
         if folded_seen.insert((fold.clone(), key.to_string())) {
             folded.entry(fold).or_default().push(key.to_string());
         }
-        if unsafe_entry_name(&e.name) {
+        // A root directory entry (`./`, the payload root in
+        // real RPM/DEB packages) is benign; a file keying to
+        // the root is not a name at all.
+        let root_dir = e.is_dir && canonical.is_empty();
+        if !root_dir && (canonical.is_empty() || unsafe_entry_name(&e.name)) {
             h.unsafe_names.push(e.name.clone());
-        } else if windows_hostile_name(key) {
+        } else if !root_dir && windows_hostile_name(&canonical) {
             h.windows_hostile.push(e.name.clone());
         }
         if !e.is_dir && looks_like_nested_archive(&e.name) {
@@ -212,8 +627,14 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         if e.encryption == Encryption::Yes {
             h.encrypted += 1;
         }
+        if matches!(e.encryption, Encryption::Unknown(_)) {
+            h.unknown_encryption += 1;
+        }
         if e.is_dir {
             h.directories += 1;
+            if e.size > 0 {
+                h.dirs_with_data.push(e.name.clone());
+            }
             continue;
         }
         h.files += 1;
@@ -249,6 +670,46 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         .map(|(name, _)| name.to_string())
         .collect();
     h.case_collisions = folded.into_values().filter(|g| g.len() > 1).collect();
+    // File-is-parent on the destination fold, so `Docs` file
+    // + `docs/a.txt` (one destination tree on Windows/macOS)
+    // is named here exactly as extraction refuses it.
+    {
+        let file_folds: HashSet<String> = entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| destination_fold(&e.name))
+            .collect();
+        let mut reported: HashSet<String> = HashSet::new();
+        for e in entries {
+            // Over-long names are already unsafe-flagged;
+            // hashing every ancestor prefix was quadratic.
+            if e.name.len() > 4096 {
+                continue;
+            }
+            let fold = destination_fold(&e.name);
+            let mut ancestor = fold.as_str();
+            while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                if file_folds.contains(parent) && reported.insert(parent.to_string()) {
+                    h.file_is_parent.push(parent.to_string());
+                }
+                ancestor = parent;
+            }
+        }
+    }
+    // Aggregate budget: entry count, total unpacked, and —
+    // when every packed size is known — the aggregate ratio.
+    // Per-entry allowance laundering (many 1 MiB entries at
+    // 1000:1) is exactly the shape extraction's whole-archive
+    // check refuses; health must not call it clean.
+    {
+        let limits = crate::extraction_limits();
+        h.aggregate_over_budget = entries.len() > crate::MAX_LISTED_ENTRIES
+            || h.total_unpacked > limits.max_total_bytes
+            || (h.packed_unknown == 0
+                && ratio_budget_refuses(h.total_unpacked, Some(h.total_packed_known)));
+        h.aggregate_ratio_unknown =
+            h.packed_unknown > 0 && h.total_unpacked > limits.ratio_allowance_bytes;
+    }
     if known_unpacked > 0 {
         h.savings_ratio = Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);
     }
@@ -270,6 +731,18 @@ pub enum CreateProblem {
     WindowsHostile(String),
     /// A directory item carrying data every writer would drop.
     DirWithData(String),
+    /// A file item named like a folder (`folder/`): ZIP/7z
+    /// would store it as a directory and drop/flip its kind.
+    FolderShapedFile(String),
+    /// More items than the writer's in-memory cap.
+    TooManyItems,
+    /// Total bytes over the writer's in-memory cap.
+    TooLarge,
+    /// Further problems past the retained cap, counted so the
+    /// truncation is stated, never silent. A hostile create
+    /// set must not make the problem list (or its summary) a
+    /// flood; the verdict is unchanged.
+    Truncated(usize),
 }
 
 impl std::fmt::Display for CreateProblem {
@@ -292,6 +765,22 @@ impl std::fmt::Display for CreateProblem {
             }
             Self::DirWithData(n) => {
                 write!(f, "folder {n} carries data that would be dropped")
+            }
+            Self::FolderShapedFile(n) => {
+                write!(f, "file {n} is named like a folder")
+            }
+            Self::TooManyItems => write!(
+                f,
+                "more than {} items for one archive",
+                crate::MAX_CREATE_ITEMS
+            ),
+            Self::TooLarge => write!(
+                f,
+                "items exceed the {} in-memory create limit",
+                crate::format_size(crate::MAX_CREATE_BYTES)
+            ),
+            Self::Truncated(n) => {
+                write!(f, "... and {n} more problem(s) (truncated)")
             }
         }
     }
@@ -333,26 +822,70 @@ impl CreatePreflight {
 /// Windows-hostile name check (see `CreateProblem::WindowsHostile`),
 /// shared with the strict audit so both judge identically.
 pub(crate) fn windows_hostile_name(name: &str) -> bool {
-    const RESERVED: [&str; 24] = [
-        "CON", "PRN", "AUX", "NUL", "COM0", "LPT0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    const RESERVED: [&str; 32] = [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM0",
+        "LPT0",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
         "LPT9",
+        // Console device names and superscript-digit serial/
+        // printer aliases Windows also reserves.
+        "CONIN$",
+        "CONOUT$",
+        "COM\u{00b9}",
+        "COM\u{00b2}",
+        "COM\u{00b3}",
+        "LPT\u{00b9}",
+        "LPT\u{00b2}",
+        "LPT\u{00b3}",
     ];
     // Backslash is a separator on Windows, so judge both
     // spellings; a reserved name smuggled as `dir\\CON.txt`
-    // is the same device file there.
-    name.split(['/', '\\']).any(|comp| {
-        let stem = comp.split('.').next().unwrap_or(comp);
-        // Windows also strips trailing dots/spaces before the
-        // reserved-name check ("CON .txt", "CON. ").
-        let stem = stem.trim_end_matches(['.', ' ']);
-        RESERVED.contains(&stem.to_ascii_uppercase().as_str())
-            || comp.ends_with('.')
-            || comp.ends_with(' ')
-            || comp
-                .chars()
-                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
-    })
+    // is the same device file there. Empty and `.`
+    // components are normalization noise (`./usr/bin`, the
+    // normal RPM/DEB payload spelling, `a//b`), not
+    // trailing-dot hostility — judging them made every
+    // package payload Windows-hostile. A name with no real
+    // component at all (`.`, `./`) is hostile here; callers
+    // that know it is a root directory entry exempt it.
+    let mut any_real = false;
+    let hostile = name
+        .split(['/', '\\'])
+        .filter(|comp| !comp.is_empty() && *comp != ".")
+        .any(|comp| {
+            any_real = true;
+            let stem = comp.split('.').next().unwrap_or(comp);
+            // Windows also strips trailing dots/spaces before the
+            // reserved-name check ("CON .txt", "CON. ").
+            let stem = stem.trim_end_matches(['.', ' ']);
+            RESERVED.contains(&stem.to_ascii_uppercase().as_str())
+                || comp.len() > 255
+                || comp.ends_with('.')
+                || comp.ends_with(' ')
+                || comp
+                    .chars()
+                    .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
+        });
+    hostile || !any_real
 }
 
 pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
@@ -361,59 +894,115 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         pf.problems.push(CreateProblem::Empty);
         return pf;
     }
+    if items.len() > crate::MAX_CREATE_ITEMS {
+        // The writer refuses this set; the preflight the GUI
+        // shows must not call it ready. Count and stop: name
+        // judging an over-cap set is unbounded work for a
+        // verdict that is already refusal.
+        for item in items {
+            if item.is_dir {
+                pf.directories += 1;
+            } else {
+                pf.files += 1;
+                pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
+            }
+        }
+        pf.problems.push(CreateProblem::TooManyItems);
+        return pf;
+    }
+    // Bounded problem retention (see CreateProblem::Truncated).
+    let mut suppressed = 0usize;
+    macro_rules! push_problem {
+        ($problem:expr) => {
+            if pf.problems.len() < 64 {
+                pf.problems.push($problem);
+            } else {
+                suppressed += 1;
+            }
+        };
+    }
     let mut exact: BTreeMap<String, usize> = BTreeMap::new();
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
+    let mut item_folds: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
-        let key = item.archive_name.trim_end_matches('/').to_string();
-        if unsafe_entry_name(&item.archive_name) {
-            pf.problems
-                .push(CreateProblem::UnsafeName(item.archive_name.clone()));
-        } else if windows_hostile_name(&key) {
-            pf.problems
-                .push(CreateProblem::WindowsHostile(item.archive_name.clone()));
+        // Destination-equivalence key (see `destination_key`):
+        // `./a.txt` and `a.txt` are one destination.
+        let key = destination_key(&item.archive_name);
+        let root_dir = item.is_dir && key.is_empty();
+        if !item.is_dir
+            && (item.archive_name.ends_with(['/', '\\'])
+                || item
+                    .archive_name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|last| last == "."))
+        {
+            push_problem!(CreateProblem::FolderShapedFile(item.archive_name.clone()));
+        }
+        if !root_dir
+            && (key.is_empty()
+                || item.archive_name.contains('\\')
+                || unsafe_entry_name(&item.archive_name))
+        {
+            push_problem!(CreateProblem::UnsafeName(item.archive_name.clone()));
+        } else if !root_dir && windows_hostile_name(&key) {
+            push_problem!(CreateProblem::WindowsHostile(item.archive_name.clone()));
         }
         let count = exact.entry(key.clone()).or_default();
         *count += 1;
         if *count == 2 {
-            pf.problems.push(CreateProblem::DuplicateName(key.clone()));
+            push_problem!(CreateProblem::DuplicateName(key.clone()));
         }
-        match folded.get(&key.to_lowercase()) {
+        // One fold per item, reused for the collision map,
+        // the file set, and ancestor judging below (this was
+        // three folds per item at listing scale).
+        let fold = destination_fold(&item.archive_name);
+        match folded.get(&fold) {
             Some(prev) if *prev != key => {
-                pf.problems
-                    .push(CreateProblem::CaseCollision(prev.clone(), key.clone()));
+                push_problem!(CreateProblem::CaseCollision(prev.clone(), key.clone()));
             }
             _ => {
-                folded.insert(key.to_lowercase(), key.clone());
+                folded.insert(fold.clone(), key.clone());
             }
         }
+        item_folds.push(fold);
         if item.is_dir {
             pf.directories += 1;
             if !item.data.is_empty() {
-                pf.problems
-                    .push(CreateProblem::DirWithData(item.archive_name.clone()));
+                push_problem!(CreateProblem::DirWithData(item.archive_name.clone()));
             }
         } else {
             pf.files += 1;
             pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
-            file_names.push(key);
+            file_names.push(item_folds.last().cloned().unwrap_or_default());
         }
     }
     // Ancestor lookup in a set, not items x files: at the
     // 100k-item create cap the pairwise scan was ~10^10
     // comparisons on attacker-chosen names.
     let file_set: HashSet<&str> = file_names.iter().map(|f| f.as_str()).collect();
-    let mut reported_parents: HashSet<&str> = HashSet::new();
-    for item in items {
-        let key = item.archive_name.trim_end_matches('/');
-        let mut ancestor = key;
+    let mut reported_parents: HashSet<String> = HashSet::new();
+    for key in &item_folds {
+        if key.len() > 4096 {
+            continue; // already an unsafe-name problem
+        }
+        // Folded ancestors: `Docs` file + `docs/child` is
+        // file-is-parent on case-insensitive filesystems,
+        // and NFC/NFD spellings are one tree on APFS.
+        let mut ancestor = key.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
-            if file_set.contains(parent) && reported_parents.insert(parent) {
-                pf.problems
-                    .push(CreateProblem::FileIsParent(parent.to_string()));
+            if file_set.contains(parent) && reported_parents.insert(parent.to_string()) {
+                push_problem!(CreateProblem::FileIsParent(parent.to_string()));
             }
             ancestor = parent;
         }
+    }
+    if pf.total_bytes > crate::MAX_CREATE_BYTES {
+        push_problem!(CreateProblem::TooLarge);
+    }
+    if suppressed > 0 {
+        pf.problems.push(CreateProblem::Truncated(suppressed));
     }
     pf
 }

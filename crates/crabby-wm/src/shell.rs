@@ -56,22 +56,16 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
-    for c in text.chars() {
-        let hostile = c.is_control()
-            || matches!(
-                c,
-                // Bidi embedding/override/isolate controls and
-                // directional marks: classic name-spoofing kit.
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-                    // Zero-width space/joiners, word joiner,
-                    // soft hyphen, Mongolian vowel separator, BOM.
-                    | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}' | '\u{00AD}' | '\u{180E}' | '\u{FEFF}'
-                    // Unicode tag characters (invisible payload).
-                    | '\u{E0000}'..='\u{E007F}'
-            );
+    // Bounded scan: a megabyte of hostile/space characters
+    // past the cap is not walked to find printable text.
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+    {
+        // Canonical extended set (proof105): the narrower list
+        // missed Mongolian separators, deprecated formats,
+        // braille blank and shorthand/musical format controls.
+        let hostile = c.is_control() || crate::rules::is_format_char(c);
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -268,7 +262,15 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         false,
         false,
     )];
+    // The cap bounds every node kind, not just windows:
+    // forged workspaces/monitors are pub state too. Reserve
+    // the final slot for the truncation status node.
+    let mut truncated = false;
     for (i, ws) in wm.workspaces.iter().enumerate() {
+        if nodes.len() + 1 >= MAX_ACCESS_NODES {
+            truncated = true;
+            break;
+        }
         let wins = wm.windows_on(ws.id);
         let urgent = wins.iter().filter(|w| w.urgent).count();
         let is_shown = wm.monitors.iter().any(|m| m.workspace == ws.id);
@@ -294,6 +296,10 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         ));
     }
     for (i, m) in wm.monitors.iter().enumerate() {
+        if nodes.len() + 1 >= MAX_ACCESS_NODES {
+            truncated = true;
+            break;
+        }
         let ws_name = wm
             .workspaces
             .iter()
@@ -331,8 +337,9 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     // Windows in MRU order, then any window the MRU forgot
     // (corrupt state) in model order, each at most once.
     let mut order: Vec<u64> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for id in wm.mru.iter().chain(wm.windows.iter().map(|w| &w.id)) {
-        if !order.contains(id) {
+        if seen_ids.insert(*id) {
             order.push(*id);
         }
     }
@@ -387,7 +394,7 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         ));
         emitted += 1;
     }
-    if emitted < total_windows {
+    if emitted < total_windows || truncated {
         nodes.push(node(
             "status:truncated".into(),
             AccessRole::Status,
@@ -1119,5 +1126,32 @@ mod tests {
         let diags = diagnose(&wm);
         assert!(diags.iter().any(|d| d.code == "duplicate-window-id"));
         assert!(diags.iter().any(|d| d.code == "duplicate-id-across-kinds"));
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_accessibility_tree_cap_bounds_forged_workspaces() {
+        let mut wm = Wm::new();
+        let base = wm.workspaces[0].clone();
+        for i in 0..10_000u64 {
+            let mut ws = base.clone();
+            ws.id = 100_000 + i;
+            wm.workspaces.push(ws);
+        }
+        let nodes = accessibility_tree(&wm);
+        assert!(nodes.len() <= MAX_ACCESS_NODES + 1, "{} nodes", nodes.len());
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_sanitize_display_canonical_set() {
+        let out = sanitize_display_text("A\u{180b}B\u{206a}C\u{2800}D\u{1bca0}E\u{1d173}F", 64);
+        assert_eq!(out, "ABCDEF");
     }
 }

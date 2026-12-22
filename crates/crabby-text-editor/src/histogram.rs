@@ -121,18 +121,26 @@ impl HistogramDiff {
     }
 }
 
+#[cfg(test)]
 fn split_lines(text: &str) -> Vec<&str> {
+    split_lines_capped(text, usize::MAX).0
+}
+
+/// Split at most `cap` lines, returning the exact total
+/// line count (byte scan) alongside. Collecting every line
+/// before checking MAX_LINES allocated a reference per
+/// 2-byte line on multi-million-line inputs.
+fn split_lines_capped(text: &str, cap: usize) -> (Vec<&str>, usize) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
-        .into_iter()
+    let total = text.bytes().filter(|&b| b == b'\n').count() + usize::from(!text.ends_with('\n'));
+    let lines: Vec<&str> = text
+        .split('\n')
+        .take(total.min(cap))
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
+        .collect();
+    (lines, total)
 }
 
 /// Recursive histogram core over slices with base offsets.
@@ -285,23 +293,23 @@ fn histogram_rec(
 
 /// Histogram-diff two texts (line granularity).
 pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
-    let old = split_lines(old_text);
-    let new = split_lines(new_text);
+    let (old, old_total) = split_lines_capped(old_text, MAX_LINES + 1);
+    let (new, new_total) = split_lines_capped(new_text, MAX_LINES + 1);
     let mut ops = Vec::new();
     let mut stats = HistogramStats::default();
-    if old.len() > MAX_LINES || new.len() > MAX_LINES {
+    if old_total > MAX_LINES || new_total > MAX_LINES {
         // Over cap: honest coarse diff over the capped prefix is
         // not valid, so report delete-all/insert-all counts via
         // stats only and no ops. Callers check `ops.is_empty()`
         // against line counts. (Editor files this size go
         // through largefile policy first.)
-        stats.deleted = old.len();
-        stats.inserted = new.len();
+        stats.deleted = old_total;
+        stats.inserted = new_total;
         stats.coarse_regions = 1;
         return HistogramDiff {
             ops,
-            old_lines: old.len(),
-            new_lines: new.len(),
+            old_lines: old_total,
+            new_lines: new_total,
             stats,
         };
     }
@@ -437,6 +445,11 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
 /// diff (Dice over equal lines): 1.0 identical, 0.0 disjoint.
 /// For rename/copy detection thresholds.
 pub fn similarity(old_text: &str, new_text: &str) -> f64 {
+    // Identical texts are 1.0 even over the line cap, where
+    // the coarse diff reports zero equal lines.
+    if old_text == new_text {
+        return 1.0;
+    }
     let d = histogram_diff(old_text, new_text);
     let total = d.old_lines + d.new_lines;
     if total == 0 {
@@ -795,5 +808,19 @@ mod tests {
         let old_text = old_lines.join("\n");
         let new_text = new_lines.join("\n");
         check(&old_text, &new_text);
+    }
+
+    #[test]
+    fn proof6_histogram_over_cap_counts_and_similarity() {
+        let text = "x\n".repeat(MAX_LINES + 1);
+        assert_eq!(similarity(&text, &text), 1.0);
+        let d = histogram_diff(&text, "y\n");
+        assert_eq!(d.old_lines, MAX_LINES + 1);
+        assert_eq!(d.stats.deleted, MAX_LINES + 1);
+        assert!(d.ops.is_empty());
+        // Millions of short lines: counted, not collected.
+        let huge = "a\n".repeat(2_000_000);
+        let d = histogram_diff(&huge, &huge);
+        assert_eq!(d.old_lines, 2_000_000);
     }
 }

@@ -389,9 +389,18 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 /// Total polyline length. Non-finite points are skipped
 /// (the segments either side of one are not joined).
 pub fn path_length(points: &[(f32, f32)]) -> f32 {
-    clean_path(points)
+    // Iterate the original windows: cleaning first would join
+    // the segments either side of a dropped non-finite point
+    // into a segment that was never in the path.
+    points
+        .iter()
+        .take(MAX_PATH_POINTS)
+        .collect::<Vec<_>>()
         .windows(2)
-        .map(|w| dist(w[0], w[1]))
+        .filter_map(|w| match (sane_point(*w[0]), sane_point(*w[1])) {
+            (Some(a), Some(b)) => Some(dist(a, b)),
+            _ => None,
+        })
         .sum()
 }
 
@@ -1040,6 +1049,13 @@ pub fn quantize_dithered(
         return 0;
     }
     let palette = &palette[..palette.len().min(1024)];
+    // Pixels x palette product budget: nearest-colour
+    // scans the whole palette per pixel (1.7e10 distance
+    // evaluations at the separate caps, proof round 7).
+    const MAX_DITHER_WORK: u64 = 536_870_912;
+    if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
+        return 0;
+    }
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let strength = clamp_or(strength, 0.0, 1.0, 1.0);
     let mut changed = 0usize;
@@ -1101,7 +1117,16 @@ pub fn quantize_dithered(
             }
             canvas.pixels[i] = out;
             let nc = channels(nearest);
-            let residual = [rgb[0] - nc[1], rgb[1] - nc[2], rgb[2] - nc[3]];
+            // Scale the diffused residual by alpha: a nearly
+            // transparent pixel must not push an opaque
+            // neighbour across a palette boundary as if it
+            // were opaque (alpha 0 is skipped entirely above).
+            let k = a as f32 / 255.0;
+            let residual = [
+                (rgb[0] - nc[1]) * k,
+                (rgb[1] - nc[2]) * k,
+                (rgb[2] - nc[3]) * k,
+            ];
             for &(dx, dy, weight) in taps {
                 let nx = x + if reverse { -dx } else { dx };
                 let ny = y + dy;
@@ -1473,12 +1498,19 @@ pub fn frame_diff(a: &Canvas, b: &Canvas) -> Option<FrameDiff> {
     }
     let (mut changed, mut delta_sum) = (0usize, 0f64);
     let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    // Premultiplied comparison: different stored RGB under
+    // alpha 0 is not a visible change.
+    let premul = |px: u32| -> [f32; 4] {
+        let c = channels(px);
+        let k = c[0] / 255.0;
+        [c[0], c[1] * k, c[2] * k, c[3] * k]
+    };
     for (i, (pa, pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
-        if pa == pb {
+        let (ca, cb) = (premul(*pa), premul(*pb));
+        if ca == cb {
             continue;
         }
         changed += 1;
-        let (ca, cb) = (channels(*pa), channels(*pb));
         delta_sum += (0..4).map(|ch| (ca[ch] - cb[ch]).abs() as f64).sum::<f64>() / 4.0;
         let (x, y) = (i as u32 % a.width, i as u32 / a.width);
         bounds = Some(match bounds {
@@ -1638,16 +1670,20 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
         return false;
     }
     let (w, h) = (canvas.width, canvas.height);
-    let blend = blend.min(w / 2).min(h / 2);
-    if blend == 0 {
+    // Per-axis blends: a 1xN canvas can still blend its rows
+    // (and Nx1 its columns). A shared min() made blend 0 and
+    // reported seamless without touching the seam.
+    let blend_x = blend.min(w / 2);
+    let blend_y = blend.min(h / 2);
+    if blend_x == 0 && blend_y == 0 {
         return true;
     }
     // Columns first, then rows on the result (corners get
     // both blends, which keeps all four edges consistent).
     let src = canvas.pixels.clone();
     for y in 0..h {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_x {
+            let t = 0.5 * (1.0 - i as f32 / blend_x as f32);
             let left = src[(y * w + i) as usize];
             let right = src[(y * w + (w - 1 - i)) as usize];
             canvas.pixels[(y * w + i) as usize] = mix_px(left, right, t);
@@ -1656,8 +1692,8 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
     }
     let src = canvas.pixels.clone();
     for x in 0..w {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_y {
+            let t = 0.5 * (1.0 - i as f32 / blend_y as f32);
             let top = src[(i * w + x) as usize];
             let bottom = src[((h - 1 - i) * w + x) as usize];
             canvas.pixels[(i * w + x) as usize] = mix_px(top, bottom, t);

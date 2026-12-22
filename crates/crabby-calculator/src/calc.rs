@@ -229,6 +229,25 @@ impl Calculator {
         self.ends_with_constant()
     }
 
+    /// Ends with an incomplete exponent (`1e`, `1e-`,
+    /// `2.5e+`): one number token still being typed. Keys
+    /// that would append a new operand/call must stay inert
+    /// here instead of merging into the token (`1epi`,
+    /// `1esin(`); a digit completes the exponent.
+    fn ends_with_incomplete_exponent(&self) -> bool {
+        let Some(tok) = self.current_number_token() else {
+            return false;
+        };
+        let bytes = tok.as_bytes();
+        let last = bytes[bytes.len() - 1];
+        if matches!(last, b'e' | b'E') {
+            return bytes.len() > 1;
+        }
+        matches!(last, b'+' | b'-')
+            && bytes.len() > 2
+            && matches!(bytes[bytes.len() - 2], b'e' | b'E')
+    }
+
     /// Ends with a named constant (`pi`, `tau`, `phi`, `egamma`, or a
     /// standalone `e`) as a whole token. The `e` of an
     /// incomplete exponent (`1e`) and identifier suffixes
@@ -306,18 +325,68 @@ impl Calculator {
     fn press_inner(&mut self, key: Key) {
         match key {
             Key::Digit(d) => {
+                // Out-of-range digits are inert, like bogus
+                // Func/Constant names: clamping Digit(10) to 9
+                // would fabricate a digit the caller never sent.
+                if d > 9 {
+                    return;
+                }
                 self.start_fresh_if_evaluated();
-                // A lone leading zero is replaced, not extended.
-                if self.current_number_token() == Some("0") {
+                // A digit after a trailing identifier is decided
+                // before the number-token rules, because a
+                // digit-suffixed function name (`log10`,
+                // `besselj0`) otherwise looks like a number token
+                // (even a lone leading zero). Outer `Some` means
+                // handled; the inner value is the separator to
+                // insert before the digit, if any.
+                let digit_action: Option<Option<char>> = match trailing_identifier(&self.expr) {
+                    Some((name, _)) if digit_continues_function_name(name, d) => {
+                        // Typing `log2` / `log10` / `atan2`:
+                        // the digit is part of the function
+                        // name, not its argument.
+                        Some(None)
+                    }
+                    Some((name, name_start)) if is_function(name) => {
+                        // Typing `sin5` opens the call,
+                        // matching the Func key, instead of
+                        // manufacturing the unknown identifier
+                        // `sin5`. The infix `mod` keyword
+                        // takes a space instead (`5 mod 3`,
+                        // not `5 mod(3`).
+                        Some(Some(
+                            if name == "mod" && mod_is_infix(&self.expr, name_start) {
+                                ' '
+                            } else {
+                                '('
+                            },
+                        ))
+                    }
+                    Some(_) if self.current_number_token().is_none() => {
+                        // `pi` then 5 is pi*5, and any other
+                        // trailing identifier is separated
+                        // rather than merged into (`x5`,
+                        // `foo5`). An incomplete exponent
+                        // (`1e`) has a number token, so its
+                        // exponent digit still appends below.
+                        Some(Some('*'))
+                    }
+                    _ => None,
+                };
+                if let Some(separator) = digit_action {
+                    if let Some(sep) = separator {
+                        self.expr.push(sep);
+                    }
+                } else if self.current_number_token() == Some("0") {
+                    // A lone leading zero is replaced, not extended.
                     self.expr.pop();
                 } else if self.ends_with_constant()
                     || (self.ends_with_operand() && self.current_number_token().is_none())
                 {
-                    // `pi` then 5 is pi*5, `(2)` then 3 is (2)*3:
-                    // never manufacture an invalid expression.
+                    // `(2)` then 3 is (2)*3: never manufacture
+                    // an invalid expression.
                     self.expr.push('*');
                 }
-                self.expr.push((b'0' + d.min(9)) as char);
+                self.expr.push((b'0' + d) as char);
             }
             Key::Dot => {
                 self.start_fresh_if_evaluated();
@@ -350,6 +419,9 @@ impl Calculator {
                 }
             }
             Key::LParen => {
+                if self.ends_with_incomplete_exponent() {
+                    return;
+                }
                 self.start_fresh_if_evaluated();
                 self.expr.push('(');
             }
@@ -422,6 +494,9 @@ impl Calculator {
                 if !is_function(name) || is_multi_arg_function(name) {
                     return;
                 }
+                if self.ends_with_incomplete_exponent() {
+                    return;
+                }
                 self.error = None;
                 if self.ends_with_operand() {
                     self.expr = format!("{name}({})", self.closed_expr());
@@ -433,6 +508,9 @@ impl Calculator {
             }
             Key::MultiFunc(name) => {
                 if !is_multi_arg_function(name) {
+                    return;
+                }
+                if self.ends_with_incomplete_exponent() {
                     return;
                 }
                 self.error = None;
@@ -456,6 +534,9 @@ impl Calculator {
             }
             Key::Constant(name) => {
                 if !matches!(name, "pi" | "e" | "tau" | "phi") {
+                    return;
+                }
+                if self.ends_with_incomplete_exponent() {
                     return;
                 }
                 self.start_fresh_if_evaluated();
@@ -508,11 +589,45 @@ impl Calculator {
                     // Recall replaces the number being typed, or
                     // multiplies a complete operand: it must
                     // never merge digits into it (2 then MR(50)
-                    // is not 250).
-                    if let Some(tok) = self.current_number_token() {
-                        let n = tok.len();
-                        self.expr.truncate(self.expr.len() - n);
-                    } else if self.ends_with_operand() {
+                    // is not 250). An incomplete exponent (`2e`,
+                    // `2e-`) is part of that number token, so it
+                    // is replaced whole rather than completed
+                    // into `2e50`. A bare function name opens its
+                    // call (`sin` + MR is `sin(50`, not the
+                    // unknown identifier `sin50`); the infix
+                    // `mod` keyword takes a space. Any other
+                    // trailing identifier is separated with `*`.
+                    let trailing = trailing_identifier(&self.expr)
+                        .map(|(name, start)| (name.to_string(), start));
+                    if let Some((name, name_start)) = trailing.filter(|(name, _)| is_function(name))
+                    {
+                        if name == "mod" && mod_is_infix(&self.expr, name_start) {
+                            self.expr.push(' ');
+                        } else {
+                            self.expr.push('(');
+                        }
+                    } else if let Some(tok) = self.current_number_token() {
+                        // Only replace a standalone number: one
+                        // glued to an identifier or a closing
+                        // operand (`sin5`, `(2)5` from a paste)
+                        // is separated instead, so the recalled
+                        // digits never merge into it either.
+                        let start = self.expr.len() - tok.len();
+                        let glued = self.expr[..start].chars().last().is_some_and(|c| {
+                            c.is_ascii_alphabetic() || matches!(c, '_' | ')' | '!' | '%')
+                        });
+                        if glued {
+                            self.expr.push('*');
+                        } else {
+                            self.expr.truncate(start);
+                        }
+                    } else if self.ends_with_operand()
+                        || self
+                            .expr
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    {
                         self.expr.push('*');
                     }
                     self.expr.push_str(&plain_number(self.memory));
@@ -663,7 +778,39 @@ impl Calculator {
             i -= 1;
         }
         if i == bytes.len() {
-            return None;
+            // An incomplete exponent is still the number being
+            // typed: `2e` / `2e-` is one token, so recall
+            // replaces it whole (never `2e50`), ClearEntry
+            // clears it whole, and Dot stays inert. The `e`
+            // must follow a digit or dot, so the constant `e`
+            // and identifier suffixes (`xe`) do not count.
+            if bytes.is_empty() {
+                return None;
+            }
+            let exp_mark = if matches!(bytes[bytes.len() - 1], b'e' | b'E') {
+                bytes.len() - 1
+            } else if bytes.len() >= 2
+                && matches!(bytes[bytes.len() - 1], b'+' | b'-')
+                && matches!(bytes[bytes.len() - 2], b'e' | b'E')
+            {
+                bytes.len() - 2
+            } else {
+                return None;
+            };
+            if exp_mark == 0
+                || !(bytes[exp_mark - 1].is_ascii_digit() || bytes[exp_mark - 1] == b'.')
+            {
+                return None;
+            }
+            let mut start = exp_mark;
+            while start > 0
+                && (bytes[start - 1].is_ascii_digit()
+                    || bytes[start - 1] == b'.'
+                    || bytes[start - 1] == b',')
+            {
+                start -= 1;
+            }
+            return Some(&self.expr[start..]);
         }
         // Scientific notation is one token: in `1e-5` / `1.5e3`
         // the trailing digits are the exponent, so ClearEntry,
@@ -740,8 +887,11 @@ impl Calculator {
     }
 
     /// Type a character (keyboard/paste path). Returns whether it
-    /// was accepted into the expression.
+    /// was accepted into the expression: inert keys (a stray
+    /// `)`/`+`/`%`/`,` on a fresh calculator, a digit at the
+    /// expression cap) report `false`, not success.
     pub fn type_char(&mut self, c: char) -> bool {
+        let before = (self.expr.clone(), self.just_evaluated, self.history.len());
         match c {
             '0'..='9' => self.press(Key::Digit(c as u8 - b'0')),
             '.' => self.press(Key::Dot),
@@ -761,7 +911,13 @@ impl Calculator {
                 // expression, so it is inert.
                 self.error = None;
                 self.just_evaluated = false;
-                if (self.comma_available() || self.current_number_token().is_some())
+                // Grouping only directly after a digit: an
+                // incomplete exponent token (`1e`, `1e-`) must
+                // not gain a comma either.
+                if (self.comma_available()
+                    || self
+                        .current_number_token()
+                        .is_some_and(|tok| tok.ends_with(|c: char| c.is_ascii_digit())))
                     && self.expr.len() < MAX_EXPRESSION_CHARS
                 {
                     self.expr.push(',');
@@ -772,16 +928,20 @@ impl Calculator {
             'a'..='z' | 'A'..='Z' => {
                 self.start_fresh_if_evaluated();
                 // `pi` then typing `sin(` is pi*sin(, not the
-                // identifier `pisin(`. (`e` is exempt: it may
-                // be the start of typing `exp(`.)
-                let star = ["pi", "tau", "phi"].iter().any(|name| {
-                    self.expr.strip_suffix(name).is_some_and(|head| {
-                        !head
-                            .chars()
-                            .last()
-                            .is_some_and(|h| h.is_ascii_alphabetic() || h == '_')
-                    })
-                });
+                // identifier `pisin(`; likewise every named
+                // constant (`egamma` then `s` is `egamma*s`).
+                // (Bare `e` is exempt: it may be the start of
+                // typing `exp(` or `egamma` itself.)
+                let star = ["catalan", "egamma", "apery", "pi", "tau", "phi"]
+                    .iter()
+                    .any(|name| {
+                        self.expr.strip_suffix(name).is_some_and(|head| {
+                            !head
+                                .chars()
+                                .last()
+                                .is_some_and(|h| h.is_ascii_alphabetic() || h == '_')
+                        })
+                    });
                 if self.expr.len() + usize::from(star) < MAX_EXPRESSION_CHARS {
                     if star {
                         self.expr.push('*');
@@ -792,8 +952,52 @@ impl Calculator {
             ' ' => {}
             _ => return false,
         }
-        true
+        before != (self.expr.clone(), self.just_evaluated, self.history.len())
     }
+}
+
+/// The identifier at the end of `expr`, with the byte index
+/// where it starts, if the expression ends with one. A digit
+/// prefix is implicit multiplication, not part of the name
+/// (`2sin` ends with `sin`); a digit suffix is part of it
+/// (`log10`, `e5`). A pure number ends with no identifier.
+fn trailing_identifier(expr: &str) -> Option<(&str, usize)> {
+    let bytes = expr.as_bytes();
+    let mut seg_start = bytes.len();
+    while seg_start > 0
+        && (bytes[seg_start - 1].is_ascii_alphanumeric() || bytes[seg_start - 1] == b'_')
+    {
+        seg_start -= 1;
+    }
+    let offset = expr[seg_start..].find(|c: char| c.is_ascii_alphabetic() || c == '_')?;
+    Some((&expr[seg_start + offset..], seg_start + offset))
+}
+
+/// Whether appending digit `d` to `name` continues spelling a
+/// digit-suffixed function name (`log` + `2`, `log1` + `0`
+/// for `log10`, `atan` + `2`, `besselj` + `0`), as opposed to
+/// supplying that function's argument. Only the names that
+/// contain a digit need listing; every other function name
+/// is decided by [`is_function`].
+fn digit_continues_function_name(name: &str, d: u8) -> bool {
+    const DIGIT_NAMES: &[&str] = &[
+        "log2", "log10", "log1p", "exp2", "expm1", "atan2", "besselj0", "besselj1", "besseli0",
+        "besseli1", "expinte1",
+    ];
+    DIGIT_NAMES.iter().any(|full| {
+        full.len() > name.len() && full.starts_with(name) && full.as_bytes()[name.len()] == b'0' + d
+    })
+}
+
+/// Whether a trailing `mod` (starting at `name_start`) is the
+/// infix keyword after a complete operand (`5 mod`), rather
+/// than the `mod(a, b)` function at an operand start.
+fn mod_is_infix(expr: &str, name_start: usize) -> bool {
+    expr[..name_start]
+        .trim_end()
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ')' | '!' | '%' | '.'))
 }
 
 /// Whether the innermost unclosed `(` in `expr` directly
@@ -949,6 +1153,11 @@ pub fn error_label(e: &CalcError) -> String {
 /// Keep only characters the engine understands (paste path).
 /// Common calculator glyphs are translated, not dropped:
 /// dropping `×` from `2×3` would silently merge it into `23`.
+/// Unknown characters become a space for the same reason:
+/// dropping `&` from `2&3` would merge it into `23`, while
+/// `2 3` is refused by the engine — an honest error instead
+/// of a silent value change. (This also turns pasted tabs,
+/// newlines and other whitespace into plain spaces.)
 /// Output is capped at [`MAX_SANITIZED_CHARS`] characters.
 pub fn sanitize(input: &str) -> String {
     let mut out = String::new();
@@ -978,7 +1187,7 @@ pub fn sanitize(input: &str) -> String {
             'φ' => out.push_str("phi"),
             '√' => out.push_str("sqrt"),
             '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
-            _ => {}
+            _ => out.push(' '),
         }
         if out.len() > MAX_SANITIZED_CHARS {
             break;

@@ -32,7 +32,7 @@
 //! closed; forged public-field values are re-validated
 //! iteratively before bounded recursion; slicing is char-boundary
 //! safe and inflatable arithmetic is checked/saturating.
-use crate::leap17::{validate_json_value, JsonValue};
+use crate::leap17::{json_scalar_bytes, validate_json_value, JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -1618,6 +1618,12 @@ fn fold_block_lines(lines: &[String]) -> String {
 /// Emit a data value as block-style YAML.
 pub fn emit_yaml(value: &JsonValue) -> Res<String> {
     validate_json_value(value).map_err(|e| err(e.message))?;
+    // Aggregate scalar precheck, as in serialize_json: the
+    // post-write cap alone let forged values expand to
+    // nodes x string-cap bytes first.
+    if json_scalar_bytes(value) > MAX_LEAP18_BYTES {
+        return Err(err("emitted YAML exceeds cap"));
+    }
     let mut out = String::new();
     emit_yaml_block(value, 0, &mut out)?;
     if out.len() > MAX_LEAP18_BYTES {

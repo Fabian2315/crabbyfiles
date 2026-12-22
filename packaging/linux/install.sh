@@ -122,6 +122,12 @@ bounded_read() { # path cap -> stdout; rc1 unusable/oversize
 # anything is installed or removed.
 check_manifest() {
     [[ -e "$MANIFEST" || -L "$MANIFEST" ]] || return 0
+    # Selective uninstall rewrites the manifest in place: a
+    # hardlinked manifest would truncate the other link.
+    if [[ -f "$MANIFEST" && "$(stat -c %h -- "$MANIFEST" 2>/dev/null || echo 1)" != 1 ]]; then
+        echo "error: refusing hardlinked manifest '$MANIFEST'" >&2
+        exit 1
+    fi
     bounded_read "$MANIFEST" 65536 >/dev/null || {
         echo "error: refusing manifest '$MANIFEST' (not a regular file or over 65536 bytes)" >&2
         exit 1
@@ -145,9 +151,29 @@ CATALOG_TEXT="$(bounded_read "$CATALOG" 262144)" || {
 # Tab is IFS whitespace and would collapse the catalog's empty
 # MimeType/ExecArgs fields; translate to \037 (unit separator)
 # so empty fields survive the read.
+SEEN_HEADER=0 CORE_ROWS=0
 while IFS=$'\037' read -r id binary display group categories comment \
         nodisplay generic mimetype keywords execargs package terminal; do
-    case "$id" in ''|'#'*|id) continue ;; esac
+    case "$id" in ''|'#'*) continue ;; esac
+    # The header is the first data line and names every column
+    # in order: a renamed/duplicated/second header means this
+    # is not the catalog shape the positional parse assumes.
+    if [[ "$SEEN_HEADER" == 0 ]]; then
+        if [[ "$id" != id || "$binary" != binary || "$display" != display \
+                || "$group" != group || "$categories" != categories \
+                || "$comment" != comment || "$nodisplay" != nodisplay \
+                || "$generic" != generic || "$mimetype" != mimetype \
+                || "$keywords" != keywords || "$execargs" != execargs \
+                || "$package" != package || "$terminal" != terminal ]]; then
+            echo "error: catalog header must be id/binary/display/group/categories/comment/nodisplay/generic/mimetype/keywords/execargs/package/terminal" >&2
+            exit 1
+        fi
+        SEEN_HEADER=1
+        continue
+    fi
+    if [[ "$id" == id ]]; then
+        echo "error: catalog has a second header row" >&2; exit 1
+    fi
     # Ids/binaries become path components under the prefix on
     # install AND uninstall (rm): a catalog row spelling
     # ../../etc/cron.d/x must refuse here, not aim those writes
@@ -171,6 +197,32 @@ while IFS=$'\037' read -r id binary display group categories comment \
         echo "error: catalog row '$id' has bad terminal '$terminal'" >&2
         exit 1 ;;
     esac
+    # Remaining fields land verbatim in generated .desktop
+    # entries (Name/GenericName/Comment/Categories/MimeType/
+    # Keywords/Exec): closed shapes only, no control chars,
+    # no display that is not a plain shortcut name, execargs
+    # only the field codes the catalog checker allows.
+    if [[ -z "$display" || -z "$comment" || -z "$generic" \
+            || "$display" == *[[:cntrl:]/\\:\*\?\"\<\>\|]* \
+            || "$display" == .* || "$display" == *. \
+            || "$display" == ' '* || "$display" == *' ' \
+            || "$comment" == *[[:cntrl:]]* \
+            || "$generic" == *[[:cntrl:]]* ]]; then
+        echo "error: catalog row '$id' has unsafe display/comment/generic" >&2
+        exit 1
+    fi
+    if [[ ! "$categories" =~ ^([A-Za-z]+\;)+$ \
+            || ! "$keywords" =~ ^([a-z0-9][a-z0-9\ -]*\;)*$ \
+            || ! "$mimetype" =~ ^([a-z0-9][a-z0-9+.-]*/[a-z0-9][a-z0-9+.-]*\;)*$ \
+            || ! "$package" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        echo "error: catalog row '$id' has malformed categories/keywords/mimetype/package" >&2
+        exit 1
+    fi
+    case "$execargs" in ''|%F|%U) ;; *)
+        echo "error: catalog row '$id' has bad execargs '$execargs'" >&2
+        exit 1 ;;
+    esac
+    [[ "$group" == core ]] && CORE_ROWS=$((CORE_ROWS + 1))
     for seen in "${IDS[@]:-}"; do
         if [[ "$seen" == "$id" ]]; then
             echo "error: catalog has duplicate id '$id'" >&2; exit 1
@@ -181,6 +233,11 @@ while IFS=$'\037' read -r id binary display group categories comment \
             echo "error: catalog has duplicate binary '$binary'" >&2; exit 1
         fi
     done
+    for seen in "${DISPLAYS[@]:-}"; do
+        if [[ "${seen,,}" == "${display,,}" ]]; then
+            echo "error: catalog has duplicate display '$display'" >&2; exit 1
+        fi
+    done
     IDS+=("$id") BINARIES+=("$binary") DISPLAYS+=("$display")
     APP_GROUPS+=("$group") CATEGORIES+=("$categories") COMMENTS+=("$comment")
     NODISPLAY+=("$nodisplay") GENERICS+=("$generic")
@@ -189,6 +246,8 @@ while IFS=$'\037' read -r id binary display group categories comment \
 done < <(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 [[ "${#IDS[@]}" -gt 0 ]] || {
     echo "error: catalog '$CATALOG' has no app rows" >&2; exit 1; }
+[[ "$CORE_ROWS" == 1 ]] || {
+    echo "error: catalog '$CATALOG' must have exactly one core row (got $CORE_ROWS)" >&2; exit 1; }
 
 icon_asset_name() { # binary -> suite SVG basename (no ext)
     # Per-app icons live in assets/icons/suite/; a few asset names
@@ -367,8 +426,17 @@ for sub in bin share share/applications share/icons \
         share/icons/hicolor share/icons/hicolor/scalable \
         share/icons/hicolor/scalable/apps share/crabbyfiles \
         share/nautilus share/nautilus/scripts share/kio \
-        share/kio/servicemenus share/nemo share/nemo/actions \
-        share/crabbyfiles/installed-apps.txt \
+        share/kio/servicemenus share/nemo share/nemo/actions; do
+    if [[ -L "$PREFIX/$sub" ]]; then
+        echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+    # An existing non-directory component (regular file, fifo)
+    # would fail mid-install after earlier apps landed.
+    if [[ -e "$PREFIX/$sub" && ! -d "$PREFIX/$sub" ]]; then
+        echo "error: refusing non-directory prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+done
+for sub in share/crabbyfiles/installed-apps.txt \
         share/crabbyfiles/installed-apps.txt.tmp; do
     if [[ -L "$PREFIX/$sub" ]]; then
         echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
@@ -379,6 +447,9 @@ for size in $SIZES; do
             "share/icons/hicolor/${size}x${size}/apps"; do
         if [[ -L "$PREFIX/$sub" ]]; then
             echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+        fi
+        if [[ -e "$PREFIX/$sub" && ! -d "$PREFIX/$sub" ]]; then
+            echo "error: refusing non-directory prefix component '$PREFIX/$sub'" >&2; exit 1
         fi
     done
 done
@@ -558,6 +629,13 @@ fi
 for dest in "${DESTS[@]}"; do
     if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
         echo "error: refusing install destination '$dest' (symlink or not a regular file)" >&2
+        exit 1
+    fi
+    # Generated desktops/manifest are written by redirect,
+    # which truncates a hardlinked destination's other link
+    # outside the prefix.
+    if [[ -f "$dest" && "$(stat -c %h -- "$dest" 2>/dev/null || echo 1)" != 1 ]]; then
+        echo "error: refusing hardlinked install destination '$dest'" >&2
         exit 1
     fi
 done

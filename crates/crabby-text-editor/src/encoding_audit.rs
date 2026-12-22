@@ -393,7 +393,8 @@ pub struct LineEndingPlan {
 
 impl LineEndingCensus {
     pub fn total_endings(&self) -> usize {
-        self.crlf + self.lf + self.cr
+        // Fields are pub; forged counts saturate, never wrap.
+        self.crlf.saturating_add(self.lf).saturating_add(self.cr)
     }
 
     /// What converting every ending to `target` would do,
@@ -406,13 +407,17 @@ impl LineEndingCensus {
             LineEnding::Cr => (1, self.cr),
             LineEnding::Lf | LineEnding::Mixed => (1, self.lf),
         };
-        let ending_bytes = self.crlf * 2 + self.lf + self.cr;
+        let ending_bytes = self
+            .crlf
+            .saturating_mul(2)
+            .saturating_add(self.lf)
+            .saturating_add(self.cr);
         let body_bytes = byte_len.saturating_sub(ending_bytes);
         LineEndingPlan {
             target,
             endings_to_change: self.total_endings().saturating_sub(same),
             bytes_before: byte_len,
-            bytes_after: body_bytes + self.total_endings() * target_len,
+            bytes_after: body_bytes.saturating_add(self.total_endings().saturating_mul(target_len)),
         }
     }
 }
@@ -699,5 +704,15 @@ mod tests {
         assert!(text.leading_bom_char);
         assert_eq!(text.replacement_chars, 1);
         assert_eq!(text.non_ascii_chars, 3);
+    }
+    #[test]
+    fn proof4_forged_census_saturates() {
+        let census = LineEndingCensus {
+            crlf: usize::MAX / 2 + 1,
+            ..Default::default()
+        };
+        let plan = census.conversion_plan(0, LineEnding::Lf);
+        assert_eq!(plan.bytes_after, usize::MAX / 2 + 1);
+        assert_eq!(census.total_endings(), usize::MAX / 2 + 1);
     }
 }
