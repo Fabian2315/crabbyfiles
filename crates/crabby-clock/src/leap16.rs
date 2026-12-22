@@ -568,11 +568,17 @@ pub fn ntp_decode16(bytes: &[u8]) -> Option<NtpPacket16> {
         if packet.extensions.len() >= MAX_NTP_EXTENSIONS16 {
             return None;
         }
-        // Strip zero padding from the stored value, but keep
-        // at least the bytes up to the last non-zero one.
+        // Strip at most the 0-3 alignment padding bytes:
+        // trailing zeros beyond that are real value bytes
+        // (cookie material), and stripping them shrank the
+        // field on re-encode.
         let mut value = bytes[at + 4..at + field_len].to_vec();
-        while value.last() == Some(&0) {
-            value.pop();
+        for _ in 0..3 {
+            if value.last() == Some(&0) {
+                value.pop();
+            } else {
+                break;
+            }
         }
         let _ = field_type;
         packet.extensions.push(NtpExtension16 { field_type, value });
@@ -865,7 +871,11 @@ pub fn nmea_parse_sentence16(text: &str) -> Option<NmeaSentence16> {
     if nmea_checksum16(body) != expected {
         return None;
     }
-    if body.is_empty() || !body.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'$' && b != b'*')
+    {
         return None;
     }
     let mut parts = body.split(',');
@@ -875,12 +885,12 @@ pub fn nmea_parse_sentence16(text: &str) -> Option<NmeaSentence16> {
         return None;
     }
     let (talker, kind) = if let Some(rest) = head.strip_prefix('P') {
-        if rest.is_empty() {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
         ("P".to_string(), rest.to_string())
     } else {
-        if head.len() != 5 || !head.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if head.len() != 5 || !head.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
         (head[..2].to_string(), head[2..].to_string())
@@ -926,8 +936,9 @@ pub fn nmea_parse_time16(field: &str) -> Option<(u32, f64)> {
     let hh: u32 = hms[0..2].parse().ok()?;
     let mm: u32 = hms[2..4].parse().ok()?;
     let ss: u32 = hms[4..6].parse().ok()?;
-    // ss == 60 is a leap second; receivers do emit it.
-    if hh > 23 || mm > 59 || ss > 60 {
+    // ss == 60 is a leap second, only ever 23:59:60;
+    // receivers do emit that, but 12:00:60 is corrupt.
+    if hh > 23 || mm > 59 || ss > 60 || (ss == 60 && (hh != 23 || mm != 59)) {
         return None;
     }
     Some((hh * 3_600 + mm * 60 + ss.min(59), frac))
@@ -951,7 +962,12 @@ pub fn nmea_parse_date16(field: &str) -> Option<CivilDate> {
 /// Returns signed decimal degrees.
 pub fn nmea_parse_coordinate16(field: &str, hemisphere: &str, is_latitude: bool) -> Option<f64> {
     let (whole, frac) = match field.split_once('.') {
-        Some((w, f)) => (w, f),
+        Some((w, f)) => {
+            if f.is_empty() {
+                return None;
+            }
+            (w, f)
+        }
         None => (field, ""),
     };
     let degree_digits = if is_latitude { 2 } else { 3 };
@@ -1025,7 +1041,57 @@ fn parse_f64_field16(sentence: &NmeaSentence16, index: usize) -> Option<f64> {
 }
 
 fn parse_u32_field16(sentence: &NmeaSentence16, index: usize) -> Option<u32> {
-    sentence.field16(index)?.parse().ok()
+    let field = sentence.field16(index)?;
+    if !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+/// Optional numeric field: absent is `Some(None)`, but a
+/// present field that does not parse (or is out of the
+/// caller's range) refuses the whole sentence instead of
+/// silently reading as "no data".
+fn opt_f64_field16(
+    sentence: &NmeaSentence16,
+    index: usize,
+    lo: f64,
+    hi: f64,
+) -> Option<Option<f64>> {
+    match sentence.field16(index) {
+        None => Some(None),
+        Some(_) => parse_f64_field16(sentence, index)
+            .filter(|v| (lo..=hi).contains(v))
+            .map(Some),
+    }
+}
+
+/// Coordinate + hemisphere pair: both absent is no
+/// position; exactly one present is corrupt.
+fn coord_pair16(
+    sentence: &NmeaSentence16,
+    value_index: usize,
+    hemisphere_index: usize,
+    is_latitude: bool,
+) -> Option<Option<f64>> {
+    match (
+        sentence.field16(value_index),
+        sentence.field16(hemisphere_index),
+    ) {
+        (None, None) => Some(None),
+        (Some(v), Some(h)) => nmea_parse_coordinate16(v, h, is_latitude).map(Some),
+        _ => None,
+    }
+}
+
+/// A units/mode field, when present, must be exactly the
+/// expected token.
+fn expect_field16(sentence: &NmeaSentence16, index: usize, expected: &str) -> Option<()> {
+    match sentence.field16(index) {
+        None => Some(()),
+        Some(value) if value == expected => Some(()),
+        Some(_) => None,
+    }
 }
 
 /// GGA fix quality label.
@@ -1082,24 +1148,30 @@ pub fn nmea_parse_gga16(sentence: &NmeaSentence16) -> Option<NmeaGga16> {
         return None;
     }
     let (time_secs, time_frac) = nmea_parse_time16(sentence.field16(0)?)?;
-    let lat_deg = match (sentence.field16(1), sentence.field16(2)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, true)?),
-        _ => None,
+    let lat_deg = coord_pair16(sentence, 1, 2, true)?;
+    let lon_deg = coord_pair16(sentence, 3, 4, false)?;
+    let quality = parse_u32_field16(sentence, 5)?;
+    if quality > 8 {
+        return None;
+    }
+    // Present-but-invalid satellites/HDOP/units refuse;
+    // they used to fabricate 0 / drop to None / pass.
+    let satellites = match sentence.field16(6) {
+        None => 0,
+        Some(_) => parse_u32_field16(sentence, 6)?,
     };
-    let lon_deg = match (sentence.field16(3), sentence.field16(4)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, false)?),
-        _ => None,
-    };
+    expect_field16(sentence, 9, "M")?;
+    expect_field16(sentence, 11, "M")?;
     Some(NmeaGga16 {
         time_secs,
         time_frac,
         lat_deg,
         lon_deg,
-        quality: parse_u32_field16(sentence, 5)?,
-        satellites: parse_u32_field16(sentence, 6).unwrap_or(0),
-        hdop: parse_f64_field16(sentence, 7),
-        altitude_m: parse_f64_field16(sentence, 8),
-        geoid_sep_m: parse_f64_field16(sentence, 10),
+        quality,
+        satellites,
+        hdop: opt_f64_field16(sentence, 7, 0.0, 1_000.0)?,
+        altitude_m: opt_f64_field16(sentence, 8, -1_000.0, 100_000.0)?,
+        geoid_sep_m: opt_f64_field16(sentence, 10, -1_000.0, 1_000.0)?,
     })
 }
 
@@ -1147,13 +1219,24 @@ pub fn nmea_parse_rmc16(sentence: &NmeaSentence16) -> Option<NmeaRmc16> {
     if status != "A" && status != "V" {
         return None;
     }
-    let lat_deg = match (sentence.field16(2), sentence.field16(3)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, true)?),
-        _ => None,
+    let lat_deg = coord_pair16(sentence, 2, 3, true)?;
+    let lon_deg = coord_pair16(sentence, 4, 5, false)?;
+    // A present-but-invalid date/mode refuses instead of
+    // silently reading as absent; speed/course are
+    // range-checked.
+    let date = match sentence.field16(8) {
+        None => None,
+        Some(field) => Some(nmea_parse_date16(field)?),
     };
-    let lon_deg = match (sentence.field16(4), sentence.field16(5)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, false)?),
-        _ => None,
+    let mode = match sentence.field16(11) {
+        None => None,
+        Some(field) => {
+            let mut chars = field.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => Some(c),
+                _ => return None,
+            }
+        }
     };
     Some(NmeaRmc16 {
         time_secs,
@@ -1161,10 +1244,13 @@ pub fn nmea_parse_rmc16(sentence: &NmeaSentence16) -> Option<NmeaRmc16> {
         active: status == "A",
         lat_deg,
         lon_deg,
-        speed_knots: parse_f64_field16(sentence, 6),
-        course_deg: parse_f64_field16(sentence, 7),
-        date: sentence.field16(8).and_then(nmea_parse_date16),
-        mode: sentence.field16(11).and_then(|s| s.chars().next()),
+        speed_knots: opt_f64_field16(sentence, 6, 0.0, 10_000.0)?,
+        course_deg: match opt_f64_field16(sentence, 7, 0.0, 360.0)? {
+            Some(v) if v >= 360.0 => return None,
+            other => other,
+        },
+        date,
+        mode,
     })
 }
 
@@ -1193,20 +1279,30 @@ pub fn nmea_parse_zda16(sentence: &NmeaSentence16) -> Option<NmeaZda16> {
         return None;
     }
     let (time_secs, _) = nmea_parse_time16(sentence.field16(0)?)?;
-    let day: u32 = sentence.field16(1)?.parse().ok()?;
-    let month: u32 = sentence.field16(2)?.parse().ok()?;
-    let year: i64 = sentence.field16(3)?.parse().ok()?;
+    let day = parse_u32_field16(sentence, 1)?;
+    let month = parse_u32_field16(sentence, 2)?;
+    let year_field = sentence.field16(3)?;
+    if year_field.len() != 4 || !year_field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = year_field.parse().ok()?;
+    // Zone offset: absent reads as 0 (receivers omit
+    // it), present-but-invalid or out of range refuses
+    // instead of fabricating 0.
+    let zone = |index: usize, lo: i32, hi: i32| -> Option<i32> {
+        match sentence.field16(index) {
+            None => Some(0),
+            Some(field) => {
+                let value: i32 = field.parse().ok()?;
+                (lo..=hi).contains(&value).then_some(value)
+            }
+        }
+    };
     Some(NmeaZda16 {
         time_secs,
         date: CivilDate::new(year, month, day)?,
-        zone_hours: sentence
-            .field16(4)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
-        zone_minutes: sentence
-            .field16(5)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
+        zone_hours: zone(4, -13, 14)?,
+        zone_minutes: zone(5, 0, 59)?,
     })
 }
 
@@ -1228,23 +1324,37 @@ pub fn nmea_parse_gsa16(sentence: &NmeaSentence16) -> Option<NmeaGsa16> {
     if sentence.kind != "GSA" {
         return None;
     }
-    let selection = sentence.field16(0)?.chars().next()?;
+    let selection_field = sentence.field16(0)?;
+    if selection_field.len() != 1 {
+        return None;
+    }
+    let selection = selection_field.chars().next()?;
     if selection != 'A' && selection != 'M' {
+        return None;
+    }
+    let fix_type = parse_u32_field16(sentence, 1)?;
+    if !(1..=3).contains(&fix_type) {
         return None;
     }
     let mut prns = Vec::new();
     for i in 2..14 {
-        if let Some(prn) = parse_u32_field16(sentence, i) {
+        if sentence.field16(i).is_some() {
+            // Present-but-invalid, zero, or duplicate PRNs
+            // refuse; they used to be skipped silently.
+            let prn = parse_u32_field16(sentence, i)?;
+            if prn == 0 || prn > 999 || prns.contains(&prn) {
+                return None;
+            }
             prns.push(prn);
         }
     }
     Some(NmeaGsa16 {
         selection,
-        fix_type: parse_u32_field16(sentence, 1)?,
+        fix_type,
         prns,
-        pdop: parse_f64_field16(sentence, 14),
-        hdop: parse_f64_field16(sentence, 15),
-        vdop: parse_f64_field16(sentence, 16),
+        pdop: opt_f64_field16(sentence, 14, 0.0, 1_000.0)?,
+        hdop: opt_f64_field16(sentence, 15, 0.0, 1_000.0)?,
+        vdop: opt_f64_field16(sentence, 16, 0.0, 1_000.0)?,
     })
 }
 
@@ -1271,24 +1381,58 @@ pub fn nmea_parse_gsv16(sentence: &NmeaSentence16) -> Option<NmeaGsv16> {
     if sentence.kind != "GSV" {
         return None;
     }
+    let messages = parse_u32_field16(sentence, 0)?;
+    let message_number = parse_u32_field16(sentence, 1)?;
+    let sats_in_view = parse_u32_field16(sentence, 2)?;
+    if messages == 0 || message_number == 0 || message_number > messages {
+        return None;
+    }
+    // Satellite groups of four fields; one trailing
+    // field is the NMEA 4.1 signal id. A partial group
+    // is corrupt, not ignorable.
+    let group_fields = sentence.fields.len().saturating_sub(3);
+    if group_fields % 4 > 1 {
+        return None;
+    }
     let mut satellites = Vec::new();
     let mut i = 3;
-    while i + 3 < sentence.fields.len() + 1 && satellites.len() < MAX_GSV_SATS16 {
-        let Some(prn) = parse_u32_field16(sentence, i) else {
-            break;
-        };
-        satellites.push(NmeaSatellite16 {
-            prn,
-            elevation_deg: parse_u32_field16(sentence, i + 1).filter(|v| *v <= 90),
-            azimuth_deg: parse_u32_field16(sentence, i + 2).filter(|v| *v < 360),
-            snr_dbhz: parse_u32_field16(sentence, i + 3).filter(|v| *v <= 99),
-        });
+    while i + 3 < sentence.fields.len() + 1 && i + 3 <= 3 + group_fields - group_fields % 4 {
+        if satellites.len() >= MAX_GSV_SATS16 {
+            return None;
+        }
+        let present = (0..4).any(|k| sentence.field16(i + k).is_some());
+        if present {
+            // Out-of-range elevation/azimuth/SNR refuse;
+            // they used to be nulled while the satellite
+            // was still reported.
+            let bounded = |index: usize, hi: u32| -> Option<Option<u32>> {
+                match sentence.field16(index) {
+                    None => Some(None),
+                    Some(_) => parse_u32_field16(sentence, index)
+                        .filter(|v| *v <= hi)
+                        .map(Some),
+                }
+            };
+            let prn = parse_u32_field16(sentence, i)?;
+            if prn == 0 || prn > 999 {
+                return None;
+            }
+            satellites.push(NmeaSatellite16 {
+                prn,
+                elevation_deg: bounded(i + 1, 90)?,
+                azimuth_deg: bounded(i + 2, 359)?,
+                snr_dbhz: bounded(i + 3, 99)?,
+            });
+        }
         i += 4;
     }
+    if satellites.len() > sats_in_view as usize {
+        return None;
+    }
     Some(NmeaGsv16 {
-        messages: parse_u32_field16(sentence, 0)?,
-        message_number: parse_u32_field16(sentence, 1)?,
-        sats_in_view: parse_u32_field16(sentence, 2)?,
+        messages,
+        message_number,
+        sats_in_view,
         satellites,
     })
 }
@@ -1307,20 +1451,26 @@ pub fn nmea_parse_gll16(sentence: &NmeaSentence16) -> Option<NmeaGll16> {
     if sentence.kind != "GLL" {
         return None;
     }
-    let lat_deg = match (sentence.field16(0), sentence.field16(1)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, true)?),
-        _ => None,
-    };
-    let lon_deg = match (sentence.field16(2), sentence.field16(3)) {
-        (Some(v), Some(h)) => Some(nmea_parse_coordinate16(v, h, false)?),
-        _ => None,
-    };
+    let lat_deg = coord_pair16(sentence, 0, 1, true)?;
+    let lon_deg = coord_pair16(sentence, 2, 3, false)?;
     let (time_secs, _) = nmea_parse_time16(sentence.field16(4)?)?;
+    // Status is required and must be A/V; missing or
+    // invalid used to fabricate "inactive".
+    let active = match sentence.field16(5) {
+        Some("A") => true,
+        Some("V") => false,
+        _ => return None,
+    };
+    if let Some(mode) = sentence.field16(6) {
+        if mode.len() != 1 || !mode.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+    }
     Some(NmeaGll16 {
         lat_deg,
         lon_deg,
         time_secs,
-        active: sentence.field16(5) == Some("A"),
+        active,
     })
 }
 
@@ -1336,12 +1486,31 @@ pub fn nmea_parse_vtg16(sentence: &NmeaSentence16) -> Option<NmeaVtg16> {
     if sentence.kind != "VTG" {
         return None;
     }
-    Some(NmeaVtg16 {
-        course_true_deg: parse_f64_field16(sentence, 0),
-        course_magnetic_deg: parse_f64_field16(sentence, 2),
-        speed_knots: parse_f64_field16(sentence, 4),
-        speed_kmh: parse_f64_field16(sentence, 6),
-    })
+    expect_field16(sentence, 1, "T")?;
+    expect_field16(sentence, 3, "M")?;
+    expect_field16(sentence, 5, "N")?;
+    expect_field16(sentence, 7, "K")?;
+    let course = |index: usize| -> Option<Option<f64>> {
+        match opt_f64_field16(sentence, index, 0.0, 360.0)? {
+            Some(v) if v >= 360.0 => None,
+            other => Some(other),
+        }
+    };
+    let parsed = NmeaVtg16 {
+        course_true_deg: course(0)?,
+        course_magnetic_deg: course(2)?,
+        speed_knots: opt_f64_field16(sentence, 4, 0.0, 10_000.0)?,
+        speed_kmh: opt_f64_field16(sentence, 6, 0.0, 20_000.0)?,
+    };
+    // An all-empty VTG is no reading at all.
+    if parsed.course_true_deg.is_none()
+        && parsed.course_magnetic_deg.is_none()
+        && parsed.speed_knots.is_none()
+        && parsed.speed_kmh.is_none()
+    {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Resolve a broadcast 10-bit GPS week number against a
@@ -1449,6 +1618,13 @@ const QUARTZ_MONTH_NAMES16: [&str; 12] = [
 ];
 const QUARTZ_DOW_NAMES16: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
+fn quartz_uint16(token: &str) -> Option<u32> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
+}
+
 fn quartz_value16(token: &str, names: Option<&[&str]>, lo: u32, hi: u32) -> Option<u32> {
     let upper = token.to_ascii_uppercase();
     if let Some(names) = names {
@@ -1456,7 +1632,7 @@ fn quartz_value16(token: &str, names: Option<&[&str]>, lo: u32, hi: u32) -> Opti
             return Some(lo + pos as u32);
         }
     }
-    let value: u32 = token.parse().ok()?;
+    let value: u32 = quartz_uint16(token)?;
     (lo..=hi).contains(&value).then_some(value)
 }
 
@@ -1473,7 +1649,7 @@ fn quartz_field16(field: &str, lo: u32, hi: u32, names: Option<&[&str]>) -> Opti
         }
         let (range_part, step) = match part.split_once('/') {
             Some((r, s)) => {
-                let step: u32 = s.parse().ok()?;
+                let step: u32 = quartz_uint16(s)?;
                 if step == 0 || step > hi - lo + 1 {
                     return None;
                 }
@@ -1519,15 +1695,15 @@ fn quartz_parse_dom16(field: &str) -> Option<QuartzDom16> {
     match upper.as_str() {
         "?" => return Some(QuartzDom16::Unspecified),
         "L" => return Some(QuartzDom16::LastDay),
-        "LW" | "WL" => return Some(QuartzDom16::LastWeekday),
+        "LW" => return Some(QuartzDom16::LastWeekday),
         _ => {}
     }
     if let Some(rest) = upper.strip_prefix("L-") {
-        let n: u32 = rest.parse().ok()?;
+        let n: u32 = quartz_uint16(rest)?;
         return (n <= 30).then_some(QuartzDom16::LastMinus(n));
     }
     if let Some(rest) = upper.strip_suffix('W') {
-        let n: u32 = rest.parse().ok()?;
+        let n: u32 = quartz_uint16(rest)?;
         return (1..=31)
             .contains(&n)
             .then_some(QuartzDom16::NearestWeekday(n));
@@ -1549,7 +1725,7 @@ fn quartz_parse_dow16(field: &str) -> Option<QuartzDow16> {
     }
     if let Some((day, nth)) = upper.split_once('#') {
         let dow = quartz_value16(day, Some(&QUARTZ_DOW_NAMES16), 1, 7)?;
-        let nth: u32 = nth.parse().ok()?;
+        let nth: u32 = quartz_uint16(nth)?;
         return (1..=5)
             .contains(&nth)
             .then_some(QuartzDow16::NthOfMonth(dow, nth));
@@ -1633,9 +1809,59 @@ fn days_in_month16(year: i64, month: u32) -> u32 {
 }
 
 impl QuartzCron16 {
+    /// A forged expression (public fields) must satisfy
+    /// the parser's invariants before any reader trusts
+    /// it: bounded in-range value sets (so the
+    /// hours x minutes x seconds cross product is at
+    /// most one day), valid day-rule variants, and
+    /// exactly one of dom/dow unspecified. Readers
+    /// refuse (empty/false/None) rather than overflow,
+    /// index a weekday table out of bounds, or allocate
+    /// an unbounded cross product.
+    fn valid16(&self) -> bool {
+        let set_ok = |values: &[u32], lo: u32, hi: u32| {
+            !values.is_empty()
+                && values.len() <= (hi - lo + 1) as usize
+                && values.iter().all(|v| (lo..=hi).contains(v))
+        };
+        if !set_ok(&self.seconds, 0, 59)
+            || !set_ok(&self.minutes, 0, 59)
+            || !set_ok(&self.hours, 0, 23)
+            || !set_ok(&self.months, 1, 12)
+        {
+            return false;
+        }
+        if let Some(years) = &self.years {
+            if years.is_empty()
+                || years.len() > 130
+                || years.iter().any(|y| !(1970..=2099).contains(y))
+            {
+                return false;
+            }
+        }
+        let dom_ok = match &self.dom {
+            QuartzDom16::Unspecified | QuartzDom16::LastDay | QuartzDom16::LastWeekday => true,
+            QuartzDom16::Days(days) => set_ok(days, 1, 31),
+            QuartzDom16::LastMinus(n) => *n <= 30,
+            QuartzDom16::NearestWeekday(n) => (1..=31).contains(n),
+        };
+        let dow_ok = match &self.dow {
+            QuartzDow16::Unspecified => true,
+            QuartzDow16::Days(days) => set_ok(days, 1, 7),
+            QuartzDow16::LastOfMonth(dow) => (1..=7).contains(dow),
+            QuartzDow16::NthOfMonth(dow, nth) => (1..=7).contains(dow) && (1..=5).contains(nth),
+        };
+        dom_ok
+            && dow_ok
+            && (self.dom == QuartzDom16::Unspecified) != (self.dow == QuartzDow16::Unspecified)
+    }
+
     /// Sorted seconds-of-day at which the expression fires
     /// on a matching day.
     pub fn times_of_day16(&self) -> Vec<u32> {
+        if !self.valid16() {
+            return Vec::new();
+        }
         let mut times = Vec::new();
         for &h in &self.hours {
             for &m in &self.minutes {
@@ -1650,7 +1876,7 @@ impl QuartzCron16 {
     }
 
     fn day_matches16(&self, date: CivilDate) -> bool {
-        if !self.months.contains(&date.month) {
+        if !self.valid16() || !self.months.contains(&date.month) {
             return false;
         }
         if let Some(years) = &self.years {
@@ -1726,7 +1952,7 @@ impl QuartzCron16 {
     /// Whether the expression fires at `unix` read at the
     /// fixed offset `offset_min` (minutes east of UTC).
     pub fn matches16(&self, unix: i64, offset_min: i32) -> bool {
-        if !bounded_unix16(unix) || offset_min.unsigned_abs() > 14 * 60 {
+        if !bounded_unix16(unix) || !(-12 * 60..=14 * 60).contains(&offset_min) {
             return false;
         }
         let local = unix + i64::from(offset_min) * 60;
@@ -1744,7 +1970,7 @@ impl QuartzCron16 {
     /// fires in that window (e.g. a year field in the
     /// past, or Feb 30).
     pub fn next_after16(&self, after_unix: i64, offset_min: i32) -> Option<i64> {
-        if !bounded_unix16(after_unix) || offset_min.unsigned_abs() > 14 * 60 {
+        if !bounded_unix16(after_unix) || !(-12 * 60..=14 * 60).contains(&offset_min) {
             return None;
         }
         let offset_secs = i64::from(offset_min) * 60;
@@ -1790,6 +2016,9 @@ impl QuartzCron16 {
     /// Plain-English summary of the day rule (the part
     /// Quartz adds over five-field cron).
     pub fn describe_day_rule16(&self) -> String {
+        if !self.valid16() {
+            return "invalid day rule".to_string();
+        }
         match (&self.dom, &self.dow) {
             (QuartzDom16::LastDay, _) => "on the last day of the month".to_string(),
             (QuartzDom16::LastWeekday, _) => "on the last weekday of the month".to_string(),
@@ -2008,7 +2237,7 @@ pub fn karana_name16(index: u32) -> Option<&'static str> {
 /// returns the elements at the instant itself and leaves
 /// sunrise assignment to the caller, who has `solar`.)
 pub fn panchanga16(unix: i64, offset_min: i32) -> Option<Panchanga16> {
-    if !bounded_unix16(unix) || offset_min.unsigned_abs() > 14 * 60 {
+    if !bounded_unix16(unix) || !(-12 * 60..=14 * 60).contains(&offset_min) {
         return None;
     }
     let moon = moon_state14(unix)?;
@@ -2306,7 +2535,11 @@ pub const METEOR_SHOWERS16: &[MeteorShower16] = &[
 /// and reaching zero at the window edge. (Real profiles
 /// are asymmetric; the triangle is the stated model.)
 pub fn meteor_activity16(shower: &MeteorShower16, solar_longitude_deg: f64) -> f64 {
-    if !solar_longitude_deg.is_finite() || shower.window_deg <= 0.0 {
+    if !solar_longitude_deg.is_finite()
+        || !shower.window_deg.is_finite()
+        || shower.window_deg <= 0.0
+        || !shower.peak_solar_longitude_deg.is_finite()
+    {
         return 0.0;
     }
     let distance = ang_diff16(solar_longitude_deg, shower.peak_solar_longitude_deg).abs();
@@ -2346,6 +2579,7 @@ pub fn meteor_rate_estimate16(
         || !finite_in16(radiant_altitude_deg, -90.0, 90.0)
         || !finite_in16(limiting_magnitude, 0.0, 8.0)
         || !finite_in16(moon_illumination, 0.0, 1.0)
+        || !finite_in16(shower.zhr, 0.0, 1.0e6)
     {
         return None;
     }
@@ -2849,7 +3083,16 @@ impl Backoff16 {
 
     /// The un-jittered ceiling for `attempt` (0-based):
     /// min(cap, base × 2^attempt), overflow-safe.
+    fn valid16(&self) -> bool {
+        (1..=86_400_000).contains(&self.base_ms)
+            && (1..=86_400_000).contains(&self.cap_ms)
+            && self.cap_ms >= self.base_ms
+    }
+
     pub fn ceiling_ms16(&self, attempt: u32) -> i64 {
+        if !self.valid16() {
+            return 0;
+        }
         let shift = attempt.min(40);
         let scaled = (self.base_ms as i128)
             .checked_shl(shift)
@@ -2899,7 +3142,7 @@ pub fn retry_schedule16(
     if max_attempts == 0 || max_attempts > MAX_RETRY_ATTEMPTS16 {
         return None;
     }
-    if !(0..=31_536_000_000).contains(&max_elapsed_ms) {
+    if !(0..=31_536_000_000).contains(&max_elapsed_ms) || !policy.valid16() {
         return None;
     }
     let mut rng = BackoffRng16::new16(seed);

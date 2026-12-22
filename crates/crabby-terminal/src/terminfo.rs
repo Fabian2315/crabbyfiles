@@ -692,18 +692,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     b'+' => a.saturating_add(b),
                     b'-' => a.saturating_sub(b),
                     b'*' => a.saturating_mul(b),
-                    b'/' => {
-                        if b == 0 {
-                            return Err("division by zero in tparm".into());
-                        }
-                        a / b
-                    }
-                    _ => {
-                        if b == 0 {
-                            return Err("modulo by zero in tparm".into());
-                        }
-                        a % b
-                    }
+                    // checked: i64::MIN / -1 overflows in
+                    // debug and release (proof round 4).
+                    b'/' => a.checked_div(b).ok_or("division overflow in tparm")?,
+                    _ => a.checked_rem(b).ok_or("modulo overflow in tparm")?,
                 };
                 stack.push(value);
                 i += 2;

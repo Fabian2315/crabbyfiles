@@ -551,7 +551,7 @@ pub fn parse_datetime(text: &str) -> Result<i64, String> {
     // Bare integer: seconds, or milliseconds when too large
     // to be a plausible seconds value (past year 33658).
     if let Ok(value) = t.parse::<i64>() {
-        if value.abs() >= 100_000_000_000 {
+        if value.unsigned_abs() >= 100_000_000_000 {
             return Ok(value / 1000);
         }
         return Ok(value);
@@ -840,7 +840,7 @@ pub fn datetime_report(unix: i64, now_unix: i64) -> DatetimeReport {
     } else if delta > 0 {
         format!("in {}", format_duration(delta))
     } else {
-        format!("{} ago", format_duration(-delta))
+        format!("{} ago", format_duration(delta.saturating_neg()))
     };
     DatetimeReport {
         unix,

@@ -1026,8 +1026,13 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
             i += 1;
             continue;
         }
+        // An IBAN is at most 34 compact characters
+        // (~42 spaced). Consuming an unbounded
+        // alphanumeric run and shrinking it group by group
+        // was quadratic on entry-sized input.
+        let limit = (i + 48).min(bytes.len());
         let mut end = i;
-        while end < bytes.len()
+        while end < limit
             && (bytes[end].is_ascii_alphanumeric()
                 || (bytes[end] == b' '
                     && end + 1 < bytes.len()
@@ -1075,19 +1080,37 @@ fn scan_private_key_headers(text: &str, spans: &mut Vec<VaultSpan>) {
     while let Some(at) = text[search_from..].find("-----BEGIN ") {
         let start = search_from + at;
         if let Some(close) = text[start..].find("PRIVATE KEY-----") {
-            let end = start + close + "PRIVATE KEY-----".len();
+            let header_end = start + close + "PRIVATE KEY-----".len();
             // The armour label between BEGIN and PRIVATE KEY
             // is short (RSA/EC/OPENSSH/empty).
-            if end - start <= 40 {
+            if header_end - start <= 40 {
+                // Span the whole block, body included:
+                // tokenising only the header left the base64
+                // key body in the "cleaned" output, and the
+                // sensitivity backstop no longer fired once
+                // the BEGIN line was gone. A truncated block
+                // (no END line) spans to the end of text.
+                let end = match text[header_end..].find("-----END ") {
+                    Some(end_at) => {
+                        let end_start = header_end + end_at;
+                        match text[end_start..].find("PRIVATE KEY-----") {
+                            Some(end_close) => end_start + end_close + "PRIVATE KEY-----".len(),
+                            None => text.len(),
+                        }
+                    }
+                    None => text.len(),
+                };
                 spans.push(VaultSpan {
                     kind: VaultKind::PrivateKeyHeader,
                     start,
                     end,
                     validation: Validation::Validated,
-                    detail: "armour-header",
+                    detail: "armour-block",
                 });
+                search_from = end;
+                continue;
             }
-            search_from = end;
+            search_from = header_end;
         } else {
             break;
         }
@@ -1178,7 +1201,15 @@ pub fn tokenize_text(text: &str) -> Result<TokenizedText, String> {
         cursor = span.end;
     }
     out.push_str(&text[cursor..]);
-    if looks_sensitive(&out) {
+    // Backstop over the non-token remainder: our own
+    // placeholders (`{{vault:private-key-header:1}}`) are
+    // secret-shaped labels and must not trip the check,
+    // but anything sensitive left outside the spans must.
+    let mut remainder = out.clone();
+    for entry in &vault {
+        remainder = remainder.replacen(&entry.token, " ", 1);
+    }
+    if looks_sensitive(&remainder) {
         return Err(
             "refused: sensitive-looking material remains outside the detected spans; \
              not returned half-cleaned"

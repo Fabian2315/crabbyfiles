@@ -99,7 +99,10 @@ impl EntitlementState {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        Some(match text.trim().to_ascii_lowercase().as_str() {
+        // Exact label only: a padded/folded/spoofed token
+        // must not mint an entitlement state (above all
+        // `Owned`).
+        Some(match text {
             "none" => EntitlementState::None,
             "trial" => EntitlementState::Trial,
             "owned" => EntitlementState::Owned,
@@ -310,25 +313,33 @@ pub fn evaluate_entitlement(
         EntitlementState::Refunded => return AccessDecision::DeniedRefunded,
         EntitlementState::None => return AccessDecision::DeniedNone,
         EntitlementState::Expired => return AccessDecision::DeniedExpired,
+        // A trial is time-boxed by definition: no end recorded
+        // is incoherent, never unbounded access.
+        EntitlementState::Trial if entitlement.ends_unix.is_none() => {
+            return AccessDecision::DeniedExpired;
+        }
         EntitlementState::Trial | EntitlementState::Owned => {}
     }
     // Time-boxed end: grace only when the end passed without a
     // later successful validation (i.e. the device plausibly
     // could not revalidate). A validation after the end means
     // the source confirmed the state; no grace is invented.
+    // Grace extends time only: it must not bypass the trial
+    // channel rule or the version ceiling below, so record
+    // eligibility here and decide after those checks.
+    let mut grace_until = None;
     if let Some(ends) = entitlement.ends_unix {
         if now > ends {
             let validated_after_end = entitlement
                 .last_validated_unix
                 .map(|v| v > ends)
                 .unwrap_or(false);
-            let grace_until = ends.saturating_add(i64::from(policy.offline_grace_days) * DAY);
-            if !validated_after_end && policy.offline_grace_days > 0 && now <= grace_until {
-                return AccessDecision::OfflineGrace {
-                    until_unix: grace_until,
-                };
+            let until = ends.saturating_add(i64::from(policy.offline_grace_days) * DAY);
+            if !validated_after_end && policy.offline_grace_days > 0 && now <= until {
+                grace_until = Some(until);
+            } else {
+                return AccessDecision::DeniedExpired;
             }
-            return AccessDecision::DeniedExpired;
         }
     }
     if entitlement.state == EntitlementState::Trial
@@ -345,6 +356,9 @@ pub fn evaluate_entitlement(
                 entitled_max: max.clone(),
             };
         }
+    }
+    if let Some(until_unix) = grace_until {
+        return AccessDecision::OfflineGrace { until_unix };
     }
     match entitlement.state {
         EntitlementState::Trial => {
@@ -490,9 +504,10 @@ pub fn install_rollout_bucket(app_id: &str, install_id: &str) -> u8 {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ENTITLEMENT_ID_LEN
+        && id.trim() == id
         && !id
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'))
+            .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_char(c))
 }
 
 /// Inputs for one combined channel + entitlement + rollout plan.
@@ -950,6 +965,54 @@ mod tests {
         ));
         i.policy.trial_includes_nightly = true;
         assert!(plan_update_access(&i).unwrap().decision.is_offer());
+    }
+
+    #[test]
+    fn proof51_offline_grace_does_not_bypass_version_ceiling() {
+        // Grace extends time only: a candidate past the paid
+        // ceiling stays a paid upgrade inside the grace window.
+        let mut i = input(EntitlementState::Owned);
+        i.entitlement.ends_unix = Some(NOW - DAY);
+        i.entitlement.last_validated_unix = Some(NOW - 10 * DAY);
+        i.entitlement.entitled_max_version = Some(v("1.0.0"));
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("2.0.0"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::BlockedEntitlement {
+                    access: AccessDecision::PaidUpgradeRequired { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            plan.decision
+        );
+        // Inside the ceiling, grace still applies.
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("1.0.0"))];
+        i.installed = Some(v("0.9.0"));
+        assert!(plan_update_access(&i).unwrap().decision.is_offer());
+    }
+
+    #[test]
+    fn proof51_offline_grace_does_not_bypass_trial_channel() {
+        let mut i = input(EntitlementState::Trial);
+        i.entitlement.ends_unix = Some(NOW - DAY);
+        i.entitlement.last_validated_unix = Some(NOW - 10 * DAY);
+        i.device_channel = Channel::Nightly;
+        i.offers = vec![ChannelOffer::new(Channel::Nightly, v("1.2.0"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::BlockedEntitlement {
+                    access: AccessDecision::ChannelNotInTrial { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            plan.decision
+        );
     }
 
     #[test]

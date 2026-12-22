@@ -360,7 +360,14 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 }
             }
             MacroStep::Key(chord) => {
-                if chord.key == crate::keybindings::Key::Enter {
+                // Ctrl+M / Ctrl+J type CR/LF: they submit
+                // exactly like Enter (proof round 6).
+                let ctrl_submit = chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                    );
+                if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
                     submits_command = true;
                 }
             }
@@ -375,6 +382,19 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
             MacroStep::Action(_) => {}
         }
         steps.push(step);
+    }
+    // A secret marker split across text steps is still
+    // typed as one string; check the concatenation too.
+    let typed: String = steps
+        .iter()
+        .filter_map(|s| match s {
+            MacroStep::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    if contains_secret_marker(&typed) {
+        return Err(err("macro text looks secret-bearing and was refused; \
+             macros must not store credentials"));
     }
     if total_delay_ms > 2_000 {
         warnings.push(format!(
@@ -449,13 +469,26 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             "<set exceeds {MAX_MACROS} macros>"
         )));
     }
+    // Only the first MAX_MACROS are examined: pairwise
+    // enumeration over an unbounded forged slice is
+    // quadratic in time *and* in the conflict list it
+    // builds (proof round 6). The cap conflict above
+    // already says the set is unusable.
+    let macros = &macros[..macros.len().min(MAX_MACROS)];
+    // One conflict per duplicated name / shared trigger, not
+    // one per pair: 128 same-name macros otherwise build
+    // ~8k identical conflicts.
+    let mut dup_names: Vec<&str> = Vec::new();
+    let mut dup_triggers: Vec<Chord> = Vec::new();
     for (i, a) in macros.iter().enumerate() {
         for b in &macros[i + 1..] {
-            if a.name == b.name {
+            if a.name == b.name && !dup_names.contains(&a.name.as_str()) {
+                dup_names.push(&a.name);
                 conflicts.push(MacroConflict::DuplicateName(a.name.clone()));
             }
             if let (Some(ca), Some(cb)) = (a.trigger, b.trigger) {
-                if ca == cb {
+                if ca == cb && !dup_triggers.contains(&ca) {
+                    dup_triggers.push(ca);
                     conflicts.push(MacroConflict::DuplicateTrigger {
                         chord: ca,
                         first: a.name.clone(),
@@ -484,6 +517,10 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
 pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
+    if text.len() > 256 * 1024 {
+        errors.push((0, "macro file too large".to_string()));
+        return (plans, errors);
+    }
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

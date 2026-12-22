@@ -3636,7 +3636,9 @@ mod tests {
             secret_entry(3, 0),
         ]);
         let census = env_census_history(&h, 10).unwrap();
-        assert_eq!(census.scanned, 2);
+        // MY_CREDENTIAL is generic-sensitive now, so it is
+        // excluded before counting like any other secret.
+        assert_eq!(census.scanned, 1);
         assert_eq!(census.env_shaped, 1);
         assert_eq!(census.hits[0].0, 1);
     }

@@ -36,10 +36,18 @@ impl Point {
     }
     pub fn lerp(self, other: Point, t: f32) -> Point {
         let t = if t.is_finite() { t } else { 0.0 };
-        Point::new(
-            self.x + (other.x - self.x) * t,
-            self.y + (other.y - self.y) * t,
-        )
+        if t == 0.0 {
+            return self;
+        }
+        if t == 1.0 {
+            return other;
+        }
+        // f64 intermediate: the f32 difference of opposite
+        // extremes overflows to infinity (midpoint of +-3e38
+        // came out infinite instead of zero).
+        let mix =
+            |a: f32, b: f32| (f64::from(a) + (f64::from(b) - f64::from(a)) * f64::from(t)) as f32;
+        Point::new(mix(self.x, other.x), mix(self.y, other.y))
     }
     pub fn midpoint(self, other: Point) -> Point {
         self.lerp(other, 0.5)
@@ -64,14 +72,20 @@ impl Point {
     pub fn clamp(self, min: Point, max: Point) -> Point {
         fn c(v: f32, lo: f32, hi: f32) -> f32 {
             if !v.is_finite() {
-                return if lo.is_finite() { lo } else { 0.0 };
+                return if lo.is_finite() {
+                    lo
+                } else if hi.is_finite() {
+                    hi
+                } else {
+                    0.0
+                };
             }
+            // A NaN bound is unbounded on that side; it must not
+            // disable clamping to the finite bound.
+            let lo = if lo.is_nan() { f32::NEG_INFINITY } else { lo };
+            let hi = if hi.is_nan() { f32::INFINITY } else { hi };
             let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            if lo.is_nan() || hi.is_nan() {
-                v
-            } else {
-                v.clamp(lo, hi)
-            }
+            v.clamp(lo, hi)
         }
         Point::new(c(self.x, min.x, max.x), c(self.y, min.y, max.y))
     }
@@ -116,7 +130,9 @@ impl Size {
     }
 
     pub fn is_empty(self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        // NaN dimensions compared false against <= 0 and read
+        // as a usable size; non-finite is empty, as sanitized().
+        !self.is_finite() || self.width <= 0.0 || self.height <= 0.0
     }
 
     pub fn area(self) -> f32 {
@@ -151,6 +167,10 @@ impl Size {
         Size::new(self.width * sx, self.height * sy)
     }
     pub fn expanded(self, dw: f32, dh: f32) -> Size {
+        // A non-finite delta is ignored; NaN used to collapse
+        // the dimension to 0 via f32::max.
+        let dw = if dw.is_finite() { dw } else { 0.0 };
+        let dh = if dh.is_finite() { dh } else { 0.0 };
         Size::new((self.width + dw).max(0.0), (self.height + dh).max(0.0))
     }
     /// Largest size with this aspect ratio fitting inside `bounds`.
@@ -159,8 +179,14 @@ impl Size {
         if s.is_empty() || b.is_empty() {
             return Size::ZERO;
         }
-        let k = (b.width / s.width).min(b.height / s.height);
-        Size::new(s.width * k, s.height * k)
+        // f64 ratio/product: f32 overflowed to inf (or
+        // underflowed to 0) for extreme-but-finite sizes.
+        let k = (f64::from(b.width) / f64::from(s.width))
+            .min(f64::from(b.height) / f64::from(s.height));
+        Size::new(
+            (f64::from(s.width) * k) as f32,
+            (f64::from(s.height) * k) as f32,
+        )
     }
     /// Smallest size with this aspect ratio covering `bounds`.
     pub fn fill_bounds(self, bounds: Size) -> Size {
@@ -168,8 +194,12 @@ impl Size {
         if s.is_empty() || b.is_empty() {
             return Size::ZERO;
         }
-        let k = (b.width / s.width).max(b.height / s.height);
-        Size::new(s.width * k, s.height * k)
+        let k = (f64::from(b.width) / f64::from(s.width))
+            .max(f64::from(b.height) / f64::from(s.height));
+        Size::new(
+            (f64::from(s.width) * k) as f32,
+            (f64::from(s.height) * k) as f32,
+        )
     }
     pub fn max(self, other: Size) -> Size {
         Size::new(self.width.max(other.width), self.height.max(other.height))
@@ -473,14 +503,11 @@ impl Rect {
         )
     }
     pub fn lerp(&self, other: Rect, t: f32) -> Rect {
-        Rect::from_origin_size(
-            self.origin.lerp(other.origin, t),
-            Size::new(
-                self.width() + (other.width() - self.width()) * if t.is_finite() { t } else { 0.0 },
-                self.height()
-                    + (other.height() - self.height()) * if t.is_finite() { t } else { 0.0 },
-            ),
-        )
+        // Reuse Point::lerp for the size too: same endpoint and
+        // f64-intermediate semantics as the origin.
+        let size = Point::new(self.width(), self.height())
+            .lerp(Point::new(other.width(), other.height()), t);
+        Rect::from_origin_size(self.origin.lerp(other.origin, t), Size::new(size.x, size.y))
     }
     /// Scale around the origin (top-left stays put).
     pub fn scale(&self, sx: f32, sy: f32) -> Rect {

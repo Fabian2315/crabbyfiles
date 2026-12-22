@@ -10,16 +10,18 @@ still embeds the same PNGs, or that the suite SVG set still
 matches the SUITE_ICONS catalog it is generated from. This
 checker (stdlib only) asserts:
 
-- every crabbyfiles-<N>.png is a real PNG of exactly NxN, and
-  the size set is the documented hicolor ladder;
+- every crabbyfiles-<N>.png is a structurally whole PNG (chunk
+  CRCs, IDAT, IEND at EOF; the 512 rung is not in the ICO, so a
+  truncation after IHDR passed on dims alone) of exactly NxN,
+  and the size set is the documented hicolor ladder;
 - crabbyfiles.ico is a valid ICO whose entries are exactly the
   PNG ladder up to 256, each entry byte-identical to the
   corresponding crabbyfiles-<N>.png (512 stays PNG-only);
 - assets/icon.svg and every suite SVG are well-formed XML with
   a numeric viewBox (suite: 0 0 64 64 per the suite README),
   no <script>, and no external references (href/src in either
-  quote style, CSS url(...)/@import to http/https/file/data;
-  the xmlns declaration is not a reference);
+  quote style, CSS url(...)/@import; only internal #fragment
+  refs allowed, xmlns is not a reference);
 - the suite SVG inventory is exactly crabby-<slug>.svg for the
   slugs in SUITE_ICONS in icons.rs, no missing/extra files.
 
@@ -34,6 +36,7 @@ import os
 import stat
 import pathlib
 import re
+import binascii
 import struct
 import sys
 
@@ -87,6 +90,40 @@ def png_dims(data):
     return struct.unpack(">II", data[16:24])
 
 
+def png_problem(data):
+    """Structural PNG validation beyond the IHDR dims claim.
+
+    Dims-only checking passed a file truncated right after IHDR
+    (33 bytes, no image data) and any trailing polyglot bytes.
+    Walk the chunks: CRC32 each, IHDR first, at least one IDAT,
+    IEND last and exactly at EOF."""
+    if len(data) < 33 or not data.startswith(PNG_SIG):
+        return "not a valid PNG (signature/IHDR)"
+    pos, seen_idat, first = 8, False, True
+    while pos < len(data):
+        if pos + 12 > len(data):
+            return "truncated PNG chunk"
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            return f"truncated PNG {kind!r} chunk"
+        crc = struct.unpack(">I", data[end - 4:end])[0]
+        if binascii.crc32(data[pos + 4:end - 4]) & 0xffffffff != crc:
+            return f"PNG {kind.decode('latin1')} chunk CRC mismatch"
+        if first and kind != b"IHDR":
+            return "first PNG chunk is not IHDR"
+        if kind == b"IDAT":
+            seen_idat = True
+        if kind == b"IEND":
+            if end != len(data):
+                return "trailing bytes after PNG IEND"
+            return None if seen_idat else "PNG has no IDAT"
+        first = False
+        pos = end
+    return "PNG has no IEND"
+
+
 def svg_problems(path, rel, want_view_box=None):
     problems = []
     try:
@@ -118,8 +155,10 @@ def svg_problems(path, rel, want_view_box=None):
     refs += re.findall(r"""@import\s+(?:url\()?\s*["']([^"']+)["']""",
                        text)
     for ref in refs:
-        if re.match(r"(?:https?|file|data):", ref.strip()):
-            problems.append(f"{rel}: SVG external reference {ref!r}")
+        if not ref.strip().startswith("#"):
+            problems.append(
+                f"{rel}: SVG external reference {ref!r} "
+                "(only internal #fragment refs allowed)")
     return problems
 
 
@@ -142,6 +181,14 @@ def check(root):
             problems.append(
                 f"{rel}: filename claims {n}x{n} but PNG dims are "
                 f"{png_dims(data)}")
+        if png_problem(data) is not None:
+            problems.append(f"{rel}: {png_problem(data)}")
+    for p in sorted(icons.iterdir()):
+        if p.is_file() and p.suffix.lower() in (".png", ".svg", ".ico") \
+                and p.suffix not in (".png", ".svg", ".ico"):
+            problems.append(
+                f"{p.relative_to(root)}: uppercase extension "
+                f"{p.suffix!r} (packaging matches lowercase)")
     for p in sorted(icons.glob("crabbyfiles-*.png")):
         m = re.fullmatch(r"crabbyfiles-(\d+)\.png", p.name)
         if not m or int(m.group(1)) not in LADDER:
@@ -178,7 +225,11 @@ def check(root):
                         f"square ({size_px}x{entry[1] or 256})")
                 nbytes, offset = struct.unpack("<II", entry[8:16])
                 data = ico[offset:offset + nbytes]
-                if png_dims(data) != (size_px, size_px):
+                if png_problem(data) is not None:
+                    problems.append(
+                        f"assets/icons/crabbyfiles.ico: entry "
+                        f"{size_px}px {png_problem(data)}")
+                elif png_dims(data) != (size_px, size_px):
                     problems.append(
                         f"assets/icons/crabbyfiles.ico: entry "
                         f"{size_px}px embeds PNG dims {png_dims(data)}")
@@ -212,8 +263,18 @@ def check(root):
             problems.append(
                 "crates/crabby-suite-ui/src/icons.rs: no SUITE_ICONS "
                 "slugs parsed")
+        if len(slugs) != len(set(slugs)):
+            problems.append(
+                "crates/crabby-suite-ui/src/icons.rs: duplicate "
+                "SUITE_ICONS slugs")
         want = {f"crabby-{s}.svg" for s in slugs}
         have = {p.name for p in suite.glob("*.svg")}
+        for p in sorted(suite.iterdir()):
+            if p.is_file() and p.suffix.lower() == ".svg" \
+                    and p.suffix != ".svg":
+                problems.append(
+                    f"assets/icons/suite/{p.name}: uppercase "
+                    "extension (packaging matches lowercase)")
         for name in sorted(want - have):
             problems.append(
                 f"assets/icons/suite/{name}: in SUITE_ICONS but "

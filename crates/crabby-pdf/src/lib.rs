@@ -136,7 +136,10 @@ pub use pages::{
     PlanSummary, MAX_PLAN_PAGES,
 };
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
-pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
+pub use print::{
+    booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide, MAX_JOB_SIDES,
+    MAX_PRINT_PAGES,
+};
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::{
     format_pdf_date, page_for_label, page_labels, DocumentProperties, EmbeddedFile, LinkAnnotation,

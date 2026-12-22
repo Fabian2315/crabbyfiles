@@ -156,10 +156,11 @@ use crate::quota::{
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
 };
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
-    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
-    MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig, SyncState,
-    TlsMode, MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, encode_quoted_printable,
+    mime_filename_param, parse_imap_label_identity, parse_mime_message,
+    text_body_needs_quoted_printable, valid_mime_section, Address, Attachment, ComposeDraft, Flags,
+    FolderKind, MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig,
+    SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -650,7 +651,13 @@ impl<T: Transport> Conn<T> {
 }
 
 fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
-    if value.chars().any(|c| c.is_control()) {
+    // U+2028/U+2029 are line breaks to some parsers even
+    // though they are not Cc controls: refuse, never emit a
+    // header another reader could split differently.
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return invalid(format!("{what} contains control characters"));
     }
     Ok(())
@@ -1095,7 +1102,9 @@ pub fn flags_to_imap(flags: &Flags) -> String {
 
 pub fn parse_imap_flags(list: &str) -> Flags {
     let mut flags = Flags::default();
-    for token in list.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+    // IMAP separates flags with SP only; NBSP/tab-glued
+    // tokens are not flags another reader would agree on.
+    for token in list.split([' ', '(', ')']) {
         match token.to_ascii_lowercase().as_str() {
             "\\seen" => flags.read = true,
             "\\flagged" => flags.flagged = true,
@@ -3350,13 +3359,80 @@ fn nth_number(text: &str) -> Option<u64> {
     text.split_whitespace().find_map(|w| w.parse::<u64>().ok())
 }
 
+/// Exact IMAP nz-number: digits, no sign, no leading zero,
+/// non-zero, within `max`. No trim-repair of glued junk.
+fn exact_nz_number(raw: &str, max: u64) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|n| *n > 0 && *n <= max)
+}
+
+/// The `UID <nz>` item of a FETCH record, exactly. Outer
+/// `None` is a malformed/duplicate UID item (refuse the
+/// record); inner `None` is a record with no UID item.
+fn fetch_uid(text: &str) -> Option<Option<u64>> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut found: Option<u64> = None;
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("UID") || pair[0].eq_ignore_ascii_case("(UID") {
+            if found.is_some() {
+                return None;
+            }
+            let raw = pair[1].strip_suffix(')').unwrap_or(pair[1]);
+            found = Some(exact_nz_number(raw, u64::from(u32::MAX))?);
+        }
+    }
+    Some(found)
+}
+
 fn bracket_number(text: &str, key: &str) -> Option<u64> {
+    // Exact key boundary and value terminator: a lookalike
+    // key (`UIDVALIDITYX`), a value glued to junk
+    // (`10abc`), or a later stray number after a non-numeric
+    // value vouches for nothing. UIDVALIDITY/UIDNEXT are
+    // nz-numbers; MODSEQ in a FETCH record is parenthesized;
+    // RFC822.SIZE alone may be zero.
     let upper = text.to_ascii_uppercase();
-    let i = upper.find(key)? + key.len();
-    text[i..]
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
+    let mut from = 0;
+    loop {
+        let i = upper[from..].find(key)? + from;
+        let before_ok = i == 0 || matches!(text.as_bytes()[i - 1], b'[' | b'(' | b' ');
+        let after = &text[i + key.len()..];
+        if !before_ok || !after.starts_with(' ') {
+            from = i + key.len();
+            continue;
+        }
+        let rest = &after[1..];
+        let (digits, tail) = if key == "MODSEQ" {
+            let inner = rest.strip_prefix('(')?;
+            let close = inner.find(')')?;
+            (&inner[..close], &inner[close + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if digits.is_empty()
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || !(tail.is_empty() || tail.starts_with([' ', ']', ')']))
+        {
+            return None;
+        }
+        let n: u64 = digits.parse().ok()?;
+        let max = match key {
+            "UIDVALIDITY" | "UIDNEXT" => u64::from(u32::MAX),
+            _ => u64::MAX,
+        };
+        if n > max || (n == 0 && key != "RFC822.SIZE") {
+            return None;
+        }
+        return Some(n);
+    }
 }
 
 fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
@@ -3508,19 +3584,7 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
     let seq = nth_number(&line.text)
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
         .unwrap_or(0);
-    let uid = {
-        let mut found = None;
-        let words: Vec<&str> = line.text.split_whitespace().collect();
-        for pair in words.windows(2) {
-            if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                found = pair[1]
-                    .trim_matches(|c: char| !c.is_ascii_digit())
-                    .parse::<u64>()
-                    .ok();
-            }
-        }
-        found
-    };
+    let uid = fetch_uid(&line.text)?;
     let flags = match (upper.find("FLAGS ("), line.text.find(')')) {
         (Some(i), _) => {
             let rest = &line.text[i + 7..];
@@ -3601,13 +3665,12 @@ fn validate_uid_set(uid_set: &str) -> MailResult<()> {
 /// `None`, never a panic.
 pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
     let upper = text.to_ascii_uppercase();
-    if upper.starts_with("* BYE") {
+    if upper == "* BYE" || upper.starts_with("* BYE ") {
         return Some(MailboxEvent::Bye(scrub(text, None)));
     }
-    if let Some(rest) = upper.strip_prefix("* VANISHED") {
-        let rest = rest.trim_start();
-        let (earlier, set) = match rest.strip_prefix("(EARLIER)") {
-            Some(r) => (true, r.trim()),
+    if let Some(rest) = upper.strip_prefix("* VANISHED ") {
+        let (earlier, set) = match rest.strip_prefix("(EARLIER) ") {
+            Some(r) => (true, r),
             None => (false, rest),
         };
         if validate_uid_set(set).is_ok() {
@@ -3618,40 +3681,51 @@ pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
         }
         return None;
     }
-    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...)
+    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...) with exact
+    // SP separation and an exact sequence number.
     let mut words = text.splitn(4, ' ');
     if words.next()? != "*" {
         return None;
     }
-    let seq: u32 = words.next()?.parse().ok()?;
-    match words.next()?.to_ascii_uppercase().as_str() {
-        "EXISTS" => Some(MailboxEvent::Exists { count: seq }),
-        "RECENT" => Some(MailboxEvent::Recent { count: seq }),
-        "EXPUNGE" => Some(MailboxEvent::Expunge { seq }),
-        "FETCH" => {
+    let seq_raw = words.next()?;
+    if seq_raw.is_empty()
+        || !seq_raw.bytes().all(|b| b.is_ascii_digit())
+        || (seq_raw.len() > 1 && seq_raw.starts_with('0'))
+    {
+        return None;
+    }
+    let seq: u32 = seq_raw.parse().ok()?;
+    let verb = words.next()?.to_ascii_uppercase();
+    let tail = words.next();
+    match verb.as_str() {
+        "EXISTS" if tail.is_none() => Some(MailboxEvent::Exists { count: seq }),
+        "RECENT" if tail.is_none() => Some(MailboxEvent::Recent { count: seq }),
+        "EXPUNGE" if tail.is_none() && seq > 0 => Some(MailboxEvent::Expunge { seq }),
+        "FETCH" if seq > 0 => {
             // Body/header fetches are command results, not flag
             // events; only flag-only FETCH records count here.
             if upper.contains("BODY[") || upper.contains("BODY.PEEK[") {
                 return None;
             }
-            let flags_at = upper.find("FLAGS (")?;
+            let flags_at = upper
+                .find(" FLAGS (")
+                .map(|i| i + 1)
+                .or_else(|| upper.find("(FLAGS (").map(|i| i + 1))?;
             let rest = &text[flags_at + 7..];
             let end = rest.find(')')?;
+            if rest[..end].contains('(') {
+                return None;
+            }
             let flags = parse_imap_flags(&rest[..end]);
-            let uid = {
-                let mut found = None;
-                let parts: Vec<&str> = text.split_whitespace().collect();
-                for pair in parts.windows(2) {
-                    if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                        found = pair[1]
-                            .trim_matches(|c: char| !c.is_ascii_digit())
-                            .parse::<u64>()
-                            .ok();
-                    }
-                }
-                found
+            let uid = fetch_uid(text)?;
+            // A malformed/duplicate MODSEQ item vouches for no
+            // modseq, but does not discard an otherwise exact
+            // UID/FLAGS update (some servers send it bare).
+            let modseq = if upper.matches("MODSEQ").count() == 1 {
+                bracket_number(text, "MODSEQ")
+            } else {
+                None
             };
-            let modseq = bracket_number(text, "MODSEQ");
             Some(MailboxEvent::FlagsChanged {
                 seq,
                 uid,
@@ -3702,17 +3776,26 @@ fn use_non_synchronizing_literal(capabilities: &[String], len: usize) -> bool {
 /// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
 fn parse_appenduid(text: &str) -> AppendResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[APPENDUID") else {
+    let Some(i) = upper.find("[APPENDUID ") else {
         return AppendResult::default();
     };
-    let rest = &text[i + 10..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut nums = rest[..end]
-        .split_whitespace()
-        .filter_map(|n| n.parse::<u64>().ok());
+    let rest = &text[i + 11..];
+    let Some(end) = rest.find(']') else {
+        return AppendResult::default();
+    };
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 2 {
+        return AppendResult::default();
+    }
+    let (Some(validity), Some(uid)) = (
+        exact_nz_number(fields[0], u64::from(u32::MAX)),
+        exact_nz_number(fields[1], u64::from(u32::MAX)),
+    ) else {
+        return AppendResult::default();
+    };
     AppendResult {
-        uid_validity: nums.next(),
-        uid: nums.next(),
+        uid_validity: Some(validity),
+        uid: Some(uid),
     }
 }
 
@@ -3722,19 +3805,21 @@ fn parse_appenduid(text: &str) -> AppendResult {
 /// rather than a partial mapping a caller might trust.
 fn parse_copyuid(text: &str) -> MoveResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[COPYUID") else {
+    let Some(i) = upper.find("[COPYUID ") else {
         return MoveResult::default();
     };
-    let rest = &text[i + 8..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut parts = rest[..end].split_whitespace();
-    let (Some(validity), Some(source), Some(dest)) = (parts.next(), parts.next(), parts.next())
-    else {
+    let rest = &text[i + 9..];
+    let Some(end) = rest.find(']') else {
         return MoveResult::default();
     };
-    let Ok(validity) = validity.parse::<u64>() else {
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 3 {
+        return MoveResult::default();
+    }
+    let Some(validity) = exact_nz_number(fields[0], u64::from(u32::MAX)) else {
         return MoveResult::default();
     };
+    let (source, dest) = (fields[1], fields[2]);
     if validate_uid_set(source).is_err()
         || validate_uid_set(dest).is_err()
         || source.contains('*')
@@ -3782,23 +3867,28 @@ pub fn format_imap_internal_date(unix: i64) -> String {
 pub fn parse_uid_set(set: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for part in set.split(',') {
-        let part = part.trim();
+        if out.len() >= 100_000 {
+            break;
+        }
         if let Some((a, b)) = part.split_once(':') {
-            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+            // Exact nz-number endpoints only: `0`, `01`, `+1`
+            // and space-padded members expand to nothing.
+            // A `*` endpoint stays unexpanded (see above).
+            if let (Some(a), Some(b)) = (exact_nz_number(a, u64::MAX), exact_nz_number(b, u64::MAX))
+            {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 // Expand up to the cap, never past it and never
                 // silently drop the whole range: callers treat
                 // the result as a resync hint, and a truncated
                 // prefix is more honest than an empty set.
+                // Offset iteration keeps u64::MAX itself in
+                // the set instead of saturating it away.
                 let room = 100_000usize.saturating_sub(out.len()) as u64;
                 let take = (hi - lo).saturating_add(1).min(room);
-                out.extend(lo..lo.saturating_add(take));
+                out.extend((0..take).map(|offset| lo + offset));
             }
-        } else if let Ok(n) = part.parse::<u64>() {
+        } else if let Some(n) = exact_nz_number(part, u64::MAX) {
             out.push(n);
-        }
-        if out.len() > 100_000 {
-            break;
         }
     }
     out
@@ -3941,7 +4031,10 @@ pub struct OutgoingMessage {
 }
 
 fn encode_header_text(value: &str) -> String {
-    if value.is_ascii() && !value.contains("=?") {
+    // A single ASCII token too long to fold (>70) is encoded
+    // too: left raw it would force a header line past the
+    // RFC 5322 998-octet limit.
+    if value.is_ascii() && !value.contains("=?") && value.split(' ').all(|w| w.len() <= 70) {
         value.to_string()
     } else {
         // RFC 2047 encoded-words are at most 75 chars; chunk the
@@ -3993,9 +4086,18 @@ fn fold_header(line: &str) -> String {
 }
 
 fn valid_message_id(value: &str) -> Option<String> {
-    let inner = value.trim().trim_start_matches('<').trim_end_matches('>');
+    // Exactly one optional angle pair: `<<a@x>>` or
+    // `a@x> <b@x` is not an id we may re-emit as `<...>`
+    // another reader would parse as a different id. The cap
+    // leaves room for `Message-ID: <>` within 998 octets.
+    let value = value.trim();
+    let inner = match (value.strip_prefix('<'), value.strip_suffix('>')) {
+        (Some(_), Some(_)) if value.len() >= 2 => &value[1..value.len() - 1],
+        (None, None) => value,
+        _ => return None,
+    };
     if inner.is_empty()
-        || inner.len() > 998
+        || inner.len() > 985
         || inner
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
@@ -4003,27 +4105,6 @@ fn valid_message_id(value: &str) -> Option<String> {
         None
     } else {
         Some(inner.to_string())
-    }
-}
-
-/// RFC 2231 parameter value for a possibly non-ASCII filename:
-/// ASCII stays a quoted string, non-ASCII becomes
-/// `filename*=utf-8''percent-encoded` (never raw UTF-8 in a
-/// parameter, which strict parsers mangle).
-fn filename_param(name: &str, filename: &str) -> String {
-    if filename.is_ascii() {
-        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{name}=\"{escaped}\"")
-    } else {
-        let mut encoded = String::new();
-        for b in filename.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{b:02X}"));
-            }
-        }
-        format!("{name}*=utf-8''{encoded}")
     }
 }
 
@@ -4059,7 +4140,19 @@ fn format_address_header(addr: &Address) -> MailResult<String> {
             // A purely ASCII address keeps the encoded-word
             // form, so existing messages are byte-identical.
             let display = if addr.email.is_ascii() {
-                encode_header_text(name)
+                // ASCII specials must be quoted or the comma in
+                // `Doe, John <...>` splits the address list for
+                // every other reader. Encoded-word lookalikes
+                // and unfoldable tokens still encode instead.
+                if name.is_ascii()
+                    && !name.contains("=?")
+                    && name.split(' ').all(|w| w.len() <= 70)
+                    && name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
+                {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    encode_header_text(name)
+                }
             } else if name.chars().any(|c| "\"(),:;<>@[\\]".contains(c)) {
                 format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
@@ -4234,6 +4327,21 @@ impl OutgoingMessage {
             "mime-version",
             "autocrypt",
             "autocrypt-gossip",
+            // Trace/auth headers a draft must not spoof: they
+            // are added by relays/receivers, never the author.
+            "received",
+            "return-path",
+            "authentication-results",
+            "dkim-signature",
+            "arc-seal",
+            "arc-message-signature",
+            "arc-authentication-results",
+            "resent-from",
+            "resent-to",
+            "resent-cc",
+            "resent-date",
+            "resent-message-id",
+            "resent-sender",
         ];
         for (name, value) in &self.extra_headers {
             let lower = name.to_ascii_lowercase();
@@ -4249,7 +4357,14 @@ impl OutgoingMessage {
             if value.chars().count() > 998 {
                 return invalid("extra header value too long");
             }
-            out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
+            // Non-ASCII / encoded-word-lookalike values encode
+            // like a subject: raw UTF-8 here is only legal
+            // under SMTPUTF8, and a literal `=?...?=` would be
+            // reinterpreted by the receiver.
+            out.push_str(&fold_header(&format!(
+                "{name}: {}",
+                encode_header_text(value.trim())
+            )));
             out.push_str("\r\n");
         }
         // Leap-16 Autocrypt: our own key header, folded
@@ -4272,7 +4387,15 @@ impl OutgoingMessage {
                         col += rest.len();
                         break;
                     }
-                    let take = room.max(1);
+                    // Never slice mid-char: the addr part may
+                    // carry UTF-8 (SMTPUTF8) at a fold point.
+                    let mut take = room.max(1).min(rest.len());
+                    while take > 0 && !rest.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    if take == 0 {
+                        take = rest.chars().next().map_or(0, |c| c.len_utf8());
+                    }
                     out.push_str(&rest[..take]);
                     out.push_str("\r\n ");
                     col = 1;
@@ -4332,15 +4455,32 @@ impl OutgoingMessage {
             out.push_str(&body.replace('\n', "\r\n"));
         } else if self.attachments.is_empty() {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n");
-            out.push_str("\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                // Over-long lines / trailing WSP / controls:
+                // quoted-printable keeps every line legal and
+                // the bytes exact (and pure ASCII, so no
+                // 8BITMIME dependence).
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n");
+                out.push_str("\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
         } else {
             // Deterministic boundary that cannot occur in the
-            // base64 payloads; the body is checked too.
-            let boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
-            if body.contains(&boundary) {
-                return invalid("message body collides with the MIME boundary");
+            // base64 payloads. It is predictable, so a body
+            // quoting it (forwarding our own mail) lengthens
+            // it until the body/filenames cannot spoof a
+            // delimiter, instead of refusing to send.
+            let mut boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
+            while body.contains(&boundary)
+                || self
+                    .attachments
+                    .iter()
+                    .any(|a| a.filename.contains(&boundary))
+            {
+                boundary.push_str("-x");
             }
             out.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
@@ -4348,8 +4488,13 @@ impl OutgoingMessage {
             out.push_str("\r\n");
             out.push_str(&format!("--{boundary}\r\n"));
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
             if !out.ends_with("\r\n") {
                 out.push_str("\r\n");
             }
@@ -4372,13 +4517,13 @@ impl OutgoingMessage {
                 out.push_str(&fold_header(&format!(
                     "Content-Type: {}; {}",
                     att.content_type,
-                    filename_param("name", &filename)
+                    mime_filename_param("name", &filename)
                 )));
                 out.push_str("\r\n");
                 out.push_str("Content-Transfer-Encoding: base64\r\n");
                 out.push_str(&fold_header(&format!(
                     "Content-Disposition: attachment; {}",
-                    filename_param("filename", &filename)
+                    mime_filename_param("filename", &filename)
                 )));
                 out.push_str("\r\n\r\n");
                 let encoded = base64_encode(&att.data);
@@ -4647,17 +4792,29 @@ pub struct SmtpReceipt {
 /// reply code's class so a queue id like `2.0.0abc` or a
 /// version string is not mistaken for one.
 pub fn parse_enhanced_code(reply_code: u16, text: &str) -> Option<String> {
-    let first = text.split_whitespace().next()?;
+    // SP is the only separator and each part is exact digits
+    // with no sign and no leading zero: `+2.0.0`, `02.0.0`
+    // and a NBSP-glued queue id are not enhanced codes.
+    let first = text.split(' ').next()?;
     let mut parts = first.split('.');
-    let class: u16 = parts.next()?.parse().ok()?;
-    let subject: u16 = parts.next()?.parse().ok()?;
-    let detail: u16 = parts.next()?.parse().ok()?;
+    let mut nums = [0u16; 3];
+    for slot in &mut nums {
+        let part = parts.next()?;
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    let [class, subject, detail] = nums;
     if parts.next().is_some()
         || !(2..=5).contains(&class)
         || class != reply_code / 100
         || subject > 999
         || detail > 999
-        || first.len() > 11
     {
         return None;
     }
@@ -5657,6 +5814,12 @@ pub struct QueuedMessage {
     pub next_attempt_unix: i64,
     pub state: QueueState,
     pub last_error: Option<String>,
+    /// Leap-24: JMAP Email id of the imported draft for
+    /// this queued message, recorded after `Email/import`
+    /// so a retry after a crash/failure reuses the same
+    /// server draft instead of importing a duplicate.
+    /// `None` for SMTP entries and never-imported mail.
+    pub jmap_email_id: Option<String>,
 }
 
 impl QueuedMessage {
@@ -5679,6 +5842,7 @@ impl QueuedMessage {
             next_attempt_unix: now_unix,
             state: QueueState::Queued,
             last_error: None,
+            jmap_email_id: None,
         })
     }
 
@@ -5873,6 +6037,41 @@ pub struct SyncReport {
     /// Leap-15: quota refresh failure (secret-scrubbed),
     /// non-fatal: mail sync already succeeded.
     pub quota_error: Option<String>,
+    /// Leap-24 (JMAP): local flag/move edits pushed via
+    /// `Email/set` this cycle.
+    pub jmap_edits_pushed: usize,
+    /// Leap-24 (JMAP): permanent deletions pushed via
+    /// `Email/set` destroy this cycle.
+    pub jmap_destroys_pushed: usize,
+    /// Leap-24 (JMAP): edits the server already satisfied
+    /// (another client made the same change, or the email
+    /// was already gone for a destroy).
+    pub jmap_edits_already_applied: usize,
+    /// Leap-24 (JMAP): edits kept queued because the server
+    /// state conflicted (stateMismatch / moved elsewhere);
+    /// detail in `jmap_edit_errors`.
+    pub jmap_edit_conflicts: usize,
+    /// Leap-24 (JMAP): edits still queued after this cycle.
+    pub jmap_edits_pending: usize,
+    /// Leap-24 (JMAP): per-edit push failures/conflicts
+    /// (secret-scrubbed); those edits stay queued.
+    pub jmap_edit_errors: Vec<String>,
+    /// Leap-24 (JMAP): local folders pruned because the
+    /// server mailbox no longer exists.
+    pub folders_pruned: usize,
+    /// Leap-24 (JMAP): initial-sync paging stopped early
+    /// (cancelled or per-mailbox cap) with older mail not
+    /// yet fetched; the Email state was not advanced, so
+    /// the next sync continues the initial sync instead of
+    /// claiming completeness.
+    pub initial_sync_incomplete: bool,
+    /// Leap-24 (JMAP): a queued VacationResponse update was
+    /// accepted by the server this cycle.
+    pub vacation_pushed: bool,
+    /// Leap-24 (JMAP): VacationResponse fetch/push failure
+    /// (secret-scrubbed), non-fatal; a queued update stays
+    /// queued.
+    pub vacation_error: Option<String>,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -7426,6 +7625,11 @@ pub fn attachment_refetch_blocker(
             att.size_label(),
             MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
         ));
+    }
+    // JMAP-synced attachments carry their blob id as a label
+    // (Leap-23); the fetch path downloads that blob.
+    if msg.labels.iter().any(|l| l.starts_with("jmap-blob:")) {
+        return None;
     }
     if remote_attachment_ref(store, msg).is_none() {
         return Some(format!(
@@ -11978,6 +12182,13 @@ mod tests {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         })
     }
 
@@ -13143,6 +13354,7 @@ mod tests {
             next_attempt_unix: 0,
             state: QueueState::Queued,
             last_error: None,
+            jmap_email_id: None,
         }];
         let report = drain_queue(&mut queue, "acc", 100, |_| {
             panic!("corrupt entry must never reach the sender")
@@ -13276,5 +13488,155 @@ mod tests {
         assert!(client.get_quota_root("INBOX").is_err());
         let _ = client.logout();
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod chief0025_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_untagged_event_exact_grammar() {
+        assert_eq!(parse_untagged_event("* BYEXYZ going away"), None);
+        assert_eq!(parse_untagged_event("* VANISHED(EARLIER) 41"), None);
+        assert_eq!(parse_untagged_event("* 0 EXPUNGE"), None);
+        assert_eq!(parse_untagged_event("* 1 EXISTS trailing"), None);
+        assert_eq!(parse_untagged_event("* 01 EXISTS"), None);
+        assert_eq!(parse_untagged_event("* +1 EXISTS"), None);
+        assert_eq!(
+            parse_untagged_event("* 0 EXISTS"),
+            Some(MailboxEvent::Exists { count: 0 })
+        );
+        // UID values are exact nz-numbers: no trim-repair of
+        // glued junk, no leading zero, no duplicate last-wins.
+        for bad in [
+            "* 2 FETCH (UID 42abc FLAGS (\\Seen))",
+            "* 2 FETCH (UID abc42 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 042 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 0 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 42 UID 43 FLAGS (\\Seen))",
+        ] {
+            assert_eq!(parse_untagged_event(bad), None, "{bad}");
+        }
+        // Malformed MODSEQ vouches for no modseq; the exact
+        // UID/FLAGS update still applies.
+        for bare in [
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (0))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (07))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ 7)",
+        ] {
+            match parse_untagged_event(bare) {
+                Some(MailboxEvent::FlagsChanged { uid, modseq, .. }) => {
+                    assert_eq!(uid, Some(42), "{bare}");
+                    assert_eq!(modseq, None, "{bare}");
+                }
+                other => panic!("expected FlagsChanged for {bare}, got {other:?}"),
+            }
+        }
+        match parse_untagged_event("* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (7))") {
+            Some(MailboxEvent::FlagsChanged {
+                uid, modseq, flags, ..
+            }) => {
+                assert_eq!(uid, Some(42));
+                assert_eq!(modseq, Some(7));
+                assert!(flags.read);
+            }
+            other => panic!("expected FlagsChanged, got {other:?}"),
+        }
+        // NBSP is not an IMAP flag separator.
+        assert!(!parse_imap_flags("\\Seen\u{a0}\\Flagged").read);
+    }
+
+    #[test]
+    fn chief0025_uid_set_exact_and_max() {
+        assert_eq!(parse_uid_set("0"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("01"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("+1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set(" 1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("1, 2"), vec![1]);
+        assert_eq!(parse_uid_set("0:2"), Vec::<u64>::new());
+        assert_eq!(
+            parse_uid_set("18446744073709551615:18446744073709551615"),
+            vec![u64::MAX]
+        );
+        assert_eq!(parse_uid_set("41:43,45"), vec![41, 42, 43, 45]);
+        assert!(parse_uid_set("1:999999999").len() <= 100_000);
+    }
+
+    #[test]
+    fn chief0025_response_codes_exact() {
+        // Lookalike code names, zero/oversized nz-numbers, extra
+        // fields and a missing closing bracket vouch for nothing.
+        for bad in [
+            "tag OK [APPENDUIDX 10 42] done",
+            "tag OK [APPENDUID 0 42] done",
+            "tag OK [APPENDUID 10 0] done",
+            "tag OK [APPENDUID 10 42 43] done",
+            "tag OK [APPENDUID 10 42 done",
+            "tag OK [APPENDUID 4294967296 42] done",
+        ] {
+            assert_eq!(parse_appenduid(bad), AppendResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_appenduid("tag OK [APPENDUID 10 42] done"),
+            AppendResult {
+                uid_validity: Some(10),
+                uid: Some(42)
+            }
+        );
+        for bad in [
+            "tag OK [COPYUIDX 10 1 2] done",
+            "tag OK [COPYUID 0 1 2] done",
+            "tag OK [COPYUID 10 1 2 3] done",
+            "tag OK [COPYUID 10 1 2 done",
+        ] {
+            assert_eq!(parse_copyuid(bad), MoveResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_copyuid("tag OK [COPYUID 10 1 2] done").dest_uids,
+            vec![2]
+        );
+        // Bracket numbers need a real key boundary and an exact
+        // value terminator; a later stray number is not the value.
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITYX 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY abc 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10abc] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 0] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10] x", "UIDVALIDITY"),
+            Some(10)
+        );
+        assert_eq!(
+            bracket_number("* 2 FETCH (RFC822.SIZE 0)", "RFC822.SIZE"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn chief0025_enhanced_code_exact() {
+        assert_eq!(parse_enhanced_code(250, "+2.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "02.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.00.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.0.0\u{a0}queued"), None);
+        assert_eq!(
+            parse_enhanced_code(250, "2.0.0 queued").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            parse_enhanced_code(550, "5.7.26").as_deref(),
+            Some("5.7.26")
+        );
     }
 }

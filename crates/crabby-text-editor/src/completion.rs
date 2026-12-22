@@ -256,6 +256,24 @@ pub fn score_match(prefix: &str, label: &str) -> Option<i64> {
     if label == prefix {
         return Some(1_000_000);
     }
+    // Bounded work: candidate labels are capped at
+    // MAX_LABEL_CHARS, so a prefix far longer than any label
+    // can only exact/prefix-match. Collecting a hostile
+    // 1M-char prefix per candidate was quadratic allocation.
+    if prefix.chars().take(513).count() > 512 {
+        return if label.starts_with(prefix) {
+            Some(900_000 - 200)
+        } else {
+            None
+        };
+    }
+    if label.chars().take(513).count() > 512 {
+        return if label.starts_with(prefix) {
+            Some(900_000 - 200)
+        } else {
+            None
+        };
+    }
     let label_chars: Vec<char> = label.chars().collect();
     let prefix_chars: Vec<char> = prefix.chars().collect();
     if prefix_chars.len() > label_chars.len() * 2 {
@@ -342,10 +360,36 @@ pub fn complete(
     }
     for cand in extra.iter().take(MAX_CANDIDATES) {
         if !cand.label.is_empty() {
-            by_label.insert(cand.label.clone(), cand.clone());
+            // Caller-supplied fields are hostile-sized until
+            // capped: label/insert/detail bounds match what
+            // Candidate::new and the UI can display.
+            let cap_bytes = |text: &str, cap: usize| -> String {
+                if text.len() <= cap {
+                    return text.to_string();
+                }
+                let mut end = cap;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text[..end].to_string()
+            };
+            let capped = Candidate {
+                label: cand.label.chars().take(MAX_LABEL_CHARS).collect(),
+                kind: cand.kind,
+                insert_text: cap_bytes(&cand.insert_text, 4096),
+                detail: cap_bytes(&cand.detail, 512),
+            };
+            by_label.insert(capped.label.clone(), capped);
         }
     }
     report.considered = by_label.len();
+    // Every label in play is at most MAX_LABEL_CHARS, so a
+    // longer typed prefix matches nothing (the exact word is
+    // excluded anyway); skip scoring entirely instead of
+    // rescanning the prefix per candidate.
+    if report.prefix_len > MAX_LABEL_CHARS {
+        return (Vec::new(), report);
+    }
     let mut items: Vec<CompletionItem> = Vec::new();
     for cand in by_label.into_values() {
         if cand.label == prefix {
@@ -721,5 +765,25 @@ mod tests {
         assert!(items.len() <= 10);
         let long_label = "x".repeat(10_000);
         assert!(score_match("x", &long_label).is_some());
+    }
+    #[test]
+    fn proof4_huge_prefix_and_hostile_extra_candidates() {
+        let prefix = "a".repeat(100_000);
+        assert_eq!(score_match(&prefix, "apple"), None);
+        let text = format!("apple apply {}", "a".repeat(100_000));
+        let (items, report) = complete(&text, text.len(), &[], 10);
+        assert!(items.is_empty());
+        assert_eq!(report.prefix_len, 100_000);
+        // Caller-supplied candidate with unbounded fields is capped.
+        let hostile = Candidate {
+            label: "zebra".into(),
+            kind: CandidateKind::Word,
+            insert_text: "x".repeat(1_000_000),
+            detail: "y".repeat(1_000_000),
+        };
+        let (items, _) = complete("zeb", 3, &[hostile], 10);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].insert_text.len() <= 4096);
+        assert!(items[0].detail.len() <= 512);
     }
 }

@@ -70,7 +70,9 @@ pub fn key_id(public_key: &[u8; 32]) -> String {
 }
 
 pub fn parse_hex_32(text: &str, what: &str) -> Result<[u8; 32]> {
-    let t = text.trim();
+    // Exact hex only (proof130): padding is not trimmed into
+    // trust; writers and the CLI emit the bare 64 digits.
+    let t = text;
     if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return invalid(format!("{what} must be exactly 64 hex characters"));
     }
@@ -102,14 +104,24 @@ fn read_key_file(path: &Path, what: &str) -> Result<[u8; 32]> {
         .map_err(|_| BackupError::Invalid(format!("{what} file is not UTF-8")))?;
     // First non-empty, non-comment line is the key, so a seed
     // file can carry a human label above it.
+    let mut key: Option<[u8; 32]> = None;
     for line in text.lines() {
-        let line = line.trim();
+        // Exact lines (proof130): a padded key/comment line
+        // is not trim-repaired into a trusted key.
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        return parse_hex_32(line, what);
+        if key.is_some() {
+            return invalid(format!(
+                "{what} file {} holds a second key line; refusing a spliced key file",
+                path.display()
+            ));
+        }
+        key = Some(parse_hex_32(line, what)?);
     }
-    invalid(format!("{what} file {} holds no key line", path.display()))
+    key.ok_or_else(|| {
+        BackupError::Invalid(format!("{what} file {} holds no key line", path.display()))
+    })
 }
 
 /// Load a signing seed (32 bytes hex) from a file. The seed is
@@ -168,13 +180,32 @@ impl ManifestSignature {
         }
         let (mut job, mut snap, mut digest, mut pubkey, mut kid, mut when, mut sig) =
             (None, None, None, None, None, None, None);
+        // Exact writer order, no blank lines, no padded or
+        // tab-bearing values (proof130): a reordered/spliced
+        // sidecar is not a second spelling of a signature.
+        const ORDER: [&str; 7] = [
+            "job",
+            "snapshot",
+            "manifest-sha256",
+            "public-key",
+            "key-id",
+            "signed-unix",
+            "signature",
+        ];
+        let mut next = 0usize;
         for line in lines {
-            if line.is_empty() {
-                continue;
-            }
             let (k, v) = line
                 .split_once('\t')
                 .ok_or_else(|| BackupError::Invalid(format!("bad signature line {line:?}")))?;
+            if ORDER.get(next) != Some(&k) {
+                return invalid(format!(
+                    "signature field {k:?} out of order, duplicate or unknown"
+                ));
+            }
+            next += 1;
+            if v.is_empty() || v.trim() != v || v.contains('\t') {
+                return invalid(format!("signature field {k:?} value is padded or empty"));
+            }
             let slot = match k {
                 "job" => &mut job,
                 "snapshot" => &mut snap,
@@ -182,12 +213,8 @@ impl ManifestSignature {
                 "public-key" => &mut pubkey,
                 "key-id" => &mut kid,
                 "signed-unix" => &mut when,
-                "signature" => &mut sig,
-                other => return invalid(format!("unknown signature field {other:?}")),
+                _ => &mut sig,
             };
-            if slot.is_some() {
-                return invalid(format!("duplicate signature field {k:?}"));
-            }
             *slot = Some(v.to_string());
         }
         let need = |v: Option<String>, name: &str| {
@@ -195,28 +222,45 @@ impl ManifestSignature {
         };
         let job_id = need(job, "job")?;
         let snapshot_id = need(snap, "snapshot")?;
-        let manifest_sha256 = need(digest, "manifest-sha256")?.to_ascii_lowercase();
-        if !crate::is_sha256_hex(&manifest_sha256) {
-            return invalid("signature manifest-sha256 is not 64 hex digits");
+        let manifest_sha256 = need(digest, "manifest-sha256")?;
+        if !crate::is_lower_sha256_hex(&manifest_sha256) {
+            return invalid("signature manifest-sha256 is not lowercase 64 hex digits");
         }
-        let public_key = parse_hex_32(&need(pubkey, "public-key")?, "public key")?;
+        let pubkey_hex = need(pubkey, "public-key")?;
+        if pubkey_hex.len() != 64
+            || !pubkey_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return invalid("signature public-key is not lowercase 64 hex digits");
+        }
+        let public_key = parse_hex_32(&pubkey_hex, "public key")?;
         if need(kid, "key-id")? != key_id(&public_key) {
             return invalid("signature key-id does not match its public key");
         }
-        let signed_unix: u64 = need(when, "signed-unix")?
-            .parse()
-            .map_err(|_| BackupError::Invalid("signature signed-unix is not a number".into()))?;
+        let signed_unix: u64 = crate::parse_canonical_u64(&need(when, "signed-unix")?)
+            .ok_or_else(|| BackupError::Invalid("signature signed-unix is not canonical".into()))?;
         let sig_hex = need(sig, "signature")?;
-        if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return invalid("signature must be exactly 128 hex characters");
+        if sig_hex.len() != 128
+            || !sig_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return invalid("signature must be exactly 128 lowercase hex characters");
         }
         let mut signature = [0u8; 64];
         for i in 0..64 {
             signature[i] = u8::from_str_radix(&sig_hex[i * 2..i * 2 + 2], 16)
                 .map_err(|_| BackupError::Invalid("signature is not valid hex".into()))?;
         }
-        if job_id.is_empty() || snapshot_id.is_empty() {
-            return invalid("signature job/snapshot must not be empty");
+        if job_id.is_empty()
+            || snapshot_id.is_empty()
+            || job_id.chars().any(char::is_control)
+            || snapshot_id.chars().any(char::is_control)
+            || crate::has_invisible_format(&job_id)
+            || crate::has_invisible_format(&snapshot_id)
+        {
+            return invalid("signature job/snapshot empty or holds control/format characters");
         }
         Ok(Self {
             job_id,
@@ -344,7 +388,7 @@ pub fn load_signature_text(snapshot_dir: &Path) -> Result<Option<String>> {
         return invalid("manifest.sig is not a regular file");
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)?
+    crate::open_regular_no_follow(&path)?
         .take(MAX_SIGNATURE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SIGNATURE_BYTES {
@@ -1139,9 +1183,94 @@ mod tests {
         let victim = root.join("victim.txt");
         fs::write(&victim, b"keep me").unwrap();
         std::os::unix::fs::symlink(&victim, snaps[0].dir.join(".manifest.sig.tmp")).unwrap();
-        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_err());
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn proof54_signature_canonical_and_key_file_trailing() {
+        let seed = [7u8; 32];
+        let public_key = ed25519_public_key(&seed);
+        let sig = ManifestSignature {
+            job_id: "j".into(),
+            snapshot_id: "s".into(),
+            manifest_sha256: "ab".repeat(32),
+            public_key,
+            signature: [3u8; 64],
+            signed_unix: 1,
+        };
+        let text = sig.to_text();
+        assert!(ManifestSignature::from_text(&text).is_ok());
+        for bad in [
+            text.replace(&"ab".repeat(32), &"AB".repeat(32)),
+            text.replace(&hex(&public_key), &hex(&public_key).to_ascii_uppercase()),
+            text.replace("signed-unix\t1", "signed-unix\t001"),
+            text.replace("signed-unix\t1", "signed-unix\t+1"),
+            text.replace("job\tj", "job\tj\u{202e}"),
+            text.replace(&"03".repeat(64), &("03".repeat(63) + "0A")),
+        ] {
+            assert!(ManifestSignature::from_text(&bad).is_err(), "{bad:?}");
+        }
+        // A second key line is a spliced key file, not a label.
+        let dir = std::env::temp_dir().join(format!("crabby-proof54-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seed.txt");
+        fs::write(&path, format!("{}\n{}\n", "ab".repeat(32), "cd".repeat(32))).unwrap();
+        assert!(load_signing_seed(&path).is_err());
+        fs::write(&path, format!("# label\n{}\n# done\n", "ab".repeat(32))).unwrap();
+        assert!(load_signing_seed(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof130_signing_exact_no_trim_repair_or_reorder() {
+        let seed = [7u8; 32];
+        let public_key = ed25519_public_key(&seed);
+        let sig = ManifestSignature {
+            job_id: "j".into(),
+            snapshot_id: "s".into(),
+            manifest_sha256: "ab".repeat(32),
+            public_key,
+            signature: [3u8; 64],
+            signed_unix: 1,
+        };
+        let text = sig.to_text();
+        assert!(ManifestSignature::from_text(&text).is_ok());
+        // Padded identities, blank lines spliced in, and
+        // out-of-order fields are not spellings to_text emits.
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.swap(1, 2);
+        let reordered = lines.join("\n") + "\n";
+        for bad in [
+            text.replace("job\tj", "job\t j"),
+            text.replace("job\tj", "job\tj "),
+            text.replace("snapshot\ts", "snapshot\ts\t"),
+            text.replacen('\n', "\n\n", 1),
+            reordered,
+        ] {
+            assert!(ManifestSignature::from_text(&bad).is_err(), "{bad:?}");
+        }
+        // Key hex is exact: padding is not trimmed into trust.
+        assert!(parse_hex_32(&format!(" {}", hex(&seed)), "seed").is_err());
+        assert!(parse_hex_32(&format!("{}\n", hex(&seed)), "seed").is_err());
+        let dir = std::env::temp_dir().join(format!("crabby-proof130-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seed.txt");
+        for bad in [
+            format!(" {}\n", "ab".repeat(32)),
+            format!("{} \n", "ab".repeat(32)),
+            format!(" # label\n{}\n", "ab".repeat(32)),
+            format!(" \n{}\n", "ab".repeat(32)),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(load_signing_seed(&path).is_err(), "{bad:?}");
+        }
+        fs::write(&path, format!("# label\n\n{}\n", "ab".repeat(32))).unwrap();
+        assert!(load_signing_seed(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -1155,23 +1284,13 @@ pub fn public_key_for_seed(seed: &[u8; 32]) -> [u8; 32] {
 /// create-new (an existing file is refused, never
 /// overwritten), owner-only permissions on Unix. Returns
 /// the public key; the seed itself is only in the file.
-/// Non-Unix hosts have no entropy source wired here and
-/// refuse honestly instead of inventing randomness.
+/// Entropy is foundation's OS source (/dev/urandom on Unix,
+/// BCryptGenRandom on Windows); if it is unavailable this
+/// refuses honestly instead of inventing randomness.
 pub fn generate_signing_key(path: &Path) -> Result<[u8; 32]> {
-    #[cfg(unix)]
-    let seed = {
-        let mut seed = [0u8; 32];
-        let mut f = fs::File::open("/dev/urandom")
-            .map_err(|e| BackupError::Invalid(format!("entropy source unavailable: {e}")))?;
-        f.read_exact(&mut seed)
-            .map_err(|e| BackupError::Invalid(format!("entropy read failed: {e}")))?;
-        seed
-    };
-    #[cfg(not(unix))]
-    let seed: [u8; 32] = {
-        let _ = path;
-        return invalid("signing-key generation needs an OS entropy source (Unix /dev/urandom); create a 64-hex seed file with your platform tool instead");
-    };
+    let mut seed = [0u8; 32];
+    foundation::tls::fill_random(&mut seed)
+        .map_err(|e| BackupError::Invalid(format!("entropy source unavailable: {e}")))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

@@ -674,6 +674,13 @@ pub mod xml {
         };
         parser.skip_misc()?;
         let root = parser.element(0)?;
+        // Nothing but misc (whitespace/comments/PIs) may follow
+        // the root: a second root or trailing junk is a document
+        // no writer emitted, not a prefix to silently keep.
+        parser.skip_misc()?;
+        if !parser.rest().is_empty() {
+            return Err("trailing content after root element".into());
+        }
         Ok(root)
     }
 
@@ -737,14 +744,21 @@ pub mod xml {
             }
             let tag_end = find_tag_end(rest).ok_or("unterminated tag")?;
             let tag = &rest[1..tag_end];
-            let self_closing = tag.trim_end().ends_with('/');
-            let tag = tag.trim_end().trim_end_matches('/');
+            // Exactly one self-closing slash; `//` leaves a stray
+            // slash for the name/attribute grammar to refuse.
+            let trimmed = tag.trim_end();
+            let self_closing = trimmed.ends_with('/');
+            let tag = trimmed.strip_suffix('/').unwrap_or(trimmed);
             let mut parts = tag.splitn(2, char::is_whitespace);
             let name = parts.next().unwrap_or("").to_string();
-            if name.is_empty() {
-                return Err("empty element name".into());
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| matches!(c, '/' | '=' | '<' | '>' | '"' | '\'') || c.is_control())
+            {
+                return Err(format!("invalid element name {name:?}"));
             }
-            let attrs = parse_attrs(parts.next().unwrap_or(""));
+            let attrs = parse_attrs(parts.next().unwrap_or(""))?;
             self.bump(tag_end + 1);
             let mut element = Element {
                 name,
@@ -762,7 +776,7 @@ pub mod xml {
                 }
                 if let Some(stripped) = rest.strip_prefix("</") {
                     let end = stripped.find('>').ok_or("unterminated closing tag")?;
-                    let closing = stripped[..end].trim();
+                    let closing = stripped[..end].trim_end();
                     if closing != element.name {
                         return Err(format!(
                             "mismatched closing tag </{closing}> for <{}>",
@@ -813,26 +827,86 @@ pub mod xml {
         None
     }
 
-    fn parse_attrs(s: &str) -> BTreeMap<String, String> {
+    /// Attributes are exact grammar: whitespace-separated
+    /// `name="value"` pairs. Malformed or duplicate attributes
+    /// poison the document instead of being silently dropped /
+    /// last-wins (a second `property=` must not rewrite the
+    /// condition the first one declared).
+    fn parse_attrs(s: &str) -> Result<BTreeMap<String, String>, String> {
         let mut attrs = BTreeMap::new();
-        let mut rest = s.trim();
-        while !rest.is_empty() {
-            let Some(eq) = rest.find('=') else { break };
-            let name = rest[..eq].trim().to_string();
+        let mut rest = s;
+        let mut first = true;
+        loop {
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                return Ok(attrs);
+            }
+            if !first && trimmed.len() == rest.len() {
+                return Err("attributes must be whitespace-separated".into());
+            }
+            first = false;
+            rest = trimmed;
+            let Some(eq) = rest.find('=') else {
+                return Err(format!("malformed attribute near {rest:?}"));
+            };
+            let name = rest[..eq].trim_end();
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '"' | '\''))
+            {
+                return Err(format!("invalid attribute name {name:?}"));
+            }
             rest = rest[eq + 1..].trim_start();
             let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                break;
+                return Err(format!("attribute {name} value must be quoted"));
             };
             rest = &rest[1..];
-            let Some(end) = rest.find(quote) else { break };
-            attrs.insert(name, decode_entities(&rest[..end]));
-            rest = rest[end + 1..].trim_start();
+            let Some(end) = rest.find(quote) else {
+                return Err(format!("unterminated attribute {name}"));
+            };
+            if attrs
+                .insert(name.to_string(), decode_entities(&rest[..end]))
+                .is_some()
+            {
+                return Err(format!("duplicate attribute {name}"));
+            }
+            rest = &rest[end + 1..];
         }
-        attrs
     }
 }
 
 // ---- Windows .search-ms ----------------------------------------------
+
+/// Exact `YYYY-MM-DD` naming a real calendar date.
+fn valid_iso_date(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> { value[range].parse().ok() };
+    let (Some(year), Some(month), Some(day)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= days
+}
 
 /// Parse a `.search-ms` persistedQuery document.
 pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
@@ -880,9 +954,18 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                 }
             }
             "System.FileExtension" => {
-                let ext = value.trim().trim_start_matches('.').to_ascii_lowercase();
-                if !ext.is_empty() {
-                    terms.push(format!("ext:{ext}"));
+                // Exact Explorer form: optional single leading dot
+                // over one alphanumeric extension, `equal` only.
+                // `..pdf` / `*.pdf` / `.pdf.` are not repaired into
+                // a ready ext: term.
+                let ext = value.strip_prefix('.').unwrap_or(&value);
+                if operator == "equal"
+                    && !ext.is_empty()
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    terms.push(format!("ext:{}", ext.to_ascii_lowercase()));
+                } else {
+                    unsupported.push(format!("{property} {operator} {value}"));
                 }
             }
             "System.Kind" | "System.KindText" => match kind_to_query(&value) {
@@ -890,34 +973,55 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                 None => unsupported.push(format!("kind:{value}")),
             },
             "System.Size" => {
+                // Unknown operators refuse (never default to
+                // equal); the value must be canonical decimal.
                 let core_op = match operator {
-                    "greaterThan" => ">",
-                    "greaterThanOrEqual" => ">=",
-                    "lessThan" => "<",
-                    "lessThanOrEqual" => "<=",
-                    _ => "=",
+                    "equal" => Some("="),
+                    "greaterThan" => Some(">"),
+                    "greaterThanOrEqual" => Some(">="),
+                    "lessThan" => Some("<"),
+                    "lessThanOrEqual" => Some("<="),
+                    _ => None,
                 };
-                match value.trim().parse::<u64>() {
-                    Ok(n) => terms.push(format!("size:{core_op}{n}")),
-                    Err(_) => unsupported.push(format!("System.Size {operator} {value}")),
+                let canonical = !value.is_empty()
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && (value.len() == 1 || !value.starts_with('0'));
+                match (
+                    core_op,
+                    canonical.then(|| value.parse::<u64>().ok()).flatten(),
+                ) {
+                    (Some(core_op), Some(n)) => terms.push(format!("size:{core_op}{n}")),
+                    _ => unsupported.push(format!("System.Size {operator} {value}")),
                 }
             }
             "System.DateModified" | "System.DateCreated" => {
-                // Values arrive as ISO dates or relative keywords.
-                let v = value.trim();
-                let day = if v.len() >= 10 { &v[..10] } else { v };
-                if day.len() == 10 && day.as_bytes().get(4) == Some(&b'-') {
-                    let core_op = match operator {
-                        "greaterThan" | "greaterThanOrEqual" => ">",
-                        "lessThan" | "lessThanOrEqual" => "<",
-                        _ => "",
-                    };
-                    terms.push(format!("dm:{core_op}{day}"));
-                } else {
-                    match aqs_date_to_query(v) {
+                // Values arrive as exact ISO dates or relative
+                // keywords. A date-shaped value must be a real
+                // calendar date with nothing after it (`2024-13-01`,
+                // `2024-01-01junk` refuse); unknown operators and
+                // relative keywords under a comparison operator are
+                // unsupported, never silently re-interpreted.
+                let core_op = match operator {
+                    "equal" => Some(""),
+                    "greaterThan" | "greaterThanOrEqual" => Some(">"),
+                    "lessThan" | "lessThanOrEqual" => Some("<"),
+                    _ => None,
+                };
+                let date_shaped = value.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                if date_shaped {
+                    match (core_op, valid_iso_date(&value)) {
+                        (Some(core_op), true) => {
+                            terms.push(format!("dm:{core_op}{value}"));
+                        }
+                        _ => unsupported.push(format!("{property} {operator} {value}")),
+                    }
+                } else if operator == "equal" {
+                    match aqs_date_to_query(&value) {
                         Some(t) => terms.push(t),
                         None => unsupported.push(format!("{property} {operator} {value}")),
                     }
+                } else {
+                    unsupported.push(format!("{property} {operator} {value}"));
                 }
             }
             "System.FileName" | "System.ItemNameDisplay" => {
@@ -1012,7 +1116,14 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
                     return Err(format!("expected <key> in dict, found <{}>", key.name));
                 }
                 let value = children.next().ok_or("dict key without value")?;
-                map.insert(key.text.clone(), plist_value(value, depth + 1)?);
+                // Duplicate keys poison the dict: last-wins would
+                // let a second RawQuery/scope rewrite the first.
+                if map
+                    .insert(key.text.clone(), plist_value(value, depth + 1)?)
+                    .is_some()
+                {
+                    return Err(format!("duplicate plist key {:?}", key.text));
+                }
             }
             bplist::Value::Dict(map)
         }
@@ -1023,8 +1134,8 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
                 .collect::<Result<_, _>>()?,
         ),
         "string" => bplist::Value::Str(el.text.clone()),
-        "integer" => bplist::Value::Int(el.text.trim().parse().map_err(|_| "bad integer")?),
-        "real" => bplist::Value::Real(el.text.trim().parse().map_err(|_| "bad real")?),
+        "integer" => bplist::Value::Int(parse_plist_integer(&el.text)?),
+        "real" => bplist::Value::Real(parse_plist_real(&el.text)?),
         "true" => bplist::Value::Bool(true),
         "false" => bplist::Value::Bool(false),
         "date" => bplist::Value::Str(el.text.clone()),
@@ -1034,6 +1145,57 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
         }
         other => return Err(format!("unknown plist element <{other}>")),
     })
+}
+
+/// Canonical plist integer: `-?(0|[1-9][0-9]*)`. Repaired forms
+/// (`+5`, `05`, `-0`) are not what Finder/plutil write.
+fn parse_plist_integer(text: &str) -> Result<i64, String> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || text == "-0"
+    {
+        return Err(format!("bad plist integer {text:?}"));
+    }
+    text.parse()
+        .map_err(|_| format!("bad plist integer {text:?}"))
+}
+
+/// Canonical plist real: a finite decimal, or Apple's exact
+/// `nan` / `+infinity` / `-infinity` spellings. Rust-spelled
+/// `inf`/`NaN`, `.5`, `+1.5`, and overflow-to-infinity refuse.
+fn parse_plist_real(text: &str) -> Result<f64, String> {
+    match text {
+        "nan" => return Ok(f64::NAN),
+        "+infinity" => return Ok(f64::INFINITY),
+        "-infinity" => return Ok(f64::NEG_INFINITY),
+        _ => {}
+    }
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (body, None),
+    };
+    let (int, frac) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let canonical = !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && (int.len() == 1 || !int.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        && exponent.is_none_or(|e| {
+            let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+            !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+        });
+    if !canonical {
+        return Err(format!("bad plist real {text:?}"));
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("bad plist real {text:?}"))
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -1047,18 +1209,38 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
+    // Canonical padded base64 only (the writer's form): length a
+    // multiple of 4, `=` padding only as the final 1-2 chars, and
+    // zero pad bits. Mid-stream/unpadded forms refuse instead of
+    // decoding to bytes no writer emitted.
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 || bytes[..bytes.len() - padding].contains(&b'=') {
+        return None;
+    }
     let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = (index + 1) * 4 == bytes.len();
+        let take = if last { 4 - padding } else { 4 };
         let mut acc = 0u32;
-        for (i, b) in chunk.iter().enumerate() {
+        for (i, b) in chunk.iter().take(take).enumerate() {
             acc |= val(*b)? << (18 - 6 * i);
         }
+        // Pad bits must be zero in the canonical encoding.
+        if last && padding == 2 && acc & 0x0000_f000 != 0 {
+            return None;
+        }
+        if last && padding == 1 && acc & 0x0000_00c0 != 0 {
+            return None;
+        }
         out.push((acc >> 16) as u8);
-        if chunk.len() > 2 {
+        if take > 2 {
             out.push((acc >> 8) as u8);
         }
-        if chunk.len() > 3 {
+        if take > 3 {
             out.push(acc as u8);
         }
     }
@@ -1274,25 +1456,32 @@ pub struct WindowsLibrary {
 
 /// Known-folder GUIDs that appear in `.library-ms` files.
 pub fn known_folder_name(guid: &str) -> Option<&'static str> {
-    Some(
-        match guid
-            .trim_matches(|c| c == '{' || c == '}')
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "7D1D3A04-DEBB-4115-95CF-2F29D5E6F5B0" => "Documents",
-            "FDD39AD0-238F-46AF-ADB4-6C85480369C7" => "Documents (user)",
-            "33E28130-4E1E-4676-835A-98395C3BC3BB" => "Pictures",
-            "A990AE9F-03C9-4E5D-BC9D-0C1E5B7A1B8F" => "Pictures library",
-            "2112AB0A-C86A-4FFE-A368-0DE96E47012E" => "Music library",
-            "4BD8D571-6D19-48D3-BE97-422220080E43" => "Music (user)",
-            "491E922F-5643-4AF4-A7EB-4E7A138D8174" => "Videos library",
-            "18989B1D-99B5-455B-841C-AB7C74E4DDFC" => "Videos (user)",
-            "374DE290-123F-4565-9164-39C4925E467B" => "Downloads",
-            "B4BFCC3A-DB2C-424C-B029-7FE99A87C641" => "Desktop",
-            _ => return None,
-        },
-    )
+    // Matched braces or none, exact 8-4-4-4-12 hex groups:
+    // `{{GUID}}` / `{GUID` do not repair into a known folder.
+    let inner = match (guid.strip_prefix('{'), guid.strip_suffix('}')) {
+        (Some(_), Some(_)) => &guid[1..guid.len() - 1],
+        (None, None) => guid,
+        _ => return None,
+    };
+    let groups: Vec<&str> = inner.split('-').collect();
+    if groups.iter().map(|g| g.len()).collect::<Vec<_>>() != [8, 4, 4, 4, 12]
+        || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    Some(match inner.to_ascii_uppercase().as_str() {
+        "7D1D3A04-DEBB-4115-95CF-2F29D5E6F5B0" => "Documents",
+        "FDD39AD0-238F-46AF-ADB4-6C85480369C7" => "Documents (user)",
+        "33E28130-4E1E-4676-835A-98395C3BC3BB" => "Pictures",
+        "A990AE9F-03C9-4E5D-BC9D-0C1E5B7A1B8F" => "Pictures library",
+        "2112AB0A-C86A-4FFE-A368-0DE96E47012E" => "Music library",
+        "4BD8D571-6D19-48D3-BE97-422220080E43" => "Music (user)",
+        "491E922F-5643-4AF4-A7EB-4E7A138D8174" => "Videos library",
+        "18989B1D-99B5-455B-841C-AB7C74E4DDFC" => "Videos (user)",
+        "374DE290-123F-4565-9164-39C4925E467B" => "Downloads",
+        "B4BFCC3A-DB2C-424C-B029-7FE99A87C641" => "Desktop",
+        _ => return None,
+    })
 }
 
 pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, String> {
@@ -1309,10 +1498,11 @@ pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, Strin
         .map(|n| n.text.clone())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| strip_ext(name).to_string());
+    // Booleans are the writer's exact `true`/`false`; repaired
+    // forms (`TRUE`, `yes`) and garbage never read as ready.
     let pinned = root
         .child("isLibraryPinned")
-        .map(|n| n.text.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+        .is_some_and(|n| n.text == "true");
     let folder_type = root
         .find("folderType")
         .map(|n| n.text.clone())
@@ -1325,21 +1515,23 @@ pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, Strin
         if url.is_empty() {
             continue;
         }
+        // Only the exact `knownfolder:{GUID}` form resolves; a
+        // GUID embedded in other text is just a path.
         let known_folder = url
-            .split('{')
-            .nth(1)
-            .and_then(|rest| rest.split('}').next())
+            .strip_prefix("knownfolder:")
+            .filter(|rest| rest.starts_with('{') && rest.ends_with('}'))
             .and_then(known_folder_name);
         locations.push(LibraryLocation {
             url,
             known_folder,
             is_default_save: desc
                 .child("isDefaultSaveLocation")
-                .map(|n| n.text.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+                .is_some_and(|n| n.text == "true"),
+            // Present-but-not-exact-`true` is unsupported
+            // (fail-closed); only absence keeps the default.
             is_supported: desc
                 .child("isSupported")
-                .map(|n| !n.text.eq_ignore_ascii_case("false"))
+                .map(|n| n.text == "true")
                 .unwrap_or(true),
         });
     }
@@ -1616,6 +1808,155 @@ mod tests {
         }
         let s = parse_saved_search("Reports.search-ms", &bytes).unwrap();
         assert!(s.query.contains("ext:pdf"));
+    }
+
+    #[test]
+    fn proof167_xml_trailing_content_and_duplicate_attrs_poison() {
+        // A second root / trailing junk after the root element is
+        // not a document Explorer/Finder wrote; accepting it
+        // silently drops half the file (false-ready).
+        for doc in [
+            "<persistedQuery/><persistedQuery/>",
+            "<persistedQuery/>junk",
+            "<root></root><root/>",
+            "<root/> <!-- ok --> junk",
+        ] {
+            assert!(xml::parse(doc).is_err(), "{doc:?}");
+        }
+        assert!(xml::parse("<root/> <!-- trailing comment ok -->\n").is_ok());
+        // Duplicate attributes: last-wins lets a second property=
+        // rewrite the condition the first one declared.
+        assert!(xml::parse(r#"<root a="1" a="2"/>"#).is_err());
+        // Malformed attributes were silently dropped (and the rest
+        // of the tag with them), not refused.
+        for doc in [
+            "<root a=1/>",
+            "<root a/>",
+            r#"<root a="1"b="2"/>"#,
+            r#"<root a = "1" b/>"#,
+            "<root =\"1\"/>",
+        ] {
+            assert!(xml::parse(doc).is_err(), "{doc:?}");
+        }
+        let ok = xml::parse(r#"<root a="1" b='2' c = "3"/>"#).unwrap();
+        assert_eq!(ok.attr("b"), Some("2"));
+    }
+
+    #[test]
+    fn proof167_plist_duplicate_keys_and_noncanonical_scalars_poison() {
+        // Duplicate dict keys: last-wins rewrites RawQuery/scopes.
+        let dup = "<plist version=\"1.0\"><dict><key>RawQuery</key><string>a</string>\
+                   <key>RawQuery</key><string>b</string></dict></plist>";
+        assert!(parse_plist_xml(dup).is_err());
+        // Writer emits canonical scalars only; repaired forms
+        // (+5, 05, -0, Rust-spelled inf/NaN, .5) are not plist.
+        for bad in [
+            "<plist><integer>+5</integer></plist>",
+            "<plist><integer>05</integer></plist>",
+            "<plist><integer>-0</integer></plist>",
+            "<plist><real>inf</real></plist>",
+            "<plist><real>NaN</real></plist>",
+            "<plist><real>.5</real></plist>",
+            "<plist><real>1e999</real></plist>",
+            // Base64: padding mid-stream, unpadded, lone char.
+            "<plist><data>QQ==QQ==</data></plist>",
+            "<plist><data>QQ</data></plist>",
+            "<plist><data>Q</data></plist>",
+            "<plist><data>QR==</data></plist>",
+        ] {
+            assert!(parse_plist_xml(bad).is_err(), "{bad:?}");
+        }
+        // Canonical forms (incl. Apple real spellings) still parse.
+        assert_eq!(
+            parse_plist_xml("<plist><integer>-5</integer></plist>").unwrap(),
+            bplist::Value::Int(-5)
+        );
+        assert_eq!(
+            parse_plist_xml("<plist><data>QQ==</data></plist>").unwrap(),
+            bplist::Value::Data(vec![b'A'])
+        );
+        assert!(parse_plist_xml("<plist><real>+infinity</real></plist>").is_ok());
+    }
+
+    #[test]
+    fn proof167_search_ms_unknown_operator_and_repaired_values_not_ready() {
+        let doc = |property: &str, operator: &str, value: &str| {
+            format!(
+                "<persistedQuery><query><conditions>\
+                 <condition property=\"{property}\" operator=\"{operator}\">\
+                 <value>{value}</value></condition></conditions></query></persistedQuery>"
+            )
+        };
+        // Unknown operators must not default to equal / bare date.
+        for (property, operator, value) in [
+            ("System.Size", "notEqual", "100"),
+            ("System.Size", "contains", "100"),
+            ("System.DateModified", "notEqual", "2024-01-01"),
+            // Repaired values: doubled dots, wildcards, junk dates,
+            // impossible dates, non-canonical sizes.
+            ("System.FileExtension", "equal", "..pdf"),
+            ("System.FileExtension", "equal", "*.pdf"),
+            ("System.FileExtension", "equal", ".pdf."),
+            ("System.DateModified", "equal", "2024-01-01junk"),
+            ("System.DateModified", "equal", "2024-13-01"),
+            ("System.DateModified", "equal", "2023-02-29"),
+            ("System.Size", "equal", "+100"),
+            ("System.Size", "equal", "0100"),
+        ] {
+            let s = parse_search_ms("x", doc(property, operator, value).as_bytes()).unwrap();
+            assert!(
+                s.query.is_empty(),
+                "{property} {operator} {value}: {}",
+                s.query
+            );
+            assert_eq!(s.unsupported.len(), 1, "{property} {operator} {value}");
+        }
+        // Canonical Explorer forms still translate.
+        let s =
+            parse_search_ms("x", doc("System.FileExtension", "equal", ".pdf").as_bytes()).unwrap();
+        assert_eq!(s.query, "ext:pdf");
+        let s = parse_search_ms(
+            "x",
+            doc("System.DateModified", "greaterThan", "2024-02-29").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(s.query, "dm:>2024-02-29");
+    }
+
+    #[test]
+    fn proof167_library_ms_bool_and_known_folder_exact() {
+        // isSupported garbage read as supported (anything but
+        // "false"); pinned "TRUE" repaired. Writer emits exact
+        // true/false only.
+        let doc = "<libraryDescription><name>L</name>\
+                   <isLibraryPinned>TRUE</isLibraryPinned>\
+                   <searchConnectorDescriptionList><searchConnectorDescription>\
+                   <isDefaultSaveLocation>yes</isDefaultSaveLocation>\
+                   <isSupported>garbage</isSupported>\
+                   <simpleLocation><url>knownfolder:xx{FDD39AD0-238F-46AF-ADB4-6C85480369C7}yy</url></simpleLocation>\
+                   </searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>";
+        let lib = parse_library_ms("L", doc.as_bytes()).unwrap();
+        assert!(!lib.pinned);
+        assert!(!lib.locations[0].is_default_save);
+        assert!(!lib.locations[0].is_supported);
+        assert_eq!(lib.locations[0].known_folder, None);
+        // Brace repair: doubled/unmatched braces do not resolve.
+        assert_eq!(
+            known_folder_name("{{FDD39AD0-238F-46AF-ADB4-6C85480369C7}}"),
+            None
+        );
+        assert_eq!(
+            known_folder_name("{FDD39AD0-238F-46AF-ADB4-6C85480369C7"),
+            None
+        );
+        assert_eq!(
+            known_folder_name("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"),
+            Some("Documents (user)")
+        );
+        assert_eq!(
+            known_folder_name("FDD39AD0-238F-46AF-ADB4-6C85480369C7"),
+            Some("Documents (user)")
+        );
     }
 
     #[test]

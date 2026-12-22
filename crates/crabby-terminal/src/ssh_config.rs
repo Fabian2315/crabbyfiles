@@ -304,12 +304,27 @@ pub fn parse(text: &str) -> ParseReport {
         match keyword.as_str() {
             "host" => {
                 flush(&mut report, &mut current);
-                let patterns: Vec<String> = value
+                let all_patterns: Vec<String> = value
                     .split(|c: char| c.is_whitespace() || c == ',')
                     .filter(|p| !p.is_empty())
-                    .take(MAX_PATTERNS)
                     .map(str::to_string)
                     .collect();
+                // Truncating the list could drop a `!`
+                // negation past the cap and apply the block
+                // to the very host it excluded. An over-cap
+                // line is refused whole (empty patterns match
+                // nothing) and reported (proof round 6).
+                let patterns = if all_patterns.len() > MAX_PATTERNS {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "Host line has more than {MAX_PATTERNS} patterns; block refused"
+                        ),
+                    });
+                    Vec::new()
+                } else {
+                    all_patterns
+                };
                 if patterns.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
@@ -324,11 +339,22 @@ pub fn parse(text: &str) -> ParseReport {
             }
             "match" => {
                 flush(&mut report, &mut current);
-                let criteria: Vec<String> = value
-                    .split_whitespace()
-                    .take(MAX_PATTERNS)
-                    .map(str::to_string)
-                    .collect();
+                let all_criteria: Vec<String> =
+                    value.split_whitespace().map(str::to_string).collect();
+                // Same truncation hazard as Host: dropping a
+                // trailing `exec`/negation criterion would let
+                // the block apply. Refuse the block whole.
+                let criteria = if all_criteria.len() > MAX_PATTERNS {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "Match line has more than {MAX_PATTERNS} criteria; block refused"
+                        ),
+                    });
+                    Vec::new()
+                } else {
+                    all_criteria
+                };
                 if criteria.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
@@ -628,7 +654,17 @@ fn match_criteria(
                 ));
                 Some(true)
             }
-            "host" | "originalhost" | "user" | "localuser" | "tagged" | "command" => {
+            "tagged" | "command" => {
+                // No tag/command subject exists in this
+                // planner. Matching against "" made
+                // `Match command *` apply unconditionally;
+                // fail closed like `exec` (proof round 6).
+                warnings.push(format!(
+                    "Match {name} criterion has no subject in the planner; block treated as non-matching"
+                ));
+                return false;
+            }
+            "host" | "originalhost" | "user" | "localuser" => {
                 let Some(patterns) = criteria.get(i + 1) else {
                     warnings.push(format!("Match {name} with no pattern list"));
                     return false;
@@ -637,8 +673,7 @@ fn match_criteria(
                 let subject = match name.as_str() {
                     "host" | "originalhost" => alias,
                     "user" => effective_user,
-                    "localuser" => ctx.local_user.as_str(),
-                    _ => "",
+                    _ => ctx.local_user.as_str(),
                 };
                 let list: Vec<String> = patterns.split(',').map(str::to_string).collect();
                 Some(host_patterns_match(&list, subject))
@@ -884,7 +919,10 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
         }
     }
     if let Some(agent) = &eff.forward_agent {
-        if truthy(agent) {
+        // ForwardAgent also accepts an agent socket path,
+        // which enables forwarding exactly like `yes`.
+        let agent_path = agent.contains('/') || agent.contains('\\');
+        if truthy(agent) || agent_path {
             push(
                 Severity::Warning,
                 "agent-forwarding",

@@ -256,22 +256,24 @@ impl QuickfixList {
     /// Remove exact duplicates (same path/line/col/severity/
     /// message), keeping the first. Returns how many went.
     pub fn dedupe(&mut self) -> usize {
+        // Hash-indexed: a linear seen-scan is quadratic at
+        // MAX_ITEMS, and long common-prefix paths make each
+        // comparison long too.
         let before = self.items.len();
-        let mut seen: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
-        self.items.retain(|item| {
-            if seen.iter().any(|s| {
-                s.path == item.path
-                    && s.line == item.line
-                    && s.col == item.col
-                    && s.severity == item.severity
-                    && s.message == item.message
-            }) {
-                false
-            } else {
-                seen.push(item.clone());
-                true
-            }
-        });
+        let mut seen: std::collections::HashSet<(&str, usize, usize, Severity, &str)> =
+            std::collections::HashSet::with_capacity(self.items.len());
+        let mut keep: Vec<bool> = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            keep.push(seen.insert((
+                item.path.as_str(),
+                item.line,
+                item.col,
+                item.severity,
+                item.message.as_str(),
+            )));
+        }
+        let mut keep = keep.into_iter();
+        self.items.retain(|_| keep.next().unwrap_or(false));
         if let Some(cur) = self.current {
             if cur >= self.items.len() {
                 self.current = if self.items.is_empty() {
@@ -289,7 +291,7 @@ impl QuickfixList {
             total: self.items.len(),
             ..Default::default()
         };
-        let mut files: Vec<&str> = Vec::new();
+        let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in &self.items {
             match item.severity {
                 Severity::Error => counts.errors += 1,
@@ -298,9 +300,7 @@ impl QuickfixList {
                 Severity::Hint => counts.hints += 1,
                 Severity::Note => counts.notes += 1,
             }
-            if !files.contains(&item.path.as_str()) {
-                files.push(&item.path);
-            }
+            files.insert(item.path.as_str());
         }
         counts.files = files.len();
         counts
@@ -337,11 +337,18 @@ impl QuickfixList {
     /// `(path, count)` groups in first-appearance order, for
     /// the problems panel's file headers.
     pub fn group_by_path(&self) -> Vec<(String, usize)> {
+        // Hash index into the first-appearance-ordered
+        // groups; a linear find per item is quadratic at
+        // MAX_ITEMS with long common-prefix paths.
         let mut groups: Vec<(String, usize)> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for item in &self.items {
-            match groups.iter_mut().find(|(p, _)| *p == item.path) {
-                Some((_, n)) => *n += 1,
-                None => groups.push((item.path.clone(), 1)),
+            match index.get(item.path.as_str()) {
+                Some(&i) => groups[i].1 += 1,
+                None => {
+                    index.insert(item.path.as_str(), groups.len());
+                    groups.push((item.path.clone(), 1));
+                }
             }
         }
         groups
@@ -404,7 +411,16 @@ impl QuickfixList {
         inserted: usize,
     ) -> usize {
         let end = start_line.saturating_add(removed);
-        let delta = inserted as isize - removed as isize;
+        // Saturating shift in usize: casting hostile counts
+        // through isize wraps (inserted = usize::MAX moved
+        // items backwards instead of saturating).
+        let shift = |line: usize| {
+            if inserted >= removed {
+                line.saturating_add(inserted - removed)
+            } else {
+                line.saturating_sub(removed - inserted)
+            }
+        };
         let before = self.items.len();
         self.items.retain_mut(|item| {
             if item.path != path {
@@ -414,10 +430,10 @@ impl QuickfixList {
                 return false;
             }
             if item.line >= end {
-                item.line = (item.line as isize + delta).max(0) as usize;
+                item.line = shift(item.line);
                 if let Some(end_line) = item.end_line {
                     if end_line >= end {
-                        item.end_line = Some((end_line as isize + delta).max(0) as usize);
+                        item.end_line = Some(shift(end_line));
                     }
                 }
             }
@@ -1058,5 +1074,42 @@ ValueError: bad
         assert_eq!(Severity::from_name("bogus"), None);
         assert!(Severity::Error.at_least(Severity::Warning));
         assert!(!Severity::Hint.at_least(Severity::Warning));
+    }
+
+    #[test]
+    fn proof5_apply_edit_extreme_counts_saturate() {
+        let mut list = QuickfixList::new("t");
+        list.push(QuickfixItem::new("a.rs", 10, 0, Severity::Error, "m"));
+        // inserted = usize::MAX used to wrap through isize and
+        // move the item backwards instead of saturating.
+        list.apply_edit("a.rs", 0, 0, usize::MAX);
+        assert_eq!(list.items()[0].line, usize::MAX);
+        let mut list = QuickfixList::new("t");
+        let mut it = QuickfixItem::new("a.rs", usize::MAX, 0, Severity::Error, "m");
+        it.end_line = Some(usize::MAX);
+        list.push(it);
+        list.apply_edit("a.rs", 0, 5, 0);
+        assert_eq!(list.items()[0].line, usize::MAX - 5);
+        assert_eq!(list.items()[0].end_line, Some(usize::MAX - 5));
+    }
+
+    #[test]
+    fn proof5_dedupe_counts_group_stay_correct_at_cap() {
+        // Distinct long-common-prefix paths: quadratic scans
+        // made this ~50M long string compares.
+        let mut list = QuickfixList::new("t");
+        for i in 0..MAX_ITEMS {
+            list.push(QuickfixItem::new(
+                format!("{}/f{i}.rs", "p".repeat(900)),
+                i,
+                0,
+                Severity::Warning,
+                "m",
+            ));
+        }
+        assert_eq!(list.counts().files, MAX_ITEMS);
+        assert_eq!(list.group_by_path().len(), MAX_ITEMS);
+        assert_eq!(list.dedupe(), 0);
+        assert_eq!(list.len(), MAX_ITEMS);
     }
 }

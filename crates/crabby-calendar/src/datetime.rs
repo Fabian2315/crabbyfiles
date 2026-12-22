@@ -507,6 +507,14 @@ impl TimeZone {
     /// CalDAV). The definition travels with the zone so recurrence
     /// expansion, export, and persistence keep resolving it.
     pub fn vtimezone_defined(definition: crate::vtimezone::VTimeZone) -> TimeZone {
+        // Leap-29 canonicalization: a definition identical to
+        // the one Crabby generates for a built-in zone collapses
+        // back to the named zone, so export->import round-trips
+        // are stable. Foreign definitions that differ in any
+        // observance stay attached verbatim.
+        if crate::tz_generate::generate_vtimezone(&definition.tzid).as_ref() == Some(&definition) {
+            return TimeZone::named(definition.tzid.clone());
+        }
         let offset_minutes = definition
             .standard_offset_seconds()
             .map(|secs| secs.div_euclid(60))

@@ -301,7 +301,15 @@ impl UpdatePlan {
 }
 
 fn fingerprint(lines: &[String]) -> String {
-    hex_encode(&foundation::crypto::sha256(lines.join("\n").as_bytes()))
+    // Length-prefix every line: a field containing a newline
+    // or separator must not be able to forge a line boundary
+    // and collide with a different plan's canonical form.
+    let mut canonical = Vec::new();
+    for line in lines {
+        canonical.extend_from_slice(&(line.len() as u64).to_le_bytes());
+        canonical.extend_from_slice(line.as_bytes());
+    }
+    hex_encode(&foundation::crypto::sha256(&canonical))
 }
 
 /// True when `presented` is the fingerprint of exactly this
@@ -515,35 +523,25 @@ fn finish_plan(
     total_download_bytes: u64,
     total_peak_bytes: u64,
 ) -> UpdatePlan {
+    // Bind the whole signed manifest (every entry's artifact
+    // size/SHA-256/URL/notes/deltas/floor/revocations/relations,
+    // expiry and rollout wave), the totals, and every row /
+    // guarded entry / step in full: changing the artifact
+    // behind the same app+version must not replay an approval
+    // given for a different plan.
     let mut lines = vec![
         format!("channel:{}", policy.channel.name()),
-        format!(
-            "manifest:{}@{}",
-            manifest.map(|m| m.channel.as_str()).unwrap_or("none"),
-            manifest.map(|m| m.generated_at.as_str()).unwrap_or("none")
-        ),
+        format!("manifest:{manifest:?}"),
+        format!("totals:{total_download_bytes}:{total_peak_bytes}"),
     ];
     for r in &rows {
-        lines.push(format!(
-            "row:{}:{}->{}:{}:{}",
-            r.offer.app_id,
-            r.offer.installed,
-            r.offer.available,
-            r.decision.label(),
-            r.proceeds
-        ));
+        lines.push(format!("row:{r:?}"));
     }
     for g in &guarded {
-        lines.push(format!(
-            "guarded:{}:{}:{}",
-            g.app_id, g.installed, g.manifest_version
-        ));
+        lines.push(format!("guarded:{g:?}"));
     }
     for s in &steps {
-        lines.push(format!(
-            "step:{}:{}:{}:{}",
-            s.app_id, s.to_version, s.action, s.download_bytes
-        ));
+        lines.push(format!("step:{s:?}"));
     }
     for b in &blockers {
         lines.push(format!("blocker:{b}"));
@@ -890,20 +888,25 @@ pub fn plan_rollback_detailed(
         request.now_unix,
     );
     let target_retained = retention.retains(request.target);
+    // Bind the base plan in full (artifact URL, steps and
+    // warnings included), the whole signed manifest, the
+    // migration assessment, and every retention decision with
+    // its reason.
     let mut lines = vec![
-        format!("rollback:{}:{}->{}", base.app_id, base.from, base.to),
-        format!("artifact:{}:{}", base.size_bytes, base.sha256_hex),
+        format!("rollback:{base:?}"),
+        format!("manifest:{manifest:?}"),
         format!("channel:{}", policy_channel.name()),
         format!(
-            "migration:{}:{}:{:?}",
+            "migration:{}:{}:{:?}:{migration:?}",
             request.migration.schema_migrated_forward,
             request.migration.backup_taken,
             request.migration.downgrade_migration_supported
         ),
         format!("target-retained:{target_retained}"),
+        format!("retention-current:{}", retention.current),
     ];
     for d in &retention.decisions {
-        lines.push(format!("retention:{}:{}", d.version, d.keep));
+        lines.push(format!("retention:{d:?}"));
     }
     Ok(DetailedRollbackPlan {
         base,
@@ -1025,6 +1028,144 @@ pub fn channel_switch_report(
         rows,
         blockers,
     }
+}
+
+// ------------------------------------------------- updates report (Leap-30)
+
+/// One row of the updates report: an evaluated offer in
+/// install order (security/revoked first, then ordinary
+/// offers, then held offers with their reason).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdatesReportRow {
+    pub app_id: String,
+    pub installed: Version,
+    pub available: Version,
+    pub decision: OfferDecision,
+    /// Bytes actually downloaded if installed now (delta
+    /// when a signed delta applies, else full artifact).
+    pub download_bytes: u64,
+    pub full_bytes: u64,
+    pub delta_saving_bytes: u64,
+}
+
+impl UpdatesReportRow {
+    pub fn line(&self) -> String {
+        format!(
+            "{} v{} -> v{}: {} (download {} bytes{})",
+            self.app_id,
+            self.installed,
+            self.available,
+            self.decision.label(),
+            self.download_bytes,
+            if self.delta_saving_bytes > 0 {
+                format!(", delta saves {} bytes", self.delta_saving_bytes)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Aggregated updates depth (Leap-30): every evaluated offer
+/// in one ordered report with totals. Pure planning over
+/// already-verified data; downloads and installs nothing,
+/// and held offers are named with reasons, never hidden.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdatesReport {
+    pub rows: Vec<UpdatesReportRow>,
+    pub security_count: usize,
+    pub offer_count: usize,
+    pub held_count: usize,
+    /// Totals over installable rows only (held rows are not
+    /// downloaded until policy lets them through).
+    pub total_download_bytes: u64,
+    pub total_full_bytes: u64,
+    pub total_delta_saving_bytes: u64,
+}
+
+impl UpdatesReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} update(s): {} security/revoked, {} offered, {} held; download {} bytes (full {}, delta saves {})",
+            self.rows.len(),
+            self.security_count,
+            self.offer_count,
+            self.held_count,
+            self.total_download_bytes,
+            self.total_full_bytes,
+            self.total_delta_saving_bytes
+        )
+    }
+    pub fn report_lines(&self, max_rows: usize) -> Vec<String> {
+        let mut lines = vec![self.summary()];
+        if self.rows.is_empty() {
+            lines.push("no updates offered by the verified manifest".into());
+        }
+        for row in self.rows.iter().take(max_rows) {
+            lines.push(row.line());
+        }
+        if self.rows.len() > max_rows {
+            lines.push(format!(
+                "... and {} more update row(s)",
+                self.rows.len() - max_rows
+            ));
+        }
+        lines.push(
+            "plan only: nothing downloaded or installed; each update still verifies size and SHA-256 before install"
+                .into(),
+        );
+        lines
+    }
+    pub fn report_text(&self) -> String {
+        self.report_lines(usize::MAX).join("\n") + "\n"
+    }
+}
+
+fn decision_rank(decision: &OfferDecision) -> u8 {
+    match decision {
+        OfferDecision::SecurityUpdate { .. } | OfferDecision::RevokedInstalled { .. } => 0,
+        OfferDecision::Offer => 1,
+        _ => 2,
+    }
+}
+
+/// Build the report from evaluated offers (the same
+/// `evaluate_offers` output the GUI/CLI policy gate uses).
+pub fn build_updates_report(evaluated: &[(UpdateOffer, OfferDecision)]) -> UpdatesReport {
+    let mut rows: Vec<UpdatesReportRow> = evaluated
+        .iter()
+        .map(|(offer, decision)| UpdatesReportRow {
+            app_id: offer.app_id.clone(),
+            installed: offer.installed.clone(),
+            available: offer.available.clone(),
+            decision: decision.clone(),
+            download_bytes: offer.download_size_bytes(),
+            full_bytes: offer.size_bytes,
+            delta_saving_bytes: offer.size_bytes.saturating_sub(offer.download_size_bytes()),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        decision_rank(&a.decision)
+            .cmp(&decision_rank(&b.decision))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    let mut report = UpdatesReport {
+        rows,
+        ..Default::default()
+    };
+    for row in &report.rows {
+        match decision_rank(&row.decision) {
+            0 => report.security_count += 1,
+            1 => report.offer_count += 1,
+            _ => report.held_count += 1,
+        }
+        if row.decision.is_offer() {
+            report.total_download_bytes += row.download_bytes;
+            report.total_full_bytes += row.full_bytes;
+            report.total_delta_saving_bytes += row.delta_saving_bytes;
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -1442,5 +1583,107 @@ mod tests {
         assert_eq!(report.blockers.len(), 1);
         assert_eq!(report.unknown_target, 3);
         assert!(report.rows.iter().all(|r| r.target_latest.is_none()));
+    }
+    #[test]
+    fn updates_report_orders_security_first_and_totals() {
+        let offer = |app: &str, size: u64, delta: Option<u64>| UpdateOffer {
+            app_id: app.into(),
+            installed: v("1.0.0"),
+            available: v("1.1.0"),
+            size_bytes: size,
+            release_notes: String::new(),
+            delta_size_bytes: delta,
+            security_floor: None,
+            installed_revocation: None,
+        };
+        let evaluated = vec![
+            (
+                offer("held-app", 500, None),
+                OfferDecision::Held { until_unix: 9 },
+            ),
+            (offer("plain-app", 1000, Some(250)), OfferDecision::Offer),
+            (
+                offer("sec-app", 800, None),
+                OfferDecision::SecurityUpdate { floor: v("1.0.5") },
+            ),
+        ];
+        let report = build_updates_report(&evaluated);
+        assert_eq!(report.rows[0].app_id, "sec-app");
+        assert_eq!(report.rows[1].app_id, "plain-app");
+        assert_eq!(report.rows[2].app_id, "held-app");
+        assert_eq!(report.security_count, 1);
+        assert_eq!(report.held_count, 1);
+        // Held bytes are not in the download total.
+        assert_eq!(report.total_download_bytes, 800 + 250);
+        assert_eq!(report.total_delta_saving_bytes, 750);
+        assert!(report.report_text().contains("plan only"));
+        assert!(build_updates_report(&[]).summary().contains("0 update(s)"));
+    }
+
+    #[test]
+    fn proof56_fingerprint_binds_artifact_identity() {
+        let installed = vec![("crabby-notes".to_string(), v("1.0.0"))];
+        let policy = UpdatePolicy::default();
+        let base = manifest("stable", vec![entry("crabby-notes", "1.2.0")]);
+        let plan = build_update_plan(&installed, Some(&base), true, &policy, &[], 1_000);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        // Same app/version/size, different artifact identity or
+        // signed-manifest terms: an approval for the base plan
+        // must not verify against any of these.
+        let mut variants: Vec<Manifest> = Vec::new();
+        let mut m = base.clone();
+        m.entries[0].sha256_hex = "cd".repeat(32);
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].release_notes = "different notes".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.expires_at = Some("2027-01-18T00:00:00Z".into());
+        variants.push(m);
+        let mut m = base.clone();
+        m.rollout_percent = Some(100);
+        variants.push(m);
+        for variant in &variants {
+            let other = build_update_plan(&installed, Some(variant), true, &policy, &[], 1_000);
+            assert_ne!(
+                plan.confirmation_fingerprint, other.confirmation_fingerprint,
+                "variant {variant:?} replayed the base approval"
+            );
+            assert!(!verify_update_confirmation(
+                &other,
+                &plan.confirmation_fingerprint
+            ));
+        }
+        // Rollback approval likewise binds the artifact URL,
+        // not only size+hash.
+        let mut h = VersionHistory::default();
+        h.record(v("1.0.0"), 100, true);
+        h.record(v("1.1.0"), 200, true);
+        h.record(v("1.2.0"), 300, false);
+        let (installed_v, target_v) = (v("1.2.0"), v("1.1.0"));
+        let req = RollbackRequest {
+            app_id: "crabby-notes",
+            installed: &installed_v,
+            target: &target_v,
+            history: &h,
+            retention: RetentionPolicy::default(),
+            migration: MigrationFlags::default(),
+            user_confirmed: true,
+            data_risk_acknowledged: true,
+            now_unix: 400,
+        };
+        let rb = manifest("stable", vec![entry("crabby-notes", "1.1.0")]);
+        let rb_plan = plan_rollback_detailed(&req, &rb, true, &Channel::Stable).unwrap();
+        let mut rb_other = rb.clone();
+        rb_other.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        let rb_other_plan =
+            plan_rollback_detailed(&req, &rb_other, true, &Channel::Stable).unwrap();
+        assert_ne!(
+            rb_plan.confirmation_fingerprint,
+            rb_other_plan.confirmation_fingerprint
+        );
     }
 }

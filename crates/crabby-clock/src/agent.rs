@@ -51,6 +51,7 @@ pub const MAX_AUDIT_ENTRIES: usize = 1024;
 /// Real UTC offsets run -12:00..=+14:00; anything wider is a
 /// caller bug and would poison every trigger computation.
 const MAX_OFFSET_MIN: i32 = 14 * 60;
+const MIN_OFFSET_MIN: i32 = -12 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -186,6 +187,17 @@ impl AgentApi {
         offset_min: i32,
         permissions: AgentPermissions,
     ) -> Self {
+        // Duplicate ids (host-constructed state) are dropped
+        // after the first: verbs address alarms/timers by id,
+        // so a shadow duplicate would survive delete/update
+        // while the verb reported success.
+        // One shared id space across alarms and timers (as
+        // persist enforces): a cross-type duplicate would
+        // make id verbs ambiguous and the state unsavable.
+        let mut seen = std::collections::HashSet::new();
+        let alarms: Vec<Alarm> = alarms.into_iter().filter(|a| seen.insert(a.id)).collect();
+        let timers: Vec<CountdownTimer> =
+            timers.into_iter().filter(|t| seen.insert(t.id)).collect();
         // Saturating: an existing u64::MAX id must not overflow
         // (panic in debug, wrap to a colliding id in release).
         let next_id = alarms
@@ -200,7 +212,9 @@ impl AgentApi {
             timers,
             focus: FocusSession::default(),
             stopwatch: Stopwatch::new(),
-            offset_min: offset_min.clamp(-MAX_OFFSET_MIN, MAX_OFFSET_MIN),
+            // Legal UTC offsets run -12:00..=+14:00; clamping
+            // to a symmetric +-14:00 fabricated UTC-14.
+            offset_min: offset_min.clamp(MIN_OFFSET_MIN, MAX_OFFSET_MIN),
             permissions,
             next_id,
             audit: Vec::new(),
@@ -1992,6 +2006,17 @@ impl AgentApi {
                 format!("alarm {id} is disabled and cannot be snoozed"),
             );
         }
+        if minutes > 0
+            && now
+                .checked_add(minutes * 60)
+                .is_none_or(|until| !(1..=crate::persist::MAX_UNIX_SECS).contains(&until))
+        {
+            return self.refuse(
+                now,
+                "snooze_alarm",
+                "snooze instant is out of the representable range".into(),
+            );
+        }
         let before = self.alarms[pos].snooze_until_unix;
         if minutes == 0 {
             self.alarms[pos].snooze_until_unix = None;
@@ -2305,7 +2330,14 @@ impl AgentApi {
         }
         match self.timers.iter().find(|t| t.id == id) {
             None => return self.refuse(now, "set_timer_cycles", format!("no timer with id {id}")),
-            Some(t) if t.state != TimerState::Finished && cycles <= t.cycles_done => {
+            // Finished timers too: cycles below the done count
+            // leaves cycles_done > cycles_total, which
+            // persistence refuses (proof round 3). Setting
+            // cycles == done on a finished timer is fine.
+            Some(t)
+                if cycles < t.cycles_done
+                    || (t.state != TimerState::Finished && cycles == t.cycles_done) =>
+            {
                 return self.refuse(
                     now,
                     "set_timer_cycles",
@@ -2330,7 +2362,9 @@ impl AgentApi {
     pub fn skip_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("skip_focus", confirmed, now)?;
         let before = self.focus.phase;
-        let local_day = (now + self.offset_min as i64 * 60).div_euclid(86_400);
+        let local_day = now
+            .saturating_add(self.offset_min as i64 * 60)
+            .div_euclid(86_400);
         self.focus.skip_on_day(local_day);
         self.log(
             now,
@@ -2474,14 +2508,19 @@ impl AgentApi {
         Ok(())
     }
 
-    pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+    /// Audit trail (ids, labels, schedules): read-gated
+    /// like every other read, so a refused caller cannot
+    /// probe which alarms/timers exist through it.
+    pub fn audit(&self) -> Result<&[AuditEntry], String> {
+        self.read_gate()?;
+        Ok(&self.audit)
     }
 
     /// Audit entries dropped from the head of the bounded
     /// trail; non-zero means the trail is incomplete.
-    pub fn audit_dropped(&self) -> u64 {
-        self.audit_dropped
+    pub fn audit_dropped(&self) -> Result<u64, String> {
+        self.read_gate()?;
+        Ok(self.audit_dropped)
     }
 }
 
@@ -2549,8 +2588,8 @@ mod tests {
         assert!(api.next_alarm(now).unwrap().is_some());
         assert!(api.add_alarm("Gym", 18, 0, [false; 7], true, now).is_err());
         assert_eq!(api.alarms.len(), 1);
-        assert_eq!(api.audit().len(), 1);
-        assert!(!api.audit()[0].ok);
+        assert_eq!(api.audit().unwrap().len(), 1);
+        assert!(!api.audit().unwrap()[0].ok);
     }
 
     #[test]
@@ -2568,8 +2607,8 @@ mod tests {
         let timer_id = api.add_timer("Tea", 180_000, true, now).unwrap();
         assert_eq!(api.timers[0].id, timer_id);
         // Every attempt audited, refusals included.
-        assert_eq!(api.audit().len(), 7);
-        assert!(api.audit().iter().filter(|e| e.ok).count() >= 4);
+        assert_eq!(api.audit().unwrap().len(), 7);
+        assert!(api.audit().unwrap().iter().filter(|e| e.ok).count() >= 4);
     }
 
     #[test]
@@ -2777,7 +2816,7 @@ mod tests {
         // Distinct reasons, all audited, nothing created.
         assert_eq!(api.alarms.len(), 2);
         assert!(api.timers.is_empty());
-        assert!(api.audit().iter().filter(|e| !e.ok).count() >= 13);
+        assert!(api.audit().unwrap().iter().filter(|e| !e.ok).count() >= 13);
     }
 
     #[test]
@@ -2787,8 +2826,8 @@ mod tests {
         for _ in 0..(MAX_AUDIT_ENTRIES + 25) {
             assert!(api.add_alarm("Gym", 18, 0, [false; 7], true, now).is_err());
         }
-        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
-        assert_eq!(api.audit_dropped(), 25);
+        assert_eq!(api.audit().unwrap().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped().unwrap(), 25);
     }
 
     #[test]
@@ -2907,7 +2946,7 @@ mod tests {
         let mut api = demo_api(control());
         let now = 1_797_372_330;
         api.delete_alarm(1, true, now).unwrap();
-        let detail = &api.audit().last().unwrap().detail;
+        let detail = &api.audit().unwrap().last().unwrap().detail;
         assert!(detail.contains("days 0111110"), "{detail}");
         assert!(detail.contains("enabled true"), "{detail}");
         assert!(detail.contains("07:30"), "{detail}");

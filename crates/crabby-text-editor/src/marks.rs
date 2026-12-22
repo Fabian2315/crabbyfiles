@@ -40,7 +40,7 @@ fn shift_line(line: usize, start: usize, removed: usize, inserted: usize) -> usi
         // (or the first inserted line, same thing).
         start
     } else {
-        line - removed + inserted
+        line.saturating_sub(removed).saturating_add(inserted)
     }
 }
 
@@ -392,5 +392,16 @@ mod tests {
         assert_eq!(history.current().unwrap().line, MAX_JUMP_HISTORY + 49);
         // Oldest entries were dropped, back still works.
         assert!(history.back().is_some());
+    }
+    #[test]
+    fn proof4_hostile_edit_counts_saturate() {
+        let mut marks = Bookmarks::new();
+        marks.add(5, "x");
+        marks.apply_edit(0, 0, usize::MAX);
+        assert_eq!(marks.all()[0].line, usize::MAX);
+        let mut history = JumpHistory::new();
+        history.push(JumpLocation { line: 5, col: 0 });
+        history.apply_edit(0, 0, usize::MAX);
+        assert_eq!(history.current().unwrap().line, usize::MAX);
     }
 }

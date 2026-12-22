@@ -204,6 +204,7 @@ pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
 pub mod trash_service;
+pub mod unicode_norm;
 pub mod update;
 pub mod viewport;
 pub mod volumes;
@@ -218,8 +219,9 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
-    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan,
+    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile,
+    AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -323,13 +325,13 @@ pub use ntfs_acl::{
 };
 pub use opjournal::{
     assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
-    execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
+    execute_recovery, execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
     plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
     requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
-    JournalStep, JournalStepKind, JournalStore, JournalTransaction, PlanError, PlannedRename,
-    RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
-    StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
+    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError,
+    PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue,
+    RenameRequest, StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
     MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{
@@ -337,9 +339,9 @@ pub use opqueue::{
     OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
-    copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
-    CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
-    MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
+    copy_path, copy_path_report, delete_path, delete_path_report, delete_path_report_progress,
+    move_path, ConflictPolicy, CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult,
+    UndoAction, UndoStack, MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
 };
 pub use organize_plan::{
     format_organize_plan_text, organize_category_for_extension, organize_extension_of,

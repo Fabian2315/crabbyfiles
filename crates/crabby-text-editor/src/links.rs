@@ -223,7 +223,9 @@ impl LinkReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.stats.diagnostics == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the document is clean.
+        !self.truncated && self.stats.diagnostics == 0
     }
 }
 
@@ -526,7 +528,11 @@ fn closing_bracket(line: &str, open: usize) -> Option<usize> {
     let b = line.as_bytes();
     let mut depth = 0usize;
     let mut i = open;
-    while i < b.len() {
+    // Bound the search: stored link text/labels are far
+    // shorter than this, and an unbounded scan per '[' is
+    // quadratic on bracket-flood lines.
+    let limit = (open + 8192).min(b.len());
+    while i < limit {
         match b[i] {
             b'\\' => i += 1,
             b'[' => depth += 1,
@@ -666,8 +672,9 @@ fn parse_definition(sc: &mut Scanner, line: &str, line_no: usize) -> bool {
 fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
     let b = line.as_bytes();
     let mut i = 0usize;
-    // Inline code spans: a run of backticks opens a span closed
-    // by an equal-length run. Track the open run length.
+    let mut col_cache = (0usize, 0usize); // (byte idx, chars before it)
+                                          // Inline code spans: a run of backticks opens a span closed
+                                          // by an equal-length run. Track the open run length.
     let mut code_run = 0usize;
     while i < b.len() {
         let c = b[i];
@@ -702,7 +709,12 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
             i += line[i..].chars().next().map_or(1, |ch| ch.len_utf8());
             continue;
         }
-        let col = line[..i].chars().count() + 1;
+        // Char column, tracked incrementally: recounting the
+        // line prefix per character was quadratic on long
+        // (minified/base64) lines. `i` only moves forward.
+        col_cache.1 += line[col_cache.0..i].chars().count();
+        col_cache.0 = i;
+        let col = col_cache.1 + 1;
 
         // Image or link: ![...](...) / [...](...) / [...][...]
         let is_image = c == b'!' && i + 1 < b.len() && b[i + 1] == b'[';
@@ -783,7 +795,12 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
 
         // Autolink <https://…> / <name@example.com>
         if c == b'<' {
-            if let Some(rel) = line[i..].find('>') {
+            // Bounded: an autolink target longer than the
+            // stored cap is not recognised, and searching to
+            // EOL per '<' is quadratic on angle-flood lines.
+            let window_end = (i + MAX_TARGET_BYTES + 64).min(line.len());
+            let window = &line[i..window_end];
+            if let Some(rel) = window.find('>') {
                 let inner = &line[i + 1..i + rel];
                 let lower = inner.to_ascii_lowercase();
                 if (lower.starts_with("http://")
@@ -1200,5 +1217,13 @@ mod tests {
         let r = audit_links("\\[not a link](/x) [a [b] c](/y)\n");
         assert_eq!(r.stats.links, 1);
         assert_eq!(r.links[0].text, "a [b] c");
+    }
+    #[test]
+    fn proof4_truncated_audit_is_not_clean_and_long_line() {
+        let mut text = "a".repeat(MAX_LINK_SCAN_BYTES);
+        text.push_str("\n[x](javascript:alert(1))");
+        let r = audit_links(&text);
+        assert!(r.truncated);
+        assert!(!r.is_clean(), "unscanned tail must not report clean");
     }
 }

@@ -119,16 +119,35 @@ pub enum SequenceKind {
     WorkingDirectory,
     /// OSC 8 — explicit hyperlink.
     Hyperlink,
-    /// OSC 52 — clipboard read/write (see `crate::osc52`).
+    /// Clipboard read/write in any spelling: OSC 52, kitty
+    /// OSC 5522, iTerm2 OSC 1337 copy capture
+    /// (`CopyToClipboard`/`EndCopy`).
     Clipboard,
-    /// OSC 133 / 633 — shell-integration prompt/command marks.
+    /// OSC 133 / 633 / 3008 — shell-integration marks and
+    /// systemd context records.
     ShellIntegration,
-    /// OSC 4/10/11/12/… — palette / foreground / background colour
-    /// set or query.
+    /// Palette / foreground / background / tab colour and
+    /// pointer-shape *sets* (OSC 4/6/10/11/12/21/22/…).
+    /// The query forms of the same numbers are
+    /// [`SequenceKind::Query`].
     Color,
-    /// OSC 777 / 9 (non-`9;9`) / 99 — desktop notification.
+    /// OSC 777 / 9 (non-`9;9`, non-`9;4`) / 99 — desktop
+    /// notification.
     Notification,
-    /// Any other OSC payload.
+    /// A host action with no benign replay meaning: OSC
+    /// 1337 host commands (`StealFocus`, `SetProfile`,
+    /// `ClearScrollback`, `File=` download, …), legacy
+    /// default-deny OSC 3/20/50/51, media copy / printer
+    /// control (`CSI … i`), DEC macro invocation
+    /// (`CSI Pid * z` — stored input), DECTST, locator
+    /// enable, and full reset (`ESC c` RIS).
+    HostCommand,
+    /// An OSC payload whose command number (or 1337
+    /// sub-command) this crate does not recognise.
+    /// Unrecognised is unreviewed, so its risk is
+    /// [`Risk::Sensitive`], never merely stateful: a future
+    /// or vendor clipboard/host command must not ride
+    /// through a replay sanitiser by default.
     OscOther,
     /// DCS — device control string (XTGETTCAP, sixel, DECRQSS…).
     Dcs,
@@ -139,8 +158,9 @@ pub enum SequenceKind {
     StringOther,
     /// Character-set designation / locking shifts (`ESC ( B`, …).
     Charset,
-    /// Other `ESC` sequences: save/restore cursor, index, reset
-    /// (`ESC c` RIS), keypad modes, …
+    /// Other `ESC` sequences: save/restore cursor, index,
+    /// keypad modes, … (`ESC c` RIS is
+    /// [`SequenceKind::HostCommand`].)
     EscapeOther,
     /// A sequence cut off by end-of-input, `CAN`/`SUB`, or a cap.
     /// Always reported, never silently swallowed.
@@ -163,6 +183,41 @@ pub enum Risk {
     /// Malformed or oversized input; treat as hostile until proven
     /// otherwise.
     Malformed,
+}
+
+/// The one risk table for sequence kinds. `vt_stream`
+/// delegates here; the two scanners must never disagree
+/// about how dangerous the same sequence is (proof round 4:
+/// they disagreed on DCS/APC, invalid bytes, cwd reports
+/// and shell marks).
+pub fn kind_risk(kind: SequenceKind) -> Risk {
+    match kind {
+        SequenceKind::Text
+        | SequenceKind::Control
+        | SequenceKind::Sgr
+        | SequenceKind::Cursor
+        | SequenceKind::Edit => Risk::Benign,
+        // Cwd reports and shell marks are spoofable state a
+        // replay would inherit, not benign text.
+        SequenceKind::Mode
+        | SequenceKind::Title
+        | SequenceKind::WorkingDirectory
+        | SequenceKind::Hyperlink
+        | SequenceKind::ShellIntegration
+        | SequenceKind::Color
+        | SequenceKind::Charset
+        | SequenceKind::EscapeOther
+        | SequenceKind::StringOther => Risk::Stateful,
+        SequenceKind::Query
+        | SequenceKind::Window
+        | SequenceKind::Clipboard
+        | SequenceKind::Notification
+        | SequenceKind::HostCommand
+        | SequenceKind::OscOther
+        | SequenceKind::Dcs
+        | SequenceKind::Apc => Risk::Sensitive,
+        SequenceKind::InvalidBytes | SequenceKind::Malformed => Risk::Malformed,
+    }
 }
 
 /// One scanned unit. `start..end` is the byte range in the input;
@@ -196,30 +251,7 @@ impl Sequence {
         if self.truncated || self.kind == SequenceKind::Malformed {
             return Risk::Malformed;
         }
-        match self.kind {
-            SequenceKind::Text
-            | SequenceKind::Control
-            | SequenceKind::Sgr
-            | SequenceKind::Cursor
-            | SequenceKind::Edit
-            | SequenceKind::ShellIntegration
-            | SequenceKind::WorkingDirectory => Risk::Benign,
-            SequenceKind::Mode
-            | SequenceKind::Title
-            | SequenceKind::Hyperlink
-            | SequenceKind::Color
-            | SequenceKind::Charset
-            | SequenceKind::EscapeOther
-            | SequenceKind::OscOther
-            | SequenceKind::StringOther => Risk::Stateful,
-            SequenceKind::Query
-            | SequenceKind::Window
-            | SequenceKind::Clipboard
-            | SequenceKind::Notification
-            | SequenceKind::Dcs
-            | SequenceKind::Apc => Risk::Sensitive,
-            SequenceKind::InvalidBytes | SequenceKind::Malformed => Risk::Malformed,
-        }
+        kind_risk(self.kind)
     }
 
     /// Parsed CSI parameters, saturating at [`MAX_PARAM_VALUE`].
@@ -295,6 +327,7 @@ impl Sequence {
                 | SequenceKind::ShellIntegration
                 | SequenceKind::Color
                 | SequenceKind::Notification
+                | SequenceKind::HostCommand
                 | SequenceKind::OscOther
                 | SequenceKind::Dcs
                 | SequenceKind::Apc
@@ -353,7 +386,14 @@ impl ScanReport {
     }
 
     /// Highest risk present, for a one-line policy decision.
+    /// A truncated scan reports [`Risk::Malformed`]: what was
+    /// not scanned may contain anything, and padding past the
+    /// caps must not launder a clipboard query into a clean
+    /// gate result (proof round 6).
     pub fn max_risk(&self) -> Risk {
+        if self.truncated_input {
+            return Risk::Malformed;
+        }
         self.sequences
             .iter()
             .map(Sequence::risk)
@@ -362,7 +402,9 @@ impl ScanReport {
     }
 
     pub fn has_sensitive(&self) -> bool {
-        self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
+        // Truncated: the unscanned tail may be sensitive;
+        // fail closed like `max_risk`.
+        self.truncated_input || self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
     }
 
     pub fn malformed_count(&self) -> usize {
@@ -432,6 +474,9 @@ fn scan_one(input: &[u8], i: usize, limit: usize, limits: &ScanLimits) -> (Seque
         0x9F => scan_string(input, i, i + 1, limit, limits, StringFamily::Apc),
         0x9E => scan_string(input, i, i + 1, limit, limits, StringFamily::Other),
         0x98 => scan_string(input, i, i + 1, limit, limits, StringFamily::Other),
+        // ENQ elicits the answerback string on the input
+        // stream: a query, not a benign control.
+        0x05 => (seq(SequenceKind::Query, i, i + 1), i + 1),
         // Other C1 controls are single-byte controls.
         0x80..=0x9F => (seq(SequenceKind::Control, i, i + 1), i + 1),
         0x00..=0x1F | 0x7F => (seq(SequenceKind::Control, i, i + 1), i + 1),
@@ -502,12 +547,7 @@ fn scan_escape(input: &[u8], i: usize, limit: usize, limits: &ScanLimits) -> (Se
                 j += 1;
             }
             if j < limit && (0x30..=0x7E).contains(&input[j]) {
-                let kind = if matches!(input[i + 1], b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/')
-                {
-                    SequenceKind::Charset
-                } else {
-                    SequenceKind::EscapeOther
-                };
+                let kind = classify_escape(&input[i + 1..j], input[j]);
                 let mut s = seq(kind, i, j + 1);
                 s.final_byte = Some(input[j]);
                 (s, j + 1)
@@ -520,7 +560,7 @@ fn scan_escape(input: &[u8], i: usize, limit: usize, limits: &ScanLimits) -> (Se
         // Fe/Fs single finals: ESC 7/8 (save/restore), ESC c (RIS),
         // ESC =/> (keypad), ESC D/E/M (index/NEL/reverse index)…
         0x30..=0x7E => {
-            let mut s = seq(SequenceKind::EscapeOther, i, i + 2);
+            let mut s = seq(classify_escape(&[], input[i + 1]), i, i + 2);
             s.final_byte = Some(input[i + 1]);
             (s, i + 2)
         }
@@ -567,7 +607,9 @@ fn scan_csi(
     if j < limit && (0x40..=0x7E).contains(&input[j]) {
         let final_byte = input[j];
         let intermediates = &input[intermediate_start..j];
-        let kind = classify_csi(private_marker, intermediates, final_byte);
+        let params =
+            &input[param_start + usize::from(private_marker.is_some())..intermediate_start];
+        let kind = classify_csi(private_marker, params, intermediates, final_byte);
         let mut s = seq(kind, start, j + 1);
         s.final_byte = Some(final_byte);
         s.private_marker = private_marker;
@@ -588,20 +630,100 @@ fn scan_csi(
     }
 }
 
-fn classify_csi(private: Option<u8>, intermediates: &[u8], final_byte: u8) -> SequenceKind {
-    // Queries first: several share finals with benign operations
-    // and the distinction is exactly the response-injection risk.
+/// Classify a non-CSI/string escape by intermediates +
+/// final. Shared with `vt_stream` so the scanners agree:
+/// charset designation intermediates, and RIS (`ESC c`,
+/// full reset) as a host command.
+pub(crate) fn classify_escape(intermediates: &[u8], final_byte: u8) -> SequenceKind {
+    if intermediates.is_empty() && final_byte == b'c' {
+        return SequenceKind::HostCommand; // RIS full reset
+    }
+    if matches!(
+        intermediates.first(),
+        Some(b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/')
+    ) {
+        SequenceKind::Charset
+    } else {
+        SequenceKind::EscapeOther
+    }
+}
+
+/// Classify a completed CSI. Shared with `vt_stream` (which
+/// delegates here) so one-shot and streaming verdicts cannot
+/// diverge. `params` excludes the private marker.
+///
+/// Final byte alone is not enough (proof round 4): the
+/// intermediate bytes distinguish rectangular edits
+/// (`CSI … $ x`) from queries (`CSI … $ w` DECRQPSR) and
+/// host actions (`CSI Pid * z` DEC macro invocation —
+/// stored input; `CSI Ps i` media copy/printer) that a
+/// final-byte table filed as EscapeOther/stateful and the
+/// replay sanitiser kept.
+pub(crate) fn classify_csi(
+    private: Option<u8>,
+    params: &[u8],
+    intermediates: &[u8],
+    final_byte: u8,
+) -> SequenceKind {
+    // Queries first: several share finals with benign
+    // operations and the distinction is exactly the
+    // response-injection risk.
     match (private, intermediates, final_byte) {
-        // DA1/DA2/DA3, DSR / DEC private DSR, DECRQM ($p), XTWINOPS
-        // reports are under `t` below, cursor-position report is
-        // the *response* form CSI … R (a request is CSI 6 n).
-        (_, _, b'c') => return SequenceKind::Query,
-        (_, _, b'n') => return SequenceKind::Query,
-        (_, [b'$'], b'p') => return SequenceKind::Query,
-        (_, [b'$'], b'r') => return SequenceKind::Query, // DECRPM response
-        (_, _, b'R') => return SequenceKind::Query,      // CPR response
-        // Kitty keyboard query CSI ? flags u; CSI > … u pushes.
+        // DA1/DA2/DA3, DSR / DEC private DSR, CPR response.
+        (_, _, b'c') | (_, _, b'n') | (_, _, b'R') => return SequenceKind::Query,
+        // DECRQM ($p), DECRPM response ($r), DECRQPSR ($w),
+        // DECRQTSR ($u).
+        (_, [b'$'], b'p' | b'r' | b'w' | b'u') => return SequenceKind::Query,
+        // DECRQDE ("v) and its report form ("w).
+        (_, [b'"'], b'v' | b'w') => return SequenceKind::Query,
+        // DECRQUPSS (&u), locator report (&w).
+        (_, [b'&'], b'u' | b'w') => return SequenceKind::Query,
+        // DECRQLP locator request ('|), DECRQCRA checksum (*y).
+        (_, [b'\''], b'|') => return SequenceKind::Query,
+        (_, [b'*'], b'y') => return SequenceKind::Query,
+        // XTVERSION (CSI > q), kitty keyboard query (CSI ? u).
+        (Some(b'>'), [], b'q') => return SequenceKind::Query,
         (Some(b'?'), _, b'u') => return SequenceKind::Query,
+        // DECREQTPARM (CSI Ps x with no intermediate; the
+        // $ x / * x forms below are rect fill / DECSACE).
+        (_, [], b'x') => return SequenceKind::Query,
+        _ => {}
+    }
+    // Host actions: reach outside the pane or replay stored
+    // input. Never benign, never merely stateful.
+    match (intermediates, final_byte) {
+        // Media copy / printer control (CSI Ps i, CSI ? Ps i).
+        ([], b'i') => return SequenceKind::HostCommand,
+        // DECINVM macro invocation (CSI Pid * z).
+        ([b'*'], b'z') => return SequenceKind::HostCommand,
+        // Locator enable / filter rectangle (CSI … ' z / ' {).
+        ([b'\''], b'z' | b'{') => return SequenceKind::HostCommand,
+        _ => {}
+    }
+    // DECTST confidence test: CSI 2 ; Ps y. A self-test
+    // request from program output must not silently loop
+    // back a port (leap19::dec_tst policy gate).
+    if intermediates.is_empty() && final_byte == b'y' {
+        let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
+        if first == b"2" {
+            return SequenceKind::HostCommand;
+        }
+    }
+    match (intermediates, final_byte) {
+        // Rectangular area ops: DECFRA ($x), DECCRA ($v),
+        // DECERA ($z), DECSERA (${), DECRARA ($t).
+        ([b'$'], b'x' | b'v' | b'z' | b'{' | b't') => return SequenceKind::Edit,
+        // xterm stacks: XTPUSHSGR/XTPOPSGR (#{ / #}), colour
+        // stack push/pop (#p / #q). (#R report is Query above.)
+        ([b'#'], b'{' | b'}' | b'p' | b'q') => return SequenceKind::Mode,
+        // DECSCA protection ("q), DECSCL conformance ("p),
+        // DECSACE attribute extent (*x).
+        ([b'"'], b'q' | b'p') => return SequenceKind::Mode,
+        ([b'*'], b'x') => return SequenceKind::Mode,
+        // DECSCUSR cursor style (CSI Ps SP q), DECSTR soft
+        // reset (CSI ! p).
+        ([b' '], b'q') => return SequenceKind::Cursor,
+        ([b'!'], b'p') => return SequenceKind::EscapeOther,
         _ => {}
     }
     match final_byte {
@@ -610,14 +732,11 @@ fn classify_csi(private: Option<u8>, intermediates: &[u8], final_byte: u8) -> Se
         b'm' if private.is_none() => SequenceKind::Sgr,
         b'm' => SequenceKind::Mode,
         b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
-        | b'e' => SequenceKind::Cursor,
+        | b'e' | b'I' | b'Z' => SequenceKind::Cursor,
         b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'r' | b's'
-        | b'u' => SequenceKind::Edit,
+        | b'u' | b'g' => SequenceKind::Edit,
         b'h' | b'l' => SequenceKind::Mode,
         b't' => SequenceKind::Window,
-        b'q' if intermediates == [b' '] => SequenceKind::Cursor, // DECSCUSR
-        b'p' if intermediates == [b'!'] => SequenceKind::EscapeOther, // DECSTR
-        b'p' if intermediates == [b'"'] => SequenceKind::Mode,   // DECSCL
         _ => SequenceKind::EscapeOther,
     }
 }
@@ -694,9 +813,119 @@ fn scan_string(
     (s, end)
 }
 
+/// Classify an OSC payload. Shared with `vt_stream`.
+/// `payload` excludes the terminator (the one-shot scanner
+/// strips it before calling; see below).
+///
+/// Every number this crate has an acting parser or policy
+/// for is named explicitly (proof round 4): the leap-era
+/// families (5522 clipboard, 1337 host commands, 21
+/// colours, 66 text sizing, 3008 context, legacy
+/// 3/20/50/51) previously fell into OscOther, which the
+/// risk table called merely stateful — so the default
+/// replay sanitiser kept clipboard writes and focus
+/// steals. Unknown numbers stay OscOther, whose risk is
+/// now Sensitive.
+pub(crate) fn classify_osc_payload(payload: &[u8]) -> (SequenceKind, Option<u32>) {
+    // One grammar with the streaming classifier and the
+    // acting parsers (proof rounds 2–3): leading zeros are
+    // part of the number however many there are — a digit
+    // cap here reclassified `OSC 0000052` as a colour
+    // sequence and let a clipboard write through the replay
+    // sanitiser — and the digits must be delimited.
+    let Some((value, rest)) = crate::proof3::split_osc_bytes(payload) else {
+        return (SequenceKind::OscOther, None);
+    };
+    // Colour query form: a `?` spec field (`10;?`,
+    // `4;1;?`, `4;1;rgb:…;2;?`) elicits a response.
+    let colour_query = rest == b"?" || rest.split(|&b| b == b';').any(|f| f == b"?");
+    let kind = match value {
+        0 | 1 | 2 => SequenceKind::Title,
+        // Legacy default-deny host state (leap20): X
+        // property, background pixmap path, Emacs payload.
+        3 | 20 | 51 => SequenceKind::HostCommand,
+        6 => SequenceKind::Color, // iTerm2 tab colour
+        7 => SequenceKind::WorkingDirectory,
+        8 => SequenceKind::Hyperlink,
+        9 => {
+            // OSC 9;9;<cwd> is ConEmu cwd, OSC 9;4;… is
+            // taskbar progress; bare OSC 9;<text> is an
+            // iTerm2-style notification.
+            if crate::proof3::rest_is_subcommand(rest, 9) {
+                SequenceKind::WorkingDirectory
+            } else if crate::proof3::rest_is_subcommand(rest, 4) {
+                SequenceKind::Mode
+            } else {
+                SequenceKind::Notification
+            }
+        }
+        21 => {
+            // kitty colour set/query batch: `key=?` queries.
+            if rest.split(|&b| b == b';').any(|f| f.ends_with(b"=?")) {
+                SequenceKind::Query
+            } else {
+                SequenceKind::Color
+            }
+        }
+        22 => {
+            if rest == b"?" {
+                SequenceKind::Query
+            } else {
+                SequenceKind::Color // pointer shape: appearance state
+            }
+        }
+        50 => {
+            if rest == b"?" {
+                SequenceKind::Query // font query
+            } else {
+                SequenceKind::HostCommand // font set / menu
+            }
+        }
+        52 | 5522 => SequenceKind::Clipboard,
+        // kitty text sizing: presentation, sized text rides
+        // inside the sequence and must survive replay.
+        66 => SequenceKind::Sgr,
+        99 | 777 => SequenceKind::Notification,
+        133 | 633 | 3008 => SequenceKind::ShellIntegration,
+        1337 => classify_osc1337(rest),
+        4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => {
+            if colour_query {
+                SequenceKind::Query
+            } else {
+                SequenceKind::Color
+            }
+        }
+        104 | 105 | 106 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 => {
+            SequenceKind::Color
+        }
+        _ => SequenceKind::OscOther,
+    };
+    (kind, Some(value))
+}
+
+/// OSC 1337 sub-commands (leap18::iterm2_host, image_plan,
+/// shell_integration). The sub-command decides: copy
+/// capture is clipboard access, `File=` can download,
+/// focus/profile/scrollback/attention/user-var are host
+/// actions, and an unrecognised sub-command is a host
+/// command we have not reviewed — never stateful-by-default.
+fn classify_osc1337(rest: &[u8]) -> SequenceKind {
+    let token_end = rest
+        .iter()
+        .position(|&b| b == b'=' || b == b';' || b == b':')
+        .unwrap_or(rest.len());
+    match &rest[..token_end] {
+        b"CurrentDir" | b"RemoteHost" => SequenceKind::WorkingDirectory,
+        b"CopyToClipboard" | b"EndCopy" => SequenceKind::Clipboard,
+        b"ReportCellSize" => SequenceKind::Query,
+        _ => SequenceKind::HostCommand,
+    }
+}
+
 fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
     // Payload here still carries its terminator; strip it so
-    // exact-match checks (OSC 9;9) are not terminator-sensitive.
+    // exact-match checks (OSC 9;9, `10;?`) are not
+    // terminator-sensitive.
     let payload: &[u8] = if payload.last() == Some(&BEL) || payload.last() == Some(&0x9C) {
         &payload[..payload.len() - 1]
     } else if payload.len() >= 2
@@ -707,46 +936,7 @@ fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
     } else {
         payload
     };
-    let mut value: u32 = 0;
-    let mut digits = 0usize;
-    while digits < payload.len() && payload[digits].is_ascii_digit() && digits < 6 {
-        value = value
-            .saturating_mul(10)
-            .saturating_add(u32::from(payload[digits] - b'0'));
-        digits += 1;
-    }
-    if digits == 0 {
-        return (SequenceKind::OscOther, None);
-    }
-    let rest = &payload[digits..];
-    let kind = match value {
-        0 | 1 | 2 => SequenceKind::Title,
-        7 => SequenceKind::WorkingDirectory,
-        8 => SequenceKind::Hyperlink,
-        52 => SequenceKind::Clipboard,
-        133 | 633 => SequenceKind::ShellIntegration,
-        4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 104 | 105 | 110 | 111 | 112
-        | 113 | 114 | 115 | 116 | 117 | 118 | 119 => SequenceKind::Color,
-        9 => {
-            // OSC 9;9;<cwd> is ConEmu cwd; bare OSC 9;<text> is an
-            // iTerm2-style notification.
-            if rest.starts_with(b";9;") || rest == b";9" {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::Notification
-            }
-        }
-        99 | 777 => SequenceKind::Notification,
-        1337 => {
-            if rest.starts_with(b";CurrentDir=") {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::OscOther
-            }
-        }
-        _ => SequenceKind::OscOther,
-    };
-    (kind, Some(value))
+    classify_osc_payload(payload)
 }
 
 /// One SGR attribute, decoded. Unknown codes are preserved as
@@ -1174,7 +1364,8 @@ mod tests {
                 SequenceKind::Charset,
                 SequenceKind::EscapeOther,
                 SequenceKind::EscapeOther,
-                SequenceKind::EscapeOther,
+                // RIS full reset is a host command (proof4).
+                SequenceKind::HostCommand,
             ]
         );
     }
