@@ -284,6 +284,7 @@ pub mod encryption_audit;
 pub mod hooks;
 pub mod job_deps;
 pub mod job_health;
+pub mod job_materialize;
 pub mod job_priority;
 pub mod job_templates;
 pub mod media_rotation;
@@ -324,6 +325,10 @@ pub use job_deps::{
 };
 pub use job_health::{
     job_health_path, load_job_health, save_job_health, JobHealthBook, JobHealthEntry,
+};
+pub use job_materialize::{
+    apply_set_to_jobs_file, expand_path_label, instantiate_template_to_jobs_file, materialize_set,
+    materialize_template, parse_retention_label,
 };
 pub use job_priority::{
     job_priority_path, load_job_priority, save_job_priority, JobPriorityBook, PriorityJob,
@@ -6395,6 +6400,10 @@ pub struct Args {
     pub job_templates: Option<String>,
     pub template_clone: Option<String>,
     pub template_instantiate: Option<String>,
+    /// `--template-instantiate-apply <template>=<new job>`
+    /// with `--jobs <path>`: materialize the template into
+    /// a real (disabled) job in the jobs file.
+    pub template_instantiate_apply: Option<String>,
     /// `--backup-set <dir>` (Leap-38): list recorded backup
     /// sets; with `--set-add <spec>` record one, with
     /// `--set-export <name>` print portable JSON (secrets
@@ -6407,6 +6416,11 @@ pub struct Args {
     pub set_import: Option<String>,
     pub set_strategy: Option<String>,
     pub set_confirm: bool,
+    /// `--set-apply <name>` with `--jobs <path>`:
+    /// materialize a recorded set into real (disabled)
+    /// jobs in the jobs file, all-or-nothing under
+    /// `--set-strategy refuse|skip|rename`.
+    pub set_apply: Option<String>,
     /// `--restore-remap <dir>` (Leap-39): list recorded
     /// alternate-location restore plans; with
     /// `--remap-add name|snapshot|rules|files` record one,
@@ -7234,11 +7248,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--job-templates"
             | "--template-clone"
             | "--template-instantiate"
+            | "--template-instantiate-apply"
             | "--backup-set"
             | "--set-add"
             | "--set-export"
             | "--set-import"
             | "--set-strategy"
+            | "--set-apply"
             | "--restore-remap"
             | "--remap-add"
             | "--remap-plan"
@@ -7321,11 +7337,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--job-templates" => a.job_templates = Some(v),
                     "--template-clone" => a.template_clone = Some(v),
                     "--template-instantiate" => a.template_instantiate = Some(v),
+                    "--template-instantiate-apply" => a.template_instantiate_apply = Some(v),
                     "--backup-set" => a.backup_set = Some(v),
                     "--set-add" => a.set_add = Some(v),
                     "--set-export" => a.set_export = Some(v),
                     "--set-import" => a.set_import = Some(v),
                     "--set-strategy" => a.set_strategy = Some(v),
+                    "--set-apply" => a.set_apply = Some(v),
                     "--restore-remap" => a.restore_remap = Some(v),
                     "--remap-add" => a.remap_add = Some(v),
                     "--remap-plan" => a.remap_plan = Some(v),
@@ -7533,12 +7551,32 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.target_record.is_some() && a.target_check.is_some() {
         return invalid("--target-record and --target-check cannot be combined");
     }
-    if a.job_templates.is_none() && (a.template_clone.is_some() || a.template_instantiate.is_some())
+    if a.job_templates.is_none()
+        && (a.template_clone.is_some()
+            || a.template_instantiate.is_some()
+            || a.template_instantiate_apply.is_some())
     {
-        return invalid("--template-clone/--template-instantiate need --job-templates <dir>");
+        return invalid(
+            "--template-clone/--template-instantiate/--template-instantiate-apply need --job-templates <dir>",
+        );
     }
-    if a.template_clone.is_some() && a.template_instantiate.is_some() {
-        return invalid("--template-clone and --template-instantiate cannot be combined");
+    let template_actions = [
+        a.template_clone.is_some(),
+        a.template_instantiate.is_some(),
+        a.template_instantiate_apply.is_some(),
+    ]
+    .into_iter()
+    .filter(|given| *given)
+    .count();
+    if template_actions > 1 {
+        return invalid(
+            "--template-clone, --template-instantiate and --template-instantiate-apply cannot be combined",
+        );
+    }
+    if a.template_instantiate_apply.is_some() && a.jobs.is_none() {
+        return invalid(
+            "--template-instantiate-apply needs --jobs <path> (the jobs file to create the job in)",
+        );
     }
     if let Some(spec) = &a.template_clone {
         crate::job_templates::JobTemplate::parse_spec(spec).map_err(BackupError::Invalid)?;
@@ -7548,27 +7586,37 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             return invalid("--template-instantiate wants <template>=<new job name>");
         }
     }
+    if let Some(spec) = &a.template_instantiate_apply {
+        if spec.split_once('=').is_none() {
+            return invalid("--template-instantiate-apply wants <template>=<new job name>");
+        }
+    }
     if a.backup_set.is_none()
         && (a.set_add.is_some()
             || a.set_export.is_some()
             || a.set_import.is_some()
             || a.set_strategy.is_some()
+            || a.set_apply.is_some()
             || a.set_confirm)
     {
         return invalid(
-            "--set-add/--set-export/--set-import/--set-strategy/--set-confirm need --backup-set <dir>",
+            "--set-add/--set-export/--set-import/--set-strategy/--set-apply/--set-confirm need --backup-set <dir>",
         );
     }
     let set_actions = [
         a.set_add.is_some(),
         a.set_export.is_some(),
         a.set_import.is_some(),
+        a.set_apply.is_some(),
     ]
     .into_iter()
     .filter(|given| *given)
     .count();
     if set_actions > 1 {
-        return invalid("--set-add, --set-export and --set-import cannot be combined");
+        return invalid("--set-add, --set-export, --set-import and --set-apply cannot be combined");
+    }
+    if a.set_apply.is_some() && a.jobs.is_none() {
+        return invalid("--set-apply needs --jobs <path> (the jobs file to create the jobs in)");
     }
     if a.set_confirm && a.set_import.is_none() {
         return invalid("--set-confirm needs --set-import <json>");
@@ -8103,8 +8151,13 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    schedule|retention|exclusions.
                    --template-clone records the template;
                    --template-instantiate prints the exact
-                   instantiate plan only: no job is created,
-                   no jobs file is written, no backup runs
+                   instantiate plan only;
+                   --template-instantiate-apply
+                   <template>=<job> --jobs <path> creates
+                   the real job (disabled) in the jobs
+                   file: strict schedule/retention/path
+                   labels, duplicates refuse, no backup
+                   runs
   --backup-set <dir> [--set-add <spec>]
                    [--set-export <name>]
                    [--set-import <json>]
@@ -8119,8 +8172,11 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    validates strictly (secret/unknown
                    fields refuse the whole import) and
                    prints the conflict plan, recording
-                   only with --set-confirm. Importing
-                   creates no job and runs no backup
+                   only with --set-confirm;
+                   --set-apply <name> --jobs <path>
+                   materializes a recorded set into real
+                   (disabled) jobs, all-or-nothing under
+                   --set-strategy. No backup runs
   --restore-remap <dir> [--remap-add <spec>]
                    [--remap-plan <name>]
                    List recorded alternate-location

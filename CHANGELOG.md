@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup: template instantiate + set apply materialization (2026-12-22)
+- **Recorded templates/sets now create real jobs**
+  (AI-assisted, Roshan-directed; chief lane 4), closing the
+  Leap-37/38 plan-only gaps: `--template-instantiate-apply
+  <template>=<job> --jobs <path>` and `--set-apply <name>
+  --jobs <path> [--set-strategy refuse|skip|rename]`
+  materialize disabled jobs into the jobs file
+  (`crates/crabby-backup/src/job_materialize.rs`). Strict
+  label parsing (jobs-file schedule grammar,
+  `keep <keep-last>[/<keep-days>]` retention, absolute or
+  `~/...` paths) refuses by name instead of guessing;
+  duplicate name/id, malformed existing jobs files and
+  unmaterializable labels write nothing; set apply is
+  all-or-nothing with deterministic renames; the recorded
+  exclusion count is reported as not carried. No backup
+  runs and nothing is silently scheduled. Honest limits:
+  GUI/agent-bus surfaces remain open, offline VM tests
+  only, no real Windows/macOS proof.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

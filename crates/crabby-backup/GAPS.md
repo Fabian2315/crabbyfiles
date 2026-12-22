@@ -465,17 +465,33 @@ Honest limits / not yet:
   filesystem measurements.
 - Leap-37 job cloning/templates record reusable job
   shapes (sources, destination, schedule, retention,
-  exclusion count, 0600) with clone/instantiate plans,
-  but instantiating is a plan only: it creates no job,
-  writes no jobs file and runs no backup. Templates are
-  recorded beside one job, not shared across machines.
+  exclusion count, 0600) with clone/instantiate plans.
+  Materialization landed (chief lane 4, 2026-12-22):
+  `--template-instantiate-apply <template>=<job> --jobs
+  <path>` creates the real job in the jobs file, disabled,
+  with strict schedule/retention/path label parsing
+  (free-form retention text such as GFS shorthand and
+  relative/`~user` paths refuse by name; `~/...` expands
+  against `$HOME`), duplicate name/id refusal, and the
+  recorded exclusion count reported as not carried
+  (count only, no patterns). No backup runs; enabling is
+  a separate editor step. Templates are recorded beside
+  one job, not shared across machines; GUI instantiate
+  and agent-bus verbs remain open.
 - Leap-38 backup set export/import records portable JSON
   job definitions (0600 book) with strict validation and
-  a refuse/skip/rename conflict plan, but importing
-  records the set only: it creates no job, writes no jobs
-  file and runs no backup. Sets are recorded beside one
-  job; cross-machine transfer is the exported JSON text
-  itself (secrets excluded, secret fields refuse).
+  a refuse/skip/rename conflict plan; importing records
+  the set only. Materialization landed (chief lane 4,
+  2026-12-22): `--set-apply <name> --jobs <path>` creates
+  every job of a recorded set in the jobs file, disabled,
+  all-or-nothing under the conflict strategy (refuse /
+  skip / deterministic rename), with the same strict
+  label parsing as template instantiate and a malformed
+  existing jobs file never overwritten. No backup runs.
+  Sets are recorded beside one job; cross-machine
+  transfer is the exported JSON text itself (secrets
+  excluded, secret fields refuse); GUI apply and
+  agent-bus verbs remain open.
 
 - Leap-39 alternate-location restore remap and job
   dependency/order graph are recorded plans (0600 books

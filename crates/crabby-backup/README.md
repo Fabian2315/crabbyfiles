@@ -269,6 +269,18 @@ temp directories:
   with the snapshot), never the newest, and never runs implicitly
   during a backup.
 
+- **Template instantiate / set apply** — recorded job
+  templates (Leap-37) and backup sets (Leap-38) materialize
+  into real jobs: `--job-templates <dir>
+  --template-instantiate-apply <template>=<job> --jobs
+  <path>` and `--backup-set <dir> --set-apply <name> --jobs
+  <path> [--set-strategy refuse|skip|rename]`. Created jobs
+  are disabled and no backup runs. Schedule labels use the
+  jobs-file grammar, retention labels must read
+  `keep <keep-last>[/<keep-days>]`, paths must be absolute
+  or `~/...`; anything else refuses by name and writes
+  nothing (set apply is all-or-nothing).
+
 Snapshot layout:
 
 ```text
