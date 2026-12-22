@@ -680,3 +680,30 @@ ManageSieve server proof, no local-timezone database, local
 rule date conditions still generate no Sieve (exact-instant
 before/after needs the relational extension, not yet
 implemented).
+
+## IMAP shared folders: NAMESPACE, ACL, METADATA (2026-12-22)
+`src/imap_shared.rs`: the shared-folder protocol surface
+that previously had no code at all. RFC 2342 NAMESPACE
+discovery (personal/other-users/shared prefixes with
+delimiters and extension parameters preserved, `NIL`
+groups honoured, longest-prefix `classify` labelling),
+RFC 4314 ACL (rights model over `l r s w i p k x t e a`
+with vendor/legacy letters preserved verbatim, identifier
+classification for anyone/authenticated/owner/user/group
+including `-` negative rights, GETACL, SETACL
+add/remove/replace, DELETEACL, LISTRIGHTS, MYRIGHTS, and
+effective-rights computation for a principal), and
+RFC 5464 METADATA (GETMETADATA with `MAXSIZE`/`DEPTH`
+options, SETMETADATA with `NIL` delete, `/private/` /
+`/shared/` entry-name validation, literal values, and
+`LONGENTRIES`/`TOOMANY`/`NOPRIVATE` partial-answer codes
+surfaced in the result). Every command is
+capability-gated by name: unadvertised extensions are
+refused locally with nothing sent, and server annotations
+(the empty mailbox name) require `METADATA-SERVER`.
+Honest limits: protocol layer only — no shared-folder GUI
+or sharing dialog yet, folder sync still lists through
+the existing LIST path rather than namespace prefixes,
+SETMETADATA values must be quoted-string-safe text (no
+literal upload), and real Cyrus/Dovecot proof is still
+owed.

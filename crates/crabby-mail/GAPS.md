@@ -75,6 +75,17 @@ Known gaps / not proven:
   server Sent/Drafts exist for POP3). Still owed:
   real-server proof, setup-dialog screenshots
   (Light/Dark/Glass).
+- IMAP shared folders (2026-12-22): NAMESPACE (RFC 2342),
+  ACL (RFC 4314), and METADATA (RFC 5464) protocol support
+  in `src/imap_shared.rs` (discovery + classification,
+  rights model with vendor letters preserved,
+  GETACL/SETACL/DELETEACL/LISTRIGHTS/MYRIGHTS,
+  effective-rights computation, GET/SETMETADATA with
+  MAXSIZE/DEPTH and partial-answer response codes;
+  capability-gated, mock-stream tests). Still owed: a
+  shared-folder GUI/sharing dialog, namespace-scoped sync
+  listing, literal SETMETADATA values, and real
+  Cyrus/Dovecot proof.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

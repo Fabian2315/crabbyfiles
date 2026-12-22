@@ -139,6 +139,29 @@ version (currently 0.2.0, pre-release; packaging prep on
   no real ManageSieve server proof, no local-timezone
   database, non-`Date` date headers unmodelled in preview,
   Mail real-Windows launch retest still owed.
+### Mail: IMAP shared folders — NAMESPACE, ACL, METADATA (2026-12-22)
+- **Shared-folder protocol surface landed** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the zero-code gap
+  where shared/other-user folders could not be discovered,
+  sharing rights could not be read or changed, and mailbox
+  annotations were unreachable. New
+  `crates/crabby-mail/src/imap_shared.rs`: RFC 2342
+  NAMESPACE (personal/other-users/shared prefixes,
+  delimiters, extension parameters preserved, longest-prefix
+  classification), RFC 4314 ACL (`AclRights` with vendor/
+  legacy letters preserved, identifier classification incl.
+  negative rights, GETACL/SETACL add-remove-replace/
+  DELETEACL/LISTRIGHTS/MYRIGHTS, effective-rights
+  computation), and RFC 5464 METADATA (GETMETADATA with
+  MAXSIZE/DEPTH, SETMETADATA with NIL delete, entry-name
+  validation, literal values, LONGENTRIES/TOOMANY/
+  NOPRIVATE response codes surfaced). Every command is
+  capability-gated by name and refused locally when
+  unadvertised. Honest limits: protocol layer only — no
+  shared-folder GUI/sharing dialog yet, sync still lists
+  through the existing LIST path, SETMETADATA values must
+  be quoted-string-safe text, and real Cyrus/Dovecot proof
+  is owed (see `docs/TESTING_BACKLOG.md`).
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

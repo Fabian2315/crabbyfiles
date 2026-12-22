@@ -356,6 +356,14 @@ pub use quota::{
     QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
     QUOTA_STALE_AFTER_SECS,
 };
+pub mod imap_shared;
+pub use imap_shared::{
+    effective_rights, validate_metadata_entry, AclChange, AclEntry, AclIdKind, AclIdentifier,
+    AclPrincipal, AclRights, GetMetadataOptions, ListRights, MetadataDepth, MetadataEntry,
+    MetadataResult, Namespace, NamespaceKind, Namespaces, ACL_RIGHT_MEANINGS, MAX_ACL_ENTRIES,
+    MAX_ACL_IDENTIFIER_BYTES, MAX_LISTRIGHTS_GROUPS, MAX_METADATA_ENTRIES, MAX_METADATA_NAME_BYTES,
+    MAX_METADATA_VALUE_BYTES, MAX_NAMESPACES_PER_GROUP, MAX_NAMESPACE_EXTENSIONS,
+};
 pub mod itip_queue;
 pub use itip_queue::{
     handoff_counts, handoff_file_name, parse_itip_handoff, queue_itip_reply, scan_handoff_inbox,
