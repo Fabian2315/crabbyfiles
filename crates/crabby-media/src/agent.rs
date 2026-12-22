@@ -683,14 +683,18 @@ impl AgentApi {
                 Ok(n)
             }
             None => {
+                // Cap the echoed name like export_playlist:
+                // a huge caller string is not reflected
+                // unbounded in the error.
+                let shown: String = name.chars().take(80).collect();
                 self.log(
                     now,
                     "clear_playlist",
-                    format!("no playlist {name:?}"),
+                    format!("no playlist {shown:?}"),
                     false,
                     "no state changed",
                 );
-                Err(format!("no playlist named {name:?}"))
+                Err(format!("no playlist named {shown:?}"))
             }
         }
     }
@@ -1191,5 +1195,31 @@ mod proof19_tests {
             "control chars stored in bookmark label: {:?}",
             api.bookmarks[0].2
         );
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    #[test]
+    fn proof218b_clear_playlist_error_echo_is_bounded() {
+        // export_playlist caps the echoed name; clear_playlist
+        // reflected a caller-supplied name unbounded in its
+        // error (the audit log was capped, the return was not).
+        let mut api = AgentApi::new(
+            Library::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_scan: false,
+                require_confirmation: true,
+            },
+        );
+        let err = api
+            .clear_playlist(&"x".repeat(100_000), true, 0)
+            .unwrap_err();
+        assert!(err.len() < 256, "error echoed {} bytes", err.len());
+        assert!(api.audit()[0].detail.chars().count() <= 200);
     }
 }
