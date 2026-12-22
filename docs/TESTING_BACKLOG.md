@@ -30,6 +30,24 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Search clipboard store refresh owed (2026-12-22 08:41 EST, chief/0841-lane5)
+- [ ] Real-host proof: run the overlay with
+      `--clipboard-store` against a store the Crabby
+      Clipboard app is actively writing on Linux, Windows,
+      and macOS; copy new entries, delete entries, delete
+      the store, and corrupt the primary, confirming the
+      overlay refreshes/clears/recovers with honest notes
+      and no restart. Offline chief0841 tests cover the
+      transitions against fixture store files (refresh,
+      appear, delete, unreadable-keep-last-good without a
+      re-read loop, backup recovery labelling, sensitive
+      exclusion on refresh, same-size atomic-rename on
+      Unix); Windows/macOS stamp identity (creation time /
+      inode) and live-writer races are unproven on hardware.
+- [ ] Canonical default clipboard store location shared by
+      Clipboard/Search/shell (still opt-in via
+      `--clipboard-store` only).
+
 ## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
 - [ ] Real-corpus proof: verify against producer manifests from
       real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
