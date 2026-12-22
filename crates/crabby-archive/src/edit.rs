@@ -109,6 +109,9 @@ pub struct EditPlan {
     /// Kept password-protected entries. They edit only with
     /// the password and the output is NOT encrypted.
     pub encrypted: usize,
+    /// Non-refusal warnings (e.g. replaced encrypted entry
+    /// whose protection does not carry over).
+    pub warnings: Vec<String>,
     /// Human-readable refusal reasons; empty means ready.
     pub problems: Vec<String>,
 }
@@ -323,16 +326,16 @@ impl ArchiveDoc {
                         // `docs/a.txt` (case/normalization
                         // equivalence); a raw prefix match
                         // left the children behind.
-                        for other in &self.entries {
+                        for (other_pos, other) in self.entries.iter().enumerate() {
                             let in_subtree = subtree_suffix(&entry.name, &other.name).is_some();
-                            if other.index != *index && in_subtree {
-                                if targeted.contains(&other.index) {
+                            if other_pos != *index && in_subtree {
+                                if targeted.contains(&other_pos) {
                                     plan.problems.push(format!(
                                         "{} is inside deleted folder {} but also has its own edit operation",
                                         other.name, entry.name
                                     ));
                                 }
-                                deleted.insert(other.index);
+                                deleted.insert(other_pos);
                             }
                         }
                     }
@@ -399,17 +402,17 @@ impl ArchiveDoc {
                     if entry.is_dir {
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
-                        for other in &self.entries {
+                        for (other_pos, other) in self.entries.iter().enumerate() {
                             let suffix = subtree_suffix(&entry.name, &other.name);
-                            if other.index != *index {
+                            if other_pos != *index {
                                 if let Some(suffix) = suffix {
-                                    if targeted.contains(&other.index) {
+                                    if targeted.contains(&other_pos) {
                                         plan.problems.push(format!(
                                             "{} is inside renamed folder {} but also has its own edit operation",
                                             other.name, entry.name
                                         ));
                                     }
-                                    renames.push((other.index, format!("{new_prefix}{suffix}")));
+                                    renames.push((other_pos, format!("{new_prefix}{suffix}")));
                                 }
                             }
                         }
@@ -484,14 +487,14 @@ impl ArchiveDoc {
         let mut shells: Vec<CreateItem> = Vec::new();
         let mut budget = ExtractionBudget::default();
         let mut budget_problem: Option<String> = None;
-        for entry in &self.entries {
-            if deleted.contains(&entry.index) {
+        for (entry_pos, entry) in self.entries.iter().enumerate() {
+            if deleted.contains(&entry_pos) {
                 continue;
             }
             let replacement = replacement_map
-                .get(&entry.index)
+                .get(&entry_pos)
                 .map(|&pos| (replacements[pos].1.clone(), replacements[pos].2));
-            let name = rename_of(entry.index).unwrap_or_else(|| entry.name.clone());
+            let name = rename_of(entry_pos).unwrap_or_else(|| entry.name.clone());
             let size = match &replacement {
                 Some((data, _)) => data.len() as u64,
                 None if entry.is_dir => 0,
@@ -500,22 +503,34 @@ impl ArchiveDoc {
             plan.kept += 1;
             plan.total_unpacked = plan.total_unpacked.saturating_add(size);
             plan.resulting.push((name.clone(), entry.is_dir, size));
-            if entry.is_link {
+            // A replaced entry's old target/bytes are never
+            // carried, so link/special/payload-dir shape
+            // cannot block replacement (same exemption
+            // encryption already had).
+            if replacement.is_none() && entry.is_link {
                 plan.problems.push(format!(
                     "{}; links are never carried into a new archive (delete the link entry to edit the rest)",
                     crate::link_refusal(entry)
                 ));
             }
-            if let Some(kind) = entry.special {
+            if replacement.is_none() {
+                if let Some(kind) = entry.special {
+                    plan.problems.push(format!(
+                        "{} is a {kind} entry; special files are never carried into a new archive (delete it to edit the rest)",
+                        entry.name
+                    ));
+                }
+            }
+            if replacement.is_none() && entry.dir_carries_payload() {
                 plan.problems.push(format!(
-                    "{} is a {kind} entry; special files are never carried into a new archive (delete it to edit the rest)",
+                    "{} is a directory entry carrying payload bytes editing would drop (delete it to edit the rest)",
                     entry.name
                 ));
             }
-            if entry.is_dir && entry.size > 0 {
-                plan.problems.push(format!(
-                    "{} is a directory entry carrying {} data byte(s) editing would drop (delete it to edit the rest)",
-                    entry.name, entry.size
+            if replacement.is_some() && entry.encryption.is_encrypted() && !entry.is_dir {
+                plan.warnings.push(format!(
+                    "{} was password-protected; its replacement is not encrypted",
+                    entry.name
                 ));
             }
             // A replaced entry's old bytes are never decoded,
@@ -538,7 +553,7 @@ impl ArchiveDoc {
                     Encryption::Yes if entry.is_dir => {}
                     Encryption::Yes => {
                         plan.encrypted += 1;
-                        if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
+                        if !self.entry_decryptable(entry_pos, entry, zip_kinds.as_deref()) {
                             plan.problems.push(format!(
                                 "{} is password-protected with encryption that cannot be decrypted here",
                                 entry.name
@@ -568,7 +583,7 @@ impl ArchiveDoc {
                 modified_unix: entry.modified_unix,
             });
             resulting.push(Resulting::Kept {
-                index: entry.index,
+                index: entry_pos,
                 name,
                 replacement,
             });
@@ -608,7 +623,7 @@ impl ArchiveDoc {
             plan.problems
                 .push(format!("more than {MAX_CREATE_ITEMS} entries after edit"));
         }
-        if self.archive_size > 0 {
+        if self.effective_archive_size() > 0 {
             // Whole-archive bomb ratio over the kept original
             // bytes (additions/replacements are already in
             // memory and judged by the cap below).
@@ -618,11 +633,13 @@ impl ArchiveDoc {
             let kept_original: u64 = self
                 .entries
                 .iter()
-                .filter(|e| !deleted.contains(&e.index) && !e.is_dir)
-                .filter(|e| !replacement_map.contains_key(&e.index))
+                .enumerate()
+                .filter(|(pos, e)| !deleted.contains(pos) && !e.is_dir)
+                .filter(|(pos, _)| !replacement_map.contains_key(pos))
+                .map(|(_, e)| e)
                 .fold(0u64, |acc, e| acc.saturating_add(e.size));
-            if let Err(e) =
-                ExtractionBudget::default().check_archive_ratio(kept_original, self.archive_size)
+            if let Err(e) = ExtractionBudget::default()
+                .check_archive_ratio(kept_original, self.effective_archive_size())
             {
                 plan.problems.push(e.to_string());
             }
@@ -723,7 +740,8 @@ impl ArchiveDoc {
             // named exactly as convert names it, plus any
             // modification times the output format clamped.
             warnings: {
-                let mut warnings = self.conversion_warnings();
+                let mut warnings = plan.warnings.clone();
+                warnings.extend(self.conversion_warnings());
                 warnings.extend(crate::mtime_clamp_warnings(&items, &reopened));
                 warnings
             },
