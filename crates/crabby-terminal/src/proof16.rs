@@ -776,4 +776,586 @@ mod tests {
         .unwrap();
         assert!(!format!("{rule:?}").contains(secret));
     }
+    // ---- late-audit supplement (second audit slice) ----
+
+    #[test]
+    fn proof16_agent_exec_equivalents_and_83_refused() {
+        use crate::agent::AgentApi;
+        // Build/package tools run build scripts and install
+        // hooks; editors/openers dispatch to handlers;
+        // Windows 8.3 short names resolve to the long
+        // program (POWERS~1.EXE is powershell.exe) under a
+        // stem the exact-match denylist did not see.
+        for program in [
+            "/nonexistent/cmake",
+            "/nonexistent/ninja",
+            "/nonexistent/meson",
+            "/nonexistent/bazel",
+            "/nonexistent/gradle",
+            "/nonexistent/entr",
+            "/nonexistent/fd",
+            "/nonexistent/apt",
+            "/nonexistent/dpkg",
+            "/nonexistent/pip",
+            "/nonexistent/gem",
+            "/nonexistent/brew",
+            "/nonexistent/emacsclient",
+            "/nonexistent/vimdiff",
+            "/nonexistent/code",
+            "/nonexistent/gio",
+            "/nonexistent/explorer",
+            "/nonexistent/wmic",
+            "/nonexistent/forfiles",
+            "/nonexistent/javaw",
+            "/nonexistent/POWERS~1.EXE",
+            "/nonexistent/CMD~1.EXE",
+            "/nonexistent/PYTHON~1.EXE",
+        ] {
+            let mut api = AgentApi::empty(execute_perms());
+            let err = api.run_argv(program, &[], None, true, 0).unwrap_err();
+            assert!(err.contains("refusing"), "{program}: {err}");
+        }
+    }
+
+    #[test]
+    fn proof16_env_secret_names_values_redacted() {
+        use crate::env_model::{name_looks_secret, value_looks_secret, EnvSet};
+        // PASSPHRASE matched no needle (PASS_/_PASS/ends-PASS
+        // all miss the bare name), so redacted()/check_env
+        // returned the value verbatim to the agent.
+        for name in [
+            "PASSPHRASE",
+            "KEYSTORE",
+            "KEYFILE",
+            "MNEMONIC",
+            "SEED_PHRASE",
+            "HMAC",
+            "MY_OTP",
+            "DB_PIN",
+        ] {
+            assert!(name_looks_secret(name), "{name}");
+        }
+        // Long pure-hex is a key shape with only 2 classes.
+        assert!(value_looks_secret(&"a1".repeat(32)));
+        // Credential-shaped fixtures are built at runtime
+        // from prefix + body parts so no literal token shape
+        // lands in the source (push-protection hygiene).
+        for (prefix, body) in [
+            ("glpat-", "abcdefghijklmnopqrst"),
+            ("hf_", "abcdefghijklmnopqrstuvwxyz"),
+            ("npm_", "abcdefghijklmnopqrstuvwxyz"),
+            ("pypi-", "abcdefghijklmnopqrstuvwxyz"),
+            ("xoxa-", "1234567890-abcdefghij"),
+            ("dop_v1_", "abcdefghijklmnopqrstuvwxyz"),
+        ] {
+            let value = format!("{prefix}{body}");
+            assert!(value_looks_secret(&value), "{value}");
+        }
+        let set = EnvSet::from_pairs([("PASSPHRASE", "hunter2secret")]).unwrap();
+        assert!(!set.redacted()[0].1.contains("hunter2secret"));
+    }
+
+    #[test]
+    fn proof16_env_overlay_cap_atomic() {
+        use crate::env_model::{EnvSet, MAX_ENV_VARS};
+        // At the var cap an overlay half-applied: the
+        // existing-var change landed, the new var silently
+        // dropped, and `changed` said nothing about it.
+        let mut base = EnvSet::new();
+        for i in 0..MAX_ENV_VARS {
+            base.set(&format!("V{i}"), "x").unwrap();
+        }
+        let mut profile = EnvSet::new();
+        profile.set("V0", "changed").unwrap();
+        profile.set("NEW", "1").unwrap();
+        let _ = base.overlay(&profile, false);
+        assert_eq!(base.get("V0"), Some("x"), "half-applied overlay");
+        assert_eq!(base.get("NEW"), None);
+        // At the unset-record cap, removing A locally while
+        // dropping the removal record resurrects A on the
+        // next overlay (the proof7 bug at the cap).
+        let mut base = EnvSet::new();
+        base.set("A", "1").unwrap();
+        for i in 0..MAX_ENV_VARS {
+            base.unset(&format!("U{i}")).unwrap();
+        }
+        let mut profile = EnvSet::new();
+        profile.unset("A").unwrap();
+        let _ = base.overlay(&profile, false);
+        assert_eq!(base.get("A"), Some("1"), "unrecorded removal applied");
+    }
+
+    #[test]
+    fn proof16_env_pathlist_caps_and_warnings() {
+        use crate::env_model::PathList;
+        // Unbounded parse and quadratic dedupe; unexpanded
+        // ~/ $VAR entries classified absolute though execvp
+        // expands neither; control entries via parse
+        // retained and rendered with no warning.
+        let huge = (0..2000)
+            .map(|i| format!("/opt/{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let list = PathList::posix(&huge);
+        assert!(list.entries().len() <= 512, "{}", list.entries().len());
+        assert!(
+            list.warnings().iter().any(|w| w.contains("cap")),
+            "{:?}",
+            list.warnings()
+        );
+        let list = PathList::posix("~/bin:$HOME/bin:/usr/bin");
+        assert_eq!(list.relative_entries().len(), 2);
+        let list = PathList::posix("/\u{1b}[31m/bin:/usr/bin");
+        assert!(
+            list.warnings().iter().any(|w| w.contains("control")),
+            "{:?}",
+            list.warnings()
+        );
+        let mut list = PathList::posix(&huge);
+        let before = list.entries().len();
+        list.prepend("/opt/new");
+        list.append("/opt/new2");
+        assert_eq!(list.entries().len(), before);
+    }
+
+    #[test]
+    fn proof16_profile_importer_type_confusion() {
+        use crate::profile_import::{
+            import_alacritty, import_kitty, import_vscode, import_windows_terminal,
+        };
+        // Present-but-wrong-type fields fell back to
+        // defaults or read as absent: `"hidden": "true"`
+        // imported a hidden profile, `"commandline": 42`
+        // inherited a command the entry never declared.
+        let wt = r#"{"profiles":{"defaults":{"commandline":"defaultcmd","startingDirectory":"/default"},"list":[
+            {"name":"HiddenStr","commandline":"bash","hidden":"true"},
+            {"name":"CmdNum","commandline":42},
+            {"name":"CwdNum","commandline":"bash","startingDirectory":42},
+            {"name":"Good","commandline":"bash"}]}}"#;
+        let report = import_windows_terminal(wt);
+        let names: Vec<&str> = report.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Good"], "{names:?} {:?}", report.skipped);
+        let vscode = r#"{"terminal.integrated.profiles.linux":{
+            "BadCwd":{"path":"bash","cwd":42},
+            "BadPath":{"path":[42,"bash"]},
+            "Good":{"path":"bash","args":["-l"]}}}"#;
+        let report = import_vscode(vscode);
+        let names: Vec<&str> = report.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Good"], "{names:?} {:?}", report.skipped);
+        // Alacritty invalid args/cwd dropped the field and
+        // imported a different command than written.
+        for toml in [
+            "[shell]\nprogram = \"bash\"\nargs = [42]\n",
+            "shell = { program = \"bash\", args = [42] }\n",
+            "working_directory = 42\n[shell]\nprogram = \"bash\"\n",
+        ] {
+            assert!(import_alacritty(toml).profiles.is_empty(), "{toml:?}");
+        }
+        // Kitty env lines silently ignored despite the doc
+        // claiming they are reported as skipped detail.
+        let report = import_kitty("shell /bin/bash\nenv FOO=bar\n");
+        assert_eq!(report.profiles.len(), 1);
+        assert!(
+            report.skipped.iter().any(|s| s.contains("env")),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn proof16_profile_validate_argv_default_debug() {
+        use crate::profile_import::{validate_report, ImportReport, ImportedProfile};
+        let profile = |name: &str, command: Vec<&str>| ImportedProfile {
+            name: name.to_string(),
+            command: command.into_iter().map(str::to_string).collect(),
+            cwd: None,
+            source: "test",
+        };
+        // An empty argument is meaningful argv (`bash -c ""`);
+        // dropping it rewrites the command. An empty
+        // program token is not a command at all.
+        let report = validate_report(ImportReport {
+            profiles: vec![profile("Shell", vec!["bash", "-c", ""])],
+            skipped: Vec::new(),
+            default_profile: None,
+        });
+        assert_eq!(report.profiles[0].command, vec!["bash", "-c", ""]);
+        let report = validate_report(ImportReport {
+            profiles: vec![profile("Bad", vec!["", "x"])],
+            skipped: Vec::new(),
+            default_profile: None,
+        });
+        assert!(report.profiles.is_empty());
+        // Default naming a duplicated name is ambiguous:
+        // renaming makes the name point at the first profile
+        // whichever one the source meant. Fail closed.
+        let report = validate_report(ImportReport {
+            profiles: vec![
+                profile("Inherited", vec!["bash"]),
+                profile("Inherited", vec!["zsh"]),
+            ],
+            skipped: Vec::new(),
+            default_profile: Some("Inherited".to_string()),
+        });
+        assert_eq!(report.profiles.len(), 2);
+        assert_eq!(report.default_profile, None);
+        // Derived Debug carried argv (secret-bearing) and
+        // cwd into any log formatting a report.
+        let report = ImportReport {
+            profiles: vec![ImportedProfile {
+                name: "Shell".to_string(),
+                command: vec!["bash".into(), "-c".into(), "export K=hunter2secret".into()],
+                cwd: Some("/home/hunter2secret".to_string()),
+                source: "test",
+            }],
+            skipped: vec!["note hunter2secret".to_string()],
+            default_profile: None,
+        };
+        assert!(!format!("{report:?}").contains("hunter2secret"));
+    }
+
+    #[test]
+    fn proof16_triggers_from_text_bounds_and_echo() {
+        use crate::triggers::TriggerSet;
+        // Error echo carried hostile ESC into logs/status.
+        let (_, errors) = TriggerSet::from_text("x | ERROR | bell | color=\u{1b}[31mevil\n");
+        assert_eq!(errors.len(), 1);
+        assert!(!errors[0].1.contains('\u{1b}'), "{:?}", errors[0]);
+        let (_, errors) = TriggerSet::from_text("x | ERROR | bell | \u{1b}[31m=1 | \u{1b}[31m=2\n");
+        assert!(!errors[0].1.contains('\u{1b}'), "{:?}", errors[0]);
+        // Quadratic duplicate-option scan over many options
+        // in one line: cap fields per line.
+        let mut line = "x | ERROR | bell".to_string();
+        for i in 0..100 {
+            line.push_str(&format!(" | k{i}=v"));
+        }
+        let (set, errors) = TriggerSet::from_text(&line);
+        assert!(set.is_empty() && !errors.is_empty());
+        // The errors list itself was unbounded.
+        let (_, errors) = TriggerSet::from_text(&"nonsense\n".repeat(10_000));
+        assert!(errors.len() <= 257, "{}", errors.len());
+    }
+
+    #[test]
+    fn proof16_mux_session_and_shallow_forged_bounds() {
+        use crate::mux_layout::{
+            kill_pane, relayout, resize_pane, rotate_panes, split_pane, swap_panes, Dir, FocusDir,
+            Node, Rect, Session, Window, MAX_PANES, MAX_WINDOWS,
+        };
+        let rect = Rect::new(80, 24, 0, 0);
+        // Zero area accepted as window geometry.
+        assert!(Session::new("work", Rect::new(0, 0, 0, 0)).is_err());
+        let mut session = Session::new("work", rect).unwrap();
+        assert!(session.new_window("logs", Rect::new(0, 24, 0, 0)).is_err());
+        // Forged session: pane_count/summary scaled with
+        // forged windows and echoed the forged count.
+        let forged = Session {
+            name: "work".to_string(),
+            windows: (0..10_000)
+                .map(|i| Window {
+                    name: format!("w{i}"),
+                    layout: Node::Leaf { id: 0, rect },
+                    active_pane: 0,
+                    zoomed_pane: None,
+                })
+                .collect(),
+            active_window: 0,
+        };
+        assert!(forged.pane_count() <= MAX_WINDOWS * (MAX_PANES + 1));
+        assert!(!forged.summary().contains("10000"), "{}", forged.summary());
+        // Shallow non-tiling forged tree (gap): structural
+        // ops relaid it out / rotated it into a plausible
+        // layout instead of refusing the shape.
+        let forged_tree = || Node::Split {
+            dir: Dir::Horizontal,
+            rect,
+            children: vec![
+                Node::Leaf {
+                    id: 0,
+                    rect: Rect::new(10, 24, 0, 0),
+                },
+                Node::Leaf {
+                    id: 1,
+                    rect: Rect::new(10, 24, 70, 0),
+                },
+            ],
+        };
+        let mut tree = forged_tree();
+        assert!(relayout(&mut tree, rect).is_err());
+        let mut tree = forged_tree();
+        assert!(split_pane(&mut tree, 0, Dir::Vertical, 2, 50).is_err());
+        let mut tree = forged_tree();
+        assert!(kill_pane(&mut tree, 0).is_err());
+        let mut tree = forged_tree();
+        assert!(swap_panes(&mut tree, 0, 1).is_err());
+        let mut tree = forged_tree();
+        assert!(resize_pane(&mut tree, 0, FocusDir::Right, 5).is_err());
+        let mut tree = forged_tree();
+        rotate_panes(&mut tree, true);
+        assert_eq!(tree.leaf_ids(), vec![0, 1]);
+    }
+
+    #[test]
+    fn proof16_history_serialise_invalid_fields() {
+        use crate::history_file::{
+            export_plan, serialise, HistoryEntry, HistoryFormat, MAX_TIMESTAMP,
+        };
+        let entry = HistoryEntry {
+            command: "ls".to_string(),
+            started_at: Some(MAX_TIMESTAMP + 1),
+            elapsed_secs: Some(u64::MAX),
+            paths: (0..10_000).map(|_| "x".to_string()).collect(),
+            truncated: false,
+        };
+        // Invalid timestamp serialised as a `#<huge>` line
+        // that reparses as a command; merge already treated
+        // it as absent, serialise did not.
+        assert_eq!(
+            serialise(std::slice::from_ref(&entry), HistoryFormat::Bash),
+            "ls\n"
+        );
+        let zsh = serialise(std::slice::from_ref(&entry), HistoryFormat::ZshExtended);
+        assert!(!zsh.contains(&MAX_TIMESTAMP.to_string()), "{zsh}");
+        assert!(!zsh.contains(&u64::MAX.to_string()), "{zsh}");
+        let fish = serialise(std::slice::from_ref(&entry), HistoryFormat::Fish);
+        assert!(!fish.contains("when:"), "{fish}");
+        // Paths past the per-entry parser cap (16) retained
+        // and estimated whole.
+        assert!(fish.matches("    - ").count() <= 16);
+        let plan = export_plan(std::slice::from_ref(&entry), HistoryFormat::Fish);
+        assert!(plan.estimated_bytes < 4096, "{}", plan.estimated_bytes);
+    }
+
+    #[test]
+    fn proof16_osc52_code_clamp_and_response_truncation() {
+        use crate::osc52::{build_query_response, Selection, HARD_MAX_DECODED_BYTES};
+        // Numbered(9) clamped to '7': a forged selection
+        // silently retargeted cut buffer 7 (proof15 fixed
+        // the evaluate/response paths, not code() itself).
+        assert_ne!(Selection::Numbered(9).code(), '7');
+        assert_ne!(Selection::Numbered(200).code(), '7');
+        // Oversized clipboard text truncated into a reply
+        // claiming to be the whole clipboard.
+        let huge = "x".repeat(HARD_MAX_DECODED_BYTES + 1);
+        assert!(build_query_response(Selection::Clipboard, &huge).is_empty());
+    }
+
+    // --- Supplement (late-audit handoffs) ---
+
+    #[test]
+    fn proof16s_osc52_selection_code_no_clamp() {
+        use crate::osc52::Selection;
+        // Numbered(8..=255) clamped to '7': distinct cut
+        // buffers aliased onto buffer 7 for any host
+        // dispatching/logging via code().
+        assert_eq!(format!("{:?}", Selection::Numbered(7).code()), "Some('7')");
+        assert_eq!(format!("{:?}", Selection::Numbered(8).code()), "None");
+        assert_eq!(format!("{:?}", Selection::Numbered(255).code()), "None");
+        assert_eq!(format!("{:?}", Selection::Clipboard.code()), "Some('c')");
+    }
+
+    #[test]
+    fn proof16s_kitty_response_forged_quiet_refused() {
+        use crate::graphics::{kitty_response, parse_kitty};
+        // Forged quiet > 2 fell through to "reply always"
+        // (fail-open) and echoed a forged image id.
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAA").unwrap();
+        assert!(kitty_response(&cmd, Ok(())).is_some());
+        cmd.quiet = 3;
+        cmd.image_id = Some(u32::MAX);
+        assert_eq!(kitty_response(&cmd, Ok(())), None);
+    }
+
+    #[test]
+    fn proof16s_history_slowest_secret_evasion() {
+        use crate::history_analytics::{analyze, CommandRecord};
+        // Marker check ran on the raw command, then
+        // sanitize stripped the hidden char: the cleaned
+        // secret was displayed. Credential shapes with no
+        // marker word were echoed too.
+        let secret = "hunter2secret";
+        let records: Vec<CommandRecord> = [
+            format!("export pass\u{200b}word={secret}"),
+            format!("sshpass -p {secret} ssh host"),
+            format!("curl -u admin:{secret} https://example.com"),
+            format!("git clone https://user:{secret}@example.com/repo"),
+        ]
+        .into_iter()
+        .map(|command| CommandRecord {
+            command: Some(command),
+            exit_code: Some(0),
+            duration_ms: Some(1000),
+        })
+        .collect();
+        let stats = analyze(&records, 10);
+        for (shown, _) in &stats.slowest {
+            assert!(!shown.contains(secret), "slowest leaks: {shown}");
+        }
+    }
+
+    #[test]
+    fn proof16s_program_of_secret_and_quoted_assignment() {
+        use crate::command_analytics::program_name;
+        use crate::history_analytics::program_of;
+        // program_of bypassed the secret-marker check its
+        // sibling program_name applies; the extractor
+        // invented a program from inside a quoted
+        // assignment value.
+        assert_eq!(program_of("secret-prog x"), None);
+        assert_ne!(program_name("FOO=\"a b\" prog").as_deref(), Some("b"));
+        assert_eq!(program_of("ls -la").as_deref(), Some("ls"));
+    }
+
+    #[test]
+    fn proof16s_macro_redact_summary_forged() {
+        use crate::macro_plan::MacroPlan;
+        use crate::redact::{summary, Redaction, RedactionReport, SecretKind};
+        let plan = MacroPlan {
+            name: format!("\u{1b}]8;;evil\u{7}{}", "a".repeat(5000)),
+            trigger: None,
+            steps: Vec::new(),
+            total_text_bytes: 0,
+            total_delay_ms: 0,
+            submits_command: false,
+            warnings: Vec::new(),
+        };
+        let text = plan.summary();
+        assert!(!text.contains('\u{1b}'), "summary echoes escapes: {text:?}");
+        assert!(text.len() < 512, "summary unbounded: {}", text.len());
+        let report = RedactionReport {
+            text: String::new(),
+            redactions: vec![Redaction {
+                kind: SecretKind::KeywordValue,
+                start: 0,
+                len: 1,
+                placeholder: None,
+            }],
+            by_kind: vec![("\u{1b}[31mevil", 1)],
+            input_chars: 10,
+            truncated: false,
+            stripped_controls: 0,
+        };
+        let text = summary(&report);
+        assert!(!text.contains('\u{1b}'), "summary echoes escapes: {text:?}");
+    }
+
+    #[test]
+    fn proof16s_search_forged_spans_and_step() {
+        use crate::search::{highlight_spans, spans_on_line, step, HighlightSpan, SearchMatch};
+        // Forged match length merged every later span and
+        // minted an unbounded paint range; spans_on_line
+        // trusted sorted input; step clamped a stale
+        // current into wrong navigation.
+        let matches = [
+            SearchMatch {
+                line: 0,
+                col: 0,
+                len: usize::MAX,
+            },
+            SearchMatch {
+                line: 0,
+                col: 10,
+                len: 2,
+            },
+        ];
+        let spans = highlight_spans(&matches, None);
+        assert!(
+            spans.iter().all(|s| s.end - s.start <= 100_000),
+            "unbounded span: {spans:?}"
+        );
+        let unsorted = [
+            HighlightSpan {
+                line: 2,
+                start: 0,
+                end: 1,
+                current: false,
+            },
+            HighlightSpan {
+                line: 0,
+                start: 0,
+                end: 1,
+                current: false,
+            },
+        ];
+        assert_eq!(spans_on_line(&unsorted, 0).len(), 1);
+        assert_eq!(spans_on_line(&unsorted, 0)[0].line, 0);
+        let m = [
+            SearchMatch {
+                line: 0,
+                col: 0,
+                len: 1,
+            },
+            SearchMatch {
+                line: 1,
+                col: 0,
+                len: 1,
+            },
+        ];
+        assert_eq!(step(&m, Some(99), true), None);
+        assert_eq!(step(&m, Some(0), true), Some(1));
+    }
+
+    #[test]
+    fn proof16s_debug_remaining_content_surfaces() {
+        use crate::graphics::parse_kitty;
+        use crate::links::Osc8;
+        use crate::profile_import::ImportedProfile;
+        use crate::shell_integration::{MarkKind, ShellMark};
+        let secret = "hunter2secret";
+        let mut shell = crate::shell_integration::ShellIntegration::new();
+        assert!(shell.on_osc("133;A", 0, 0));
+        assert!(shell.on_osc(&format!("133;E;export TOKEN={secret}"), 1, 0));
+        let block = &shell.blocks()[0];
+        assert!(!format!("{block:?}").contains(secret), "{block:?}");
+        let mark = ShellMark {
+            kind: MarkKind::CommandLine,
+            exit_code: None,
+            prompt_kind: None,
+            command: Some(format!("export TOKEN={secret}")),
+            cwd: None,
+        };
+        assert!(!format!("{mark:?}").contains(secret));
+        let profile = ImportedProfile {
+            name: "x".into(),
+            command: vec!["curl".into(), secret.into()],
+            cwd: None,
+            source: "test",
+        };
+        assert!(!format!("{profile:?}").contains(secret));
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAA").unwrap();
+        cmd.payload_b64 = secret.to_string();
+        assert!(!format!("{cmd:?}").contains(secret));
+        let link = Osc8 {
+            params: String::new(),
+            uri: format!("https://user:{secret}@example.com"),
+        };
+        assert!(!format!("{link:?}").contains(secret));
+    }
+
+    #[test]
+    fn proof16s_ssh_match_criteria_and_forward_caps() {
+        use crate::ssh_config::{
+            parse_forward, resolve, Block, BlockKind, ForwardKind, ResolveContext, SshConfig,
+        };
+        // A forged Match block minted one warning per
+        // criterion token, unbounded; parse_forward split
+        // an unbounded value whole.
+        let config = SshConfig {
+            includes: Vec::new(),
+            blocks: vec![Block {
+                kind: BlockKind::Match(vec!["canonical".to_string(); 10_000]),
+                options: Vec::new(),
+                line: 1,
+            }],
+        };
+        let eff = resolve(&config, "host", &ResolveContext::default());
+        assert!(
+            eff.warnings.len() <= 32,
+            "{} warnings minted",
+            eff.warnings.len()
+        );
+        let huge = format!("8080 localhost:80{}", " ".repeat(100_000));
+        assert_eq!(parse_forward(ForwardKind::Local, &huge), None);
+        assert!(parse_forward(ForwardKind::Local, "8080 localhost:80").is_some());
+    }
 }
