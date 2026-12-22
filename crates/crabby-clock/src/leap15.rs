@@ -556,8 +556,10 @@ impl HoldoverModel {
             return None;
         }
         let freq = self.freq_offset_ppb + self.temp_coeff_ppb_per_c * self.temp_delta_c;
-        let aging_per_sec = self.aging_ppb_per_day / 86_400.0;
-        Some(self.initial_offset_ns + freq * secs + 0.5 * aging_per_sec * secs * secs)
+        // Order matters: aging/86400 underflows for tiny
+        // aging before secs^2 can re-amplify it.
+        let aging_term = self.aging_ppb_per_day * (secs / 86_400.0) * secs * 0.5;
+        Some(self.initial_offset_ns + freq * secs + aging_term)
     }
 
     /// First time (seconds) the absolute error exceeds
@@ -580,15 +582,26 @@ impl HoldoverModel {
         // narrow exceedance entirely (error peaking between
         // scan points and back under budget at both).
         let freq = self.freq_offset_ppb + self.temp_coeff_ppb_per_c * self.temp_delta_c;
-        let a = 0.5 * self.aging_ppb_per_day / 86_400.0;
-        let b = freq;
+        // Solve in horizon-scaled time x = t/horizon with
+        // coefficients normalised by their largest
+        // magnitude: the raw quadratic coefficient
+        // 0.5*aging/86400 underflows for tiny aging, and
+        // the discriminant underflows with it.
+        let horizon = horizon_secs;
+        let big_a = 0.5 * (self.aging_ppb_per_day * (horizon / 86_400.0) * horizon);
+        let big_b = freq * horizon;
         let c = self.initial_offset_ns;
         let mut roots: Vec<f64> = Vec::new();
         for target in [budget_ns, -budget_ns] {
-            let cc = c - target;
+            let big_c = c - target;
+            let scale = big_a.abs().max(big_b.abs()).max(big_c.abs());
+            if scale == 0.0 {
+                continue;
+            }
+            let (a, b, cc) = (big_a / scale, big_b / scale, big_c / scale);
             if a == 0.0 {
                 if b != 0.0 {
-                    roots.push(-cc / b);
+                    roots.push(-cc / b * horizon);
                 }
             } else {
                 let disc = b * b - 4.0 * a * cc;
@@ -600,9 +613,9 @@ impl HoldoverModel {
                     } else {
                         -0.5 * (b - sqrt_disc)
                     };
-                    roots.push(q / a);
+                    roots.push(q / a * horizon);
                     if q != 0.0 {
-                        roots.push(cc / q);
+                        roots.push(cc / q * horizon);
                     }
                 }
             }
@@ -855,8 +868,10 @@ fn phase_noise_at(points: &[PhaseNoisePoint15], freq_hz: f64) -> f64 {
     for pair in points.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if freq_hz <= b.offset_hz {
-            let t = (freq_hz.log10() - a.offset_hz.log10())
-                / (b.offset_hz.log10() - a.offset_hz.log10());
+            // Log-ratio via ln_1p: log10 differences cancel
+            // for narrow spacing at large offsets.
+            let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
+                / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
             return a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz);
         }
     }
@@ -894,9 +909,13 @@ pub fn phase_noise_jitter15(
         }
     }
     // Simpson over u = ln f: ∫ g(f) df = ∫ g(e^u) e^u du.
+    // The band width is ln(to/from) via ln_1p: ln(to) -
+    // ln(from) cancels to 0 for a narrow band at a large
+    // offset, reporting zero power and -inf dBc.
     let segments = 2_000usize;
-    let (u0, u1) = (from_hz.ln(), to_hz.ln());
-    let h = (u1 - u0) / segments as f64;
+    let u0 = from_hz.ln();
+    let u1 = to_hz.ln();
+    let h = ((to_hz - from_hz) / from_hz).ln_1p() / segments as f64;
     let integrand = |u: f64| {
         let f = u.exp();
         10f64.powf(phase_noise_at(points, f) / 10.0) * f
@@ -907,7 +926,9 @@ pub fn phase_noise_jitter15(
         sum += weight * integrand(u0 + h * i as f64);
     }
     let power = sum * h / 3.0;
-    if !power.is_finite() || power < 0.0 {
+    if !power.is_finite() || power <= 0.0 {
+        // Zero here is underflow, not silence: refuse
+        // rather than report -inf dBc inside Some.
         return None;
     }
     let rms_phase_rad = (2.0 * power).sqrt();
@@ -947,8 +968,8 @@ fn mask_at(mask: &[MaskPoint15], tau_secs: f64) -> f64 {
     for pair in mask.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if tau_secs <= b.tau_secs {
-            let t =
-                (tau_secs.log10() - a.tau_secs.log10()) / (b.tau_secs.log10() - a.tau_secs.log10());
+            let t = ((tau_secs - a.tau_secs) / a.tau_secs).ln_1p()
+                / ((b.tau_secs - a.tau_secs) / a.tau_secs).ln_1p();
             return 10f64.powf(a.max_ns.log10() + t * (b.max_ns.log10() - a.max_ns.log10()));
         }
     }

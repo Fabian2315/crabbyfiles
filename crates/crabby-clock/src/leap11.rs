@@ -2762,10 +2762,18 @@ pub fn shadow_length(height: f64, sun_altitude_deg: f64) -> Option<f64> {
     if sun_altitude_deg <= 0.0 {
         return None;
     }
-    if sun_altitude_deg >= 90.0 {
+    if sun_altitude_deg >= 90.0 || height == 0.0 {
         return Some(0.0);
     }
-    Some(height / sun_altitude_deg.to_radians().tan())
+    // to_radians underflows to 0 at subnormal altitudes,
+    // giving Some(NaN)/Some(inf); the small-angle form
+    // height/alt_rad stays exact there.
+    let shadow = if sun_altitude_deg < 0.001 {
+        (height / sun_altitude_deg) * (180.0 / std::f64::consts::PI)
+    } else {
+        height / sun_altitude_deg.to_radians().tan()
+    };
+    shadow.is_finite().then_some(shadow)
 }
 
 /// Mean synodic month, days.

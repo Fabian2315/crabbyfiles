@@ -955,7 +955,7 @@ pub fn folded_offset_shift_min(from_offset_min: i32, to_offset_min: i32) -> Opti
         return None;
     }
     let raw = to_offset_min - from_offset_min;
-    Some(((raw + 720).rem_euclid(1440)) - 720)
+    Some(((raw + 719).rem_euclid(1440)) - 719)
 }
 
 /// Jet-lag adjustment plan for travelling between fixed

@@ -596,7 +596,7 @@ pub fn roche_lobe_fraction21(mass_ratio: f64) -> Option<f64> {
         return None;
     }
     let q23 = mass_ratio.powf(2.0 / 3.0);
-    Some(0.49 * q23 / (0.6 * q23 + (1.0 + mass_ratio.powf(1.0 / 3.0)).ln()))
+    Some(0.49 * q23 / (0.6 * q23 + mass_ratio.powf(1.0 / 3.0).ln_1p()))
 }
 
 // ---------- cosmological time (Lambda-CDM) ----------
@@ -1949,14 +1949,16 @@ pub fn parallel_reliability21(reliabilities: &[f64]) -> Option<f64> {
     if reliabilities.is_empty() || reliabilities.len() > MAX_ITEMS21 {
         return None;
     }
-    let mut all_fail = 1.0;
+    // Log domain via log1p/expm1: 1 - prod(1 - r_i)
+    // cancelled to 0 for tiny reliabilities.
+    let mut log_all_fail = 0.0;
     for &r in reliabilities {
         if !probability21(r) {
             return None;
         }
-        all_fail *= 1.0 - r;
+        log_all_fail += (-r).ln_1p();
     }
-    Some(1.0 - all_fail)
+    Some(-log_all_fail.exp_m1())
 }
 
 /// Reliability of a k-out-of-n system of identical units
@@ -2027,9 +2029,11 @@ pub fn parallel_units_needed21(unit: f64, target: f64) -> Option<u32> {
     if unit >= target {
         return Some(1);
     }
-    // n >= ln(1-target) / ln(1-unit).
-    let needed = ((1.0 - target).ln() / (1.0 - unit).ln()).ceil();
-    if needed < 1.0 || needed > MAX_SERVERS21 as f64 {
+    // n >= ln(1-target) / ln(1-unit), via log1p so tiny
+    // probabilities do not make it 0/0 = NaN (which then
+    // slipped past the range checks as Some(0)).
+    let needed = ((-target).ln_1p() / (-unit).ln_1p()).ceil();
+    if !needed.is_finite() || needed < 1.0 || needed > MAX_SERVERS21 as f64 {
         return None;
     }
     Some(needed as u32)

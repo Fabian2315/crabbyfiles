@@ -552,13 +552,7 @@ impl AgentApi {
         end_hour: u32,
     ) -> Result<Option<(i64, i64)>, String> {
         self.read_gate()?;
-        let mut cities = Vec::new();
-        for name in city_names {
-            match WORLD_CITIES.iter().find(|c| c.name == *name) {
-                Some(city) => cities.push(city),
-                None => return Err(format!("unknown city: {name}")),
-            }
-        }
+        let cities = self.cities_by_names(city_names, 64)?;
         Ok(next_business_overlap(
             &cities, now_unix, days_ahead, start_hour, end_hour,
         ))
@@ -572,13 +566,7 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<ConversionRow>, String> {
         self.read_gate()?;
-        let mut cities = Vec::new();
-        for name in city_names {
-            match WORLD_CITIES.iter().find(|c| c.name == *name) {
-                Some(city) => cities.push(city),
-                None => return Err(format!("unknown city: {name}")),
-            }
-        }
+        let cities = self.cities_by_names(city_names, 64)?;
         Ok(conversion_table(&cities, now_unix))
     }
 
@@ -601,6 +589,28 @@ impl AgentApi {
 
     fn city_by_name(&self, name: &str) -> Option<&'static crate::model::WorldCity> {
         WORLD_CITIES.iter().find(|c| c.name == name)
+    }
+
+    /// Resolve a caller-supplied city list under the model
+    /// bound it will be handed to. Over-cap lists are an
+    /// error, not a silent "no overlap"/empty table, and
+    /// an unknown name is echoed only in bounded form.
+    fn cities_by_names(
+        &self,
+        city_names: &[&str],
+        cap: usize,
+    ) -> Result<Vec<&'static crate::model::WorldCity>, String> {
+        if city_names.len() > cap {
+            return Err(format!("at most {cap} cities"));
+        }
+        let mut cities = Vec::with_capacity(city_names.len());
+        for name in city_names {
+            match self.city_by_name(name) {
+                Some(city) => cities.push(city),
+                None => return Err(format!("unknown city: {}", audit_label(name))),
+            }
+        }
+        Ok(cities)
     }
 
     /// Parse a natural "when" expression (`tomorrow 7am`,
@@ -716,13 +726,11 @@ impl AgentApi {
         duration_min: u32,
     ) -> Result<Vec<MeetingSlot>, String> {
         self.read_gate()?;
-        let mut participants = Vec::new();
-        for name in city_names {
-            match self.city_by_name(name) {
-                Some(city) => participants.push(Participant::standard(city)),
-                None => return Err(format!("unknown city: {name}")),
-            }
-        }
+        let participants: Vec<Participant> = self
+            .cities_by_names(city_names, crate::analytics::MAX_PARTICIPANTS)?
+            .into_iter()
+            .map(Participant::standard)
+            .collect();
         plan_meetings(&participants, now_unix, days, duration_min, 30, 20)
     }
 

@@ -2778,12 +2778,21 @@ pub fn quantise_time17(at_secs: f64, grid_secs: f64, strength: f64, swing: f64) 
     {
         return None;
     }
-    let step = (at_secs / grid_secs).round();
-    if step > 1e15 {
-        return None;
+    if strength == 0.0 {
+        return Some(at_secs);
     }
-    let mut snapped = step * grid_secs;
-    if (step as i64) % 2 != 0 {
+    // Remainder form: step * grid loses the snap entirely
+    // once the step count passes 2^53 (a 1e-6 grid at
+    // 1e12 s), and refusing those inputs made strength 0
+    // fail too. Parity for swing comes from the rounded
+    // step index, whose f64 value is an exact integer.
+    let step = (at_secs / grid_secs).round();
+    let rem = at_secs.rem_euclid(grid_secs);
+    let mut snapped = at_secs - rem;
+    if rem >= grid_secs / 2.0 {
+        snapped += grid_secs;
+    }
+    if step % 2.0 != 0.0 {
         snapped += swing * grid_secs;
     }
     Some(at_secs + (snapped - at_secs) * strength)

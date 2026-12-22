@@ -93,6 +93,36 @@ fn finite_some(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// Power-of-two scale from the largest magnitude, so
+/// dividing by it is exact and scaled values lie in
+/// [0, 2). Subnormal-only inputs scale by the smallest
+/// subnormal, turning them into exact integers.
+fn pow2_scale14(max_abs: f64) -> f64 {
+    let exponent = (max_abs.to_bits() >> 52) & 0x7ff;
+    if exponent == 0 {
+        f64::from_bits(1)
+    } else {
+        f64::from_bits(exponent << 52)
+    }
+}
+
+/// Mean that stays accurate at both ends of the range:
+/// dividing each value by the count first underflows
+/// subnormal inputs to 0, and summing first overflows
+/// huge inputs to inf. Scaling by a power of two is
+/// exact at either end.
+fn mean_scaled14(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let max_abs = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let scale = pow2_scale14(max_abs);
+    (values.iter().map(|v| v / scale).sum::<f64>() / values.len() as f64) * scale
+}
+
 fn norm360(deg: f64) -> f64 {
     let d = deg % 360.0;
     if d < 0.0 {
@@ -2837,16 +2867,13 @@ pub fn resample_series(
         let value = if values.is_empty() {
             None
         } else {
-            // Mean/median are computed in a form that stays
-            // finite for huge finite inputs (dividing before
-            // summing); Sum can genuinely overflow, and any
-            // non-finite aggregate refuses the whole call
-            // instead of surfacing as `Some(inf)`.
+            // Mean/median are computed scaled by a power of
+            // two, finite for huge inputs and non-zero for
+            // subnormal ones; Sum can genuinely overflow,
+            // and any non-finite aggregate refuses the whole
+            // call instead of surfacing as `Some(inf)`.
             let aggregated = match agg {
-                BucketAgg::Mean => {
-                    let n = values.len() as f64;
-                    values.iter().map(|v| v / n).sum::<f64>()
-                }
+                BucketAgg::Mean => mean_scaled14(values),
                 BucketAgg::Sum => values.iter().sum(),
                 BucketAgg::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
                 BucketAgg::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -2860,7 +2887,7 @@ pub fn resample_series(
                     if sorted.len() % 2 == 1 {
                         sorted[mid]
                     } else {
-                        sorted[mid - 1] / 2.0 + sorted[mid] / 2.0
+                        mean_scaled14(&[sorted[mid - 1], sorted[mid]])
                     }
                 }
             };
@@ -2928,10 +2955,7 @@ pub fn fill_gaps(buckets: &[TsBucket], strategy: GapFill) -> Option<Vec<Option<f
         GapFill::Mean => {
             let observed: Vec<f64> = out.iter().flatten().copied().collect();
             if !observed.is_empty() {
-                // Divide before summing so huge finite
-                // values average finitely.
-                let n = observed.len() as f64;
-                let mean = finite_some(observed.iter().map(|v| v / n).sum::<f64>())?;
+                let mean = finite_some(mean_scaled14(&observed))?;
                 for slot in out.iter_mut() {
                     if slot.is_none() {
                         *slot = Some(mean);
@@ -3016,8 +3040,8 @@ pub enum RollingStat {
     Range,
 }
 
-/// O(n) for every statistic — sliding sums for Mean/Sum,
-/// block prefix/suffix Welford/Chan aggregates for StdDev,
+/// O(n) for every statistic — block prefix/suffix sums
+/// for Mean/Sum, Welford/Chan aggregates for StdDev,
 /// monotonic deques for Min/Max — never O(n · window):
 /// with both `values.len()` and `window` capped at
 /// [`MAX_TS_POINTS`], the naive form is ~10^9 inner
@@ -3164,11 +3188,35 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
                     out.push(finite_some(var.sqrt() * scale)?);
                 }
             } else {
-                let mut sum: f64 = scaled[..window].iter().sum();
+                // Block prefix/suffix sums, as for StdDev: a
+                // sliding sum retains the cancellation
+                // history of everything that left the window
+                // ([1e16, 1, 1] window 2 reported the second
+                // mean as 0). Each window here is one prefix
+                // or a suffix+prefix of its own elements.
+                let mut prefix = vec![0.0f64; n];
+                for i in 0..n {
+                    prefix[i] = if i % window == 0 {
+                        scaled[i]
+                    } else {
+                        prefix[i - 1] + scaled[i]
+                    };
+                }
+                let mut suffix = vec![0.0f64; n];
+                for i in (0..n).rev() {
+                    suffix[i] = if i + 1 == n || (i + 1) % window == 0 {
+                        scaled[i]
+                    } else {
+                        scaled[i] + suffix[i + 1]
+                    };
+                }
                 for i in 0..=(n - window) {
-                    if i > 0 {
-                        sum += scaled[i + window - 1] - scaled[i - 1];
-                    }
+                    let end = i + window - 1;
+                    let sum = if i % window == 0 {
+                        prefix[end]
+                    } else {
+                        suffix[i] + prefix[end]
+                    };
                     let v = match stat {
                         RollingStat::Mean => (sum / w) * scale,
                         _ => sum * scale,
@@ -3334,20 +3382,26 @@ pub fn series_summary14(points: &[TsPoint]) -> Option<SeriesSummary14> {
     if points.len() < 2 || !valid_series(points) {
         return None;
     }
-    // Divide before summing / weight by gap fraction, so
-    // huge finite values summarise finitely instead of
-    // overflowing an intermediate sum to `inf`.
-    let count = points.len() as f64;
-    let mean = finite_some(points.iter().map(|p| p.value / count).sum::<f64>())?;
+    // Power-of-two scaled means, so huge finite values
+    // summarise finitely and subnormal ones do not
+    // underflow to a false zero.
+    let values: Vec<f64> = points.iter().map(|p| p.value).collect();
+    let mean = finite_some(mean_scaled14(&values))?;
     let span = (points.last()?.unix - points.first()?.unix) as f64;
+    let max_abs = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let scale = if max_abs == 0.0 {
+        1.0
+    } else {
+        pow2_scale14(max_abs)
+    };
     let mut time_weighted_mean = 0.0;
     let mut gaps: Vec<i64> = Vec::with_capacity(points.len() - 1);
     for w in points.windows(2) {
         let gap = w[1].unix - w[0].unix;
         gaps.push(gap);
-        time_weighted_mean += w[0].value * (gap as f64 / span);
+        time_weighted_mean += (w[0].value / scale) * (gap as f64 / span);
     }
-    let time_weighted_mean = finite_some(time_weighted_mean)?;
+    let time_weighted_mean = finite_some(time_weighted_mean * scale)?;
     let mut sorted_gaps = gaps.clone();
     sorted_gaps.sort_unstable();
     let mid = sorted_gaps.len() / 2;
