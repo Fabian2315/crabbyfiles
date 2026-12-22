@@ -1,5 +1,5 @@
-//! Full Properties dialog: General / Permissions / Hashes / Details
-//! tabs for the current selection (Alt+Enter or context menu).
+//! Full Properties dialog: General / Permissions / Hashes / Details /
+//! Metadata tabs for the current selection (Alt+Enter or context menu).
 //!
 //! - General: icon, editable name (rename on Apply), type, location,
 //!   size / size-on-disk (folder totals computed on a background
@@ -36,6 +36,13 @@
 //!   buttons, and a verify field that checks a pasted digest.
 //! - Details: embedded metadata from the core preview parsers
 //!   (EXIF/ID3/FLAC/PDF), MIME guess, and library tags/rating/label.
+//! - Metadata: editable embedded tags (ID3v2/FLAC/PNG/JPEG via the
+//!   core properties model), batch edits with counted failures,
+//!   preserve-modified toggle, confirmation-gated personal-info
+//!   strip, and copy-properties-as-text. Only fields the user
+//!   actually edited become tag edits, so a blank field in a
+//!   multi-selection never mass-removes a tag by accident; an
+//!   edited-to-empty field removes that tag.
 //!
 //! Pending edits (name, mode, attributes) apply together via the
 //! Apply button or Enter; Esc discards them. Std-only throughout.
@@ -46,12 +53,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-pub(crate) const PROP_TABS: [&str; 4] = [
+pub(crate) const PROP_TABS: [&str; 5] = [
     "prop.tab_general",
     "prop.tab_permissions",
     "prop.tab_hashes",
     "prop.tab_details",
+    "prop.tab_metadata",
 ];
+
+/// Embedded-tag fields in Metadata-tab order.
+pub(crate) const PROP_TAG_FIELDS: [crabby_core::TagField; 8] = [
+    crabby_core::TagField::Title,
+    crabby_core::TagField::Artist,
+    crabby_core::TagField::Album,
+    crabby_core::TagField::Year,
+    crabby_core::TagField::Track,
+    crabby_core::TagField::Genre,
+    crabby_core::TagField::Composer,
+    crabby_core::TagField::Comment,
+];
+
+pub(crate) fn prop_tag_label(field: crabby_core::TagField) -> String {
+    i18n::t(match field {
+        crabby_core::TagField::Title => "prop.tag_title",
+        crabby_core::TagField::Artist => "prop.tag_artist",
+        crabby_core::TagField::Album => "prop.tag_album",
+        crabby_core::TagField::Year => "prop.tag_year",
+        crabby_core::TagField::Track => "prop.tag_track",
+        crabby_core::TagField::Genre => "prop.tag_genre",
+        crabby_core::TagField::Composer => "prop.tag_composer",
+        crabby_core::TagField::Comment => "prop.tag_comment",
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Streaming MD5 (RFC 1321). Core's SMB module has a one-shot MD5; the
@@ -429,6 +462,18 @@ pub(crate) struct PropertiesDlg {
     pub details: Vec<(String, String)>,
     pub details_scroll: f32,
     pub status: String,
+    // Metadata tab (embedded tags).
+    pub tag_fields: Vec<TextField>,
+    /// Values loaded at open (single item; empty for multi).
+    pub tag_orig: Vec<String>,
+    /// Per-field "user edited this" flags: only edited fields
+    /// become tag edits on Apply.
+    pub tag_edited: Vec<bool>,
+    pub tag_focus: usize,
+    /// Embedded format label, or empty when unsupported/multi.
+    pub tag_format: String,
+    pub tag_preserve_modified: bool,
+    pub tag_strip_confirm: bool,
 }
 
 impl PropertiesDlg {
@@ -636,8 +681,35 @@ impl PropertiesDlg {
         let row = (row + dy).clamp(0, 6);
         self.acl_special_focus = (col * 7 + row) as usize;
     }
+    pub fn tag_dirty(&self) -> bool {
+        self.tag_edited.iter().any(|e| *e)
+    }
+    /// Tag edits the user actually made: edited non-empty sets,
+    /// edited empty removes. Untouched fields never appear.
+    pub fn pending_tag_edits(&self) -> Vec<crabby_core::TagEdit> {
+        let mut edits = Vec::new();
+        for (i, field) in PROP_TAG_FIELDS.iter().enumerate() {
+            if self.tag_edited.get(i).copied().unwrap_or(false) {
+                let value = self
+                    .tag_fields
+                    .get(i)
+                    .map(|f| f.text().trim().to_string())
+                    .unwrap_or_default();
+                if value.is_empty() {
+                    edits.push(crabby_core::TagEdit::remove(*field));
+                } else {
+                    edits.push(crabby_core::TagEdit::set(*field, value));
+                }
+            }
+        }
+        edits
+    }
     pub fn dirty(&self) -> bool {
-        self.name_dirty() || self.mode_dirty() || self.attrs_dirty() || self.acl_dirty()
+        self.name_dirty()
+            || self.mode_dirty()
+            || self.attrs_dirty()
+            || self.acl_dirty()
+            || self.tag_dirty()
     }
     /// Hidden state as currently edited (dotfile name on Unix,
     /// FILE_ATTRIBUTE_HIDDEN on Windows).
@@ -1046,6 +1118,32 @@ impl App {
             None
         };
 
+        // Embedded tags for the Metadata tab: single item loads
+        // its values; a multi-selection starts blank with nothing
+        // marked edited, so untouched fields cannot mass-remove.
+        let (tag_format, tag_orig) = if single && !is_dir {
+            match crabby_core::read_tags(&path) {
+                Ok(tags) => (
+                    tags.format.label().to_string(),
+                    PROP_TAG_FIELDS
+                        .iter()
+                        .map(|f| tags.get(*f).unwrap_or_default().to_string())
+                        .collect::<Vec<_>>(),
+                ),
+                Err(_) => (String::new(), vec![String::new(); 8]),
+            }
+        } else {
+            (String::new(), vec![String::new(); 8])
+        };
+        let mut tag_fields: Vec<TextField> = PROP_TAG_FIELDS
+            .iter()
+            .enumerate()
+            .map(|(i, f)| TextField::new(ui::WidgetId(70 + i as u32), &prop_tag_label(*f)))
+            .collect();
+        for (field, value) in tag_fields.iter_mut().zip(tag_orig.iter()) {
+            field.set_text(value.clone());
+        }
+
         let modified = if single {
             meta.as_ref().and_then(|m| time_unix(m.modified()))
         } else {
@@ -1059,7 +1157,7 @@ impl App {
         self.properties = Some(PropertiesDlg {
             paths,
             path: path.clone(),
-            tab: tab.min(3),
+            tab: tab.min(4),
             name_field,
             orig_name,
             is_dir,
@@ -1133,6 +1231,13 @@ impl App {
             details: details_meta.map(|m| m.fields).unwrap_or_default(),
             details_scroll: 0.0,
             status: String::new(),
+            tag_fields,
+            tag_orig,
+            tag_edited: vec![false; 8],
+            tag_focus: 0,
+            tag_format,
+            tag_preserve_modified: false,
+            tag_strip_confirm: false,
         });
         self.focus = Focus::None;
     }
@@ -1245,7 +1350,7 @@ impl App {
                 Ok(new_path) => {
                     self.library.rename_path(&old, &new_path);
                     self.save_library();
-                    self.undo_stack.push(ops::UndoAction::Rename {
+                    self.push_undo(ops::UndoAction::Rename {
                         from: old,
                         to: new_path.clone(),
                     });
@@ -1413,8 +1518,66 @@ impl App {
                 }
             }
         }
+        // Embedded tag edits (Metadata tab): only fields the user
+        // edited; batch failures counted, never hidden.
+        {
+            let Some(dlg) = &mut self.properties else {
+                return;
+            };
+            if dlg.tag_dirty() {
+                let edits = dlg.pending_tag_edits();
+                let options = crabby_core::TagEditOptions {
+                    preserve_modified: dlg.tag_preserve_modified,
+                };
+                let paths = dlg.paths.clone();
+                let report = crabby_core::batch_edit_tags(&paths, &edits, options);
+                if report.failed() == 0 {
+                    notes.push(i18n::tf(
+                        "prop.meta_saved",
+                        &[("count", &i18n::fmt_int(report.succeeded() as i64))],
+                    ));
+                } else {
+                    let first_error = report
+                        .failures
+                        .first()
+                        .map(|(_, e)| e.clone())
+                        .unwrap_or_default();
+                    notes.push(i18n::tf(
+                        "prop.meta_partial",
+                        &[
+                            ("done", &i18n::fmt_int(report.succeeded() as i64)),
+                            ("failed", &i18n::fmt_int(report.failed() as i64)),
+                            ("error", &first_error),
+                        ],
+                    ));
+                }
+                if report.succeeded() > 0 {
+                    // Refresh loaded values so the tab shows what
+                    // is on disk now and dirty clears honestly.
+                    if dlg.single() {
+                        if let Ok(tags) = crabby_core::read_tags(&dlg.path) {
+                            dlg.tag_format = tags.format.label().to_string();
+                            for (i, f) in PROP_TAG_FIELDS.iter().enumerate() {
+                                let value = tags.get(*f).unwrap_or_default().to_string();
+                                if let Some(tf) = dlg.tag_fields.get_mut(i) {
+                                    tf.set_text(value.clone());
+                                }
+                                if let Some(orig) = dlg.tag_orig.get_mut(i) {
+                                    *orig = value;
+                                }
+                            }
+                        }
+                    } else {
+                        for tf in dlg.tag_fields.iter_mut() {
+                            tf.set_text("");
+                        }
+                    }
+                    dlg.tag_edited = vec![false; 8];
+                }
+            }
+        }
         if let Some(action) = chmod_undo {
-            self.undo_stack.push(action);
+            self.push_undo(action);
         }
         if let Some(dlg) = &mut self.properties {
             dlg.status = if notes.is_empty() {
@@ -1422,6 +1585,118 @@ impl App {
             } else {
                 notes.join(" \u{00b7} ")
             };
+        }
+        self.reload();
+    }
+
+    /// Copy-properties-as-text (Metadata tab + a11y action).
+    pub(crate) fn copy_properties_text(&mut self, window: &mut dyn Window) {
+        let Some(dlg) = &self.properties else { return };
+        let text = if dlg.single() {
+            match crabby_core::properties_for(&dlg.path) {
+                Ok(props) => crabby_core::format_properties_text(&props),
+                Err(error) => {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.status = error.to_string();
+                    }
+                    return;
+                }
+            }
+        } else {
+            let sel = crabby_core::selection_properties(&dlg.paths);
+            crabby_core::format_selection_text(&sel)
+        };
+        window.set_clipboard_text(text);
+        if let Some(dlg) = &mut self.properties {
+            dlg.status = i18n::t("prop.meta_copied");
+        }
+    }
+
+    /// Remove-personal-info: first press arms with an explicit
+    /// count, second press strips every selected file and
+    /// reports exactly what was removed per file aggregate.
+    pub(crate) fn strip_properties_metadata(&mut self) {
+        let Some(dlg) = &mut self.properties else {
+            return;
+        };
+        if !dlg.tag_strip_confirm {
+            dlg.tag_strip_confirm = true;
+            dlg.status = i18n::tf(
+                "prop.meta_strip_confirm",
+                &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
+            );
+            return;
+        }
+        dlg.tag_strip_confirm = false;
+        let paths = dlg.paths.clone();
+        let options = crabby_core::TagEditOptions {
+            preserve_modified: dlg.tag_preserve_modified,
+        };
+        let mut removed: Vec<String> = Vec::new();
+        let mut failures = 0usize;
+        let mut first_error = String::new();
+        for path in &paths {
+            match crabby_core::strip_metadata(
+                path,
+                crabby_core::StripOptions {
+                    exif: true,
+                    comments: true,
+                    all_tags: true,
+                },
+                options,
+            ) {
+                Ok(report) => {
+                    for item in report.removed {
+                        if !removed.contains(&item) {
+                            removed.push(item);
+                        }
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    if first_error.is_empty() {
+                        first_error = error.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(dlg) = &mut self.properties {
+            dlg.status = if failures > 0 && removed.is_empty() {
+                first_error
+            } else if failures > 0 {
+                format!(
+                    "{} ({failures} failed: {first_error})",
+                    i18n::tf("prop.meta_stripped", &[("removed", &removed.join(", "))],)
+                )
+            } else if removed.is_empty() {
+                i18n::tf("prop.meta_stripped", &[("removed", "—")])
+            } else {
+                i18n::tf("prop.meta_stripped", &[("removed", &removed.join(", "))])
+            };
+            // Tags are gone (or partly): reload single values.
+            if dlg.single() {
+                match crabby_core::read_tags(&dlg.path) {
+                    Ok(tags) => {
+                        dlg.tag_format = tags.format.label().to_string();
+                        for (i, f) in PROP_TAG_FIELDS.iter().enumerate() {
+                            let value = tags.get(*f).unwrap_or_default().to_string();
+                            if let Some(tf) = dlg.tag_fields.get_mut(i) {
+                                tf.set_text(value.clone());
+                            }
+                            if let Some(orig) = dlg.tag_orig.get_mut(i) {
+                                *orig = value;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for tf in dlg.tag_fields.iter_mut() {
+                            tf.set_text("");
+                        }
+                        dlg.tag_orig = vec![String::new(); 8];
+                    }
+                }
+                dlg.tag_edited = vec![false; 8];
+            }
         }
         self.reload();
     }
@@ -1533,13 +1808,13 @@ fn acl_inherits_label(flags: u8) -> String {
 // Layout (shared by drawing and hit-testing)
 // ---------------------------------------------------------------------------
 
-fn prop_rect(w: f32, h: f32) -> Rect {
+pub(crate) fn prop_rect(w: f32, h: f32) -> Rect {
     let bw = 660.0f32.min(w - 32.0).max(320.0);
     let bh = 584.0f32.min(h - 32.0).max(360.0);
     Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(12.0), bw, bh)
 }
-fn prop_tab_rect(r: Rect, i: usize) -> Rect {
-    let tw = (r.width() - 48.0 - 24.0) / 4.0;
+pub(crate) fn prop_tab_rect(r: Rect, i: usize) -> Rect {
+    let tw = (r.width() - 48.0 - 32.0) / 5.0;
     Rect::new(
         r.left() + 24.0 + i as f32 * (tw + 8.0),
         r.top() + 92.0,
@@ -1553,10 +1828,10 @@ fn prop_name_rect(r: Rect) -> Rect {
 fn prop_content_top(r: Rect) -> f32 {
     r.top() + 144.0
 }
-fn prop_close_rect(r: Rect) -> Rect {
+pub(crate) fn prop_close_rect(r: Rect) -> Rect {
     Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0)
 }
-fn prop_apply_rect(r: Rect) -> Rect {
+pub(crate) fn prop_apply_rect(r: Rect) -> Rect {
     Rect::new(r.right() - 24.0 - 228.0, r.bottom() - 60.0, 110.0, 36.0)
 }
 /// Y of the Attributes checkboxes on the General tab (depends on
@@ -1711,6 +1986,30 @@ fn prop_copy_rect(r: Rect, which: usize) -> Rect {
         80.0,
         36.0,
     )
+}
+/// Metadata tab: 8 tag fields in two columns of four.
+pub(crate) fn prop_tag_rect(r: Rect, i: usize) -> Rect {
+    let (col, row) = (i / 4, i % 4);
+    let col_w = (r.width() - 48.0 - 16.0) / 2.0;
+    Rect::new(
+        r.left() + 24.0 + col as f32 * (col_w + 16.0) + 92.0,
+        prop_content_top(r) + 64.0 + row as f32 * 48.0,
+        col_w - 92.0,
+        36.0,
+    )
+}
+pub(crate) fn prop_tag_label_x(r: Rect, i: usize) -> f32 {
+    let col_w = (r.width() - 48.0 - 16.0) / 2.0;
+    r.left() + 24.0 + (i / 4) as f32 * (col_w + 16.0)
+}
+pub(crate) fn prop_meta_preserve_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 24.0, prop_content_top(r) + 264.0, 240.0, 28.0)
+}
+pub(crate) fn prop_meta_copy_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 24.0, prop_content_top(r) + 304.0, 190.0, 36.0)
+}
+pub(crate) fn prop_meta_strip_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 226.0, prop_content_top(r) + 304.0, 220.0, 36.0)
 }
 fn prop_verify_rect(r: Rect) -> Rect {
     Rect::new(
@@ -2028,7 +2327,8 @@ impl App {
             0 => self.draw_prop_general(p, text, r, dlg),
             1 => self.draw_prop_permissions(p, text, r, dlg),
             2 => self.draw_prop_hashes(p, text, r, dlg),
-            _ => self.draw_prop_details(p, text, r, dlg),
+            3 => self.draw_prop_details(p, text, r, dlg),
+            _ => self.draw_prop_metadata(p, text, r, dlg),
         }
 
         // Footer
@@ -3035,6 +3335,107 @@ impl App {
         }
     }
 
+    fn draw_prop_metadata(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+    ) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        let intro = if !dlg.single() {
+            i18n::tf(
+                "prop.meta_multi",
+                &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
+            )
+        } else if dlg.tag_format.is_empty() {
+            i18n::t("prop.meta_unsupported")
+        } else {
+            i18n::tf("prop.meta_format", &[("format", &dlg.tag_format)])
+        };
+        // Two intro lines max, fitted.
+        let mut lines = Vec::new();
+        let mut rest = intro.as_str();
+        while !rest.is_empty() && lines.len() < 2 {
+            let fitted = text.fit(rest, 12.5, r.width() - 48.0);
+            if fitted == rest {
+                lines.push(fitted);
+                break;
+            }
+            let cut = rest
+                .char_indices()
+                .take(fitted.chars().count())
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(rest.len());
+            let (head, tail) = rest.split_at(cut.min(rest.len()));
+            let head = head.trim_end().to_string();
+            if head.is_empty() {
+                lines.push(fitted);
+                break;
+            }
+            lines.push(head);
+            rest = tail.trim_start();
+        }
+        for (i, line) in lines.iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                r.left() + 24.0,
+                top + 20.0 + i as f32 * 18.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        for (i, field) in PROP_TAG_FIELDS.iter().enumerate() {
+            let rect = prop_tag_rect(r, i);
+            text.draw(
+                p,
+                &text.fit(&prop_tag_label(*field), 12.5, 86.0),
+                prop_tag_label_x(r, i),
+                rect.center().y + 5.0,
+                12.5,
+                t.text_muted,
+            );
+            if let Some(tf) = dlg.tag_fields.get(i) {
+                self.draw_field(p, text, rect, tf, dlg.tag_focus == i);
+            }
+        }
+        self.prop_checkbox(
+            p,
+            text,
+            prop_meta_preserve_rect(r),
+            &i18n::t("prop.meta_preserve"),
+            dlg.tag_preserve_modified,
+            true,
+        );
+        self.prop_button(
+            p,
+            text,
+            prop_meta_copy_rect(r),
+            &i18n::t("prop.meta_copy"),
+            false,
+            true,
+        );
+        self.prop_button(
+            p,
+            text,
+            prop_meta_strip_rect(r),
+            &i18n::t("prop.meta_strip"),
+            dlg.tag_strip_confirm,
+            true,
+        );
+        text.draw(
+            p,
+            &text.fit(&i18n::t("prop.meta_hint"), 11.5, r.width() - 48.0),
+            r.left() + 24.0,
+            top + 362.0,
+            11.5,
+            t.text_muted,
+        );
+    }
+
     fn draw_prop_details(
         &self,
         p: &mut Painter,
@@ -3132,7 +3533,7 @@ impl App {
             self.close_properties();
             return true;
         }
-        for i in 0..4 {
+        for i in 0..5 {
             if prop_tab_rect(r, i).contains(pt) {
                 if let Some(dlg) = &mut self.properties {
                     dlg.tab = i;
@@ -3295,6 +3696,34 @@ impl App {
                     dlg.status = i18n::t("prop.md5_copied");
                 }
             }
+            4 => {
+                // Copy/strip need &mut self / window: drop borrow.
+                let action = if prop_meta_copy_rect(r).contains(pt) {
+                    Some("copy")
+                } else if prop_meta_strip_rect(r).contains(pt) {
+                    Some("strip")
+                } else {
+                    None
+                };
+                if let Some(action) = action {
+                    let _ = dlg;
+                    if action == "copy" {
+                        self.copy_properties_text(window);
+                    } else {
+                        self.strip_properties_metadata();
+                    }
+                    return true;
+                }
+                if prop_meta_preserve_rect(r).contains(pt) {
+                    dlg.tag_preserve_modified = !dlg.tag_preserve_modified;
+                    dlg.tag_strip_confirm = false;
+                }
+                for i in 0..8 {
+                    if prop_tag_rect(r, i).contains(pt) {
+                        dlg.tag_focus = i;
+                    }
+                }
+            }
             _ => {}
         }
         true
@@ -3357,14 +3786,14 @@ impl App {
                     self.close_properties();
                 }
             }
-            Key::Char(c) if mods.primary() && ('1'..='4').contains(&c) => {
+            Key::Char(c) if mods.primary() && ('1'..='5').contains(&c) => {
                 if let Some(dlg) = &mut self.properties {
                     dlg.tab = (c as u8 - b'1') as usize;
                 }
             }
             Key::Tab if mods.primary() => {
                 if let Some(dlg) = &mut self.properties {
-                    dlg.tab = (dlg.tab + if mods.shift { 3 } else { 1 }) % 4;
+                    dlg.tab = (dlg.tab + if mods.shift { 4 } else { 1 }) % 5;
                 }
             }
             Key::F(5) => {
@@ -3414,6 +3843,30 @@ impl App {
                             Key::Up => dlg.details_scroll = (dlg.details_scroll - 30.0).max(0.0),
                             _ => {}
                         },
+                        4 => match key {
+                            Key::Tab => {
+                                dlg.tag_focus = if mods.shift {
+                                    (dlg.tag_focus + 7) % 8
+                                } else {
+                                    (dlg.tag_focus + 1) % 8
+                                };
+                            }
+                            Key::Down => dlg.tag_focus = (dlg.tag_focus + 1) % 8,
+                            Key::Up => dlg.tag_focus = (dlg.tag_focus + 7) % 8,
+                            _ => {
+                                let focus = dlg.tag_focus.min(7);
+                                if let Some(field) = dlg.tag_fields.get_mut(focus) {
+                                    let before = field.text().to_string();
+                                    Self::edit_field_key(field, key, mods);
+                                    if field.text() != before {
+                                        if let Some(edited) = dlg.tag_edited.get_mut(focus) {
+                                            *edited = true;
+                                        }
+                                        dlg.tag_strip_confirm = false;
+                                    }
+                                }
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -3436,6 +3889,16 @@ impl App {
                 dlg.apply_mode_field_text();
             }
             2 => dlg.verify_field.insert(s),
+            4 => {
+                let focus = dlg.tag_focus.min(7);
+                if let Some(field) = dlg.tag_fields.get_mut(focus) {
+                    field.insert(s);
+                }
+                if let Some(edited) = dlg.tag_edited.get_mut(focus) {
+                    *edited = true;
+                }
+                dlg.tag_strip_confirm = false;
+            }
             _ => {}
         }
         true
@@ -3560,6 +4023,15 @@ mod tests {
             details: Vec::new(),
             details_scroll: 0.0,
             status: String::new(),
+            tag_fields: (0..8)
+                .map(|i| TextField::new(ui::WidgetId(70 + i as u32), ""))
+                .collect(),
+            tag_orig: vec![String::new(); 8],
+            tag_edited: vec![false; 8],
+            tag_focus: 0,
+            tag_format: String::new(),
+            tag_preserve_modified: false,
+            tag_strip_confirm: false,
         }
     }
 
@@ -4009,6 +4481,78 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         assert!(hash_file(&dir.join("a.txt"), &cancel, &tx).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_tab_only_edited_fields_apply() {
+        // Untouched blank fields never become removals (the
+        // multi-selection mass-remove trap); edited-empty does.
+        let mut dlg = dlg_with_mode(None);
+        dlg.tab = 4;
+        assert!(!dlg.tag_dirty());
+        assert!(dlg.pending_tag_edits().is_empty());
+        dlg.tag_fields[0].set_text("Harbour");
+        dlg.tag_edited[0] = true;
+        dlg.tag_fields[7].set_text("");
+        dlg.tag_edited[7] = true;
+        let edits = dlg.pending_tag_edits();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].value.as_deref(), Some("Harbour"));
+        assert_eq!(edits[1].value, None);
+        assert!(dlg.dirty());
+    }
+
+    #[test]
+    fn metadata_png_edit_and_strip_round_trip() {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_data = kind.to_vec();
+            crc_data.extend_from_slice(data);
+            out.extend_from_slice(&crabby_core::crc32(&crc_data).to_be_bytes());
+            out
+        }
+        let dir = std::env::temp_dir().join(format!("crabby-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+        png.extend(chunk(b"tEXt", b"Title\0Old"));
+        png.extend(chunk(b"IEND", &[]));
+        let photo = dir.join("a.png");
+        std::fs::write(&photo, &png).unwrap();
+        let mut app = App::new();
+        app.open_properties(vec![photo.clone()], 4);
+        {
+            let dlg = app.properties.as_ref().unwrap();
+            assert_eq!(dlg.tab, 4);
+            assert_eq!(dlg.tag_fields[0].text(), "Old");
+            assert!(!dlg.tag_format.is_empty());
+        }
+        app.properties_text("New title");
+        // properties_text edits focused field 0 by appending;
+        // set exact value for the assertion below.
+        if let Some(dlg) = &mut app.properties {
+            dlg.tag_fields[0].set_text("New title");
+            dlg.tag_edited[0] = true;
+        }
+        app.apply_properties();
+        let tags = crabby_core::read_tags(&photo).unwrap();
+        assert_eq!(tags.get(crabby_core::TagField::Title), Some("New title"));
+        assert!(!app.properties.as_ref().unwrap().tag_dirty());
+        // Strip needs the confirming second press.
+        app.strip_properties_metadata();
+        assert!(crabby_core::read_tags(&photo)
+            .unwrap()
+            .get(crabby_core::TagField::Title)
+            .is_some());
+        app.strip_properties_metadata();
+        assert!(crabby_core::read_tags(&photo)
+            .map(|t| t.get(crabby_core::TagField::Title).is_none())
+            .unwrap_or(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

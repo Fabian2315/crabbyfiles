@@ -115,7 +115,7 @@ impl CastHeader {
 
 fn sanitize_header(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_HEADER_CHARS)
         .collect()
 }
@@ -442,24 +442,143 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
     })
 }
 
+/// Split a flat JSON object line into (key, raw-value)
+/// pairs, honouring string escapes so a key spelled inside
+/// a string *value* is never mistaken for a real field
+/// (proof round 6: substring search let a title spoof
+/// `version`/`width`). Nested objects/arrays are returned
+/// as raw slices for the caller to ignore.
+fn header_fields(line: &str) -> Option<Vec<(String, String)>> {
+    let bytes = line.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut i = 1usize;
+    let skip_ws = |mut i: usize| {
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    if bytes.get(i) == Some(&b'}') {
+        return Some(fields);
+    }
+    loop {
+        i = skip_ws(i);
+        let (key, used) = parse_json_string(&line[i..])?;
+        i += used;
+        i = skip_ws(i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        // Raw value: string, or a balanced {...}/[...] run,
+        // or a bare literal up to ',' / '}'.
+        let start = i;
+        match bytes.get(i) {
+            Some(b'"') => {
+                let (_, used) = parse_json_string(&line[i..])?;
+                i += used;
+            }
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.checked_sub(1)?;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            Some(_) => {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}') {
+                    i += 1;
+                }
+            }
+            None => return None,
+        }
+        fields.push((key, line[start..i].trim().to_string()));
+        i = skip_ws(i);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => {
+                if skip_ws(i + 1) == bytes.len() {
+                    return Some(fields);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn parse_header(line: &str) -> Result<CastHeader, String> {
     let line = line.trim();
-    if !line.starts_with('{') || !line.ends_with('}') {
-        return Err("header is not a JSON object".into());
-    }
-    let version = json_number(line, "version").ok_or("header missing version")?;
+    let fields = header_fields(line).ok_or("header is not a JSON object")?;
+    // Last duplicate key wins, as in JSON parsers generally;
+    // a spoofed first copy cannot shadow the real field.
+    let get = |key: &str| {
+        fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let number = |key: &str| -> Option<f64> {
+        let raw = get(key)?;
+        // Bare JSON number only: a quoted "2" is not a version.
+        if raw.starts_with('"') {
+            return None;
+        }
+        raw.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+    let version = number("version").ok_or("header missing version")?;
     if version != 2.0 {
         return Err(format!("unsupported asciicast version {version}"));
     }
-    let width = json_number(line, "width").ok_or("header missing width")?;
-    let height = json_number(line, "height").ok_or("header missing height")?;
-    if !(1.0..=1000.0).contains(&width) || !(1.0..=1000.0).contains(&height) {
+    let width = number("width").ok_or("header missing width")?;
+    let height = number("height").ok_or("header missing height")?;
+    if width.fract() != 0.0
+        || height.fract() != 0.0
+        || !(1.0..=1000.0).contains(&width)
+        || !(1.0..=1000.0).contains(&height)
+    {
         return Err("header geometry out of range".into());
     }
     let mut header = CastHeader::new(width as u32, height as u32);
-    header.timestamp = json_number(line, "timestamp").map(|t| t as i64);
-    header.title = json_string(line, "title").unwrap_or_default();
-    header.command = json_string(line, "command").unwrap_or_default();
+    header.timestamp = number("timestamp").map(|t| t as i64);
+    header.title = get("title")
+        .and_then(|raw| parse_json_string(raw).map(|(s, _)| s))
+        .unwrap_or_default();
+    header.command = get("command")
+        .and_then(|raw| parse_json_string(raw).map(|(s, _)| s))
+        .unwrap_or_default();
     header.title = sanitize_header(&header.title);
     header.command = sanitize_header(&header.command);
     // Env is intentionally not imported: replay does not need
@@ -467,26 +586,6 @@ fn parse_header(line: &str) -> Result<CastHeader, String> {
     // UI invites leaking whatever the file contains.
     header.env.clear();
     Ok(header)
-}
-
-/// Find `"key": <number>` in a flat-ish JSON object line.
-fn json_number(line: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{key}\"");
-    let at = line.find(&needle)? + needle.len();
-    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    let value: f64 = rest[..end].parse().ok()?;
-    value.is_finite().then_some(value)
-}
-
-fn json_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let at = line.find(&needle)? + needle.len();
-    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
-    let (value, _) = parse_json_string(rest)?;
-    Some(value)
 }
 
 /// Parse a JSON string at the start of `input`; returns the

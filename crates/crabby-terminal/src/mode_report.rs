@@ -351,16 +351,16 @@ impl ModeState {
     /// restore. Unknown/permanent modes save nothing (there
     /// is nothing a restore could change).
     pub fn save(&mut self, ids: &[ModeId]) -> usize {
-        let mut saved = 0;
+        let mut seen = std::collections::BTreeSet::new();
         for &id in ids.iter().take(MAX_MODES_PER_SEQUENCE) {
             if let Some(info) = mode_info(id) {
                 if info.permanence == Mutable {
                     self.saved.insert(id, self.is_set(id));
-                    saved += 1;
+                    seen.insert(id);
                 }
             }
         }
-        saved
+        seen.len()
     }
 
     /// `CSI ? Pm r`: restore saved values. A mode never
@@ -524,8 +524,18 @@ pub fn parse_change(input: &[u8]) -> Option<ModeChange> {
 /// modes so callers can count uniformly).
 pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOutcome> {
     match change {
-        ModeChange::Set(ids) => ids.iter().map(|&id| state.set(id, true)).collect(),
-        ModeChange::Reset(ids) => ids.iter().map(|&id| state.set(id, false)).collect(),
+        // Same per-sequence cap as save/restore/replies: a
+        // forged ModeChange must not mint unbounded outcomes.
+        ModeChange::Set(ids) => ids
+            .iter()
+            .take(MAX_MODES_PER_SEQUENCE)
+            .map(|&id| state.set(id, true))
+            .collect(),
+        ModeChange::Reset(ids) => ids
+            .iter()
+            .take(MAX_MODES_PER_SEQUENCE)
+            .map(|&id| state.set(id, false))
+            .collect(),
         ModeChange::Save(ids) => {
             state.save(ids);
             ids.iter().map(|&id| outcome_for(state, id)).collect()

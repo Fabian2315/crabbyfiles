@@ -26,7 +26,7 @@ default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
 targets = ["windows", "linux", "macos"]
-status = "not-yet-standalone-released"
+status = "released-prerelease-unsigned"
 
 [listing]
 short_description = "A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, reader fallback built in."

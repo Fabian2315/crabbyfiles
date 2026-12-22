@@ -95,7 +95,16 @@ impl AgentApi {
     /// calculator state; the attempt is audited either way.
     pub fn evaluate(&mut self, expr: &str, mode: AngleMode, now: i64) -> Result<f64, String> {
         if !self.permissions.can_read {
-            self.log(now, "evaluate", expr.into(), false, "no state changed");
+            // Record length only: copying unbounded caller
+            // text into the audit detail allocates it whole
+            // before the log sanitizer truncates.
+            self.log(
+                now,
+                "evaluate",
+                format!("denied: expression of {} bytes", expr.len()),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the calculator".into());
         }
         // Bound agent input before the recursive-descent engine:
@@ -147,7 +156,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<f64, String> {
         if !self.permissions.can_read {
-            self.log(now, "convert", category.into(), false, "no state changed");
+            self.log(
+                now,
+                "convert",
+                format!("denied: category of {} bytes", category.len()),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the calculator".into());
         }
         if [category, from, to]
@@ -280,7 +295,47 @@ impl AgentApi {
             return Err("dataset too long".into());
         }
         let result = parse_dataset(dataset).and_then(|values| {
-            summarize(&values).ok_or_else(|| "dataset not summarisable".to_string())
+            let summary =
+                summarize(&values).ok_or_else(|| "dataset not summarisable".to_string())?;
+            // The library summary documents sum/range/iqr and
+            // the variances as honestly infinite when the true
+            // value leaves f64 range, but the facade invariant
+            // is that a successful verb never hands back a
+            // non-finite number: refuse the whole summary
+            // rather than report e.g. sum = inf for
+            // [1e308, 1e308] whose mean is finite.
+            let fields: [(&str, Option<f64>); 14] = [
+                ("sum", Some(summary.sum)),
+                ("mean", Some(summary.mean)),
+                ("median", Some(summary.median)),
+                ("min", Some(summary.min)),
+                ("max", Some(summary.max)),
+                ("range", Some(summary.range)),
+                ("variance_population", Some(summary.variance_population)),
+                ("variance_sample", summary.variance_sample),
+                ("stdev_population", Some(summary.stdev_population)),
+                ("stdev_sample", summary.stdev_sample),
+                ("q1", Some(summary.q1)),
+                ("q3", Some(summary.q3)),
+                ("iqr", Some(summary.iqr)),
+                (
+                    "modes",
+                    summary.modes.iter().copied().find(|m| !m.is_finite()),
+                ),
+            ];
+            let overflowed: Vec<&str> = fields
+                .iter()
+                .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()))
+                .map(|(name, _)| *name)
+                .collect();
+            if overflowed.is_empty() {
+                Ok(summary)
+            } else {
+                Err(format!(
+                    "summary statistics overflow the finite range: {} not finite for this dataset",
+                    overflowed.join(", ")
+                ))
+            }
         });
         self.log(
             now,
@@ -359,6 +414,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<(i64, i64, Option<(i64, i64, i64)>), String> {
         self.read_gate("date_diff", now)?;
+        // Date fields are pub, so a struct literal can carry
+        // month 13 / day 40; re-validate instead of
+        // fabricating a day count for a non-date.
+        let valid = |d: Date| Date::new(d.year, d.month, d.day) == Some(d);
+        if !valid(from) || !valid(to) {
+            self.log(
+                now,
+                "date_diff",
+                "refused: invalid calendar date".into(),
+                false,
+                "no state changed",
+            );
+            return Err("date_diff needs valid calendar dates".into());
+        }
         let out = (
             from.days_until(to),
             business_days_between(from, to),
@@ -401,6 +470,20 @@ impl AgentApi {
                 return Err("word size must be 8, 16, 32 or 64".into());
             }
         };
+        // Bound the op before copying/echoing it: real op
+        // names are at most 5 bytes, so a hostile megabyte
+        // "op" is refused without allocating its uppercase
+        // copy or flooding the error/audit with it.
+        if op.len() > 16 {
+            self.log(
+                now,
+                "programmer",
+                "refused: op name too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown programmer op".into());
+        }
         let bit_op = match op.to_ascii_uppercase().as_str() {
             "AND" => BitOp::And,
             "OR" => BitOp::Or,
@@ -966,7 +1049,8 @@ impl AgentApi {
             if iso_date.len() > 64 || holidays.len() > 64 * 1024 {
                 return Err("input too long".to_string());
             }
-            if days.abs() > 3_650_000 {
+            // unsigned_abs: i64::MIN.abs() panics/wraps.
+            if days.unsigned_abs() > 3_650_000 {
                 return Err("day offset out of range".to_string());
             }
             let date = crate::applied::parse_iso_date(iso_date)
@@ -1028,7 +1112,12 @@ impl AgentApi {
         self.log(
             now,
             "modular",
-            format!("{kind} mod {modulus}"),
+            // Never echo an unknown kind whole: it is
+            // unbounded caller text.
+            match kind {
+                "inverse" | "sqrt" | "order" => format!("{kind} mod {modulus}"),
+                _ => format!("unknown kind of {} bytes mod {modulus}", kind.len()),
+            },
             result.is_ok(),
             "no state changed",
         );
@@ -1047,6 +1136,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<Option<f64>, String> {
         self.read_gate("string_metric", now)?;
+        // The metric cap is 512 chars (at most 2048 bytes);
+        // refuse longer input here instead of letting the
+        // callee collect it whole, and report it as an error
+        // rather than Ok(None) "no value".
+        if a.len() > 4096 || b.len() > 4096 || kind.len() > 64 {
+            self.log(
+                now,
+                "string_metric",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("string_metric input too long".into());
+        }
         let result = match kind {
             "levenshtein" => Ok(crate::leap7::levenshtein(a, b).map(|v| v as f64)),
             "damerau" => Ok(crate::leap7::damerau_levenshtein(a, b).map(|v| v as f64)),
@@ -1126,7 +1229,10 @@ impl AgentApi {
         self.log(
             now,
             "option_price",
-            format!("{kind} option"),
+            match kind {
+                "call" | "put" => format!("{kind} option"),
+                _ => format!("unknown kind of {} bytes", kind.len()),
+            },
             result.is_ok(),
             "no state changed",
         );
@@ -1406,7 +1512,13 @@ impl AgentApi {
                 return Err("input too long".to_string());
             }
             let mut parsed = Vec::new();
-            let mut nodes = source.max(sink) + 1;
+            // Checked: a hostile usize::MAX node index must
+            // refuse, not overflow the node count (panic in
+            // debug, wrap to a tiny network in release).
+            let mut nodes = source
+                .max(sink)
+                .checked_add(1)
+                .ok_or_else(|| "node index out of range".to_string())?;
             for part in edges.split(';').filter(|p| !p.trim().is_empty()) {
                 let (ends, cap) = part
                     .split_once(':')
@@ -1423,7 +1535,11 @@ impl AgentApi {
                     .parse()
                     .map_err(|_| "bad node index".to_string())?;
                 let capacity: f64 = cap.trim().parse().map_err(|_| "bad capacity".to_string())?;
-                nodes = nodes.max(from + 1).max(to + 1);
+                let need = from
+                    .max(to)
+                    .checked_add(1)
+                    .ok_or_else(|| "node index out of range".to_string())?;
+                nodes = nodes.max(need);
                 parsed.push(crate::leap10::FlowEdge { from, to, capacity });
             }
             let flow = crate::leap10::max_flow(nodes, &parsed, source, sink)
@@ -3814,7 +3930,7 @@ impl AgentApi {
             ),
             ActionInfo::new(
                 "modular",
-                "Modular arithmetic helper (inverse/power/root)",
+                "Modular arithmetic helper (inverse/sqrt/order)",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {

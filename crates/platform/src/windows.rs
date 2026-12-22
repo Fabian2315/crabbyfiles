@@ -1651,6 +1651,22 @@ impl Window for WinWindow {
         };
         let (client_w, client_h) = {
             let state = self.state();
+            // Identical-frame skip: hover repaints often produce
+            // the exact frame already on screen. Comparing is a
+            // fast memcmp; the retained-frame copy plus a
+            // full-window SetDIBitsToDevice blit it replaces are
+            // not. WM_PAINT still repaints from the retained
+            // frame after exposure, and a size/client mismatch
+            // always presents.
+            if state.frame_width == width
+                && state.frame_height == height
+                && state.phys_width == width
+                && state.phys_height == height
+                && state.frame.len() == pixels
+                && state.frame[..] == framebuffer[..pixels]
+            {
+                return;
+            }
             // Retained frame stays complete for WM_PAINT repaints.
             state.frame.clear();
             state.frame.extend_from_slice(&framebuffer[..pixels]);
