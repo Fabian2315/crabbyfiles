@@ -2775,9 +2775,15 @@ pub fn life_expectancy_from_survival23(survival: &[f64], dt: f64) -> Option<f64>
     if survival.len() < 2 || survival.len() > MAX_ITEMS23 || !positive23(dt, 1.0e9) {
         return None;
     }
+    // A survivorship curve starts at l = 1 and cannot
+    // increase; impossible curves integrated to plausible
+    // life expectancies (proof 18).
+    if !fraction23(survival[0]) || (survival[0] - 1.0).abs() > 1e-9 {
+        return None;
+    }
     let mut area = 0.0_f64;
     for pair in survival.windows(2) {
-        if !fraction23(pair[0]) || !fraction23(pair[1]) {
+        if !fraction23(pair[0]) || !fraction23(pair[1]) || pair[1] > pair[0] {
             return None;
         }
         area += 0.5 * (pair[0] + pair[1]) * dt;

@@ -1315,7 +1315,13 @@ impl App {
                                 "cycles" => cy += delta,
                                 _ => {}
                             }
-                            self.focus.configure(f, sh, lo, cy.clamp(1, 12) as u32);
+                            self.focus.configure_at(
+                                self.time.now_ms(),
+                                f,
+                                sh,
+                                lo,
+                                cy.clamp(1, 12) as u32,
+                            );
                             self.persist();
                         }
                     }

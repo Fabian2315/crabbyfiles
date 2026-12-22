@@ -42,13 +42,7 @@ mod tests {
     #[test]
     fn proof18_try_new_refuses_duplicates_and_offset() {
         let perms = AgentPermissions::default();
-        assert!(AgentApi::try_new(
-            vec![daily(7, 7, 0), daily(7, 8, 0)],
-            vec![],
-            0,
-            perms
-        )
-        .is_err());
+        assert!(AgentApi::try_new(vec![daily(7, 7, 0), daily(7, 8, 0)], vec![], 0, perms).is_err());
         assert!(AgentApi::try_new(
             vec![daily(7, 7, 0)],
             vec![CountdownTimer::new(7, "T", 60_000)],
@@ -69,13 +63,9 @@ mod tests {
         assert!(AgentApi::try_new(vec![daily(0, 7, 0)], vec![], 0, perms).is_err());
         assert!(AgentApi::try_new(vec![daily(u64::MAX, 7, 0)], vec![], 0, perms).is_err());
         assert!(AgentApi::try_new(vec![daily(1, 25, 99)], vec![], 0, perms).is_err());
-        assert!(AgentApi::try_new(
-            vec![],
-            vec![CountdownTimer::new(1, "T", -5_000)],
-            0,
-            perms
-        )
-        .is_err());
+        assert!(
+            AgentApi::try_new(vec![], vec![CountdownTimer::new(1, "T", -5_000)], 0, perms).is_err()
+        );
         let mut snoozed = daily(1, 7, 0);
         snoozed.snooze_until_unix = Some(i64::MAX);
         assert!(AgentApi::try_new(vec![snoozed], vec![], 0, perms).is_err());
@@ -89,7 +79,9 @@ mod tests {
         let now = 1_700_000_000;
         assert!(a.alarm_collisions(now, 86_400, 0).is_err());
         assert!(a.focus_goal(now, 4).is_err());
-        assert!(a.quiet_check(now, 22 * 60, 7 * 60, 0x7f, true, false).is_err());
+        assert!(a
+            .quiet_check(now, 22 * 60, 7 * 60, 0x7f, true, false)
+            .is_err());
         assert!(a.skip_focus(true, now).is_err());
     }
 
@@ -121,7 +113,9 @@ mod tests {
             a.timers.push(CountdownTimer::new(id, "T", 60_000));
         }
         let start = std::time::Instant::now();
-        let id = a.add_alarm("wake", 7, 30, [true; 7], true, 1_700_000_000).unwrap();
+        let id = a
+            .add_alarm("wake", 7, 30, [true; 7], true, 1_700_000_000)
+            .unwrap();
         assert_eq!(id, 50_001);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(3),
@@ -183,11 +177,8 @@ mod tests {
         assert!(b.set_timer_cycles(1, 4, true, now).is_err());
         // start_stopwatch over the persistable accumulated cap.
         let mut c = control_api();
-        c.stopwatch = crate::model::Stopwatch::restore(
-            crate::persist::MAX_STOPWATCH_MS + 1,
-            None,
-            vec![],
-        );
+        c.stopwatch =
+            crate::model::Stopwatch::restore(crate::persist::MAX_STOPWATCH_MS + 1, None, vec![]);
         assert!(c.start_stopwatch(true, now).is_err());
         assert!(!c.stopwatch.is_running());
     }
@@ -515,7 +506,10 @@ mod tests {
             aliases: "",
         };
         let jul_2026 = 1_783_000_000;
-        assert_eq!(crate::dst::effective_offset_checked(&forged, jul_2026), None);
+        assert_eq!(
+            crate::dst::effective_offset_checked(&forged, jul_2026),
+            None
+        );
         assert_eq!(crate::planner::daylight_year(&forged, 2026), None);
         let participant = crate::analytics::Participant::standard(&forged);
         assert!(crate::analytics::plan_meetings(&[participant], jul_2026, 1, 60, 60, 10).is_err());
@@ -592,7 +586,10 @@ mod tests {
     #[test]
     fn proof18_leap21_hubble_tiny_h0_not_infinite() {
         assert_eq!(crate::leap21::hubble_time_gyr21(f64::MIN_POSITIVE), None);
-        assert_eq!(crate::leap21::hubble_distance_mpc21(f64::MIN_POSITIVE), None);
+        assert_eq!(
+            crate::leap21::hubble_distance_mpc21(f64::MIN_POSITIVE),
+            None
+        );
         assert_eq!(
             crate::leap21::critical_density_kg_m3_21(f64::MIN_POSITIVE),
             None
@@ -604,8 +601,8 @@ mod tests {
     fn proof18_leap22_coulomb_sequential_saturation() {
         // Charge 2 Ah into a 1 Ah battery (saturates full),
         // then discharge 1 Ah: empty, not full.
-        let soc = crate::leap22::coulomb_count_soc22(0.0, 1.0, &[(3600.0, 2.0), (3600.0, -1.0)])
-            .unwrap();
+        let soc =
+            crate::leap22::coulomb_count_soc22(0.0, 1.0, &[(3600.0, 2.0), (3600.0, -1.0)]).unwrap();
         assert!(soc.abs() < 1e-9, "soc {soc}");
     }
 

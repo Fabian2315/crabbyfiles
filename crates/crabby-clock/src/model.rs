@@ -260,7 +260,10 @@ impl CountdownTimer {
         self.state = TimerState::Running;
     }
     pub fn pause(&mut self, now_ms: i64) {
-        if self.state == TimerState::Running {
+        // Running with no end is forged state: pausing it
+        // banked remaining=0 and start+poll then fabricated
+        // a finished cycle (proof 18).
+        if self.state == TimerState::Running && self.ends_at_ms.is_some() {
             self.remaining_when_paused_ms = self.remaining_ms(now_ms);
             self.ends_at_ms = None;
             self.state = TimerState::Paused;
@@ -536,10 +539,16 @@ impl Alarm {
         // Zero/negative minutes are not a one-minute
         // snooze, and a disabled/invalid alarm cannot be
         // snoozed into ringing (proof 17).
-        if minutes <= 0 || !self.enabled || !self.is_valid_time() {
+        // Over the 7-day cap is refused, not clamped to a
+        // week nobody asked for; an instant outside the
+        // persistable range is refused too (proof 18).
+        if minutes <= 0 || minutes > 10_080 || !self.enabled || !self.is_valid_time() {
             return;
         }
-        self.snooze_until_unix = Some(now_unix.saturating_add(minutes.clamp(1, 10_080) * 60));
+        let until = now_unix.saturating_add(minutes * 60);
+        if (1..=crate::persist::MAX_UNIX_SECS).contains(&until) {
+            self.snooze_until_unix = Some(until);
+        }
     }
 
     /// Acknowledge a ring: clears snooze; one-shot alarms
@@ -1874,7 +1883,10 @@ impl FocusSession {
     }
 
     pub fn pause(&mut self, now_ms: i64) {
-        if self.state == TimerState::Running {
+        // Running with no end is forged: pausing banked
+        // remaining=0 and completion then credited the
+        // full phase (proof 18).
+        if self.state == TimerState::Running && self.ends_at_ms.is_some() {
             self.remaining_when_paused_ms = self.remaining_ms(now_ms);
             self.ends_at_ms = None;
             self.state = TimerState::Paused;
@@ -2131,27 +2143,62 @@ impl FocusSession {
     /// time, clamped to the (possibly shrunk) length,
     /// instead of silently resetting to a full phase.
     pub fn configure(&mut self, focus: i64, short: i64, long: i64, cycles: u32) {
+        self.configure_inner(None, focus, short, long, cycles);
+    }
+
+    /// [`Self::configure`] with the current instant, so a
+    /// running phase can shrink honestly: elapsed time
+    /// stays credited and only the remaining time shrinks
+    /// (24 of 25 minutes elapsed, shrink to 1: the phase
+    /// ends now crediting 24). The timeless form cannot
+    /// split elapsed/remaining, so it refuses to shrink a
+    /// running phase at all instead of erasing the elapsed
+    /// credit (proof 18).
+    pub fn configure_at(&mut self, now_ms: i64, focus: i64, short: i64, long: i64, cycles: u32) {
+        self.configure_inner(Some(now_ms), focus, short, long, cycles);
+    }
+
+    fn configure_inner(
+        &mut self,
+        now_ms: Option<i64>,
+        focus: i64,
+        short: i64,
+        long: i64,
+        cycles: u32,
+    ) {
         let (mut focus, mut short, mut long) =
             (focus.clamp(1, 240), short.clamp(1, 120), long.clamp(1, 180));
         let paused_remaining_before = self.remaining_when_paused_ms;
         let old_phase_duration = self.phase_duration_ms();
+        let running_remaining_before = now_ms.map(|now| self.remaining_ms(now));
         if matches!(self.state, TimerState::Running | TimerState::Paused) {
+            // The current phase may shrink but never grow;
+            // a timeless running shrink is refused outright
+            // (see configure_at).
+            let cap = |new: i64, old: i64| {
+                if self.state == TimerState::Running && now_ms.is_none() {
+                    old.max(1)
+                } else {
+                    new.min(old.max(1))
+                }
+            };
             match self.phase {
-                FocusPhase::Focus => focus = focus.min(self.focus_minutes.max(1)),
-                FocusPhase::ShortBreak => short = short.min(self.short_break_minutes.max(1)),
-                FocusPhase::LongBreak => long = long.min(self.long_break_minutes.max(1)),
+                FocusPhase::Focus => focus = cap(focus, self.focus_minutes),
+                FocusPhase::ShortBreak => short = cap(short, self.short_break_minutes),
+                FocusPhase::LongBreak => long = cap(long, self.long_break_minutes),
             }
         }
         self.focus_minutes = focus;
         self.short_break_minutes = short;
         self.long_break_minutes = long;
-        self.cycles_before_long = cycles.clamp(1, 12);
-        // Shrinking the set below the completed count must
-        // not leave completed_in_set >= cycles_before_long:
-        // persistence refuses that state, so every save
-        // would fail (proof round 3).
-        if self.completed_in_set >= self.cycles_before_long {
-            self.completed_in_set = self.cycles_before_long - 1;
+        // Shrinking the set to/below the completed count
+        // would leave completed_in_set >= cycles_before_long
+        // (unpersistable, proof round 3); refuse the cycle
+        // change instead of rewriting completed history
+        // (proof 18; the agent already refused this).
+        let cycles = cycles.clamp(1, 12);
+        if cycles > self.completed_in_set {
+            self.cycles_before_long = cycles;
         }
         match self.state {
             TimerState::Running => {
@@ -2160,18 +2207,22 @@ impl FocusSession {
                 // ends that much sooner after its start), or
                 // remaining would exceed the new phase
                 // length and the writer's store would be
-                // loader-refused (proof 16). Credit shrinks
-                // by the same amount, floored at the new
-                // phase length.
+                // loader-refused (proof 16). Credit is
+                // elapsed + remaining-after: only the
+                // clamped-away remainder leaves it.
                 let shrink = old_phase_duration.saturating_sub(self.phase_duration_ms());
                 if shrink > 0 {
                     if let Some(end) = self.ends_at_ms {
                         self.ends_at_ms = Some(end.saturating_sub(shrink));
                     }
-                    self.phase_credit_ms = self
-                        .phase_credit_ms
-                        .saturating_sub(shrink)
-                        .max(self.phase_duration_ms());
+                    if let Some(remaining_before) = running_remaining_before {
+                        let remaining_after = remaining_before.saturating_sub(shrink).max(0);
+                        self.phase_credit_ms = self
+                            .phase_credit_ms
+                            .saturating_sub(remaining_before)
+                            .saturating_add(remaining_after)
+                            .max(0);
+                    }
                 }
             }
             TimerState::Paused => {
@@ -2990,9 +3041,11 @@ mod tests {
         assert_eq!(t.ends_at_ms(), Some(i64::MAX));
         assert_eq!(t.extend(i64::MAX, i64::MAX), 0);
         let mut a = Alarm::new(1, "x", 7, 30);
+        // Over-cap snooze minutes refuse instead of
+        // clamping/saturating to i64::MAX (proof 18).
         a.snooze(i64::MAX - 10, i64::MAX);
-        assert_eq!(a.snooze_until_unix, Some(i64::MAX));
-        assert_eq!(a.next_trigger(i64::MAX - 10, 840), Some(i64::MAX));
+        assert_eq!(a.snooze_until_unix, None);
+        assert_eq!(a.next_trigger(i64::MAX - 10, 840), None);
         a.snooze_until_unix = None;
         assert_eq!(a.next_trigger(i64::MAX, 840), None);
         assert!(!a.triggered_between(i64::MIN, i64::MAX, 840));
@@ -3287,8 +3340,18 @@ impl SnoozePolicy {
 
     /// Minutes for the next snooze after `snoozes_so_far`, or
     /// `None` when the policy is exhausted.
+    fn is_valid(&self) -> bool {
+        // Public fields may be hand-set forged: a policy
+        // outside the constructor's ranges grants nothing
+        // instead of clamping into a plausible grant
+        // (proof 18).
+        (1..=120).contains(&self.base_minutes)
+            && (1..=20).contains(&self.max_snoozes)
+            && self.full_length_snoozes <= 20
+    }
+
     pub fn next_minutes(&self, snoozes_so_far: u32) -> Option<i64> {
-        if snoozes_so_far >= self.max_snoozes.clamp(1, 20) {
+        if !self.is_valid() || snoozes_so_far >= self.max_snoozes {
             return None;
         }
         // The first `full_length_snoozes` grants are full
@@ -3302,13 +3365,17 @@ impl SnoozePolicy {
     }
 
     pub fn remaining_snoozes(&self, snoozes_so_far: u32) -> u32 {
-        self.max_snoozes.clamp(1, 20).saturating_sub(snoozes_so_far)
+        if self.is_valid() {
+            self.max_snoozes.saturating_sub(snoozes_so_far)
+        } else {
+            0
+        }
     }
 
     /// Total minutes of sleep bought by `count` snoozes under
     /// this policy (capped at `max_snoozes`).
     pub fn total_minutes(&self, count: u32) -> i64 {
-        (0..count.min(self.max_snoozes.clamp(1, 20)))
+        (0..count.min(if self.is_valid() { self.max_snoozes } else { 0 }))
             .filter_map(|i| self.next_minutes(i))
             .sum()
     }
@@ -3388,6 +3455,13 @@ pub fn alarm_collisions(
         if contributing >= 512 {
             break;
         }
+        // Snoozed past the horizon: every occurrence (the
+        // snooze, then the resumed schedule) is past it too,
+        // so generating the trigger stream is pure waste on
+        // a hostile slice (proof 18).
+        if alarm.snooze_until_unix.is_some_and(|u| u > horizon) {
+            continue;
+        }
         let in_window: Vec<i64> = alarm
             .upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)
             .into_iter()
@@ -3401,13 +3475,13 @@ pub fn alarm_collisions(
     occurrences.sort_unstable();
     occurrences
         .windows(2)
-        .filter(|w| w[0].1 != w[1].1 && w[1].0 - w[0].0 <= within)
+        .filter(|w| w[0].1 != w[1].1 && w[1].0.saturating_sub(w[0].0) <= within)
         .map(|w| AlarmCollision {
             first_id: w[0].1,
             second_id: w[1].1,
             first_trigger: w[0].0,
             second_trigger: w[1].0,
-            gap_secs: w[1].0 - w[0].0,
+            gap_secs: w[1].0.saturating_sub(w[0].0),
         })
         .collect()
 }
@@ -3665,6 +3739,24 @@ fn ics_escape(text: &str) -> String {
             ',' => out.push_str("\\,"),
             '\n' | '\r' => out.push_str("\\n"),
             c if c.is_control() => {}
+            // Bidi/zero-width/tag format characters are
+            // dropped like the agent/persist label rules:
+            // exported raw they spoof the SUMMARY in other
+            // calendar clients (proof 18).
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => {}
             c => out.push(c),
         }
     }
@@ -3992,7 +4084,13 @@ pub fn alarms_ics_tz(alarms: &[Alarm], now_unix: i64, city: &WorldCity) -> Strin
     let mut enabled: Vec<(&Alarm, (i64, i64, u32, u32))> = alarms
         .iter()
         .filter(|a| a.enabled)
-        .filter_map(|a| next_wall_occurrence(a, now_unix, city).map(|occ| (a, occ)))
+        // A wall occurrence in year 10000 cannot be a
+        // four-digit DTSTART (proof 18).
+        .filter_map(|a| {
+            next_wall_occurrence(a, now_unix, city)
+                .filter(|occ| (0..=9999).contains(&occ.1))
+                .map(|occ| (a, occ))
+        })
         .collect();
     enabled.sort_by_key(|(_, (trigger, ..))| *trigger);
     let (tzid, vtimezone) = ics_vtimezone(city, now_unix);
@@ -4334,9 +4432,10 @@ mod proof_tests {
             max_snoozes: u32::MAX,
             full_length_snoozes: u32::MAX,
         };
-        assert_eq!(policy.next_minutes(0), Some(1));
-        assert!(policy.total_minutes(u32::MAX) <= 20 * 120);
-        assert!(policy.remaining_snoozes(0) <= 20);
+        // Forged policy fields grant nothing (proof 18).
+        assert_eq!(policy.next_minutes(0), None);
+        assert_eq!(policy.total_minutes(u32::MAX), 0);
+        assert_eq!(policy.remaining_snoozes(0), 0);
         let mut sw = Stopwatch::new();
         sw.start(0);
         sw.lap(10_000);

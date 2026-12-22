@@ -327,7 +327,8 @@ pub use model::{
     WORLD_CITIES,
 };
 pub use persist::{
-    backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
+    backup_path, checked_serialize_alarms, checked_serialize_store_full, deserialize_alarms,
+    deserialize_alarms_at, deserialize_store, deserialize_store_at, load_alarms, load_alarms_at,
     load_store, load_store_at, save_alarms, save_store, save_store_full, serialize_alarms,
     serialize_store, serialize_store_full, ClockPrefs, Store, MAX_STORE_BYTES,
 };

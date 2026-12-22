@@ -1551,17 +1551,20 @@ pub fn coulomb_count_soc22(soc0: f64, capacity_ah: f64, profile: &[(f64, f64)]) 
     {
         return None;
     }
-    let mut amp_hours = 0.0;
+    // Saturate after each sample, as a real gauge does:
+    // summing net amp-hours first let an overcharge then
+    // discharge read as full instead of empty (proof 18).
+    let mut soc = soc0;
     for &(dt_secs, current_a) in profile {
         if !nonnegative22(dt_secs, 1.0e9) || !finite_in22(current_a, -1.0e9, 1.0e9) {
             return None;
         }
-        amp_hours += current_a * dt_secs / 3600.0;
-        if !amp_hours.is_finite() {
+        soc = (soc + current_a * dt_secs / 3600.0 / capacity_ah).clamp(0.0, 1.0);
+        if !soc.is_finite() {
             return None;
         }
     }
-    ok22((soc0 + amp_hours / capacity_ah).clamp(0.0, 1.0))
+    ok22(soc)
 }
 
 /// SOC after self-discharge at a fractional rate per month:

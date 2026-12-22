@@ -259,6 +259,74 @@ impl AgentApi {
         }
     }
 
+    /// Checked construction: refuses what [`Self::new`]
+    /// silently drops/clamps/retains — duplicate ids
+    /// (either type; one shared id space), an offset
+    /// outside -12:00..=+14:00, over-cap counts, zero or
+    /// maximal ids, invalid alarm times, unpersistable
+    /// snoozes, and timer durations/cycles outside the
+    /// store's ranges (proof 18). `new` stays as the
+    /// documented-lossy legacy constructor.
+    pub fn try_new(
+        alarms: Vec<Alarm>,
+        timers: Vec<CountdownTimer>,
+        offset_min: i32,
+        permissions: AgentPermissions,
+    ) -> Result<Self, String> {
+        if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) {
+            return Err("offset_min is outside -12:00..=+14:00".into());
+        }
+        if alarms.len() > MAX_ALARMS || timers.len() > MAX_TIMERS {
+            return Err(format!(
+                "too many alarms/timers (caps {MAX_ALARMS}/{MAX_TIMERS})"
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for a in &alarms {
+            if a.id == 0 || a.id == u64::MAX || !seen.insert(a.id) {
+                return Err(format!("alarm id {} is zero, maximal or duplicated", a.id));
+            }
+            if !a.is_valid_time() {
+                return Err(format!("alarm {} has an invalid time", a.id));
+            }
+            if a.label.is_empty()
+                || a.label.chars().count() > crate::persist::MAX_LABEL_CHARS
+                || a.label.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "alarm {} label is empty, over cap or has controls",
+                    a.id
+                ));
+            }
+            if let Some(until) = a.snooze_until_unix {
+                if !(1..=crate::persist::MAX_UNIX_SECS).contains(&until) || !a.enabled {
+                    return Err(format!("alarm {} snooze is unpersistable", a.id));
+                }
+            }
+        }
+        for t in &timers {
+            if t.id == 0 || t.id == u64::MAX || !seen.insert(t.id) {
+                return Err(format!("timer id {} is zero, maximal or duplicated", t.id));
+            }
+            if !(1..=crate::persist::MAX_TIMER_DURATION_MS).contains(&t.duration_ms)
+                || !(1..=999).contains(&t.cycles_total)
+                || t.cycles_done > t.cycles_total
+            {
+                return Err(format!("timer {} duration/cycles out of range", t.id));
+            }
+            if t.label.is_empty()
+                || t.label.chars().count() > crate::persist::MAX_LABEL_CHARS
+                || t.label.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "timer {} label is empty, over cap or has controls",
+                    t.id
+                ));
+            }
+        }
+        Ok(Self::new(alarms, timers, offset_min, permissions))
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             self.audit.remove(0);
@@ -290,10 +358,16 @@ impl AgentApi {
     /// when the id space is exhausted; u64::MAX is never
     /// issued, so `next_id` itself can never wrap.
     fn alloc_id(&mut self) -> Option<u64> {
-        while self.next_id < u64::MAX
-            && (self.alarms.iter().any(|a| a.id == self.next_id)
-                || self.timers.iter().any(|t| t.id == self.next_id))
-        {
+        // One hash set of used ids: rescanning both vecs per
+        // candidate was quadratic when the host had pushed
+        // a dense id range after construction (proof 18).
+        let used: std::collections::HashSet<u64> = self
+            .alarms
+            .iter()
+            .map(|a| a.id)
+            .chain(self.timers.iter().map(|t| t.id))
+            .collect();
+        while self.next_id < u64::MAX && used.contains(&self.next_id) {
             self.next_id += 1;
         }
         if self.next_id >= u64::MAX {
@@ -314,6 +388,24 @@ impl AgentApi {
         } else {
             Err("offset_min is outside -12:00..=+14:00".into())
         }
+    }
+
+    /// Ids pushed directly after construction can collide
+    /// (the dedup in `new` cannot see them): an id verb
+    /// acting on the first match would report success
+    /// while a shadow duplicate survives (proof 18).
+    fn id_ambiguous(&self, id: u64) -> bool {
+        self.alarms.iter().filter(|a| a.id == id).count()
+            + self.timers.iter().filter(|t| t.id == id).count()
+            > 1
+    }
+
+    fn refuse_ambiguous<T>(&mut self, action: &str, id: u64, now: i64) -> Result<T, String> {
+        self.refuse(
+            now,
+            action,
+            format!("id {id} is duplicated across alarms/timers; refusing to guess"),
+        )
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -401,11 +493,18 @@ impl AgentApi {
     /// at now+60.5s has not finished at now+60.
     pub fn next_timer(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
         self.read_gate()?;
-        let _ = now_unix;
         Ok(self
             .timers
             .iter()
-            .filter(|t| t.state == TimerState::Running)
+            // An overdue end is not "next" (it already
+            // passed unpolled), and an invalid-duration
+            // timer has no honest finish (proof 18).
+            .filter(|t| {
+                t.state == TimerState::Running
+                    && t.duration_ms > 0
+                    && t.ends_at_ms()
+                        .is_some_and(|end| end > now_unix.saturating_mul(1000))
+            })
             .filter_map(|t| {
                 t.ends_at_ms().map(|end| {
                     (
@@ -550,6 +649,7 @@ impl AgentApi {
         within_secs: i64,
     ) -> Result<Vec<AlarmCollision>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         if !(0..=7 * 86_400).contains(&window_secs) || !(0..=3600).contains(&within_secs) {
             return Err("window must be 0..=7 days, within 0..=3600 seconds".into());
         }
@@ -570,6 +670,7 @@ impl AgentApi {
         goal_sessions: u32,
     ) -> Result<FocusGoalProgress, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         if !(1..=48).contains(&goal_sessions) {
             return Err("goal sessions must be 1..=48".into());
         }
@@ -586,7 +687,20 @@ impl AgentApi {
     pub fn alarms_ics(&self, now_unix: i64) -> Result<String, String> {
         self.read_gate()?;
         self.offset_gate()?;
+        self.ics_cap_gate()?;
         Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
+    }
+
+    /// The model export caps at 512 events / 4096 inputs
+    /// and answers empty/partial beyond them; through the
+    /// facade that must be a refusal, not Ok (proof 18).
+    fn ics_cap_gate(&self) -> Result<(), String> {
+        if self.alarms.len() > crate::model::MAX_ICS_INPUT_ALARMS
+            || self.alarms.iter().filter(|a| a.enabled).count() > crate::model::MAX_ICS_ALARMS
+        {
+            return Err("too many alarms for one calendar export".into());
+        }
+        Ok(())
     }
 
     /// Enabled alarms as an iCalendar calendar anchored to a
@@ -603,6 +717,7 @@ impl AgentApi {
         if effective_offset_checked(city, now_unix).is_none() {
             return Err(format!("{city_name} is not modelled at that instant"));
         }
+        self.ics_cap_gate()?;
         Ok(Some(alarms_ics_tz(&self.alarms, now_unix, city)))
     }
 
@@ -711,6 +826,7 @@ impl AgentApi {
     /// for a city alarm is `alarm_dst_impacts`.
     pub fn parse_when(&self, text: &str, now_unix: i64) -> Result<ParsedWhen, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         parse_time_expression(text, now_unix, self.offset_min)
     }
 
@@ -898,6 +1014,7 @@ impl AgentApi {
     ) -> Result<Vec<i64>, String> {
         self.read_gate()?;
         let rule = parse_rrule(rrule_text)?;
+        self.offset_gate()?;
         expand_rrule(&rule, dtstart_unix, self.offset_min, exdates)
             .ok_or_else(|| "RRULE expansion out of range".to_string())
     }
@@ -1022,6 +1139,7 @@ impl AgentApi {
         exempt: bool,
     ) -> Result<Option<crate::leap8::QuietDecision>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         let Some(window) = crate::leap8::QuietWindow::new(start_min, end_min, days_mask) else {
             return Ok(None);
         };
@@ -1065,6 +1183,7 @@ impl AgentApi {
     /// Floating/TZID times are read at the clock's offset.
     pub fn ics_import(&self, text: &str) -> Result<crate::leap9::IcsCalendar, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         crate::leap9::parse_ics(text, self.offset_min)
     }
 
@@ -1293,6 +1412,7 @@ impl AgentApi {
     ) -> Result<Option<Vec<i64>>, String> {
         self.read_gate()?;
         let rule = crate::leap12::parse_rrule2(rule_text)?;
+        self.offset_gate()?;
         Ok(crate::leap12::expand_rrule2(
             &rule,
             dtstart_unix,
@@ -1454,6 +1574,7 @@ impl AgentApi {
         after_unix: i64,
     ) -> Result<Option<i64>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         Ok(crate::leap15::oncalendar_next15(
             expression,
             after_unix,
@@ -1504,6 +1625,7 @@ impl AgentApi {
     /// the clock offset (Leap-16), read-gated.
     pub fn quartz_next(&self, expression: &str, after_unix: i64) -> Result<Option<i64>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         Ok(crate::leap16::quartz_next16(
             expression,
             after_unix,
@@ -1515,6 +1637,7 @@ impl AgentApi {
     /// read at the clock offset (Leap-16), read-gated.
     pub fn panchanga(&self, now_unix: i64) -> Result<Option<crate::leap16::Panchanga16>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         Ok(crate::leap16::panchanga16(now_unix, self.offset_min))
     }
 
@@ -2221,7 +2344,24 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("update_alarm", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("update_alarm", id, now);
+        }
         let label = self.validate_alarm_fields("update_alarm", label, hour, minute, now)?;
+        // Preserving a forged unpersistable snooze through
+        // an ok update leaves next_alarm at i64::MAX and
+        // every save refusing (proof 18).
+        if self.alarms.iter().any(|a| {
+            a.id == id
+                && a.snooze_until_unix
+                    .is_some_and(|u| !(1..=crate::persist::MAX_UNIX_SECS).contains(&u))
+        }) {
+            return self.refuse(
+                now,
+                "update_alarm",
+                format!("alarm {id} has an unpersistable snooze; clear it first"),
+            );
+        }
         match self.alarms.iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 let before = format!(
@@ -2260,6 +2400,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("set_alarm_enabled", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("set_alarm_enabled", id, now);
+        }
         if enabled && self.alarms.iter().any(|a| a.id == id && !a.is_valid_time()) {
             return self.refuse(
                 now,
@@ -2296,6 +2439,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("snooze_alarm", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("snooze_alarm", id, now);
+        }
         if !(0..=MAX_SNOOZE_MINUTES).contains(&minutes) {
             return self.refuse(
                 now,
@@ -2350,6 +2496,9 @@ impl AgentApi {
 
     pub fn delete_alarm(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("delete_alarm", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("delete_alarm", id, now);
+        }
         match self.alarms.iter().position(|a| a.id == id) {
             Some(pos) => {
                 let removed = self.alarms.remove(pos);
@@ -2436,6 +2585,9 @@ impl AgentApi {
 
     pub fn start_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("start_timer", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("start_timer", id, now);
+        }
         let now_ms = self.check_now("start_timer", now)?;
         // Check state before mutating so the refusal is audited
         // without holding a borrow across the log call.
@@ -2481,6 +2633,9 @@ impl AgentApi {
 
     pub fn pause_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("pause_timer", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("pause_timer", id, now);
+        }
         let now_ms = self.check_now("pause_timer", now)?;
         match self.timers.iter().find(|t| t.id == id) {
             None => return self.refuse(now, "pause_timer", format!("no timer with id {id}")),
@@ -2529,6 +2684,9 @@ impl AgentApi {
 
     pub fn reset_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("reset_timer", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("reset_timer", id, now);
+        }
         if !self.timers.iter().any(|t| t.id == id) {
             return self.refuse(now, "reset_timer", format!("no timer with id {id}"));
         }
@@ -2547,6 +2705,9 @@ impl AgentApi {
 
     pub fn delete_timer(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("delete_timer", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("delete_timer", id, now);
+        }
         match self.timers.iter().position(|t| t.id == id) {
             Some(pos) => {
                 let removed = self.timers.remove(pos);
@@ -2687,6 +2848,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<i64, String> {
         self.gate("extend_timer", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("extend_timer", id, now);
+        }
         let now_ms = self.check_now("extend_timer", now)?;
         if !(1..=MAX_TIMER_MS).contains(&extra_ms) {
             return self.refuse(now, "extend_timer", "extension must be 1ms..=7d".into());
@@ -2760,6 +2924,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("set_timer_cycles", confirmed, now)?;
+        if self.id_ambiguous(id) {
+            return self.refuse_ambiguous("set_timer_cycles", id, now);
+        }
         if !(1..=999).contains(&cycles) {
             return self.refuse(now, "set_timer_cycles", "cycles must be 1..=999".into());
         }
@@ -2769,6 +2936,13 @@ impl AgentApi {
             // leaves cycles_done > cycles_total, which
             // persistence refuses (proof round 3). Setting
             // cycles == done on a finished timer is fine.
+            Some(t) if t.duration_ms <= 0 => {
+                return self.refuse(
+                    now,
+                    "set_timer_cycles",
+                    format!("timer {id} has an invalid duration"),
+                );
+            }
             Some(t)
                 if cycles < t.cycles_done
                     || (t.state != TimerState::Finished && cycles == t.cycles_done) =>
@@ -2796,6 +2970,15 @@ impl AgentApi {
 
     pub fn skip_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("skip_focus", confirmed, now)?;
+        // A forged offset would reset daily totals against
+        // a fabricated local day (proof 18).
+        if self.offset_gate().is_err() {
+            return self.refuse(
+                now,
+                "skip_focus",
+                "offset_min is outside -12:00..=+14:00".into(),
+            );
+        }
         let before = self.focus.phase;
         // Clamp to the persistable day-stamp range: an
         // extreme `now` must not poison today_stamp into a
@@ -2937,6 +3120,17 @@ impl AgentApi {
                 now,
                 "start_stopwatch",
                 "stopwatch laps are inconsistent; reset it first".into(),
+            );
+        }
+        // Banked time past the persistable cap traps the
+        // stopwatch running (pause/lap refuse) (proof 18).
+        if self.stopwatch.accumulated_ms() > crate::persist::MAX_STOPWATCH_MS
+            || self.stopwatch.accumulated_ms() < 0
+        {
+            return self.refuse(
+                now,
+                "start_stopwatch",
+                "stopwatch accumulated time is out of range; reset it first".into(),
             );
         }
         self.stopwatch.start(now_ms);

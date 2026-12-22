@@ -217,25 +217,32 @@ impl Locale {
         language: Option<&str>,
         lang: Option<&str>,
     ) -> Locale {
-        if let Some(locale) = lc_all.and_then(Locale::env_locale) {
-            return locale;
+        // A non-empty LC_ALL decides alone: an unsupported
+        // value is English, not a fall-through to
+        // LANGUAGE/LANG (proof 18).
+        if let Some(value) = lc_all.filter(|v| !v.trim().is_empty()) {
+            return Locale::env_locale(value).unwrap_or(Locale::En);
         }
-        let category_c = [lc_messages, lang]
+        // The effective category is LC_MESSAGES if set,
+        // else LANG; LANGUAGE is ignored only when that
+        // category is C/POSIX (an LC_MESSAGES=it_IT with
+        // LANG=C still honours LANGUAGE).
+        let category = [lc_messages, lang]
             .into_iter()
             .flatten()
-            .find_map(Locale::env_locale)
-            == Some(Locale::En)
-            && [lc_messages, lang].into_iter().flatten().any(|v| {
-                let primary = v.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
-                primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix")
-            });
+            .find(|v| !v.trim().is_empty());
+        let category_c = category.is_some_and(|v| {
+            let primary = v.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+            (primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix"))
+                && Locale::env_locale(v) == Some(Locale::En)
+        });
         if !category_c {
             if let Some(list) = language {
                 for entry in list.split(':') {
+                    // English is a supported entry and wins
+                    // in order (en_US:fr_FR is English).
                     if let Some(locale) = Locale::env_locale(entry) {
-                        if locale != Locale::En {
-                            return locale;
-                        }
+                        return locale;
                     }
                 }
             }

@@ -261,7 +261,9 @@ mod tests {
     fn proof17_running_focus_shrink_credit_roundtrips() {
         let mut f = FocusSession::new(25, 5, 15, 4);
         f.start(0);
-        f.configure(1, 5, 15, 4);
+        // Timeless configure refuses a running shrink since
+        // proof 18; the timed form shrinks honestly.
+        f.configure_at(0, 1, 5, 15, 4);
         let store = crate::persist::Store {
             focus: Some(f.clone()),
             ..Default::default()
@@ -366,7 +368,7 @@ mod tests {
         let slot = |pains: &[u32]| MeetingSlot {
             start_unix: 0,
             end_unix: 3600,
-            score: 0,
+            score: 100u32.saturating_sub(pains.iter().sum()),
             total_pain: pains.iter().sum(),
             max_pain: pains.iter().copied().max().unwrap_or(0),
             locals: pains

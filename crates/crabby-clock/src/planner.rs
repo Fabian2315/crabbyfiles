@@ -1271,6 +1271,7 @@ pub fn bedtimes_for_wake(
         let sleep_minutes = cycle_min * cycles as i64;
         let bedtime_unix = wake_unix
             .checked_sub((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         out.push(SleepOption {
             bedtime_unix,
@@ -1301,6 +1302,7 @@ pub fn wake_times_for_bedtime(
         let sleep_minutes = cycle_min * cycles as i64;
         let wake_unix = bedtime_unix
             .checked_add((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         out.push(SleepOption {
             bedtime_unix,
@@ -1329,7 +1331,9 @@ pub fn bedtime_for_alarm(
     let wake_unix = alarm.next_trigger(now_unix, offset_min)?;
     let sleep_minutes = cycle_min * cycles as i64;
     Some(SleepOption {
-        bedtime_unix: wake_unix.checked_sub((sleep_minutes + fall_asleep_min) * 60)?,
+        bedtime_unix: wake_unix
+            .checked_sub((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))?,
         wake_unix,
         cycles,
         sleep_minutes,
@@ -1453,7 +1457,10 @@ fn offset_at_local_noon(city: &WorldCity, date: CivilDate) -> i32 {
 fn city_is_valid(city: &WorldCity) -> bool {
     // A DST-rule city's standard offset may not exceed
     // +13:00, or its daylight offset passes UTC+14:00.
+    // A catalogue name must carry its catalogue offset
+    // (proof 18).
     valid_std_offset(rule_for_city(city), city.offset_min)
+        && !crate::dst::catalogue_offset_mismatch(city)
         && city.lat_deg.is_finite()
         && (-90.0..=90.0).contains(&city.lat_deg)
         && city.lon_deg.is_finite()
@@ -1919,68 +1926,117 @@ pub fn timer_finish_timeline(
         return Vec::new();
     }
     let horizon_end = now_ms as i128 + horizon_ms as i128;
-    let mut out = Vec::new();
+    // Bounded top-N heap of (finish, id, cycle, timer
+    // index): materialising up to 256 finishes (with a
+    // cloned label) per timer before truncating was
+    // unbounded intermediate allocation on a hostile
+    // slice (proof 18). Labels resolve only for retained
+    // entries.
+    let mut heap: std::collections::BinaryHeap<(i64, u64, u32, usize)> =
+        std::collections::BinaryHeap::new();
+    let offer = |heap: &mut std::collections::BinaryHeap<(i64, u64, u32, usize)>,
+                 finish: i128,
+                 id: u64,
+                 cycle: u32,
+                 idx: usize|
+     -> bool {
+        // Returns false when this timer's later (larger)
+        // finishes cannot enter the top set either.
+        if finish > horizon_end || finish > i64::MAX as i128 {
+            return false;
+        }
+        if finish < now_ms as i128 {
+            return true;
+        }
+        let key = (finish as i64, id, cycle);
+        if heap.len() >= MAX_TIMER_TIMELINE_ENTRIES {
+            let worst = heap.peek().map(|w| (w.0, w.1, w.2)).unwrap();
+            if key >= worst {
+                return finish < worst.0 as i128;
+            }
+            heap.pop();
+        }
+        heap.push((key.0, key.1, key.2, idx));
+        true
+    };
     // Scan every timer: taking the first MAX_TIMELINE_TIMERS
     // dropped a sooner finish from a later timer, breaking
     // soonest-first (proof 16). Output stays capped.
-    for timer in timers.iter() {
+    for (idx, timer) in timers.iter().enumerate() {
         if timer.state == TimerState::Finished
             || timer.cycles_done >= timer.cycles_total.max(1)
             // Forged Running with no end has no known finish.
             || (timer.state == TimerState::Running && timer.ends_at_ms().is_none())
+            // Negative duration is invalid, never finishing
+            // (zero keeps its documented immediate finish).
+            || timer.duration_ms < 0
+            // Idle with cycles already done is inconsistent:
+            // start() resets the count, so projecting only
+            // the remaining cycles invents history (proof 18).
+            || (timer.state == TimerState::Idle && timer.cycles_done > 0)
         {
-            // Exhausted timers emit no further cycles, even
-            // when a forged state is not Finished.
             continue;
         }
-        let label: String = timer.label.chars().take(200).collect();
-        let projected = timer.state != TimerState::Running;
-        let first_cycle = timer.cycles_done.saturating_add(1);
-        if timer.duration_ms <= 0 {
-            if (now_ms as i128) <= horizon_end {
-                out.push(TimerFinish {
-                    timer_id: timer.id,
-                    label,
-                    cycle: first_cycle,
-                    finish_ms: now_ms,
-                    projected,
-                });
+        if timer.duration_ms == 0 {
+            offer(
+                &mut heap,
+                now_ms as i128,
+                timer.id,
+                timer.cycles_done.saturating_add(1),
+                idx,
+            );
+            continue;
+        }
+        // First future finish and its cycle. A running timer
+        // overdue by whole cycles has already burned them
+        // (poll semantics): projecting from `now` shifted
+        // every later finish late (proof 18).
+        let (mut finish, mut cycle) = if timer.state == TimerState::Running {
+            let end = timer.ends_at_ms().unwrap_or(now_ms) as i128;
+            let duration = timer.duration_ms as i128;
+            if end > now_ms as i128 {
+                (end, timer.cycles_done.saturating_add(1))
+            } else {
+                let burned = (now_ms as i128 - end) / duration + 1;
+                let done = timer.cycles_done as i128 + burned;
+                if done >= timer.cycles_total.max(1) as i128 {
+                    continue;
+                }
+                (end + burned * duration, done as u32 + 1)
             }
-            continue;
-        }
-        let cycles_after = timer
-            .cycles_total
-            .max(1)
-            .saturating_sub(timer.cycles_done.saturating_add(1));
-        let mut finish = now_ms as i128 + timer.remaining_ms(now_ms).max(0) as i128;
-        // At most MAX_TIMER_TIMELINE_ENTRIES per timer: the
-        // global soonest-first top-N is a subset of each
-        // timer's own first N finishes, so capping per timer
-        // (instead of a shared pool filled in input order)
-        // cannot drop a sooner finish from a later timer.
-        for i in 0..=cycles_after.min(MAX_TIMER_TIMELINE_ENTRIES as u32 - 1) {
-            if finish > horizon_end || finish > i64::MAX as i128 {
+        } else {
+            (
+                now_ms as i128 + timer.remaining_ms(now_ms).max(0) as i128,
+                timer.cycles_done.saturating_add(1),
+            )
+        };
+        while cycle <= timer.cycles_total.max(1) {
+            if !offer(&mut heap, finish, timer.id, cycle, idx) {
                 break;
             }
-            if finish >= now_ms as i128 {
-                out.push(TimerFinish {
-                    timer_id: timer.id,
-                    label: label.clone(),
-                    cycle: first_cycle.saturating_add(i),
-                    finish_ms: finish as i64,
-                    projected,
-                });
-            }
             finish += timer.duration_ms as i128;
+            cycle = cycle.saturating_add(1);
         }
     }
+    let mut out: Vec<TimerFinish> = heap
+        .into_iter()
+        .map(|(finish_ms, timer_id, cycle, idx)| {
+            let timer = &timers[idx];
+            TimerFinish {
+                timer_id,
+                label: timer.label.chars().take(200).collect(),
+                cycle,
+                finish_ms,
+                projected: timer.state != TimerState::Running,
+            }
+        })
+        .collect();
     out.sort_by(|a, b| {
         a.finish_ms
             .cmp(&b.finish_ms)
             .then(a.timer_id.cmp(&b.timer_id))
             .then(a.cycle.cmp(&b.cycle))
     });
-    out.truncate(MAX_TIMER_TIMELINE_ENTRIES);
     out
 }
 
