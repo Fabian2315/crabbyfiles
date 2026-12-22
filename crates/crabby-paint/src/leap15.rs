@@ -738,6 +738,14 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
     active.push(insert(&mut points, &mut radii, &mut grid, first, fr));
     // Neighbourhood reach in cells for the largest radius.
     let reach = ((r_max / cell).ceil() as i64).clamp(1, 64);
+    // Charge scan cells visited (proof18): a tiny-radius
+    // field with one large-radius corner made every
+    // candidate scan ~127x127 cells, so reaching the point
+    // cap was ~1e9 visits under per-factor caps. Past the
+    // budget the sampling refuses whole (empty) instead of
+    // returning a partial set as complete.
+    let mut scan_work: u64 = 0;
+    const MAX_POISSON_SCAN_WORK: u64 = 67_108_864;
     while !active.is_empty() && points.len() < MAX_SAMPLE_POINTS {
         let pick = rng.below(active.len());
         let centre_idx = active[pick];
@@ -765,6 +773,11 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
                 continue;
             }
             let mut ok = true;
+            scan_work = scan_work
+                .saturating_add(((2 * reach + 1) as u64).saturating_mul((2 * reach + 1) as u64));
+            if scan_work > MAX_POISSON_SCAN_WORK {
+                return Vec::new();
+            }
             'scan: for gy in (cy as i64 - reach)..=(cy as i64 + reach) {
                 if gy < 0 || gy >= gh as i64 {
                     continue;

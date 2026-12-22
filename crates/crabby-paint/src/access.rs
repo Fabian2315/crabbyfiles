@@ -226,7 +226,9 @@ pub fn simulate_canvas(
     deficiency: VisionDeficiency,
     severity: f32,
 ) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    // Refuse out-of-range severity instead of clamping /
+    // defaulting it into a different simulation (proof18).
+    if !canvas_ok(canvas) || !(0.0..=1.0).contains(&severity) {
         return None;
     }
     let pixels = canvas
@@ -299,7 +301,7 @@ pub fn daltonize_canvas(
     deficiency: VisionDeficiency,
     strength: f32,
 ) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !(0.0..=1.0).contains(&strength) {
         return None;
     }
     let pixels = canvas
@@ -339,11 +341,24 @@ pub struct ContrastAudit {
 }
 
 /// Audit every unordered palette pair for WCAG contrast.
-/// Palettes past [`MAX_AUDIT_COLORS`] are truncated to the
-/// cap (reported via `colors`); fewer than 2 colours yields
-/// an empty audit, not an error.
+/// Palettes past [`MAX_AUDIT_COLORS`] are refused whole
+/// (empty pairs, zero pass counts, `truncated` set, honest
+/// `colors`/`total_pairs`): auditing only a prefix reported
+/// pass counts for a different palette (proof18). Fewer
+/// than 2 colours yields an empty audit, not an error.
 pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
-    let colors = &colors[..colors.len().min(MAX_AUDIT_COLORS)];
+    if colors.len() > MAX_AUDIT_COLORS {
+        let n = colors.len();
+        return ContrastAudit {
+            colors: n,
+            pairs: Vec::new(),
+            total_pairs: n.saturating_mul(n - 1) / 2,
+            aa_normal_pass: 0,
+            aa_large_pass: 0,
+            aaa_normal_pass: 0,
+            truncated: true,
+        };
+    }
     let mut pairs = Vec::new();
     let (mut aa, mut aa_large, mut aaa) = (0usize, 0usize, 0usize);
     for i in 0..colors.len() {
@@ -419,17 +434,18 @@ pub fn confusable_pairs(
     distinct: f32,
     collapsed: f32,
 ) -> Vec<ConfusablePair> {
-    let colors = &colors[..colors.len().min(MAX_AUDIT_COLORS)];
-    let distinct = if distinct.is_nan() {
-        10.0
-    } else {
-        distinct.max(0.0)
-    };
-    let collapsed = if collapsed.is_nan() {
-        5.0
-    } else {
-        collapsed.max(0.0)
-    };
+    // Over-cap palettes and invalid thresholds are refused
+    // whole (empty): a prefix scan or a defaulted/clamped
+    // threshold reported pairs for a different request
+    // (proof18).
+    if colors.len() > MAX_AUDIT_COLORS
+        || !distinct.is_finite()
+        || !collapsed.is_finite()
+        || distinct < 0.0
+        || collapsed < 0.0
+    {
+        return Vec::new();
+    }
     let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(effective(c))).collect();
     let sim_labs: Vec<Lab> = colors
         .iter()
@@ -529,6 +545,11 @@ fn point_in_triangle(p: (f32, f32), tri: [(f32, f32); 3]) -> bool {
 /// checking e.g. whether a palette survives a P3->sRGB
 /// round trip, or classifying wide-gamut picks.)
 pub fn in_gamut(color: u32, gamut: ColorGamut) -> bool {
+    // A transparent colour has no chromaticity to be inside
+    // a gamut; stored RGB must not answer for it (proof18).
+    if color >> 24 == 0 {
+        return false;
+    }
     point_in_triangle(chromaticity(color), gamut.primaries())
 }
 
@@ -560,23 +581,16 @@ pub fn gamut_map_lab(lab: Lab) -> (u32, bool) {
     fn fits(rgb: [f32; 3]) -> bool {
         rgb.iter().all(|&v| (-0.001..=1.001).contains(&v))
     }
-    let l = if lab.l.is_nan() {
-        50.0
-    } else {
-        lab.l.clamp(0.0, 100.0)
-    };
-    let (a, b) = (
-        if lab.a.is_nan() {
-            0.0
-        } else {
-            lab.a.clamp(-200.0, 200.0)
-        },
-        if lab.b.is_nan() {
-            0.0
-        } else {
-            lab.b.clamp(-200.0, 200.0)
-        },
-    );
+    // Invalid Lab is refused as transparent black with the
+    // mapped flag set, not clamped/defaulted into a
+    // fabricated colour reported as in-gamut (proof18).
+    if !(0.0..=100.0).contains(&lab.l)
+        || !(-200.0..=200.0).contains(&lab.a)
+        || !(-200.0..=200.0).contains(&lab.b)
+    {
+        return (0, true);
+    }
+    let (l, a, b) = (lab.l, lab.a, lab.b);
     let direct = lab_to_linear(Lab { l, a, b });
     if fits(direct) {
         return (
