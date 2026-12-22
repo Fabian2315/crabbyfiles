@@ -1642,6 +1642,26 @@ fn integral_ok(ii: &IntegralImage) -> bool {
             }
         }
     }
+    // Per-cell increments: each pixel contributes v to
+    // sum and v^2 to sq_sum with v in 0..=1, so increments
+    // lie in 0..=1 and sq_increment <= sum_increment.
+    // Without this a forged table passed monotonicity and
+    // rect_mean returned 100 for a 0..=1 field.
+    for y in 0..ii.height {
+        for x in 0..ii.width {
+            let cell = |t: &[f64]| {
+                t[(y + 1) * stride + x + 1] - t[y * stride + x + 1] - t[(y + 1) * stride + x]
+                    + t[y * stride + x]
+            };
+            let (inc, sq_inc) = (cell(&ii.sum), cell(&ii.sq_sum));
+            if !(-1.0e-9..=1.0 + 1.0e-9).contains(&inc)
+                || !(-1.0e-9..=1.0 + 1.0e-9).contains(&sq_inc)
+                || sq_inc > inc + 1.0e-9
+            {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1753,10 +1773,12 @@ pub fn box_blur_integral(canvas: &Canvas, radius: u32) -> Option<Canvas> {
     }
     let mut channels: Vec<Vec<f32>> = Vec::with_capacity(3);
     for shift in [16u32, 8, 0] {
+        // Premultiplied: alpha-0 stored RGB must not
+        // bleed into visible neighbours.
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|&px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|&px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         let ii = integral_from_field(&field, width, height)?;
         let mut blurred = vec![0.0f32; width * height];
@@ -1775,7 +1797,16 @@ pub fn box_blur_integral(canvas: &Canvas, radius: u32) -> Option<Canvas> {
     let pixels: Vec<u32> = (0..width * height)
         .map(|i| {
             let alpha = (canvas.pixels[i] >> 24) & 0xff;
-            argb(alpha, channels[0][i], channels[1][i], channels[2][i])
+            if alpha == 0 {
+                return 0;
+            }
+            let a = alpha as f32 / 255.0;
+            argb(
+                alpha,
+                channels[0][i] / a,
+                channels[1][i] / a,
+                channels[2][i] / a,
+            )
         })
         .collect();
     Canvas::from_pixels(width as u32, height as u32, pixels)
@@ -1856,9 +1887,15 @@ pub fn local_contrast_normalize(canvas: &Canvas, radius: u32, eps: f32) -> Optio
         .enumerate()
         .map(|(i, &px)| {
             let alpha = (px >> 24) & 0xff;
+            if alpha == 0 {
+                return 0;
+            }
             let denom = stats.std[i] + eps;
             let channel = |shift: u32| -> f32 {
-                let v = ((px >> shift) & 0xff) as f32 / 255.0;
+                // Premultiplied, matching the luma stats:
+                // stored RGB under low alpha is mostly
+                // invisible and must not drive the z-score.
+                let v = ((px >> shift) & 0xff) as f32 / 255.0 * (alpha as f32 / 255.0);
                 0.5 + 0.25 * (v - stats.mean[i]) / denom
             };
             argb(alpha, channel(16), channel(8), channel(0))
@@ -2195,6 +2232,22 @@ fn moments_ok(m: &Moments) -> bool {
         return false;
     }
     if m.mu20 < 0.0 || m.mu02 < 0.0 {
+        return false;
+    }
+    // Central moments of a field on an 8192-capped grid:
+    // mu20 <= m00 * 8192^2 (likewise mu02, and third-order
+    // by 8192^3). Unbounded forged mu20 = 1e308 passed and
+    // shape_stats returned infinite axes.
+    let bound2 = m.m00 * 8192.0 * 8192.0;
+    let bound3 = bound2 * 8192.0;
+    if m.mu20 > bound2
+        || m.mu02 > bound2
+        || m.mu11.abs() > bound2
+        || m.mu30.abs() > bound3
+        || m.mu03.abs() > bound3
+        || m.mu21.abs() > bound3
+        || m.mu12.abs() > bound3
+    {
         return false;
     }
     if m.mu11 * m.mu11 > m.mu20 * m.mu02 * (1.0 + 1.0e-6) + 1.0e-9 {

@@ -139,15 +139,16 @@ fn snap_down(text: &str, mut offset: usize) -> usize {
 /// well under the 64 MiB byte cap. If no newline falls in the
 /// window, the cut is hard at [`MAX_CHUNK_BYTES`] (snapped to
 /// a char boundary).
-fn chunk_text(text: &str) -> Vec<String> {
+/// Cut offsets `chunk_text` would use, without copying.
+fn chunk_cuts(text: &str) -> Vec<usize> {
+    let mut cuts = Vec::new();
     let min_chunk = text.len().div_ceil(MAX_CHUNKS);
     let search_start = TARGET_CHUNK_BYTES.max(min_chunk).min(MAX_CHUNK_BYTES);
-    let mut out = Vec::new();
     let mut rest = text;
+    let mut base = 0usize;
     while rest.len() > MAX_CHUNK_BYTES {
-        // Search window: [search_start, MAX] for a newline break.
-        let mut cut = None;
         let window_end = snap_down(rest, MAX_CHUNK_BYTES);
+        let mut cut = None;
         let mut i = search_start.min(window_end);
         while i < window_end {
             if rest.as_bytes()[i] == b'\n' {
@@ -159,17 +160,26 @@ fn chunk_text(text: &str) -> Vec<String> {
         let cut = cut.unwrap_or(window_end).max(1);
         let cut = snap_down(rest, cut);
         let cut = if cut == 0 {
-            // First scalar alone exceeds the window (cannot for
-            // UTF-8, max 4 bytes); stay total anyway.
             rest.chars().next().map_or(rest.len(), |c| c.len_utf8())
         } else {
             cut
         };
-        out.push(rest[..cut].to_string());
+        base += cut;
+        cuts.push(base);
         rest = &rest[cut..];
     }
-    if !rest.is_empty() || out.is_empty() {
-        out.push(rest.to_string());
+    if !rest.is_empty() || cuts.is_empty() {
+        cuts.push(text.len());
+    }
+    cuts
+}
+
+fn chunk_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev = 0usize;
+    for cut in chunk_cuts(text) {
+        out.push(text[prev..cut].to_string());
+        prev = cut;
     }
     out
 }
@@ -712,9 +722,16 @@ impl Rope {
 /// `(chunk_count, largest_chunk_bytes)`. For hosts deciding
 /// rope-vs-string before committing.
 pub fn chunk_plan(text: &str) -> (usize, usize) {
-    let parts = chunk_text(text);
-    let largest = parts.iter().map(|p| p.len()).max().unwrap_or(0);
-    (parts.len(), largest)
+    // Cut offsets only: materialising every chunk string to
+    // count them copied the whole (uncapped) input.
+    let cuts = chunk_cuts(text);
+    let mut prev = 0usize;
+    let mut largest = 0usize;
+    for cut in &cuts {
+        largest = largest.max(cut - prev);
+        prev = *cut;
+    }
+    (cuts.len(), largest)
 }
 
 /// Recommend a storage core for a document profile. Honest

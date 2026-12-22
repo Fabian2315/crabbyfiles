@@ -469,7 +469,7 @@ mod tests {
         png.extend(png_chunk(b"prVt", b"gps-secret"));
         png.extend(png_chunk(
             b"IDAT",
-            &[0x78, 0x01, 1, 4, 0, 0xFB, 0xFF, 0, 255, 0, 0, 0, 0, 0, 1],
+            &[0x78, 0x01, 1, 4, 0, 0xFB, 0xFF, 0, 255, 0, 0, 3, 1, 1, 0],
         ));
         png.extend(png_chunk(b"IEND", &[]));
         png.extend(b"appended");
@@ -612,6 +612,7 @@ mod tests {
         padded[2] = 1;
         padded[3] = 8;
         padded[65] = 3;
+        padded[68] = 1;
         padded[66] = 200; // bpl 200 for w=1
         for _ in 0..3 {
             padded.extend([0xC0 | 63, 7, 0xC0 | 63, 7, 0xC0 | 63, 7, 0xC0 | 11, 7]);

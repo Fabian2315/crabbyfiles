@@ -454,12 +454,12 @@ impl Diff {
             let old_disp = if hunk.old_count == 0 {
                 hunk.old_start
             } else {
-                hunk.old_start + 1
+                hunk.old_start.saturating_add(1)
             };
             let new_disp = if hunk.new_count == 0 {
                 hunk.new_start
             } else {
-                hunk.new_start + 1
+                hunk.new_start.saturating_add(1)
             };
             out.push_str(&format!(
                 "@@ -{},{} +{},{} @@\n",
@@ -471,7 +471,9 @@ impl Diff {
                         out.push(' ');
                         out.push_str(self.old_lines.get(old).map_or("", String::as_str));
                         out.push('\n');
-                        if old + 1 == self.old_lines.len() && !self.old_trailing_newline {
+                        if old.checked_add(1) == Some(self.old_lines.len())
+                            && !self.old_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
@@ -479,7 +481,9 @@ impl Diff {
                         out.push('-');
                         out.push_str(self.old_lines.get(old).map_or("", String::as_str));
                         out.push('\n');
-                        if old + 1 == self.old_lines.len() && !self.old_trailing_newline {
+                        if old.checked_add(1) == Some(self.old_lines.len())
+                            && !self.old_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
@@ -487,7 +491,9 @@ impl Diff {
                         out.push('+');
                         out.push_str(self.new_lines.get(new).map_or("", String::as_str));
                         out.push('\n');
-                        if new + 1 == self.new_lines.len() && !self.new_trailing_newline {
+                        if new.checked_add(1) == Some(self.new_lines.len())
+                            && !self.new_trailing_newline
+                        {
                             out.push_str("\\ No newline at end of file\n");
                         }
                     }
@@ -739,5 +745,27 @@ mod tests {
             // Reconstruction matches b up to CRLF normalisation.
             assert_eq!(d.reconstruct_new(), b.replace("\r\n", "\n"));
         }
+    }
+    #[test]
+    fn proof7_forged_diff_render_does_not_panic() {
+        // render_unified did old+1/new+1 on forged op indices:
+        // overflow panic in debug, wrap in release.
+        let d = Diff {
+            old_lines: vec![],
+            new_lines: vec![],
+            ops: vec![
+                DiffOp::Delete { old: usize::MAX },
+                DiffOp::Insert { new: usize::MAX },
+                DiffOp::Equal {
+                    old: usize::MAX,
+                    new: usize::MAX,
+                },
+            ],
+            coarse: false,
+            old_trailing_newline: false,
+            new_trailing_newline: false,
+        };
+        let out = d.render_unified("a", "b", 0);
+        assert!(out.contains("@@"));
     }
 }

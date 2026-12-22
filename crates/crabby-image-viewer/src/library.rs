@@ -179,6 +179,33 @@ impl Default for PhotoLibrary {
     }
 }
 
+/// Lexically normalized path identity: `.` and resolvable
+/// `..` components collapse, so a sidecar written for
+/// `/pics/a.jpg` still matches a gallery opened as
+/// `/pics/sub/../a.jpg`. Exact PathBuf equality lost all
+/// curation on a respelled path and the next save clobbered
+/// the sidecar with the empty state. (No filesystem access:
+/// symlinks/relative-vs-absolute remain distinct spellings.)
+pub(crate) fn normalized_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 impl PhotoLibrary {
     pub fn new() -> Self {
         PhotoLibrary {
@@ -212,7 +239,7 @@ impl PhotoLibrary {
     /// Insert, assigning a stable id. Duplicate paths are rejected
     /// (returns the existing id) so rescans are idempotent.
     pub fn insert(&mut self, mut photo: PhotoEntry) -> u64 {
-        if let Some(&idx) = self.path_index.get(&photo.path) {
+        if let Some(&idx) = self.path_index.get(&normalized_path(&photo.path)) {
             return self.photos[idx].id;
         }
         photo.id = self.next_id;
@@ -220,7 +247,7 @@ impl PhotoLibrary {
         photo.rating = photo.rating.min(5);
         let id = photo.id;
         self.path_index
-            .insert(photo.path.clone(), self.photos.len());
+            .insert(normalized_path(&photo.path), self.photos.len());
         self.photos.push(photo);
         id
     }
@@ -233,7 +260,7 @@ impl PhotoLibrary {
                 .photos
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (p.path.clone(), i))
+                .map(|(i, p)| (normalized_path(&p.path), i))
                 .collect();
         }
         for album in &mut self.user_albums {
@@ -309,6 +336,21 @@ impl PhotoLibrary {
     ///   album <name> <member path>...
     /// Only photos with curation worth saving are written.
     pub fn to_sidecar(&self) -> String {
+        self.serialize_sidecar(false)
+            .unwrap_or_else(|_| "crabby-library 1\n".to_string())
+    }
+
+    /// Like [`PhotoLibrary::to_sidecar`], but an error when
+    /// any curation would be dropped at the writer caps
+    /// (lines/bytes/albums/members/tags/over-long paths):
+    /// the truncating writer plus a loadability-only check
+    /// reported a successful save while silently losing
+    /// the overflow favorites and every album after them.
+    pub fn to_sidecar_checked(&self) -> Result<String, String> {
+        self.serialize_sidecar(true)
+    }
+
+    fn serialize_sidecar(&self, checked: bool) -> Result<String, String> {
         fn esc(s: &str) -> String {
             s.replace('\\', "\\\\")
                 .replace('\t', "\\t")
@@ -350,6 +392,7 @@ impl PhotoLibrary {
             (out.len() <= MAX_SIDECAR_FIELD_BYTES).then_some(out)
         }
         let mut out = String::from("crabby-library 1\n");
+        let mut truncated = false;
         // Writer budget mirrors the loader caps (lines and
         // total bytes): emitting past them produced a
         // sidecar the next load rejects whole, losing all
@@ -371,8 +414,12 @@ impl PhotoLibrary {
                 continue;
             }
             let Some(path_field) = esc_path(&p.path) else {
+                truncated = true;
                 continue;
             };
+            if p.rating > 5 {
+                truncated = true;
+            }
             let mut line = format!(
                 "photo\t{}\t{}\t{}",
                 path_field,
@@ -392,6 +439,14 @@ impl PhotoLibrary {
                     || written_tags >= MAX_PHOTO_TAGS
                     || !seen_tags.insert(tag.to_ascii_lowercase())
                 {
+                    // A tag that only differs by surrounding
+                    // whitespace round-trips trimmed; any
+                    // other drop is curation loss.
+                    if tag.is_empty() && p.tags.iter().any(|t| t.trim().is_empty()) {
+                        truncated = true;
+                    } else if !tag.is_empty() {
+                        truncated = true;
+                    }
                     continue;
                 }
                 line.push('\t');
@@ -399,6 +454,7 @@ impl PhotoLibrary {
                 written_tags += 1;
             }
             if !push_line(&mut out, line) {
+                truncated = true;
                 break;
             }
         }
@@ -406,12 +462,16 @@ impl PhotoLibrary {
         // member (albums x catalog was quadratic).
         let by_id: HashMap<u64, &PhotoEntry> = self.photos.iter().map(|p| (p.id, p)).collect();
         let mut seen_albums: std::collections::HashSet<String> = Default::default();
+        if self.user_albums.len() > MAX_LIBRARY_ALBUMS {
+            truncated = true;
+        }
         for album in self.user_albums.iter().take(MAX_LIBRARY_ALBUMS) {
             let name = album.name.trim();
             if name.is_empty()
                 || name.chars().count() > 128
                 || !seen_albums.insert(name.to_ascii_lowercase())
             {
+                truncated = true;
                 continue;
             }
             let mut line = format!("album\t{}", esc(name));
@@ -419,23 +479,34 @@ impl PhotoLibrary {
             let mut written_members = 0;
             for id in album.photo_ids.iter() {
                 if written_members >= MAX_ALBUM_MEMBERS {
+                    truncated = true;
                     break;
                 }
                 if seen_members.insert(*id) {
-                    if let Some(p) = by_id.get(id) {
-                        if let Some(field) = esc_path(&p.path) {
+                    match by_id.get(id).and_then(|p| esc_path(&p.path)) {
+                        Some(field) => {
                             line.push('\t');
                             line.push_str(&field);
                             written_members += 1;
                         }
+                        None => truncated = true,
                     }
+                } else {
+                    truncated = true;
                 }
             }
             if !push_line(&mut out, line) {
+                truncated = true;
                 break;
             }
         }
-        out
+        if checked && truncated {
+            return Err(
+                "library sidecar: curation exceeds sidecar caps; refusing to save a truncated sidecar"
+                    .into(),
+            );
+        }
+        Ok(out)
     }
 
     /// Apply a sidecar written by [`PhotoLibrary::to_sidecar`],
@@ -501,7 +572,7 @@ impl PhotoLibrary {
                         .unwrap_or_default();
                     let additions = members
                         .iter()
-                        .filter_map(|m| self.path_index.get(m))
+                        .filter_map(|m| self.path_index.get(&normalized_path(m)))
                         .filter(|&&idx| !album_ids.contains(&self.photos[idx].id))
                         .count();
                     if existing + additions > MAX_ALBUM_MEMBERS {
@@ -540,7 +611,11 @@ impl PhotoLibrary {
                     self.create_album(&name);
                     let member_ids: Vec<u64> = members
                         .iter()
-                        .filter_map(|member| by_path.get(member).map(|&idx| self.photos[idx].id))
+                        .filter_map(|member| {
+                            by_path
+                                .get(&normalized_path(member))
+                                .map(|&idx| self.photos[idx].id)
+                        })
                         .collect();
                     if let Some(album) = self
                         .user_albums
@@ -633,13 +708,38 @@ impl PhotoLibrary {
                 photo_ids: top,
             });
         }
-        // Folders, alphabetical.
-        let mut folders: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        // Folders, alphabetical: one per folder *path*.
+        // Keying by basename merged /a/Coast and /b/Coast
+        // into one album; qualify the name when basenames
+        // collide so albums stay unambiguous.
+        let mut folders: BTreeMap<PathBuf, Vec<u64>> = BTreeMap::new();
         for p in &self.photos {
-            folders.entry(p.folder()).or_default().push(p.id);
+            let parent = p
+                .path
+                .parent()
+                .map(|d| normalized_path(d))
+                .unwrap_or_else(|| PathBuf::from("Library"));
+            folders.entry(parent).or_default().push(p.id);
         }
-        for (name, mut ids) in folders {
+        let mut basename_counts: HashMap<String, usize> = HashMap::new();
+        for parent in folders.keys() {
+            let base = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Library".to_string());
+            *basename_counts.entry(base).or_default() += 1;
+        }
+        for (parent, mut ids) in folders {
             by_newest(&mut ids, &self.photos);
+            let base = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Library".to_string());
+            let name = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
+                format!("{base} ({})", parent.display())
+            } else {
+                base
+            };
             albums.push(Album {
                 name,
                 kind: AlbumKind::Folder,
@@ -682,7 +782,14 @@ impl PhotoLibrary {
     /// rejected so the Albums surface stays unambiguous.
     pub fn create_album(&mut self, name: &str) -> bool {
         let name = name.trim();
+        // Smart-album names are reserved: a user album also
+        // called "Favorites" made the Albums surface (and
+        // any name-based lookup) ambiguous.
+        let reserved = ["All Photos", "Favorites", "Top Rated", "Undated"]
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name));
         if name.is_empty()
+            || reserved
             || name.chars().count() > 128
             || self.user_albums.len() >= MAX_LIBRARY_ALBUMS
             || self
@@ -707,7 +814,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name))
+            .find(|a| a.name.eq_ignore_ascii_case(album_name.trim()))
         {
             Some(album) => {
                 // Member cap matches the sidecar loader, so
@@ -728,7 +835,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name))
+            .find(|a| a.name.eq_ignore_ascii_case(album_name.trim()))
         {
             Some(album) => {
                 let before = album.photo_ids.len();
@@ -742,7 +849,7 @@ impl PhotoLibrary {
     pub fn delete_album(&mut self, album_name: &str) -> bool {
         let before = self.user_albums.len();
         self.user_albums
-            .retain(|a| !a.name.eq_ignore_ascii_case(album_name));
+            .retain(|a| !a.name.eq_ignore_ascii_case(album_name.trim()));
         self.user_albums.len() != before
     }
 
@@ -905,7 +1012,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                     return Err("library sidecar: bad photo record".into());
                 }
                 let path = unesc_path(raw_fields[1])?;
-                if raw_fields[1].is_empty() || !seen_photos.insert(path.clone()) {
+                if raw_fields[1].is_empty() || !seen_photos.insert(normalized_path(&path)) {
                     return Err("library sidecar: duplicate/empty photo path".into());
                 }
                 let favorite = match fields[2].as_str() {
@@ -954,7 +1061,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 let mut members = Vec::new();
                 for raw in &raw_fields[2..] {
                     let member = unesc_path(raw)?;
-                    if raw.is_empty() || !seen_members.insert(member.clone()) {
+                    if raw.is_empty() || !seen_members.insert(normalized_path(&member)) {
                         return Err("library sidecar: bad/duplicate album member".into());
                     }
                     members.push(member);

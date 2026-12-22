@@ -1376,7 +1376,17 @@ impl App {
                 // Save validation mirrors the loader: never
                 // persist a sidecar the next load would reject
                 // or truncate (over-cap album/tag/path).
-                let text = self.library.to_sidecar();
+                // Checked writer: a truncating serialize
+                // plus loadability validation reported a
+                // successful save while dropping overflow
+                // curation. Refuse and preserve instead.
+                let text = match self.library.to_sidecar_checked() {
+                    Ok(text) => text,
+                    Err(e) => {
+                        self.status = format!("Library sidecar not saved: {e}");
+                        return;
+                    }
+                };
                 if let Err(e) =
                     crabby_image_viewer::library::PhotoLibrary::validate_sidecar_text(&text)
                 {

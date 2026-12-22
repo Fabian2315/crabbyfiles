@@ -2195,7 +2195,20 @@ pub fn bahai_from_gregorian15(date: CivilDate) -> Option<BahaiDate15> {
 }
 
 pub fn gregorian_from_bahai15(date: BahaiDate15) -> Option<CivilDate> {
-    if date.month > 19 || date.day == 0 || date.day > 19 {
+    // Range-check before any year arithmetic: extreme
+    // forged years panicked on `date.year - 1` and
+    // `start_year + 1` (proof round 7). The Vahid /
+    // Kull-i-Shay fields must agree with the year, as
+    // `bahai_from_gregorian15` derives them.
+    let zero_based = date.year.checked_sub(1)?;
+    if date.year.unsigned_abs() > 20_000
+        || date.month > 19
+        || date.day == 0
+        || date.day > 19
+        || date.year_of_vahid != (zero_based.rem_euclid(19) + 1) as u32
+        || date.vahid != zero_based.rem_euclid(361) / 19 + 1
+        || date.kull_i_shay != zero_based.div_euclid(361) + 1
+    {
         return None;
     }
     // Intercalary length depends on the Gregorian span.

@@ -1786,7 +1786,8 @@ fn bitset_contains(set: &[u64], v: usize) -> bool {
 /// than returning a suboptimal clique.
 pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        // Edges on an empty vertex set are invalid, not ignored.
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
     // Greedy colouring of a candidate list gives per-vertex
@@ -1868,26 +1869,45 @@ pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> 
 /// Returns the cover vertices (sorted).
 pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
+    // A self-loop forces its vertex into every cover; the
+    // adjacency bitsets drop self-loops, so handle them
+    // explicitly instead of reporting a cover that leaves
+    // the loop uncovered.
+    let mut forced = vec![false; n];
+    for &(u, v) in edges {
+        if u == v {
+            forced[u] = true;
+        }
+    }
+    let remaining: Vec<usize> = (0..n).filter(|v| !forced[*v]).collect();
+    let mut remap = vec![usize::MAX; n];
+    for (new, &old) in remaining.iter().enumerate() {
+        remap[old] = new;
+    }
     let mut complement_edges = Vec::new();
-    for u in 0..n {
-        for v in (u + 1)..n {
+    for (i, &u) in remaining.iter().enumerate() {
+        for (j, &v) in remaining.iter().enumerate().skip(i + 1) {
             if !bitset_contains(&adj[u], v) {
-                complement_edges.push((u, v));
+                complement_edges.push((i, j));
             }
         }
     }
-    let independent = maximum_clique(n, &complement_edges)?;
-    let in_set: Vec<bool> = {
-        let mut flags = vec![false; n];
-        for v in independent {
-            flags[v] = true;
+    let independent = maximum_clique(remaining.len(), &complement_edges)?;
+    let mut in_independent = vec![false; remaining.len()];
+    for v in independent {
+        in_independent[v] = true;
+    }
+    let mut cover: Vec<usize> = (0..n).filter(|v| forced[*v]).collect();
+    for (i, &old) in remaining.iter().enumerate() {
+        if !in_independent[i] {
+            cover.push(old);
         }
-        flags
-    };
-    Some((0..n).filter(|v| !in_set[*v]).collect())
+    }
+    cover.sort_unstable();
+    Some(cover)
 }
 
 /// Exact chromatic number and a witnessing colouring, by DSATUR
@@ -1895,7 +1915,12 @@ pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<us
 /// `(chromatic_number, colours)` with colours in `0..chi`.
 pub fn chromatic_number(n: usize, edges: &[(usize, usize)]) -> Option<(usize, Vec<usize>)> {
     if n == 0 {
-        return Some((0, Vec::new()));
+        return edges.is_empty().then_some((0, Vec::new()));
+    }
+    // A self-loop is uncolourable; dropping it reported a
+    // colouring of a graph that has none.
+    if edges.iter().any(|&(u, v)| u == v) {
+        return None;
     }
     if n > 64 {
         return None; // exact colouring budget guard
@@ -2025,6 +2050,14 @@ pub fn chromatic_number(n: usize, edges: &[(usize, usize)]) -> Option<(usize, Ve
 /// `0..universe` is in no set (or budgets are exceeded).
 pub fn minimum_set_cover(universe: usize, sets: &[Vec<usize>]) -> Option<Vec<usize>> {
     if universe > MAX_EXACT_VERTICES || sets.len() > 256 {
+        return None;
+    }
+    // Charge every listed element, duplicates included: a
+    // single set repeating one element millions of times
+    // otherwise scans unboundedly under a universe*sets
+    // charge of almost nothing.
+    let listed: usize = sets.iter().map(|set| set.len()).sum();
+    if listed > MAX_GRAPH_WORK {
         return None;
     }
     charge(MAX_GRAPH_WORK, universe.max(1), sets.len().max(1))?;

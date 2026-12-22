@@ -1023,6 +1023,29 @@ mod tests {
 }
 
 #[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_non_once_rule_cannot_consume_same_named_once_rule() {
+        let a = WindowRule::new("X").app(Pattern::contains("aaa"));
+        let b = WindowRule::new("X")
+            .app(Pattern::contains("bbb"))
+            .once(true);
+        let mut set = RuleSet::new(vec![a, b]);
+        let r = set.resolve("aaa", "t");
+        set.mark_fired(&r);
+        let r2 = set.resolve("bbb", "t");
+        assert_eq!(
+            r2.matched_rules,
+            vec!["X".to_string()],
+            "once rule consumed by namesake"
+        );
+        set.mark_fired(&r2);
+        assert!(set.resolve("bbb", "t").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod proof80_tests {
     use super::*;
 

@@ -655,6 +655,18 @@ pub fn cam16_canvas_report(canvas: &Canvas, viewing: &Cam16Viewing) -> Option<Ca
     let mut chromatic = 0usize;
     let mut quadrants = [0usize; 4];
     for &px in &canvas.pixels {
+        // Premultiply by alpha: alpha-0 stored RGB is
+        // invisible and must not report as chromatic
+        // (proof round 7).
+        let a = (px >> 24) as f64 / 255.0;
+        let px = if a == 0.0 {
+            0
+        } else if a < 1.0 {
+            let ch = |shift: u32| (((px >> shift) & 0xff) as f64 * a).round() as u32;
+            (px & 0xff00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+        } else {
+            px
+        };
         let cam = forward_derived(argb_to_xyz(px), &der)?;
         sum_j += cam.j;
         sum_c += cam.c;

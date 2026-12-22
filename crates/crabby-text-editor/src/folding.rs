@@ -122,19 +122,40 @@ fn bracket_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
     }
     let mut out = Vec::new();
     let mut stack: Vec<(u8, usize)> = Vec::new(); // (opener, line)
+                                                  // Per-opener counts: a mismatched closer whose opener is
+                                                  // absent must not rescan the whole stack (quadratic on a
+                                                  // flood of one opener + another closer). A found match
+                                                  // pops everything above it, so the search is amortised.
+    let mut open_counts = [0usize; 3];
+    let count_idx = |b: u8| match b {
+        b'{' => 0,
+        b'[' => 1,
+        _ => 2,
+    };
     let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         for ev in bracket_events(line, lang, &mut in_block_comment) {
             match ev {
-                BracketEvent::Open(b) => stack.push((b, idx)),
+                BracketEvent::Open(b) => {
+                    open_counts[count_idx(b)] += 1;
+                    stack.push((b, idx));
+                }
                 BracketEvent::Close(b) => {
                     let want = match b {
                         b'}' => b'{',
                         b']' => b'[',
                         _ => b'(',
                     };
-                    if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
+                    let found = if open_counts[count_idx(want)] > 0 {
+                        stack.iter().rposition(|&(o, _)| o == want)
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = found {
                         let (_, start) = stack[pos];
+                        for &(o, _) in &stack[pos..] {
+                            open_counts[count_idx(o)] -= 1;
+                        }
                         stack.truncate(pos);
                         if idx > start {
                             let kind = if want == b'{' {
@@ -360,13 +381,20 @@ fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
     ];
     let mut out = Vec::new();
     let mut stack: Vec<(String, usize)> = Vec::new();
+    // Open-tag counts per name, as in bracket_folds: a closer
+    // with no matching opener must not rescan the stack.
+    let mut open_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut in_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         let b = line.as_bytes();
         let mut i = 0;
         while i < b.len() {
             if in_comment {
-                if line[i..].starts_with("-->") {
+                // Byte compare: i advances bytewise through
+                // multibyte comment text; line[i..] panics
+                // mid-char.
+                if b[i..].starts_with(b"-->") {
                     in_comment = false;
                     i += 3;
                 } else {
@@ -416,14 +444,25 @@ fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
                 continue;
             }
             if closing {
-                if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
+                let found = if open_counts.get(&name).copied().unwrap_or(0) > 0 {
+                    stack.iter().rposition(|(n, _)| *n == name)
+                } else {
+                    None
+                };
+                if let Some(pos) = found {
                     let start = stack[pos].1;
+                    for (n, _) in &stack[pos..] {
+                        if let Some(c) = open_counts.get_mut(n) {
+                            *c -= 1;
+                        }
+                    }
                     stack.truncate(pos);
                     if idx > start + 1 {
                         out.push((start, idx - 1, FoldKind::Tag));
                     }
                 }
             } else if !inner.ends_with('/') && !VOID.contains(&name.as_str()) {
+                *open_counts.entry(name.clone()).or_insert(0) += 1;
                 stack.push((name, idx));
             }
         }
@@ -1669,5 +1708,23 @@ mod leap8_tests {
         let folds = compute_folds(&doc);
         assert_eq!(folds.len(), 20_000);
         assert_eq!(state.visible_lines(&folds, 60_000).len(), 60_000);
+    }
+    #[test]
+    fn proof7_html_comment_multibyte_and_mismatched_floods() {
+        // tag_folds advanced byte-by-byte inside <!-- --> and
+        // sliced line[i..]: panic on multibyte comment text.
+        let doc = Document::from_path(
+            std::path::PathBuf::from("a.html"),
+            "<!-- café 🦀 -->\n<div>\n<p>x</p>\n</div>\n".to_string(),
+        );
+        let _ = compute_folds(&doc);
+        // Mismatched closers rescanned the whole opener stack
+        // per closer (bracket and tag folds): quadratic floods.
+        let text = "(\n".repeat(60_000) + &"]\n".repeat(60_000);
+        let doc = Document::from_path(std::path::PathBuf::from("x.rs"), text);
+        assert!(compute_folds(&doc).is_empty());
+        let text = "<div>\n".repeat(60_000) + &"</span>\n".repeat(60_000);
+        let doc = Document::from_path(std::path::PathBuf::from("a.html"), text);
+        assert!(compute_folds(&doc).is_empty());
     }
 }

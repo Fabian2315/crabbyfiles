@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use crate::backend::{execute_and_apply, CommandRunner, SystemRunner};
 use crate::model::{
     AccessNode, Change, MutationPlan, PowerProfile, QuickState, ScheduleStatus, Slider, Toggle,
+    UndoEntry,
 };
 use crate::tray::{TrayItem, TrayRegistry};
 
@@ -93,7 +94,7 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
-    undo_stack: Vec<Change>,
+    undo_stack: Vec<UndoEntry>,
     runner: Box<dyn CommandRunner + Send>,
     sysfs_root: PathBuf,
     dry_run: bool,
@@ -333,6 +334,7 @@ impl AgentApi {
             self.log(now, action, note.clone(), true, "");
             return Ok(note);
         };
+        let prior = self.state.clone();
         let (outcome, inverse) = execute_and_apply(
             &mut self.state,
             &plan,
@@ -345,7 +347,7 @@ impl AgentApi {
                 if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
                     self.undo_stack.remove(0);
                 }
-                self.undo_stack.push(inverse);
+                self.undo_stack.push(UndoEntry { inverse, prior });
                 let note = format!("{desc} ({})", outcome.label());
                 self.log(
                     now,
@@ -505,6 +507,12 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
+        // Out-of-range minute is a broken clock, not midnight:
+        // wrapping it would report schedules active on a
+        // reading that never happened (reconcile agrees).
+        if minute_of_day >= 24 * 60 {
+            return Err(format!("minute_of_day {minute_of_day} out of range"));
+        }
         Ok(self.state.schedule_status(minute_of_day))
     }
 
@@ -533,7 +541,8 @@ impl AgentApi {
         // Confirmation gate, checked against the pending
         // inverse before popping it: a refused undo changes
         // no state and keeps its entry for a confirmed retry.
-        if let Some(inverse) = self.undo_stack.last() {
+        if let Some(entry) = self.undo_stack.last() {
+            let inverse = &entry.inverse;
             let is_system = match inverse {
                 Change::Toggle(t, _) => t.is_system(),
                 _ => true,
@@ -545,14 +554,18 @@ impl AgentApi {
             }
         }
         match self.undo_stack.pop() {
-            Some(inverse) => {
+            Some(entry) => {
+                let UndoEntry { inverse, prior } = entry;
                 let desc = inverse.describe();
-                // The inverse goes through the same backend;
-                // a failed undo keeps its stack entry so the
-                // user can retry instead of losing the restore.
-                let Some(plan) = self.state.plan(inverse.clone()) else {
-                    self.log(now, "undo", format!("Already restored: {desc}"), true, "");
-                    return Ok(format!("Undone: {desc} (already in that state)"));
+                // The inverse goes through the same backend,
+                // forced: the model may already equal the
+                // inverse while side-effect fields (saved
+                // radios, mute) still need restoring, and
+                // hardware may differ from both. A failed undo
+                // keeps its stack entry for retry.
+                let Some(plan) = self.state.plan_forced(inverse.clone()) else {
+                    self.undo_stack.push(UndoEntry { inverse, prior });
+                    return Err(format!("undo of {desc} could not be planned; entry kept"));
                 };
                 let (outcome, applied) = execute_and_apply(
                     &mut self.state,
@@ -563,12 +576,13 @@ impl AgentApi {
                 );
                 match applied {
                     Some(_) => {
+                        self.state.restore_undo_fields(&prior);
                         let note = format!("Restored: {desc} ({})", outcome.label());
                         self.log(now, "undo", note, true, "");
                         Ok(format!("Undone: {desc} ({})", outcome.label()))
                     }
                     None => {
-                        self.undo_stack.push(inverse);
+                        self.undo_stack.push(UndoEntry { inverse, prior });
                         let note = format!(
                             "undo of {desc} not applied: {}; entry kept for retry",
                             outcome.label()
@@ -784,6 +798,62 @@ mod proof5_tests {
         assert!(a.undo(1).is_err(), "unconfirmed system undo must refuse");
         assert!(!a.state.wifi, "refused undo must not change state");
         assert_eq!(a.undo_depth(), 1);
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    fn api() -> AgentApi {
+        AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+        .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"))
+    }
+    #[test]
+    fn proof7_undo_restores_side_effects() {
+        let mut a = api(); // wifi on, bt off, airplane off
+        let initial = a.state.clone();
+        a.set_toggle(0, "airplane", true, true).unwrap();
+        a.set_toggle(1, "wifi", true, true).unwrap(); // exits airplane, clears saved
+        a.undo_confirmed(2, true).unwrap();
+        a.undo_confirmed(3, true).unwrap();
+        assert_eq!(a.state.wifi, initial.wifi);
+        assert_eq!(a.state.bluetooth, initial.bluetooth);
+        assert_eq!(a.state.airplane, initial.airplane);
+        assert_eq!(a.state.saved_radios(), initial.saved_radios());
+    }
+    #[test]
+    fn proof7_undo_restores_mute_side_effect() {
+        let mut a = api();
+        a.set_muted(0, true, true).unwrap();
+        a.set_slider(1, "volume", 60, true).unwrap(); // clears mute
+        assert!(!a.state.muted);
+        a.undo_confirmed(2, true).unwrap();
+        assert!(a.state.muted, "undo of volume did not restore mute");
+        assert_eq!(a.state.volume, 45);
+    }
+    #[test]
+    fn proof7_schedule_status_rejects_out_of_range_minute() {
+        let mut a = api();
+        a.state.night_schedule = Some(crate::model::DaySchedule::new(19 * 60, 7 * 60));
+        assert!(a.schedule_status(1440).is_err());
+        assert!(a.schedule_status(u32::MAX).is_err());
+        assert!(a.schedule_status(0).is_ok());
     }
 }
 

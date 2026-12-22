@@ -44,6 +44,10 @@ pub const MAX_KRYLOV_DIM: usize = 128;
 pub const MAX_KRYLOV_STEPS: usize = 128;
 pub const MAX_GMRES_ITERATIONS: usize = 4_096;
 pub const MAX_MATCHING_SIZE: usize = 512;
+/// Combined voting/matching work budget (ballots x
+/// candidates^2 comparisons, Floyd-Warshall cells, proposal
+/// scans), in the same units as the automaton budget.
+const MAX_VOTING_WORK: u128 = 64_000_000;
 pub const MAX_KEMENY_CANDIDATES: usize = 8;
 pub const MAX_AUTOMATON_STATES: usize = 2_048;
 pub const MAX_REGEX_PATTERN: usize = 1_024;
@@ -1259,6 +1263,12 @@ pub fn hospital_residents(
     }
     validate_preferences(resident_prefs, nh)?;
     validate_preferences(hospital_prefs, nr)?;
+    // Each proposal scans the hospital's held list to find
+    // the worst resident: proposals x held worst case.
+    let max_held = capacities.iter().copied().max().unwrap_or(0).min(nr);
+    if nr as u128 * nh as u128 * max_held.max(1) as u128 > MAX_VOTING_WORK {
+        return None;
+    }
     let h_rank = rank_table(hospital_prefs, nr);
     let mut next_proposal = vec![0usize; nr];
     let mut held: Vec<Vec<usize>> = vec![Vec::new(); nh];
@@ -1322,6 +1332,11 @@ pub fn borda_scores(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<u64
 /// `i` above `j`.
 pub fn pairwise_wins(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<Vec<u64>>> {
     validate_ballots(ballots, candidates)?;
+    // ballots x candidates^2 inner comparisons: 512x512 at
+    // the caps is 1.3e8, past the combined work budget.
+    if ballots.len() as u128 * (candidates as u128).pow(2) > MAX_VOTING_WORK {
+        return None;
+    }
     let ranks = rank_table(ballots, candidates);
     let mut wins = vec![vec![0u64; candidates]; candidates];
     for rank in &ranks {
@@ -1352,6 +1367,10 @@ pub fn condorcet_winner(ballots: &[Vec<usize>], candidates: usize) -> Option<Opt
 /// strengths by widest-path Floyd–Warshall over pairwise
 /// margins; ties broken by candidate index for determinism.
 pub fn schulze_ranking(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<usize>> {
+    // Floyd-Warshall is candidates^3 even for one ballot.
+    if (candidates as u128).pow(3) > MAX_VOTING_WORK {
+        return None;
+    }
     let wins = pairwise_wins(ballots, candidates)?;
     let mut p = vec![vec![0i64; candidates]; candidates];
     for i in 0..candidates {
@@ -1385,6 +1404,11 @@ pub fn schulze_ranking(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<
 /// still standing (ties: highest index eliminated first,
 pub fn instant_runoff(ballots: &[Vec<usize>], candidates: usize) -> Option<(usize, Vec<usize>)> {
     validate_ballots(ballots, candidates)?;
+    // Each round rescans every ballot for its first standing
+    // candidate: rounds x ballots x candidates worst case.
+    if candidates as u128 * ballots.len() as u128 * candidates as u128 > MAX_VOTING_WORK {
+        return None;
+    }
     let mut alive = vec![true; candidates];
     let mut eliminated = Vec::new();
     loop {
@@ -1606,7 +1630,7 @@ impl Dfa {
 /// DFA or over-long text.
 pub fn dfa_accepts(dfa: &Dfa, text: &str) -> Option<bool> {
     dfa.validate()?;
-    if text.chars().count() > MAX_AUTOMATON_TEXT {
+    if text.chars().take(MAX_AUTOMATON_TEXT + 1).count() > MAX_AUTOMATON_TEXT {
         return None;
     }
     let mut state = dfa.start;
@@ -1631,7 +1655,44 @@ pub fn dfa_complete(dfa: &Dfa) -> Option<Dfa> {
         return Some(dfa.clone());
     }
     if n + 1 > MAX_AUTOMATON_STATES {
-        return None;
+        // Prune unreachable states first: a machine at the
+        // state cap whose reachable part is tiny (the rest
+        // unreachable) was refused a sink it easily fits
+        // after pruning. Language is unchanged.
+        let mut reachable = vec![false; n];
+        let mut stack = vec![dfa.start];
+        reachable[dfa.start] = true;
+        while let Some(state) = stack.pop() {
+            for t in dfa.transitions[state].iter().flatten() {
+                if !reachable[*t] {
+                    reachable[*t] = true;
+                    stack.push(*t);
+                }
+            }
+        }
+        let kept: Vec<usize> = (0..n).filter(|&state| reachable[state]).collect();
+        if kept.len() + 1 > MAX_AUTOMATON_STATES {
+            return None;
+        }
+        let mut remap = vec![usize::MAX; n];
+        for (new, &old) in kept.iter().enumerate() {
+            remap[old] = new;
+        }
+        let pruned = Dfa {
+            alphabet: dfa.alphabet.clone(),
+            transitions: kept
+                .iter()
+                .map(|&state| {
+                    dfa.transitions[state]
+                        .iter()
+                        .map(|t| t.map(|t| remap[t]))
+                        .collect()
+                })
+                .collect(),
+            start: remap[dfa.start],
+            accept: kept.iter().map(|&state| dfa.accept[state]).collect(),
+        };
+        return dfa_complete(&pruned);
     }
     let sink = n;
     let mut transitions: Vec<Vec<Option<usize>>> = dfa
@@ -1744,9 +1805,18 @@ pub fn dfa_minimize(dfa: &Dfa) -> Option<Dfa> {
             }
         }
     }
-    // Partition refinement over reachable states.
+    // Partition refinement over reachable states. Moore's
+    // algorithm can split one state per round (a chain DFA),
+    // so charge each round's signature work against the
+    // automaton budget and refuse rather than grind through
+    // ~n rounds of n x width signatures.
     let mut block: Vec<usize> = (0..n).map(|s| if full.accept[s] { 1 } else { 0 }).collect();
+    let mut work: u128 = 0;
     loop {
+        work += n as u128 * width as u128;
+        if work > MAX_AUTOMATON_WORK {
+            return None;
+        }
         let mut signatures: BTreeMap<(bool, Vec<usize>), usize> = BTreeMap::new();
         let mut next_block = vec![0usize; n];
         for s in 0..n {
@@ -1816,9 +1886,46 @@ pub fn dfa_minimize(dfa: &Dfa) -> Option<Dfa> {
 /// Language equivalence of two DFAs (shared alphabet), by
 /// searching the product for a distinguishing pair.
 pub fn dfa_equivalent(a: &Dfa, b: &Dfa) -> Option<bool> {
-    let diff = dfa_difference(a, b)?;
-    let diff2 = dfa_difference(b, a)?;
-    Some(dfa_is_empty(&diff)? && dfa_is_empty(&diff2)?)
+    a.validate()?;
+    b.validate()?;
+    if a.alphabet != b.alphabet {
+        return None;
+    }
+    // BFS over state pairs searching for an accept mismatch,
+    // instead of materialising both difference machines:
+    // the product-output state cap refused pairs whose
+    // languages differ on the empty string (2048- vs
+    // 2047-state cycles, product period ~4.2M). Missing
+    // transitions are a shared rejecting sink (`None`).
+    // Only exhausting the work budget without a mismatch is
+    // an honest refusal.
+    let width = a.alphabet.len();
+    let step = |dfa: &Dfa, state: Option<usize>, sym: usize| -> Option<usize> {
+        state.and_then(|state| dfa.transitions[state][sym])
+    };
+    let accepts =
+        |dfa: &Dfa, state: Option<usize>| -> bool { state.is_some_and(|state| dfa.accept[state]) };
+    let mut seen: BTreeSet<(Option<usize>, Option<usize>)> = BTreeSet::new();
+    let mut queue: VecDeque<(Option<usize>, Option<usize>)> = VecDeque::new();
+    seen.insert((Some(a.start), Some(b.start)));
+    queue.push_back((Some(a.start), Some(b.start)));
+    let mut work: u128 = 0;
+    while let Some((sa, sb)) = queue.pop_front() {
+        if accepts(a, sa) != accepts(b, sb) {
+            return Some(false);
+        }
+        work += width as u128;
+        if work > MAX_AUTOMATON_WORK {
+            return None;
+        }
+        for sym in 0..width {
+            let pair = (step(a, sa, sym), step(b, sb, sym));
+            if seen.insert(pair) {
+                queue.push_back(pair);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Is the language empty (no accepting state reachable)?
@@ -1879,18 +1986,30 @@ pub fn dfa_shortest_accepted(dfa: &Dfa) -> Option<Option<String>> {
 /// from the start on a path that can still reach acceptance.
 pub fn dfa_language_finite(dfa: &Dfa) -> Option<bool> {
     let n = dfa.validate()?;
-    // States that can reach acceptance (reverse BFS).
-    let mut can_accept = dfa.accept.clone();
-    loop {
-        let mut changed = false;
-        for s in 0..n {
-            if !can_accept[s] && dfa.transitions[s].iter().flatten().any(|&t| can_accept[t]) {
-                can_accept[s] = true;
-                changed = true;
+    // Reverse adjacency, built once: the previous fixpoint
+    // rescanned every state x symbol per pass and propagated
+    // one state per pass on a chain (~n^2 x width checks),
+    // and Kahn pruning rescanned all predecessors per state.
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (s, row) in dfa.transitions.iter().enumerate() {
+        for t in row.iter().flatten() {
+            // One entry per (predecessor, state) pair however
+            // many symbols realise the edge; Kahn pruning
+            // subtracts the symbol count itself.
+            if predecessors[*t].last() != Some(&s) {
+                predecessors[*t].push(s);
             }
         }
-        if !changed {
-            break;
+    }
+    // States that can reach acceptance (reverse BFS).
+    let mut can_accept = dfa.accept.clone();
+    let mut stack: Vec<usize> = (0..n).filter(|&s| can_accept[s]).collect();
+    while let Some(s) = stack.pop() {
+        for &pred in &predecessors[s] {
+            if !can_accept[pred] {
+                can_accept[pred] = true;
+                stack.push(pred);
+            }
         }
     }
     // Reachable-from-start states on accepting paths; a cycle
@@ -1924,15 +2043,17 @@ pub fn dfa_language_finite(dfa: &Dfa) -> Option<bool> {
     let mut pruned = vec![false; n];
     while let Some(s) = queue.pop_front() {
         pruned[s] = true;
-        for p in 0..n {
-            if relevant[p] && !pruned[p] && dfa.transitions[p].iter().flatten().any(|&t| t == s) {
-                out_degree[p] -= dfa.transitions[p]
+        for &pred in &predecessors[s] {
+            if relevant[pred] && !pruned[pred] {
+                // Each predecessor edge into s was counted in
+                // out_degree[pred] once per symbol.
+                out_degree[pred] -= dfa.transitions[pred]
                     .iter()
                     .flatten()
                     .filter(|&&t| t == s)
                     .count();
-                if out_degree[p] == 0 {
-                    queue.push_back(p);
+                if out_degree[pred] == 0 {
+                    queue.push_back(pred);
                 }
             }
         }
@@ -1950,24 +2071,63 @@ pub fn dfa_count_accepted(dfa: &Dfa, length: usize) -> Option<u128> {
     if length as u128 * n as u128 * dfa.alphabet.len() as u128 > MAX_AUTOMATON_WORK {
         return None;
     }
-    let mut counts = vec![0u128; n];
-    counts[dfa.start] = 1;
+    // Only states that can still reach acceptance contribute;
+    // counting a dead branch too overflowed u128 and refused
+    // representable answers (one accepted string, dead count
+    // 2^k - 1). Counts saturate with an overflow taint that
+    // propagates along transitions: a tainted accepting
+    // total refuses, an untainted one is exact.
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (state, row) in dfa.transitions.iter().enumerate() {
+        for t in row.iter().flatten() {
+            if predecessors[*t].last() != Some(&state) {
+                predecessors[*t].push(state);
+            }
+        }
+    }
+    let mut can_accept = dfa.accept.clone();
+    let mut stack: Vec<usize> = (0..n).filter(|&state| can_accept[state]).collect();
+    while let Some(state) = stack.pop() {
+        for &pred in &predecessors[state] {
+            if !can_accept[pred] {
+                can_accept[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    if !can_accept[dfa.start] {
+        return Some(0);
+    }
+    // (count, tainted) per state.
+    let mut counts: Vec<(u128, bool)> = vec![(0, false); n];
+    counts[dfa.start] = (1, false);
     for _ in 0..length {
-        let mut next = vec![0u128; n];
-        for s in 0..n {
-            if counts[s] == 0 {
+        let mut next: Vec<(u128, bool)> = vec![(0, false); n];
+        for state in 0..n {
+            let (count, tainted) = counts[state];
+            if count == 0 || !can_accept[state] {
                 continue;
             }
-            for t in dfa.transitions[s].iter().flatten() {
-                next[*t] = next[*t].checked_add(counts[s])?;
+            for t in dfa.transitions[state].iter().flatten() {
+                if !can_accept[*t] {
+                    continue;
+                }
+                let entry = &mut next[*t];
+                let (sum, overflow) = entry.0.overflowing_add(count);
+                entry.0 = if overflow { u128::MAX } else { sum };
+                entry.1 = entry.1 || tainted || overflow;
             }
         }
         counts = next;
     }
-    let mut total = 0u128;
-    for s in 0..n {
-        if dfa.accept[s] {
-            total = total.checked_add(counts[s])?;
+    let mut total: u128 = 0;
+    for state in 0..n {
+        if dfa.accept[state] {
+            let (count, tainted) = counts[state];
+            if tainted {
+                return None;
+            }
+            total = total.checked_add(count)?;
         }
     }
     Some(total)
@@ -2048,7 +2208,7 @@ impl Nfa {
 /// Does the epsilon-NFA accept `text` (subset simulation)?
 pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
     nfa.validate()?;
-    if text.chars().count() > MAX_AUTOMATON_TEXT {
+    if text.chars().take(MAX_AUTOMATON_TEXT + 1).count() > MAX_AUTOMATON_TEXT {
         return None;
     }
     // Edge-visit work budget: the edge cap alone still
@@ -2093,6 +2253,14 @@ pub fn nfa_to_dfa(nfa: &Nfa) -> Option<Dfa> {
     let mut transitions: Vec<Vec<Option<usize>>> = Vec::new();
     while let Some(set) = queue.pop_front() {
         if sets.len() > MAX_AUTOMATON_STATES {
+            return None;
+        }
+        // Charge the width x |set| cell scans themselves, not
+        // just non-empty cells: empty cells still iterate the
+        // whole subset per symbol, and that scan was uncharged
+        // (269M iterations under a ~1M charge at the caps).
+        work += width as u128 * set.len() as u128;
+        if work > MAX_AUTOMATON_WORK {
             return None;
         }
         let mut row = vec![None; width];
@@ -2309,6 +2477,12 @@ impl RegexParser {
                         set.extend([' ', '\t', '\n', '\r']);
                         continue;
                     }
+                    // Control escapes mean the same inside a
+                    // class as outside: [\n] is newline, not
+                    // the letter 'n'.
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
                     other => other,
                 }
             } else {
@@ -2453,41 +2627,99 @@ pub fn regex_search(pattern: &str, text: &str) -> Option<Option<(usize, usize)>>
         return None;
     }
     let nfa = regex_to_nfa(pattern)?;
-    let dfa = nfa_to_dfa(&nfa)?;
-    for start in 0..=chars.len() {
-        let mut state = dfa.start;
-        let mut best: Option<usize> = if dfa.accept[state] { Some(start) } else { None };
-        for end in start..chars.len() {
-            let c = chars[end].1;
-            let idx = match dfa.symbol_index(c) {
-                Some(i) => i,
-                None => break,
-            };
-            match dfa.transitions[state][idx] {
-                Some(next) => {
-                    state = next;
-                    if dfa.accept[state] {
-                        best = Some(end + 1);
-                    }
+    // Single-pass subset simulation with earliest-start tags
+    // instead of restarting a DFA at every position (which
+    // rescanned the tail per start: quadratic in text length,
+    // times a linear alphabet search per character). Each NFA
+    // state carries the earliest start position that can reach
+    // it; a later start reaching the same state is dominated
+    // (same future, worse leftmost claim). Injecting the start
+    // state at every position explores all starts at once.
+    let symbol_index: BTreeMap<char, usize> = nfa
+        .alphabet
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i))
+        .collect();
+    let n_states = nfa.transitions.len();
+    let mut work: u128 = 0;
+    // Epsilon closure over tagged states, propagating the
+    // earliest start along epsilon edges.
+    fn close(nfa: &Nfa, tags: &mut [Option<usize>], work: &mut u128) -> Option<()> {
+        let mut stack: Vec<usize> = (0..tags.len()).filter(|&s| tags[s].is_some()).collect();
+        while let Some(s) = stack.pop() {
+            let start = tags[s]?;
+            *work += nfa.epsilon[s].len() as u128;
+            if *work > MAX_AUTOMATON_WORK {
+                return None;
+            }
+            for &t in &nfa.epsilon[s] {
+                if tags[t].is_none_or(|existing| start < existing) {
+                    tags[t] = Some(start);
+                    stack.push(t);
                 }
-                None => break,
             }
         }
-        if let Some(end) = best {
-            let byte_start = if start < chars.len() {
-                chars[start].0
-            } else {
-                text.len()
-            };
-            let byte_end = if end < chars.len() {
-                chars[end].0
-            } else {
-                text.len()
-            };
-            return Some(Some((byte_start, byte_end)));
-        }
+        Some(())
     }
-    Some(None)
+    let mut tags: Vec<Option<usize>> = vec![None; n_states];
+    let mut best: Option<(usize, usize)> = None; // (start, end) in char positions
+    for pos in 0..=chars.len() {
+        // Inject a fresh start at this position.
+        if tags[nfa.start].is_none_or(|existing| pos < existing) {
+            tags[nfa.start] = Some(pos);
+        }
+        close(&nfa, &mut tags, &mut work)?;
+        for s in 0..n_states {
+            if nfa.accept[s] {
+                if let Some(start) = tags[s] {
+                    let better = match best {
+                        None => true,
+                        Some((bs, be)) => start < bs || (start == bs && pos > be),
+                    };
+                    if better {
+                        best = Some((start, pos));
+                    }
+                }
+            }
+        }
+        // Done when no live tag can beat the recorded match:
+        // every future start is later than `best`'s start, and
+        // no live path carries that start any further.
+        if let Some((bs, _)) = best {
+            if tags.iter().flatten().all(|&start| start > bs) {
+                break;
+            }
+        }
+        if pos == chars.len() {
+            break;
+        }
+        let mut next: Vec<Option<usize>> = vec![None; n_states];
+        if let Some(&idx) = symbol_index.get(&chars[pos].1) {
+            for s in 0..n_states {
+                if let Some(start) = tags[s] {
+                    work += nfa.transitions[s][idx].len() as u128;
+                    if work > MAX_AUTOMATON_WORK {
+                        return None;
+                    }
+                    for &t in &nfa.transitions[s][idx] {
+                        if next[t].is_none_or(|existing| start < existing) {
+                            next[t] = Some(start);
+                        }
+                    }
+                }
+            }
+        }
+        tags = next;
+    }
+    let byte_at = |pos: usize| -> usize {
+        if pos < chars.len() {
+            chars[pos].0
+        } else {
+            text.len()
+        }
+    };
+    Some(best.map(|(start, end)| (byte_at(start), byte_at(end))))
 }
 
 // ----------------------------------------------------------------

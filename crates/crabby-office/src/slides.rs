@@ -6,7 +6,9 @@
 //! `.pptx`/`.odp` writing lives in `crate::export` (see
 //! `GAPS.md`).
 
-use crate::{esc, own_color, own_decimal, own_flag, own_line_ok, split_fields};
+use crate::{
+    esc, own_color, own_decimal, own_flag, own_line_ok, own_seal, own_unseal, split_fields,
+};
 
 pub const CANVAS_W: f32 = 1280.0;
 pub const CANVAS_H: f32 = 720.0;
@@ -775,7 +777,7 @@ impl Deck {
 
     // ---------- IO ----------
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABDECK 1\ntitle|{}\n", esc(&self.title));
+        let mut out = format!("CRABDECK 2\ntitle|{}\n", esc(&self.title));
         for slide in &self.slides {
             out.push_str(&format!(
                 "slide|{}|{}|{}\n",
@@ -812,9 +814,9 @@ impl Deck {
                 }
             }
         }
-        out
+        own_seal(out)
     }
-    /// Strict `CRABDECK 1` reader: the grammar is exactly
+    /// Strict `CRABDECK 2` reader (legacy unsealed `CRABDECK 1` still read): the grammar is exactly
     /// what [`Deck::to_own_format`] emits. A missing/duplicated
     /// title, unknown or blank record, wrong field count,
     /// unknown layout/shape kind/alignment, non-canonical or
@@ -825,17 +827,17 @@ impl Deck {
     /// file spells.
     pub fn from_own_format(s: &str) -> Result<Self, String> {
         fn bad(what: &str) -> String {
-            format!("malformed CRABDECK 1 deck: {what}")
+            format!("malformed CRABDECK deck: {what}")
         }
         // Raw CR is never canonical (the writer escapes it and
         // terminates records with LF only).
         if s.contains('\r') {
             return Err(bad("raw carriage return"));
         }
+        let (s, _sealed) =
+            own_unseal(s, "CRABDECK 1", "CRABDECK 2").map_err(|e| e.replace("file", "deck"))?;
         let mut lines = s.lines();
-        if lines.next() != Some("CRABDECK 1") {
-            return Err("not a CRABDECK 1 deck".into());
-        }
+        lines.next(); // header, validated by own_unseal
         let mut deck = Self {
             title: "Untitled deck".into(),
             slides: Vec::new(),

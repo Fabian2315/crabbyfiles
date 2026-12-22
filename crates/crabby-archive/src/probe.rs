@@ -137,7 +137,8 @@ pub struct ZipProbe {
     pub central_dir_size: u64,
     pub central_dir_offset: u64,
     pub comment_len: usize,
-    /// Entries whose central-directory flag bit 0 (encrypted) is set,
+    /// Entries core classifies as encrypted (method 99 AES,
+    /// flag bit 6 strong, or flag bit 0 traditional),
     /// counted by walking the directory with a hard cap. `None` when
     /// the directory cannot be walked (e.g. it starts on an earlier
     /// disk) — unknown is reported as unknown, never as zero.
@@ -347,14 +348,21 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                     ok = false;
                     break;
                 };
-                if flags & 0x0001 != 0 {
-                    enc += 1;
-                }
-                if flags & 0x0040 != 0 {
-                    strong = true;
-                }
+                // Core's classification, exactly: method 99
+                // is WinZip AES (even with bit 6 set), else
+                // bit 6 is strong, else bit 0 traditional.
+                // Counting bit 0 alone missed AES-without-
+                // bit-0 and strong-only entries, and calling
+                // AES+bit6 "strong" warned unsupported for a
+                // decryptable entry.
                 if method == 99 {
+                    enc += 1;
                     aes_n += 1;
+                } else if flags & 0x0040 != 0 {
+                    enc += 1;
+                    strong = true;
+                } else if flags & 0x0001 != 0 {
+                    enc += 1;
                 }
                 match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
                     Some(next) => pos = next,
@@ -531,6 +539,11 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
     };
     let mut pos = 0usize;
     let mut pending_pax_size: Option<u64> = None;
+    // Global pax (`g`) size applies to every following
+    // entry until overridden, as in core and the strict
+    // audit; walking the header size instead reported
+    // corruption on a clean global-pax shape.
+    let mut global_pax_size: Option<u64> = None;
     loop {
         if probe.headers_scanned >= MAX_PROBE_TAR_HEADERS {
             probe.scan_capped = true;
@@ -573,7 +586,7 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         // in round 3); walking by the header size landed
         // inside the data and reported corruption.
         let is_override = matches!(block[156], b'x' | b'g' | b'L' | b'K' | b'N');
-        if block[156] == b'x' {
+        if matches!(block[156], b'x' | b'g') {
             // Checked: a base-256 header size near u64::MAX
             // overflowed this slice arithmetic (panic).
             let body_range = usize::try_from(header_size).ok().and_then(|size| {
@@ -584,25 +597,40 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             // A new x replaces the pending override whole:
             // a stale size from an earlier x walked the
             // next entry by an extent core never applies.
-            pending_pax_size = None;
+            // A g replaces the global override the same way,
+            // and a malformed g counts exactly like a
+            // malformed x.
+            let slot = if block[156] == b'x' {
+                &mut pending_pax_size
+            } else {
+                &mut global_pax_size
+            };
+            *slot = None;
             if let Some(body) = body_range.and_then(|range| data.get(range)) {
                 match crate::strict::parse_pax_records(body) {
                     Ok(records) => {
                         if let Some(sz) = records.get("size") {
-                            pending_pax_size = sz.parse::<u64>().ok();
-                            if pending_pax_size.is_none() {
+                            *slot = crate::strict::pax_u64(sz);
+                            if slot.is_none() {
                                 probe.malformed_pax_headers += 1;
                             }
                         }
                     }
                     Err(_) => probe.malformed_pax_headers += 1,
                 }
+            } else if header_size > 0 {
+                // The claimed pax body is not in the file:
+                // the override cannot be trusted or walked.
+                probe.malformed_pax_headers += 1;
             }
         }
         let size = if is_override {
             header_size
         } else {
-            pending_pax_size.take().unwrap_or(header_size)
+            pending_pax_size
+                .take()
+                .or(global_pax_size)
+                .unwrap_or(header_size)
         };
         let padded = size.div_ceil(512).saturating_mul(512);
         let Some(next) = (pos as u64)
@@ -993,6 +1021,17 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         // Concatenated/truncated/trailing member shapes are
         // probe facts too, not only open-path warnings.
         probe.warnings.extend(crate::gzip_shape_warnings(data));
+    }
+    // Standalone probe names the other stream/package
+    // shapes too (CAB set/trailing, LZ4/zstd skippable and
+    // concatenated frames, xz/bzip2 concatenation), not
+    // only the opened doc that merges them later.
+    if let Some(kind) = crate::ArchiveKind::detect(data) {
+        for warning in crate::shape_warnings(kind, data) {
+            if !probe.warnings.contains(&warning) {
+                probe.warnings.push(warning);
+            }
+        }
     }
     if let Some(g) = &probe.gzip {
         if let Some(name) = &g.original_name {

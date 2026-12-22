@@ -262,7 +262,15 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         false,
         false,
     )];
+    // The cap bounds every node kind, not just windows:
+    // forged workspaces/monitors are pub state too. Reserve
+    // the final slot for the truncation status node.
+    let mut truncated = false;
     for (i, ws) in wm.workspaces.iter().enumerate() {
+        if nodes.len() + 1 >= MAX_ACCESS_NODES {
+            truncated = true;
+            break;
+        }
         let wins = wm.windows_on(ws.id);
         let urgent = wins.iter().filter(|w| w.urgent).count();
         let is_shown = wm.monitors.iter().any(|m| m.workspace == ws.id);
@@ -288,6 +296,10 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         ));
     }
     for (i, m) in wm.monitors.iter().enumerate() {
+        if nodes.len() + 1 >= MAX_ACCESS_NODES {
+            truncated = true;
+            break;
+        }
         let ws_name = wm
             .workspaces
             .iter()
@@ -325,8 +337,9 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     // Windows in MRU order, then any window the MRU forgot
     // (corrupt state) in model order, each at most once.
     let mut order: Vec<u64> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for id in wm.mru.iter().chain(wm.windows.iter().map(|w| &w.id)) {
-        if !order.contains(id) {
+        if seen_ids.insert(*id) {
             order.push(*id);
         }
     }
@@ -381,7 +394,7 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         ));
         emitted += 1;
     }
-    if emitted < total_windows {
+    if emitted < total_windows || truncated {
         nodes.push(node(
             "status:truncated".into(),
             AccessRole::Status,
@@ -1113,6 +1126,23 @@ mod tests {
         let diags = diagnose(&wm);
         assert!(diags.iter().any(|d| d.code == "duplicate-window-id"));
         assert!(diags.iter().any(|d| d.code == "duplicate-id-across-kinds"));
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_accessibility_tree_cap_bounds_forged_workspaces() {
+        let mut wm = Wm::new();
+        let base = wm.workspaces[0].clone();
+        for i in 0..10_000u64 {
+            let mut ws = base.clone();
+            ws.id = 100_000 + i;
+            wm.workspaces.push(ws);
+        }
+        let nodes = accessibility_tree(&wm);
+        assert!(nodes.len() <= MAX_ACCESS_NODES + 1, "{} nodes", nodes.len());
     }
 }
 

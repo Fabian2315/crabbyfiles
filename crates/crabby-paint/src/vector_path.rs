@@ -717,6 +717,14 @@ pub fn fill_path(canvas: &mut Canvas, path: &VectorPath, color: u32, rule: FillR
     let x1 = (max_x.ceil() as i32).min(canvas.width as i32 - 1);
     let y0 = (min_y.floor() as i32).max(0);
     let y1 = (max_y.ceil() as i32).min(canvas.height as i32 - 1);
+    // Bounds area x polygon length work budget, like
+    // boolean_mask: point_in_polygon is linear in the
+    // flattened polygon per pixel (~1e12 tests at caps).
+    let area =
+        (x1 as i64 - x0 as i64 + 1).max(0) as u64 * (y1 as i64 - y0 as i64 + 1).max(0) as u64;
+    if area.saturating_mul(polygon.len() as u64) > MAX_BOOLEAN_WORK {
+        return 0;
+    }
     let mut changed = 0;
     for y in y0..=y1 {
         for x in x0..=x1 {

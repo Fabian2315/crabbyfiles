@@ -254,9 +254,7 @@ pub fn prefs_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl SwitcherPrefs {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| SwitcherPrefs::from_text(&t))
-            .unwrap_or_default()
+        SwitcherPrefs::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
     /// Atomic-ish save (temp + rename) so a crash mid-write
     /// keeps the previous prefs.

@@ -2073,15 +2073,25 @@ impl Vec3 {
     }
 
     /// Unit vector, or `None` for zero/non-finite input.
+    /// Scale-invariant (f64): direction vectors like face
+    /// normals carry area magnitude, so the position bound
+    /// in `is_sane` must not refuse them — meshes with
+    /// edges over ~1000 units rendered blank with all
+    /// vertex normals falling back to +Y.
     pub fn normalized(self) -> Option<Vec3> {
-        if !self.is_sane() {
+        if ![self.x, self.y, self.z].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let len = self.length();
+        let (x, y, z) = (self.x as f64, self.y as f64, self.z as f64);
+        let len = (x * x + y * y + z * z).sqrt();
         if len <= 1.0e-12 || !len.is_finite() {
             return None;
         }
-        Some(self.scale(1.0 / len))
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
     }
 
     /// Rotate about the Y axis by `degrees` (turntable motion).
@@ -3017,6 +3027,14 @@ pub fn polygon_boolean(
                 crossings.push((i, alpha, j, beta, p));
             }
         }
+    }
+    // Crossing-driven work budget: build_loop filters
+    // all crossings per edge and select() runs
+    // point-in-polygon per sub-segment, so cost scales
+    // with crossings x vertices — comb polygons produced
+    // ~1e6 crossings inside the a.len() x b.len() cap.
+    if !work_ok(&[na + nb + crossings.len(), na + nb]) {
+        return None;
     }
     // Node ids: A vertices 0..na, B vertices na..na+nb,
     // crossings after that (shared by both polygons).

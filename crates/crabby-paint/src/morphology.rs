@@ -296,6 +296,24 @@ pub fn morphology(
         return Some(canvas.clone());
     }
     let iterations = iterations.min(MAX_MORPH_ITERATIONS);
+    // Composite ops multiply passes: Open/Close run
+    // 2 x iterations passes, Gradient 2 x iterations,
+    // TopHat/BlackHat inherit Open/Close. Charge the
+    // whole operation against MAX_MORPH_WORK up front —
+    // per-call charging let composites reach 32x the cap.
+    {
+        let passes: u64 = match op {
+            MorphOp::Erode | MorphOp::Dilate => iterations as u64,
+            _ => 2 * iterations as u64,
+        };
+        let offsets = se.offsets(radius.min(MAX_MORPH_RADIUS)).len() as u64;
+        let work = (canvas.pixels.len() as u64)
+            .saturating_mul(offsets)
+            .saturating_mul(passes);
+        if work > MAX_MORPH_WORK {
+            return None;
+        }
+    }
     match op {
         MorphOp::Erode => erode(canvas, se, radius, iterations),
         MorphOp::Dilate => dilate(canvas, se, radius, iterations),

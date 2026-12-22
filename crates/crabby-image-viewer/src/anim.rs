@@ -98,6 +98,7 @@ impl Animation {
     pub fn loop_label(&self) -> String {
         match self.loop_count {
             None => "loops forever".into(),
+            Some(0) => "plays 0 times".into(),
             Some(1) => "plays once".into(),
             Some(n) => format!("loops {n}\u{d7}"),
         }
@@ -142,15 +143,23 @@ fn within_anim_budget(frames: usize, width: u32, height: u32) -> bool {
 /// the allocation itself). `None` = cannot preflight;
 /// fall through to the decoder's own verdict.
 fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
-    if data.len() < 13 {
+    if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return None;
     }
     let w = u16::from_le_bytes([data[6], data[7]]) as u32;
     let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+    if w == 0 || h == 0 {
+        // A zero logical screen with frames inside it is a
+        // forged container, not an animation.
+        return Some((MAX_ANIM_FRAMES + 1, w, h));
+    }
     let packed = data[10];
     let mut pos = 13usize;
     if packed & 0x80 != 0 {
         pos += 3 * (1usize << ((packed & 0x07) + 1));
+    }
+    if pos > data.len() {
+        return None;
     }
     let sub_blocks = |mut pos: usize| -> Option<usize> {
         loop {
@@ -166,6 +175,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
         }
     };
     let mut frames = 0usize;
+    let mut trailer = false;
     while pos < data.len() {
         match data[pos] {
             0x3B => {
@@ -175,6 +185,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 if pos + 1 != data.len() {
                     return Some((MAX_ANIM_FRAMES + 1, w, h));
                 }
+                trailer = true;
                 break;
             }
             0x21 => {
@@ -185,15 +196,38 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 if frames > MAX_ANIM_FRAMES {
                     return Some((frames, w, h));
                 }
+                // Frame rect must lie inside the logical
+                // screen (the audit errors on this; the
+                // decoder clipped and played it anyway).
+                let le16 = |at: usize| -> Option<u32> {
+                    Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]) as u32)
+                };
+                let (left, top, iw, ih) = (
+                    le16(pos + 1)?,
+                    le16(pos + 3)?,
+                    le16(pos + 5)?,
+                    le16(pos + 7)?,
+                );
+                if iw == 0 || ih == 0 || left + iw > w || top + ih > h {
+                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                }
                 let ipacked = *data.get(pos + 9)?;
                 pos += 10;
                 if ipacked & 0x80 != 0 {
                     pos += 3 * (1usize << ((ipacked & 0x07) + 1));
+                    if pos > data.len() {
+                        return None;
+                    }
                 }
                 pos = sub_blocks(pos + 1)?;
             }
             _ => return None,
         }
+    }
+    if !trailer {
+        // Truncated container: the frames present are not a
+        // complete animation.
+        return Some((MAX_ANIM_FRAMES + 1, w, h));
     }
     Some((frames, w, h))
 }
@@ -219,6 +253,10 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     let (mut frames, mut canvas) = (0usize, None);
     let mut rect_pixels: u64 = 0;
     let (mut seen_vp8x, mut seen_anim) = (false, false);
+    let mut vp8x_flags: Option<u8> = None;
+    // Frame rects (x, y, w, h), checked against the canvas
+    // at the end (VP8X order is itself part of the check).
+    let mut rects: Vec<(u64, u64, u64, u64)> = Vec::new();
     let mut invalid = false;
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
@@ -236,27 +274,35 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
             return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
         };
         if kind == b"VP8X" {
-            if seen_vp8x || len < 10 {
+            if seen_vp8x || len != 10 || pos != 12 {
                 invalid = true;
             }
             seen_vp8x = true;
             if len >= 10 {
+                vp8x_flags = Some(body[0]);
                 let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
                 let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
                 canvas = Some((w, h));
             }
         }
         if kind == b"ANIM" {
-            if seen_anim || len < 6 {
+            if seen_anim || len != 6 || frames > 0 {
+                // ANIM after the first ANMF is out of order.
                 invalid = true;
             }
             seen_anim = true;
         }
         if kind == b"ANMF" {
+            if !seen_anim {
+                invalid = true;
+            }
             frames += 1;
             if body.len() >= 16 {
+                let fx = (body[0] as u64 | (body[1] as u64) << 8 | (body[2] as u64) << 16) * 2;
+                let fy = (body[3] as u64 | (body[4] as u64) << 8 | (body[5] as u64) << 16) * 2;
                 let fw = (body[6] as u64 | (body[7] as u64) << 8 | (body[8] as u64) << 16) + 1;
                 let fh = (body[9] as u64 | (body[10] as u64) << 8 | (body[11] as u64) << 16) + 1;
+                rects.push((fx, fy, fw, fh));
                 rect_pixels = rect_pixels.saturating_add(fw.saturating_mul(fh));
             } else {
                 invalid = true;
@@ -273,6 +319,26 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     }
     if pos != end {
         invalid = true; // partial trailing chunk
+    }
+    // The VP8X animation flag, the ANIM chunk and the ANMF
+    // frames must all agree, and every frame rect must lie
+    // inside the canvas: the decoder played containers
+    // where the flag said "still", ANIM was missing/late,
+    // or a frame sat wholly outside the canvas.
+    let flag_anim = vp8x_flags.is_some_and(|f| f & 0x02 != 0);
+    if (frames > 0 || seen_anim) && !flag_anim {
+        invalid = true;
+    }
+    if flag_anim && !seen_anim {
+        invalid = true;
+    }
+    if let Some((cw, ch)) = canvas {
+        if rects
+            .iter()
+            .any(|&(x, y, fw, fh)| x + fw > cw as u64 || y + fh > ch as u64)
+        {
+            invalid = true;
+        }
     }
     if invalid || (frames > 0 && canvas.is_none()) {
         return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
@@ -756,12 +822,15 @@ pub struct Player {
 
 impl Player {
     pub fn new(anim: Animation) -> Self {
+        // A zero loop count plays zero times: finished from
+        // the start, not "play once".
+        let zero_plays = anim.loop_count == Some(0);
         Self {
             anim,
             frame: 0,
             passes_done: 0,
-            playing: true,
-            finished: false,
+            playing: !zero_plays,
+            finished: zero_plays,
             carry_ms: 0,
         }
     }
@@ -816,6 +885,11 @@ impl Player {
     /// Large elapsed values skip whole passes arithmetically
     /// instead of iterating frame by frame.
     pub fn advance(&mut self, elapsed_ms: u64) -> bool {
+        if self.anim.loop_count == Some(0) && !self.finished {
+            self.finished = true;
+            self.playing = false;
+            return true;
+        }
         if !self.anim.frames.is_empty() {
             self.frame = self.frame.min(self.anim.frames.len() - 1);
         }
@@ -885,7 +959,11 @@ impl Player {
         format!(
             "{} animation \u{b7} frame {}/{} \u{b7} {}{}",
             self.anim.kind.label(),
-            self.frame.min(self.anim.frames.len().saturating_sub(1)) + 1,
+            if self.anim.frames.is_empty() {
+                0
+            } else {
+                self.frame.min(self.anim.frames.len() - 1) + 1
+            },
             self.anim.frames.len(),
             self.anim.loop_label(),
             state

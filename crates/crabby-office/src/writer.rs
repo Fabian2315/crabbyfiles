@@ -4,7 +4,10 @@
 //! OOXML/ODF import lives in `crate::import`; `.docx`/`.odt`
 //! writing lives in `crate::export` (see crate `GAPS.md`).
 
-use crate::{esc, own_color, own_count, own_decimal, own_flag, own_line_ok, split_fields};
+use crate::{
+    esc, own_color, own_count, own_decimal, own_flag, own_line_ok, own_seal, own_unseal,
+    split_fields,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharStyle {
@@ -1657,7 +1660,7 @@ impl Document {
     }
     /// Own format `CRABDOC 1` (line-oriented, escaped fields).
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABDOC 1\ntitle|{}\n", esc(&self.title));
+        let mut out = format!("CRABDOC 2\ntitle|{}\n", esc(&self.title));
         for block in &self.blocks {
             match block {
                 Block::Para(p) => {
@@ -1710,9 +1713,9 @@ impl Document {
                 }
             }
         }
-        out
+        own_seal(out)
     }
-    /// Strict `CRABDOC 1` reader: the grammar is exactly what
+    /// Strict `CRABDOC 2` reader (legacy unsealed `CRABDOC 1` still read): the grammar is exactly what
     /// [`Document::to_own_format`] emits (plus the older table
     /// record without a repeat column). A missing/duplicated
     /// title, unknown or blank record, wrong field count,
@@ -1723,17 +1726,17 @@ impl Document {
     /// into a different document than the file spells.
     pub fn from_own_format(s: &str) -> Result<Self, String> {
         fn bad(what: &str) -> String {
-            format!("malformed CRABDOC 1 document: {what}")
+            format!("malformed CRABDOC document: {what}")
         }
         // Raw CR is never canonical (the writer escapes it and
         // terminates records with LF only).
         if s.contains('\r') {
             return Err(bad("raw carriage return"));
         }
+        let (s, _sealed) =
+            own_unseal(s, "CRABDOC 1", "CRABDOC 2").map_err(|e| e.replace("file", "document"))?;
         let mut lines = s.lines();
-        if lines.next() != Some("CRABDOC 1") {
-            return Err("not a CRABDOC 1 document".into());
-        }
+        lines.next(); // header, validated by own_unseal
         let mut doc = Self::new("Untitled");
         doc.blocks.clear();
         let mut seen_title = false;

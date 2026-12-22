@@ -547,12 +547,28 @@ pub fn plan_session_restore(
             continue;
         }
         let key = (w.app_id.to_ascii_lowercase(), w.title.clone());
-        match by_key.get(&key) {
+        // Merge crash metadata across duplicates (worst
+        // wins): keeping only the clean better-ranked copy
+        // let it bypass crash-loop quarantine that the
+        // health assessment still reported.
+        match by_key.get_mut(&key) {
             Some(existing) if existing.focus_rank <= w.focus_rank => {
+                existing.crash_count = existing.crash_count.max(w.crash_count);
+                existing.last_crash_at = match (existing.last_crash_at, w.last_crash_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 plan.warnings
                     .push(format!("duplicate saved window for {:?} ignored", w.app_id));
             }
             _ => {
+                if let Some(old) = by_key.get(&key) {
+                    w.crash_count = w.crash_count.max(old.crash_count);
+                    w.last_crash_at = match (w.last_crash_at, old.last_crash_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
                 if by_key.insert(key, w).is_some() {
                     plan.warnings
                         .push("duplicate saved window replaced by better-ranked copy".into());
@@ -812,9 +828,11 @@ pub fn plan_session_restore(
 
     plan.verdict = if candidates.is_empty() {
         SessionVerdict::None
-    } else if plan.skips.is_empty() {
+    } else if plan.skips.is_empty() && session.windows.len() <= MAX_SAVED_WINDOWS {
         SessionVerdict::Full
     } else {
+        // Windows past the cap were omitted unconsidered;
+        // that is a partial restore, not a full one.
         SessionVerdict::Partial
     };
     plan
@@ -1552,5 +1570,57 @@ mod proof4_tests {
         assert!(SavedSession::from_text(&dup).is_err());
         let after = format!("{SESSION_HEADER}\nsession\t100\t1\t0\nend\nsession\t100\t1\t0\n");
         assert!(SavedSession::from_text(&after).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    fn env(installed: &[&str]) -> RestoreEnvironment {
+        RestoreEnvironment {
+            monitors: vec![MonitorInfo::new(
+                "Primary",
+                Geo::new(0, 0, 1920, 1080),
+                true,
+                1000,
+            )],
+            workspace_count: 4,
+            installed_apps: installed.iter().map(|s| s.to_string()).collect(),
+            running_apps: BTreeSet::new(),
+            now: 10_000,
+        }
+    }
+    #[test]
+    fn proof7_duplicate_clean_copy_cannot_bypass_quarantine() {
+        let mut session = SavedSession::new(9_000, false);
+        let mut clean = SavedWindow::new("code", 0, RelativeGeo::new(0, 0, 500, 500));
+        clean.title = "main".into();
+        clean.focus_rank = 0;
+        let mut crashed = clean.clone();
+        crashed.focus_rank = 1;
+        crashed.crash_count = 5;
+        crashed.last_crash_at = Some(9_500);
+        session.windows = vec![clean, crashed];
+        let plan =
+            plan_session_restore(&session, &env(&["code"]), &SessionRestorePolicy::default());
+        assert_eq!(plan.verdict, SessionVerdict::None, "{plan:?}");
+        assert!(plan
+            .skips
+            .iter()
+            .any(|s| matches!(s, SessionStep::Skip { reason, .. } if reason.contains("crashed"))));
+    }
+    #[test]
+    fn proof7_truncated_snapshot_verdict_not_full() {
+        let mut session = SavedSession::new(9_000, true);
+        for i in 0..=MAX_SAVED_WINDOWS {
+            let mut w = SavedWindow::new(&format!("app{i}"), 0, RelativeGeo::new(0, 0, 100, 100));
+            w.title = format!("t{i}");
+            session.windows.push(w);
+        }
+        let installed: Vec<String> = (0..=MAX_SAVED_WINDOWS).map(|i| format!("app{i}")).collect();
+        let mut e = env(&[]);
+        e.installed_apps = installed.into_iter().collect();
+        let plan = plan_session_restore(&session, &e, &SessionRestorePolicy::default());
+        assert_ne!(plan.verdict, SessionVerdict::Full);
     }
 }

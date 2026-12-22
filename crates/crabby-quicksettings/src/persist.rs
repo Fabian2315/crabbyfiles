@@ -634,6 +634,24 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    // Same trust bar as lock/login stores: a foreign-owned or
+    // group/world-writable store is not restored (save writes
+    // 0600 owner-only; anything looser was planted or shared).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
+            return Err(format!(
+                "{} is foreign-owned or group/world-writable; refusing to load",
+                path.display()
+            ));
+        }
+    }
     if meta.len() > MAX_STORE_BYTES as u64 {
         return Err(format!(
             "quick-settings store too large ({} bytes, limit {MAX_STORE_BYTES})",
@@ -774,6 +792,11 @@ pub fn load_state(path: &Path) -> Result<(QuickState, Vec<String>), String> {
 pub fn load_state_with_tray_pins(
     path: &Path,
 ) -> Result<(QuickState, Vec<String>, Vec<(String, String)>), String> {
+    // Load gets the same parent-component check as save: a
+    // store reached through a symlinked directory is not ours.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_parent_components(parent)?;
+    }
     deserialize_bytes_with_tray_pins(&read_bounded(path)?)
 }
 
@@ -1149,6 +1172,35 @@ mod proof3_tests {
         assert_eq!(state.volume, 30, "first slider stands");
         assert!(state.muted, "first muted stands");
         assert!(repairs.iter().any(|r| r.contains("duplicate")));
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof7_load_refuses_world_writable_and_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-qs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quicksettings.txt");
+        save_state(&QuickState::default(), &path).unwrap();
+        assert!(load_state(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load_state(&path).is_err(),
+            "world-writable store trusted on load"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(
+            load_state(&link.join("quicksettings.txt")).is_err(),
+            "store loaded through symlinked parent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

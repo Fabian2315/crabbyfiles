@@ -3734,7 +3734,7 @@ fn pptx_text_body(tx_body: &Xml, w: &mut Warnings) -> PptxText {
         }
         lines.push(line);
     }
-    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
     if tx_body.has_descendant("hlinkClick") {
@@ -3843,7 +3843,15 @@ fn pptx_shapes(
                         align: TextAlign::Left,
                         ink: None,
                     });
-                if kind == ShapeKind::TextBox && text.text.trim().is_empty() && fill.is_none() {
+                // Only a truly empty, unfilled, unstroked
+                // placeholder is dropped: whitespace-only text
+                // and stroked empty boxes are real shapes and
+                // must survive a round-trip (chief lane 4).
+                if kind == ShapeKind::TextBox
+                    && text.text.is_empty()
+                    && fill.is_none()
+                    && stroke.is_none()
+                {
                     continue; // empty placeholder: nothing to show
                 }
                 let is_title = matches!(ph_type, "title" | "ctrTitle");
@@ -6432,7 +6440,7 @@ fn odp_text(container: &Xml, styles: &OdfStyles, w: &mut Warnings) -> OdpText {
         }
         lines.push(runs.iter().map(|r| r.text.as_str()).collect::<String>());
     }
-    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
     OdpText {
@@ -6627,7 +6635,9 @@ fn odp_shapes(
                 }
             }
         };
-        if kind == ShapeKind::TextBox && text.text.trim().is_empty() && fill.is_none() {
+        // Whitespace-only text is real content; only a truly
+        // empty unfilled text box is dropped (chief lane 4).
+        if kind == ShapeKind::TextBox && text.text.is_empty() && fill.is_none() {
             continue;
         }
         *next_id += 1;

@@ -79,6 +79,11 @@ pub const MAX_ICS_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PROPS_PER_EVENT: usize = 10_000;
 pub const MAX_ALARMS_PER_EVENT: usize = 256;
 pub const MAX_ICS_WARNINGS: usize = 1_000;
+/// RDATE/EXDATE onsets kept per VTIMEZONE observance. Real
+/// definitions carry a handful (historical ones a few hundred);
+/// beyond this the extra onsets are skipped with a warning so a
+/// hostile definition cannot force unbounded onset expansion.
+pub const MAX_OBSERVANCE_ONSETS: usize = 4_096;
 /// Largest DURATION/TRIGGER magnitude accepted (100 leap years of
 /// seconds); beyond it the value is treated as malformed instead
 /// of overflowing date arithmetic downstream.
@@ -816,6 +821,8 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     if let Some(until) = rule.until {
         parts.push(format!("UNTIL={}", format_ics_datetime(until, false)));
     }
+    // (Frame-aware UNTIL export lives in format_rrule_for_event;
+    // this plain form is the internal/persist representation.)
     if let Some(wkst) = rule.week_start {
         parts.push(format!("WKST={}", wkst.ics_code()));
     }
@@ -856,6 +863,38 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
         parts.push(format!("BYSETPOS={}", v.join(",")));
     }
     parts.join(";")
+}
+
+/// RRULE export for a concrete event: UNTIL is written in the
+/// form RFC 5545 requires for the DTSTART frame — a date for
+/// all-day series, a UTC instant for UTC/zoned series (a
+/// floating UNTIL beside a TZID DTSTART is invalid and other
+/// readers compare it in the wrong frame across DST), and a
+/// floating date-time only for floating series. The stored
+/// `until` is a wall time in the event's frame (date-only
+/// UNTIL was imported as end-of-day).
+pub fn format_rrule_for_event(rule: &RecurrenceRule, event: &Event) -> String {
+    let Some(until) = rule.until else {
+        return format_rrule(rule);
+    };
+    let until_text = if event.all_day {
+        format_ics_date(until.date)
+    } else if event.timezone.kind == TzKind::Floating {
+        format_ics_datetime(until, false)
+    } else {
+        match event.timezone.wall_to_utc(until) {
+            Some(utc) => format_ics_datetime(utc, true),
+            // Unresolved zone: no honest UTC form exists; keep
+            // the wall form rather than inventing an offset.
+            None => format_ics_datetime(until, false),
+        }
+    };
+    let mut framed = rule.clone();
+    framed.until = None;
+    let base = format_rrule(&framed);
+    // UNTIL sits after FREQ/INTERVAL/COUNT in format_rrule;
+    // appending keeps the part set identical for parsers.
+    format!("{base};UNTIL={until_text}")
 }
 
 fn format_ics_date(d: Date) -> String {
@@ -986,7 +1025,25 @@ fn build_observance(
 ) -> Option<Observance> {
     let get = |name: &str| props.iter().find(|p| p.name == name);
     let label = kind.ics_name();
-    let dtstart_prop = get("DTSTART")?;
+    // Singleton properties repeated in one observance are a
+    // contradictory definition: keep the first, name the rest,
+    // never silently pick (or silently drop a whole observance
+    // that lacks its DTSTART).
+    for name in ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: {label} observance with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
+    let Some(dtstart_prop) = get("DTSTART") else {
+        warnings.push(format!(
+            "{label} observance without DTSTART; observance skipped"
+        ));
+        return None;
+    };
     let (dtstart, date_only, is_utc) = match parse_ics_datetime(&dtstart_prop.value) {
         Some(parsed) => parsed,
         None => {
@@ -997,7 +1054,13 @@ fn build_observance(
             return None;
         }
     };
-    if is_utc || date_only || dtstart_prop.param("TZID").is_some() {
+    if is_utc
+        || date_only
+        || dtstart_prop.param("TZID").is_some()
+        || dtstart_prop
+            .param("VALUE")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+    {
         warnings.push(format!(
             "line {}: {label} DTSTART {:?} must be local date-time (no Z, no TZID, no date-only); observance skipped",
             dtstart_prop.line, dtstart_prop.value
@@ -1020,7 +1083,7 @@ fn build_observance(
     let mut observance = Observance::new(kind, dtstart, offsets[0], offsets[1]);
     for p in props.iter().filter(|p| p.name == "TZNAME") {
         let name = unescape_text(p.value.trim());
-        if !name.is_empty() && !observance.names.contains(&name) {
+        if !name.is_empty() && !observance.names.contains(&name) && observance.names.len() < 16 {
             observance.names.push(name);
         }
     }
@@ -1054,7 +1117,23 @@ fn build_observance(
         }
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
+        let mut capped = false;
         for p in props.iter().filter(|p| p.name == name) {
+            // Onsets are local wall times under TZOFFSETFROM
+            // (RFC 5545 section 3.6.5). A TZID= or non-DATE-TIME
+            // VALUE= would silently re-interpret them in another
+            // zone/shape, so the whole property is refused by
+            // name instead.
+            if p.param("TZID").is_some()
+                || p.param("VALUE")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+            {
+                warnings.push(format!(
+                    "line {}: {label} {name} with TZID or non-DATE-TIME VALUE is not a local onset list; skipped",
+                    p.line
+                ));
+                continue;
+            }
             for item in split_unescaped_commas(&p.value) {
                 let item = item.trim();
                 if item.is_empty() {
@@ -1062,10 +1141,21 @@ fn build_observance(
                 }
                 match parse_ics_datetime(item) {
                     Some((wall, false, false)) => {
-                        if target == 0 {
-                            observance.rdates.push(wall);
+                        let list = if target == 0 {
+                            &mut observance.rdates
                         } else {
-                            observance.exdates.push(wall);
+                            &mut observance.exdates
+                        };
+                        if list.len() >= MAX_OBSERVANCE_ONSETS {
+                            if !capped {
+                                capped = true;
+                                warnings.push(format!(
+                                    "line {}: {label} {name} over {MAX_OBSERVANCE_ONSETS} onsets; extra onsets skipped",
+                                    p.line
+                                ));
+                            }
+                        } else {
+                            list.push(wall);
                         }
                     }
                     _ => warnings.push(format!(
@@ -1088,6 +1178,15 @@ fn build_vtimezone(
     observances: Vec<Observance>,
     warnings: &mut Vec<String>,
 ) -> Option<VTimeZone> {
+    for name in ["TZID", "LAST-MODIFIED"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: VTIMEZONE with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
     let tzid = props
         .iter()
         .find(|p| p.name == "TZID")
@@ -1105,7 +1204,17 @@ fn build_vtimezone(
     }
     let mut definition = VTimeZone::new(tzid, observances);
     if let Some(p) = props.iter().find(|p| p.name == "LAST-MODIFIED") {
-        definition.last_modified = parse_ics_datetime(&p.value).map(|(dt, _, _)| dt);
+        // RFC 5545 section 3.8.7.3: LAST-MODIFIED is a UTC
+        // date-time. A floating/date-only value read as UTC on
+        // re-export would silently shift it, so it is dropped
+        // with a warning instead.
+        match parse_ics_datetime(&p.value) {
+            Some((dt, false, true)) => definition.last_modified = Some(dt),
+            _ => warnings.push(format!(
+                "line {}: VTIMEZONE LAST-MODIFIED {:?} is not a UTC date-time; dropped",
+                p.line, p.value
+            )),
+        }
     }
     for problem in definition.validate() {
         warnings.push(problem);
@@ -1128,10 +1237,35 @@ fn scan_vtimezones(
     let mut tz_props: Vec<Prop> = Vec::new();
     let mut observances: Vec<Observance> = Vec::new();
     let mut current: Option<(ObservanceKind, Vec<Prop>)> = None;
+    // A VTIMEZONE nested inside a VTIMEZONE/observance is not a
+    // definition (RFC 5545 section 3.6.5 allows only STANDARD /
+    // DAYLIGHT subcomponents); its whole subtree is ignored with
+    // a warning instead of resetting the outer definition's
+    // collected state.
+    let mut ignored_depth = 0usize;
+    let mut definitions_capped = false;
     for (line_no, text) in lines {
         let prop = parse_prop(*line_no, text)?;
         let value = prop.value.trim().to_ascii_uppercase();
+        if ignored_depth > 0 {
+            match prop.name.as_str() {
+                "BEGIN" => ignored_depth += 1,
+                "END" => ignored_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match (prop.name.as_str(), value.as_str()) {
+            ("BEGIN", "VTIMEZONE")
+                if stack
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "VTIMEZONE" | "STANDARD" | "DAYLIGHT")) =>
+            {
+                warnings.push(format!(
+                    "line {line_no}: nested VTIMEZONE inside a VTIMEZONE/observance; nested definition ignored"
+                ));
+                ignored_depth = 1;
+            }
             ("BEGIN", "VTIMEZONE") => {
                 stack.push("VTIMEZONE".into());
                 tz_props = Vec::new();
@@ -1180,6 +1314,14 @@ fn scan_vtimezones(
                             definition.tzid
                         ));
                         *existing = definition;
+                    } else if definitions.len() >= 512 {
+                        if !definitions_capped {
+                            definitions_capped = true;
+                            warnings.push(
+                                "document with more than 512 VTIMEZONE definitions; extra definitions ignored"
+                                    .into(),
+                            );
+                        }
                     } else {
                         definitions.push(definition);
                     }
@@ -1424,7 +1566,7 @@ pub fn parse_ics(
             }
             match seen.get(&event.id) {
                 Some(&prev) => {
-                    let (drop, kept) = if event.sequence >= events[prev].sequence {
+                    let (drop, kept) = if revision_supersedes(event, &events[prev]) {
                         (prev, idx)
                     } else {
                         (idx, prev)
@@ -1432,7 +1574,7 @@ pub fn parse_ics(
                     keep[drop] = false;
                     seen.insert(event.id.clone(), kept);
                     warnings.push(format!(
-                        "duplicate override {:?} for one occurrence; kept the highest SEQUENCE revision",
+                        "duplicate override {:?} for one occurrence; kept the newest SEQUENCE/DTSTAMP revision",
                         event.title
                     ));
                 }
@@ -1556,6 +1698,7 @@ fn build_event(
         "LOCATION",
         "STATUS",
         "SEQUENCE",
+        "DTSTAMP",
         "URL",
         "TRANSP",
         "ORGANIZER",
@@ -1716,6 +1859,20 @@ fn build_event(
             )),
         }
     }
+    if let Some(p) = get("DTSTAMP") {
+        // RFC 5545: DTSTAMP is always a UTC date-time. A
+        // floating/TZID/date form has no agreed instant, so it
+        // is dropped with a warning rather than guessed at:
+        // revision ordering (SEQUENCE, then DTSTAMP) must
+        // never rest on an invented instant.
+        match parse_ics_datetime(&p.value) {
+            Some((dt, false, true)) if p.param("TZID").is_none() => event.dtstamp = Some(dt),
+            _ => warnings.push(format!(
+                "line {}: DTSTAMP {:?} is not a UTC date-time; ignored for revision ordering",
+                p.line, p.value
+            )),
+        }
+    }
     if let Some(p) = get("DESCRIPTION") {
         event.description = sanitize_imported_text(&unescape_text(&p.value));
     }
@@ -1868,10 +2025,19 @@ fn build_event(
                     value: item.to_string(),
                 };
                 let mut decoded = decode_time_prop(&single, definitions, warnings)?;
-                // A UTC EXDATE/RDATE names an instant; occurrences are
-                // wall times in the DTSTART zone, so convert into it.
-                if decoded.zone.kind == TzKind::Utc && !start.date_only {
-                    if let Some(wall) = event.timezone.utc_to_wall(decoded.wall) {
+                // A zoned EXDATE/RDATE names an instant;
+                // occurrences are wall times in the DTSTART
+                // zone, so convert into that frame (UTC form
+                // and foreign TZID alike: EXDATE;TZID=Europe/
+                // London:14:00 must exclude the 09:00 New York
+                // occurrence it names). Floating values are
+                // already in the series frame. When the frames
+                // cannot be related the value is kept as
+                // written and simply will not match.
+                if !start.date_only && decoded.zone.kind != TzKind::Floating {
+                    if let Some(wall) =
+                        absolute_trigger_wall(decoded.wall, &decoded.zone, &event.timezone)
+                    {
                         decoded.wall = wall;
                     }
                 }
@@ -2349,6 +2515,26 @@ pub fn parse_vtimezone(text: &str) -> Result<VTimeZone, IcsError> {
     Ok(definitions.remove(0))
 }
 
+/// RFC 5546 revision ordering: SEQUENCE first, DTSTAMP (when
+/// both revisions carry one) second. True when `incoming`
+/// supersedes or equals `existing`; an equal-SEQUENCE copy
+/// stamped earlier is an older revision, not an update.
+pub fn revision_supersedes(incoming: &Event, existing: &Event) -> bool {
+    if incoming.sequence != existing.sequence {
+        return incoming.sequence > existing.sequence;
+    }
+    match (incoming.dtstamp, existing.dtstamp) {
+        (Some(a), Some(b)) => a >= b,
+        _ => true,
+    }
+}
+
+/// True when `incoming` is strictly older than `existing`
+/// under [`revision_supersedes`] ordering.
+pub fn revision_is_stale(incoming: &Event, existing: &Event) -> bool {
+    !revision_supersedes(incoming, existing)
+}
+
 /// Outcome of merging an ICS import into an existing store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergeReport {
@@ -2419,7 +2605,7 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
                     "duplicate event {:?} in one import; kept the highest SEQUENCE revision",
                     event.title
                 ));
-                if event.sequence >= planned[idx].sequence {
+                if revision_supersedes(&event, &planned[idx]) {
                     planned[idx] = event;
                 }
             }
@@ -2605,7 +2791,10 @@ fn write_ics_method(
             push_prop(&mut out, format!("SEQUENCE:{}", event.sequence));
         }
         if let Some(rule) = &event.recurrence {
-            push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
+            push_prop(
+                &mut out,
+                format!("RRULE:{}", format_rrule_for_event(rule, event)),
+            );
         }
         // Sorted, deduplicated EXDATE/RDATE on export regardless
         // of stored order, so re-export is stable.
@@ -5140,5 +5329,101 @@ mod proof109_tests {
             assert!(is_invisible_format(c), "{c:?}");
             assert_eq!(sanitize_imported_text(&format!("a{c}b")), "ab");
         }
+    }
+    #[test]
+    fn dtstamp_parsed_only_as_utc_and_orders_revisions() {
+        let doc = |dtstamp: &str, seq: u32| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                 DTSTAMP:{dtstamp}\r\nDTSTART:20261221T140000Z\r\nDTEND:20261221T150000Z\r\n\
+                 SUMMARY:S\r\nSEQUENCE:{seq}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let import = parse_ics(&doc("20261220T120000Z", 2), "c", "C", "#000000").unwrap();
+        assert!(import.events[0].dtstamp.is_some());
+        // Floating DTSTAMP: no agreed instant, dropped + warned.
+        let import = parse_ics(&doc("20261220T120000", 2), "c", "C", "#000000").unwrap();
+        assert!(import.events[0].dtstamp.is_none());
+        assert!(
+            import.warnings.iter().any(|w| w.contains("DTSTAMP")),
+            "{:?}",
+            import.warnings
+        );
+        // Ordering: SEQUENCE first, DTSTAMP second.
+        let older = parse_ics(&doc("20261220T120000Z", 2), "c", "C", "#000000").unwrap();
+        let newer = parse_ics(&doc("20261220T180000Z", 2), "c", "C", "#000000").unwrap();
+        assert!(revision_is_stale(&older.events[0], &newer.events[0]));
+        assert!(!revision_is_stale(&newer.events[0], &older.events[0]));
+        let higher_seq = parse_ics(&doc("20261219T120000Z", 3), "c", "C", "#000000").unwrap();
+        assert!(!revision_is_stale(&higher_seq.events[0], &newer.events[0]));
+    }
+
+    #[test]
+    fn exdate_in_foreign_zone_excludes_the_named_occurrence() {
+        // Weekly 09:00 New York; EXDATE names the Dec 28
+        // occurrence as 14:00 London (same instant, EST week).
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u2\r\n\
+            DTSTART;TZID=America/New_York:20261221T090000\r\n\
+            DTEND;TZID=America/New_York:20261221T100000\r\n\
+            RRULE:FREQ=WEEKLY;COUNT=3\r\n\
+            EXDATE;TZID=Europe/London:20261228T140000\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let e = &import.events[0];
+        let starts: Vec<String> = e
+            .occurrences_between(
+                DateTime::at(Date::new(2026, 12, 1).unwrap(), 0, 0),
+                DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(starts, vec!["2026-12-21 09:00", "2027-01-04 09:00"]);
+    }
+
+    #[test]
+    fn until_exported_in_dtstart_frame() {
+        // Zoned series: UNTIL must export as a UTC instant,
+        // not a floating wall time other readers miscompare.
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u3\r\n\
+            DTSTART;TZID=America/New_York:20260302T090000\r\n\
+            DTEND;TZID=America/New_York:20260302T100000\r\n\
+            RRULE:FREQ=WEEKLY;UNTIL=20260316T130000Z\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let out = write_ics(
+            &import.calendar,
+            &import.events,
+            DateTime::at(Date::new(2026, 3, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("UNTIL=20260316T130000Z"), "{out}");
+        // Round-trip keeps the same last occurrence (Mar 16
+        // 09:00 EDT = 13:00Z, inclusive).
+        let back = parse_ics(&out, "c", "C", "#000000").unwrap();
+        let starts: Vec<String> = back.events[0]
+            .occurrences_between(
+                DateTime::at(Date::new(2026, 3, 1).unwrap(), 0, 0),
+                DateTime::at(Date::new(2026, 5, 1).unwrap(), 0, 0),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            starts,
+            vec!["2026-03-02 09:00", "2026-03-09 09:00", "2026-03-16 09:00"]
+        );
+        // All-day series: UNTIL exports as a date.
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u4\r\n\
+            DTSTART;VALUE=DATE:20261221\r\nDTEND;VALUE=DATE:20261222\r\n\
+            RRULE:FREQ=DAILY;UNTIL=20261225\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let out = write_ics(
+            &import.calendar,
+            &import.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("UNTIL=20261225"), "{out}");
+        assert!(!out.contains("UNTIL=20261225T"), "{out}");
     }
 }

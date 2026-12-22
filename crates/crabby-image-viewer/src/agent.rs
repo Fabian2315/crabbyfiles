@@ -145,6 +145,10 @@ pub struct ExifReport {
     pub fields: Fields,
     /// True when a GPS field existed but was withheld.
     pub location_withheld: bool,
+    /// True when only a bounded prefix was examined: an
+    /// empty field list is then "not seen in the prefix",
+    /// not "no metadata / no GPS in the file".
+    pub prefix_truncated: bool,
 }
 
 /// Result of one `edit_image` call: the sidecar written (or
@@ -190,6 +194,8 @@ pub struct MetadataReport {
     pub format: &'static str,
     pub metadata: XmpMetadata,
     pub iptc: IptcMetadata,
+    /// True when only a bounded prefix was examined.
+    pub prefix_truncated: bool,
 }
 
 /// Result of `strip_metadata_copy`: the new file written and
@@ -473,6 +479,9 @@ impl AgentApi {
             format: format_name(&prefix),
             metadata,
             iptc,
+            prefix_truncated: std::fs::metadata(&path)
+                .map(|m| m.len() > prefix.len() as u64)
+                .unwrap_or(false),
         })
     }
 
@@ -630,10 +639,14 @@ impl AgentApi {
             }
         };
         let mut fields = parse_exif_fields(&prefix);
-        let has_gps = fields.iter().any(|(label, _)| label == "GPS");
+        // Altitude is GPS-IFD data too: withholding only the
+        // "GPS" label leaked it past the location grant.
+        let has_gps = fields
+            .iter()
+            .any(|(label, _)| label == "GPS" || label == "Altitude");
         let location_withheld = has_gps && !self.permissions.can_read_location;
         if location_withheld {
-            fields.retain(|(label, _)| label != "GPS");
+            fields.retain(|(label, _)| label != "GPS" && label != "Altitude");
         }
         let report = ExifReport {
             name: name.clone(),
@@ -641,6 +654,9 @@ impl AgentApi {
             size_bytes: std::fs::metadata(&path).ok().map(|m| m.len()),
             fields,
             location_withheld,
+            prefix_truncated: std::fs::metadata(&path)
+                .map(|m| m.len() > prefix.len() as u64)
+                .unwrap_or(false),
         };
         self.log(
             now,
@@ -1107,11 +1123,16 @@ impl AgentApi {
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
-        let ext = path
-            .extension()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "img".into());
-        let desired = dir.join(copy_file_name(&stem, "-clean", &ext));
+        // Name by detected container, not filename: JPEG
+        // bytes in a .png produced a mislabelled "clean"
+        // copy downstream tools trust by extension.
+        let ext = match report.format {
+            "JPEG" => "jpg",
+            "PNG" => "png",
+            "WebP" => "webp",
+            _ => "img",
+        };
+        let desired = dir.join(copy_file_name(&stem, "-clean", ext));
         let written = match crate::edit::write_export_new(&desired, &clean) {
             Ok(written) => written,
             Err(e) => {
@@ -1220,11 +1241,13 @@ impl AgentApi {
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
-        let ext = path
-            .extension()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "img".into());
-        let desired = dir.join(copy_file_name(&stem, "-tagged", &ext));
+        let ext = match report.format {
+            "JPEG" => "jpg",
+            "PNG" => "png",
+            "WebP" => "webp",
+            _ => "img",
+        };
+        let desired = dir.join(copy_file_name(&stem, "-tagged", ext));
         let written = match crate::edit::write_export_new(&desired, &embedded) {
             Ok(written) => written,
             Err(e) => {
@@ -1940,6 +1963,40 @@ impl AgentApi {
                 "target edit sidecar already exists; rename would orphan an edit".into(),
             ));
         }
+        // Library curation travels with the photo too: the
+        // edit sidecar moved, but .crabby-library records
+        // stayed under the old path, orphaning favorite/
+        // rating/tags/album membership. Preflight the
+        // sidecar (corrupt = refuse, preserved) and prepare
+        // the rewritten text before moving anything.
+        let library_sidecar = old
+            .parent()
+            .map(|d| d.join(".crabby-library"))
+            .unwrap_or_else(|| std::path::PathBuf::from(".crabby-library"));
+        let library_update: Option<String> = match safeio::read_text_bounded_nofollow(
+            &library_sidecar,
+            safeio::MAX_LIBRARY_SIDECAR_BYTES,
+            "library sidecar",
+        ) {
+            Ok(text) => {
+                if let Err(e) = PhotoLibrary::validate_sidecar_text(&text) {
+                    return Err(refuse(
+                        self,
+                        format!("refused rename of image {index}: library sidecar corrupt"),
+                        format!("library sidecar is corrupt/unsupported and was preserved: {e}"),
+                    ));
+                }
+                rewrite_library_paths(&text, &old, &new)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: library sidecar unreadable"),
+                    format!("library sidecar unreadable and was preserved: {e}"),
+                ));
+            }
+        };
         if let Err(e) = rename_no_replace(&old, &new) {
             return Err(refuse(
                 self,
@@ -1956,6 +2013,19 @@ impl AgentApi {
                     self,
                     format!("rename of image {index} failed moving edit sidecar"),
                     format!("rename edit sidecar failed: {e}"),
+                ));
+            }
+        }
+        if let Some(text) = &library_update {
+            if let Err(e) = safeio::write_sidecar_atomic(&library_sidecar, text) {
+                if has_sidecar {
+                    let _ = rename_no_replace(&new_sidecar, &old_sidecar);
+                }
+                let _ = rename_no_replace(&new, &old);
+                return Err(refuse(
+                    self,
+                    format!("rename of image {index} failed updating library sidecar"),
+                    format!("rename library sidecar failed: {e}"),
                 ));
             }
         }
@@ -2372,6 +2442,100 @@ impl AgentApi {
         );
         Ok(path.display().to_string())
     }
+}
+
+/// Rewrite `.crabby-library` path fields naming `old`
+/// (photo records and album members, any normalized
+/// spelling) to `new`, preserving every other record
+/// verbatim. `None` when nothing names `old`.
+fn rewrite_library_paths(text: &str, old: &Path, new: &Path) -> Option<String> {
+    fn unesc_path(field: &str) -> Option<std::path::PathBuf> {
+        let mut bytes: Vec<u8> = Vec::with_capacity(field.len());
+        let mut chars = field.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => bytes.push(b'\t'),
+                    Some('n') => bytes.push(b'\n'),
+                    Some('r') => bytes.push(b'\r'),
+                    Some('\\') => bytes.push(b'\\'),
+                    Some('x') => {
+                        let hi = chars.next().and_then(|c| c.to_digit(16))?;
+                        let lo = chars.next().and_then(|c| c.to_digit(16))?;
+                        bytes.push((hi * 16 + lo) as u8);
+                    }
+                    _ => return None,
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+                bytes,
+            )))
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
+        }
+    }
+    fn esc_path(path: &Path) -> Option<String> {
+        fn esc(s: &str) -> String {
+            s.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        }
+        if let Some(text) = path.to_str() {
+            return Some(esc(text));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut out = String::new();
+            for &b in path.as_os_str().as_bytes() {
+                match b {
+                    b'\\' => out.push_str("\\\\"),
+                    b'\t' => out.push_str("\\t"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    0x20..=0x7e => out.push(b as char),
+                    _ => out.push_str(&format!("\\x{b:02x}")),
+                }
+            }
+            Some(out)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+    let new_field = esc_path(new)?;
+    let old_norm = crate::library::normalized_path(old);
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        let path_fields: Vec<usize> = match fields.first().copied() {
+            Some("photo") if fields.len() >= 2 => vec![1],
+            Some("album") => (2..fields.len()).collect(),
+            _ => Vec::new(),
+        };
+        for i in path_fields {
+            if unesc_path(fields[i])
+                .is_some_and(|p| crate::library::normalized_path(&p) == old_norm)
+            {
+                fields[i] = &new_field;
+                changed = true;
+            }
+        }
+        out_lines.push(fields.join("\t"));
+    }
+    changed.then(|| out_lines.join("\n") + "\n")
 }
 
 /// Rename that never replaces an existing entry, even one

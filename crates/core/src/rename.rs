@@ -252,42 +252,79 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
             conflict: false,
         })
         .collect();
+    // Names compare by canonical equivalence (case-folded and
+    // normalization-folded), so a batch planned on Linux cannot
+    // collide on Windows/macOS volumes.
+    let key = |name: &str| crate::unicode_norm::equivalence_key(name);
+    let old_names: Vec<String> = plans
+        .iter()
+        .map(|p| {
+            p.from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
     for i in 0..plans.len() {
-        // Explorer semantics: target names compare case-insensitively
-        // on every platform, so a batch planned on Linux cannot
-        // collide when applied on Windows/macOS. Scan the parent
-        // directory instead of `target.exists()`: on a
-        // case-insensitive filesystem a case-only rename (B.txt ->
-        // b.txt) makes the target "exist" because it is the source
-        // file itself, which is not a conflict, while on Linux a
-        // distinct b.txt sitting beside B.txt is one. An entry is a
-        // conflict only when its name matches the target
-        // case-insensitively and it is not the source entry itself.
-        let old_name = plans[i]
-            .from
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let old_name = &old_names[i];
         let parent = plans[i].from.parent().map(|p| p.to_path_buf());
+        let target_key = key(&plans[i].new_name);
+        // A target that is another row's source is a chain/swap,
+        // not a collision, while that row actually moves away.
+        // (If that row is itself blocked, the batch is blocked
+        // anyway: execution is all-or-nothing.)
+        let moving_sources: Vec<&str> = plans
+            .iter()
+            .enumerate()
+            .filter(|(j, other)| {
+                *j != i
+                    && other.from.parent() == plans[i].from.parent()
+                    && other.new_name != old_names[*j]
+            })
+            .map(|(j, _)| old_names[j].as_str())
+            .collect();
         let mut conflict = match parent.as_deref().and_then(|p| std::fs::read_dir(p).ok()) {
+            // Scan the parent instead of `target.exists()`: on a
+            // case-insensitive filesystem a case-only rename
+            // (B.txt -> b.txt) makes the target "exist" because
+            // it is the source itself, while on Linux a distinct
+            // b.txt beside B.txt is a real collision. An entry
+            // conflicts only when it is equivalent to the target
+            // and is neither the source entry itself nor a
+            // moving row's source.
             Some(entries) => entries.flatten().any(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                name != old_name && name.to_lowercase() == plans[i].new_name.to_lowercase()
+                name != *old_name
+                    && !moving_sources.contains(&name.as_str())
+                    && key(&name) == target_key
             }),
             // Parent unreadable: fall back to an existence probe,
-            // exempting a case-only rename of the source itself.
+            // exempting an equivalent-spelling rename of the
+            // source itself and chain/swap targets.
             None => {
                 let target = parent
                     .as_deref()
                     .map(|p| p.join(&plans[i].new_name))
                     .unwrap_or_else(|| PathBuf::from(&plans[i].new_name));
-                target.exists() && plans[i].new_name.to_lowercase() != old_name.to_lowercase()
+                target.exists()
+                    && target_key != key(old_name)
+                    && !moving_sources.iter().any(|n| key(n) == target_key)
             }
         };
         for (j, other) in plans.iter().enumerate() {
             if i != j
                 && other.from.parent() == plans[i].from.parent()
-                && other.new_name.to_lowercase() == plans[i].new_name.to_lowercase()
+                && key(&other.new_name) == target_key
+            {
+                conflict = true;
+            }
+            // Same source twice (or equivalent spellings of it,
+            // which cannot coexist on an insensitive volume):
+            // execution rejects it, so the preview must not
+            // call either row ready.
+            if i != j
+                && other.from.parent() == plans[i].from.parent()
+                && key(&old_names[j]) == key(old_name)
             {
                 conflict = true;
             }
@@ -563,6 +600,10 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
         && upper.len() == 4
         && upper.as_bytes()[3].is_ascii_digit()
         && upper.as_bytes()[3] != b'0')
+        // Windows also reserves the superscript spellings
+        // COM\u{b9}..COM\u{b3} / LPT\u{b9}..LPT\u{b3}.
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(&upper[3..], "\u{b9}" | "\u{b2}" | "\u{b3}"))
     {
         return Err("reserved Windows device name");
     }
@@ -584,7 +625,10 @@ pub fn analyze_batch_rename(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        format!("{parent}\u{1}{}", plan.new_name.to_lowercase())
+        format!(
+            "{parent}\u{1}{}",
+            crate::unicode_norm::equivalence_key(&plan.new_name)
+        )
     };
     let mut summary = RenameSummary::default();
     let previews: Vec<RenamePreview> = plans
@@ -929,3 +973,49 @@ mod chief1725_tests {
     }
 }
 
+#[cfg(test)]
+mod chief1741_tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+
+    #[test]
+    fn chief1741_batch_chain_execute_and_reserved_superscript() {
+        // Chain a1->a2, a2->a3: a2 exists but is itself moving away,
+        // so it is not a conflict; temp staging executes it.
+        let dir = TempDir::new("chief1741-chain");
+        let a1 = dir.write("a1.txt", b"one");
+        let a2 = dir.write("a2.txt", b"two");
+        let spec = RenameSpec {
+            pattern: "a{n}.txt".into(),
+            start: 2,
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&[a1.clone(), a2.clone()], &spec);
+        assert!(!plans[0].conflict && !plans[1].conflict, "{plans:?}");
+        let out = batch_rename(&[a1, a2], &spec).unwrap();
+        assert_eq!(std::fs::read(&out[0]).unwrap(), b"one");
+        assert_eq!(std::fs::read(&out[1]).unwrap(), b"two");
+        assert!(out[0].ends_with("a2.txt") && out[1].ends_with("a3.txt"));
+        // Target taken by a non-moving file still conflicts.
+        let a = dir.write("a.txt", b"a");
+        let _b = dir.write("b.txt", b"b");
+        let spec = RenameSpec {
+            pattern: "b.txt".into(),
+            ..Default::default()
+        };
+        assert!(plan_batch_rename(std::slice::from_ref(&a), &spec)[0].conflict);
+        for bad in ["COM\u{b9}.txt", "LPT\u{b2}.txt", "com\u{b3}"] {
+            assert!(validate_new_name(bad).is_err(), "{bad:?} accepted");
+        }
+        // NFC target colliding with existing NFD file conflicts.
+        let _nfd = dir.write("cafe\u{301}.txt", b"x");
+        let spec = RenameSpec {
+            pattern: "caf\u{e9}.txt".into(),
+            ..Default::default()
+        };
+        assert!(
+            plan_batch_rename(std::slice::from_ref(&a), &spec)[0].conflict,
+            "NFC target vs existing NFD not flagged"
+        );
+    }
+}

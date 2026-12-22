@@ -475,8 +475,9 @@ pub fn plan_storage(
         .filter(|e| !e.is_sensitive())
         .take(MAX_STORAGE_ENTRIES)
         .collect();
-    let truncated =
+    let mut truncated =
         history.entries.iter().filter(|e| !e.is_sensitive()).count() > MAX_STORAGE_ENTRIES;
+    let mut chunked_bytes: u64 = 0;
     let mut seen_chunks: HashMap<u64, u64> = HashMap::new(); // hash -> len
     let mut per_entry = Vec::with_capacity(considered.len());
     let mut logical: u64 = 0;
@@ -486,6 +487,12 @@ pub fn plan_storage(
     let mut weighted: u64 = 0;
     for entry in &considered {
         let plan = plan_chunks(entry.text.as_bytes(), chunks)?;
+        // Chunk truncation must surface: bytes past the
+        // chunk cap were never chunked, so they cannot
+        // count as dedupe savings.
+        truncated = truncated || plan.truncated;
+        chunked_bytes =
+            chunked_bytes.saturating_add(plan.chunks.iter().map(|c| c.len as u64).sum::<u64>());
         let bytes = entry.text.len() as u64;
         logical = logical.saturating_add(bytes);
         total_chunks = total_chunks.saturating_add(plan.chunks.len());
@@ -522,7 +529,7 @@ pub fn plan_storage(
     let estimated = unique_chunk_bytes
         .saturating_add((seen_chunks.len() as u64).saturating_mul(CHUNK_OVERHEAD_BYTES))
         .saturating_add((considered.len() as u64).saturating_mul(ENTRY_OVERHEAD_BYTES));
-    let savings = logical.saturating_sub(unique_chunk_bytes);
+    let savings = chunked_bytes.saturating_sub(unique_chunk_bytes);
     let permille = if logical == 0 {
         0
     } else {

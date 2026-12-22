@@ -428,13 +428,19 @@ impl PieceTable {
     /// materialise into a fresh original buffer (one piece).
     /// Text and offsets are unchanged either way.
     fn maybe_compact(&mut self) {
-        if self.pieces.len() <= MAX_PIECES {
+        // Add-buffer reclaim: insert/delete churn kept pieces
+        // few while the append-only add buffer (retained
+        // deleted text) grew without bound. Materialise when
+        // retained add bytes dwarf the live text.
+        let add_bloat = self.add.len() > 1024 * 1024 && self.add.len() > self.len.saturating_mul(4);
+        if self.pieces.len() <= MAX_PIECES && !add_bloat {
             return;
         }
         self.compact();
-        if self.pieces.len() > MAX_PIECES {
+        if self.pieces.len() > MAX_PIECES || add_bloat {
             self.original = self.to_text();
             self.add.clear();
+            self.add.shrink_to_fit();
             self.pieces.clear();
             if !self.original.is_empty() {
                 self.pieces.push(Piece {
@@ -1042,5 +1048,22 @@ mod tests {
         let mut u = UndoTree::new("", 0, 0, 0);
         let id = u.record("a", 1, 1, &"L".repeat(500), 1);
         assert_eq!(u.info(id).unwrap().label.chars().count(), MAX_LABEL_CHARS);
+    }
+    #[test]
+    fn proof7_piece_table_add_buffer_reclaimed() {
+        // Insert/delete churn grew the append-only add buffer
+        // forever: compaction only fired on piece count.
+        let mut t = PieceTable::new();
+        let chunk = "x".repeat(1024 * 1024);
+        for _ in 0..20 {
+            t.insert(0, &chunk).unwrap();
+            t.delete(0, chunk.len());
+        }
+        assert_eq!(t.len_bytes(), 0);
+        assert!(
+            t.stats().retained_bytes < 4 * 1024 * 1024,
+            "retained {} bytes",
+            t.stats().retained_bytes
+        );
     }
 }

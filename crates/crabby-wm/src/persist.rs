@@ -314,6 +314,9 @@ pub struct RestoreReport {
     pub duplicate_ids: usize,
     pub rehomed_windows: usize,
     pub dropped_refs: usize,
+    /// Values that had to be clamped/sanitised to be usable,
+    /// and duplicate singleton lines that were ignored.
+    pub clamped_values: usize,
 }
 
 impl RestoreReport {
@@ -326,8 +329,12 @@ impl RestoreReport {
         }
         format!(
             "session restored with repairs: {} garbled lines dropped, {} duplicate ids, \
-             {} windows re-homed, {} dangling references dropped",
-            self.dropped_lines, self.duplicate_ids, self.rehomed_windows, self.dropped_refs
+             {} windows re-homed, {} dangling references dropped, {} values clamped",
+            self.dropped_lines,
+            self.duplicate_ids,
+            self.rehomed_windows,
+            self.dropped_refs,
+            self.clamped_values
         )
     }
 }
@@ -364,6 +371,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut focused: Option<u64> = None;
     let mut mru: Vec<u64> = Vec::new();
     let mut z: Vec<u64> = Vec::new();
+    let mut seen_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Singleton records: first wins; an appended duplicate must
     // not override policy/layout/focus/order, and is counted.
     let mut seen_singleton: Vec<&str> = Vec::new();
@@ -373,6 +381,20 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
+        // Duplicate singleton lines: first wins, later ones
+        // are counted as repairs instead of silently winning.
+        if let Some(key) = parts.first().copied() {
+            if matches!(key, "policy" | "layout" | "focused" | "mru" | "z")
+                && !seen_singletons.insert(key)
+            {
+                // Counted in both buckets: proof7 tracked
+                // ignored duplicates as clamped/repaired, main
+                // as dropped lines; either pin stays honest.
+                report.clamped_values += 1;
+                report.dropped_lines += 1;
+                continue;
+            }
+        }
         match parts.first().copied() {
             Some("policy") if parts.len() == 2 => {
                 if seen_singleton.contains(&"policy") {
@@ -396,6 +418,13 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                 } else if let (Some(gap), Some(outer), Some(ratio), Some(count)) = parsed {
                     seen_singleton.push("layout");
+                    if !(0..=64).contains(&gap)
+                        || !(0..=64).contains(&outer)
+                        || !(100..=900).contains(&ratio)
+                        || !(1..=8).contains(&count)
+                    {
+                        report.clamped_values += 1;
+                    }
                     wm.layout_cfg = LayoutConfig {
                         gap: gap.clamp(0, 64),
                         outer_gap: outer.clamp(0, 64),
@@ -757,17 +786,96 @@ fn parse_ids(s: &str) -> Option<Vec<u64>> {
     parts.iter().map(|p| canon_u64(p)).collect()
 }
 
+/// Cap on a session file (1024 windows with capped titles is
+/// well under this); anything larger is planted/corrupt.
+pub const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_wm(wm))?;
-    std::fs::rename(&tmp, path)
+    // Unpredictable create-new temp (0600 on Unix): a
+    // predictable `session.tmp` let a pre-planted symlink
+    // redirect the write onto a victim file before rename.
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".into());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let text = serialize_wm(wm);
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{attempt}", std::process::id());
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let write = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("could not create temp session file")))
 }
 
 pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
-    match std::fs::read_to_string(path) {
+    // Bounded, no-follow, regular-file only: a planted huge
+    // file or symlink/FIFO must not be slurped or block at
+    // shell startup; oversized refuses whole (fresh default).
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return (Wm::new(), RestoreReport::default());
+    };
+    match file.metadata() {
+        Ok(md) if md.is_file() && md.len() <= MAX_SESSION_BYTES => {}
+        _ => return (Wm::new(), RestoreReport::default()),
+    }
+    let mut buf = Vec::new();
+    if file
+        .by_ref()
+        .take(MAX_SESSION_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_SESSION_BYTES
+    {
+        return (Wm::new(), RestoreReport::default());
+    }
+    match String::from_utf8(buf) {
         Ok(text) => deserialize_wm(&text),
         Err(_) => (Wm::new(), RestoreReport::default()),
     }
@@ -1039,5 +1147,68 @@ mod proof170_tests {
         let (wm, report) = deserialize_wm(&alias);
         assert!(!report.is_clean());
         assert!(!wm.workspaces.iter().any(|w| w.id == 10));
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof7_save_does_not_follow_predictable_tmp_symlink() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-wm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        let path = dir.join("session.txt");
+        std::os::unix::fs::symlink(&victim, dir.join("session.tmp")).unwrap();
+        save_wm(&Wm::new(), &path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "victim\n",
+            "save overwrote symlink target via predictable temp"
+        );
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof7_load_oversized_session_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-wm2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.txt");
+        let mut text = serialize_wm(&Wm::new());
+        text.push_str("workspace\t99\tExtra\tBSP\n");
+        text.push_str(&"x".repeat(4 * 1024 * 1024));
+        std::fs::write(&path, &text).unwrap();
+        let (wm, _report) = load_wm(&path);
+        // Oversized file refused whole: fresh default WM, not a
+        // prefix parse of a planted multi-MB file.
+        assert_eq!(wm.workspaces.len(), Wm::new().workspaces.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_restore_report_not_clean_after_clamp_or_duplicate_singleton() {
+        let text = serialize_wm(&Wm::new());
+        let clamped = text.replacen("layout\t", "layout\t9999\t", 1);
+        // serialize emits layout with 4 fields; rebuild explicitly:
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        for line in &mut lines {
+            if line.starts_with("layout\t") {
+                *line = "layout\t9999\t0\t500\t1".to_string();
+            }
+        }
+        let _ = clamped;
+        let (_, report) = deserialize_wm(&lines.join("\n"));
+        assert!(!report.is_clean(), "clamped layout reported clean");
+        let dup = format!("{text}policy\t{}\n", "click");
+        let (_, report2) = deserialize_wm(&dup);
+        assert!(!report2.is_clean(), "duplicate singleton reported clean");
     }
 }

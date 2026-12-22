@@ -521,7 +521,15 @@ impl Probe {
         // off). Only rfkill-blocked (below) is a power fact.
         let _ = (self.wifi_present, self.wifi_up, self.bluetooth_present);
         if let Some(blocked) = self.rfkill_blocked {
-            state.airplane = blocked;
+            if state.airplane != blocked {
+                // Go through apply so unblocking restores the
+                // saved radios instead of repair_invariants
+                // discarding them, and blocking remembers them.
+                state.apply(&crate::model::Change::Toggle(
+                    crate::model::Toggle::Airplane,
+                    blocked,
+                ));
+            }
         }
         // Governor is a hint, not the power profile (ppd often
         // leaves the governor alone); never overwrite the
@@ -803,5 +811,26 @@ mod proof124_tests {
         std::fs::write(&f, "Not charging\n").unwrap();
         assert_eq!(read(&f).as_deref(), Some("Not charging"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    use crate::model::Change;
+    #[test]
+    fn proof7_seed_unblocked_restores_saved_radios() {
+        let mut state = QuickState::default(); // wifi on, bt off
+        state.apply(&Change::Toggle(crate::model::Toggle::Airplane, true));
+        assert!(state.airplane && !state.wifi);
+        assert_eq!(state.saved_radios(), Some((true, false)));
+        let p = Probe {
+            rfkill_blocked: Some(false),
+            ..Default::default()
+        };
+        p.seed_state(&mut state);
+        assert!(!state.airplane);
+        assert!(state.wifi, "saved radio state destroyed by seeding");
+        assert_eq!(state.saved_radios(), None);
     }
 }

@@ -156,10 +156,11 @@ use crate::quota::{
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
 };
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
-    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
-    MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig, SyncState,
-    TlsMode, MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, encode_quoted_printable,
+    mime_filename_param, parse_imap_label_identity, parse_mime_message,
+    text_body_needs_quoted_printable, valid_mime_section, Address, Attachment, ComposeDraft, Flags,
+    FolderKind, MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig,
+    SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -650,7 +651,13 @@ impl<T: Transport> Conn<T> {
 }
 
 fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
-    if value.chars().any(|c| c.is_control()) {
+    // U+2028/U+2029 are line breaks to some parsers even
+    // though they are not Cc controls: refuse, never emit a
+    // header another reader could split differently.
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return invalid(format!("{what} contains control characters"));
     }
     Ok(())
@@ -4024,7 +4031,10 @@ pub struct OutgoingMessage {
 }
 
 fn encode_header_text(value: &str) -> String {
-    if value.is_ascii() && !value.contains("=?") {
+    // A single ASCII token too long to fold (>70) is encoded
+    // too: left raw it would force a header line past the
+    // RFC 5322 998-octet limit.
+    if value.is_ascii() && !value.contains("=?") && value.split(' ').all(|w| w.len() <= 70) {
         value.to_string()
     } else {
         // RFC 2047 encoded-words are at most 75 chars; chunk the
@@ -4076,9 +4086,18 @@ fn fold_header(line: &str) -> String {
 }
 
 fn valid_message_id(value: &str) -> Option<String> {
-    let inner = value.trim().trim_start_matches('<').trim_end_matches('>');
+    // Exactly one optional angle pair: `<<a@x>>` or
+    // `a@x> <b@x` is not an id we may re-emit as `<...>`
+    // another reader would parse as a different id. The cap
+    // leaves room for `Message-ID: <>` within 998 octets.
+    let value = value.trim();
+    let inner = match (value.strip_prefix('<'), value.strip_suffix('>')) {
+        (Some(_), Some(_)) if value.len() >= 2 => &value[1..value.len() - 1],
+        (None, None) => value,
+        _ => return None,
+    };
     if inner.is_empty()
-        || inner.len() > 998
+        || inner.len() > 985
         || inner
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
@@ -4086,27 +4105,6 @@ fn valid_message_id(value: &str) -> Option<String> {
         None
     } else {
         Some(inner.to_string())
-    }
-}
-
-/// RFC 2231 parameter value for a possibly non-ASCII filename:
-/// ASCII stays a quoted string, non-ASCII becomes
-/// `filename*=utf-8''percent-encoded` (never raw UTF-8 in a
-/// parameter, which strict parsers mangle).
-fn filename_param(name: &str, filename: &str) -> String {
-    if filename.is_ascii() {
-        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{name}=\"{escaped}\"")
-    } else {
-        let mut encoded = String::new();
-        for b in filename.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{b:02X}"));
-            }
-        }
-        format!("{name}*=utf-8''{encoded}")
     }
 }
 
@@ -4142,7 +4140,19 @@ fn format_address_header(addr: &Address) -> MailResult<String> {
             // A purely ASCII address keeps the encoded-word
             // form, so existing messages are byte-identical.
             let display = if addr.email.is_ascii() {
-                encode_header_text(name)
+                // ASCII specials must be quoted or the comma in
+                // `Doe, John <...>` splits the address list for
+                // every other reader. Encoded-word lookalikes
+                // and unfoldable tokens still encode instead.
+                if name.is_ascii()
+                    && !name.contains("=?")
+                    && name.split(' ').all(|w| w.len() <= 70)
+                    && name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
+                {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    encode_header_text(name)
+                }
             } else if name.chars().any(|c| "\"(),:;<>@[\\]".contains(c)) {
                 format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
@@ -4317,6 +4327,21 @@ impl OutgoingMessage {
             "mime-version",
             "autocrypt",
             "autocrypt-gossip",
+            // Trace/auth headers a draft must not spoof: they
+            // are added by relays/receivers, never the author.
+            "received",
+            "return-path",
+            "authentication-results",
+            "dkim-signature",
+            "arc-seal",
+            "arc-message-signature",
+            "arc-authentication-results",
+            "resent-from",
+            "resent-to",
+            "resent-cc",
+            "resent-date",
+            "resent-message-id",
+            "resent-sender",
         ];
         for (name, value) in &self.extra_headers {
             let lower = name.to_ascii_lowercase();
@@ -4332,7 +4357,14 @@ impl OutgoingMessage {
             if value.chars().count() > 998 {
                 return invalid("extra header value too long");
             }
-            out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
+            // Non-ASCII / encoded-word-lookalike values encode
+            // like a subject: raw UTF-8 here is only legal
+            // under SMTPUTF8, and a literal `=?...?=` would be
+            // reinterpreted by the receiver.
+            out.push_str(&fold_header(&format!(
+                "{name}: {}",
+                encode_header_text(value.trim())
+            )));
             out.push_str("\r\n");
         }
         // Leap-16 Autocrypt: our own key header, folded
@@ -4355,7 +4387,15 @@ impl OutgoingMessage {
                         col += rest.len();
                         break;
                     }
-                    let take = room.max(1);
+                    // Never slice mid-char: the addr part may
+                    // carry UTF-8 (SMTPUTF8) at a fold point.
+                    let mut take = room.max(1).min(rest.len());
+                    while take > 0 && !rest.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    if take == 0 {
+                        take = rest.chars().next().map_or(0, |c| c.len_utf8());
+                    }
                     out.push_str(&rest[..take]);
                     out.push_str("\r\n ");
                     col = 1;
@@ -4415,15 +4455,32 @@ impl OutgoingMessage {
             out.push_str(&body.replace('\n', "\r\n"));
         } else if self.attachments.is_empty() {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n");
-            out.push_str("\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                // Over-long lines / trailing WSP / controls:
+                // quoted-printable keeps every line legal and
+                // the bytes exact (and pure ASCII, so no
+                // 8BITMIME dependence).
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n");
+                out.push_str("\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
         } else {
             // Deterministic boundary that cannot occur in the
-            // base64 payloads; the body is checked too.
-            let boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
-            if body.contains(&boundary) {
-                return invalid("message body collides with the MIME boundary");
+            // base64 payloads. It is predictable, so a body
+            // quoting it (forwarding our own mail) lengthens
+            // it until the body/filenames cannot spoof a
+            // delimiter, instead of refusing to send.
+            let mut boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
+            while body.contains(&boundary)
+                || self
+                    .attachments
+                    .iter()
+                    .any(|a| a.filename.contains(&boundary))
+            {
+                boundary.push_str("-x");
             }
             out.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
@@ -4431,8 +4488,13 @@ impl OutgoingMessage {
             out.push_str("\r\n");
             out.push_str(&format!("--{boundary}\r\n"));
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
             if !out.ends_with("\r\n") {
                 out.push_str("\r\n");
             }
@@ -4455,13 +4517,13 @@ impl OutgoingMessage {
                 out.push_str(&fold_header(&format!(
                     "Content-Type: {}; {}",
                     att.content_type,
-                    filename_param("name", &filename)
+                    mime_filename_param("name", &filename)
                 )));
                 out.push_str("\r\n");
                 out.push_str("Content-Transfer-Encoding: base64\r\n");
                 out.push_str(&fold_header(&format!(
                     "Content-Disposition: attachment; {}",
-                    filename_param("filename", &filename)
+                    mime_filename_param("filename", &filename)
                 )));
                 out.push_str("\r\n\r\n");
                 let encoded = base64_encode(&att.data);

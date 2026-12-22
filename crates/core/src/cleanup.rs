@@ -327,15 +327,16 @@ impl CleanupReport {
     }
     /// Total reclaimable across all categories (listed or not).
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.totals.iter().map(|t| t.reclaimable_bytes).sum()
+        self.totals
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.reclaimable_bytes))
     }
     /// Reclaimable from preselected categories only.
     pub fn preselected_bytes(&self) -> u64 {
         self.totals
             .iter()
             .filter(|t| t.category.preselected())
-            .map(|t| t.reclaimable_bytes)
-            .sum()
+            .fold(0u64, |acc, t| acc.saturating_add(t.reclaimable_bytes))
     }
     pub fn total_for(&self, category: CleanupCategory) -> CategoryTotal {
         self.totals
@@ -432,7 +433,9 @@ pub struct CleanupPlan {
 
 impl CleanupPlan {
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.items.iter().map(|i| i.reclaimable_bytes).sum()
+        self.items
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.reclaimable_bytes))
     }
 }
 
@@ -497,15 +500,14 @@ impl CleanupExecution {
             .count()
     }
     pub fn reclaimed_bytes(&self) -> u64 {
-        self.outcomes
-            .iter()
-            .map(|o| match o {
+        self.outcomes.iter().fold(0u64, |acc, o| {
+            acc.saturating_add(match o {
                 CleanupOutcome::Trashed {
                     reclaimable_bytes, ..
                 } => *reclaimable_bytes,
                 _ => 0,
             })
-            .sum()
+        })
     }
     pub fn skipped(&self) -> usize {
         self.outcomes.len() - self.trashed()
@@ -1734,5 +1736,81 @@ mod chief1541_tests {
         forged.reclaimable_bytes = 6;
         let one = report(vec![forged]);
         assert_ne!(two.fingerprint(), one.fingerprint());
+    }
+}
+
+/// Chief 1641 lane 1: cleanup accounting sums saturate instead
+/// of wrapping/panicking on hostile or crafted totals, matching
+/// the saturating accounting in dup_detect/duplicates.
+#[cfg(test)]
+mod chief1641_tests {
+    use super::*;
+
+    fn candidate(path: &str, reclaimable: u64) -> CleanupCandidate {
+        CleanupCandidate {
+            path: PathBuf::from(path),
+            category: CleanupCategory::Temporary,
+            size: reclaimable,
+            reclaimable_bytes: reclaimable,
+            modified_unix: 1,
+            is_dir: false,
+            is_symlink: false,
+            link_count: 1,
+            preselected: true,
+        }
+    }
+
+    #[test]
+    fn chief1641_reclaimable_sums_saturate() {
+        let plan = CleanupPlan {
+            root: PathBuf::from("/tmp/root"),
+            created_at_unix: 1,
+            items: vec![
+                candidate("/tmp/root/a.tmp", u64::MAX),
+                candidate("/tmp/root/b.tmp", u64::MAX),
+            ],
+        };
+        assert_eq!(plan.reclaimable_bytes(), u64::MAX);
+        let execution = CleanupExecution {
+            outcomes: vec![
+                CleanupOutcome::Trashed {
+                    path: PathBuf::from("/tmp/root/a.tmp"),
+                    reclaimable_bytes: u64::MAX,
+                },
+                CleanupOutcome::Trashed {
+                    path: PathBuf::from("/tmp/root/b.tmp"),
+                    reclaimable_bytes: u64::MAX,
+                },
+            ],
+        };
+        assert_eq!(execution.reclaimed_bytes(), u64::MAX);
+        let report = CleanupReport {
+            root: PathBuf::from("/tmp/root"),
+            scanned_at_unix: 1,
+            visited: 2,
+            files: 2,
+            dirs: 0,
+            symlinks: 0,
+            candidates: Vec::new(),
+            totals: CleanupCategory::ALL
+                .into_iter()
+                .map(|category| CategoryTotal {
+                    category,
+                    items: 1,
+                    logical_bytes: u64::MAX,
+                    reclaimable_bytes: u64::MAX,
+                    listed: 0,
+                })
+                .collect(),
+            skipped_hidden: 0,
+            excluded_entries: 0,
+            depth_limited_dirs: 0,
+            errors: Vec::new(),
+            error_count: 0,
+            truncated: false,
+            cancelled: false,
+        };
+        assert_eq!(report.reclaimable_bytes(), u64::MAX);
+        assert_eq!(report.preselected_bytes(), u64::MAX);
     }
 }

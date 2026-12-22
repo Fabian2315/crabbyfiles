@@ -59,6 +59,12 @@ pub const MAX_RANGE_COMPARATORS: usize = 32;
 pub const MAX_OPTIONAL_RELATIONS: usize = 4_096;
 /// Most apps one optional plan will include.
 pub const MAX_OPTIONAL_APPS: usize = 1_024;
+/// Deepest dependency chain one optional plan will walk
+/// (#823). The walk is recursive, so without a depth bound a
+/// chain inside the relation/app caps could still exhaust
+/// the stack instead of refusing by name; the batch resolver
+/// caps chains at 64, this planner at twice that.
+pub const MAX_OPTIONAL_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -1235,51 +1241,59 @@ pub fn plan_optional(
     // bytes)) or Err(reason). Installed-in-range wins over a
     // download; an offered build must be in range, unrevoked,
     // and not a downgrade of an installed build.
-    let resolve =
-        |app: &str, range: &VersionRange| -> Result<(Version, InclusionAction, u64), String> {
-            if range.is_empty() {
-                return Err(format!(
-                    "{app} range {} admits no version at all",
-                    range.canonical()
-                ));
+    let resolve = |app: &str,
+                   range: &VersionRange,
+                   explicit: bool|
+     -> Result<(Version, InclusionAction, u64), String> {
+        // An explicitly requested app is wanted as offered
+        // (#823): the synthetic any-range must not apply
+        // the prerelease gate, or a prerelease-only app
+        // could never be requested even though the plain
+        // resolver installs it. Declared ranges keep their
+        // exact semantics, `*` prerelease gate included.
+        if !explicit && range.is_empty() {
+            return Err(format!(
+                "{app} range {} admits no version at all",
+                range.canonical()
+            ));
+        }
+        if let Some(version) = installed_map.get(app) {
+            if explicit || range.matches(version) {
+                return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
             }
-            if let Some(version) = installed_map.get(app) {
-                if range.matches(version) {
-                    return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
-                }
-            }
-            let Some(offer) = offered_map.get(app) else {
-                return Err(format!("{app} is not offered and not installed in range"));
-            };
-            if offer.revoked {
-                return Err(format!("{app} {} is revoked", offer.version.raw));
-            }
-            if !range.matches(&offer.version) {
-                return Err(format!(
-                    "{app} {} is outside range {}",
-                    offer.version.raw,
-                    range.raw()
-                ));
-            }
-            if let Some(version) = installed_map.get(app) {
-                if offer.version < **version {
-                    return Err(format!(
-                        "{app} offered {} would downgrade installed {}",
-                        offer.version.raw, version.raw
-                    ));
-                }
-                return Ok((
-                    offer.version.clone(),
-                    InclusionAction::Update,
-                    offer.size_bytes,
-                ));
-            }
-            Ok((
-                offer.version.clone(),
-                InclusionAction::Install,
-                offer.size_bytes,
-            ))
+        }
+        let Some(offer) = offered_map.get(app) else {
+            return Err(format!("{app} is not offered and not installed in range"));
         };
+        if offer.revoked {
+            return Err(format!("{app} {} is revoked", offer.version.raw));
+        }
+        if !explicit && !range.matches(&offer.version) {
+            return Err(format!(
+                "{app} {} is outside range {}",
+                offer.version.raw,
+                range.raw()
+            ));
+        }
+        if let Some(version) = installed_map.get(app) {
+            if offer.version < **version {
+                return Err(format!(
+                    "{app} offered {} would downgrade installed {}",
+                    offer.version.raw, version.raw
+                ));
+            }
+            return Ok((
+                offer.version.clone(),
+                InclusionAction::Update,
+                offer.size_bytes,
+            ));
+        }
+        Ok((
+            offer.version.clone(),
+            InclusionAction::Install,
+            offer.size_bytes,
+        ))
+    };
 
     // Worklist of (app, kind, reason, range). Required edges
     // are processed first by sorting each expansion round.
@@ -1289,10 +1303,17 @@ pub fn plan_optional(
         kind: RelationKind,
         reason: String,
         range: VersionRange,
+        /// Directly requested by the caller: no range gate.
+        explicit: bool,
     }
     let mut included: BTreeMap<String, IncludedApp> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut visiting: Vec<String> = Vec::new();
+    // Every range an included app was wanted under, so a later
+    // required range can re-resolve against all of them (#823)
+    // instead of only the range that happened to pin it first.
+    let mut wanted_ranges: BTreeMap<String, Vec<(RelationKind, VersionRange, String)>> =
+        BTreeMap::new();
 
     fn visit(
         want: Want,
@@ -1300,27 +1321,100 @@ pub fn plan_optional(
         offered_map: &HashMap<&str, &OfferedApp>,
         installed_map: &HashMap<&str, &Version>,
         policy: &OptionalPolicy,
-        resolve: &dyn Fn(&str, &VersionRange) -> Result<(Version, InclusionAction, u64), String>,
+        resolve: &dyn Fn(
+            &str,
+            &VersionRange,
+            bool,
+        ) -> Result<(Version, InclusionAction, u64), String>,
         included: &mut BTreeMap<String, IncludedApp>,
         order: &mut Vec<String>,
         visiting: &mut Vec<String>,
+        wanted_ranges: &mut BTreeMap<String, Vec<(RelationKind, VersionRange, String)>>,
         plan: &mut OptionalPlan,
     ) {
-        if let Some(existing) = included.get_mut(&want.app) {
-            // Already in: strengthen the recorded kind, and a
+        if included.contains_key(&want.app) {
+            if want.explicit {
+                // Already in for a relation; the explicit
+                // request adds no range constraint of its own.
+                let existing = included.get_mut(&want.app).expect("checked above");
+                if want.kind < existing.kind {
+                    existing.kind = want.kind;
+                }
+                return;
+            }
+            let ranges = wanted_ranges.entry(want.app.clone()).or_default();
+            if !ranges
+                .iter()
+                .any(|(kind, range, _)| *kind == want.kind && range.raw() == want.range.raw())
+            {
+                ranges.push((want.kind, want.range.clone(), want.reason.clone()));
+            }
+            let existing = included.get_mut(&want.app).expect("checked above");
+            // Already in: strengthen the recorded kind. A
             // required range the included version violates is
-            // a blocker (two requirers disagree).
+            // not automatically a blocker (#823): the first
+            // requirer may have pinned the installed build
+            // while the offered build satisfies every required
+            // range, in which case the plan updates to it.
+            // Only when no candidate satisfies all required
+            // ranges do the requirers truly disagree.
             if want.kind < existing.kind {
                 existing.kind = want.kind;
             }
             if want.kind == RelationKind::Required && !want.range.matches(&existing.version) {
-                plan.blockers.push(format!(
-                    "{} {} does not satisfy required range {} ({})",
-                    want.app,
-                    existing.version.raw,
-                    want.range.raw(),
-                    want.reason
-                ));
+                let required: Vec<&VersionRange> = wanted_ranges[&want.app]
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == RelationKind::Required)
+                    .map(|(_, range, _)| range)
+                    .collect();
+                let upgrade = offered_map.get(want.app.as_str()).filter(|offer| {
+                    !offer.revoked
+                        && required.iter().all(|range| range.matches(&offer.version))
+                        && installed_map
+                            .get(want.app.as_str())
+                            .is_none_or(|have| offer.version > **have)
+                });
+                match upgrade {
+                    Some(offer) => {
+                        let soft_missed: Vec<(RelationKind, String)> = wanted_ranges[&want.app]
+                            .iter()
+                            .filter(|(kind, range, _)| {
+                                *kind != RelationKind::Required
+                                    && !range.matches(&offer.version)
+                            })
+                            .map(|(kind, _, reason)| (*kind, reason.clone()))
+                            .collect();
+                        existing.version = offer.version.clone();
+                        existing.action = if installed_map.contains_key(want.app.as_str()) {
+                            InclusionAction::Update
+                        } else {
+                            InclusionAction::Install
+                        };
+                        existing.download_bytes = offer.size_bytes;
+                        existing.reason = format!(
+                            "{}; moved to {} to satisfy every required range",
+                            existing.reason, offer.version.raw
+                        );
+                        for (kind, reason) in soft_missed {
+                            plan.skipped.push(SkippedApp {
+                                app_id: want.app.clone(),
+                                kind,
+                                reason: format!(
+                                    "present at {} for a required relation; {} not met",
+                                    offer.version.raw, reason
+                                ),
+                            });
+                        }
+                    }
+                    None => plan.blockers.push(format!(
+                        "{} {} does not satisfy required range {} ({}), and no offered build satisfies every required range on {}",
+                        want.app,
+                        existing.version.raw,
+                        want.range.raw(),
+                        want.reason,
+                        want.app
+                    )),
+                }
             }
             return;
         }
@@ -1336,12 +1430,27 @@ pub fn plan_optional(
             }
             return;
         }
+        if visiting.len() >= MAX_OPTIONAL_DEPTH {
+            let deep = format!(
+                "dependency chain deeper than {MAX_OPTIONAL_DEPTH} at {}",
+                want.app
+            );
+            match want.kind {
+                RelationKind::Required => plan.blockers.push(deep),
+                kind => plan.skipped.push(SkippedApp {
+                    app_id: want.app.clone(),
+                    kind,
+                    reason: deep,
+                }),
+            }
+            return;
+        }
         if included.len() >= MAX_OPTIONAL_APPS {
             plan.blockers
                 .push(format!("plan exceeds the {MAX_OPTIONAL_APPS} app cap"));
             return;
         }
-        let (version, action, bytes) = match resolve(&want.app, &want.range) {
+        let (version, action, bytes) = match resolve(&want.app, &want.range, want.explicit) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 match want.kind {
@@ -1455,6 +1564,7 @@ pub fn plan_optional(
                         edge.range
                     ),
                     range,
+                    explicit: false,
                 },
                 relations_by_app,
                 offered_map,
@@ -1464,10 +1574,18 @@ pub fn plan_optional(
                 included,
                 order,
                 visiting,
+                wanted_ranges,
                 plan,
             );
         }
         visiting.pop();
+        if !want.explicit {
+            wanted_ranges.entry(want.app.clone()).or_default().push((
+                want.kind,
+                want.range.clone(),
+                want.reason.clone(),
+            ));
+        }
         included.insert(
             want.app.clone(),
             IncludedApp {
@@ -1489,6 +1607,7 @@ pub fn plan_optional(
                 kind: RelationKind::Required,
                 reason: format!("requested {app}"),
                 range: VersionRange::any(),
+                explicit: true,
             },
             &relations_by_app,
             &offered_map,
@@ -1498,6 +1617,7 @@ pub fn plan_optional(
             &mut included,
             &mut order,
             &mut visiting,
+            &mut wanted_ranges,
             &mut plan,
         );
     }

@@ -259,7 +259,7 @@ fn script_of(c: char) -> Option<Script> {
 fn classify_char(c: char, offset: usize) -> Option<(FindingKind, Severity, &'static str)> {
     let n = c as u32;
     Some(match n {
-        0x202A..=0x202E | 0x2066..=0x2069 => (
+        0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0x206A..=0x206F => (
             FindingKind::BidiControl,
             Severity::High,
             "bidi control reorders displayed text (Trojan Source)",
@@ -471,7 +471,10 @@ pub fn audit_unicode(text: &str) -> UnicodeAudit {
 fn is_dangerous(offset: usize, c: char) -> bool {
     let n = c as u32;
     matches!(n, 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F
-        | 0x200B | 0x2060 | 0x180E | 0x00AD)
+        | 0x200B | 0x2060 | 0x180E | 0x00AD
+        // Bidi marks and deprecated format chars: invisible
+        // direction overrides in the same Trojan-Source family.
+        | 0x200E | 0x200F | 0x061C | 0x206A..=0x206F)
         || (c == '\u{feff}' && offset > 0)
 }
 
@@ -651,5 +654,23 @@ mod tests {
         assert_eq!(doc.strip_dangerous_unicode(), 1);
         assert_eq!(doc.text, "abc");
         assert_eq!(doc.cursor, 2);
+    }
+    #[test]
+    fn proof7b_bidi_marks_flagged_and_stripped() {
+        for mark in ['\u{200e}', '\u{200f}', '\u{61c}', '\u{206a}', '\u{206f}'] {
+            let text = format!("let x = 1;{mark}// comment");
+            let audit = audit_unicode(&text);
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::BidiControl),
+                "U+{:04X} not flagged",
+                mark as u32
+            );
+            let (stripped, removed) = strip_dangerous(&text);
+            assert_eq!(removed, 1, "U+{:04X}", mark as u32);
+            assert!(!stripped.contains(mark));
+        }
     }
 }

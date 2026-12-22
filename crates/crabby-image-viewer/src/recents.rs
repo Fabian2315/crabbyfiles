@@ -18,6 +18,9 @@ pub struct Recents {
 impl Recents {
     /// Record an opened photo (moves it to the front).
     pub fn record(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return; // an empty path is not a recent
+        }
         // Forged state could hold an unbounded vec; cap
         // before the retain scan, not after it.
         self.paths.truncate(MAX_RECENTS);
@@ -28,7 +31,30 @@ impl Recents {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
+        let mut written: Vec<&PathBuf> = Vec::new();
         for p in self.paths.iter().take(MAX_RECENTS) {
+            // Skip what the loader would drop or dedupe
+            // (empty/duplicate paths) so the persisted list
+            // matches the in-memory one, and stay inside the
+            // bounded-load cap: one forged huge path used to
+            // make the whole file unloadable.
+            if p.as_os_str().is_empty() || written.contains(&p) {
+                continue;
+            }
+            let mark = out.len();
+            // A path equal to the header line (or starting
+            // with '#') is escaped so the loader does not
+            // read it as the header/comment.
+            #[cfg(unix)]
+            let starts_hash = {
+                use std::os::unix::ffi::OsStrExt;
+                p.as_os_str().as_bytes().first() == Some(&b'#')
+            };
+            #[cfg(not(unix))]
+            let starts_hash = p.to_str().is_some_and(|s| s.starts_with('#'));
+            if starts_hash {
+                out.push('\\');
+            }
             // display() mangled non-UTF8 names into U+FFFD,
             // so the recent reopened a different (or no)
             // file. Valid-UTF8 paths keep the readable form;
@@ -67,6 +93,11 @@ impl Recents {
                 }
             }
             out.push('\n');
+            if out.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+                out.truncate(mark);
+                break;
+            }
+            written.push(p);
         }
         out
     }

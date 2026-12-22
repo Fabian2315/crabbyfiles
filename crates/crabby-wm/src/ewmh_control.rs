@@ -296,6 +296,19 @@ pub fn plan(
     if req_desktop.is_some_and(|d| d >= 1024) {
         return Err("desktop index implausibly large".into());
     }
+    // Desktop bound holds even without a snapshot: an
+    // extreme index overflowed `d + 1` in descriptions and
+    // cast to a negative planned desktop.
+    let requested_desktop = match req {
+        ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+        ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+        _ => None,
+    };
+    if let Some(d) = requested_desktop {
+        if d >= 1024 {
+            return Err(format!("desktop {} out of range", d.saturating_add(1)));
+        }
+    }
     if let Some(snap) = snapshot {
         if !snap.supported {
             return Err(format!(
@@ -319,7 +332,7 @@ pub fn plan(
             if d >= snap.desktop_count.max(1) {
                 return Err(format!(
                     "desktop {} out of range ({} desktop(s))",
-                    d + 1,
+                    d.saturating_add(1),
                     snap.desktop_count
                 ));
             }
@@ -401,7 +414,10 @@ pub fn plan(
             ],
             state_atoms: [None, None],
             description: match desktop {
-                Some(d) => format!("move window 0x{window:x} to desktop {}", d + 1),
+                Some(d) => format!(
+                    "move window 0x{window:x} to desktop {}",
+                    d.saturating_add(1)
+                ),
                 None => format!("make window 0x{window:x} sticky (all desktops)"),
             },
         },
@@ -410,7 +426,7 @@ pub fn plan(
             target_window: None,
             data: [desktop as i64, 0, 0, 0, 0],
             state_atoms: [None, None],
-            description: format!("switch to desktop {}", desktop + 1),
+            description: format!("switch to desktop {}", desktop.saturating_add(1)),
         },
         ControlRequest::Close { window } => PlannedMessage {
             message_type: "_NET_CLOSE_WINDOW",
@@ -1017,5 +1033,43 @@ mod proof170_tests {
         ] {
             assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_desktop_extreme_refused_without_snapshot() {
+        let gate = ControlGate {
+            workspace: true,
+            ..Default::default()
+        };
+        assert!(plan(
+            &ControlRequest::SwitchDesktop {
+                desktop: usize::MAX
+            },
+            &gate,
+            true,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 1,
+                desktop: Some(usize::MAX)
+            },
+            &gate,
+            true,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::SwitchDesktop { desktop: 3 },
+            &gate,
+            true,
+            None
+        )
+        .is_ok());
     }
 }

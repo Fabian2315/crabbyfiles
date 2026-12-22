@@ -205,6 +205,23 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
 
 /// Group duplicate photos (union-find over exact + near
 /// matches). Only groups of 2+ return, ordered by first member.
+/// Like [`find_duplicate_groups`], but an error when the
+/// input exceeds the pairwise cap instead of silently
+/// grouping only the first [`MAX_TOOL_PHOTOS`] facts
+/// ("scanned N, 0 groups" was false past the cap).
+pub fn find_duplicate_groups_checked(
+    facts: &[PhotoFacts],
+    max_distance: u32,
+) -> Result<Vec<DuplicateGroup>, String> {
+    if facts.len() > MAX_TOOL_PHOTOS {
+        return Err(format!(
+            "{} photos exceeds the {MAX_TOOL_PHOTOS}-photo duplicate-grouping cap",
+            facts.len()
+        ));
+    }
+    Ok(find_duplicate_groups(facts, max_distance))
+}
+
 pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<DuplicateGroup> {
     // Pairwise grouping is O(n^2); bound it at the tool cap even
     // for direct callers (scan_paths already caps its input).
@@ -521,7 +538,12 @@ impl BatchReport {
 /// Filter named by an edit sidecar's `filter <label>` line
 /// (labels as the Edit panel writes them).
 pub fn filter_from_label(label: &str) -> Filter {
-    match label.trim() {
+    // Internal whitespace is not significant: the sidecar
+    // parser validates the whitespace-joined label, so
+    // "Gaussian  Blur" must resolve here too instead of
+    // making the photo editable-but-unexportable.
+    let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.as_str() {
         "Blur" | "Gaussian Blur" => Filter::GaussianBlur { sigma: 2.0 },
         "Sharpen" => Filter::Sharpen {
             amount: 1.2,
@@ -573,7 +595,9 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
                 None => Filter::None,
                 Some(label) => {
                     let filter = filter_from_label(label);
-                    if filter.is_none() && label != "None" {
+                    if filter.is_none()
+                        && label.split_whitespace().collect::<Vec<_>>().join(" ") != "None"
+                    {
                         return Err(format!(
                             "{}: edit sidecar names unknown filter {label:?}",
                             path.display()
@@ -969,6 +993,31 @@ fn draw_label(pixels: &mut [u32], sheet_w: u32, x0: u32, y0: u32, text: &str, co
 /// a filename label under each, on a dark background. Cell
 /// size is fixed (320x240 thumb + 28 label) so sheets print
 /// predictably; empty input yields a 1x1 image.
+/// How many entries a contact sheet at `cols` columns can
+/// hold within the pixel cap.
+pub fn contact_sheet_capacity(cols: u32) -> usize {
+    let cols = cols.clamp(1, 8);
+    let (cell_w, cell_h, pad, label_h) = (320u32, 240u32, 12u32, 28u32);
+    let sheet_w = pad + cols * (cell_w + pad);
+    let max_rows = ((MAX_SHEET_PIXELS / sheet_w as u64).saturating_sub(pad as u64)
+        / (cell_h + label_h + pad) as u64)
+        .max(1) as usize;
+    (max_rows * cols as usize).min(MAX_TOOL_PHOTOS)
+}
+
+/// Like [`contact_sheet`], but an error when entries would
+/// be silently dropped past the sheet capacity.
+pub fn contact_sheet_checked(entries: &[(String, Image)], cols: u32) -> Result<Image, String> {
+    let capacity = contact_sheet_capacity(cols);
+    if entries.len() > capacity {
+        return Err(format!(
+            "{} entries exceeds the {capacity}-entry contact-sheet capacity",
+            entries.len()
+        ));
+    }
+    Ok(contact_sheet(entries, cols))
+}
+
 pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     let cols = cols.clamp(1, 8);
     if entries.is_empty() {
@@ -978,10 +1027,9 @@ pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     let sheet_w = pad + cols * (cell_w + pad);
     // Truncate entries so the composed sheet stays within the
     // pixel cap regardless of caller-supplied entry count.
-    let max_rows = ((MAX_SHEET_PIXELS / sheet_w as u64).saturating_sub(pad as u64)
-        / (cell_h + label_h + pad) as u64)
-        .max(1) as usize;
-    let max_entries = (max_rows * cols as usize).min(MAX_TOOL_PHOTOS);
+    // (Checked callers use contact_sheet_checked /
+    // write_contact_sheet, which refuse instead.)
+    let max_entries = contact_sheet_capacity(cols);
     let entries = &entries[..entries.len().min(max_entries)];
     let rows = (entries.len() as u32).div_ceil(cols);
     let sheet_h = pad + rows * (cell_h + label_h + pad);
@@ -989,7 +1037,13 @@ pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     for (i, (name, img)) in entries.iter().enumerate() {
         let cx = pad + (i as u32 % cols) * (cell_w + pad);
         let cy = pad + (i as u32 / cols) * (cell_h + label_h + pad);
-        if img.width > 0 && img.height > 0 {
+        // A mismatched hand-built image resizes to 0x0; paint
+        // a blank cell instead of indexing the empty thumb
+        // over the requested thumbnail size.
+        if img.width > 0
+            && img.height > 0
+            && img.pixels.len() as u64 == img.width as u64 * img.height as u64
+        {
             let (tw, th) = fit_dims(img.width, img.height, cell_w, cell_h, true);
             let thumb = resize_image(img, tw, th, Resample::Bicubic);
             let ox = cx + (cell_w - tw) / 2;
@@ -1031,7 +1085,10 @@ pub fn write_contact_sheet(
         return Err("no photos for a contact sheet".into());
     }
     let settings = settings.clamped();
-    let sheet = contact_sheet(entries, settings.contact_cols);
+    // Refuse rather than silently dropping entries past
+    // the sheet capacity and reporting success.
+    let sheet = contact_sheet_checked(entries, settings.contact_cols)
+        .map_err(|e| format!("contact sheet: {e}"))?;
     let bytes = settings
         .format
         .encode_with_quality(&sheet, settings.jpeg_quality);

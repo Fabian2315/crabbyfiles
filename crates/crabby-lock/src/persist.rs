@@ -595,7 +595,11 @@ impl IdleTracker {
     /// and does not grant credit past the release either.
     pub fn release_at(&mut self, holder: &str, now: i64) -> bool {
         let released = self.release(holder);
-        if released && self.inhibitors.is_empty() {
+        // Credit the release time when no LIVE inhibitor
+        // remains: expired-but-unpruned holders must not make
+        // idle count from their old expiry and lock instantly.
+        if released && self.inhibitors.iter().all(|i| i.expires_at <= now) {
+            self.inhibitors.retain(|i| i.expires_at > now);
             self.last_input_at = self.last_input_at.max(now);
             self.inhibited_until = self.last_input_at;
         }
@@ -616,6 +620,26 @@ impl IdleTracker {
         let Some(mins) = policy.idle_minutes else {
             return IdleDecision::KeepUnlocked;
         };
+        // Future-poisoned timestamps (forward clock step then
+        // correction, or a forged note_input/inhibit time) must
+        // not keep the session unlocked until wall time catches
+        // up — with i64::MAX, forever. Beyond a small skew the
+        // idle state is unknowable; fail secure and lock.
+        const MAX_CLOCK_SKEW_SECS: i64 = 300;
+        if self.last_input_at.saturating_sub(now) > MAX_CLOCK_SKEW_SECS
+            || self.woke_at.saturating_sub(now) > MAX_CLOCK_SKEW_SECS
+        {
+            return IdleDecision::LockNow;
+        }
+        // An inhibitor expiring further out than the maximum
+        // grant (+ skew) was taken under a future clock or
+        // forged; it cannot legitimately still be live.
+        self.inhibitors.retain(|i| {
+            i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS
+        });
+        if self.inhibited_until.saturating_sub(now) > MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS {
+            self.inhibited_until = self.last_input_at;
+        }
         if !self.active_inhibitors(now).is_empty() {
             // Inhibited time does not count as idle: pushing
             // last_input forward prevents an instant lock the
@@ -1037,6 +1061,46 @@ mod proof2_tests {
             ..AutoLockPolicy::default()
         };
         assert_eq!(tracker.decide(&never, 481 * 60), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn policy() -> AutoLockPolicy {
+        AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        }
+    }
+    #[test]
+    fn proof7_future_timestamp_does_not_poison_idle_lock() {
+        let mut t = IdleTracker::new(1_000);
+        t.note_input(1_000_000); // forward clock step / forged input time
+                                 // Clock corrected back: must fail secure, not stay
+                                 // unlocked until wall time catches up to 1_000_000.
+        assert_eq!(t.decide(&policy(), 2_000), IdleDecision::LockNow);
+        let mut t2 = IdleTracker::new(1_000);
+        t2.note_input(i64::MAX);
+        assert_eq!(t2.decide(&policy(), 2_000), IdleDecision::LockNow);
+    }
+    #[test]
+    fn proof7_release_at_credits_when_rest_expired() {
+        let mut t = IdleTracker::new(0);
+        assert!(t.inhibit("a", "film", 0, 60));
+        assert!(t.inhibit("b", "film", 0, 3600));
+        // At t=1000, a has expired; releasing b ends inhibition
+        // now, so idle counts from 1000, not from a's expiry (60).
+        assert!(t.release_at("b", 1_000));
+        assert_ne!(t.decide(&policy(), 1_000), IdleDecision::LockNow);
+        assert_eq!(t.decide(&policy(), 1_060), IdleDecision::LockNow);
+    }
+    #[test]
+    fn proof7_future_inhibitor_does_not_block_lock_forever() {
+        let mut t = IdleTracker::new(1_000);
+        assert!(t.inhibit("film", "film", 1_000_000, 3600));
+        assert_eq!(t.decide(&policy(), 2_000), IdleDecision::LockNow);
     }
 }
 

@@ -168,9 +168,9 @@ pub fn age_label(created_unix: i64, now_unix: i64) -> String {
     let age = now_unix.saturating_sub(created_unix).max(0);
     match age {
         0..=44 => "now".into(),
-        45..=3599 => format!("{}m", (age + 30) / 60),
-        3600..=86_399 => format!("{}h", (age + 1800) / 3600),
-        _ => format!("{}d", (age + 43_200) / 86_400),
+        45..=3599 => format!("{}m", age.saturating_add(30) / 60),
+        3600..=86_399 => format!("{}h", age.saturating_add(1800) / 3600),
+        _ => format!("{}d", age.saturating_add(43_200) / 86_400),
     }
 }
 
@@ -235,9 +235,15 @@ impl SnoozeStore {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn snooze(&mut self, id: u64, wake_unix: i64) {
+    /// Returns whether the snooze was stored: at capacity a
+    /// new id is dropped, and reporting success there left
+    /// the notification visible while claiming it snoozed.
+    pub fn snooze(&mut self, id: u64, wake_unix: i64) -> bool {
         if self.wake.contains_key(&id) || self.wake.len() < MAX_SNOOZED {
             self.wake.insert(id, wake_unix);
+            true
+        } else {
+            false
         }
     }
     pub fn snooze_preset(
@@ -246,7 +252,7 @@ impl SnoozeStore {
         preset: SnoozePreset,
         now: i64,
         tz_offset: i64,
-    ) -> i64 {
+    ) -> Option<i64> {
         let wake = preset.wake_at(now, tz_offset);
         // At capacity, expired entries must not block a new
         // snooze: prune the ones already due (only when room
@@ -255,8 +261,7 @@ impl SnoozeStore {
         if !self.wake.contains_key(&id) && self.wake.len() >= MAX_SNOOZED {
             self.wake.retain(|_, w| *w > now);
         }
-        self.snooze(id, wake);
-        wake
+        self.snooze(id, wake).then_some(wake)
     }
     pub fn unsnooze(&mut self, id: u64) -> bool {
         self.wake.remove(&id).is_some()
@@ -533,11 +538,18 @@ impl ToastQueue {
         if self.visible.len() >= MAX_TOASTS_VISIBLE || self.queued.is_empty() {
             return None;
         }
-        let pos = self
+        // DND suppresses promotion too, not just new offers:
+        // a toast queued before DND must not surface after it
+        // starts. Critical toasts still promote.
+        let pos = match self
             .queued
             .iter()
             .position(|t| t.urgency == Urgency::Critical)
-            .unwrap_or(0);
+        {
+            Some(pos) => pos,
+            None if self.do_not_disturb => return None,
+            None => 0,
+        };
         let mut toast = self.queued.remove(pos);
         toast.shown_unix = now_unix;
         let id = toast.notification_id;
@@ -773,5 +785,49 @@ mod proof5_tests {
             s.is_snoozed(999_999, 1_000),
             "expired entries blocked a new snooze"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_snooze_at_capacity_reports_drop() {
+        let mut s = SnoozeStore::new();
+        for id in 0..MAX_SNOOZED as u64 {
+            s.snooze(id, 10_000);
+        }
+        assert_eq!(s.snooze_preset(999_999, SnoozePreset::OneHour, 0, 0), None);
+        assert_eq!(s.wake_at(999_999), None);
+        // Re-snoozing an existing id still works at capacity.
+        assert!(s.snooze_preset(0, SnoozePreset::OneHour, 0, 0).is_some());
+    }
+    #[test]
+    fn proof7_dnd_blocks_promotion_of_queued_noncritical() {
+        let mut q = ToastQueue::new();
+        for id in 1..=4u64 {
+            q.offer(
+                &Notification::new(id, &format!("app{id}"), "t", "", Urgency::Normal, 0),
+                0,
+            );
+        }
+        assert_eq!(q.visible().len(), MAX_TOASTS_VISIBLE);
+        assert_eq!(q.queued_len(), 1);
+        q.do_not_disturb = true;
+        q.dismiss(1, 10);
+        assert_eq!(
+            q.visible().len(),
+            MAX_TOASTS_VISIBLE - 1,
+            "queued toast promoted under DND"
+        );
+        assert_eq!(q.queued_len(), 1);
+        q.do_not_disturb = false;
+        q.expire(10_000, 60);
+        assert!(q.visible().iter().any(|t| t.notification_id == 4));
+    }
+    #[test]
+    fn proof7_age_label_extreme_no_overflow() {
+        let label = age_label(0, i64::MAX);
+        assert!(label.ends_with('d') && !label.starts_with('-'), "{label}");
     }
 }

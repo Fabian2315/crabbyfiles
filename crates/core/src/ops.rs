@@ -11,15 +11,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What to do when the destination already exists.
+///
+/// Folder-into-folder is a merge, not a conflict (Explorer's
+/// model): copying a folder onto an existing real folder merges
+/// under every policy except [`ConflictPolicy::Rename`], which
+/// keeps both trees side by side. The policy then decides each
+/// conflicting non-folder item inside the merge. A type mismatch
+/// (folder onto file/link, file onto folder) is a conflict under
+/// every policy. Move is stricter: its top-level destination is
+/// one item, so Skip/Fail/Rename/Overwrite-replace apply to the
+/// whole item and a moved folder never silently merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
-    /// Fail with [`OpError::Conflict`].
+    /// Fail the conflicting item with [`OpError::Conflict`]
+    /// (inside a folder merge: record it, copy the rest).
     Fail,
-    /// Replace the destination.
+    /// Replace the destination item (folders merge, same-named
+    /// children are replaced, extra destination children stay).
     Overwrite,
-    /// Leave the destination alone; report as skipped.
+    /// Leave the conflicting item alone; report as skipped
+    /// (inside a folder merge: new items still copy).
     Skip,
-    /// Pick a free name like `file (1).txt`.
+    /// Pick a free name like `file (1).txt` (folders keep both).
     Rename,
 }
 
@@ -182,9 +195,14 @@ fn check_cancel(cancel: &AtomicBool) -> OpResult<()> {
     }
 }
 
-/// Find a free destination name: `name (1).ext`, `name (2).ext`, …
+/// Find a free destination name: `name (1).ext`, `name (2).ext`, ...
+/// A broken symlink at `dest` (or at a candidate) is occupied:
+/// `exists()` follows links and would hand back the link's own
+/// path, so keep-both would clobber the link. An existing
+/// trailing ` (n)` counter increments (`file (1).txt` keeps both
+/// as `file (2).txt`, Explorer-style) instead of stacking.
 pub fn unique_destination(dest: &Path) -> PathBuf {
-    if !dest.exists() {
+    if fs::symlink_metadata(dest).is_err() {
         return dest.to_path_buf();
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
@@ -192,21 +210,38 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
-    let ext = dest
+    let mut ext = dest
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    for n in 1.. {
+    // A pathological extension must not mint an uncreatable
+    // >255-byte name on its own: keep a recognizable prefix.
+    while ext.len() > 100 {
+        ext.pop();
+        while !ext.is_empty() && !ext.is_char_boundary(ext.len()) {
+            ext.pop();
+        }
+    }
+    let (base, mut n) = match stem.rsplit_once(" (") {
+        Some((base, tail)) if tail.ends_with(')') && !base.is_empty() => {
+            match tail[..tail.len() - 1].parse::<u64>() {
+                Ok(n) if n >= 1 => (base.to_string(), n + 1),
+                _ => (stem.clone(), 1),
+            }
+        }
+        _ => (stem.clone(), 1),
+    };
+    loop {
         // Keep the whole name within the 255-byte component limit
         // every target filesystem enforces: shrink the stem (on a
         // char boundary) rather than minting a name creation will
         // always refuse.
         let suffix = format!(" ({n}){ext}");
         let budget = 255usize.saturating_sub(suffix.len());
-        let mut stem_fit = stem.as_str();
+        let mut stem_fit = base.as_str();
         while stem_fit.len() > budget {
             stem_fit = &stem_fit[..stem_fit.len() - 1];
-            while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
+            while !stem_fit.is_empty() && !base.is_char_boundary(stem_fit.len()) {
                 stem_fit = &stem_fit[..stem_fit.len() - 1];
             }
         }
@@ -221,8 +256,8 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
+        n += 1;
     }
-    unreachable!()
 }
 
 /// Resolve a destination against the conflict policy.
@@ -371,17 +406,25 @@ struct Totals {
 /// containing a link loop hung in measurement before the copy
 /// (which had the ancestor guard) ever started.
 fn measure(path: &Path) -> Totals {
-    measure_inner(path, &mut Vec::new())
+    measure_mode(path, false)
 }
 
-fn measure_inner(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
+fn measure_mode(path: &Path, preserve_links: bool) -> Totals {
+    measure_inner(path, &mut Vec::new(), preserve_links)
+}
+
+fn measure_inner(path: &Path, ancestors: &mut Vec<PathBuf>, preserve_links: bool) -> Totals {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return Totals { files: 0, bytes: 0 },
     };
     if meta.file_type().is_symlink() {
+        if preserve_links {
+            // Recreated as a link: one item, no bytes move.
+            return Totals { files: 1, bytes: 0 };
+        }
         return match fs::metadata(path) {
-            Ok(target) if target.is_dir() => measure_dir(path, ancestors),
+            Ok(target) if target.is_dir() => measure_dir(path, ancestors, preserve_links),
             Ok(target) => Totals {
                 files: 1,
                 bytes: target.len(),
@@ -391,7 +434,7 @@ fn measure_inner(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
         };
     }
     if meta.is_dir() {
-        measure_dir(path, ancestors)
+        measure_dir(path, ancestors, preserve_links)
     } else {
         Totals {
             files: 1,
@@ -400,7 +443,7 @@ fn measure_inner(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
     }
 }
 
-fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
+fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>, preserve_links: bool) -> Totals {
     if ancestors.len() > MAX_TREE_DEPTH {
         return Totals { files: 0, bytes: 0 };
     }
@@ -417,7 +460,7 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
         .map(|read| read.flatten().map(|item| item.path()).collect())
         .unwrap_or_default();
     for child_path in &children {
-        let child = measure_inner(child_path, ancestors);
+        let child = measure_inner(child_path, ancestors, preserve_links);
         files = files.saturating_add(child.files);
         bytes = bytes.saturating_add(child.bytes);
     }
@@ -435,8 +478,23 @@ pub const MAX_TREE_DEPTH: usize = 64;
 
 struct ProgressState<'a> {
     totals: Totals,
+    /// Progress counters: advance for copied, skipped, and
+    /// in-flight items alike, so the bar reaches the total.
     files_done: u64,
     bytes_done: u64,
+    /// Landed counters for the report: only items whose bytes
+    /// (or link) actually arrived. Skipped items and the partial
+    /// bytes of a failed/cancelled file never count here.
+    files_copied: u64,
+    bytes_copied: u64,
+    /// Move-fallback mode: recreate symlinks as links instead of
+    /// dereferencing them, so a cross-volume move preserves what
+    /// a same-volume rename would have.
+    preserve_links: bool,
+    /// First landed destination per source hardlink identity
+    /// (device, inode), so later links to the same file are
+    /// recreated as hardlinks instead of independent copies.
+    hardlinks: std::collections::HashMap<(u64, u64), PathBuf>,
     callback: &'a mut dyn FnMut(&OpProgress),
     cancel: &'a AtomicBool,
     failures: Vec<OpFailure>,
@@ -497,9 +555,74 @@ fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState
             src.display()
         )));
     }
+    // Hardlink identity (Unix): overwriting another link to the
+    // same inode is a no-op that must keep the link relationship
+    // (partial+rename would silently break it); a later tree
+    // entry hardlinked to an already-copied file is recreated as
+    // a hardlink to the first destination, not an independent
+    // copy that would diverge on the next edit. If the
+    // destination filesystem cannot hardlink (FAT, some network
+    // mounts), fall through to a byte copy instead of failing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if src_meta.nlink() > 1 {
+            let key = (src_meta.dev(), src_meta.ino());
+            if overwrite {
+                if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+                    if dest_meta.is_file() && dest_meta.dev() == key.0 && dest_meta.ino() == key.1 {
+                        state
+                            .hardlinks
+                            .entry(key)
+                            .or_insert_with(|| dest.to_path_buf());
+                        state.files_done += 1;
+                        state.files_copied += 1;
+                        state.bytes_done = state.bytes_done.saturating_add(src_meta.len());
+                        state.bytes_copied = state.bytes_copied.saturating_add(src_meta.len());
+                        state.report(src);
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(first) = state.hardlinks.get(&key).cloned() {
+                if first != dest && fs::symlink_metadata(&first).is_ok() {
+                    // Link under a partial sibling name, then rename
+                    // over the destination: an existing destination
+                    // survives until the link is known-good, and a
+                    // destination symlink is replaced, never followed.
+                    let mut linked = false;
+                    for _ in 0..16 {
+                        let partial = partial_path(dest);
+                        match fs::hard_link(&first, &partial) {
+                            Ok(()) => {
+                                match fs::rename(&partial, dest) {
+                                    Ok(()) => linked = true,
+                                    Err(_) => {
+                                        let _ = fs::remove_file(&partial);
+                                    }
+                                }
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(_) => break, // cannot hardlink here: byte copy
+                        }
+                    }
+                    if linked {
+                        state.files_done += 1;
+                        state.files_copied += 1;
+                        state.bytes_done = state.bytes_done.saturating_add(src_meta.len());
+                        state.bytes_copied = state.bytes_copied.saturating_add(src_meta.len());
+                        state.report(src);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let mut input = fs::File::open(src)?;
     let src_meta = Some(src_meta);
     let (partial, mut output) = create_partial(dest)?;
+    let mut written: u64 = 0;
     let result = (|| -> OpResult<()> {
         let mut buf = [0u8; 128 * 1024];
         loop {
@@ -509,6 +632,7 @@ fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState
                 break;
             }
             output.write_all(&buf[..n])?;
+            written = written.saturating_add(n as u64);
             state.bytes_done = state.bytes_done.saturating_add(n as u64);
             state.report(src);
         }
@@ -533,7 +657,21 @@ fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState
         let _ = fs::remove_file(&partial);
     }
     result?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(meta) = &src_meta {
+            if meta.nlink() > 1 {
+                state
+                    .hardlinks
+                    .entry((meta.dev(), meta.ino()))
+                    .or_insert_with(|| dest.to_path_buf());
+            }
+        }
+    }
     state.files_done += 1;
+    state.files_copied += 1;
+    state.bytes_copied = state.bytes_copied.saturating_add(written);
     state.report(src);
     Ok(())
 }
@@ -553,6 +691,11 @@ fn copy_recursive(
         )));
     }
     let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() && state.preserve_links {
+        // Move fallback: a link moves as a link (file, folder, or
+        // broken), exactly as a same-volume rename would keep it.
+        return copy_link(src, dest, policy, state);
+    }
     if meta.file_type().is_symlink() {
         // Copy the link target's contents for files; a directory
         // link is copied as a real tree, but a link back to an
@@ -573,7 +716,7 @@ fn copy_recursive(
                     src.display()
                 )))
             }
-            Err(_) => return copy_broken_link(src, dest, policy, state),
+            Err(_) => return copy_link(src, dest, policy, state),
         }
     }
     if meta.is_dir() {
@@ -588,12 +731,14 @@ fn copy_recursive(
     }
 }
 
-/// Recreate a broken symlink at the destination. Only Unix can
-/// do this unprivileged and type-agnostically; elsewhere it is
-/// an honest per-item failure (aggregated by the caller), never
-/// a silent skip.
+/// Recreate a symlink at the destination with its exact target
+/// text (broken links in copy mode; every link in move-fallback
+/// preserve mode). Only Unix can do this unprivileged and
+/// type-agnostically; Windows needs the file/folder link type,
+/// taken from the target when it exists, and a broken link there
+/// is an honest per-item failure, never a silent skip.
 #[cfg(unix)]
-fn copy_broken_link(
+fn copy_link(
     src: &Path,
     dest: &Path,
     policy: ConflictPolicy,
@@ -614,21 +759,58 @@ fn copy_broken_link(
     }
     std::os::unix::fs::symlink(&target, dest)?;
     state.files_done += 1;
+    state.files_copied += 1;
     state.report(src);
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn copy_broken_link(
+fn copy_link(
     src: &Path,
-    _dest: &Path,
-    _policy: ConflictPolicy,
-    _state: &mut ProgressState,
+    dest: &Path,
+    policy: ConflictPolicy,
+    state: &mut ProgressState,
 ) -> OpResult<()> {
-    Err(OpError::InvalidInput(format!(
-        "broken link cannot be recreated on this platform: {}",
-        src.display()
-    )))
+    let target = fs::read_link(src)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(OpError::InvalidInput(format!(
+                "destination is a folder: {}",
+                dest.display()
+            )));
+        }
+        if policy != ConflictPolicy::Overwrite {
+            return Err(OpError::Conflict(dest.to_path_buf()));
+        }
+        fs::remove_file(dest)?;
+    }
+    #[cfg(windows)]
+    {
+        // Windows links are typed; a broken link's type is
+        // unknowable, so only links with a live target recreate.
+        match fs::metadata(src) {
+            Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(&target, dest)?,
+            Ok(_) => std::os::windows::fs::symlink_file(&target, dest)?,
+            Err(_) => {
+                return Err(OpError::InvalidInput(format!(
+                    "broken link cannot be recreated on this platform: {}",
+                    src.display()
+                )))
+            }
+        }
+        state.files_done += 1;
+        state.files_copied += 1;
+        state.report(src);
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, state);
+        Err(OpError::InvalidInput(format!(
+            "link cannot be recreated on this platform: {}",
+            src.display()
+        )))
+    }
 }
 
 fn copy_dir(
@@ -694,18 +876,42 @@ fn copy_dir(
                     break;
                 }
                 let child_dest = dest.join(&file_name);
-                let step = match resolve_conflict(&child_dest, policy) {
-                    Ok(Some(resolved)) => {
-                        copy_recursive(&child_src, &resolved, policy, state, ancestors)
+                // Folder-into-folder merges under every policy
+                // except Rename (keep both trees): Skip/Fail then
+                // decide the conflicting files inside, instead of
+                // abandoning the whole subtree including its
+                // non-conflicting new files. Type mismatches
+                // (folder onto file/link) still resolve as
+                // conflicts below.
+                let child_is_dir = match fs::symlink_metadata(&child_src) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        !state.preserve_links
+                            && fs::metadata(&child_src)
+                                .map(|t| t.is_dir())
+                                .unwrap_or(false)
                     }
-                    Ok(None) => {
-                        let skipped = measure(&child_src);
-                        state.files_done += skipped.files;
-                        state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
-                        state.report(&child_src);
-                        Ok(())
+                    Ok(m) => m.is_dir(),
+                    Err(_) => false,
+                };
+                let dest_is_real_dir = fs::symlink_metadata(&child_dest)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let step = if child_is_dir && dest_is_real_dir && policy != ConflictPolicy::Rename {
+                    copy_recursive(&child_src, &child_dest, policy, state, ancestors)
+                } else {
+                    match resolve_conflict(&child_dest, policy) {
+                        Ok(Some(resolved)) => {
+                            copy_recursive(&child_src, &resolved, policy, state, ancestors)
+                        }
+                        Ok(None) => {
+                            let skipped = measure_mode(&child_src, state.preserve_links);
+                            state.files_done += skipped.files;
+                            state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
+                            state.report(&child_src);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 };
                 match step {
                     Ok(()) => {}
@@ -759,19 +965,47 @@ pub fn copy_path_report(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&OpProgress),
 ) -> OpResult<CopyReport> {
+    copy_path_report_mode(src, dest, policy, cancel, progress, false)
+}
+
+fn copy_path_report_mode(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+    preserve_links: bool,
+) -> OpResult<CopyReport> {
     if fs::symlink_metadata(src).is_err() {
         return Err(OpError::NotFound(src.to_path_buf()));
     }
-    let resolved = match resolve_conflict(dest, policy)? {
-        Some(p) => p,
-        None => {
-            return Ok(CopyReport {
-                destination: None,
-                files_copied: 0,
-                bytes_copied: 0,
-                failures: Vec::new(),
-                total_failures: 0,
-            })
+    // Folder-into-folder merge (see ConflictPolicy): Skip/Fail
+    // decide conflicting files inside the merge, they do not
+    // abandon the whole tree. Rename keeps both trees.
+    let src_is_dir = match fs::symlink_metadata(src) {
+        Ok(m) if m.file_type().is_symlink() => {
+            !preserve_links && fs::metadata(src).map(|t| t.is_dir()).unwrap_or(false)
+        }
+        Ok(m) => m.is_dir(),
+        Err(_) => false,
+    };
+    let dest_is_real_dir = fs::symlink_metadata(dest)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let resolved = if src_is_dir && dest_is_real_dir && policy != ConflictPolicy::Rename {
+        dest.to_path_buf()
+    } else {
+        match resolve_conflict(dest, policy)? {
+            Some(p) => p,
+            None => {
+                return Ok(CopyReport {
+                    destination: None,
+                    files_copied: 0,
+                    bytes_copied: 0,
+                    failures: Vec::new(),
+                    total_failures: 0,
+                })
+            }
         }
     };
     // Guard before creating anything: a refused self-copy must
@@ -783,9 +1017,13 @@ pub fn copy_path_report(
         }
     }
     let mut state = ProgressState {
-        totals: measure(src),
+        totals: measure_mode(src, preserve_links),
         files_done: 0,
         bytes_done: 0,
+        files_copied: 0,
+        bytes_copied: 0,
+        preserve_links,
+        hardlinks: std::collections::HashMap::new(),
         callback: progress,
         cancel,
         failures: Vec::new(),
@@ -803,8 +1041,8 @@ pub fn copy_path_report(
         } else {
             None
         },
-        files_copied: state.files_done,
-        bytes_copied: state.bytes_done,
+        files_copied: state.files_copied,
+        bytes_copied: state.bytes_copied,
         failures: state.failures,
         total_failures: state.total_failures,
     })
@@ -821,7 +1059,18 @@ pub fn copy_path(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&OpProgress),
 ) -> OpResult<Option<PathBuf>> {
-    let report = copy_path_report(src, dest, policy, cancel, progress)?;
+    copy_path_mode(src, dest, policy, cancel, progress, false)
+}
+
+fn copy_path_mode(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+    preserve_links: bool,
+) -> OpResult<Option<PathBuf>> {
+    let report = copy_path_report_mode(src, dest, policy, cancel, progress, preserve_links)?;
     if report.is_complete() {
         Ok(report.destination)
     } else {
@@ -899,9 +1148,13 @@ pub fn move_path(
             Err(_) => {
                 // Cross-device or other rename failure: copy then
                 // delete. Fail (not Overwrite) so an item that raced
-                // into the destination is never clobbered.
-                let copied = copy_path(src, &resolved, ConflictPolicy::Fail, cancel, progress)?
-                    .ok_or_else(|| OpError::InvalidInput("move copy was skipped".into()))?;
+                // into the destination is never clobbered. Links
+                // are preserved as links: a move must not turn a
+                // symlink into a real file/tree just because it
+                // crossed a volume.
+                let copied =
+                    copy_path_mode(src, &resolved, ConflictPolicy::Fail, cancel, progress, true)?
+                        .ok_or_else(|| OpError::InvalidInput("move copy was skipped".into()))?;
                 remove_any(src)?;
                 Ok(copied)
             }
@@ -954,14 +1207,29 @@ pub fn move_path(
 /// already-deleted prefix honestly gone.
 pub fn delete_path_report(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
     guard_not_root(path, "delete")?;
-    delete_impl(path, cancel)
+    delete_impl(path, cancel, None)
+}
+
+/// [`delete_path_report`] reporting each removed item, so a
+/// queue UI can pause between items (the callback blocks while
+/// paused) and show real progress instead of one start event.
+/// Totals are counted up front (links counted, never followed);
+/// cancellation is honoured during the count and between items,
+/// with the already-deleted prefix honestly gone.
+pub fn delete_path_report_progress(
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+) -> OpResult<DeleteReport> {
+    guard_not_root(path, "delete")?;
+    delete_impl(path, cancel, Some(progress))
 }
 
 /// Strict [`delete_path_report`]: any per-item failure becomes
 /// [`OpError::Partial`].
 pub fn delete_path(path: &Path, cancel: &AtomicBool) -> OpResult<()> {
     guard_not_root(path, "delete")?;
-    let report = delete_impl(path, cancel)?;
+    let report = delete_impl(path, cancel, None)?;
     if report.is_complete() {
         Ok(())
     } else {
@@ -972,11 +1240,37 @@ pub fn delete_path(path: &Path, cancel: &AtomicBool) -> OpResult<()> {
     }
 }
 
-fn delete_impl(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
+fn delete_impl(
+    path: &Path,
+    cancel: &AtomicBool,
+    mut progress: Option<&mut dyn FnMut(&OpProgress)>,
+) -> OpResult<DeleteReport> {
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
     }
     check_cancel(cancel)?;
+    // Entry total for progress (files, links, folders; links are
+    // counted as entries, never followed). Raced/vanished entries
+    // simply make the total approximate; removed is exact.
+    let mut entries_total: u64 = 0;
+    if progress.is_some() {
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(item) = stack.pop() {
+            entries_total = entries_total.saturating_add(1);
+            if entries_total % 1024 == 0 {
+                check_cancel(cancel)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&item) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    if let Ok(read) = fs::read_dir(&item) {
+                        for child in read.flatten() {
+                            stack.push(child.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut report = DeleteReport {
         removed: 0,
         failures: Vec::new(),
@@ -994,6 +1288,15 @@ fn delete_impl(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
             // requested end state.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 report.removed += 1;
+                if let Some(callback) = progress.as_deref_mut() {
+                    callback(&OpProgress {
+                        current_file: item.clone(),
+                        files_done: report.removed,
+                        files_total: entries_total.max(report.removed),
+                        bytes_done: 0,
+                        bytes_total: 0,
+                    });
+                }
                 continue;
             }
             Err(e) => {
@@ -1003,6 +1306,15 @@ fn delete_impl(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
                     &item,
                     e.to_string(),
                 );
+                if let Some(callback) = progress.as_deref_mut() {
+                    callback(&OpProgress {
+                        current_file: item.clone(),
+                        files_done: report.removed,
+                        files_total: entries_total.max(report.removed),
+                        bytes_done: 0,
+                        bytes_total: 0,
+                    });
+                }
                 continue;
             }
         };
@@ -1052,6 +1364,15 @@ fn delete_impl(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
                     e.to_string(),
                 ),
             }
+        }
+        if let Some(callback) = progress.as_deref_mut() {
+            callback(&OpProgress {
+                current_file: item.clone(),
+                files_done: report.removed,
+                files_total: entries_total.max(report.removed),
+                bytes_done: 0,
+                bytes_total: 0,
+            });
         }
     }
     Ok(report)
@@ -1123,7 +1444,7 @@ fn guard_not_root(path: &Path, verb: &str) -> OpResult<()> {
 
 fn remove_any(path: &Path) -> OpResult<()> {
     let cancel = AtomicBool::new(false);
-    let report = delete_impl(path, &cancel)?;
+    let report = delete_impl(path, &cancel, None)?;
     if report.is_complete() {
         Ok(())
     } else {
@@ -1217,7 +1538,25 @@ pub fn move_to_trash(path: &Path) -> OpResult<PathBuf> {
     move_to_trash_in(path, &trash_dir())
 }
 
+pub(crate) fn move_to_trash_progress(
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+) -> OpResult<PathBuf> {
+    move_to_trash_in_mode(path, &trash_dir(), cancel, progress)
+}
+
 pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
+    let cancel = AtomicBool::new(false);
+    move_to_trash_in_mode(path, trash, &cancel, &mut |_| {})
+}
+
+fn move_to_trash_in_mode(
+    path: &Path,
+    trash: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+) -> OpResult<PathBuf> {
     guard_not_root(path, "trash")?;
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
@@ -1235,8 +1574,7 @@ pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| "item".into());
     let dest = unique_destination(&trash.join(name));
-    let cancel = AtomicBool::new(false);
-    move_path(path, &dest, ConflictPolicy::Fail, &cancel, &mut |_| {})?
+    move_path(path, &dest, ConflictPolicy::Fail, cancel, progress)?
         .ok_or_else(|| OpError::InvalidInput("trash move skipped".into()))
 }
 
@@ -2348,5 +2686,254 @@ mod tests {
         assert!(move_to_trash_in(&src, &trash).is_err());
         assert!(!trash.exists());
         assert!(src.join("a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief2041_keep_both_never_clobbers_broken_symlink_dest() {
+        let dir = TempDir::new("lane2041-keepboth-broken");
+        let src = dir.write("src.txt", b"new");
+        let dest = dir.path().join("dest.txt");
+        std::os::unix::fs::symlink("no/such/target", &dest).unwrap();
+        assert_eq!(unique_destination(&dest), dir.path().join("dest (1).txt"));
+        let landed = copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Rename,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(landed, dir.path().join("dest (1).txt"));
+        assert_eq!(
+            fs::read_link(&dest).unwrap(),
+            PathBuf::from("no/such/target")
+        );
+        assert_eq!(fs::read(&landed).unwrap(), b"new");
+        // Move keep-both likewise must not replace the link.
+        let src2 = dir.write("src2.txt", b"moved");
+        let landed2 = move_path(
+            &src2,
+            &dest,
+            ConflictPolicy::Rename,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(landed2, dir.path().join("dest (2).txt"));
+        assert_eq!(
+            fs::read_link(&dest).unwrap(),
+            PathBuf::from("no/such/target")
+        );
+    }
+
+    #[test]
+    fn chief2041_merge_skip_and_fail_descend_into_existing_folder() {
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Fail] {
+            let dir = TempDir::new("lane2041-merge-descend");
+            dir.write("src/sub/existing.txt", b"new");
+            dir.write("src/sub/fresh.txt", b"fresh");
+            dir.write("src/top.txt", b"top");
+            dir.write("dst/sub/existing.txt", b"old");
+            let report = copy_path_report(
+                &dir.path().join("src"),
+                &dir.path().join("dst"),
+                policy,
+                &no_cancel(),
+                &mut |_| {},
+            )
+            .unwrap();
+            // Folder merge: non-conflicting children land under both
+            // policies; only the conflicting file is skipped/failed.
+            assert_eq!(
+                fs::read(dir.path().join("dst/sub/fresh.txt")).unwrap(),
+                b"fresh",
+                "{policy:?}"
+            );
+            assert_eq!(
+                fs::read(dir.path().join("dst/top.txt")).unwrap(),
+                b"top",
+                "{policy:?}"
+            );
+            assert_eq!(
+                fs::read(dir.path().join("dst/sub/existing.txt")).unwrap(),
+                b"old",
+                "{policy:?}"
+            );
+            assert_eq!(
+                report.files_copied, 2,
+                "{policy:?} report must exclude skipped/failed"
+            );
+            assert_eq!(report.bytes_copied, 8, "{policy:?}");
+            if policy == ConflictPolicy::Fail {
+                assert_eq!(report.total_failures, 1);
+            } else {
+                assert!(report.is_complete(), "{:?}", report.failures);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief2041_hardlinks_preserved_and_same_inode_overwrite_is_noop() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new("lane2041-hardlink");
+        dir.write("src/a.txt", b"shared");
+        fs::hard_link(dir.path().join("src/a.txt"), dir.path().join("src/b.txt")).unwrap();
+        let dest = dir.path().join("dst");
+        copy_path(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let ma = fs::metadata(dest.join("a.txt")).unwrap();
+        let mb = fs::metadata(dest.join("b.txt")).unwrap();
+        assert_eq!(
+            (ma.dev(), ma.ino()),
+            (mb.dev(), mb.ino()),
+            "dest pair must stay hardlinked"
+        );
+        assert_eq!(ma.nlink(), 2);
+        // Overwrite-copy onto another link to the same inode: no-op,
+        // the link relationship survives.
+        let report = copy_path_report(
+            &dir.path().join("src/a.txt"),
+            &dir.path().join("src/b.txt"),
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(report.is_complete());
+        assert_eq!(
+            fs::metadata(dir.path().join("src/a.txt")).unwrap().nlink(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief2041_cross_volume_move_preserves_symlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        let dir = TempDir::new("lane2041-xvol-move");
+        if !shm.is_dir()
+            || fs::metadata(shm).map(|m| m.dev()).ok()
+                == fs::metadata(dir.path()).map(|m| m.dev()).ok()
+        {
+            return; // no second volume on this host; rename path already preserves links
+        }
+        dir.write("src/real.txt", b"real");
+        std::os::unix::fs::symlink("real.txt", dir.path().join("src/file-link")).unwrap();
+        dir.mkdir("src/sub");
+        std::os::unix::fs::symlink("sub", dir.path().join("src/dir-link")).unwrap();
+        std::os::unix::fs::symlink("gone", dir.path().join("src/broken")).unwrap();
+        let dest = shm.join(format!("crabby2041-{}-dst", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let landed = move_path(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read_link(landed.join("file-link")).unwrap(),
+            PathBuf::from("real.txt")
+        );
+        assert_eq!(
+            fs::read_link(landed.join("dir-link")).unwrap(),
+            PathBuf::from("sub")
+        );
+        assert_eq!(
+            fs::read_link(landed.join("broken")).unwrap(),
+            PathBuf::from("gone")
+        );
+        assert!(!dir.path().join("src").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn chief2041_cancel_mid_tree_leaves_consistent_state() {
+        let dir = TempDir::new("lane2041-cancel-midtree");
+        for n in 0..8 {
+            dir.write(&format!("src/f{n}.txt"), &[b'x'; 300_000]);
+        }
+        let cancel = AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let mut seen = 0u64;
+        let result = copy_path(
+            &dir.path().join("src"),
+            &dir.path().join("dst"),
+            ConflictPolicy::Fail,
+            &cancel,
+            &mut |p| {
+                if p.files_done >= 2 && seen == 0 {
+                    seen = 1;
+                    cancel_ref.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(matches!(result, Err(OpError::Cancelled)), "{result:?}");
+        // Source intact; every landed dest file is whole; no partial temps.
+        for n in 0..8 {
+            assert_eq!(
+                fs::metadata(dir.path().join(format!("src/f{n}.txt")))
+                    .unwrap()
+                    .len(),
+                300_000
+            );
+        }
+        for entry in fs::read_dir(dir.path().join("dst")).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("crabby-partial"),
+                "{:?}",
+                entry.path()
+            );
+            assert_eq!(
+                entry.metadata().unwrap().len(),
+                300_000,
+                "torn file {:?}",
+                entry.path()
+            );
+        }
+    }
+
+    #[test]
+    fn chief2041_delete_progress_reports_entries_and_cancel_stops_mid_tree() {
+        let dir = TempDir::new("lane2041-delete-progress");
+        for n in 0..6 {
+            dir.write(&format!("tree/f{n}.txt"), b"x");
+        }
+        let cancel = AtomicBool::new(false);
+        let cancel_ref = &cancel;
+        let mut totals = Vec::new();
+        let result = delete_path_report_progress(&dir.path().join("tree"), &cancel, &mut |p| {
+            totals.push((p.files_done, p.files_total));
+            if p.files_done >= 2 {
+                cancel_ref.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(matches!(result, Err(OpError::Cancelled)), "{result:?}");
+        assert!(
+            totals.iter().all(|&(_, t)| t == 7),
+            "6 files + folder: {totals:?}"
+        );
+        let remaining = fs::read_dir(dir.path().join("tree")).unwrap().count();
+        assert!(
+            remaining > 0 && remaining < 6,
+            "partial delete: {remaining} left"
+        );
     }
 }

@@ -1867,25 +1867,28 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("not a directory: {}", dir.display()));
+                return Err(format!(
+                    "not a directory: {}",
+                    sanitize_text(&dir.display().to_string(), 512)
+                ));
             }
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
         let resolved = resolve_current(kind);
-        let installed = resolved.is_some();
         let tab = TabSession::spawn(kind, resolved, &cwd, DEFAULT_COLS, DEFAULT_ROWS);
+        // Started means a live PTY, not merely a resolved
+        // profile: an exec failure in the child used to be
+        // reported as an installed, running shell.
+        let started = !tab.exited;
         let index = self.tabs.push(tab);
         self.log(
             now,
             "open_tab",
-            format!(
-                "opened {} tab {index} (installed={installed})",
-                kind.label()
-            ),
+            format!("opened {} tab {index} (started={started})", kind.label()),
             true,
             "close the tab to undo",
         );
-        Ok((index, installed))
+        Ok((index, started))
     }
 
     /// Run one program directly (argv array, no shell) on a new
@@ -1923,7 +1926,10 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("not a directory: {}", dir.display()));
+                return Err(format!(
+                    "not a directory: {}",
+                    sanitize_text(&dir.display().to_string(), 512)
+                ));
             }
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
@@ -1956,6 +1962,22 @@ impl AgentApi {
             args: args.to_vec(),
         };
         let tab = TabSession::spawn(kind, Some(profile), &cwd, DEFAULT_COLS, DEFAULT_ROWS);
+        if tab.exited {
+            // Exec failed in the child (invalid image, vanished
+            // cwd): reporting a run and leaving a dead tab
+            // behind is false-ready. No tab, honest error.
+            self.log(
+                now,
+                "run_argv",
+                format!("program failed to start: {}", program_basename(program)),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "program failed to start: {}",
+                program_basename(program)
+            ));
+        }
         let index = self.tabs.push(tab);
         self.log(
             now,
@@ -2159,13 +2181,49 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "socat",
     "ncat",
     "nc",
+    // shell-equivalents: text tools with exec/system escapes,
+    // editors/pagers with shell escapes, VCS (hooks, pager,
+    // external diff), fetchers, package runners and database
+    // shells — each turns an argv array back into arbitrary
+    // commands or code (proof round 7)
+    "sed",
+    "nawk",
+    "vi",
+    "vim",
+    "nvim",
+    "emacs",
+    "nano",
+    "ed",
+    "ex",
+    "less",
+    "more",
+    "man",
+    "git",
+    "hg",
+    "svn",
+    "curl",
+    "wget",
+    "npx",
+    "bunx",
+    "pipx",
+    "uvx",
+    "sqlite3",
+    "psql",
+    "mysql",
+    "mariadb",
+    "redis-cli",
+    "mongosh",
+    "gdb",
+    "lldb",
+    "make",
+    "tar",
 ];
 
 /// Extensions that are scripts, not programs: running one is
 /// running a shell/interpreter string from a file.
 const REFUSED_EXTENSIONS: &[&str] = &[
-    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash", "zsh",
-    "fish", "py", "pl", "rb", "php", "lua", "tcl", "awk",
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash",
+    "zsh", "fish", "py", "pyw", "pl", "rb", "php", "lua", "tcl", "awk",
 ];
 
 fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
@@ -2205,18 +2263,39 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     // and `.com`/`.scr`/`.pif` are executables like `.exe`:
     // normalise all of that away before the denylist check so
     // `cmd.com`, `bash.` and `bash ` cannot slip past it.
-    let base = program_basename(program)
+    // The check runs on the *full* basename, not the
+    // audit-truncated one: a 200-char `….sh` name used to
+    // lose its extension to the 128-char audit cap and slip
+    // past the script refusal (proof round 7). Messages keep
+    // the sanitised, capped form.
+    let shown = program_basename(program);
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
         .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
-    if let Some((_, ext)) = base.rsplit_once('.') {
-        if REFUSED_EXTENSIONS.contains(&ext) {
-            return Err(format!(
-                "refusing to run {base}: script files are not agent-runnable"
-            ));
-        }
+    // A colon in the basename is a Windows alternate-data-
+    // stream spelling (`bash:evil`); no legitimate program
+    // name carries one.
+    if base.contains(':') {
+        return Err(format!(
+            "refusing to run {shown}: alternate-data-stream program names are not agent-runnable"
+        ));
     }
+    // Strip executable suffixes repeatedly, checking the
+    // script-extension refusal at every layer: `evil.sh.exe`
+    // is a script wearing an executable suffix, and
+    // `tool.pyw` is a script outright.
     let mut stem = base.as_str();
     loop {
+        if let Some((_, ext)) = stem.rsplit_once('.') {
+            if REFUSED_EXTENSIONS.contains(&ext) {
+                return Err(format!(
+                    "refusing to run {shown}: script files are not agent-runnable"
+                ));
+            }
+        }
         let stripped = stem
             .strip_suffix(".exe")
             .or_else(|| stem.strip_suffix(".com"))
@@ -2237,7 +2316,7 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     }
     if REFUSED_PROGRAMS.contains(&stem) || REFUSED_PROGRAMS.contains(&base.as_str()) {
         return Err(format!(
-            "refusing to run {base}: shells, interpreters and exec-wrappers are not agent-runnable"
+            "refusing to run {shown}: shells, interpreters and exec-wrappers are not agent-runnable"
         ));
     }
     Ok(())
@@ -2970,7 +3049,9 @@ mod tests {
         ] {
             assert!(validate_argv(prog, &[]).is_err(), "{prog}");
         }
-        for prog in ["echo", "/bin/ls", "git", "my-tool2", "archive-extract"] {
+        // `git` moved to the refused list in proof round 7
+        // (hooks/pager/`-c` aliases are shell-equivalent).
+        for prog in ["echo", "/bin/ls", "cat", "my-tool2", "archive-extract"] {
             assert!(validate_argv(prog, &[]).is_ok(), "{prog}");
         }
         assert!(validate_argv(" echo", &[]).is_err());

@@ -620,7 +620,16 @@ pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
         return None;
     }
     let n = (hdr.width as u64).checked_mul(hdr.height as u64)?;
-    if hdr.width == 0 || n > MAX_FUSION_PIXELS as u64 || hdr.radiance.len() != (n as usize) * 3 {
+    // Per-axis cap too: Canvas::new clamps each axis to
+    // 8192, so a 100000x40 header indexed past the
+    // clamped buffer and panicked (proof round 7).
+    if hdr.width == 0
+        || hdr.height == 0
+        || hdr.width > crate::canvas::MAX_CANVAS_DIM
+        || hdr.height > crate::canvas::MAX_CANVAS_DIM
+        || n > MAX_FUSION_PIXELS as u64
+        || hdr.radiance.len() != (n as usize) * 3
+    {
         return None;
     }
     if hdr.radiance.iter().any(|v| !v.is_finite() || *v < 0.0) {

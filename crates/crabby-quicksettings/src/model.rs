@@ -351,9 +351,22 @@ impl QuickState {
     /// logind, logind SetBrightness, PipeWire, power-profiles-
     /// daemon) are all unprivileged D-Bus calls for the seat user.
     pub fn plan(&self, change: Change) -> Option<MutationPlan> {
+        self.plan_inner(change, false)
+    }
+
+    /// Plan even when the change equals the model value. For
+    /// enforce-model reconciliation and undo, hardware (not the
+    /// model) is what differs: a model-equal change is exactly
+    /// the one that must run, and `plan` returning None there
+    /// made EnforceModel a silent no-op.
+    pub fn plan_forced(&self, change: Change) -> Option<MutationPlan> {
+        self.plan_inner(change, true)
+    }
+
+    fn plan_inner(&self, change: Change, force: bool) -> Option<MutationPlan> {
         let (title, summary, steps, command, reversible) = match &change {
             Change::Toggle(t, on) => {
-                if self.get(*t) == *on {
+                if self.get(*t) == *on && !force {
                     return None;
                 }
                 let verb = if *on { "Turn on" } else { "Turn off" };
@@ -409,7 +422,8 @@ impl QuickState {
             }
             Change::Slider(s, v) => {
                 let v = s.clamp(*v as i32);
-                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) {
+                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) && !force
+                {
                     return None;
                 }
                 let (steps, command) = match s {
@@ -437,7 +451,7 @@ impl QuickState {
                 )
             }
             Change::Muted(m) => {
-                if self.muted == *m {
+                if self.muted == *m && !force {
                     return None;
                 }
                 (
@@ -456,7 +470,7 @@ impl QuickState {
                 )
             }
             Change::PowerProfile(p) => {
-                if self.power_profile == *p {
+                if self.power_profile == *p && !force {
                     return None;
                 }
                 (
@@ -550,7 +564,35 @@ impl QuickState {
     }
 }
 
+/// One undoable step: the inverse change to run through the
+/// backend plus the pre-change state. The inverse alone does
+/// not restore side effects (airplane exit clearing saved
+/// radios, volume clearing mute), so undo restores the fields
+/// `apply` can touch from `prior` after the backend succeeds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoEntry {
+    pub inverse: Change,
+    pub prior: QuickState,
+}
+
 impl QuickState {
+    /// Restore every field `apply` can touch from `prior`
+    /// (battery/schedules are observations/preferences undo
+    /// must not rewind).
+    pub fn restore_undo_fields(&mut self, prior: &QuickState) {
+        self.wifi = prior.wifi;
+        self.bluetooth = prior.bluetooth;
+        self.airplane = prior.airplane;
+        self.dnd = prior.dnd;
+        self.night_light = prior.night_light;
+        self.dark_mode = prior.dark_mode;
+        self.brightness = prior.brightness;
+        self.volume = prior.volume;
+        self.muted = prior.muted;
+        self.power_profile = prior.power_profile;
+        self.saved_radios = prior.saved_radios;
+    }
+
     /// Radio state saved when airplane mode turned on (persisted so
     /// turning airplane off after a restart restores it too).
     pub fn saved_radios(&self) -> Option<(bool, bool)> {

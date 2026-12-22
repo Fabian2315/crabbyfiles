@@ -2399,11 +2399,15 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
     let mut current: Vec<i32> = Vec::new();
     let mut ended = false;
     for line in text.lines() {
-        let line = line.trim();
+        // ASCII whitespace only: Unicode spaces (NBSP,
+        // ideographic space, ...) are not DIMACS separators
+        // and must not be trimmed/split away as if they were.
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('c') && (line.len() == 1 || line[1..].starts_with(char::is_whitespace))
+        if line.starts_with('c')
+            && (line.len() == 1 || line[1..].starts_with(|c: char| c.is_ascii_whitespace()))
         {
             continue;
         }
@@ -2420,7 +2424,7 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             if header.is_some() || !clauses.is_empty() || !current.is_empty() {
                 return None;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
             if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
                 return None;
             }
@@ -2439,7 +2443,7 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             continue;
         }
         let (vars, _) = header?;
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
         for (idx, token) in tokens.iter().enumerate() {
             let token = *token;
             if token == "%" {
@@ -2449,7 +2453,10 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
                 ended = true;
                 break;
             }
-            if token.starts_with('+') {
+            if token.starts_with('+') || token == "-0" {
+                // "-0" is not a clause terminator in canonical
+                // DIMACS; it parsed as 0 and silently ended
+                // the clause.
                 return None;
             }
             // Parse as i64 so -2147483648 is a range refusal,
@@ -2859,14 +2866,27 @@ pub fn persistence_entropy(bars: &[PersistenceBar], dimension: usize) -> Option<
         .filter(|b| b.dimension == dimension)
         .filter_map(|b| b.persistence())
         .collect();
-    let total: f64 = lengths.iter().sum();
-    if lengths.is_empty() || !(total > 0.0) || !total.is_finite() {
+    if lengths.is_empty() {
+        return None;
+    }
+    // Scale by the longest bar: the raw total overflowed to
+    // inf for two 1e308 bars, refusing an entropy of ln 2.
+    // Shares are scale-invariant.
+    let max_length = lengths.iter().copied().fold(0.0f64, f64::max);
+    if !(max_length > 0.0) || !max_length.is_finite() {
+        return None;
+    }
+    let scaled: Vec<f64> = lengths.iter().map(|l| l / max_length).collect();
+    let total: f64 = scaled.iter().sum();
+    if !(total > 0.0) || !total.is_finite() {
         return None;
     }
     let mut entropy = 0.0;
-    for length in lengths {
+    for length in scaled {
         let p = length / total;
-        entropy -= p * p.ln();
+        if p > 0.0 {
+            entropy -= p * p.ln();
+        }
     }
     entropy.is_finite().then_some(entropy)
 }

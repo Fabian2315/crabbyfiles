@@ -29,6 +29,9 @@ pub const MAX_TABLE_COLS: usize = 256;
 pub const MAX_CELL_CHARS: usize = 8_192;
 /// Most diagnostics returned.
 pub const MAX_TABLE_DIAGNOSTICS: usize = 200;
+/// Cap on total padding bytes `render_aligned` may add
+/// across all rows/columns.
+pub const MAX_TABLE_RENDER_PAD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableDiagKind {
@@ -444,7 +447,17 @@ impl Table {
     /// the cells they have. Embedded newlines in cells
     /// become spaces (a grid cannot hold them).
     pub fn render_aligned(&self, alignments: &[Alignment]) -> String {
-        let widths = self.column_widths();
+        let mut widths = self.column_widths();
+        // Padding budget: one wide cell otherwise pads every
+        // row to its width (rows x width output from a capped
+        // parse). Widths scale down past the budget; cells
+        // themselves are never truncated.
+        if !widths.is_empty() && !self.rows.is_empty() {
+            let per_col = (MAX_TABLE_RENDER_PAD_BYTES / self.rows.len() / widths.len()).max(1);
+            for w in &mut widths {
+                *w = (*w).min(per_col);
+            }
+        }
         let mut lines = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             let mut parts: Vec<String> = Vec::with_capacity(row.len());
@@ -492,12 +505,19 @@ impl Table {
         } else {
             0
         };
-        let body = &mut self.rows[start..];
-        body.sort_by(|a, b| {
-            let av = a.get(col).map(|s| s.as_str()).unwrap_or("");
-            let bv = b.get(col).map(|s| s.as_str()).unwrap_or("");
-            compare_cells(av, bv, descending)
-        });
+        // Decorate-sort-undecorate: the comparator used to
+        // re-parse numbers and re-lowercase both cells on
+        // every comparison (allocations x comparisons).
+        let mut keyed: Vec<(CellKey, Vec<String>)> = self
+            .rows
+            .drain(start..)
+            .map(|row| {
+                let key = CellKey::of(row.get(col).map(|s| s.as_str()).unwrap_or(""));
+                (key, row)
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp_key(b, descending));
+        self.rows.extend(keyed.into_iter().map(|(_, row)| row));
     }
 
     /// Transpose rows<->columns. Ragged rows pad with empty
@@ -529,15 +549,16 @@ impl Table {
         } else {
             0
         };
-        let mut seen: Vec<Vec<String>> = Vec::new();
+        // Hash-indexed: a linear contains per row is
+        // quadratic at MAX_TABLE_ROWS with a common prefix.
+        let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
         let mut kept: Vec<Vec<String>> = self.rows[..start].to_vec();
         let mut dropped = 0usize;
         for row in self.rows[start..].iter() {
-            if seen.contains(row) {
-                dropped += 1;
-            } else {
-                seen.push(row.clone());
+            if seen.insert(row.clone()) {
                 kept.push(row.clone());
+            } else {
+                dropped += 1;
             }
         }
         self.rows = kept;
@@ -551,7 +572,9 @@ impl Table {
             0
         };
         let mut stats = ColumnStats::default();
-        let mut distinct: Vec<&str> = Vec::new();
+        // Hash-indexed: linear contains per cell is quadratic
+        // in distinct count.
+        let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for row in &self.rows[start..] {
             let cell = row.get(col).map(|s| s.as_str()).unwrap_or("");
             stats.cells += 1;
@@ -560,8 +583,8 @@ impl Table {
                 stats.empty += 1;
                 continue;
             }
-            if !distinct.contains(&cell) && distinct.len() < MAX_TABLE_ROWS {
-                distinct.push(cell);
+            if distinct.len() < MAX_TABLE_ROWS {
+                distinct.insert(cell);
             }
             if let Some(n) = parse_cell_number(cell) {
                 stats.numeric += 1;
@@ -638,28 +661,47 @@ impl Table {
     }
 }
 
-fn compare_cells(a: &str, b: &str, descending: bool) -> Ordering {
-    let a_empty = a.trim().is_empty();
-    let b_empty = b.trim().is_empty();
-    match (a_empty, b_empty) {
-        (true, true) => return Ordering::Equal,
-        (true, false) => return Ordering::Greater, // empties last
-        (false, true) => return Ordering::Less,
-        (false, false) => {}
+/// Precomputed sort key for one cell (see `sort_by_column`):
+/// emptiness, numeric value, and the lowercased text are
+/// computed once per row, not per comparison.
+struct CellKey {
+    empty: bool,
+    number: Option<f64>,
+    lower: String,
+    raw: String,
+}
+
+impl CellKey {
+    fn of(cell: &str) -> CellKey {
+        CellKey {
+            empty: cell.trim().is_empty(),
+            number: parse_cell_number(cell),
+            lower: cell.to_lowercase(),
+            raw: cell.to_string(),
+        }
     }
-    let ord = match (parse_cell_number(a), parse_cell_number(b)) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a
-            .to_lowercase()
-            .cmp(&b.to_lowercase())
-            .then_with(|| a.cmp(b)),
-    };
-    if descending {
-        ord.reverse()
-    } else {
-        ord
+
+    fn cmp_key(&self, other: &CellKey, descending: bool) -> Ordering {
+        match (self.empty, other.empty) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater, // empties last
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
+        let ord = match (self.number, other.number) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => self
+                .lower
+                .cmp(&other.lower)
+                .then_with(|| self.raw.cmp(&other.raw)),
+        };
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
     }
 }
 
@@ -776,5 +818,39 @@ mod tests {
     fn proof4_cell_truncation_flags_truncated() {
         let t = parse_table(&"x".repeat(9_000), ',');
         assert!(t.truncated, "cell truncation must flag the table");
+    }
+    #[test]
+    fn proof7_table_quadratic_and_pad_amplification() {
+        // dedupe/column_stats used linear contains over rows /
+        // distinct cells: quadratic at the parse caps with a
+        // long common prefix.
+        let prefix = "x".repeat(90);
+        let mut t = Table::default();
+        for i in 0..10_000 {
+            t.rows.push(vec![prefix.clone(), format!("{i}")]);
+        }
+        assert_eq!(t.column_stats(1, false).distinct, 10_000);
+        let mut t2 = t.clone();
+        assert_eq!(t2.dedupe_rows(false), 0);
+        // Sort re-parsed numbers and re-lowercased per comparison.
+        let mut t3 = Table::default();
+        for i in (0..10_000).rev() {
+            t3.rows.push(vec![format!("{prefix}{i}")]);
+        }
+        t3.sort_by_column(0, false, false);
+        assert!(t3.rows[0][0].ends_with('0'));
+        // One wide cell padded every row to its width: rows x
+        // width output from a capped parse.
+        let mut t4 = Table::default();
+        t4.rows.push(vec!["y".repeat(8_192), "h".into()]);
+        for _ in 0..9_999 {
+            t4.rows.push(vec!["a".into(), "b".into()]);
+        }
+        let rendered = t4.render_aligned(&[Alignment::Left, Alignment::Left]);
+        assert!(
+            rendered.len() < 20 * 1024 * 1024,
+            "render pad amplification: {} bytes",
+            rendered.len()
+        );
     }
 }

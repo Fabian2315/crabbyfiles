@@ -188,7 +188,12 @@ fn sanitize(x: f32) -> f32 {
 
 fn checked_pixels(width: u32, height: u32) -> Option<usize> {
     let n = (width as u64).checked_mul(height as u64)?;
-    if width == 0 || height == 0 || n > MAX_FLOW_PIXELS as u64 {
+    if width == 0
+        || height == 0
+        || width > crate::canvas::MAX_CANVAS_DIM
+        || height > crate::canvas::MAX_CANVAS_DIM
+        || n > MAX_FLOW_PIXELS as u64
+    {
         return None;
     }
     usize::try_from(n).ok()

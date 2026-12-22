@@ -4249,4 +4249,166 @@ mod tests {
             validate_sieve(&parsed)
         );
     }
+
+    #[test]
+    fn rfc5228_example_scripts_parse_to_pinned_shapes() {
+        // Issue #820 corpus: scripts in the shape of the RFC 5228
+        // examples (section cited per script), each pinned to its
+        // AST/action shape and clean under validate_sieve.
+        let cases: &[(&str, &str)] = &[
+            // RFC 5228 4.1 keep / 3.2 require.
+            ("keep;", "keep"),
+            // RFC 5228 4.2 fileinto.
+            (
+                "require \"fileinto\";\nif header :contains \"Subject\" \"invoice\" { fileinto \"Billing\"; }",
+                "file into \"Billing\"",
+            ),
+            // RFC 5228 4.3 redirect.
+            ("redirect \"other@example.com\";", "redirect to other@example.com"),
+            // RFC 5228 4.4 discard.
+            ("if header :contains \"Subject\" \"spam\" { discard; }", "discard"),
+            // RFC 5228 5.1 address test with :domain part.
+            (
+                "if address :domain :is \"From\" \"example.com\" { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.2 allof / 5.8 not.
+            (
+                "if allof (header :contains \"Subject\" \"report\", not header :contains \"From\" \"boss\") { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.3 anyof.
+            (
+                "if anyof (header :contains \"Subject\" \"urgent\", header :contains \"Subject\" \"asap\") { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.5 exists.
+            ("if not exists \"List-Id\" { keep; }", "keep"),
+            // RFC 5228 5.7 header, string lists both sides.
+            (
+                "if header :is [\"Subject\", \"X-Tag\"] [\"one\", \"two\"] { discard; }",
+                "discard",
+            ),
+            // RFC 5228 5.9 size with K quantifier (2.4.1 numbers).
+            ("if size :over 100K { discard; }", "discard"),
+            // RFC 5228 5.10 true / 3.3 stop.
+            ("if true { keep; stop; }", "keep"),
+            // RFC 5228 2.7.1 :matches glob.
+            (
+                "if header :matches \"Subject\" \"invoice #*\" { keep; }",
+                "keep",
+            ),
+            // RFC 5228 3.1 if/elsif/else chain.
+            (
+                "require \"fileinto\";\nif header :contains \"Subject\" \"a\" { fileinto \"A\"; } elsif header :contains \"Subject\" \"b\" { fileinto \"B\"; } else { keep; }",
+                "file into \"A\"",
+            ),
+            // RFC 5228 2.4.2 text: multi-line literal (reject is
+            // RFC 5429, modelled here as an action shape only).
+            (
+                "require \"reject\";\nif header :contains \"Subject\" \"junk\" { reject text:\nGo away.\n.\n; }",
+                "reject: Go away.\n",
+            ),
+        ];
+        assert!(cases.len() >= 10);
+        for (script, first_action) in cases {
+            let parsed = parse_sieve(script).unwrap_or_else(|e| panic!("{script}: {e}"));
+            let diags = validate_sieve(&parsed);
+            assert!(
+                diags.iter().all(|d| d.severity != SieveSeverity::Error),
+                "{script}: {diags:?}"
+            );
+            fn first(cmds: &[SieveCommand]) -> Option<String> {
+                for cmd in cmds {
+                    match cmd {
+                        SieveCommand::Action(a) => return Some(a.describe()),
+                        SieveCommand::If { branches, .. } => {
+                            if let Some(found) = branches.first().and_then(|(_, b)| first(b)) {
+                                return Some(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            assert_eq!(
+                first(&parsed.commands).as_deref(),
+                Some(*first_action),
+                "{script}"
+            );
+        }
+        // Pinned AST details: size quantifier and match types.
+        let parsed = parse_sieve("if size :over 2M { discard; }").unwrap();
+        match &parsed.commands[0] {
+            SieveCommand::If { branches, .. } => assert_eq!(
+                branches[0].0,
+                SieveTest::Size {
+                    over: true,
+                    bytes: 2 * 1024 * 1024
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sieve_truncation_and_mutation_sweep_never_panics() {
+        // Issue #820: every-prefix truncation plus a seeded
+        // byte-flip sweep; output stays bounded by the parser caps.
+        let seed = "require [\"fileinto\", \"vacation\"];\nif allof (header :contains \"Subject\" \"invoice\", size :under 1M) { fileinto \"Billing\"; } elsif address :domain :is \"From\" \"example.com\" { vacation :days 3 \"away\"; } else { keep; }\n";
+        for end in 0..=seed.len() {
+            if seed.is_char_boundary(end) {
+                if let Ok(parsed) = parse_sieve(&seed[..end]) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                }
+            }
+        }
+        let mut state: u64 = 0x8200_2026_1221;
+        let bytes = seed.as_bytes();
+        for _ in 0..1500 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pos = (state >> 33) as usize % bytes.len();
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = b"{}()[];,:\"#/*0123456789KMG"[((state >> 40) as usize) % 26];
+            if let Ok(s) = std::str::from_utf8(&mutated) {
+                if let Ok(parsed) = parse_sieve(s) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                    let _ = validate_sieve(&parsed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sieve_bombs_and_unsupported_extensions_fail_explicitly() {
+        // Nesting bombs: test nesting and block nesting.
+        let deep_test = format!("if {}true {{ keep; }}", "not ".repeat(64));
+        assert!(parse_sieve(&deep_test).is_err(), "test nesting bound");
+        let deep_allof = format!(
+            "if {}true{} {{ keep; }}",
+            "allof (".repeat(64),
+            ")".repeat(64)
+        );
+        assert!(parse_sieve(&deep_allof).is_err(), "allof nesting bound");
+        let deep_block = format!("{}keep;{}", "if true { ".repeat(64), "}".repeat(64));
+        assert!(parse_sieve(&deep_block).is_err(), "block nesting bound");
+        // String-length bomb and script-size bomb.
+        let long_string = format!("redirect \"{}@example.com\";", "a".repeat(MAX_SIEVE_STRING));
+        assert!(parse_sieve(&long_string).is_err(), "string bound");
+        assert!(parse_sieve(&"keep;".repeat(MAX_SIEVE_SCRIPT_BYTES)).is_err());
+        // Unsupported extension command/test/tag: explicit error,
+        // never silently ignored.
+        assert!(parse_sieve("require \"editheader\"; addheader \"X\" \"y\";").is_err());
+        assert!(parse_sieve("if date :is \"day\" \"1\" { keep; }").is_err());
+        assert!(parse_sieve("keep :frobnicate;").is_err());
+        assert!(parse_sieve("vacation :frobnicate \"away\";").is_err());
+        // Unknown capability: parse succeeds, validation names it.
+        let parsed = parse_sieve("require \"made-up-cap\"; keep;").unwrap();
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .any(|d| d.message.contains("made-up-cap")));
+    }
 }

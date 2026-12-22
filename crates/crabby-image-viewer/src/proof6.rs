@@ -87,7 +87,10 @@ mod tests {
         // IHDR: 1x1, 8-bit truecolour.
         out.extend(png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
         out.extend(extra);
-        out.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 1, 2, 3]));
+        out.extend(png_chunk(
+            b"IDAT",
+            &[0x78, 0x01, 1, 4, 0, 0xFB, 0xFF, 0, 255, 0, 0, 3, 1, 1, 0],
+        ));
         out.extend(png_chunk(b"IEND", iend_data));
         out
     }

@@ -278,8 +278,20 @@ pub fn write_edit_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Prefs/recents/settings write: same, with the 64 KiB
-/// no-clobber bound matching the bounded load.
+/// no-clobber bound matching the bounded load. Unlike
+/// sidecars in untrusted folders, the user's own config
+/// path may legitimately be a dotfiles symlink: it loaded
+/// through the link but could never save, silently. Resolve
+/// the link and write atomically over its target (the link
+/// itself is preserved; a target swapped for a symlink or
+/// non-regular file is still refused by the atomic write).
 pub fn write_prefs_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(path)?;
+            return write_atomic_private(&target, text.as_bytes(), MAX_PREFS_BYTES, "prefs");
+        }
+    }
     write_atomic_private(path, text.as_bytes(), MAX_PREFS_BYTES, "prefs")
 }
 

@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::spill::{self, ArrayGrid};
-use crate::{esc, split_fields};
+use crate::{
+    esc, own_color, own_count, own_decimal, own_flag, own_line_ok, own_seal, own_unseal,
+    split_fields,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellAddr {
@@ -10440,7 +10443,7 @@ impl Sheet {
         sheet
     }
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABSHEET 1\nname|{}\n", esc(&self.name));
+        let mut out = format!("CRABSHEET 2\nname|{}\n", esc(&self.name));
         for (addr, cell) in &self.cells {
             let f = cell.format;
             out.push_str(&format!(
@@ -10478,7 +10481,10 @@ impl Sheet {
                 for v in &column.allowed {
                     out.push_str(&format!("filterval|{}\n", esc(v)));
                 }
-                if column.is_custom() {
+                // Emit the join flag whenever it is not the
+                // reader default, even with no custom criteria
+                // yet, so the column round-trips exactly.
+                if column.is_custom() || !column.custom_and {
                     out.push_str(&format!("filtercustom|{}\n", column.custom_and as u8));
                     for c in &column.custom {
                         out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
@@ -10701,409 +10707,590 @@ impl Sheet {
             out.push_str(&line);
             out.push('\n');
         }
-        out
+        own_seal(out)
     }
+    /// Strict `CRABSHEET 2` reader (legacy unsealed
+    /// `CRABSHEET 1` still read): the grammar is exactly what
+    /// [`Sheet::to_own_format`] emits. An unknown or blank
+    /// record, wrong field count, non-canonical or
+    /// out-of-range number, bad boolean/colour/token,
+    /// duplicate name/cell/column-width/merge/defined-name/
+    /// freeze/filter/filter-column, orphan input or filter
+    /// record, a cell not immediately followed by its input,
+    /// or a rule the model refuses (range/cap/shape) is
+    /// refused whole — never defaulted to A1, dropped, or
+    /// spliced into a different sheet than the file spells.
+    /// (The previous reader silently defaulted bad addresses
+    /// to 0, ignored unknown records, overwrote duplicate
+    /// cells, accepted `NaN` column widths, and let a
+    /// filter top/colour/dynamic record replace the whole
+    /// column, losing its allowed values and custom criteria.)
     pub fn from_own_format(s: &str) -> Result<Self, String> {
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABSHEET 1") {
-            return Err("not a CRABSHEET 1 sheet".into());
+        fn bad(what: &str) -> String {
+            format!("malformed CRABSHEET sheet: {what}")
         }
+        if s.len() > 64 * 1024 * 1024 {
+            return Err(bad("sheet file is too large"));
+        }
+        if s.contains('\r') {
+            return Err(bad("raw carriage return"));
+        }
+        let (s, _sealed) =
+            own_unseal(s, "CRABSHEET 1", "CRABSHEET 2").map_err(|e| e.replace("file", "sheet"))?;
+        // Canonical unsigned field bounded by `max`.
+        let count = |v: &str, max: usize| own_count(v, max);
+        // Excel grid bounds: columns A..XFD, rows 1..1048576
+        // (stored zero-based), as freeze/import already use.
+        let addr = |c: &str, r: &str| -> Option<CellAddr> {
+            Some(CellAddr::new(
+                count(c, 16_383)? as u32,
+                count(r, 1_048_575)? as u32,
+            ))
+        };
+        let flag = |v: &str| own_flag(v);
+        let opt_flag = |v: &str| -> Option<Option<bool>> {
+            match v {
+                "" => Some(None),
+                _ => own_flag(v).map(Some),
+            }
+        };
+        // Canonical signed decimal (writer emits i64 Display).
+        let canon_i64 = |v: &str| -> Option<i64> {
+            let digits = v.strip_prefix('-').unwrap_or(v);
+            own_count(digits, usize::MAX)?;
+            if v == "-0" {
+                return None;
+            }
+            v.parse().ok()
+        };
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let mut sheet = Self::new("Sheet1");
+        let mut seen_name = false;
         let mut pending: Option<CellAddr> = None;
         let mut pending_filter_col: Option<u32> = None;
+        let mut seen_freeze = false;
+        let mut seen_filter = false;
         for line in lines {
+            if !own_line_ok(line) {
+                return Err(bad("bad escape or raw control character"));
+            }
             let f = split_fields(line);
-            match f.first().map(|s| s.as_str()) {
-                Some("name") => sheet.name = f.get(1).cloned().unwrap_or_default(),
-                Some("cell") => {
-                    let col: u32 = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let row: u32 = f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let addr = CellAddr::new(col, row);
+            let record = f.first().map(|v| v.as_str()).unwrap_or("");
+            if record != "input" && pending.is_some() {
+                return Err(bad("cell record not followed by its input"));
+            }
+            match record {
+                "name" => {
+                    if seen_name || f.len() != 2 {
+                        return Err(bad("name must be the single first record"));
+                    }
+                    seen_name = true;
+                    sheet.name = f[1].clone();
+                }
+                "cell" => {
+                    if !seen_name || f.len() != 9 {
+                        return Err(bad("cell record"));
+                    }
+                    if sheet.cells.len() >= 1_000_000 {
+                        return Err(bad("too many cells"));
+                    }
+                    let at = addr(&f[1], &f[2]).ok_or_else(|| bad("cell address"))?;
+                    if sheet.cells.contains_key(&at) {
+                        return Err(bad("duplicate cell record"));
+                    }
                     let format = CellFormat {
-                        bold: f.get(3).map(|v| v == "1").unwrap_or(false),
-                        italic: f.get(4).map(|v| v == "1").unwrap_or(false),
-                        fill: f.get(5).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        ink: f.get(6).and_then(|v| u32::from_str_radix(v, 16).ok()),
-                        align_right: f.get(7).map(|v| v == "1").unwrap_or(false),
-                        num_fmt: match f.get(8).map(|v| v.as_str()) {
-                            Some("0.00") => NumFmt::Fixed2,
-                            Some("Percent") => NumFmt::Percent,
-                            Some("Currency") => NumFmt::Currency,
-                            Some("#,##0") => NumFmt::Thousands,
-                            _ => NumFmt::General,
+                        bold: flag(&f[3]).ok_or_else(|| bad("cell bold flag"))?,
+                        italic: flag(&f[4]).ok_or_else(|| bad("cell italic flag"))?,
+                        fill: own_color(&f[5]).ok_or_else(|| bad("cell fill not RRGGBB"))?,
+                        ink: own_color(&f[6]).ok_or_else(|| bad("cell ink not RRGGBB"))?,
+                        align_right: flag(&f[7]).ok_or_else(|| bad("cell align flag"))?,
+                        num_fmt: match f[8].as_str() {
+                            "General" => NumFmt::General,
+                            "0.00" => NumFmt::Fixed2,
+                            "Percent" => NumFmt::Percent,
+                            "Currency" => NumFmt::Currency,
+                            "#,##0" => NumFmt::Thousands,
+                            _ => return Err(bad("unknown number format")),
                         },
                     };
                     sheet.cells.insert(
-                        addr,
+                        at,
                         Cell {
                             input: String::new(),
                             format,
                         },
                     );
-                    pending = Some(addr);
+                    pending = Some(at);
                 }
-                Some("input") => {
-                    if let Some(addr) = pending.take() {
-                        if let Some(cell) = sheet.cells.get_mut(&addr) {
-                            cell.input = f.get(1).cloned().unwrap_or_default();
-                        }
+                "input" => {
+                    if f.len() != 2 {
+                        return Err(bad("input record"));
+                    }
+                    let Some(at) = pending.take() else {
+                        return Err(bad("input without a cell"));
+                    };
+                    if let Some(cell) = sheet.cells.get_mut(&at) {
+                        cell.input = f[1].clone();
                     }
                 }
-                Some("merge") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        sheet.add_merge(CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                "colw" => {
+                    if !seen_name || f.len() != 3 {
+                        return Err(bad("colw record"));
+                    }
+                    let col = count(&f[1], 16_383).ok_or_else(|| bad("colw column"))? as u32;
+                    // Writer emits `{w:.0}`; refuse NaN/inf,
+                    // negatives and absurd widths outright.
+                    let width = own_decimal(&f[2], 0.0, 100_000.0)
+                        .ok_or_else(|| bad("colw width not a plain decimal in range"))?
+                        as f32;
+                    if sheet.col_widths.insert(col, width).is_some() {
+                        return Err(bad("duplicate colw record"));
                     }
                 }
-                Some("defined") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(name), Some(c1), Some(r1), Some(c2), Some(r2)) =
-                        (f.get(1), n(2), n(3), n(4), n(5))
+                "merge" => {
+                    if !seen_name || f.len() != 5 {
+                        return Err(bad("merge record"));
+                    }
+                    let a = addr(&f[1], &f[2]).ok_or_else(|| bad("merge address"))?;
+                    let b = addr(&f[3], &f[4]).ok_or_else(|| bad("merge address"))?;
+                    // Writer emits normalized lo..=hi only.
+                    if a.col > b.col || a.row > b.row || !sheet.add_merge(a, b) {
+                        return Err(bad("merge is single-cell, unnormalized or overlapping"));
+                    }
+                }
+                "freeze" => {
+                    if !seen_name || f.len() != 3 || seen_freeze {
+                        return Err(bad("freeze record"));
+                    }
+                    seen_freeze = true;
+                    let cols = count(&f[1], 16_384).ok_or_else(|| bad("freeze columns"))? as u32;
+                    let rows = count(&f[2], 1_048_576).ok_or_else(|| bad("freeze rows"))? as u32;
+                    if (cols, rows) == (0, 0) || !sheet.set_freeze(cols, rows) {
+                        return Err(bad("freeze record the writer never emits"));
+                    }
+                }
+                "filter" => {
+                    if !seen_name || f.len() != 5 || seen_filter {
+                        return Err(bad("filter record"));
+                    }
+                    seen_filter = true;
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("filter address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("filter address"))?;
+                    if !sheet.set_filter(AutoFilter {
+                        lo,
+                        hi,
+                        criteria: BTreeMap::new(),
+                    }) {
+                        return Err(bad("filter range is empty or unnormalized"));
+                    }
+                }
+                "filtercol" => {
+                    if f.len() != 3 {
+                        return Err(bad("filtercol record"));
+                    }
+                    let col = count(&f[1], 16_383).ok_or_else(|| bad("filtercol column"))? as u32;
+                    let blanks = flag(&f[2]).ok_or_else(|| bad("filtercol blanks flag"))?;
+                    let Some(filter) = &sheet.filter else {
+                        return Err(bad("filtercol without a filter"));
+                    };
+                    if filter.criteria.contains_key(&col)
+                        || !sheet.set_filter_criterion(col, Vec::new(), blanks)
                     {
-                        sheet.add_name(name, CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                        return Err(bad("filtercol duplicate or outside the filter range"));
                     }
+                    pending_filter_col = Some(col);
                 }
-                Some("freeze") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c), Some(r)) = (n(1), n(2)) {
-                        sheet.set_freeze(c, r);
-                    }
-                }
-                Some("filter") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        sheet.set_filter(AutoFilter {
-                            lo: CellAddr::new(c1, r1),
-                            hi: CellAddr::new(c2, r2),
-                            criteria: BTreeMap::new(),
-                        });
-                    }
-                }
-                Some("filtercol") => {
-                    let col = f.get(1).and_then(|v| v.parse::<u32>().ok());
-                    let blanks = f.get(2).map(|v| v == "1").unwrap_or(false);
-                    pending_filter_col = col;
-                    if let Some(c) = col {
-                        sheet.set_filter_criterion(c, Vec::new(), blanks);
-                    }
-                }
-                Some("filterval") => {
-                    if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                if column.allowed.len() < 10_000 {
-                                    column.allowed.push(v.clone());
-                                }
+                "filterval" | "filtercustom" | "filtercrit" | "filtertop" | "filtercolour"
+                | "filterdynamic" => {
+                    let Some(col) = pending_filter_col else {
+                        return Err(bad("filter criterion without a filtercol"));
+                    };
+                    // Apply onto the existing column so allowed
+                    // values, custom criteria, top, colour and
+                    // dynamic facets compose instead of the
+                    // later record replacing the earlier ones.
+                    let column = sheet
+                        .filter
+                        .as_mut()
+                        .and_then(|flt| flt.criteria.get_mut(&col))
+                        .ok_or_else(|| bad("filter criterion column vanished"))?;
+                    match record {
+                        "filterval" => {
+                            if f.len() != 2 {
+                                return Err(bad("filterval record"));
                             }
-                        }
-                    }
-                }
-                Some("filtercustom") => {
-                    if let Some(c) = pending_filter_col {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                column.custom_and = f.get(1).map(|v| v == "1").unwrap_or(true);
+                            if column.allowed.len() >= 10_000 {
+                                return Err(bad("too many filter values"));
                             }
+                            column.allowed.push(f[1].clone());
                         }
-                    }
-                }
-                Some("filtercrit") => {
-                    if let (Some(c), Some(op), Some(v)) = (
-                        pending_filter_col,
-                        f.get(1).and_then(|t| FilterOp::from_token(t)),
-                        f.get(2),
-                    ) {
-                        if let Some(flt) = &mut sheet.filter {
-                            if let Some(column) = flt.criteria.get_mut(&c) {
-                                if column.custom.len() < 8 {
-                                    column.custom.push(CustomCriterion::new(op, v.clone()));
-                                }
+                        "filtercustom" => {
+                            if f.len() != 2 || !column.custom.is_empty() {
+                                return Err(bad("filtercustom record"));
                             }
+                            column.custom_and =
+                                flag(&f[1]).ok_or_else(|| bad("filtercustom flag"))?;
                         }
-                    }
-                }
-                Some("filtertop") => {
-                    if let Some(c) = pending_filter_col {
-                        let parsed = (|| {
-                            let count: u32 = f.get(1)?.parse().ok()?;
-                            TopFilter::new(
-                                count,
-                                f.get(2).map(|v| v == "1").unwrap_or(false),
-                                f.get(3).map(|v| v == "1").unwrap_or(false),
-                            )
-                        })();
-                        if let Some(top) = parsed {
-                            sheet.set_filter_top(c, top);
-                        }
-                    }
-                }
-                Some("filtercolour") => {
-                    if let Some(c) = pending_filter_col {
-                        let colour = match f.get(1).map(|v| v.as_str()) {
-                            Some("none") => Some(None),
-                            Some(hex) if hex.len() == 6 => {
-                                u32::from_str_radix(hex, 16).ok().map(Some)
+                        "filtercrit" => {
+                            if f.len() != 3 {
+                                return Err(bad("filtercrit record"));
                             }
-                            _ => None,
-                        };
-                        if let Some(colour) = colour {
-                            sheet.set_filter_colour(
-                                c,
-                                ColourFilter {
-                                    colour,
-                                    font: f.get(2).map(|v| v == "1").unwrap_or(false),
-                                },
+                            let op = FilterOp::from_token(&f[1])
+                                .filter(|op| op.token() == f[1])
+                                .ok_or_else(|| bad("unknown filter operator"))?;
+                            if column.custom.len() >= 8 {
+                                return Err(bad("too many custom filter criteria"));
+                            }
+                            column.custom.push(CustomCriterion::new(op, f[2].clone()));
+                        }
+                        "filtertop" => {
+                            if f.len() != 4 || column.top.is_some() {
+                                return Err(bad("filtertop record"));
+                            }
+                            let n = count(&f[1], 500).ok_or_else(|| bad("filtertop count"))? as u32;
+                            column.top = Some(
+                                TopFilter::new(
+                                    n,
+                                    flag(&f[2]).ok_or_else(|| bad("filtertop percent flag"))?,
+                                    flag(&f[3]).ok_or_else(|| bad("filtertop bottom flag"))?,
+                                )
+                                .ok_or_else(|| bad("filtertop count out of range"))?,
                             );
                         }
-                    }
-                }
-                Some("filterdynamic") => {
-                    if let Some(c) = pending_filter_col {
-                        if let Some(kind) = f.get(1).and_then(|t| DynamicFilterKind::from_token(t))
-                        {
-                            let reference = f
-                                .get(2)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<i64>().ok());
-                            let val = f
-                                .get(3)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .filter(|v| v.is_finite());
-                            let max_val = f
-                                .get(4)
-                                .filter(|v| !v.is_empty())
-                                .and_then(|v| v.parse::<f64>().ok())
-                                .filter(|v| v.is_finite());
-                            // Imported-bounds dynamics have no
-                            // reference; construct directly so
-                            // they survive the round-trip.
+                        "filtercolour" => {
+                            if f.len() != 3 || column.colour.is_some() {
+                                return Err(bad("filtercolour record"));
+                            }
+                            let colour = if f[1] == "none" {
+                                None
+                            } else {
+                                Some(
+                                    own_color(&f[1])
+                                        .ok_or_else(|| bad("filtercolour not RRGGBB"))?
+                                        .ok_or_else(|| bad("filtercolour not RRGGBB"))?,
+                                )
+                            };
+                            column.colour = Some(ColourFilter {
+                                colour,
+                                font: flag(&f[2]).ok_or_else(|| bad("filtercolour font flag"))?,
+                            });
+                        }
+                        _ => {
+                            // filterdynamic
+                            if f.len() != 5 || column.dynamic.is_some() {
+                                return Err(bad("filterdynamic record"));
+                            }
+                            let kind = DynamicFilterKind::from_token(&f[1])
+                                .filter(|k| k.token() == f[1])
+                                .ok_or_else(|| bad("unknown dynamic filter kind"))?;
+                            let reference_serial = if f[2].is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    canon_i64(&f[2])
+                                        .ok_or_else(|| bad("filterdynamic reference"))?,
+                                )
+                            };
+                            let bound = |v: &str| -> Result<Option<f64>, String> {
+                                if v.is_empty() {
+                                    Ok(None)
+                                } else {
+                                    own_decimal(v, f64::MIN, f64::MAX)
+                                        .map(Some)
+                                        .ok_or_else(|| bad("filterdynamic bound"))
+                                }
+                            };
                             let dynamic = DynamicFilter {
                                 kind,
-                                reference_serial: reference,
-                                val,
-                                max_val,
+                                reference_serial,
+                                val: bound(&f[3])?,
+                                max_val: bound(&f[4])?,
                             };
-                            if !kind.needs_reference() || reference.is_some() || val.is_some() {
-                                sheet.set_filter_dynamic(c, dynamic);
+                            // Imported-bounds dynamics have no
+                            // reference; a kind needing one with
+                            // neither reference nor bounds is a
+                            // record the writer never emits.
+                            if kind.needs_reference()
+                                && reference_serial.is_none()
+                                && dynamic.val.is_none()
+                            {
+                                return Err(bad("filterdynamic without reference or bounds"));
                             }
+                            column.dynamic = Some(dynamic);
                         }
                     }
                 }
-                Some("cf") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    let colour = |i: usize| {
-                        f.get(i)
-                            .filter(|v| v.len() == 6)
-                            .and_then(|v| u32::from_str_radix(v, 16).ok())
+                "defined" => {
+                    if !seen_name || f.len() != 6 {
+                        return Err(bad("defined record"));
+                    }
+                    let a = addr(&f[2], &f[3]).ok_or_else(|| bad("defined address"))?;
+                    let b = addr(&f[4], &f[5]).ok_or_else(|| bad("defined address"))?;
+                    if a.col > b.col
+                        || a.row > b.row
+                        || sheet.names.contains_key(&f[1].to_ascii_uppercase())
+                        || !sheet.add_name(&f[1], a, b)
+                    {
+                        return Err(bad("defined name invalid, duplicate or unnormalized"));
+                    }
+                }
+                "cf" => {
+                    if !seen_name || f.len() < 11 {
+                        return Err(bad("cf record"));
+                    }
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("cf address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("cf address"))?;
+                    if lo.col > hi.col || lo.row > hi.row {
+                        return Err(bad("cf range unnormalized"));
+                    }
+                    let style = CfStyle {
+                        fill: own_color(&f[6]).ok_or_else(|| bad("cf fill not RRGGBB"))?,
+                        ink: own_color(&f[7]).ok_or_else(|| bad("cf ink not RRGGBB"))?,
+                        bold: opt_flag(&f[8]).ok_or_else(|| bad("cf bold flag"))?,
+                        italic: opt_flag(&f[9]).ok_or_else(|| bad("cf italic flag"))?,
                     };
-                    let opt_bool = |i: usize| match f.get(i).map(|v| v.as_str()) {
-                        Some("1") => Some(true),
-                        Some("0") => Some(false),
-                        _ => None,
-                    };
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        let kind = match f.get(10).map(|v| v.as_str()) {
-                            Some("cellis") => {
-                                f.get(11).and_then(|t| CfOp::from_token(t)).map(|op| {
-                                    CfKind::CellIs {
-                                        op,
-                                        value: f.get(12).cloned().unwrap_or_default(),
-                                        value2: f.get(13).filter(|v| !v.is_empty()).cloned(),
-                                    }
-                                })
+                    let stop_if_true = flag(&f[5]).ok_or_else(|| bad("cf stop flag"))?;
+                    let kind = match f[10].as_str() {
+                        "cellis" => {
+                            if f.len() != 14 {
+                                return Err(bad("cf cellis record"));
                             }
-                            Some("text") => {
-                                f.get(11).and_then(|t| CfTextOp::from_token(t)).map(|op| {
-                                    CfKind::Text {
-                                        op,
-                                        text: f.get(12).cloned().unwrap_or_default(),
-                                    }
-                                })
+                            CfKind::CellIs {
+                                op: CfOp::from_token(&f[11])
+                                    .ok_or_else(|| bad("unknown cf operator"))?,
+                                value: f[12].clone(),
+                                value2: (!f[13].is_empty()).then(|| f[13].clone()),
                             }
-                            Some("duplicate") => Some(CfKind::Duplicate {
-                                unique: f.get(11).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("top") => n(11).map(|count| CfKind::Top {
-                                count,
-                                percent: f.get(12).map(|v| v == "1").unwrap_or(false),
-                                bottom: f.get(13).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("average") => Some(CfKind::AboveAverage {
-                                below: f.get(11).map(|v| v == "1").unwrap_or(false),
-                                equal: f.get(12).map(|v| v == "1").unwrap_or(false),
-                            }),
-                            Some("formula") => f
-                                .get(11)
-                                .filter(|v| !v.is_empty())
-                                .map(|expr| CfKind::Formula(expr.clone())),
-                            Some("scale") => (|| {
-                                let mut stops = Vec::new();
-                                let mut i = 11;
-                                while let (Some(t), Some(c)) = (f.get(i), f.get(i + 1)) {
-                                    let threshold = CfThreshold::decode(t)?;
-                                    let colour = (c.len() == 6)
-                                        .then(|| u32::from_str_radix(c, 16).ok())
-                                        .flatten()?;
-                                    stops.push((threshold, colour));
-                                    i += 2;
-                                }
-                                ((2..=3).contains(&stops.len()) && i == f.len())
-                                    .then_some(CfKind::ColorScale { stops })
-                            })(),
-                            Some("bar") => (|| {
-                                let min = f.get(11).and_then(|t| CfThreshold::decode(t))?;
-                                let max = f.get(12).and_then(|t| CfThreshold::decode(t))?;
+                        }
+                        "text" => {
+                            if f.len() != 13 {
+                                return Err(bad("cf text record"));
+                            }
+                            CfKind::Text {
+                                op: CfTextOp::from_token(&f[11])
+                                    .ok_or_else(|| bad("unknown cf text operator"))?,
+                                text: f[12].clone(),
+                            }
+                        }
+                        "duplicate" => {
+                            if f.len() != 12 {
+                                return Err(bad("cf duplicate record"));
+                            }
+                            CfKind::Duplicate {
+                                unique: flag(&f[11]).ok_or_else(|| bad("cf duplicate flag"))?,
+                            }
+                        }
+                        "top" => {
+                            if f.len() != 14 {
+                                return Err(bad("cf top record"));
+                            }
+                            CfKind::Top {
+                                count: count(&f[11], u32::MAX as usize)
+                                    .ok_or_else(|| bad("cf top count"))?
+                                    as u32,
+                                percent: flag(&f[12]).ok_or_else(|| bad("cf top percent flag"))?,
+                                bottom: flag(&f[13]).ok_or_else(|| bad("cf top bottom flag"))?,
+                            }
+                        }
+                        "average" => {
+                            if f.len() != 13 {
+                                return Err(bad("cf average record"));
+                            }
+                            CfKind::AboveAverage {
+                                below: flag(&f[11]).ok_or_else(|| bad("cf average flag"))?,
+                                equal: flag(&f[12]).ok_or_else(|| bad("cf average flag"))?,
+                            }
+                        }
+                        "formula" => {
+                            if f.len() != 12 || f[11].is_empty() {
+                                return Err(bad("cf formula record"));
+                            }
+                            CfKind::Formula(f[11].clone())
+                        }
+                        "scale" => {
+                            let mut stops = Vec::new();
+                            let mut i = 11;
+                            while i < f.len() {
+                                let threshold = CfThreshold::decode(&f[i])
+                                    .filter(|t| t.encode() == f[i])
+                                    .ok_or_else(|| bad("cf scale threshold"))?;
                                 let colour = f
-                                    .get(13)
-                                    .filter(|c| c.len() == 6)
-                                    .and_then(|c| u32::from_str_radix(c, 16).ok())?;
-                                Some(CfKind::DataBar {
-                                    min,
-                                    max,
-                                    colour,
-                                    show_value: f.get(14).map(|v| v != "0").unwrap_or(true),
-                                })
-                            })(),
-                            Some("icons") => (|| {
-                                let set = f.get(11)?.clone();
-                                let count = cf_icon_count(&set)?;
-                                let thresholds: Vec<CfThreshold> = f
-                                    .iter()
-                                    .skip(14)
-                                    .map(|t| CfThreshold::decode(t))
-                                    .collect::<Option<Vec<_>>>()?;
-                                (thresholds.len() == count).then_some(CfKind::IconSet {
-                                    set,
-                                    thresholds,
-                                    reverse: f.get(12).map(|v| v == "1").unwrap_or(false),
-                                    show_value: f.get(13).map(|v| v != "0").unwrap_or(true),
-                                })
-                            })(),
-                            Some("time") => (|| {
-                                let period = f.get(11)?.clone();
-                                let reference_serial = match f.get(12) {
-                                    Some(v) if !v.is_empty() => Some(v.parse::<i64>().ok()?),
-                                    _ => None,
-                                };
-                                CF_TIME_PERIODS.contains(&period.as_str()).then_some(
-                                    CfKind::TimePeriod {
-                                        period,
-                                        reference_serial,
-                                    },
-                                )
-                            })(),
-                            _ => None,
-                        };
-                        if let Some(kind) = kind {
-                            sheet.add_cf_rule_quiet(CfRule {
-                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
-                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
-                                kind,
-                                style: CfStyle {
-                                    fill: colour(6),
-                                    ink: colour(7),
-                                    bold: opt_bool(8),
-                                    italic: opt_bool(9),
+                                    .get(i + 1)
+                                    .and_then(|c| own_color(c))
+                                    .flatten()
+                                    .ok_or_else(|| bad("cf scale colour"))?;
+                                stops.push((threshold, colour));
+                                i += 2;
+                            }
+                            if !(2..=3).contains(&stops.len()) {
+                                return Err(bad("cf scale needs 2 or 3 stops"));
+                            }
+                            CfKind::ColorScale { stops }
+                        }
+                        "bar" => {
+                            if f.len() != 15 {
+                                return Err(bad("cf bar record"));
+                            }
+                            CfKind::DataBar {
+                                min: CfThreshold::decode(&f[11])
+                                    .filter(|t| t.encode() == f[11])
+                                    .ok_or_else(|| bad("cf bar threshold"))?,
+                                max: CfThreshold::decode(&f[12])
+                                    .filter(|t| t.encode() == f[12])
+                                    .ok_or_else(|| bad("cf bar threshold"))?,
+                                colour: own_color(&f[13])
+                                    .flatten()
+                                    .ok_or_else(|| bad("cf bar colour"))?,
+                                show_value: flag(&f[14]).ok_or_else(|| bad("cf bar show flag"))?,
+                            }
+                        }
+                        "icons" => {
+                            if f.len() < 14 {
+                                return Err(bad("cf icons record"));
+                            }
+                            let set = f[11].clone();
+                            let n =
+                                cf_icon_count(&set).ok_or_else(|| bad("unknown cf icon set"))?;
+                            let thresholds: Vec<CfThreshold> = f[14..]
+                                .iter()
+                                .map(|t| CfThreshold::decode(t).filter(|d| d.encode() == *t))
+                                .collect::<Option<Vec<_>>>()
+                                .ok_or_else(|| bad("cf icon threshold"))?;
+                            if thresholds.len() != n {
+                                return Err(bad("cf icon threshold count"));
+                            }
+                            CfKind::IconSet {
+                                set,
+                                thresholds,
+                                reverse: flag(&f[12]).ok_or_else(|| bad("cf icons flag"))?,
+                                show_value: flag(&f[13]).ok_or_else(|| bad("cf icons flag"))?,
+                            }
+                        }
+                        "time" => {
+                            if f.len() != 13 || !CF_TIME_PERIODS.contains(&f[11].as_str()) {
+                                return Err(bad("cf time record"));
+                            }
+                            CfKind::TimePeriod {
+                                period: f[11].clone(),
+                                reference_serial: if f[12].is_empty() {
+                                    None
+                                } else {
+                                    Some(
+                                        canon_i64(&f[12])
+                                            .ok_or_else(|| bad("cf time reference"))?,
+                                    )
                                 },
-                                stop_if_true: f.get(5).map(|v| v == "1").unwrap_or(false),
-                            });
+                            }
                         }
+                        _ => return Err(bad("unknown cf kind")),
+                    };
+                    if !sheet.add_cf_rule_quiet(CfRule {
+                        lo,
+                        hi,
+                        kind,
+                        style,
+                        stop_if_true,
+                    }) {
+                        return Err(bad("cf rule over the range/count cap"));
                     }
                 }
-                Some("dv") => {
-                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
-                    let flag =
-                        |i: usize, default: bool| f.get(i).map(|v| v == "1").unwrap_or(default);
-                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
-                        let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
-                            f.get(15).and_then(|t| CfOp::from_token(t)).map(|op| {
-                                make(
-                                    op,
-                                    f.get(16).cloned().unwrap_or_default(),
-                                    f.get(17).filter(|v| !v.is_empty()).cloned(),
-                                )
-                            })
-                        };
-                        let kind = match f.get(14).map(|v| v.as_str()) {
-                            Some("whole") => cmp(|op, formula1, formula2| DvKind::Whole {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("decimal") => cmp(|op, formula1, formula2| DvKind::Decimal {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("date") => cmp(|op, formula1, formula2| DvKind::Date {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("time") => cmp(|op, formula1, formula2| DvKind::Time {
-                                op,
-                                formula1,
-                                formula2,
-                            }),
-                            Some("textLength") => {
-                                cmp(|op, formula1, formula2| DvKind::TextLength {
-                                    op,
-                                    formula1,
-                                    formula2,
-                                })
-                            }
-                            Some("list") => {
-                                let items: Vec<String> = f.iter().skip(15).cloned().collect();
-                                (!items.is_empty()).then_some(DvKind::List { items })
-                            }
-                            Some("listrange") => match (n(15), n(16), n(17), n(18)) {
-                                (Some(a), Some(b), Some(c), Some(d)) => Some(DvKind::ListRange {
-                                    lo: CellAddr::new(a.min(c), b.min(d)),
-                                    hi: CellAddr::new(a.max(c), b.max(d)),
-                                }),
-                                _ => None,
-                            },
-                            Some("custom") => {
-                                f.get(15)
-                                    .filter(|v| !v.is_empty())
-                                    .map(|formula| DvKind::Custom {
-                                        formula: formula.clone(),
-                                    })
-                            }
-                            _ => None,
-                        };
-                        if let Some(kind) = kind {
-                            sheet.add_dv_rule_quiet(DvRule {
-                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
-                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
-                                kind,
-                                allow_blank: flag(5, true),
-                                show_dropdown: flag(6, true),
-                                error_style: f
-                                    .get(7)
-                                    .and_then(|t| DvErrorStyle::from_token(t))
-                                    .unwrap_or_default(),
-                                show_error: flag(8, true),
-                                show_prompt: flag(9, false),
-                                error_title: f.get(10).cloned().unwrap_or_default(),
-                                error_message: f.get(11).cloned().unwrap_or_default(),
-                                prompt_title: f.get(12).cloned().unwrap_or_default(),
-                                prompt_message: f.get(13).cloned().unwrap_or_default(),
-                            });
+                "dv" => {
+                    if !seen_name || f.len() < 15 {
+                        return Err(bad("dv record"));
+                    }
+                    let lo = addr(&f[1], &f[2]).ok_or_else(|| bad("dv address"))?;
+                    let hi = addr(&f[3], &f[4]).ok_or_else(|| bad("dv address"))?;
+                    if lo.col > hi.col || lo.row > hi.row {
+                        return Err(bad("dv range unnormalized"));
+                    }
+                    let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
+                        if f.len() != 18 {
+                            return Err(bad("dv comparison record"));
                         }
+                        Ok(make(
+                            CfOp::from_token(&f[15]).ok_or_else(|| bad("unknown dv operator"))?,
+                            f[16].clone(),
+                            (!f[17].is_empty()).then(|| f[17].clone()),
+                        ))
+                    };
+                    let kind = match f[14].as_str() {
+                        "whole" => cmp(|op, formula1, formula2| DvKind::Whole {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "decimal" => cmp(|op, formula1, formula2| DvKind::Decimal {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "date" => cmp(|op, formula1, formula2| DvKind::Date {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "time" => cmp(|op, formula1, formula2| DvKind::Time {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "textLength" => cmp(|op, formula1, formula2| DvKind::TextLength {
+                            op,
+                            formula1,
+                            formula2,
+                        })?,
+                        "list" => DvKind::List {
+                            items: f[15..].to_vec(),
+                        },
+                        "listrange" => {
+                            if f.len() != 19 {
+                                return Err(bad("dv listrange record"));
+                            }
+                            let a = addr(&f[15], &f[16]).ok_or_else(|| bad("dv listrange"))?;
+                            let b = addr(&f[17], &f[18]).ok_or_else(|| bad("dv listrange"))?;
+                            if a.col > b.col || a.row > b.row {
+                                return Err(bad("dv listrange unnormalized"));
+                            }
+                            DvKind::ListRange { lo: a, hi: b }
+                        }
+                        "custom" => {
+                            if f.len() != 16 || f[15].is_empty() {
+                                return Err(bad("dv custom record"));
+                            }
+                            DvKind::Custom {
+                                formula: f[15].clone(),
+                            }
+                        }
+                        _ => return Err(bad("unknown dv kind")),
+                    };
+                    let rule = DvRule {
+                        lo,
+                        hi,
+                        kind,
+                        allow_blank: flag(&f[5]).ok_or_else(|| bad("dv flag"))?,
+                        show_dropdown: flag(&f[6]).ok_or_else(|| bad("dv flag"))?,
+                        error_style: DvErrorStyle::from_token(&f[7])
+                            .ok_or_else(|| bad("unknown dv error style"))?,
+                        show_error: flag(&f[8]).ok_or_else(|| bad("dv flag"))?,
+                        show_prompt: flag(&f[9]).ok_or_else(|| bad("dv flag"))?,
+                        error_title: f[10].clone(),
+                        error_message: f[11].clone(),
+                        prompt_title: f[12].clone(),
+                        prompt_message: f[13].clone(),
+                    };
+                    if !sheet.add_dv_rule_quiet(rule) {
+                        return Err(bad("dv rule over the range/count cap or malformed"));
                     }
                 }
-                Some("colw") => {
-                    if let (Some(c), Some(w)) = (
-                        f.get(1).and_then(|v| v.parse::<u32>().ok()),
-                        f.get(2).and_then(|v| v.parse::<f32>().ok()),
-                    ) {
-                        sheet.col_widths.insert(c, w);
-                    }
-                }
-                _ => {}
+                _ => return Err(bad("unknown or blank record")),
             }
+        }
+        if !seen_name {
+            return Err(bad("missing name record"));
+        }
+        if pending.is_some() {
+            return Err(bad("cell record not followed by its input"));
         }
         sheet.recalc();
         sheet.dirty = false;
@@ -11111,13 +11298,13 @@ impl Sheet {
     }
 
     /// Serialise a whole workbook (every tab + active index) in
-    /// the own `CRABWORKBOOK 1` format. Each sheet embeds its
-    /// `CRABSHEET 1` block length-prefixed by line count, so a
+    /// the own `CRABWORKBOOK 2` format. Each sheet embeds its
+    /// sealed `CRABSHEET 2` block length-prefixed by line count, so a
     /// multi-tab Save loses no tab (previously Save wrote the
     /// active sheet only).
     pub fn workbook_to_own_format(sheets: &[Sheet], active: usize) -> String {
         let mut out = format!(
-            "CRABWORKBOOK 1\nactive|{}\n",
+            "CRABWORKBOOK 2\nactive|{}\n",
             active.min(sheets.len().saturating_sub(1))
         );
         // Never silently drop a tab on Save: write every sheet.
@@ -11128,10 +11315,10 @@ impl Sheet {
             out.push_str(&format!("sheet|{}\n", body.lines().count()));
             out.push_str(&body);
         }
-        out
+        own_seal(out)
     }
 
-    /// Parse `CRABWORKBOOK 1`. Bounded (input size, at most 1024
+    /// Parse `CRABWORKBOOK 2` (legacy unsealed `CRABWORKBOOK 1` still read). Bounded (input size, at most 1024
     /// sheets, each block line-count checked with overflow-safe
     /// arithmetic) and strict about the header, the single
     /// `active` record and truncation: a corrupt workbook is an
@@ -11142,58 +11329,61 @@ impl Sheet {
         if s.len() > MAX_WORKBOOK_BYTES {
             return Err("workbook file is too large".into());
         }
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABWORKBOOK 1") {
-            return Err("not a CRABWORKBOOK 1 workbook".into());
+        if s.contains('\r') {
+            return Err("malformed CRABWORKBOOK workbook: raw carriage return".into());
         }
+        let (s, _sealed) = own_unseal(s, "CRABWORKBOOK 1", "CRABWORKBOOK 2")
+            .map_err(|e| e.replace("file", "workbook"))?;
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let rest: Vec<&str> = lines.collect();
-        let mut active: Option<usize> = None;
+        // Exactly one canonical `active` record, first: the
+        // writer clamps it into range on save, so an
+        // out-of-range or missing active is refused rather
+        // than silently reinterpreted as another tab.
+        let Some(first) = rest.first() else {
+            return Err("workbook has no active record".into());
+        };
+        let f = split_fields(first);
+        if f.len() != 2 || f[0] != "active" {
+            return Err("workbook active record must be the single first record".into());
+        }
+        let active = own_count(&f[1], MAX_WORKBOOK_SHEETS - 1)
+            .ok_or("workbook active record is not a canonical in-range number")?;
         let mut sheets = Vec::new();
-        let mut i = 0usize;
+        let mut i = 1usize;
         while i < rest.len() {
             let f = split_fields(rest[i]);
-            match f.first().map(|v| v.as_str()) {
-                Some("active") => {
-                    if active.is_some() {
-                        return Err("workbook has duplicate active records".into());
-                    }
-                    active = Some(
-                        f.get(1)
-                            .and_then(|v| v.parse().ok())
-                            .ok_or("workbook active record is not a number")?,
-                    );
-                    i += 1;
-                }
-                Some("sheet") => {
-                    if sheets.len() >= MAX_WORKBOOK_SHEETS {
-                        return Err("workbook has too many sheets".into());
-                    }
-                    let n: usize = f
-                        .get(1)
-                        .and_then(|v| v.parse().ok())
-                        .ok_or("workbook sheet block missing line count")?;
-                    let end = i
-                        .checked_add(1)
-                        .and_then(|v| v.checked_add(n))
-                        .filter(|end| *end <= rest.len())
-                        .ok_or("workbook sheet block is truncated")?;
-                    let body = rest[i + 1..end].join("\n");
-                    sheets.push(Self::from_own_format(&body)?);
-                    i = end;
-                }
-                _ => {
-                    return Err(format!(
-                        "unknown workbook line: {}",
-                        rest[i].chars().take(80).collect::<String>()
-                    ))
-                }
+            if f.len() != 2 || f[0] != "sheet" {
+                return Err(format!(
+                    "unknown workbook line: {}",
+                    rest[i].chars().take(80).collect::<String>()
+                ));
             }
+            if sheets.len() >= MAX_WORKBOOK_SHEETS {
+                return Err("workbook has too many sheets".into());
+            }
+            let n = own_count(&f[1], usize::MAX)
+                .filter(|n| *n >= 2)
+                .ok_or("workbook sheet block missing canonical line count")?;
+            let end = i
+                .checked_add(1)
+                .and_then(|v| v.checked_add(n))
+                .filter(|end| *end <= rest.len())
+                .ok_or("workbook sheet block is truncated")?;
+            // Restore the trailing newline the line join
+            // strips, so a sealed v2 sheet block verifies
+            // exactly as it was written.
+            let body = format!("{}\n", rest[i + 1..end].join("\n"));
+            sheets.push(Self::from_own_format(&body)?);
+            i = end;
         }
-        let active = active.unwrap_or(0);
         if sheets.is_empty() {
             return Err("workbook has no sheets".into());
         }
-        let active = active.min(sheets.len() - 1);
+        if active >= sheets.len() {
+            return Err("workbook active record is out of range".into());
+        }
         Ok((sheets, active))
     }
 

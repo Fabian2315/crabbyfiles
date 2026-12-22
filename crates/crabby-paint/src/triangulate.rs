@@ -327,6 +327,14 @@ pub fn voronoi_cells(tri: &Triangulation, bounds: (f32, f32, f32, f32)) -> Vec<V
     if tri.points.len() > MAX_TRIANGULATION_POINTS {
         return Vec::new();
     }
+    // Build adjacency once: neighbours(site) rebuilt and
+    // sorted the full edge list per site (billions of
+    // comparisons at the point cap, proof round 7).
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); tri.points.len()];
+    for (a, b) in tri.edges() {
+        adjacency[a].push(b);
+        adjacency[b].push(a);
+    }
     let mut cells = Vec::with_capacity(tri.points.len());
     for (site, &sp) in tri.points.iter().enumerate() {
         if !sp.0.is_finite() || !sp.1.is_finite() {
@@ -343,7 +351,7 @@ pub fn voronoi_cells(tri: &Triangulation, bounds: (f32, f32, f32, f32)) -> Vec<V
             (max_x, max_y),
             (min_x, max_y),
         ];
-        let mut rivals = tri.neighbours(site);
+        let mut rivals = adjacency[site].clone();
         if rivals.is_empty() {
             rivals = (0..tri.points.len()).filter(|&i| i != site).collect();
         }

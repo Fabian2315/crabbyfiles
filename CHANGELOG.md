@@ -7,6 +7,157 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer file operations: conflict/progress semantics depth (2026-12-21)
+- Folder-into-folder copy is a merge under Fail/Skip/Overwrite
+  (policy decides conflicting files inside; Rename keeps both
+  trees), instead of Skip/Fail abandoning the whole subtree.
+  Keep-both naming never clobbers a broken symlink and increments
+  an existing ` (n)` counter. Copy reports count only landed
+  files/bytes, not skipped items or partial failed bytes.
+- Cross-volume move (sequential and parallel queue) preserves
+  symlinks as links and in-tree hardlinks as hardlinks, like a
+  same-volume rename; overwrite-copy onto another link to the
+  same inode is a no-op. Windows hardlink identity is not yet
+  detected, so pairs copy independently there.
+- Pause/cancel now land between delete items, trash copy chunks,
+  and verification hash chunks; sequential verification matches
+  the parallel engine (merge leftovers pass, missing fails,
+  folder links verify as trees). Parallel planning treats
+  case/normalization-colliding destination names (NFC/NFD, ß,
+  ligatures) as duplicates and runs them sequentially.
+- Honest limits: conflict prompts are still per top-level item
+  (no per-file prompt inside a merge yet); real Windows/macOS
+  hardware proof for link/hardlink paths is still owed.
+### Browser: HTML form semantics depth (2026-12-21)
+- Constraint validation aligned to spec: WHATWG email grammar
+  (no domain dot required), HTML floating-point grammar for
+  number/min/max/step (invalid step falls back to the default,
+  step base is min else default value, week step counts weeks),
+  strict temporal grammar (fixed-width fields, week-53 years),
+  value sanitization before validation/submission (email/url
+  whitespace, text newline stripping, invalid number/date
+  empty, color/range never suffer constraints), length limits
+  dirty-only and counted in UTF-16 units, bad-input reported
+  only for edited values, required select placeholder rule.
+- Form data: `dirname` direction entries, hidden `_charset_`
+  submits UTF-8, CRLF normalization for every entry name/value,
+  file names submitted as basename only, caller multipart
+  boundaries validated against header injection, submitter
+  overrides only from a real enabled submit button, enumerated
+  attributes (`type`/`method`/`enctype`) no longer trimmed.
+- Reset/defaults: per-control `default_value`/`default_checked`/
+  `default_selected` plus `Form::reset()`; `dirty` tracking on
+  shell edits. Label association: `id` + associated `<label>`
+  texts (`for=` first-id-wins, wrapping, nested labels, hidden
+  inputs not labelable) on every control. `dir=auto` inherits
+  direction rather than resolving content bidi (documented).
+  AI-assisted (Muse, chief lane 2).
+### Mail: MIME/message-format hostile corpus (2026-12-21)
+- New corpus (`crates/crabby-mail/tests/mime_hostile_corpus.rs`,
+  15 tests) over RFC 5322/2045-2049 parsing+generation round
+  trips, and the gaps it found are fixed: group addresses
+  (`Team: a@x, b@y;`, empty `undisclosed-recipients:;`) and
+  comments in address lists/`From:` now parse; bare CR is a
+  header/multipart line break (no smuggled-header
+  disagreement); Content-Type CFWS/comments and
+  token/token validation; Content-Transfer-Encoding comments;
+  `multipart/digest` parts default to `message/rfc822`;
+  Content-Disposition filename wins over Content-Type name;
+  charset label aliases (`latin-1`, `cp819`, `ms1252`,
+  `iso-8859-1:1987`, ...) and UTF-8 BOM stripping;
+  quoted-printable transport-padding decode plus a QP
+  encoder used on compose/.eml export when a body line is
+  over-long or carries trailing WSP/controls.
+- Generation hardening: ASCII display-name specials are
+  quoted (`"Doe, John" <...>`), unfoldable subject/extra-
+  header tokens and non-ASCII extra-header values are
+  encoded-words, extra headers may not spoof
+  Received/Authentication-Results/DKIM/ARC/Resent-*,
+  U+2028/U+2029 injection is refused, Message-ID must be
+  exactly one angle pair, a body quoting the predictable
+  MIME boundary lengthens the boundary instead of refusing
+  to send, Autocrypt folding cannot slice mid-char, and
+  .eml export validates attachment content types, emits
+  RFC 2231 filenames, one Content-Type per part, and a
+  single unspoofable Message-ID.
+- Honest limits: offline corpus only — real-server
+  (IMAP/SMTP) interop and other-client .eml import are
+  still owed; multi-byte charsets (Shift_JIS/GB18030/EUC)
+  still fall back to lossy UTF-8; quoted local parts and
+  domain-literal addresses are still refused; duplicate
+  singleton headers (two `From:`) still read first-wins.
+### Backup retention/scheduling + restore-point integrity (2026-12-21)
+- Retention planners agree on "newest": future-dated snapshots no
+  longer displace daily/weekly/monthly tier winners or consume
+  keep-last slots in the GFS planner or the simple retention
+  executor (the full retention planner already excluded them);
+  duplicate/empty snapshot ids are keep-wins and never emitted
+  for pruning; simple retention sorts its input instead of
+  trusting catalog order. Seeded model tests pin GFS thinning,
+  retention invariants, and schedule `next_after` against naive
+  spec/minute-stepping models; invalid schedules fail closed
+  (`None`) instead of computing a run time from non-clock numbers.
+- Interrupted backups are visible and discardable:
+  `list_partial_snapshots` / `discard_partial_snapshots`
+  (lock-held, real directories with well-formed partial names
+  only, symlinked/malformed refused, optional minimum age,
+  history recorded). Discard is the resume path -- ingested
+  chunks stay in the store and the next backup reuses them; a
+  partial manifest is never promoted. `catalog_consistency`
+  names chain issues, partials, unparseable and
+  symlinked/non-directory entries; after a prefix prune the
+  oldest remaining parent is the expected warning. The
+  retention executor refuses to prune through a duplicate id,
+  a directory/manifest mismatch, another job's manifest, or
+  the newest snapshot.
+- Restore to a non-empty target: a directory/non-regular entry
+  where a file belongs and a file ancestor are named conflicts
+  in the plan (Fail under Overwrite/FailOnConflict, Skip under
+  SkipExisting/KeepNewer, Rename under KeepBoth) instead of
+  failing mid-restore; KeepBoth renames never land on another
+  manifest entry's destination. Execute preflight hash-verifies
+  every chunk and legacy source before any write, so a corrupt
+  (including same-size) or missing chunk refuses the whole
+  restore with no partial tree; duplicate landing destinations
+  in a fabricated plan refuse. Verify classifies missing vs
+  corrupt chunks exactly when both are present.
+- Honest limits: partial discard is explicit (no daemon
+  auto-discard), age gating trusts directory mtime, GUI/CLI/
+  agent surfaces for partial/catalog reports are not wired yet,
+  and real Windows/macOS restore/retention proof is still owed.
+  AI-assisted (Muse).
+### Task Manager: canonical process-tree model (2026-12-21)
+- One model (`proctree`) now decides what a flat snapshot means
+  as a tree for every consumer — tree view, subtree/rollup
+  accounting, ancestor chains, health findings, agent guards
+  and end-tree plans previously each re-derived it and could
+  disagree on hostile snapshots. Rules: first row per pid wins
+  (duplicates never double-count CPU/RSS or appear twice),
+  pid 0 dropped, and a parent link to a pid reused by a
+  process younger than the child (Linux start-time check) is
+  severed — the child is an orphan/root, so ending the reused
+  pid's tree can no longer sweep in an unrelated older process.
+  Unknown start times (Windows/macOS samplers) keep the link.
+- End-task safety: protected rows (kernel/system parentless
+  processes and Windows critical processes such as
+  `lsass.exe`/`csrss.exe`/`smss.exe`, by name) are refused by
+  the GUI kill, the agent guard, and end-tree plans (root or
+  any descendant) with a clear reason, instead of a failed
+  `taskkill` after confirmation. A user process borrowing a
+  critical name only protects itself.
+- CPU sort is a total order with hostile values: NaN counts
+  as 0 and infinities clamp, instead of NaN comparing equal
+  to everything (non-transitive comparator).
+- Verified by a deterministic hostile-snapshot corpus (300
+  generated snapshots with duplicates, cycles, orphans,
+  self-parents, pid 0, reused parents) checked against a
+  naive reference model for tree shape, descendant counts,
+  subtree CPU/RSS/thread aggregation, ancestor chains and
+  children-first end-tree ordering, plus sort/filter
+  stability across every key. Real-Windows process proof
+  (critical-process refusal, start-time availability) still
+  owed; no process was signalled by the new tests.
+
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
   every hover repaint re-rasterized the full-window background
@@ -19,6 +170,11 @@ version (currently 0.2.0, pre-release; packaging prep on
   bench (1280x820, this VM): ~990ms -> ~17ms Light/Dark,
   Glass ~65ms (blur remains the next step). Real-Windows
   smoothness retest still owed.
+
+### Search reference tests (#822)
+- Search: check 60 unit conversions and eight compound calculations
+  against reference values, and reject a nonsense unit in both quick
+  answer paths (#822, tests only).
 
 ### Browser TLS on Windows: native ROOT certificate store
 - Fix for the v0.2.0 real-Windows failure where every HTTPS page
@@ -82,6 +238,252 @@ version (currently 0.2.0, pre-release; packaging prep on
   flat control material instead of square fills. Notes' forked
   chrome (hardcoded white-on-navy title/sidebar/status) migrated
   to the shared tokens; nav selection is soft tint + accent bar.
+### Browser: DOM event-dispatch ordering depth
+- WHATWG DOM dispatch vectors (AI-assisted, Muse Spark):
+  capture from the global node through ancestors, target
+  listeners in registration order, bubble back up;
+  `stopPropagation` in capture now stops before the target
+  (same-node listeners still run), `stopImmediatePropagation`,
+  legacy `cancelBubble`, one shared event object with
+  `eventPhase`/`currentTarget`/`composedPath()` (empty after
+  dispatch), and per-type bubbles/cancelable tables (focus/
+  scroll/mouseenter do not bubble; input/change/scroll
+  cannot be canceled).
+- Listener registration depth: duplicate registrations
+  ignored, `removeEventListener` matches capture and never
+  removes `on*` property handlers, removal/addition during
+  dispatch follows inner-invoke snapshot rules, `once`
+  listeners are removed before invocation, `passive`
+  listeners cannot `preventDefault`, the `signal` option
+  removes on abort (already-aborted registers nothing,
+  non-signal throws), and `handleEvent` listener objects
+  work. Detached `createElement` nodes are their own
+  propagation root instead of leaking onto window.
+- Synthetic dispatch: `dispatchEvent` on elements,
+  document, and window/global reuses the script's event
+  object (init bubbles/cancelable/composed, `CustomEvent`
+  detail, untrusted), returns false exactly when a
+  cancelable event was prevented, and hostile inputs fail
+  explicitly (non-Event argument TypeError, re-dispatch
+  while dispatching InvalidStateError instead of unbounded
+  recursion, non-callable listener TypeError). Honest
+  limits: window/document share one merged global listener
+  node, and there is no shadow DOM yet, so no retargeting.
+
+### Browser: URLSearchParams + Fetch Headers/Request-init spec depth
+- WHATWG URL/Fetch spec vectors (AI-assisted, Muse Spark):
+  urlencoded parse/serialize edge cases (invalid percent/UTF-8
+  to U+FFFD, `;` not a separator, encode set incl. `~`/`*`),
+  header normalization/combining/sort-and-combine iteration,
+  `getSetCookie`, live FormData/URLSearchParams iterators,
+  method normalization (PATCH/custom keep case), and hostile
+  inputs failing explicitly.
+- Fixes the vectors exposed: header names/values are now
+  validated (token names, no CR/LF/NUL/>U+00FF values, no
+  silent trimming); Headers guards implemented (request /
+  response / request-no-cors -- forbidden headers such as
+  Cookie/Host/Content-Length/Sec-*/Proxy-* are dropped and
+  never sent by fetch); missing-argument and pair-length
+  TypeErrors; `has`/`delete` value argument only for
+  URLSearchParams; Request/Response/fetch init validate
+  method (CONNECT/TRACE/TRACK forbidden), mode/credentials/
+  cache/redirect/referrerPolicy enums, GET/HEAD body ban,
+  null-body statuses, and statusText; Request inherits and
+  clones mode/credentials/cache/redirect/referrer/keepalive/
+  integrity/signal; URLSearchParams/FormData bodies set their
+  Content-Type on Request/Response as fetch already did.
+### Settings schema versioning + Notes causal merge (Chief lane 5)
+- Settings: `meta.schema_version` (current 1) gates
+  `settings.toml`. Pre-versioning (v0) files migrate in place:
+  legacy shell-era aliases (`personalization.theme/accent`,
+  `appearance.density_preset`, `display.scale_pct`,
+  `accessibility.text_scale_pct/reduce_motion/large_cursor`,
+  `power.plan`, `update.auto`, `time.language`) fill canonical
+  keys only when absent and exactly valid; canonical wins,
+  invalid aliases are never laundered, legacy/unknown keys are
+  preserved, migration is idempotent. Future or malformed
+  schema versions and corrupt/unreadable/non-regular files fail
+  closed: defaults in memory (`schema_blocked`), the original
+  is preserved, and save refuses to overwrite it (re-checked at
+  save time). `apply_to_config` stamps the version but never
+  downgrades a future stamp.
+- Notes sync: three-way merge now honours causal dominance —
+  when one side's vector clock strictly dominates the other's
+  (both present), the dominated record is an ancestor and the
+  dominating side pushes/pulls (including deletes) instead of
+  manufacturing a conflict copy. Concurrent, equal, or empty
+  clocks still conflict; timestamps never pick a winner.
+  Conflict-copy re-apply dedupe compares the full content hash
+  (tags/pin/reminder/attachments), so a same-name/same-body
+  remote version with different metadata inserts instead of
+  being silently dropped.
+
+### Files: batch-rename + undo journal depth (chief lane 1, AI-assisted)
+- Undo/redo/recovery now assess rename-like journal steps
+  jointly as a mapping instead of per-step: swaps, chains, and
+  cycles (both/middle names occupied) no longer read as
+  ambiguous manual-review, and their inverse/forward moves are
+  ordered and staged through temp names like the planner.
+  Genuinely indistinguishable states (pending swap, both names
+  present) still fail closed to manual; recorded step states
+  break occupancy ties, with `Undone` transactions reading
+  `Done` steps as currently reversed so redo of a swap works.
+- Name collision keys are canonical-equivalence keys (new
+  `unicode_norm` module: Unicode 15.0 canonical decomposition,
+  combining-class ordering, Hangul, case folding beyond
+  lowercase): NFC vs NFD, combining-mark order, final sigma,
+  micro sign, and long s spellings now collide in the batch
+  planner, preview analysis, and journal assessment, matching
+  APFS/NTFS; normalization-only renames stage like case-only.
+- Pattern batch rename (`rename.rs`) no longer flags chain
+  targets that are another row's moving source as conflicts
+  (a1->a2, a2->a3 executes), flags duplicate sources in
+  preview, and rejects superscript reserved names
+  (COM\u{b9}..COM\u{b3}, LPT\u{b9}..LPT\u{b3}).
+- Seeded generated tests: 300 random rename mappings vs a
+  naive no-overwrite model, 40 random permutations through
+  execute + journal undo + redo with content checks, hostile
+  journal truncation/byte-flip decode failing closed.
+### Office + Store: round-trip hostile depth, sealed own formats (chief lane 4)
+- Office own formats are now sealed v2 (`CRABDOC 2`,
+  `CRABSHEET 2`, `CRABWORKBOOK 2`, `CRABDECK 2`): an
+  `end|<lines>|<checksum>` terminator makes any truncation
+  or mutation fail explicitly instead of loading as a
+  shorter, different document. Legacy unsealed v1 files
+  still load. The `CRABSHEET` reader is now strict like
+  Writer/Slides (unknown records, bad addresses defaulting
+  to A1, duplicate cells, `NaN` column widths and orphan
+  records are refused), and a filter top/colour/dynamic
+  record no longer replaces the whole filter column, losing
+  its allowed values and custom criteria. Whitespace-only
+  slide shape text survives `.pptx`/`.odp` import.
+- Seeded generated-document round-trips across all six
+  package formats plus the own formats, package truncation
+  sweeps, and mutation sweeps that must never panic
+  (`crates/crabby-office/src/roundtrip.rs`).
+- Store install journal: canonical decode only (exact field
+  order, LF-terminated; truncation/reorder/CRLF refused),
+  `begin_install` creates the journal no-replace (hard-link)
+  so concurrent begins cannot overwrite each other, and an
+  exhaustive recorded-state x artifact recovery matrix
+  test pins roll-forward/roll-back/refusal + idempotence.
+
+### Files: folder-compare + duplicate detection vs naive model (#826)
+- Model/property tests: 120 generated tree pairs vs a naive
+  classification model (Always/WhenSizeMatches/Never hashing,
+  same-size-different-bytes, case-only spellings, empty
+  files/dirs, type conflicts), 150 generated duplicate-candidate
+  sets vs a naive content model, and 25 generated on-disk trees
+  for the duplicate finder. Symlink policy pinned: links inside
+  a tree are compared by target and never followed; duplicate
+  finder never follows or counts links, including a linked root.
+- Fixes the model exposed: cross-side case-only spellings
+  (`Case.txt` vs `case.txt`) are reported and sync planning
+  conflicts them in every mode instead of copy-then-delete
+  destroying the survivor on case-insensitive volumes;
+  `Always` hashing now covers right-only and type-conflict
+  files; a hash failure never reads Identical; symlink mtimes
+  drive update/two-way planning; an empty folder at the depth
+  bound no longer claims truncation; non-UTF-8 names mark the
+  scan partial instead of lossy-merging entries.
+- Duplicate planner: proven-distinct pending copies are no
+  longer provisional deletes (jointly-possible set only),
+  provisional keeper prefers a known-hash anchor that can
+  duplicate another member, duplicate-path ties resolve
+  input-order-independently, extended-length Windows system
+  paths (`\\?\C:\Windows`) are system paths, and keeper
+  mtime ranking is exact at i64 extremes. Finder: deterministic
+  walk/group order regardless of root order, unreadable folders
+  reported as skipped, cap counts only new files, partial hash
+  refuses changed files, wasted-byte and cleanup reclaim sums
+  saturate.
+### Browser: URLPattern spec vectors + semantics fixes (#828)
+- 50+ WHATWG URLPattern spec vectors (string patterns, init
+  dictionaries, base-URL inheritance, getters, invalid
+  patterns, pathological-pattern bounds) in
+  `crates/crabby-browser/src/urlpattern.rs`, cross-checked
+  against a spec-conformant implementation.
+- Fixes: optional/repeated groups claim their preceding
+  `/`/`.` prefix and repeated captures join with it;
+  absent port/pathname/search/hash default per spec
+  (default port `""`, pathname/search/hash `*`, hash-only
+  pins search `""`); default-port, dot-segment and
+  percent-encoding canonicalization; init delimiter
+  stripping (`https:`, `?q`, `#h`) and base-inheritance
+  matrix; duplicate/invalid group names, empty/non-ASCII/
+  capturing custom-regex groups, stray braces and doubled
+  modifiers are constructor errors; `hasRegExpGroups` only
+  for custom-regex groups; `ignoreCase` option wired
+  through the JS `URLPattern` binding, with spec
+  init-input and `inputs` echo behaviour.
+- Known gaps: no IDNA/punycode; pathname-only string
+  pattern without a base and IPv6 literals in constructor
+  strings are accepted where the spec throws.
+### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
+- Calendar: 18-zone VTIMEZONE round-trip corpus (southern
+  hemisphere, half/quarter-hour, seconds-precision LMT,
+  negative-DST, dateline-skip) and 19-zone JSCalendar corpus pin
+  offsets, 2026 transitions and UTC instants across
+  import/export/re-import with empty warnings/losses. Embedded
+  tz table gains Kathmandu, Tehran, Kabul, Yangon, Pyongyang,
+  Eucla, Lord Howe (half-hour DST), Norfolk, Apia, Kiritimati,
+  Marquesas, Niue, Asuncion and Punta Arenas, which previously
+  imported as offset-unresolved.
+- Calendar fixes: JSCalendar unknown/empty `timeZone` is now a
+  named loss (non-string is malformed) instead of silently
+  floating/unresolved, and a custom zone's VTIMEZONE definition
+  rides in a `crabbyfiles.com:vtimezone` vendor property so it
+  round-trips. Hostile VTIMEZONEs warn explicitly: absurd
+  offsets outside -12:00..=+14:00 (kept as written), repeated
+  singleton properties, observance without DTSTART, floating
+  LAST-MODIFIED (dropped, not re-exported as UTC), RDATE/EXDATE
+  with TZID or non-DATE-TIME VALUE, nested VTIMEZONE, and
+  RDATE/definition floods (capped).
+- Mail: Sieve corpus of 14 RFC 5228-shaped scripts pinned to
+  AST/action shapes, every-prefix truncation + seeded mutation
+  sweep, and nesting/string/script bombs plus unsupported
+  extension commands/tests/tags failing explicitly.
+### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
+- **Store:** 400 seeded generated catalogs (cycles, diamonds,
+  conflicts, prerelease-only satisfiers, revoked offers) now
+  check `resolve_install_full` against brute-force enumeration
+  of every installed/offered assignment. Real gaps the model
+  found and fixed: two required ranges could pin the installed
+  build and block instead of updating to the offered build
+  satisfying both; a prerelease-only app could not be requested
+  (the synthetic any-range applied the `*` prerelease gate);
+  a plain-pulled app's own ranged relations were unexamined
+  (mixed plain/ranged cycles invisible, required ranges
+  unchecked); a conflict declared only by an installed app did
+  not block; a revoked offered build blocked a dependency the
+  installed build already satisfied, while a revoked installed
+  build counted as satisfied; duplicate installed records were
+  last-wins in the batch resolver; a recommended inclusion
+  could block a later required conflict instead of dropping;
+  and `plan_optional` recursed without a depth bound
+  (`MAX_OPTIONAL_DEPTH` 128 now refuses by name). Range
+  semantics themselves are unchanged (`*` still excludes
+  prereleases for declared relations).
+- **Backup:** restore onto a clean tree is now diffed entry by
+  entry against the source (kind, bytes/link target, mode,
+  mtime, empty dirs, hard-link inode sharing, anchored /
+  dir-only / negated excludes) on Linux. No fidelity gap
+  found; symlink mtimes remain the documented unrecorded limit.
+### Search quick answers vs reference values (#822) + Task Manager units
+- 65 unit-conversion reference cases (NIST SP 811 exact factors,
+  IEC decimal-vs-binary data units, temperature offsets pinned)
+  and 32 compound calculator cases; nonsense (`5 blorks to kg`)
+  yields no answer card. Fixes found by the audit: bare `ton`
+  silently meant tonne, so it is now refused as ambiguous
+  (`short ton`/`long ton`/`metric ton` answer exactly); spaced
+  fractions (`1 / 2 inch in mm`) parse; digit-free math (`cos(pi)`) evaluates; compound measures
+  (`5 ft 6 in in cm`, `1 h 30 min in minutes`) convert; US
+  volume and thermochemical calorie labels say so. Known calc
+  gaps pinned: `(-8)^(1/3)` has no answer, `200+10%` is postfix
+  percent (200.1), not shopping percent.
+- Task Manager `human_kb`/`human_bytes`: rounding promotion
+  (never `1024 MiB`), TiB/PiB units, and byte counts no longer
+  truncated to KiB before formatting.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**

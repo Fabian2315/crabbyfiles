@@ -1964,6 +1964,11 @@ pub fn audit_qoi(data: &[u8]) -> AuditReport {
     }
     let mut produced = 0u64;
     let mut i = 0usize;
+    // Track pixel/index state like the decoder: an INDEX
+    // op recalling the initial transparent pixel in a
+    // 3-channel stream audited clean while decode refused.
+    let mut px = [0u8, 0, 0, 255];
+    let mut index = [[0u8; 4]; 64];
     while produced < want {
         let Some(&op) = body.get(i) else {
             report.error(
@@ -1975,25 +1980,55 @@ pub fn audit_qoi(data: &[u8]) -> AuditReport {
         i += 1;
         let run = match op {
             0xFE => {
+                if let Some(rgb) = body.get(i..i + 3) {
+                    px[0..3].copy_from_slice(rgb);
+                }
                 i += 3;
                 1
             }
             0xFF => {
-                if channels == 3 {
-                    report.warning("qoi-rgba-op-in-rgb-stream", "RGBA op in a 3-channel stream");
+                if let Some(rgba) = body.get(i..i + 4) {
+                    px.copy_from_slice(rgba);
                 }
                 i += 4;
                 1
             }
+            _ if op & 0xC0 == 0x00 => {
+                px = index[(op & 0x3F) as usize];
+                1
+            }
+            _ if op & 0xC0 == 0x40 => {
+                px[0] = px[0].wrapping_add(((op >> 4) & 3).wrapping_sub(2));
+                px[1] = px[1].wrapping_add(((op >> 2) & 3).wrapping_sub(2));
+                px[2] = px[2].wrapping_add((op & 3).wrapping_sub(2));
+                1
+            }
             _ if op & 0xC0 == 0x80 => {
+                if let Some(&b2) = body.get(i) {
+                    let dg = (op & 0x3F).wrapping_sub(32);
+                    px[0] = px[0].wrapping_add(dg.wrapping_add((b2 >> 4).wrapping_sub(8)));
+                    px[1] = px[1].wrapping_add(dg);
+                    px[2] = px[2].wrapping_add(dg.wrapping_add((b2 & 0xF).wrapping_sub(8)));
+                }
                 i += 1;
                 1
             }
-            _ if op & 0xC0 == 0xC0 => (op & 0x3F) as u64 + 1,
-            _ => 1,
+            _ => (op & 0x3F) as u64 + 1,
         };
         if i > body.len() {
             report.error("qoi-truncated-op", "op payload runs past the body");
+            return report;
+        }
+        index[(px[0] as usize * 3
+            + px[1] as usize * 5
+            + px[2] as usize * 7
+            + px[3] as usize * 11)
+            % 64] = px;
+        if channels == 3 && px[3] != 255 {
+            report.error(
+                "qoi-alpha-in-rgb-stream",
+                "alpha change in a 3-channel stream",
+            );
             return report;
         }
         produced += run;
@@ -2145,6 +2180,57 @@ pub fn audit_ico(data: &[u8]) -> AuditReport {
         if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
             report.error("ico-bad-bpp", format!("entry {i} bit depth {bpp}"));
         }
+        // Directory depth (ICO only; CUR stores hotspot-Y)
+        // and palette-index range, as the decoder checks:
+        // both audited clean while decode refused.
+        if data[2] == 1 {
+            let dir_bpp = le_u16(entry, 6).unwrap_or(0);
+            if !matches!(dir_bpp, 0 | 1 | 2 | 4 | 8 | 24 | 32) || (dir_bpp != 0 && dir_bpp != bpp) {
+                report.error(
+                    "ico-directory-bpp-mismatch",
+                    format!("entry {i}: directory {dir_bpp}bpp vs DIB {bpp}bpp"),
+                );
+            }
+        }
+        if matches!(bpp, 1 | 4 | 8) && dib_w > 0 && dib_h2 > 0 {
+            let header_size = le_u32(body, 0).unwrap_or(40) as usize;
+            let colors_used = le_u32(body, 32).unwrap_or(0) as usize;
+            let palette_len = if colors_used == 0 {
+                1usize << bpp
+            } else {
+                colors_used
+            };
+            let xor_at = header_size + palette_len * 4;
+            let xor_row = ((w as usize * bpp as usize + 31) / 32) * 4;
+            let mut bad_index = false;
+            for row in 0..h as usize {
+                for x in 0..w as usize {
+                    let at = xor_at + row * xor_row;
+                    let idx = match bpp {
+                        8 => body.get(at + x).copied().map(|v| v as usize),
+                        4 => body.get(at + x / 2).map(|v| {
+                            if x % 2 == 0 {
+                                (v >> 4) as usize
+                            } else {
+                                (v & 0x0f) as usize
+                            }
+                        }),
+                        _ => body
+                            .get(at + x / 8)
+                            .map(|v| ((v >> (7 - x % 8)) & 1) as usize),
+                    };
+                    if idx.is_some_and(|idx| idx >= palette_len) {
+                        bad_index = true;
+                    }
+                }
+            }
+            if bad_index {
+                report.error(
+                    "ico-palette-index-out-of-range",
+                    format!("entry {i}: pixel index past the {palette_len}-entry palette"),
+                );
+            }
+        }
     }
     report
 }
@@ -2270,6 +2356,26 @@ pub fn audit_pam(data: &[u8]) -> AuditReport {
             format!("{} trailing byte(s) after body", have - need),
         );
     }
+    // A sample past MAXVAL is corrupt data the decoder
+    // refuses; it audited clean.
+    if have >= need {
+        let body = &data[body_at..body_at + need as usize];
+        let samples = (need / bytes_per) as usize;
+        for i in 0..samples {
+            let v = if bytes_per == 2 {
+                u16::from_be_bytes([body[i * 2], body[i * 2 + 1]]) as u64
+            } else {
+                body[i] as u64
+            };
+            if v > maxval {
+                report.error(
+                    "pam-sample-exceeds-maxval",
+                    format!("sample {v} exceeds MAXVAL {maxval}"),
+                );
+                break;
+            }
+        }
+    }
     report
 }
 
@@ -2345,6 +2451,23 @@ pub fn audit_pfm(data: &[u8]) -> AuditReport {
             "pfm-trailing-bytes",
             format!("{} trailing byte(s) after body", have - need),
         );
+    }
+    // Non-finite samples are refused by the decoder.
+    if have >= need && scale.is_finite() && scale != 0.0 {
+        let body = &data[pos..pos + need as usize];
+        let little = scale < 0.0;
+        for chunk in body.chunks_exact(4) {
+            let bytes: [u8; 4] = chunk.try_into().unwrap();
+            let v = if little {
+                f32::from_le_bytes(bytes)
+            } else {
+                f32::from_be_bytes(bytes)
+            };
+            if !v.is_finite() {
+                report.error("pfm-non-finite-sample", "float sample is NaN or infinite");
+                break;
+            }
+        }
     }
     report
 }

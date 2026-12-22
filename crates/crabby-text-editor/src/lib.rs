@@ -1269,7 +1269,7 @@ impl Document {
 
     /// Snap forged/stale cursor+anchor into the text so ops
     /// that index by them directly cannot panic.
-    fn normalize_caret(&mut self) {
+    pub(crate) fn normalize_caret(&mut self) {
         self.cursor = clamp_boundary(&self.text, self.cursor);
         self.anchor = clamp_boundary(&self.text, self.anchor);
     }
@@ -2665,6 +2665,45 @@ pub fn bracket_match(text: &str, cursor: usize, lang: Language) -> Option<usize>
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Stream every (possibly overlapping) start offset of
+/// `needle` in `text`, left to right, in O(text + needle).
+/// Restarting `str::find` after each rejected candidate
+/// re-preprocesses the needle per candidate, which is
+/// quadratic when a long needle has many near-matches.
+/// `visit` returns false to stop early.
+pub(crate) fn for_each_kmp_match(text: &str, needle: &str, visit: &mut dyn FnMut(usize) -> bool) {
+    let (hay, pat) = (text.as_bytes(), needle.as_bytes());
+    if pat.is_empty() || pat.len() > hay.len() {
+        return;
+    }
+    let mut pi = vec![0usize; pat.len()];
+    let mut j = 0usize;
+    for i in 1..pat.len() {
+        while j > 0 && pat[i] != pat[j] {
+            j = pi[j - 1];
+        }
+        if pat[i] == pat[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    let mut j = 0usize;
+    for (i, &b) in hay.iter().enumerate() {
+        while j > 0 && b != pat[j] {
+            j = pi[j - 1];
+        }
+        if b == pat[j] {
+            j += 1;
+        }
+        if j == pat.len() {
+            if !visit(i + 1 - pat.len()) {
+                return;
+            }
+            j = pi[j - 1];
+        }
+    }
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {

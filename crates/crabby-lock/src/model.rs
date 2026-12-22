@@ -143,16 +143,50 @@ impl std::fmt::Debug for NotificationPreview {
 /// zero-width characters, so classification must see through
 /// them too — `pass\u{200b}word` displays as `password`.
 fn fold_for_sensitivity(text: &str) -> String {
-    // Single implementation (proof29): callers classify each
-    // field separately and treat any field over 4096 chars as
-    // sensitive outright, so this fold only ever needs the
-    // first 4096 chars — padding cannot push a keyword/code
-    // out of the scanned window without tripping that rule.
+    // Head + tail budgets: padding at either end cannot
+    // push a keyword/code out of the scanned window. Bounded
+    // work: never count/skip over the whole field (a directly
+    // constructed multi-megabyte title must not be scanned
+    // end to end on every preview).
+    let head: String = text.chars().take(4096).collect();
+    let tail: String = if text.chars().nth(4096).is_some() {
+        let mut tail: Vec<char> = text.chars().rev().take(4096).collect();
+        tail.reverse();
+        tail.into_iter().collect()
+    } else {
+        String::new()
+    };
+    // Union: main's caller rule (any field over 4096 chars
+    // is sensitive outright) is retained in
+    // notification_is_sensitive; head+tail folding here
+    // additionally bounds direct fold work.
     let mut out = String::new();
-    for c in text.chars().take(4096) {
+    for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            // Mathematical alphanumeric styles (bold, italic,
+            // script, fraktur, double-struck, sans, mono...):
+            // 13 blocks of A-Z/a-z from U+1D400. Reserved holes
+            // in some blocks fold to a letter too — fail-closed.
+            '\u{1d400}'..='\u{1d6a5}' => {
+                let idx = (c as u32 - 0x1d400) % 52;
+                if idx < 26 {
+                    char::from_u32('A' as u32 + idx).unwrap_or(c)
+                } else {
+                    char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
+                }
+            }
+            // Circled / parenthesised letters.
+            '\u{24b6}'..='\u{24cf}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x24b6)).unwrap_or(c)
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                char::from_u32('a' as u32 + (c as u32 - 0x24d0)).unwrap_or(c)
+            }
+            '\u{249c}'..='\u{24b5}' => {
+                char::from_u32('a' as u32 + (c as u32 - 0x249c)).unwrap_or(c)
+            }
             // Cyrillic homoglyphs.
             'а' | 'А' => 'a',
             'е' | 'Е' => 'e',
@@ -492,11 +526,29 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
             i += 1;
         } else if matches!(
             digits[i],
-            ' ' | '-' | '.' | '/' | '_' | ':' | '\u{a0}' | '\u{2009}' | '\u{202f}'
+            ' ' | '-' | '.' | '/' | '(' | ')' | '_' | ':' | '\u{a0}' | '\u{2009}' | '\u{202f}'
         ) && run > 0
-            && digits.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+            && digits[i + 1..]
+                .iter()
+                .take(4)
+                .find(|c| {
+                    !matches!(
+                        c,
+                        ' ' | '-'
+                            | '.'
+                            | '/'
+                            | '('
+                            | ')'
+                            | '_'
+                            | ':'
+                            | '\u{a0}'
+                            | '\u{2009}'
+                            | '\u{202f}'
+                    )
+                })
+                .is_some_and(|c| c.is_ascii_digit())
         {
-            i += 1; // separator inside a digit run
+            i += 1; // separator inside a digit run, e.g. "(123) 456"
         } else {
             if run >= 6 {
                 return true;
@@ -1357,6 +1409,7 @@ impl LockController {
             attempts_before_lockout: self
                 .policy
                 .free_attempts
+                .min(100)
                 .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
@@ -2910,5 +2963,33 @@ mod proof6_tests {
                 "code form {body:?} must be sensitive"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_sensitivity_folds_math_and_circled_letters() {
+        // Mathematical bold "password", circled "password".
+        assert!(notification_is_sensitive(
+            "Chat",
+            "𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝: hunter2",
+            "",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "ⓟⓐⓢⓢⓦⓞⓡⓓ hunter2",
+            "",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "Your code is (123) 456",
+            ""
+        ));
+        assert!(notification_is_sensitive("Chat", "Hi", "(123) 456", ""));
     }
 }

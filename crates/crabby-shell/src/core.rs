@@ -541,21 +541,27 @@ fn approval_field_ok(s: &str) -> bool {
 
 /// Bounded read: oversized/non-UTF8/missing all read as empty
 /// (callers fall back to defaults; never a startup failure).
-fn read_persisted_bounded(path: &Path) -> String {
+/// The cap is enforced while reading, so a hostile huge file
+/// (or /dev/zero symlink) is never slurped whole first.
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> String {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
     let mut buf = Vec::new();
     if f.by_ref()
-        .take(MAX_PERSISTED_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut buf)
         .is_err()
-        || buf.len() as u64 > MAX_PERSISTED_BYTES
+        || buf.len() as u64 > max_bytes
     {
         return String::new();
     }
     String::from_utf8(buf).unwrap_or_default()
+}
+
+fn read_persisted_bounded(path: &Path) -> String {
+    read_text_bounded(path, MAX_PERSISTED_BYTES)
 }
 
 /// Atomic owner-only write via a unique `create_new` temp beside

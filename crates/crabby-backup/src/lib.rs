@@ -247,10 +247,15 @@ pub use orchestration::{
 };
 pub mod planning;
 pub mod retention;
+pub mod retention_integrity;
 pub use retention::{
     compare_policies, plan_prune, project_prune, GateSeverity, KeepReason, PlanVerdict, PolicyDiff,
     PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
+};
+pub use retention_integrity::{
+    catalog_consistency, discard_partial_snapshots, list_partial_snapshots, CatalogReport,
+    DiscardPartialReport, PartialKind, PartialSnapshot,
 };
 pub mod service;
 pub mod signing;
@@ -563,7 +568,14 @@ impl Schedule {
     }
 
     /// Next run strictly after `now_unix` (UTC), or `None` for manual.
+    /// An invalid schedule (hour 24, weekday 7, monthly day 0 --
+    /// a hostile or spliced jobs file that skipped validation)
+    /// also yields `None`: fail closed, never a run time
+    /// computed from numbers that are not a clock time.
     pub fn next_after(&self, now_unix: u64) -> Option<u64> {
+        if self.validate().is_err() {
+            return None;
+        }
         const DAY: u64 = 86_400;
         match *self {
             Schedule::Manual => None,
@@ -650,27 +662,44 @@ impl Retention {
         }
     }
 
-    /// Snapshot ids (oldest-first input) that may be pruned at `now`.
+    /// Snapshot ids that may be pruned at `now`, oldest first.
     /// Pure: decides, deletes nothing. The newest snapshot is never
-    /// pruned, whatever the numbers say.
+    /// pruned, whatever the numbers say. Input order is not
+    /// trusted: a scrambled catalog listing must not make
+    /// keep-last protect the oldest snapshots instead of the
+    /// newest, so the pairs are sorted here exactly as the GFS
+    /// and retention planners sort theirs.
     pub fn prune_candidates(&self, snapshots: &[(String, u64)], now_unix: u64) -> Vec<String> {
+        let mut snapshots: Vec<(String, u64)> = snapshots.to_vec();
+        snapshots.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let snapshots = &snapshots[..];
         let keep_last = self.keep_last.max(1);
-        let n = snapshots.len();
         // Decide keeps first, by id: if a duplicated id appears
         // both inside and outside the keep window (corrupt
         // listing), the keep wins and the id is never emitted
         // twice. Future-dated snapshots are kept, matching GFS:
         // clock skew must not make the newest restore point
         // look ancient.
+        // keep_last counts newest non-future snapshots: future
+        // ones are kept separately and must not shrink the
+        // window (a clock-skewed run must not evict the real
+        // newest restore points from keep-last).
+        let non_future = snapshots.iter().filter(|(_, c)| *c <= now_unix).count();
         let mut keep_ids: HashSet<&str> = HashSet::new();
-        for (i, (id, created)) in snapshots.iter().enumerate() {
-            let among_newest = n - i <= keep_last;
+        let mut non_future_seen = 0usize;
+        for (id, created) in snapshots {
+            let among_newest = if *created <= now_unix {
+                non_future_seen += 1;
+                non_future - non_future_seen < keep_last
+            } else {
+                false
+            };
             let young = *created > now_unix
                 || self
                     .keep_days
                     .map(|d| now_unix.saturating_sub(*created) <= d.saturating_mul(86_400))
                     .unwrap_or(false);
-            if among_newest || young {
+            if among_newest || young || id.is_empty() {
                 keep_ids.insert(id.as_str());
             }
         }
@@ -3078,7 +3107,7 @@ pub fn run_backup_with_progress(
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
     if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
-            "leftover partial snapshot {} - remove it to retry",
+            "leftover partial snapshot {} - discard it (discard_partial_snapshots) and retry; ingested chunks are reused",
             partial.display()
         ));
     }
@@ -3464,13 +3493,22 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
                 }
                 Some(Err(dedup::ChunkFault::Missing)) => {
                     report.missing.push(f.rel_path.clone());
-                    for c in &f.chunks {
-                        if !store
-                            .as_ref()
-                            .map(|st| dedup::chunks_present(st, std::slice::from_ref(c)))
-                            .unwrap_or(false)
-                        {
-                            report.missing_chunks.push(c.sha256_hex.clone());
+                    // Classify every chunk exactly, not by
+                    // trust-by-size presence: a same-size corrupt
+                    // chunk beside the missing one is corrupt,
+                    // and reporting only the missing half would
+                    // send repair after the wrong damage.
+                    if let Some(store) = &store {
+                        for c in &f.chunks {
+                            match dedup::assemble_chunks(store, std::slice::from_ref(c), None) {
+                                Ok(_) => report.chunks_ok += 1,
+                                Err(dedup::ChunkFault::Missing) => {
+                                    report.missing_chunks.push(c.sha256_hex.clone())
+                                }
+                                Err(dedup::ChunkFault::Corrupt) => {
+                                    report.corrupt_chunks.push(c.sha256_hex.clone())
+                                }
+                            }
                         }
                     }
                 }
@@ -4066,6 +4104,25 @@ pub fn plan_restore(
     let text = read_manifest_text(snapshot_dir)?;
     let manifest = SnapshotManifest::from_text(&text)?;
     let store = dedup::store_for_snapshot(snapshot_dir);
+    // Every destination this restore will land on, so a
+    // KeepBoth rename never picks a name another manifest
+    // entry (file, link, empty dir, dir metadata) is already
+    // restoring to -- `a.txt` renamed to `a.txt.restored`
+    // must not clobber the snapshot's own `a.txt.restored`,
+    // whichever order the actions execute in.
+    let mut reserved: HashSet<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|f| target_root.join(&f.rel_path))
+        .chain(
+            manifest
+                .symlinks
+                .iter()
+                .map(|l| target_root.join(&l.rel_path)),
+        )
+        .chain(manifest.empty_dirs.iter().map(|d| target_root.join(d)))
+        .chain(manifest.dirs.iter().map(|d| target_root.join(&d.rel_path)))
+        .collect();
     let mut actions = Vec::new();
     for f in &manifest.files {
         check_rel_path(&f.rel_path)?;
@@ -4078,9 +4135,34 @@ pub fn plan_restore(
         // A symlink at (or above) the destination would redirect
         // the restore write outside target_root. That is a hard
         // conflict under every policy, including Overwrite.
-        let kind = if restore_path_has_symlink(target_root, &destination) {
+        // A file/symlink ancestor, or a directory (or other
+        // non-regular entry) sitting where the file belongs,
+        // is a hard conflict restore must name in the plan:
+        // planning Overwrite/Copy there would fail mid-restore
+        // after earlier files already landed. Mirror the link
+        // rules: SkipExisting/KeepNewer leave it, KeepBoth
+        // lands beside it, Overwrite/FailOnConflict fail --
+        // restore never deletes a directory to make room.
+        let blocked_by_non_file = match fs::symlink_metadata(&destination) {
+            Ok(md) => !md.is_file() && !md.file_type().is_symlink(),
+            Err(_) => false,
+        };
+        let kind = if restore_path_has_symlink(target_root, &destination)
+            || restore_ancestor_is_file(target_root, &destination)
+        {
             RestoreActionKind::Fail
-        } else if !destination.exists() {
+        } else if blocked_by_non_file {
+            match policy {
+                ConflictPolicy::SkipExisting | ConflictPolicy::KeepNewer => RestoreActionKind::Skip,
+                ConflictPolicy::KeepBoth => {
+                    destination = keep_both_name_reserved(&destination, &reserved);
+                    RestoreActionKind::Rename
+                }
+                ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
+                    RestoreActionKind::Fail
+                }
+            }
+        } else if fs::symlink_metadata(&destination).is_err() {
             RestoreActionKind::Copy
         } else if hash_file(&destination)
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
@@ -4097,7 +4179,7 @@ pub fn plan_restore(
                 ConflictPolicy::SkipExisting => RestoreActionKind::Skip,
                 ConflictPolicy::FailOnConflict => RestoreActionKind::Fail,
                 ConflictPolicy::KeepBoth => {
-                    destination = keep_both_name(&destination);
+                    destination = keep_both_name_reserved(&destination, &reserved);
                     RestoreActionKind::Rename
                 }
                 ConflictPolicy::KeepNewer => {
@@ -4120,6 +4202,7 @@ pub fn plan_restore(
                 }
             }
         };
+        reserved.insert(destination.clone());
         actions.push(RestoreAction {
             rel_path: f.rel_path.clone(),
             source,
@@ -4263,7 +4346,7 @@ pub fn plan_restore(
                             ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
                             ConflictPolicy::FailOnConflict => RestoreLinkActionKind::Fail,
                             ConflictPolicy::KeepBoth => {
-                                destination = keep_both_name(&destination);
+                                destination = keep_both_name_reserved(&destination, &reserved);
                                 RestoreLinkActionKind::Rename
                             }
                             // Links record no mtime, so age can
@@ -4277,7 +4360,7 @@ pub fn plan_restore(
                         RestoreLinkActionKind::Skip
                     }
                     ConflictPolicy::KeepBoth => {
-                        destination = keep_both_name(&destination);
+                        destination = keep_both_name_reserved(&destination, &reserved);
                         RestoreLinkActionKind::Rename
                     }
                     ConflictPolicy::Overwrite | ConflictPolicy::FailOnConflict => {
@@ -4286,6 +4369,7 @@ pub fn plan_restore(
                 },
             }
         };
+        reserved.insert(destination.clone());
         links.push(RestoreLinkAction {
             rel_path: link.rel_path.clone(),
             destination,
@@ -4398,21 +4482,25 @@ fn restore_ancestor_is_file(target_root: &Path, destination: &Path) -> bool {
     false
 }
 
-fn keep_both_name(path: &Path) -> PathBuf {
+fn keep_both_name_reserved(path: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     // symlink_metadata, not exists(): a dangling link occupying
-    // the candidate name is still occupying it.
+    // the candidate name is still occupying it. Reserved
+    // destinations (other manifest entries, earlier renames)
+    // are occupied too, even though nothing is on disk there
+    // yet -- the rename must land beside, never on top of,
+    // another entry this same restore is writing.
     let first = parent.join(format!("{name}.restored"));
-    if fs::symlink_metadata(&first).is_err() {
+    if fs::symlink_metadata(&first).is_err() && !reserved.contains(&first) {
         return first;
     }
     for n in 2.. {
         let cand = parent.join(format!("{name}.restored-{n}"));
-        if fs::symlink_metadata(&cand).is_err() {
+        if fs::symlink_metadata(&cand).is_err() && !reserved.contains(&cand) {
             return cand;
         }
     }
@@ -5076,6 +5164,34 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             plan.policy
         ));
     }
+    // No two landing actions may share a destination: a
+    // fabricated (or stale KeepBoth) plan whose rename lands
+    // on another entry's destination would clobber it
+    // depending on execution order. Skips write nothing and
+    // are exempt; every other kind must be unique across
+    // files and links alike.
+    {
+        let mut destinations: HashSet<&Path> = HashSet::new();
+        for dest in plan
+            .actions
+            .iter()
+            .filter(|a| a.kind != RestoreActionKind::Skip)
+            .map(|a| a.destination.as_path())
+            .chain(
+                plan.links
+                    .iter()
+                    .filter(|l| l.kind != RestoreLinkActionKind::Skip)
+                    .map(|l| l.destination.as_path()),
+            )
+        {
+            if !destinations.insert(dest) {
+                return invalid(format!(
+                    "restore refused: destination {} is claimed by more than one restore action; re-plan",
+                    dest.display()
+                ));
+            }
+        }
+    }
     // Preflight every action before writing anything.
     for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
@@ -5113,9 +5229,11 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 a.rel_path
             ));
         }
-        if restore_path_has_symlink(&plan.target_root, &a.destination) {
+        if restore_path_has_symlink(&plan.target_root, &a.destination)
+            || restore_ancestor_is_file(&plan.target_root, &a.destination)
+        {
             return invalid(format!(
-                "restore refused: {} is or passes through a symlink",
+                "restore refused: {} is or passes through a symlink or file",
                 a.destination.display()
             ));
         }
@@ -5144,6 +5262,20 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.rel_path
                 ));
             }
+            // Hash-verify the source bytes now, before any
+            // write: a corrupt/missing legacy file must refuse
+            // the whole restore in preflight, not surface after
+            // earlier files have already landed.
+            match hash_file(&a.source) {
+                Ok((size, hash)) if size == a.size && hash == a.sha256_hex => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: source {} does not match its manifest hash for {:?}; verify the snapshot",
+                        a.source.display(),
+                        a.rel_path
+                    ))
+                }
+            }
         } else {
             // Chunked file: source must be the chunk store that
             // belongs to this snapshot's job, references must be
@@ -5168,11 +5300,33 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.rel_path
                 ));
             }
-            if !dedup::chunks_present(&a.source, &a.chunks) {
-                return invalid(format!(
-                    "restore refused: chunk(s) missing from store for {:?}; verify the snapshot",
-                    a.rel_path
-                ));
+            // Hash-verify every chunk now, before any write.
+            // Presence is trust-by-size: a same-size corrupt
+            // chunk passes it and would only fail mid-restore,
+            // after earlier files landed. Missing and corrupt
+            // are named distinctly; both refuse the whole
+            // restore in preflight (fail closed, no partial
+            // tree presented as a restore).
+            match dedup::assemble_chunks(&a.source, &a.chunks, None) {
+                Ok((size, hash)) if size == a.size && hash == a.sha256_hex => {}
+                Ok(_) => {
+                    return invalid(format!(
+                        "restore refused: assembled bytes do not match its manifest hash for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
+                Err(dedup::ChunkFault::Missing) => {
+                    return invalid(format!(
+                        "restore refused: chunk(s) missing from store for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
+                Err(dedup::ChunkFault::Corrupt) => {
+                    return invalid(format!(
+                        "restore refused: chunk(s) corrupt in store for {:?}; verify the snapshot",
+                        a.rel_path
+                    ))
+                }
             }
         }
         if a.mode.is_some_and(|m| m > 0o7777) {
@@ -5230,6 +5384,16 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             RestoreActionKind::Copy | RestoreActionKind::Rename if dest_exists => {
                 return invalid(format!(
                     "restore refused: {} appeared since planning; re-plan",
+                    a.destination.display()
+                ))
+            }
+            RestoreActionKind::Overwrite
+                if fs::symlink_metadata(&a.destination)
+                    .map(|md| !md.is_file())
+                    .unwrap_or(false) =>
+            {
+                return invalid(format!(
+                    "restore refused: {} is not a regular file; restore never deletes a directory to make room; re-plan",
                     a.destination.display()
                 ))
             }
@@ -5742,9 +5906,37 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
         .map(|s| (s.id.clone(), s.manifest.created_unix))
         .collect();
     let candidates = job.retention.prune_candidates(&pairs, now_unix);
+    // Catalog consistency gate: an id claimed by two
+    // directories, a directory whose name disagrees with its
+    // manifest, or a manifest belonging to another job is a
+    // corrupt catalog, and deleting by id there could remove
+    // the kept copy through its pruned twin. Such snapshots
+    // are never pruned by this executor; chain verification
+    // names the damage for a human to resolve. The newest
+    // snapshot directory is likewise protected directly, not
+    // only through the candidate computation.
+    let mut id_counts: HashMap<&str, usize> = HashMap::new();
+    for snap in &snapshots {
+        *id_counts.entry(snap.id.as_str()).or_default() += 1;
+    }
+    let newest_dir = snapshots.last().map(|s| s.dir.clone());
     let mut removed = Vec::new();
+    let mut skipped_inconsistent = 0usize;
     for snap in &snapshots {
         if !candidates.contains(&snap.id) {
+            continue;
+        }
+        let dir_name = snap
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if id_counts.get(snap.id.as_str()).copied().unwrap_or(0) > 1
+            || dir_name != snap.id
+            || snap.manifest.job_id != job.id
+            || Some(&snap.dir) == newest_dir.as_ref()
+        {
+            skipped_inconsistent += 1;
             continue;
         }
         // Paranoia: the dir must be a direct child of snapshots_dir.
@@ -5770,7 +5962,14 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
                 snapshot_id: removed.join(","),
                 files: removed.len(),
                 bytes: 0,
-                message: format!("retention: {}", job.retention.label()),
+                message: if skipped_inconsistent > 0 {
+                    format!(
+                        "retention: {}; {skipped_inconsistent} candidate(s) kept: catalog inconsistency (duplicate id, directory/manifest mismatch, or newest)",
+                        job.retention.label()
+                    )
+                } else {
+                    format!("retention: {}", job.retention.label())
+                },
             },
         )?;
     }
@@ -8390,7 +8589,9 @@ mod tests {
         let plan = plan_restore(&legacy_dir, &fresh, ConflictPolicy::FailOnConflict).unwrap();
         assert!(execute_restore(&plan).is_err());
         assert!(!fresh.join("0-documents/a.txt").exists());
-        assert_no_restore_temps(&fresh.join("0-documents"));
+        // Preflight hash verification refuses before any write,
+        // so not even the parent directory is created.
+        assert!(!fresh.join("0-documents").exists());
     }
 
     #[test]
@@ -8602,6 +8803,189 @@ mod tests {
             .iter()
             .all(|a| a.kind == RestoreActionKind::Copy));
         assert_eq!(execute_restore(&plan).unwrap().copied, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue771_restore_fidelity_tree_diff_on_clean_tree() {
+        // #771: backup -> restore onto a clean tree, then diff
+        // the restored tree against the source tree (minus the
+        // excluded paths) entry by entry: kind, bytes / link
+        // target, mode, mtime, empty dirs, and hard-link
+        // sharing. Symlink mtimes are the documented limit
+        // (not recorded), so links compare target only.
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = TempDir::new("issue771");
+        let src = tmp.path().join("documents");
+        write(&src.join("run.sh"), "#!/bin/sh\necho hi\n");
+        write(&src.join("private.txt"), "secret-ish");
+        write(&src.join("readonly.txt"), "locked");
+        write(&src.join("sub/anchored.txt"), "kept: anchor is root-only");
+        write(&src.join("anchored.txt"), "excluded: anchored at root");
+        write(&src.join("sub/notes.tmp"), "excluded: suffix at depth");
+        write(&src.join("build/keep.txt"), "kept: negation re-includes");
+        write(&src.join("build/drop.txt"), "excluded: dir-only prune");
+        write(
+            &src.join("build/sub/deep.txt"),
+            "excluded: under pruned dir",
+        );
+        write(&src.join("secret"), "kept: secret/ is directories-only");
+        write(
+            &src.join("vault/secret/inner.txt"),
+            "excluded: dir at depth",
+        );
+        write(&src.join("vault/keep.txt"), "kept sibling");
+        write(&src.join("orig.txt"), "shared inode");
+        fs::hard_link(src.join("orig.txt"), src.join("alias.txt")).unwrap();
+        fs::create_dir_all(src.join("empty/nested")).unwrap();
+        std::os::unix::fs::symlink("run.sh", src.join("link-file")).unwrap();
+        std::os::unix::fs::symlink("sub", src.join("link-dir")).unwrap();
+        std::os::unix::fs::symlink("no-such-target", src.join("link-dangling")).unwrap();
+
+        let set_meta = |path: &Path, mode: u32, mtime: u64| {
+            if !fs::symlink_metadata(path).unwrap().is_dir() {
+                let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            } else {
+                // Directory mtime via a child-free handle is not
+                // portable in std; use the same open trick.
+                let f = fs::File::open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_meta(&src.join("run.sh"), 0o751, 1_600_000_101);
+        set_meta(&src.join("private.txt"), 0o600, 1_600_000_102);
+        set_meta(&src.join("readonly.txt"), 0o444, 1_600_000_103);
+        set_meta(&src.join("orig.txt"), 0o640, 1_600_000_104);
+        // Directories last, deepest first, so child creation /
+        // metadata writes do not move a parent mtime afterwards.
+        set_meta(&src.join("empty/nested"), 0o711, 1_600_000_201);
+        set_meta(&src.join("empty"), 0o750, 1_600_000_202);
+        set_meta(&src.join("sub"), 0o755, 1_600_000_203);
+        set_meta(&src, 0o750, 1_600_000_200);
+
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec![
+            "*.tmp".into(),
+            "build/".into(),
+            "!build/keep.txt".into(),
+            "/anchored.txt".into(),
+            "secret/".into(),
+        ];
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        execute_restore(&plan).unwrap();
+        let restored = target.join("0-documents");
+
+        // Tree snapshot: rel -> (kind, payload, mode, mtime).
+        // Hard-link sharing is folded into the payload as the
+        // first rel path sharing the inode, so two copies with
+        // identical bytes do not pass as a preserved link.
+        fn snapshot(root: &Path) -> BTreeMap<String, (String, String, u32, u64)> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fn walk(
+                root: &Path,
+                dir: &Path,
+                out: &mut BTreeMap<String, (String, String, u32, u64)>,
+                inodes: &mut BTreeMap<(u64, u64), String>,
+            ) {
+                let mut entries: Vec<_> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                entries.sort();
+                for path in entries {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let md = fs::symlink_metadata(&path).unwrap();
+                    let mode = md.permissions().mode() & 0o7777;
+                    if md.file_type().is_symlink() {
+                        let target = fs::read_link(&path).unwrap();
+                        out.insert(
+                            rel,
+                            (
+                                "symlink".into(),
+                                target.to_string_lossy().into_owned(),
+                                mode,
+                                0, // link mtime is not recorded
+                            ),
+                        );
+                    } else if md.is_dir() {
+                        out.insert(
+                            rel.clone(),
+                            ("dir".into(), String::new(), mode, modified_unix(&md)),
+                        );
+                        walk(root, &path, out, inodes);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let group = inodes
+                            .entry((md.dev(), md.ino()))
+                            .or_insert_with(|| rel.clone())
+                            .clone();
+                        out.insert(
+                            rel,
+                            (
+                                "file".into(),
+                                format!("{}|{group}", String::from_utf8_lossy(&bytes)),
+                                mode,
+                                modified_unix(&md),
+                            ),
+                        );
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            let md = fs::symlink_metadata(root).unwrap();
+            out.insert(
+                ".".to_string(),
+                (
+                    "dir".into(),
+                    String::new(),
+                    md.permissions().mode() & 0o7777,
+                    modified_unix(&md),
+                ),
+            );
+            walk(root, root, &mut out, &mut BTreeMap::new());
+            out
+        }
+
+        let mut expected = snapshot(&src);
+        for excluded in [
+            "anchored.txt",
+            "sub/notes.tmp",
+            "build/drop.txt",
+            "build/sub/deep.txt",
+            "build/sub",
+            "vault/secret/inner.txt",
+            "vault/secret",
+        ] {
+            assert!(
+                expected.remove(excluded).is_some(),
+                "fixture must contain {excluded}"
+            );
+        }
+        let got = snapshot(&restored);
+        assert_eq!(got, expected);
+        // Explicit hard-link proof on top of the diff: one inode.
+        let a = fs::symlink_metadata(restored.join("orig.txt")).unwrap();
+        let b = fs::symlink_metadata(restored.join("alias.txt")).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        assert_eq!(a.nlink(), 2);
     }
 
     #[test]

@@ -44,8 +44,8 @@ use crabby_core::archive::{ArchiveError, ExtractionBudget};
 use crate::analysis::{destination_key, subtree_suffix};
 use crate::{
     cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
-    CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result, MAX_CREATE_BYTES,
-    MAX_CREATE_ITEMS,
+    ArchiveKind, CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result,
+    MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -257,6 +257,33 @@ impl ArchiveDoc {
         }
         if ops.is_empty() {
             plan.problems.push("no edit operations given".into());
+            return (Vec::new(), plan);
+        }
+        // Cap before any per-op work or payload cloning:
+        // edit_plan is a listing-only preflight, so an
+        // unbounded ops slice (or add/replace payloads past
+        // the in-memory cap) must refuse by name instead of
+        // being cloned into the resolved set first.
+        if ops.len() > MAX_CREATE_ITEMS {
+            plan.problems.push(format!(
+                "more than {MAX_CREATE_ITEMS} edit operations in one edit"
+            ));
+            return (Vec::new(), plan);
+        }
+        let payload_bytes: u64 = ops.iter().fold(0u64, |acc, op| {
+            let n = match op {
+                EditOp::Add(item) => item.data.len() as u64,
+                EditOp::Replace { data, .. } => data.len() as u64,
+                _ => 0,
+            };
+            acc.saturating_add(n)
+        });
+        if payload_bytes > MAX_CREATE_BYTES {
+            plan.problems.push(format!(
+                "added/replaced data is {}, over the {} in-memory edit cap",
+                format_size(payload_bytes),
+                format_size(MAX_CREATE_BYTES)
+            ));
             return (Vec::new(), plan);
         }
         // One operation per entry: rename+delete on the same
@@ -495,7 +522,20 @@ impl ArchiveDoc {
             // so its encryption cannot block the edit; a kept
             // encrypted entry must be decryptable.
             if replacement.is_none() {
+                if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
+                    && !entry.is_dir
+                    && !matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
+                {
+                    plan.problems.push(format!(
+                        "{} uses compression method {} which cannot be read here",
+                        entry.name, entry.method
+                    ));
+                }
                 match &entry.encryption {
+                    // An encrypted empty directory carries no
+                    // data to decrypt: never counted, never
+                    // blocking (same rule as convert/extract).
+                    Encryption::Yes if entry.is_dir => {}
                     Encryption::Yes => {
                         plan.encrypted += 1;
                         if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
@@ -622,11 +662,6 @@ impl ArchiveDoc {
         spec: CreateSpec,
         password: Option<&[u8]>,
     ) -> Result<(Vec<u8>, EditReport)> {
-        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
-            return Err(ArchiveError::Unsupported(
-                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level",
-            ));
-        }
         let (resulting, plan) = self.resolve_edit(ops);
         if !plan.is_ready() {
             return Err(ArchiveError::UnsafePath(format!(

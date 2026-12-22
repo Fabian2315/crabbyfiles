@@ -1101,8 +1101,11 @@ fn proof2_edit_decodes_package_payload_once() {
         .edit(&[crate::EditOp::Delete { index: 0 }], CreateSpec::default())
         .unwrap();
     assert_eq!(report.verified_entries, 31);
+    // DEB payload once + reopened ZIP central directory
+    // once (round 7 counts the cached ZIP listing in the
+    // same hook); per-entry would be 31+.
     assert!(
-        crate::payload_decode_count(false) <= 1,
+        crate::payload_decode_count(false) <= 2,
         "DEB payload decoded {} times for one edit",
         crate::payload_decode_count(false)
     );

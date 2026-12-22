@@ -161,7 +161,10 @@ fn first_number(line: &str) -> Option<NumberKey> {
                 || (bytes[i + 1] == b'.'
                     && i + 2 < bytes.len()
                     && (bytes[i + 2] as char).is_ascii_digit()));
-        if c.is_ascii_digit() || sign_at {
+        // A bare fraction (.5) is a number too; without this
+        // it keyed on the 5 and sorted as five.
+        let bare_frac = c == '.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit();
+        if c.is_ascii_digit() || sign_at || bare_frac {
             let negative = c == '-';
             let mut j = if sign_at { i + 1 } else { i };
             let int_start = j;
@@ -539,5 +542,17 @@ mod tests {
             let _ = d2.sort_lines_by_field(',', usize::MAX, m, true);
         }
         let _ = &mut d;
+    }
+    #[test]
+    fn proof7_numeric_bare_fraction() {
+        assert_eq!(compare_lines(".5", "1", SortMode::Numeric), Ordering::Less);
+        assert_eq!(
+            compare_lines(".5", "0.6", SortMode::Numeric),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("x .25", "x 0.5", SortMode::Numeric),
+            Ordering::Less
+        );
     }
 }

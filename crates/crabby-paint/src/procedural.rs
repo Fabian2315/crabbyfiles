@@ -640,13 +640,29 @@ pub fn field_stats(field: &[f32]) -> Option<FieldStats> {
 }
 
 fn ramp(a: u32, b: u32, t: f32) -> u32 {
+    // Premultiplied: a transparent endpoint's stored RGB
+    // must not tint the ramp (proof round 7).
     let t = sane(t, 0.0, 1.0, 0.0);
-    let chan = |shift: u32| -> u32 {
-        let ca = ((a >> shift) & 0xff) as f32;
-        let cb = ((b >> shift) & 0xff) as f32;
-        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    let premult = |c: u32| {
+        let alpha = (c >> 24) as f32 / 255.0;
+        [
+            (c >> 24) as f32,
+            ((c >> 16) & 0xff) as f32 * alpha,
+            ((c >> 8) & 0xff) as f32 * alpha,
+            (c & 0xff) as f32 * alpha,
+        ]
     };
-    (chan(24) << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
+    let (pa, pb) = (premult(a), premult(b));
+    let mut out = [0f32; 4];
+    for i in 0..4 {
+        out[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    if out[0] < 0.5 {
+        return 0;
+    }
+    let alpha = out[0] / 255.0;
+    let chan = |v: f32| ((v / alpha).round().clamp(0.0, 255.0)) as u32;
+    ((out[0].round() as u32) << 24) | (chan(out[1]) << 16) | (chan(out[2]) << 8) | chan(out[3])
 }
 
 /// Render a pattern into a canvas through the colour ramp.
@@ -666,11 +682,13 @@ pub fn render_pattern(spec: &PatternSpec, width: u32, height: u32) -> Option<Can
 /// nothing is finite or the field is over the sample cap.
 pub fn normalize_field(field: &mut [f32]) -> Option<(f32, f32)> {
     let stats = field_stats(field)?;
-    let span = stats.max - stats.min;
+    // f64 span: [-3e38, 3e38] overflowed f32 span to inf
+    // and wrote NaN while returning Some (proof round 7).
+    let span = stats.max as f64 - stats.min as f64;
     for v in field.iter_mut() {
         if v.is_finite() {
             *v = if span > 1.0e-9 {
-                (*v - stats.min) / span
+                ((*v as f64 - stats.min as f64) / span) as f32
             } else {
                 0.5
             };

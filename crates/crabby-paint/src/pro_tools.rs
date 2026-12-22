@@ -1049,6 +1049,13 @@ pub fn quantize_dithered(
         return 0;
     }
     let palette = &palette[..palette.len().min(1024)];
+    // Pixels x palette product budget: nearest-colour
+    // scans the whole palette per pixel (1.7e10 distance
+    // evaluations at the separate caps, proof round 7).
+    const MAX_DITHER_WORK: u64 = 536_870_912;
+    if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
+        return 0;
+    }
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let strength = clamp_or(strength, 0.0, 1.0, 1.0);
     let mut changed = 0usize;

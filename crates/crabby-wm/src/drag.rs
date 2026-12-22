@@ -422,9 +422,9 @@ impl MoveDrag {
                 (a.y, a.bottom())
             };
             stops.push(lo);
-            stops.push(hi - size);
+            stops.push(hi.saturating_sub(size));
             if cfg.snap_to_centers {
-                stops.push(lo + ((hi - lo) - size) / 2);
+                stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
             }
         }
         if cfg.snap_to_windows {
@@ -435,11 +435,11 @@ impl MoveDrag {
                     (n.y, n.bottom())
                 };
                 stops.push(lo); // align near edges
-                stops.push(hi - size); // align far edges
-                stops.push(hi + 1); // abut neighbour
-                stops.push(lo - size - 1); // abut on other side
+                stops.push(hi.saturating_sub(size)); // align far edges
+                stops.push(hi.saturating_add(1)); // abut neighbour
+                stops.push(lo.saturating_sub(size).saturating_sub(1)); // abut on other side
                 if cfg.snap_to_centers {
-                    stops.push(lo + ((hi - lo) - size) / 2);
+                    stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
                 }
             }
         }
@@ -671,9 +671,17 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
     let tb_h = titlebar_h.clamp(8, 128).min(rect.h.max(1));
     // Already grabbable somewhere?
     for a in work_areas {
-        let vis_w = (rect.right().min(a.right()) - rect.x.max(a.x)).max(0);
+        let vis_w = rect
+            .right()
+            .min(a.right())
+            .saturating_sub(rect.x.max(a.x))
+            .max(0);
         let titlebar = Geo::new(rect.x, rect.y, rect.w, tb_h);
-        let vis_h = (titlebar.bottom().min(a.bottom()) - titlebar.y.max(a.y)).max(0);
+        let vis_h = titlebar
+            .bottom()
+            .min(a.bottom())
+            .saturating_sub(titlebar.y.max(a.y))
+            .max(0);
         if vis_w >= min_visible && vis_h >= tb_h.min(16) {
             return rect;
         }
@@ -705,8 +713,10 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
 /// any work area)? Drives the "rescue off-screen windows"
 /// sweep after a monitor is unplugged.
 pub fn is_offscreen(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> bool {
-    clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
-        && !work_areas.iter().any(|a| rect.intersects(a))
+    // Titlebar grabbability is the criterion: a window hung
+    // above the screen with its body visible but titlebar
+    // hidden is still lost to the user.
+    !work_areas.is_empty() && clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
 }
 
 /// Rescue plan for windows stranded off-screen: each lost
@@ -1063,5 +1073,32 @@ mod proof3_tests {
             32,
         );
         assert!(out.x < 1920 && out.y < 1080);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_clamp_titlebar_opposite_extremes_no_overflow() {
+        let out = clamp_titlebar_visible(
+            Geo::new(0, 0, 800, 600),
+            &[Geo::new(i32::MIN, 0, 0, 1080)],
+            32,
+        );
+        let _ = out;
+    }
+    #[test]
+    fn proof7_titlebar_hidden_body_visible_is_offscreen() {
+        assert!(is_offscreen(
+            Geo::new(100, -100, 800, 600),
+            &[Geo::new(0, 0, 1920, 1080)],
+            32
+        ));
+        assert!(!is_offscreen(
+            Geo::new(100, 100, 800, 600),
+            &[Geo::new(0, 0, 1920, 1080)],
+            32
+        ));
     }
 }

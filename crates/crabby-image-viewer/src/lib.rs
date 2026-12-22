@@ -44,6 +44,7 @@
 //!   container-flag disagreement, chunk/chain order).
 //! - [`proof5`]: hostile/false-ready depth round 5.
 //! - [`proof6`]: hostile/false-ready depth round 6.
+//! - [`proof7`]: hostile/false-ready depth round 7.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -77,6 +78,7 @@ pub mod proof3;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
+pub mod proof7;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -131,10 +133,10 @@ pub use tiff::{
     decode_tiff, decode_tiff_page, encode_tiff, is_tiff, tiff_info, tiff_page_info, TiffInfo,
 };
 pub use tools::{
-    contact_sheet, ensure_export_dir, export_batch, export_batch_paths, facts_for_path,
-    find_duplicate_groups, group_signature, load_for_export, scan_paths, write_contact_sheet,
-    BatchReport, BatchScope, BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind,
-    DuplicateScan, PhotoFacts,
+    contact_sheet, contact_sheet_capacity, contact_sheet_checked, ensure_export_dir, export_batch,
+    export_batch_paths, facts_for_path, find_duplicate_groups, find_duplicate_groups_checked,
+    group_signature, load_for_export, scan_paths, write_contact_sheet, BatchReport, BatchScope,
+    BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind, DuplicateScan, PhotoFacts,
 };
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 

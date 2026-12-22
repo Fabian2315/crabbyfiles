@@ -208,6 +208,10 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     let mut sig_by_uid: std::collections::HashMap<u32, Sig> = std::collections::HashMap::new();
     let mut poisoned_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut poisoned_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // Every name/uid ever seen, including filtered rows
+    // (proof7 shadowing; see below).
+    let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     // split, not lines(): lines() strips a trailing \r, which
     // would launder a CRLF row into passwd shape. No early cap
     // break: the cap is applied after sorting so filler rows
@@ -234,6 +238,18 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
         let username = f[0];
+        // First row wins name resolution (getpwnam) even when
+        // that row is filtered out here (nologin shell, uid out
+        // of range): claiming the name only for accepted rows
+        // let a later row present a different shell/uid under
+        // an identity authentication resolves to the first row.
+        // Union with main's duplicate poisoning: if the prior
+        // row was accepted (in sig_by_name), fall through so a
+        // differing duplicate poisons both instead of first-wins.
+        if seen_names.contains(username) && !sig_by_name.contains_key(username) {
+            continue;
+        }
+        seen_names.insert(username.to_string());
         // Locked (`!`/`!$6$...`) and passwordless (empty) rows
         // are not sign-in targets a greeter may offer as ready;
         // control/format/space in the field is not passwd shape.
@@ -262,6 +278,14 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
+        // Same for uid resolution (getpwuid): the first row
+        // with a uid shadows later rows even if filtered,
+        // unless the prior row was accepted, in which case
+        // main's poisoning below decides.
+        if seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid) {
+            continue;
+        }
+        seen_uids.insert(uid);
         // Gid gets the same canonical treatment as uid, and
         // home must be a clean absolute path even though it is
         // not retained: a relative/empty home is not a login
@@ -1148,6 +1172,33 @@ mod proof5_tests {
             discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
         assert!(sessions.is_empty(), "padded Hidden must mask: {sessions:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_filtered_first_passwd_row_shadows_later_identity() {
+        // NSS resolves the FIRST alice (nologin); the greeter must
+        // not offer the second row's shell/uid as that identity.
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                       bob:x:1001:1001:Bob:/home/bob:/bin/bash\n\
+                       mallory:x:1001:1001:M:/home/m:/bin/bash\n\
+                       carol:x:1002:1002:Carol:/home/carol:/usr/sbin/nologin\n\
+                       dave:x:1002:1002:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd(content);
+        assert!(users.iter().all(|u| u.username != "alice"), "{users:?}");
+        // Union chief-call: bob/mallory are two differing valid
+        // rows sharing uid 1001, so main's duplicate poisoning
+        // (proof171) removes BOTH -- stricter than proof7's
+        // first-valid-row-wins pin, which this updates.
+        assert!(users.is_empty(), "{users:?}");
+        assert!(
+            users.iter().all(|u| u.username != "dave"),
+            "uid shadowed by filtered row: {users:?}"
+        );
     }
 }
 

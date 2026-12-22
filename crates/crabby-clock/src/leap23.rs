@@ -1597,10 +1597,18 @@ pub fn consecutive_chain23(
         return None;
     }
     let a = initial_a * (-k1 * elapsed_secs).exp();
-    let b = if (k1 - k2).abs() < 1.0e-15 {
+    // B = A0 k1 (exp(-k1 t) - exp(-k2 t)) / (k2 - k1), in
+    // the expm1 form that stays accurate for near-equal
+    // rates at any scale. The old absolute 1e-15 threshold
+    // treated k1=9e-16, k2=0 as "equal" and fabricated
+    // product C that can never form (proof round 7).
+    let d = k2 - k1;
+    let b = if d == 0.0 {
         initial_a * k1 * elapsed_secs * (-k1 * elapsed_secs).exp()
+    } else if d > 0.0 {
+        initial_a * k1 * (-k1 * elapsed_secs).exp() * (-(-d * elapsed_secs).exp_m1()) / d
     } else {
-        initial_a * k1 / (k2 - k1) * ((-k1 * elapsed_secs).exp() - (-k2 * elapsed_secs).exp())
+        initial_a * k1 * (-k2 * elapsed_secs).exp() * (d * elapsed_secs).exp_m1() / d
     };
     let c = (initial_a - a - b).max(0.0);
     if a.is_finite() && b.is_finite() && c.is_finite() {
@@ -1616,10 +1624,19 @@ pub fn consecutive_b_peak_time23(k1: f64, k2: f64) -> Option<f64> {
     if !positive23(k1, 1.0e15) || !positive23(k2, 1.0e15) {
         return None;
     }
-    if (k1 - k2).abs() < 1.0e-15 {
+    // ln(k2/k1)/(k2-k1) without the absolute near-equal
+    // threshold (k1=1e-16, k2=2e-16 are not equal) and
+    // without forming k2/k1 when it would overflow.
+    let d = k2 - k1;
+    if d == 0.0 {
         return ok23(1.0 / k1);
     }
-    ok23((k2 / k1).ln() / (k2 - k1))
+    let ln_ratio = if (d / k1).abs() < 0.5 {
+        (d / k1).ln_1p()
+    } else {
+        k2.ln() - k1.ln()
+    };
+    ok23(ln_ratio / d)
 }
 
 /// Peak intermediate concentration in a consecutive chain.
@@ -1766,22 +1783,28 @@ pub fn michaelis_menten_substrate_after23(
     if elapsed_secs == 0.0 {
         return Some(s0);
     }
-    // t(s) decreases as s rises toward s0; bracket (tiny, s0].
-    let mut lo = s0 * 1.0e-15;
-    let mut hi = s0;
-    if michaelis_menten_time23(vmax, km, s0, lo)? < elapsed_secs {
-        return Some(lo);
+    // Bisect on u = ln(s/s0) over [-800, 0] instead of on s
+    // over [s0*1e-15, s0]: the old bracket floor was
+    // returned as a clamped answer when the true substrate
+    // had decayed far below it (proof round 7). At
+    // u = -800 the substrate underflows f64 for every
+    // admitted s0, so a longer elapsed time is honestly 0.
+    // t(u) = ((s0 - s0 e^u) + km (-u)) / vmax, decreasing
+    // in u.
+    let time_at = |u: f64| ((s0 - s0 * u.exp()) + km * (-u)) / vmax;
+    if time_at(-800.0) <= elapsed_secs {
+        return Some(0.0);
     }
+    let (mut lo, mut hi) = (-800.0f64, 0.0f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        let t = michaelis_menten_time23(vmax, km, s0, mid)?;
-        if t > elapsed_secs {
+        if time_at(mid) > elapsed_secs {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    ok23(0.5 * (lo + hi))
+    ok23(s0 * (0.5 * (lo + hi)).exp())
 }
 
 /// Turnover number `kcat = Vmax / [E]_total`, 1/s.
@@ -2436,7 +2459,9 @@ pub fn simulate_seir23(
 }
 
 /// Branching-process extinction probability for Poisson
-/// offspring with mean `R`: `1/R` when R > 1, else 1.
+/// offspring with mean `R`: the smallest root of
+/// `q = exp(R (q - 1))` when R > 1, else 1. (`1/R` is the
+/// geometric-offspring answer; proof round 7.)
 pub fn branching_extinction_probability23(r: f64) -> Option<f64> {
     if !nonnegative23(r, 1.0e12) {
         return None;
@@ -2444,7 +2469,19 @@ pub fn branching_extinction_probability23(r: f64) -> Option<f64> {
     if r <= 1.0 {
         return Some(1.0);
     }
-    ok23(1.0 / r)
+    // Bisection on f(q) = exp(R(q-1)) - q over [0, 1/R]:
+    // f(0) = exp(-R) > 0 (or underflows to the honest 0
+    // root at huge R) and f(1/R) = exp(1-R) - 1/R < 0.
+    let (mut lo, mut hi) = (0.0f64, 1.0 / r);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (r * (mid - 1.0)).exp() > mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ok23(0.5 * (lo + hi))
 }
 
 /// Expected total progeny (including the ancestor) of a
@@ -2527,7 +2564,9 @@ pub fn heterozygosity_after_drift23(
     {
         return None;
     }
-    ok23(h0 * (1.0 - 1.0 / (2.0 * effective_population)).powf(generations))
+    // ln_1p form: 1 - 1/(2Ne) rounds to 1 for Ne > ~4e15
+    // and the drift vanished entirely (proof round 7).
+    ok23(h0 * (generations * (-1.0 / (2.0 * effective_population)).ln_1p()).exp())
 }
 
 /// Generations for heterozygosity to halve under drift,
@@ -2536,7 +2575,7 @@ pub fn heterozygosity_half_life_generations23(effective_population: f64) -> Opti
     if !positive23(effective_population, 1.0e18) || effective_population <= 0.5 {
         return None;
     }
-    ok23(std::f64::consts::LN_2 / -(1.0 - 1.0 / (2.0 * effective_population)).ln())
+    ok23(std::f64::consts::LN_2 / -(-1.0 / (2.0 * effective_population)).ln_1p())
 }
 
 /// Allele frequency under genic selection
@@ -4250,7 +4289,12 @@ mod tests {
 
     #[test]
     fn branching_mortality_genetics() {
-        close(branching_extinction_probability23(2.0).unwrap(), 0.5, 1e-12);
+        // Poisson offspring root of q = exp(2(q-1)), not 1/R.
+        close(
+            branching_extinction_probability23(2.0).unwrap(),
+            0.203_187_87,
+            1e-8,
+        );
         assert_eq!(branching_extinction_probability23(0.8), Some(1.0));
         close(branching_expected_total23(0.5).unwrap(), 2.0, 1e-12);
         close(branching_generation_size23(2.0, 10).unwrap(), 1024.0, 1e-9);

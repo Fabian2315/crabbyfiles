@@ -294,17 +294,6 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                         break;
                     }
                 }
-                // `0x10` is a hex literal in every other
-                // notation; here `x` is multiplication, so it
-                // would silently evaluate as `0 * 10 = 0`.
-                // Refuse the prefix rather than erase the
-                // digits (programmer mode does hex).
-                if chars[start..i] == ['0']
-                    && matches!(chars.get(i), Some('x') | Some('X'))
-                    && matches!(chars.get(i + 1), Some(d) if d.is_ascii_hexdigit())
-                {
-                    return Err(CalcError::UnexpectedChar('x', i));
-                }
                 let text: String = chars[start..i]
                     .iter()
                     .filter(|c| **c != ',')
@@ -313,6 +302,20 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
                 let value: f64 = text
                     .parse()
                     .map_err(|_| CalcError::UnexpectedChar(c, start))?;
+                // `0x10` is a hex literal in every other
+                // notation; here `x` is multiplication, so it
+                // would silently evaluate as `0 * 10 = 0`.
+                // Refuse the prefix rather than erase the
+                // digits (programmer mode does hex). Any
+                // zero-valued spelling counts: `00x10`,
+                // `0.0x10` and `0e0x10` bypassed a guard that
+                // only matched the exact token `0`.
+                if value == 0.0
+                    && matches!(chars.get(i), Some('x') | Some('X'))
+                    && matches!(chars.get(i + 1), Some(d) if d.is_ascii_hexdigit())
+                {
+                    return Err(CalcError::UnexpectedChar('x', i));
+                }
                 if !value.is_finite() {
                     return Err(CalcError::Overflow);
                 }

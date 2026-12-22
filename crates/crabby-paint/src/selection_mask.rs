@@ -107,9 +107,18 @@ impl SelectionMask {
     /// pixel (including a hostile canvas whose buffer length
     /// disagrees with its dimensions).
     pub fn matches(&self, canvas: &Canvas) -> bool {
+        // Both buffers must actually hold width*height
+        // entries: a forged 8192x8192 pair with 1 entry
+        // each "matched" and extract_masked allocated a
+        // full canvas from it (proof round 7).
         self.width == canvas.width
             && self.height == canvas.height
-            && self.coverage.len() == canvas.pixels.len()
+            && self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 == self.width as u64 * self.height as u64
+            && canvas.pixels.len() == self.coverage.len()
     }
 
     /// Coverage at a point; 0 outside the mask.
@@ -163,16 +172,24 @@ impl SelectionMask {
     /// when nothing is selected. This is the rectangle a
     /// rectangular-selection consumer (crop, copy) can use.
     pub fn bounds(&self) -> Option<Selection> {
+        // Iterate the coverage actually present, deriving
+        // coordinates from the index: declared dimensions
+        // alone drove billions of iterations on a forged
+        // empty mask (and width as i32 goes negative past
+        // i32::MAX).
+        if self.width == 0 || self.width > MAX_CANVAS_DIM || self.height > MAX_CANVAS_DIM {
+            return None;
+        }
         let (mut x0, mut y0) = (i32::MAX, i32::MAX);
         let (mut x1, mut y1) = (i32::MIN, i32::MIN);
-        for y in 0..self.height as i32 {
-            for x in 0..self.width as i32 {
-                if self.coverage_at(x, y) > 0 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
+        for (i, &cov) in self.bounded_coverage().iter().enumerate() {
+            if cov > 0 {
+                let x = (i as u64 % self.width as u64) as i32;
+                let y = (i as u64 / self.width as u64) as i32;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
             }
         }
         if x1 < x0 {
@@ -599,6 +616,12 @@ impl Canvas {
     /// of one stray pixel. `None` when the point is outside
     /// the canvas or the neighbourhood is fully transparent.
     pub fn sample_average(&self, x: i32, y: i32, radius: u32) -> Option<u32> {
+        // Pub fields: a truncated pixel buffer made the
+        // neighbourhood index panic even though get(x, y)
+        // succeeded (proof round 7).
+        if !self.is_consistent() {
+            return None;
+        }
         self.get(x, y)?;
         let radius = radius.min(32) as i32;
         let (w, h) = (self.width as i32, self.height as i32);

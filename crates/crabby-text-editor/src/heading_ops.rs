@@ -376,36 +376,138 @@ pub fn parse_headings(text: &str) -> Vec<Heading> {
 }
 
 /// One node of the heading tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadingNode {
     /// Index into the headings slice.
     pub heading: usize,
     pub children: Vec<HeadingNode>,
 }
 
+// Manual Clone/PartialEq/Debug/Drop: derived impls and the
+// implicit drop recursed per nesting level; forged headings
+// with ever-increasing levels build arbitrarily deep trees.
+// Clone/equality are exact and iterative; Debug keeps the
+// derived format but truncates past a depth cap.
+impl Clone for HeadingNode {
+    fn clone(&self) -> HeadingNode {
+        let mut stack: Vec<(&HeadingNode, bool)> = vec![(self, false)];
+        let mut done: Vec<HeadingNode> = Vec::new();
+        while let Some((node, visited)) = stack.pop() {
+            if visited {
+                let children = done.split_off(done.len() - node.children.len());
+                done.push(HeadingNode {
+                    heading: node.heading,
+                    children,
+                });
+            } else {
+                stack.push((node, true));
+                for child in node.children.iter().rev() {
+                    stack.push((child, false));
+                }
+            }
+        }
+        done.pop().unwrap_or(HeadingNode {
+            heading: 0,
+            children: Vec::new(),
+        })
+    }
+}
+
+impl PartialEq for HeadingNode {
+    fn eq(&self, other: &HeadingNode) -> bool {
+        let mut stack: Vec<(&HeadingNode, &HeadingNode)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.heading != b.heading || a.children.len() != b.children.len() {
+                return false;
+            }
+            stack.extend(a.children.iter().zip(b.children.iter()));
+        }
+        true
+    }
+}
+impl Eq for HeadingNode {}
+
+impl std::fmt::Debug for HeadingNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("HeadingNode { … }");
+        }
+        f.debug_struct("HeadingNode")
+            .field("heading", &self.heading)
+            .field("children", &self.children)
+            .finish()
+    }
+}
+
+impl Drop for HeadingNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<HeadingNode> = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 /// Nest headings by level. A heading becomes a child of the
 /// nearest preceding heading with a smaller level; skipped
 /// levels nest directly (diagnostics flag them separately).
 pub fn heading_tree(headings: &[Heading]) -> Vec<HeadingNode> {
-    fn build(headings: &[Heading], pos: &mut usize, parent_level: usize) -> Vec<HeadingNode> {
-        let mut nodes = Vec::new();
-        while *pos < headings.len() {
-            let h = &headings[*pos];
-            if h.level <= parent_level {
-                break;
-            }
-            let idx = *pos;
-            *pos += 1;
-            let children = build(headings, pos, h.level);
-            nodes.push(HeadingNode {
-                heading: idx,
-                children,
-            });
-        }
-        nodes
+    // Iterative with an explicit frame stack: forged levels
+    // increasing without bound made the recursive build (and
+    // the resulting tree's drop) overflow the call stack.
+    struct Frame {
+        level: usize,
+        nodes: Vec<HeadingNode>,
     }
-    let mut pos = 0usize;
-    build(headings, &mut pos, 0)
+    let mut stack: Vec<Frame> = vec![Frame {
+        level: 0,
+        nodes: Vec::new(),
+    }];
+    for (idx, h) in headings.iter().enumerate() {
+        if h.level == 0 {
+            // The recursive build stopped at a level-0 heading
+            // (levels are 1..=6; 0 is forged input).
+            break;
+        }
+        // Close every frame whose parent level is >= this
+        // heading's level, attaching each as the last node's
+        // children in its parent frame.
+        while stack.len() > 1 && h.level <= stack.last().unwrap().level {
+            let frame = stack.pop().unwrap();
+            if let Some(parent) = stack.last_mut().unwrap().nodes.last_mut() {
+                parent.children = frame.nodes;
+            }
+        }
+        stack.last_mut().unwrap().nodes.push(HeadingNode {
+            heading: idx,
+            children: Vec::new(),
+        });
+        stack.push(Frame {
+            level: h.level,
+            nodes: Vec::new(),
+        });
+    }
+    while stack.len() > 1 {
+        let frame = stack.pop().unwrap();
+        if let Some(parent) = stack.last_mut().unwrap().nodes.last_mut() {
+            parent.children = frame.nodes;
+        }
+    }
+    stack.pop().unwrap().nodes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,7 +885,7 @@ pub fn heading_diagnostics(text: &str) -> Vec<HeadingDiagnostic> {
         });
     }
     let mut h1_seen = false;
-    let mut titles: Vec<String> = Vec::new();
+    let mut titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut prev_level = 0usize;
     for h in &headings {
         if prev_level > 0 && h.level > prev_level + 1 {
@@ -818,7 +920,7 @@ pub fn heading_diagnostics(text: &str) -> Vec<HeadingDiagnostic> {
                     message: format!("duplicate heading title {:?}", h.title),
                 });
             } else {
-                titles.push(key);
+                titles.insert(key);
             }
         }
         prev_level = h.level;
@@ -1039,5 +1141,45 @@ mod tests {
         assert_eq!(plain_title(&angles).len(), 100_000);
         let ticks = "`a".repeat(50_000);
         let _ = plain_title(&ticks);
+    }
+    #[test]
+    fn proof7_heading_tree_forged_depth_and_duplicate_titles() {
+        // Forged pub-field headings with ever-increasing levels
+        // recursed heading_tree (and derived Clone/Debug/Eq/Drop
+        // of HeadingNode) to stack overflow.
+        let headings: Vec<Heading> = (1..=50_000usize)
+            .map(|level| Heading {
+                line: level,
+                level,
+                title: format!("h{level}"),
+                slug: String::new(),
+                setext: false,
+            })
+            .collect();
+        let tree = heading_tree(&headings);
+        let mut depth = 0usize;
+        let mut node = &tree[0];
+        loop {
+            depth += 1;
+            match node.children.first() {
+                Some(child) => node = child,
+                None => break,
+            }
+        }
+        assert_eq!(depth, 50_000);
+        let cloned = tree.clone();
+        assert!(cloned == tree);
+        assert!(format!("{tree:?}").len() < 100_000);
+        drop(cloned);
+        drop(tree);
+        // Duplicate-title check was a linear scan per heading.
+        let mut text = String::new();
+        for i in 0..4_096 {
+            text.push_str(&format!("# {} {i}\n", "t".repeat(200)));
+        }
+        let diags = heading_diagnostics(&text);
+        assert!(diags
+            .iter()
+            .all(|d| d.kind != HeadingDiagKind::DuplicateTitle));
     }
 }

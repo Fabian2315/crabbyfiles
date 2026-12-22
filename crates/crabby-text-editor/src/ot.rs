@@ -151,11 +151,21 @@ impl OpBuilder {
         self
     }
     pub fn insert(&mut self, text: &str) -> &mut Self {
-        let n = text.chars().count();
-        if n > MAX_INSERT_CHARS {
+        if text.chars().count() > MAX_INSERT_CHARS {
             self.fail("insert too large");
             return self;
         }
+        self.insert_internal(text)
+    }
+
+    /// Insert without the per-insert cap, for transform /
+    /// compose / invert re-emitting an already-validated
+    /// component: adjacent inserts merge past
+    /// [`MAX_INSERT_CHARS`], and refusing the merged whole
+    /// made valid operations non-closed under those ops.
+    /// The aggregate target cap still applies.
+    fn insert_internal(&mut self, text: &str) -> &mut Self {
+        let n = text.chars().count();
         match self.target_len.checked_add(n) {
             Some(t) if t <= MAX_DOC_CHARS => {
                 self.target_len = t;
@@ -352,7 +362,7 @@ impl Operation {
                 }
                 Component::Delete(n) => {
                     let restored: String = chars[pos..pos + n].iter().collect();
-                    b.insert(&restored);
+                    b.insert_internal(&restored);
                     pos += n;
                 }
             }
@@ -385,7 +395,7 @@ impl Operation {
                 }
                 (_, Some(Component::Insert(t))) => {
                     let t = t.clone();
-                    out.insert(&t);
+                    out.insert_internal(&t);
                     b.advance(t.chars().count());
                 }
                 (None, _) | (_, None) => {
@@ -402,7 +412,7 @@ impl Operation {
                         }
                         (Component::Insert(_), Component::Retain(_)) => {
                             let part = a.peek_text(n);
-                            out.insert(&part);
+                            out.insert_internal(&part);
                         }
                         (Component::Insert(_), Component::Delete(_)) => {
                             // Inserted then deleted: cancels out.
@@ -531,14 +541,14 @@ pub fn transform(
             {
                 let text = ca.remaining_text();
                 let n = text.chars().count();
-                a_out.insert(&text);
+                a_out.insert_internal(&text);
                 b_out.retain(n);
                 ca.advance(n);
             }
             (_, Some(Component::Insert(_))) => {
                 let text = cb.remaining_text();
                 let n = text.chars().count();
-                b_out.insert(&text);
+                b_out.insert_internal(&text);
                 a_out.retain(n);
                 cb.advance(n);
             }
@@ -876,5 +886,28 @@ mod tests {
             let b = op(&doc, pb, db, "BBB", "b");
             converge(&doc, &a, &b);
         }
+    }
+    #[test]
+    fn proof7_ot_large_merged_insert_roundtrips() {
+        // Adjacent inserts merge past the per-insert cap, but
+        // transform/compose/invert re-inserted the merged
+        // component through the capped path and refused a
+        // valid operation.
+        let mut b = OpBuilder::new();
+        b.insert(&"a".repeat(600_000));
+        b.insert(&"b".repeat(600_000));
+        let op = b.build("x", 1).unwrap();
+        let identity = Operation::identity(0, "y", 1).unwrap();
+        let (a2, _) = transform(&op, &identity, true).unwrap();
+        assert_eq!(a2.target_len, 1_200_000);
+        let composed = identity.compose(&op).unwrap();
+        assert_eq!(composed.target_len, 1_200_000);
+        // Invert of a >cap delete.
+        let mut b = OpBuilder::new();
+        b.delete(1_500_000);
+        let del = b.build("x", 1).unwrap();
+        let doc = "z".repeat(1_500_000);
+        let inv = del.invert(&doc).unwrap();
+        assert_eq!(inv.target_len, 1_500_000);
     }
 }

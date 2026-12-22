@@ -81,6 +81,11 @@ pub struct ListingHealth {
     /// ratio over known packed sizes) even when every entry
     /// individually sits inside the ratio allowance.
     pub aggregate_over_budget: bool,
+    /// Packed sizes are unknown for some entries (solid
+    /// folders) and the unpacked total is past the ratio
+    /// allowance, so the aggregate expansion ratio cannot
+    /// be judged from the listing: not clean, never guessed.
+    pub aggregate_ratio_unknown: bool,
 }
 
 impl ListingHealth {
@@ -99,6 +104,7 @@ impl ListingHealth {
             && self.unknown_encryption == 0
             && self.dirs_with_data.is_empty()
             && !self.aggregate_over_budget
+            && !self.aggregate_ratio_unknown
     }
 
     /// One-line health verdict for the sidebar/status bar.
@@ -162,6 +168,9 @@ impl ListingHealth {
         }
         if self.aggregate_over_budget {
             parts.push("aggregate over extraction budget".to_string());
+        }
+        if self.aggregate_ratio_unknown {
+            parts.push("packed size unknown (aggregate ratio unjudged)".to_string());
         }
         parts.join(" · ")
     }
@@ -249,6 +258,82 @@ pub(crate) fn destination_key(name: &str) -> String {
 /// Unicode normalizer: it covers the collision shape that
 /// bites on APFS/NTFS without a Unicode table dependency.
 fn decompose_latin(c: char, out: &mut String) {
+    // Hangul syllables decompose algorithmically into
+    // conjoining jamo (Unicode canonical decomposition);
+    // APFS unifies the syllable and jamo spellings.
+    let cp = c as u32;
+    if (0xAC00..0xD7A4).contains(&cp) {
+        let idx = cp - 0xAC00;
+        let lead = 0x1100 + idx / 588;
+        let vowel = 0x1161 + (idx % 588) / 28;
+        let tail = idx % 28;
+        out.push(char::from_u32(lead).unwrap());
+        out.push(char::from_u32(vowel).unwrap());
+        if tail != 0 {
+            out.push(char::from_u32(0x11A7 + tail).unwrap());
+        }
+        return;
+    }
+    // Vietnamese / Latin Extended Additional two-mark
+    // letters: base + shape mark + tone/dot mark. The fold
+    // reorders combining marks by class afterwards, so the
+    // emitted order need only carry the right marks.
+    let viet: Option<(char, char, Option<char>)> = match c {
+        '\u{1ea0}' | '\u{1ea1}' => Some(('a', '\u{0323}', None)),
+        '\u{1ea2}' | '\u{1ea3}' => Some(('a', '\u{0309}', None)),
+        '\u{1ea4}' | '\u{1ea5}' => Some(('a', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ea6}' | '\u{1ea7}' => Some(('a', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ea8}' | '\u{1ea9}' => Some(('a', '\u{0302}', Some('\u{0309}'))),
+        '\u{1eaa}' | '\u{1eab}' => Some(('a', '\u{0302}', Some('\u{0303}'))),
+        '\u{1eac}' | '\u{1ead}' => Some(('a', '\u{0302}', Some('\u{0323}'))),
+        '\u{1eae}' | '\u{1eaf}' => Some(('a', '\u{0306}', Some('\u{0301}'))),
+        '\u{1eb0}' | '\u{1eb1}' => Some(('a', '\u{0306}', Some('\u{0300}'))),
+        '\u{1eb2}' | '\u{1eb3}' => Some(('a', '\u{0306}', Some('\u{0309}'))),
+        '\u{1eb4}' | '\u{1eb5}' => Some(('a', '\u{0306}', Some('\u{0303}'))),
+        '\u{1eb6}' | '\u{1eb7}' => Some(('a', '\u{0306}', Some('\u{0323}'))),
+        '\u{1eb8}' | '\u{1eb9}' => Some(('e', '\u{0323}', None)),
+        '\u{1eba}' | '\u{1ebb}' => Some(('e', '\u{0309}', None)),
+        '\u{1ebc}' | '\u{1ebd}' => Some(('e', '\u{0303}', None)),
+        '\u{1ebe}' | '\u{1ebf}' => Some(('e', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ec0}' | '\u{1ec1}' => Some(('e', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ec2}' | '\u{1ec3}' => Some(('e', '\u{0302}', Some('\u{0309}'))),
+        '\u{1ec4}' | '\u{1ec5}' => Some(('e', '\u{0302}', Some('\u{0303}'))),
+        '\u{1ec6}' | '\u{1ec7}' => Some(('e', '\u{0302}', Some('\u{0323}'))),
+        '\u{1ec8}' | '\u{1ec9}' => Some(('i', '\u{0309}', None)),
+        '\u{1eca}' | '\u{1ecb}' => Some(('i', '\u{0323}', None)),
+        '\u{1ecc}' | '\u{1ecd}' => Some(('o', '\u{0323}', None)),
+        '\u{1ece}' | '\u{1ecf}' => Some(('o', '\u{0309}', None)),
+        '\u{1ed0}' | '\u{1ed1}' => Some(('o', '\u{0302}', Some('\u{0301}'))),
+        '\u{1ed2}' | '\u{1ed3}' => Some(('o', '\u{0302}', Some('\u{0300}'))),
+        '\u{1ed4}' | '\u{1ed5}' => Some(('o', '\u{0302}', Some('\u{0309}'))),
+        '\u{1ed6}' | '\u{1ed7}' => Some(('o', '\u{0302}', Some('\u{0303}'))),
+        '\u{1ed8}' | '\u{1ed9}' => Some(('o', '\u{0302}', Some('\u{0323}'))),
+        '\u{1eda}' | '\u{1edb}' => Some(('o', '\u{031b}', Some('\u{0301}'))),
+        '\u{1edc}' | '\u{1edd}' => Some(('o', '\u{031b}', Some('\u{0300}'))),
+        '\u{1ede}' | '\u{1edf}' => Some(('o', '\u{031b}', Some('\u{0309}'))),
+        '\u{1ee0}' | '\u{1ee1}' => Some(('o', '\u{031b}', Some('\u{0303}'))),
+        '\u{1ee2}' | '\u{1ee3}' => Some(('o', '\u{031b}', Some('\u{0323}'))),
+        '\u{1ee4}' | '\u{1ee5}' => Some(('u', '\u{0323}', None)),
+        '\u{1ee6}' | '\u{1ee7}' => Some(('u', '\u{0309}', None)),
+        '\u{1ee8}' | '\u{1ee9}' => Some(('u', '\u{031b}', Some('\u{0301}'))),
+        '\u{1eea}' | '\u{1eeb}' => Some(('u', '\u{031b}', Some('\u{0300}'))),
+        '\u{1eec}' | '\u{1eed}' => Some(('u', '\u{031b}', Some('\u{0309}'))),
+        '\u{1eee}' | '\u{1eef}' => Some(('u', '\u{031b}', Some('\u{0303}'))),
+        '\u{1ef0}' | '\u{1ef1}' => Some(('u', '\u{031b}', Some('\u{0323}'))),
+        '\u{1ef2}' | '\u{1ef3}' => Some(('y', '\u{0300}', None)),
+        '\u{1ef4}' | '\u{1ef5}' => Some(('y', '\u{0323}', None)),
+        '\u{1ef6}' | '\u{1ef7}' => Some(('y', '\u{0309}', None)),
+        '\u{1ef8}' | '\u{1ef9}' => Some(('y', '\u{0303}', None)),
+        _ => None,
+    };
+    if let Some((base, mark, tone)) = viet {
+        out.push(base);
+        out.push(mark);
+        if let Some(tone) = tone {
+            out.push(tone);
+        }
+        return;
+    }
     // Two-mark decompositions (Greek dialytika+tonos).
     match c {
         '\u{0390}' => {
@@ -622,6 +707,8 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             || h.total_unpacked > limits.max_total_bytes
             || (h.packed_unknown == 0
                 && ratio_budget_refuses(h.total_unpacked, Some(h.total_packed_known)));
+        h.aggregate_ratio_unknown =
+            h.packed_unknown > 0 && h.total_unpacked > limits.ratio_allowance_bytes;
     }
     if known_unpacked > 0 {
         h.savings_ratio = Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);

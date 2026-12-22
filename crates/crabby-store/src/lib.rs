@@ -317,7 +317,7 @@ pub use version_range::{
     offered_from_manifest, plan_from_manifest, plan_optional, ranged_relations_from_manifest,
     signed_range_blockers, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
     RangedRelation, RelationKind, SignedRangeRelation, SkippedApp, VersionRange,
-    MAX_INTERSECT_ALTERNATIVES, MAX_INTERSECT_COMPARATORS, MAX_OPTIONAL_APPS,
+    MAX_INTERSECT_ALTERNATIVES, MAX_INTERSECT_COMPARATORS, MAX_OPTIONAL_APPS, MAX_OPTIONAL_DEPTH,
     MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN, MAX_UNION_ALTERNATIVES,
 };
 

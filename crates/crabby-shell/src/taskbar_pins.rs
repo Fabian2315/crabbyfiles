@@ -210,14 +210,20 @@ impl PinStore {
 
     pub fn deserialize(text: &str) -> PinStore {
         let mut store = PinStore::new();
+        // Cap pin lines processed, not total lines: a junk-line
+        // prefix must not hide real pins past a line cap.
+        let mut pin_lines = 0usize;
         for line in text
             .lines()
-            .take(MAX_PINS * 2 + 16)
             .filter(|l| l.chars().count() <= MAX_PERSIST_LINE_CHARS)
         {
             let mut parts = line.split('\t');
             if parts.next() != Some("pin") {
                 continue;
+            }
+            pin_lines += 1;
+            if pin_lines > MAX_PINS * 4 {
+                break;
             }
             if let (Some(id), Some(label)) = (parts.next(), parts.next()) {
                 let _ = store.pin(&unesc(id), &unesc(label), None);
@@ -231,10 +237,29 @@ impl PinStore {
         crate::shell_surfaces::write_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> PinStore {
-        std::fs::read_to_string(path)
-            .map(|t| PinStore::deserialize(&t))
-            .unwrap_or_default()
+        PinStore::deserialize(&read_bounded_text(path))
     }
+}
+
+/// Bounded persisted-text read: oversized / non-UTF8 / missing
+/// all read as empty (defaults), never an unbounded slurp of a
+/// planted file at shell startup.
+fn read_bounded_text(path: &Path) -> String {
+    use std::io::Read;
+    const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(MAX_PERSISTED_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_PERSISTED_BYTES
+    {
+        return String::new();
+    }
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 pub fn pins_path(data_dir: &Path) -> PathBuf {
@@ -323,13 +348,17 @@ pub struct JumpList {
     pub tasks: Vec<JumpTask>,
 }
 
+fn clean_recent(item: &str) -> Option<String> {
+    clean_id(item).or_else(|| {
+        let t = item.trim();
+        (!t.is_empty() && t.chars().count() <= 512 && !t.chars().any(|c| c.is_control()))
+            .then(|| t.to_string())
+    })
+}
+
 impl JumpList {
     pub fn record_recent(&mut self, item: &str) {
-        let Some(item) = clean_id(item).or_else(|| {
-            let t = item.trim();
-            (!t.is_empty() && t.chars().count() <= 512 && !t.chars().any(|c| c.is_control()))
-                .then(|| t.to_string())
-        }) else {
+        let Some(item) = clean_recent(item) else {
             return;
         };
         self.recent.retain(|r| r != &item);
@@ -337,8 +366,13 @@ impl JumpList {
         self.recent.truncate(MAX_RECENT_PER_APP);
     }
     pub fn remove_recent(&mut self, item: &str) -> bool {
+        // Canonicalize exactly like record_recent, or a padded
+        // item can be recorded but never removed.
+        let Some(item) = clean_recent(item) else {
+            return false;
+        };
         let before = self.recent.len();
-        self.recent.retain(|r| r != item);
+        self.recent.retain(|r| r != &item);
         self.recent.len() != before
     }
     pub fn add_task(&mut self, id: &str, label: &str) -> Result<(), String> {
@@ -419,10 +453,13 @@ impl JumpLists {
         let mut lists = JumpLists::new();
         // Recent lines are stored most-recent-first; replay in
         // reverse so record_recent restores that order.
+        // Cap relevant (task/recent) lines, not total lines, so
+        // a junk prefix cannot hide real entries.
         let lines: Vec<&str> = text
             .lines()
-            .take(8192)
             .filter(|l| l.chars().count() <= MAX_PERSIST_LINE_CHARS)
+            .filter(|l| l.starts_with("task\t") || l.starts_with("recent\t"))
+            .take(8192)
             .collect();
         // First-seen apps win the cap: recents replay in
         // reverse below, so without this the cap would keep
@@ -454,9 +491,7 @@ impl JumpLists {
         crate::shell_surfaces::write_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> JumpLists {
-        std::fs::read_to_string(path)
-            .map(|t| JumpLists::deserialize(&t))
-            .unwrap_or_default()
+        JumpLists::deserialize(&read_bounded_text(path))
     }
 }
 
@@ -489,10 +524,21 @@ pub struct TaskbarGroup {
 /// Group windows by app, preserving first-seen (MRU) app order.
 pub fn group_windows(windows: &[WindowRef]) -> Vec<TaskbarGroup> {
     let mut groups: Vec<TaskbarGroup> = Vec::new();
+    // Index by app id: a linear group scan per window is
+    // quadratic on a hostile/duplicate-heavy window list.
+    let mut index: BTreeMap<&str, usize> = BTreeMap::new();
+    // A window id reported twice (or under two apps) is one
+    // window: first report wins, so click-cycling can never
+    // target a duplicate of the focused window itself.
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for w in windows {
-        let group = match groups.iter_mut().find(|g| g.app_id == w.app_id) {
-            Some(g) => g,
+        if !seen.insert(w.window_id) {
+            continue;
+        }
+        let gi = match index.get(w.app_id.as_str()) {
+            Some(&i) => i,
             None => {
+                index.insert(w.app_id.as_str(), groups.len());
                 groups.push(TaskbarGroup {
                     app_id: w.app_id.clone(),
                     windows: Vec::new(),
@@ -500,9 +546,10 @@ pub fn group_windows(windows: &[WindowRef]) -> Vec<TaskbarGroup> {
                     urgent: false,
                     all_minimized: true,
                 });
-                groups.last_mut().expect("just pushed")
+                groups.len() - 1
             }
         };
+        let group = &mut groups[gi];
         group.windows.push(w.window_id);
         if w.focused {
             group.focused_window = Some(w.window_id);
@@ -828,5 +875,70 @@ mod proof5_tests {
         assert_eq!(b.add("new-app", 5), 0, "dropped badge claimed success");
         assert_eq!(b.count("new-app"), 0);
         assert_eq!(b.add("bad\tid", 5), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_remove_recent_canonicalizes_like_record() {
+        let mut l = JumpList::default();
+        l.record_recent("  /home/u/doc.txt  ");
+        assert_eq!(l.recent.len(), 1);
+        assert!(
+            l.remove_recent("  /home/u/doc.txt  "),
+            "trimmed record, untrimmed remove missed"
+        );
+        assert!(l.recent.is_empty());
+    }
+    #[test]
+    fn proof7_deserialize_junk_prefix_does_not_hide_pins() {
+        let mut text = String::new();
+        for _ in 0..(MAX_PINS * 2 + 100) {
+            text.push_str("junk\n");
+        }
+        text.push_str("pin\treal.app\tReal\n");
+        let store = PinStore::deserialize(&text);
+        assert!(store.is_pinned("real.app"));
+    }
+    #[test]
+    fn proof7_group_windows_dedupes_window_ids() {
+        let w = |id: u64, app: &str, focused: bool| WindowRef {
+            window_id: id,
+            app_id: app.into(),
+            title: String::new(),
+            focused,
+            minimized: false,
+            urgent: false,
+        };
+        // Same window reported twice (and under two apps): it must
+        // appear once, in its first group; click cycling must not
+        // target the duplicate of the focused window itself.
+        let groups = group_windows(&[
+            w(1, "a", true),
+            w(1, "a", true),
+            w(2, "a", false),
+            w(2, "b", false),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].windows, vec![1, 2]);
+        assert_eq!(groups[0].primary_click(), ClickAction::CycleTo(2));
+    }
+    #[test]
+    fn proof7_load_from_oversized_file_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-pins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pins.txt");
+        // Valid pin, then >1MiB of junk: bounded load refuses whole
+        // (empty store) instead of slurping unbounded.
+        let mut text = String::from("pin\treal.app\tReal\n");
+        text.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&path, &text).unwrap();
+        let store = PinStore::load_from(&path);
+        assert!(store.is_empty(), "oversized pins file was slurped");
+        let lists = JumpLists::load_from(&path);
+        assert!(lists.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

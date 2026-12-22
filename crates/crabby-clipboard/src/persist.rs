@@ -304,6 +304,11 @@ where
         primary_error: None,
     };
     let mut entries: Vec<Entry> = Vec::new();
+    // Every considered line counts toward the cap,
+    // sensitive ones included: they are the most
+    // expensive to scan, so exempting them bypassed the
+    // bound exactly where it matters.
+    let mut considered = 0usize;
     for (index, line) in lines.enumerate() {
         let line_no = index + 2;
         let skip = |report: &mut LoadReport| {
@@ -319,10 +324,11 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        if line.len() > MAX_LINE_BYTES || entries.len() >= MAX_STORE_ENTRIES {
+        if line.len() > MAX_LINE_BYTES || considered >= MAX_STORE_ENTRIES {
             skip(&mut report);
             continue;
         }
+        considered += 1;
         match parse_entry(line, version) {
             Some(entry) if entry.sensitive => {
                 // Never resurrect a secret from disk: the

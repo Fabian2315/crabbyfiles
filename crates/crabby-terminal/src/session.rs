@@ -220,6 +220,19 @@ fn local_hostname() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Program/cwd text bound for the status bar or the grid:
+/// control and spoof-format characters neutralised and the
+/// length capped, so a hostile program name, argument or
+/// directory cannot inject escapes into host chrome or a
+/// fake title into the grid's own message (proof round 7).
+fn sanitize_spawn_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
+        .take(512)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub struct TabSession {
     pub kind: ProfileKind,
     pub(crate) grid: TermGrid,
@@ -311,14 +324,19 @@ impl TabSession {
             Some(profile) => match pty::PtySession::spawn(&profile, cwd, cols, rows) {
                 Ok(session) => (
                     Some(session),
-                    format!("{} · {}", profile.display(), cwd.display()),
+                    format!(
+                        "{} · {}",
+                        sanitize_spawn_text(&profile.display()),
+                        sanitize_spawn_text(&cwd.display().to_string())
+                    ),
                     false,
                 ),
                 Err(e) => {
                     grid.feed(
                         format!(
-                            "\x1b[1;31mCrabby Terminal\x1b[0m\r\nCould not start {}: {e}\r\n",
-                            profile.display()
+                            "\x1b[1;31mCrabby Terminal\x1b[0m\r\nCould not start {}: {}\r\n",
+                            sanitize_spawn_text(&profile.display()),
+                            sanitize_spawn_text(&e.to_string())
                         )
                         .as_bytes(),
                     );
@@ -833,8 +851,11 @@ impl TabSession {
                     if cwd != self.cwd {
                         self.cwd = cwd;
                         if !self.exited {
-                            self.status =
-                                format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                            self.status = format!(
+                                "{} \u{b7} {}",
+                                self.kind.label(),
+                                sanitize_spawn_text(&self.cwd.display().to_string())
+                            );
                         }
                     }
                 }
@@ -1847,6 +1868,7 @@ mod pty {
         fn close(fd: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn pipe(fds: *mut i32) -> i32;
     }
     #[repr(C)]
     struct PollFd {
@@ -1855,6 +1877,10 @@ mod pty {
         revents: i16,
     }
     const POLLIN: i16 = 0x1;
+    const F_DUPFD: i32 = 0;
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
     #[cfg(target_os = "linux")]
@@ -1872,9 +1898,10 @@ mod pty {
     /// Resolve a profile program for `execve`: a path with a
     /// slash is used as-is; a bare name is searched in the
     /// absolute entries of PATH (first executable wins).
-    /// `None` only for a NUL-bearing name; an unresolved bare
-    /// name is returned as-is so execve fails in the child
-    /// exactly as execvp would have.
+    /// `None` for a NUL-bearing name and for a bare name no
+    /// absolute PATH entry resolves: the old fallthrough
+    /// returned the name as-is, execve failed in the child,
+    /// and the tab claimed a live shell (proof round 7).
     fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
         if program.contains('\0') {
             return None;
@@ -1896,7 +1923,7 @@ mod pty {
                 }
             }
         }
-        Some(std::path::PathBuf::from(program))
+        None
     }
 
     /// The child's environment: inherited, with TERM and
@@ -1958,8 +1985,13 @@ mod pty {
             // absolute PATH entries are searched: an empty or
             // relative entry would let the tab's cwd pick the
             // shell binary (execvp semantics we do not want).
-            let program_path =
-                resolve_program_path(&profile.program).ok_or_else(|| invalid("program"))?;
+            let program_path = resolve_program_path(&profile.program).ok_or_else(|| {
+                if profile.program.contains('\0') {
+                    invalid("program")
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "program not found in PATH")
+                }
+            })?;
             let program = CString::new(program_path.as_os_str().as_bytes())
                 .map_err(|_| invalid("program"))?;
             let mut arg_strings: Vec<CString> = Vec::new();
@@ -1994,6 +2026,76 @@ mod pty {
                 ws_xpixel: (cols * 8).min(u16::MAX as usize) as u16,
                 ws_ypixel: (rows * 17).min(u16::MAX as usize) as u16,
             };
+            // Exec-error pipe (proof round 7): the write end
+            // is close-on-exec, so the parent's read returns
+            // EOF exactly when execve succeeds, and a marker
+            // byte when chdir/execve fails in the child.
+            // Before this, a failed exec was a child
+            // `_exit(127)` the parent reported as a started
+            // shell — false-ready status, and agent run_argv
+            // claimed a run that never happened.
+            let mut err_pipe = [-1i32; 2];
+            // SAFETY: pipe into a live two-element array.
+            if unsafe { pipe(err_pipe.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fcntl flag read/modify on our pipe fd.
+            // If close-on-exec cannot be set the parent read
+            // below could block for the child's whole life, so
+            // that is a spawn failure, not a degradation.
+            let cloexec_ok = unsafe {
+                let flags = fcntl(err_pipe[1], F_GETFD);
+                flags >= 0 && fcntl(err_pipe[1], F_SETFD, flags | FD_CLOEXEC) == 0
+            };
+            if !cloexec_ok {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
+            }
+            // Keep both ends above the std fds: forkpty dups
+            // the slave over 0/1/2 in the child, which would
+            // clobber a pipe end that landed there when the
+            // app was launched with a closed std fd, and the
+            // failure marker would go to the PTY instead.
+            for end in err_pipe.iter_mut() {
+                if *end <= 2 {
+                    // SAFETY: dup our pipe fd to >= 3, close
+                    // the original.
+                    let moved = unsafe { fcntl(*end, F_DUPFD, 3) };
+                    if moved < 0 {
+                        let err = std::io::Error::last_os_error();
+                        // SAFETY: closing our own pipe fds.
+                        unsafe {
+                            close(err_pipe[0]);
+                            close(err_pipe[1]);
+                        }
+                        return Err(err);
+                    }
+                    // SAFETY: closing the pre-dup fd.
+                    unsafe { close(*end) };
+                    *end = moved;
+                }
+            }
+            // F_DUPFD does not carry close-on-exec; re-assert
+            // it on the (possibly moved) write end.
+            // SAFETY: fcntl flag read/modify on our pipe fd.
+            let cloexec_ok = unsafe {
+                let flags = fcntl(err_pipe[1], F_GETFD);
+                flags >= 0 && fcntl(err_pipe[1], F_SETFD, flags | FD_CLOEXEC) == 0
+            };
+            if !cloexec_ok {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
+            }
             let mut master: i32 = -1;
             // SAFETY: forkpty with valid out-pointer and winsize.
             let pid = unsafe {
@@ -2005,21 +2107,97 @@ mod pty {
                 )
             };
             if pid < 0 {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
             }
             if pid == 0 {
                 // SAFETY: prebuilt CStrings; async-signal-safe
                 // calls only. A failed chdir (directory deleted
                 // after the ancestor check) exits 126 instead
                 // of exec'ing the shell in the wrong directory
-                // while the status bar claims the saved one.
+                // while the status bar claims the saved one;
+                // either failure writes its marker first so
+                // the parent reports the spawn as failed.
                 unsafe {
+                    close(err_pipe[0]);
                     if chdir(cwd_c.as_ptr() as *const u8) != 0 {
+                        let marker = b'C';
+                        write(
+                            err_pipe[1],
+                            &marker as *const u8 as *const std::ffi::c_void,
+                            1,
+                        );
                         _exit(126);
                     }
                     execve(program.as_ptr() as *const u8, argv.as_ptr(), envp.as_ptr());
+                    let marker = b'E';
+                    write(
+                        err_pipe[1],
+                        &marker as *const u8 as *const std::ffi::c_void,
+                        1,
+                    );
                     _exit(127);
                 }
+            }
+            // SAFETY: closing our copy of the write end, then
+            // reading the verdict: EOF means the exec
+            // succeeded (close-on-exec), a byte means it did
+            // not. This waits only for exec, not for the
+            // program to do anything.
+            let mut marker = 0u8;
+            let verdict = unsafe {
+                close(err_pipe[1]);
+                loop {
+                    let n = read(
+                        err_pipe[0],
+                        &mut marker as *mut u8 as *mut std::ffi::c_void,
+                        1,
+                    );
+                    if n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    break n;
+                }
+            };
+            // SAFETY: closing our pipe read end.
+            unsafe { close(err_pipe[0]) };
+            if verdict != 0 {
+                // The child already exited (or is exiting);
+                // reap it and close the master so no zombie
+                // or fd leaks behind a refused spawn.
+                // SAFETY: waitpid/close on our child/master.
+                // A read error (verdict < 0) may leave a live
+                // child; kill it so the reap cannot hang.
+                unsafe {
+                    if verdict < 0 {
+                        kill(pid, SIGKILL);
+                    }
+                    let mut status = 0;
+                    while waitpid(pid, &mut status, 0) < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                    close(master);
+                }
+                return Err(std::io::Error::new(
+                    if marker == b'C' {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::InvalidData
+                    },
+                    if marker == b'C' {
+                        "working directory vanished before spawn"
+                    } else {
+                        "program could not be executed"
+                    },
+                ));
             }
             // Non-blocking master: UI writes must never stall
             // on a child that stopped reading (the session

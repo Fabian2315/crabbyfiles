@@ -1293,13 +1293,19 @@ impl NotificationSurface {
                         Err(format!("notification {id} does not exist")),
                     )
                 } else {
-                    let wake = self
+                    match self
                         .snooze
-                        .snooze_preset(*id, *preset, *now_unix, *tz_offset_secs);
-                    (
-                        "snooze notification",
-                        Ok(format!("{} (wakes at unix {wake})", preset.label())),
-                    )
+                        .snooze_preset(*id, *preset, *now_unix, *tz_offset_secs)
+                    {
+                        Some(wake) => (
+                            "snooze notification",
+                            Ok(format!("{} (wakes at unix {wake})", preset.label())),
+                        ),
+                        None => (
+                            "snooze notification",
+                            Err("snooze store is full".to_string()),
+                        ),
+                    }
                 }
             }
             NotificationAction2::Unsnooze { id } => {

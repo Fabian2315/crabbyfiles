@@ -10,13 +10,21 @@
 //! local to this module). JMAP-for-Calendars transport is a host
 //! concern and is not claimed here; real-server proof is owed.
 
-use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, Weekday};
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 use crate::model::{
     Event, EventStatus, Frequency, RecurrenceRule, Reminder, ReminderAction, ReminderTrigger,
     WeekdayRule,
 };
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// Vendor property (RFC 8984 vendor-specific property naming)
+/// carrying the event zone's `VTIMEZONE` definition as ICS text.
+/// JSCalendar `timeZone` is only a name, so a custom/redefined
+/// zone (Outlook's `Customized Time Zone`) would otherwise lose
+/// its offsets on export and silently shift on re-import; other
+/// implementations ignore the vendor property and see the name.
+pub const VTIMEZONE_VENDOR_PROP: &str = "crabbyfiles.com:vtimezone";
 
 pub const MAX_JSCAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JSCAL_OBJECTS: usize = 4096;
@@ -1133,12 +1141,68 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
     let mut ev = Event::new(uid.clone(), calendar_id, title, start, end);
     ev.all_day = show_without_time;
     ev.description = opt_s(j, "description").unwrap_or_default();
-    if let Some(tz) = opt_s(j, "timeZone") {
-        ev.timezone = if tz == "Etc/UTC" || tz == "UTC" {
-            TimeZone::utc()
-        } else {
-            TimeZone::named(tz)
-        };
+    // timeZone (RFC 8984 section 4.7.2): an IANA name, or null
+    // for floating local time. A non-string is malformed, an
+    // empty/unknown name is reported as a loss with the wall
+    // time preserved unresolved — never silently floating or
+    // silently offset-guessed (#827).
+    let mut named_zone: Option<String> = None;
+    match j.get("timeZone") {
+        None | Some(JVal::Null) => {}
+        Some(JVal::Str(tz)) if tz.trim().is_empty() => {
+            losses.push("timeZone is empty; read as floating local time".into());
+        }
+        Some(JVal::Str(tz)) => {
+            named_zone = Some(tz.clone());
+            ev.timezone = if tz == "Etc/UTC" || tz == "UTC" {
+                TimeZone::utc()
+            } else {
+                TimeZone::named(tz.clone())
+            };
+            if ev.timezone.kind == TzKind::NamedUnresolved {
+                losses.push(format!(
+                    "timeZone {tz:?} is not in the embedded tz table and carries no definition; offset unresolved, wall time preserved"
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(JsCalError::Malformed(
+                "timeZone must be a string or null".into(),
+            ));
+        }
+    }
+    // A carried VTIMEZONE definition (our vendor property) makes
+    // a custom zone resolve exactly; a definition naming a
+    // different zone than timeZone is contradictory and refused.
+    if let Some(carried) = j.get(VTIMEZONE_VENDOR_PROP) {
+        match carried.as_str() {
+            Some(text) if text.len() <= MAX_JSCAL_FIELD * 4 => {
+                match crate::ics::parse_vtimezone(text) {
+                    Ok(definition)
+                        if named_zone
+                            .as_deref()
+                            .is_none_or(|tz| tz == definition.tzid) =>
+                    {
+                        ev.timezone = TimeZone::vtimezone_defined(definition);
+                        // The definition resolves the zone, so the
+                        // unresolved-name loss above no longer
+                        // applies.
+                        losses.retain(|l| !l.contains("offset unresolved"));
+                    }
+                    Ok(definition) => losses.push(format!(
+                        "{VTIMEZONE_VENDOR_PROP} defines {:?} but timeZone is {:?}; definition ignored",
+                        definition.tzid,
+                        named_zone.as_deref().unwrap_or("")
+                    )),
+                    Err(e) => losses.push(format!(
+                        "{VTIMEZONE_VENDOR_PROP} is not a valid VTIMEZONE ({e}); definition ignored"
+                    )),
+                }
+            }
+            _ => losses.push(format!(
+                "{VTIMEZONE_VENDOR_PROP} is not a bounded string; definition ignored"
+            )),
+        }
     }
     ev.status = match opt_s(j, "status").as_deref() {
         Some("tentative") => EventStatus::Tentative,
@@ -1276,6 +1340,12 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
     }
     if ev.timezone.id != "Floating" {
         pairs.push(("timeZone".into(), JVal::Str(ev.timezone.id.clone())));
+    }
+    if let Some(definition) = &ev.timezone.vtimezone {
+        pairs.push((
+            VTIMEZONE_VENDOR_PROP.into(),
+            JVal::Str(crate::ics::write_vtimezone(definition)),
+        ));
     }
     if !ev.description.is_empty() {
         pairs.push(("description".into(), JVal::Str(ev.description.clone())));

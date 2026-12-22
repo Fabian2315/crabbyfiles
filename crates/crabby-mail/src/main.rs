@@ -14822,8 +14822,12 @@ mod tests {
             let mut colors: Vec<u32> = pixels.to_vec();
             colors.sort_unstable();
             colors.dedup();
+            // Neutral OS design: Light content surface is white by
+            // design, so a real frame is majority-white; a blank
+            // frame is ~100% white with one color. Pin well below
+            // blank while allowing the white content surface.
             assert!(
-                white * 2 < pixels.len(),
+                white * 4 < pixels.len() * 3,
                 "{choice:?}: first frame is mostly blank white ({white}/{})",
                 pixels.len()
             );
@@ -14832,7 +14836,7 @@ mod tests {
                 "{choice:?}: first frame has only {} colors",
                 colors.len()
             );
-            // Header band (top rows) is the navy chrome, not white.
+            // Header band (top rows) is the mica chrome, not white.
             let header_white = pixels[..(w * 8) as usize]
                 .iter()
                 .filter(|&&px| px == 0xffff_ffff)

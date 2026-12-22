@@ -21,6 +21,7 @@ pub const MAX_FOLDERS: usize = 32;
 pub const MAX_FOLDER_APPS: usize = 24;
 pub const MAX_RECENTS: usize = 128;
 pub const MAX_BLOCKED: usize = 256;
+pub const MAX_DISMISSED: usize = 256;
 pub const GRID_COLUMNS: usize = 6;
 /// Frecency half-life: an open counts half as much every week.
 pub const RECENT_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
@@ -149,7 +150,9 @@ impl StartPins {
         &self.folders
     }
     pub fn is_pinned(&self, app_id: &str) -> bool {
-        self.pins.iter().any(|p| p.app_id == app_id)
+        // Canonicalize like pin() does (trim), or a padded id
+        // pins as "files" but never reads back as pinned.
+        clean_id(app_id).is_some_and(|id| self.pins.iter().any(|p| p.app_id == id))
     }
     fn folder_of(&self, app_id: &str) -> Option<usize> {
         self.folders
@@ -178,15 +181,16 @@ impl StartPins {
     }
 
     pub fn unpin(&mut self, app_id: &str) -> Result<(), String> {
+        let app_id = clean_id(app_id).ok_or("invalid app id")?;
         let pos = self
             .pins
             .iter()
             .position(|p| p.app_id == app_id)
             .ok_or_else(|| format!("'{app_id}' is not pinned"))?;
         self.pins.remove(pos);
-        self.order.retain(|o| o != app_id);
-        if let Some(fi) = self.folder_of(app_id) {
-            self.folders[fi].app_ids.retain(|a| a != app_id);
+        self.order.retain(|o| o != &app_id);
+        if let Some(fi) = self.folder_of(&app_id) {
+            self.folders[fi].app_ids.retain(|a| a != &app_id);
             self.dissolve_if_small(fi);
         }
         Ok(())
@@ -479,9 +483,7 @@ impl StartPins {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> StartPins {
-        std::fs::read_to_string(path)
-            .map(|t| StartPins::from_text(&t))
-            .unwrap_or_default()
+        StartPins::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 
@@ -625,20 +627,32 @@ impl Recommended {
         }
     }
     pub fn dismiss(&mut self, id: &str) {
-        if clean_id(id).is_some() {
-            self.dismissed.insert(id.to_string());
+        // Store the canonical id record_open uses, and cap
+        // the set like blocked: unbounded dismissals grew
+        // memory and the serialized store without limit.
+        if let Some(id) = clean_id(id) {
+            if self.dismissed.contains(&id) || self.dismissed.len() < MAX_DISMISSED {
+                self.dismissed.insert(id);
+            }
         }
     }
+    pub fn dismissed_len(&self) -> usize {
+        self.dismissed.len()
+    }
     pub fn block(&mut self, id: &str) {
-        if clean_id(id).is_some() && self.blocked.len() < MAX_BLOCKED {
-            self.blocked.insert(id.to_string());
+        if let Some(id) = clean_id(id) {
+            if self.blocked.contains(&id) || self.blocked.len() < MAX_BLOCKED {
+                self.blocked.insert(id);
+            }
         }
     }
     pub fn unblock(&mut self, id: &str) {
-        self.blocked.remove(id);
+        if let Some(id) = clean_id(id) {
+            self.blocked.remove(&id);
+        }
     }
     pub fn is_blocked(&self, id: &str) -> bool {
-        self.blocked.contains(id)
+        clean_id(id).is_some_and(|id| self.blocked.contains(&id))
     }
     /// Top items for the Recommended section, best frecency first.
     /// `exclude` drops already-pinned apps so Start never shows the
@@ -734,9 +748,7 @@ impl Recommended {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> Recommended {
-        std::fs::read_to_string(path)
-            .map(|t| Recommended::from_text(&t))
-            .unwrap_or_else(|_| Recommended::new())
+        Recommended::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 
@@ -1062,5 +1074,52 @@ mod proof4_tests {
         let back = StartPins::from_text(&s.to_text());
         assert!(back.is_pinned("a,b"), "{:?}", back.pins());
         assert_eq!(back.grid().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_pin_dismiss_canonical_ids_and_dismissed_cap() {
+        let mut pins = StartPins::new();
+        pins.pin(" files ", "Files").unwrap();
+        assert!(pins.is_pinned(" files "));
+        assert!(pins.unpin(" files ").is_ok());
+        let mut r = Recommended::new();
+        r.record_open("files", "Files", RecentKind::App, 100);
+        r.dismiss(" files ");
+        assert!(
+            r.top(100, 10, &BTreeSet::new()).is_empty(),
+            "padded dismiss missed"
+        );
+        for i in 0..(MAX_DISMISSED + 50) {
+            r.dismiss(&format!("app{i}"));
+        }
+        assert!(r.dismissed_len() <= MAX_DISMISSED);
+        r.block(" mail ");
+        assert!(r.is_blocked("mail") && r.is_blocked(" mail "));
+        r.unblock(" mail ");
+        assert!(!r.is_blocked("mail"));
+    }
+}
+
+#[cfg(test)]
+mod proof7c_tests {
+    use super::*;
+    #[test]
+    fn proof7_oversized_store_file_not_slurped() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pins.txt");
+        let mut pins = StartPins::new();
+        pins.pin("files", "Files").unwrap();
+        let mut text = pins.to_text();
+        text.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&path, text).unwrap();
+        let loaded = StartPins::load_from(&path);
+        assert!(loaded.pins().is_empty(), "oversized file was parsed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

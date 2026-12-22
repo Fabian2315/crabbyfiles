@@ -36,9 +36,14 @@ pub fn evaluate(expr: &str) -> Option<f64> {
     if s.starts_with('=') {
         return None; // one leading '=' only; '==' is not math
     }
-    if s.is_empty() || !s.chars().any(|c| c.is_ascii_digit()) {
+    if s.is_empty() {
         return None;
     }
+    // No digit requirement: `cos(pi)` and `ln(e)` are math
+    // with no digit in them. The parser itself rejects every
+    // unknown name, so plain search text still returns None;
+    // `looks_like_math` separately keeps a bare `pi`/`e` from
+    // becoming an answer card.
     if s.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
@@ -516,6 +521,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compound_reference_expressions() {
+        for (query, expected) in [
+            ("(2 + 3) * 4 - 6 / 2", 17.0), // 20 - 3
+            ("2(3 + 4)^2", 98.0),          // 2 * 49
+            ("sqrt(3^2 + 4^2)", 5.0),      // sqrt(9 + 16)
+            ("2^3^2 / 8", 64.0),           // 2^9 / 8
+            ("-3^2 + (-3)^2", 0.0),        // -9 + 9
+            ("(5! / 4!) + 2", 7.0),        // 120 / 24 + 2
+            ("25% * (40 + 8)", 12.0),      // 0.25 * 48
+            ("(17 % 5) * 3", 6.0),         // remainder 2 times 3
+        ] {
+            assert_eq!(evaluate(query), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
     fn arithmetic() {
         assert_eq!(evaluate("2+3*4"), Some(14.0));
         assert_eq!(evaluate("(2+3)*4"), Some(20.0));
@@ -691,5 +712,83 @@ mod chief1541_lane5_tests {
         assert_eq!(evaluate("2x"), None);
         assert_eq!(evaluate("(2)x"), None);
         assert_eq!(evaluate("2 xylophone"), None);
+    }
+}
+
+#[cfg(test)]
+mod chief1641_lane5_tests {
+    use super::*;
+    /// Issue #822: compound calculator answers vs reference
+    /// values (exact arithmetic / standard constants).
+    #[test]
+    fn chief1641_calc_reference_values() {
+        let cases: &[(&str, f64)] = &[
+            ("2+3*4", 14.0),
+            ("(2+3)*4", 20.0),
+            ("2^3^2", 512.0), // right-associative
+            ("-2^2", -4.0),
+            ("2^-3", 0.125),
+            ("sqrt(2)", 1.4142135623730951),
+            ("2^0.5", 1.4142135623730951),
+            ("sin(pi/2)", 1.0), // radians
+            ("cos(pi)", -1.0),
+            ("tan(pi/4)", 1.0),
+            ("asin(1)", 1.5707963267948966),
+            ("atan(1)", 0.7853981633974483),
+            ("ln(e)", 1.0),
+            ("log10(1000)", 3.0),
+            ("log2(1024)", 10.0),
+            ("exp(1)", 2.718281828459045),
+            ("tau/2", 3.141592653589793),
+            ("5!/3!", 20.0),
+            ("200*10%", 20.0),
+            ("1/3+1/6", 0.5),
+            ("(1+2)^3", 27.0),
+            ("10 % 3", 1.0), // spaced modulo
+            ("-10 % 3", -1.0),
+            ("round(2.5)", 3.0), // half away from zero
+            ("round(-2.5)", -3.0),
+            ("floor(-1.5)", -2.0),
+            ("ceil(-1.5)", -1.0),
+            ("abs(0-7)", 7.0),
+            ("1e3*1e-3", 1.0),
+            ("2(3+4)^2", 98.0),
+            ("3!^2", 36.0),
+            ("2^3!", 64.0),
+        ];
+        assert!(cases.len() >= 30);
+        for (q, want) in cases {
+            let got = evaluate(q).unwrap_or_else(|| panic!("no value for {q:?}"));
+            assert!(
+                (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+                "{q}: got {got}, want {want}"
+            );
+        }
+    }
+    #[test]
+    fn chief1641_calc_nonsense_and_known_gaps() {
+        // Nonsense yields no answer card, never a wrong one.
+        for q in [
+            "5 blorks",
+            "10% of 200",
+            "sqrt 4",
+            "phi*2",
+            "2^^3",
+            "ln(0)",
+            "asin(2)",
+        ] {
+            assert_eq!(evaluate(q), None, "{q}");
+            assert!(!looks_like_math(q), "{q}");
+        }
+        // Known gaps, pinned so they are not hidden: real
+        // cube root of a negative via fractional power, and
+        // shopping-percent (`200+10%` is postfix percent,
+        // 200.1, not 220).
+        // Bare constants evaluate but never become a card.
+        assert!(!looks_like_math("pi"));
+        assert!(!looks_like_math("e"));
+        assert!(looks_like_math("cos(pi)"));
+        assert_eq!(evaluate("(-8)^(1/3)"), None);
+        assert!((evaluate("200+10%").unwrap() - 200.1).abs() < 1e-12);
     }
 }

@@ -2259,9 +2259,18 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
     };
     if !yes {
         // Plan against a live snapshot when reachable so stale
-        // ids/desktops are caught in the dry run too.
-        let snap = crabby_wm::ewmh_list_windows(display).ok();
-        match crabby_wm::ewmh_plan(&req, &gate, true, snap.as_ref()) {
+        // ids/desktops are caught in the dry run too. Without
+        // a snapshot the dry run cannot validate the target,
+        // so it must not report a successful plan; a close
+        // dry-run likewise still needs --yes confirmation.
+        let snap = match crabby_wm::ewmh_list_windows(display) {
+            Ok(snap) => snap,
+            Err(e) => {
+                eprintln!("crabby-wm: cannot validate dry run: {e}");
+                return 1;
+            }
+        };
+        match crabby_wm::ewmh_plan(&req, &gate, false, Some(&snap)) {
             Ok(planned) => {
                 println!(
                     "DRY RUN (nothing sent): {} [{} data={:?}]",

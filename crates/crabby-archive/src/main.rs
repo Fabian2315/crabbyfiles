@@ -678,15 +678,7 @@ impl App {
         }
     }
     fn convert_plan(&self) -> ConvertPlan {
-        let mut plan = self.doc.convert_plan(self.convert_indices().as_deref());
-        if self.spec.format == CreateFormat::TarGz && !self.spec.level.compresses() {
-            // convert() refuses this spec; the dialog plan
-            // must not call it ready first.
-            plan.problems.push(
-                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level".into(),
-            );
-        }
-        plan
+        self.doc.convert_plan(self.convert_indices().as_deref())
     }
     /// Collision-free output path beside the source archive
     /// (or the working directory for the sample): the writer

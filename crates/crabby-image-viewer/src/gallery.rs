@@ -110,7 +110,17 @@ fn scan_dir_sorted(dir: &Path) -> (Vec<PathBuf>, bool) {
     // allocation before the 5k gallery cap applied.
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     let mut truncated = false;
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    // An unreadable/missing directory is an incomplete
+    // scan, not an empty complete one: callers surface
+    // `truncated` as "could not look at everything".
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => Some(entries),
+        Err(_) => {
+            truncated = true;
+            None
+        }
+    };
+    if let Some(entries) = entries {
         for (examined, entry) in entries.enumerate() {
             if examined >= MAX_DIR_ENTRIES {
                 truncated = true;

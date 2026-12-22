@@ -431,6 +431,60 @@ pub struct Address {
     pub email: String,
 }
 
+/// Strip RFC 5322 comments (CFWS) outside quoted strings,
+/// replacing each with one space so tokens never join across a
+/// comment. `None` on an unterminated comment/quote: the tail
+/// is not something another reader would agree on.
+fn strip_address_comments(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth = 0i32;
+    for ch in raw.chars() {
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => {}
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+            continue;
+        }
+        if escaped {
+            // Quoted-pair: data, not syntax (so `\\` does not
+            // leave the next quote escaped).
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                out.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                out.push(ch);
+            }
+            '(' if !in_quotes => comment_depth = 1,
+            _ => out.push(ch),
+        }
+    }
+    if in_quotes || comment_depth > 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
@@ -444,7 +498,18 @@ impl Address {
     /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
     /// <user@example.com>` or a bare `user@example.com`.
     pub fn parse(raw: &str) -> Option<Address> {
-        let raw = raw.trim_matches([' ', '\t']);
+        // Comments are CFWS: `alice@example.com (Alice)` and
+        // `Alice (the boss) <alice@example.com>` are one
+        // mailbox. A comment after the closing '>' stays
+        // refused (proof83): trailing material after an angle
+        // address is not one address another reader agrees on.
+        if let Some(gt) = raw.rfind('>') {
+            if !raw[gt + 1..].trim_matches([' ', '\t']).is_empty() {
+                return None;
+            }
+        }
+        let stripped = strip_address_comments(raw)?;
+        let raw = stripped.trim_matches([' ', '\t']);
         if raw.is_empty() {
             return None;
         }
@@ -618,6 +683,10 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     let mut depth = 0i32;
     let mut comment_depth = 0i32;
     let mut escaped = false;
+    // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
+    // before ':' is not an address, ';' closes the group. A
+    // ';' outside a group is the Outlook separator spelling.
+    let mut in_group = false;
     for ch in raw.chars() {
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
@@ -661,6 +730,23 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             '>' if !in_quotes => {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
+            }
+            ':' if !in_quotes && depth <= 0 && !in_group => {
+                // Group label (possibly quoted, handled above):
+                // discard it; members follow until ';'.
+                cur.clear();
+                in_group = true;
+            }
+            ';' if !in_quotes && depth <= 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                in_group = false;
+                if parts.len() >= MAX_ADDRESSES_PER_FIELD {
+                    break;
+                }
             }
             ',' if !in_quotes && depth <= 0 => {
                 parts.push(std::mem::take(&mut cur));
@@ -3096,11 +3182,16 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
     let mut rest = raw;
     let mut header_bytes = 0usize;
     loop {
-        let (line, next) = match rest.find('\n') {
-            Some(i) => (&rest[..i], &rest[i + 1..]),
+        // CRLF, LF, and bare CR all end a header line: a bare
+        // CR left inside a value is a header-smuggling
+        // disagreement with parsers that split on it.
+        let (line, next) = match rest.find(['\r', '\n']) {
+            Some(i) => {
+                let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                (&rest[..i], &rest[i + nl..])
+            }
             None => (rest, ""),
         };
-        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             return (headers, next);
         }
@@ -3301,15 +3392,40 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Transport padding (RFC 2045 rule 3): WSP before a
+        // line break (or at end of input) is padding added in
+        // transit, never body data; a meant space is `=20`.
+        // Header Q-encoding has no line structure, so it keeps
+        // its spaces.
+        if !header_q && matches!(bytes[i], b' ' | b'\t') {
+            let mut j = i;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] == b'\n' || bytes[j] == b'\r' {
+                i = j;
+                continue;
+            }
+        }
         match bytes[i] {
             b'=' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    // Soft break: exactly `=` + LF.
-                    i += 2;
-                } else if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                    // Soft break: exactly `=` + CRLF. A bare CR
-                    // or a following blank line is data.
-                    i += 3;
+                // Soft break: `=` (+ transport padding) + CRLF
+                // or LF. A bare CR or a following blank line is
+                // data, eaten exactly one break.
+                let mut j = i + 1;
+                if !header_q {
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() && bytes[j] == b'\n' && (j == i + 1 || !header_q) {
+                    i = j + 1;
+                } else if j + 1 < bytes.len()
+                    && bytes[j] == b'\r'
+                    && bytes[j + 1] == b'\n'
+                    && (j == i + 1 || !header_q)
+                {
+                    i = j + 2;
                 } else if i + 2 < bytes.len() {
                     let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
                     if let Ok(v) = u8::from_str_radix(hex, 16) {
@@ -3335,6 +3451,78 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Quoted-printable encode a text body (RFC 2045): CRLF line
+/// endings, soft breaks keep lines <= 75 chars, trailing
+/// space/tab on a logical line is `=20`/`=09` so transport
+/// padding rules cannot eat it. Non-ASCII bytes are encoded,
+/// so the result is pure ASCII.
+pub fn encode_quoted_printable(input: &str) -> String {
+    let mut out = String::new();
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let token: String = match b {
+                b' ' | b'\t' if idx + 1 < bytes.len() => (b as char).to_string(),
+                33..=60 | 62..=126 => (b as char).to_string(),
+                _ => format!("={b:02X}"),
+            };
+            if col + token.len() > 72 && col > 0 {
+                // Soft break; a literal space/tab must not be
+                // left as the last char before it (padding).
+                if out.ends_with(' ') || out.ends_with('\t') {
+                    let pad = out.pop().unwrap();
+                    out.push_str(if pad == ' ' { "=20" } else { "=09" });
+                }
+                out.push_str("=\r\n");
+                col = 0;
+            }
+            col += token.len();
+            out.push_str(&token);
+        }
+        if lines.peek().is_some() {
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Whether a text body cannot go out as raw 8bit without
+/// risking corruption: a line over the RFC 5322 998-octet
+/// limit (900 leaves margin), trailing WSP a relay may strip
+/// as transport padding, or control bytes other than tab.
+pub(crate) fn text_body_needs_quoted_printable(body: &str) -> bool {
+    body.split('\n').any(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        line.len() > 900
+            || line.ends_with([' ', '\t'])
+            || line.chars().any(|c| c.is_control() && c != '\t')
+    })
+}
+
+/// RFC 2231 parameter value for a possibly non-ASCII filename:
+/// ASCII stays a quoted string, non-ASCII becomes
+/// `name*=utf-8''percent-encoded` (never raw UTF-8 in a
+/// parameter, which strict parsers mangle).
+pub(crate) fn mime_filename_param(name: &str, filename: &str) -> String {
+    if filename.is_ascii() {
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name}=\"{escaped}\"")
+    } else {
+        let mut encoded = String::new();
+        for b in filename.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        format!("{name}*=utf-8''{encoded}")
+    }
 }
 
 /// Leap-5 single-byte charsets beyond the original set:
@@ -3486,22 +3674,38 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
         .trim()
         .to_ascii_lowercase()
         .replace('_', "-");
+    // `iso-8859-1:1987` carries a version suffix, not a
+    // different charset.
+    let cs = cs.split(':').next().unwrap_or("").trim().to_string();
     let cs = match cs.as_str() {
-        "utf8" | "x-utf-8" => "utf-8".to_string(),
+        "utf8" | "x-utf-8" | "unicode-1-1-utf-8" | "utf-8-mac" => "utf-8".to_string(),
         "ascii" | "us-ascii" | "iso-ir-6" | "ansi-x3.4-1968" => "us-ascii".to_string(),
-        "latin1" | "iso8859-1" | "iso88591" | "iso-8859" => "iso-8859-1".to_string(),
+        "latin1" | "latin-1" | "iso8859-1" | "iso88591" | "iso-8859" | "cp819" | "ibm819"
+        | "csisolatin1" | "iso-ir-100" | "l1" => "iso-8859-1".to_string(),
         "latin9" | "iso8859-15" => "iso-8859-15".to_string(),
-        "cp1252" | "x-cp1252" | "windows1252" => "windows-1252".to_string(),
-        "latin2" | "iso8859-2" | "iso88592" => "iso-8859-2".to_string(),
-        "cyrillic" | "iso8859-5" | "iso88595" => "iso-8859-5".to_string(),
-        "greek" | "iso8859-7" | "iso88597" | "ecma-118" => "iso-8859-7".to_string(),
-        "latin5" | "turkish" | "iso8859-9" | "iso88599" => "iso-8859-9".to_string(),
+        "cp1252" | "x-cp1252" | "windows1252" | "ms1252" => "windows-1252".to_string(),
+        "latin2" | "latin-2" | "iso8859-2" | "iso88592" | "csisolatin2" | "iso-ir-101" => {
+            "iso-8859-2".to_string()
+        }
+        "cyrillic" | "iso8859-5" | "iso88595" | "csisolatincyrillic" | "iso-ir-144" => {
+            "iso-8859-5".to_string()
+        }
+        "greek" | "iso8859-7" | "iso88597" | "ecma-118" | "csisolatingreek" | "iso-ir-126" => {
+            "iso-8859-7".to_string()
+        }
+        "latin5" | "latin-5" | "turkish" | "iso8859-9" | "iso88599" | "csisolatin5"
+        | "iso-ir-148" => "iso-8859-9".to_string(),
         "cp1250" | "x-cp1250" | "windows1250" => "windows-1250".to_string(),
         "cp1251" | "x-cp1251" | "windows1251" => "windows-1251".to_string(),
         "koi8" | "cskoi8r" => "koi8-r".to_string(),
         other => other.to_string(),
     };
     match cs.as_str() {
+        // A UTF-8 BOM is framing, not body text.
+        "utf-8" => {
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+                .into_owned()
+        }
         "us-ascii" => bytes
             .iter()
             .map(|&b| if b < 0x80 { b as char } else { '\u{fffd}' })
@@ -3755,7 +3959,57 @@ fn parse_id_list(raw: &str) -> Vec<String> {
 /// RFC 2231 forms are folded in: `filename*=utf-8''%E2%82%AC.txt`
 /// and continuations `filename*0*=...; filename*1*=...` both
 /// surface as plain `filename`. At most 32 params, first wins.
+/// Strip RFC 2045 comments outside quoted strings (a comment
+/// may sit anywhere CFWS may: `text/plain (note); charset=x`,
+/// `boundary=(note)"BB"`). Replaced by one space; an
+/// unterminated comment drops the rest of the value.
+fn strip_mime_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth = 0i32;
+    for ch in raw.chars() {
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => {}
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                out.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                out.push(ch);
+            }
+            '(' if !in_quotes => comment_depth = 1,
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
+    let raw = strip_mime_comments(&raw.chars().take(16 * 1024).collect::<String>());
+    let raw = raw.as_str();
     // Split on ';' outside quotes.
     let mut segments: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -3783,10 +4037,29 @@ fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
         }
     }
     segments.push(cur);
+    // `multipart / mixed` is the same type with CFWS around
+    // the slash; anything that is not a token/token pair is
+    // not a type another reader would agree on, so it reads
+    // as the RFC 2045 default text/plain. (Disposition values
+    // parsed through here ignore the main value.)
     let main = segments
         .first()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .and_then(|v| {
+            let (t, sub) = v.split_once('/')?;
+            let (t, sub) = (
+                t.trim().to_ascii_lowercase(),
+                sub.trim().to_ascii_lowercase(),
+            );
+            let token = |x: &str| {
+                !x.is_empty()
+                    && x.len() <= 64
+                    && x.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                    })
+            };
+            (token(&t) && token(&sub)).then(|| format!("{t}/{sub}"))
+        })
         .unwrap_or_else(|| "text/plain".to_string());
     let mut raw_params: Vec<(String, String)> = Vec::new();
     for seg in segments.iter().skip(1).take(64) {
@@ -3950,7 +4223,25 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
     let mut parts: Vec<&str> = Vec::new();
     let mut current: Option<usize> = None; // byte offset of part start
     let mut pos = 0usize;
-    for line in body.split_inclusive('\n') {
+    // Lines end CRLF, LF, or bare CR (the same agreement as
+    // the header block, so a delimiter cannot hide from one
+    // reader and split for another).
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                lines.push(&rest[..i + nl]);
+                rest = &rest[i + nl..];
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    for line in lines {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix(&marker) {
             let rest_trim = rest.trim_end_matches([' ', '\t']);
@@ -3959,11 +4250,10 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
                     // Part content ends before the CRLF that
                     // precedes this delimiter line.
                     let mut end = pos;
-                    if body[..end].ends_with('\n') {
+                    if body[..end].ends_with("\r\n") {
+                        end -= 2;
+                    } else if body[..end].ends_with(['\r', '\n']) {
                         end -= 1;
-                        if body[..end].ends_with('\r') {
-                            end -= 1;
-                        }
                     }
                     parts.push(&body[start..end.max(start)]);
                 }
@@ -4031,13 +4321,20 @@ pub struct ParsedMessage {
     pub list_subscribe: Option<String>,
 }
 
-fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
-    match encoding
-        .unwrap_or("7bit")
-        .trim()
+/// `Base64 (generated by X)`, `quoted-printable;`: the
+/// encoding is one token; comments/CFWS around it are not
+/// part of its name.
+fn normalize_transfer_encoding(encoding: Option<&str>) -> String {
+    let raw = strip_mime_comments(encoding.unwrap_or("7bit"));
+    raw.split([';', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
         .to_ascii_lowercase()
-        .as_str()
-    {
+}
+
+fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
+    match normalize_transfer_encoding(encoding).as_str() {
         "base64" => base64_decode(body).unwrap_or_else(|| body.as_bytes().to_vec()),
         "quoted-printable" => decode_quoted_printable(body, false),
         _ => body.as_bytes().to_vec(),
@@ -4050,7 +4347,7 @@ fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
 /// decoded then truncated (their encoded form is already in
 /// memory as part of the raw message).
 fn decode_transfer_capped(body: &str, encoding: Option<&str>, cap: usize) -> (Vec<u8>, u64) {
-    let enc = encoding.unwrap_or("7bit").trim().to_ascii_lowercase();
+    let enc = normalize_transfer_encoding(encoding);
     if enc == "base64" {
         if let Some(total) = base64_decoded_len(body) {
             if total > cap as u64 {
@@ -4073,12 +4370,7 @@ fn decode_transfer_capped(body: &str, encoding: Option<&str>, cap: usize) -> (Ve
 /// surfaces instead of saving encoded garbage as the file.
 /// `8bit`/`binary` bodies pass through byte-exact.
 pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, String> {
-    match encoding
-        .unwrap_or("7bit")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match normalize_transfer_encoding(encoding).as_str() {
         "base64" => base64_decode(&String::from_utf8_lossy(body))
             .ok_or_else(|| "server returned invalid base64 for this part".to_string()),
         "quoted-printable" => Ok(decode_quoted_printable(
@@ -4123,21 +4415,24 @@ fn collect_parts(
     depth: usize,
     section: &str,
     budget: &mut MimeBudget,
+    default_ctype: &str,
 ) {
     budget.parts += 1;
     if budget.parts > MAX_MIME_PARTS {
         return;
     }
     let (ctype, params) =
-        parse_content_type(get_header(headers, "content-type").unwrap_or("text/plain"));
+        parse_content_type(get_header(headers, "content-type").unwrap_or(default_ctype));
     let disposition = get_header(headers, "content-disposition").unwrap_or("");
-    let filename = param(&params, "name")
-        .map(str::to_string)
-        .or_else(|| {
-            let (_, dparams) = parse_content_type(disposition);
-            param(&dparams, "filename").map(str::to_string)
-        })
-        .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
+    // Content-Disposition filename is authoritative; the
+    // Content-Type name parameter is the fallback.
+    let filename = {
+        let (_, dparams) = parse_content_type(disposition);
+        param(&dparams, "filename")
+            .map(str::to_string)
+            .or_else(|| param(&params, "name").map(str::to_string))
+    }
+    .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
     let encoding = get_header(headers, "content-transfer-encoding");
     let disposition_attachment = disposition
         .trim()
@@ -4160,6 +4455,14 @@ fn collect_parts(
                     format!("{section}.{index}")
                 };
                 let (ph, pbody) = parse_headers(chunk);
+                // RFC 2046: multipart/digest parts default to
+                // message/rfc822, every other multipart to
+                // text/plain.
+                let child_default = if ctype == "multipart/digest" {
+                    "message/rfc822"
+                } else {
+                    "text/plain"
+                };
                 collect_parts(
                     &ph,
                     pbody,
@@ -4170,6 +4473,7 @@ fn collect_parts(
                     depth + 1,
                     &child,
                     budget,
+                    child_default,
                 );
             }
             return;
@@ -4373,6 +4677,7 @@ fn collect_parts_owned(
         depth,
         section,
         budget,
+        "text/plain",
     );
 }
 
@@ -4398,6 +4703,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         0,
         "",
         &mut budget,
+        "text/plain",
     );
     let from = decoded("from").and_then(|v| Address::parse(&v));
     let reply_to = decoded("reply-to").and_then(|v| Address::parse(&v));

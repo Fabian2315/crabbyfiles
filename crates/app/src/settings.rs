@@ -569,6 +569,11 @@ pub(crate) struct AppSettings {
     pub auto_backup: bool,
     /// No settings file existed at load (true first run). Not persisted.
     pub first_run: bool,
+    /// The settings file could not be safely interpreted (corrupt,
+    /// unreadable, or a future/invalid `meta.schema_version`):
+    /// defaults are in use and `save` refuses to overwrite the
+    /// original. Not persisted.
+    pub schema_blocked: bool,
 }
 
 impl Default for AppSettings {
@@ -633,6 +638,7 @@ impl Default for AppSettings {
             bounce_keys_window_ms: 500,
             auto_backup: true,
             first_run: false,
+            schema_blocked: false,
         }
     }
 }
@@ -849,33 +855,189 @@ fn string_array(cfg: &Config, path: &str) -> Vec<String> {
 /// are used and a later save overwrites it. A missing file is a
 /// first run, not corruption. Returns the parsed config (empty
 /// on any failure, so startup never bricks on settings).
+#[cfg(test)]
 fn read_settings_config(path: &Path) -> Config {
+    read_settings_config_state(path).0
+}
+
+/// As [`read_settings_config`], plus whether an existing file was
+/// unreadable/corrupt/oversized/non-regular. A blocked file is
+/// preserved (`.corrupt-backup` where copying is safe) and a later
+/// save must refuse to overwrite it: defaults in memory must never
+/// destroy the only copy of settings this build cannot interpret.
+/// A missing file is a first run, not blocked.
+fn read_settings_config_state(path: &Path) -> (Config, bool) {
     let text = match std::fs::metadata(path) {
         // A directory/FIFO/device at the settings path is not a
         // corrupt settings file: never read it (a FIFO read
         // would block startup) and never preserve it as a
-        // `.corrupt-backup` copy.
-        Ok(meta) if !meta.is_file() => return Config::default(),
+        // `.corrupt-backup` copy. It still blocks saving: a
+        // rename over it would destroy whatever it is.
+        Ok(meta) if !meta.is_file() => return (Config::default(), true),
         Ok(meta) if meta.len() > crabby_core::library::MAX_SIDECAR_BYTES => {
             crabby_core::library::preserve_unreadable(path);
-            return Config::default();
+            return (Config::default(), true);
         }
         Ok(_) => match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(_) => {
                 crabby_core::library::preserve_unreadable(path);
-                return Config::default();
+                return (Config::default(), true);
             }
         },
-        Err(_) => return Config::default(),
+        Err(_) => return (Config::default(), false),
     };
     match Config::parse(&text) {
-        Ok(cfg) => cfg,
+        Ok(cfg) => (cfg, false),
         Err(_) => {
             crabby_core::library::preserve_unreadable(path);
-            Config::default()
+            (Config::default(), true)
         }
     }
+}
+
+/// Current `meta.schema_version` written to settings.toml.
+/// Version 0 is every pre-versioning file (no `meta` table, or an
+/// explicit 0): canonical keys plus legacy shell-era aliases
+/// (`personalization.*`, `display.scale_pct`, `power.plan`, ...).
+/// A file from a newer build (version above this) or with a
+/// malformed version value fails closed: defaults in memory, and
+/// saving refuses to overwrite it, so a downgrade never silently
+/// rewrites settings whose semantics this build does not know.
+/// Unknown keys are preserved at every version.
+pub(crate) const SETTINGS_SCHEMA_VERSION: i64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchemaState {
+    /// Pre-versioning file; aliases migrate to canonical keys.
+    Legacy,
+    Current,
+    /// Written by a newer build; do not interpret or overwrite.
+    Future(i64),
+    /// Version present but not a non-negative integer.
+    Invalid,
+}
+
+fn schema_state(cfg: &Config) -> SchemaState {
+    match cfg.get("meta.schema_version") {
+        None => SchemaState::Legacy,
+        Some(ConfigValue::Integer(0)) => SchemaState::Legacy,
+        Some(ConfigValue::Integer(v)) if *v == SETTINGS_SCHEMA_VERSION => SchemaState::Current,
+        Some(ConfigValue::Integer(v)) if *v > SETTINGS_SCHEMA_VERSION => SchemaState::Future(*v),
+        Some(_) => SchemaState::Invalid,
+    }
+}
+
+/// Migrate a legacy (v0) config in place to the current schema:
+/// fill each canonical key from its legacy alias only when the
+/// canonical key is absent and the alias value is exactly valid
+/// (canonical always wins; invalid aliases are left untouched,
+/// never laundered), keep legacy and unknown keys, then stamp
+/// the current version. Current files are untouched; future or
+/// invalid files are returned unmutated. Idempotent.
+pub(crate) fn migrate_settings_config(cfg: &mut Config) -> SchemaState {
+    let state = schema_state(cfg);
+    if state != SchemaState::Legacy {
+        return state;
+    }
+    let s = |v: &str| ConfigValue::String(v.to_string());
+    // String aliases with an exact valid-id set, optionally mapped.
+    let fill_str = |cfg: &mut Config, canonical: &str, legacy: &str, map: &[(&str, &str)]| {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_string(legacy) {
+                if let Some((_, mapped)) = map.iter().find(|(from, _)| *from == v) {
+                    let mapped = mapped.to_string();
+                    cfg.set(canonical, s(&mapped));
+                }
+            }
+        }
+    };
+    fill_str(
+        cfg,
+        "appearance.theme",
+        "personalization.theme",
+        &[("light", "light"), ("dark", "dark"), ("glass", "glass")],
+    );
+    fill_str(
+        cfg,
+        "appearance.accent",
+        "personalization.accent",
+        &[
+            ("orange", "#EA580C"),
+            ("blue", "#0067C0"),
+            ("green", "#16A34A"),
+            ("purple", "#7C3AED"),
+        ],
+    );
+    // Density: shell preset ids first, then the mirrored
+    // personalization key (canonical density ids).
+    fill_str(
+        cfg,
+        "appearance.density",
+        "appearance.density_preset",
+        &[
+            ("compact", "compact"),
+            ("default", "comfortable"),
+            ("spacious", "spacious"),
+            ("large", "spacious"),
+        ],
+    );
+    fill_str(
+        cfg,
+        "appearance.density",
+        "personalization.density",
+        &[
+            ("compact", "compact"),
+            ("comfortable", "comfortable"),
+            ("spacious", "spacious"),
+        ],
+    );
+    fill_str(
+        cfg,
+        "power.mode",
+        "power.plan",
+        &[
+            ("saver", "saver"),
+            ("balanced", "balanced"),
+            ("performance", "performance"),
+        ],
+    );
+    // Integer / bool aliases, same type on both sides. Range
+    // clamping stays with the loader, exactly as for canonical
+    // values, so migration cannot change a value's meaning.
+    for (canonical, legacy) in [
+        ("appearance.ui_scale_pct", "display.scale_pct"),
+        ("appearance.text_scale_pct", "accessibility.text_scale_pct"),
+    ] {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_int(legacy) {
+                cfg.set(canonical, ConfigValue::Integer(v));
+            }
+        }
+    }
+    for (canonical, legacy) in [
+        ("behavior.reduce_motion", "accessibility.reduce_motion"),
+        ("accessibility.large_pointer", "accessibility.large_cursor"),
+        ("updates.check_on_startup", "update.auto"),
+    ] {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_bool(legacy) {
+                cfg.set(canonical, ConfigValue::Bool(v));
+            }
+        }
+    }
+    // Language: shell `time.language` tags canonicalize through
+    // the same grammar the loader applies to the canonical key.
+    if cfg.get("appearance.language").is_none() {
+        if let Some(v) = cfg.get_string("time.language").and_then(canonical_language) {
+            cfg.set("appearance.language", s(&v));
+        }
+    }
+    cfg.set(
+        "meta.schema_version",
+        ConfigValue::Integer(SETTINGS_SCHEMA_VERSION),
+    );
+    state
 }
 
 /// Trim, drop empties/duplicates/hostile-or-overlong items,
@@ -900,15 +1062,34 @@ fn clean_string_list(items: Vec<String>, cap: usize) -> Vec<String> {
 
 impl AppSettings {
     pub(crate) fn load() -> Self {
-        let path = settings_path();
+        Self::load_from(&settings_path())
+    }
+
+    pub(crate) fn load_from(path: &Path) -> Self {
         let first_run = !path.exists();
-        let cfg = read_settings_config(&path);
+        let (cfg, blocked_file) = read_settings_config_state(path);
         let mut settings = Self::from_config(&cfg);
         settings.first_run = first_run;
+        settings.schema_blocked |= blocked_file;
         settings
     }
 
     pub(crate) fn from_config(cfg: &Config) -> Self {
+        // Interpret through the schema gate: legacy files read
+        // with their aliases migrated; future/invalid files fail
+        // closed to defaults (their key semantics are not this
+        // build's to guess) and block saving over them.
+        let mut migrated = cfg.clone();
+        match migrate_settings_config(&mut migrated) {
+            SchemaState::Legacy | SchemaState::Current => {}
+            SchemaState::Future(_) | SchemaState::Invalid => {
+                return AppSettings {
+                    schema_blocked: true,
+                    ..AppSettings::default()
+                };
+            }
+        }
+        let cfg = &migrated;
         let d = AppSettings::default();
         Self {
             theme_pref: cfg
@@ -1067,6 +1248,7 @@ impl AppSettings {
                 .clamp(50, 5000),
             auto_backup: cfg.get_bool("recovery.auto_backup").unwrap_or(true),
             first_run: false,
+            schema_blocked: false,
         }
     }
 
@@ -1266,6 +1448,16 @@ impl AppSettings {
             ConfigValue::Integer(self.bounce_keys_window_ms.clamp(50, 5000)),
         );
         cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
+        // Stamp the schema this build writes, but never downgrade
+        // a future/invalid stamp already in the document: that
+        // file belongs to semantics this build does not know.
+        match schema_state(cfg) {
+            SchemaState::Legacy | SchemaState::Current => cfg.set(
+                "meta.schema_version",
+                ConfigValue::Integer(SETTINGS_SCHEMA_VERSION),
+            ),
+            SchemaState::Future(_) | SchemaState::Invalid => {}
+        }
     }
 
     pub(crate) fn smb_options(&self) -> crabby_core::SmbOptions {
@@ -1285,8 +1477,26 @@ impl AppSettings {
 
     /// Persist, preserving unknown keys already in the file.
     pub(crate) fn save(&self) {
-        let path = settings_path();
-        let mut cfg = read_settings_config(&path);
+        let _ = self.save_to(&settings_path());
+    }
+
+    /// Persist to `path`; false when nothing was written. Fails
+    /// closed without overwriting when the existing file is
+    /// corrupt/unreadable/non-regular or carries a future/invalid
+    /// schema version (re-checked at save time, so a file swapped
+    /// in after load is protected too). Legacy files migrate on
+    /// save: aliases fill canonical keys, unknown keys survive.
+    pub(crate) fn save_to(&self, path: &Path) -> bool {
+        let (mut cfg, blocked_file) = read_settings_config_state(path);
+        if blocked_file
+            || matches!(
+                schema_state(&cfg),
+                SchemaState::Future(_) | SchemaState::Invalid
+            )
+        {
+            return false;
+        }
+        migrate_settings_config(&mut cfg);
         self.apply_to_config(&mut cfg);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1297,7 +1507,7 @@ impl AppSettings {
         // Exclusive-create unique temp: never write through a
         // pre-planted file/symlink at a guessed name.
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mut tmp = path.clone();
+        let mut tmp = path.to_path_buf();
         let written = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut file = None;
@@ -1333,9 +1543,11 @@ impl AppSettings {
             file.write_all(cfg.serialize().as_bytes())?;
             file.sync_all()
         })();
-        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        if written.is_err() || std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
     pub(crate) fn accent_color(&self) -> Color {
@@ -4426,8 +4638,8 @@ mod tests {
     #[test]
     fn explorer_theme_carries_crabby_identity() {
         // Default accent is crab orange, and every theme's surfaces
-        // come from the shared suite palette (warm paper / harbor
-        // navy / glass), never the generic grey/blue defaults.
+        // come from the shared suite palette (neutral mica /
+        // charcoal / glass), never the generic grey/blue defaults.
         assert_eq!(AppSettings::default().accent_hex, "#EA580C");
         for (pref, kind) in [
             (ThemePref::Light, ui::ThemeKind::Light),
@@ -4464,8 +4676,9 @@ mod tests {
             let sel = t.surface_selected.blend_over(content);
             assert!(t.text.contrast_ratio(sel) >= 4.5, "{pref:?} selection");
         }
-        // Light and Dark are visibly different materials, and Dark
-        // is harbor navy (blue-dominant), not neutral grey.
+        // Light and Dark are visibly different materials, both
+        // neutral OS surfaces (mica / charcoal) per the neutral
+        // design system; crab identity rides the accent.
         let light = AppSettings {
             theme_pref: ThemePref::Light,
             ..AppSettings::default()
@@ -4477,8 +4690,10 @@ mod tests {
         }
         .theme();
         assert_ne!(light.background, dark.background);
-        assert!(dark.background.b > dark.background.r + 20);
-        assert!(light.background.r > light.background.b);
+        assert!(dark.background.r.abs_diff(dark.background.b) <= 8);
+        assert!(light.background.r.abs_diff(light.background.b) <= 8);
+        assert!(dark.background.r < 64);
+        assert!(light.background.r > 200);
     }
 
     #[test]
@@ -4673,5 +4888,209 @@ mod tests {
             AppSettings::from_config(&cfg).update_manifest_url,
             "https://example.com:8443/a%20b.json?x=1"
         );
+    }
+
+    // ---- schema versioning / migration (lane5 1741) ----
+
+    #[test]
+    fn chief1741_legacy_v0_aliases_migrate_semantics_preserved() {
+        // Generated old-version (unversioned v0, shell-legacy keys
+        // only) settings: migrate -> canonical semantics preserved,
+        // legacy + unknown keys kept, migration idempotent.
+        let themes = ["light", "dark", "glass"];
+        let accents = [
+            ("orange", "#EA580C"),
+            ("blue", "#0067C0"),
+            ("green", "#16A34A"),
+            ("purple", "#7C3AED"),
+        ];
+        let presets = [
+            ("compact", Density::Compact),
+            ("default", Density::Comfortable),
+            ("spacious", Density::Spacious),
+            ("large", Density::Spacious),
+        ];
+        let mut seed = 0x1741_5eed_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..120 {
+            let theme = themes[(next() % 3) as usize];
+            let (accent_name, accent_hex) = accents[(next() % 4) as usize];
+            let (preset, density) = presets[(next() % 4) as usize];
+            let ui_scale = 75 + (next() % 26) as i64 * 5;
+            let text_scale = 80 + (next() % 30) as i64 * 5;
+            let reduce = next() % 2 == 0;
+            let large_cursor = next() % 2 == 0;
+            let power = ["saver", "balanced", "performance"][(next() % 3) as usize];
+            let auto_update = next() % 2 == 0;
+            let text = format!(
+                "[personalization]\ntheme = \"{theme}\"\naccent = \"{accent_name}\"\n\
+                 [appearance]\ndensity_preset = \"{preset}\"\n\
+                 [display]\nscale_pct = {ui_scale}\n\
+                 [accessibility]\ntext_scale_pct = {text_scale}\nreduce_motion = {reduce}\nlarge_cursor = {large_cursor}\n\
+                 [power]\nplan = \"{power}\"\n[update]\nauto = {auto_update}\n\
+                 [custom]\nkeep_{case} = \"me\"\n"
+            );
+            let mut cfg = Config::parse(&text).unwrap();
+            assert_eq!(
+                migrate_settings_config(&mut cfg),
+                SchemaState::Legacy,
+                "{text}"
+            );
+            assert_eq!(
+                cfg.get_int("meta.schema_version"),
+                Some(SETTINGS_SCHEMA_VERSION)
+            );
+            let s = AppSettings::from_config(&cfg);
+            assert_eq!(s.theme_pref.id(), theme, "{text}");
+            assert_eq!(s.accent_hex, accent_hex, "{text}");
+            assert_eq!(s.density, density, "{text}");
+            assert_eq!(s.ui_scale_pct, ui_scale, "{text}");
+            assert_eq!(s.text_scale_pct, text_scale, "{text}");
+            assert_eq!(s.reduce_motion, reduce, "{text}");
+            assert_eq!(s.large_pointer, large_cursor, "{text}");
+            assert_eq!(s.power_mode, power, "{text}");
+            assert_eq!(s.update_check_on_startup, auto_update, "{text}");
+            assert!(!s.schema_blocked);
+            // Legacy + unknown keys survive; second migration is a no-op.
+            let once = cfg.serialize();
+            assert!(once.contains(&format!("keep_{case}")), "{once}");
+            assert!(once.contains("density_preset"), "{once}");
+            let mut again = Config::parse(&once).unwrap();
+            assert_eq!(migrate_settings_config(&mut again), SchemaState::Current);
+            assert_eq!(again.serialize(), once);
+            // Round-trip through save form keeps semantics.
+            let mut saved = Config::parse(&once).unwrap();
+            s.apply_to_config(&mut saved);
+            let back = AppSettings::from_config(&Config::parse(&saved.serialize()).unwrap());
+            assert_eq!(back.theme_pref.id(), theme);
+            assert_eq!(back.density, density);
+            assert_eq!(back.ui_scale_pct, ui_scale);
+        }
+    }
+
+    #[test]
+    fn chief1741_canonical_wins_and_invalid_legacy_not_migrated() {
+        // Canonical key present: legacy alias must not override it.
+        let mut cfg = Config::parse(
+            "[appearance]\ntheme = \"light\"\ndensity = \"compact\"\n[personalization]\ntheme = \"dark\"\n[display]\nscale_pct = 150\n",
+        )
+        .unwrap();
+        cfg.set("appearance.ui_scale_pct", ConfigValue::Integer(100));
+        migrate_settings_config(&mut cfg);
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.theme_pref, ThemePref::Light);
+        assert_eq!(s.density, Density::Compact);
+        assert_eq!(s.ui_scale_pct, 100);
+        // Invalid legacy values are not laundered into canonical keys.
+        let mut cfg = Config::parse(
+            "[personalization]\ntheme = \"neon\"\naccent = \"pink\"\n[appearance]\ndensity_preset = \"custom\"\n[power]\nplan = \"turbo\"\n",
+        )
+        .unwrap();
+        migrate_settings_config(&mut cfg);
+        assert!(cfg.get("appearance.theme").is_none());
+        assert!(cfg.get("appearance.accent").is_none());
+        assert!(cfg.get("appearance.density").is_none());
+        assert!(cfg.get("power.mode").is_none());
+        // Explicit version 0 migrates like unversioned.
+        let mut cfg =
+            Config::parse("[meta]\nschema_version = 0\n[personalization]\ntheme = \"dark\"\n")
+                .unwrap();
+        assert_eq!(migrate_settings_config(&mut cfg), SchemaState::Legacy);
+        assert_eq!(AppSettings::from_config(&cfg).theme_pref, ThemePref::Dark);
+    }
+
+    #[test]
+    fn chief1741_future_and_invalid_schema_fail_closed_no_overwrite() {
+        let dir = std::env::temp_dir().join(format!("crabby-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            (
+                "future",
+                "[meta]\nschema_version = 99\n[appearance]\ntheme = \"dark\"\n[future]\nknob = 7\n",
+            ),
+            (
+                "neg",
+                "[meta]\nschema_version = -1\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "str",
+                "[meta]\nschema_version = \"1\"\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "float",
+                "[meta]\nschema_version = 1.5\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "bool",
+                "[meta]\nschema_version = true\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            ("corrupt", "this is [not toml\n"),
+        ] {
+            let path = dir.join(format!("settings-{name}.toml"));
+            std::fs::write(&path, text).unwrap();
+            // Load: defaults, blocked, file untouched.
+            let s = AppSettings::load_from(&path);
+            assert!(s.schema_blocked, "{name}: {text}");
+            assert_eq!(s.theme_pref, ThemePref::System, "{name}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+            // Save refuses to overwrite the blocked file.
+            let mut changed = AppSettings::default();
+            changed.theme_pref = ThemePref::Dark;
+            assert!(!changed.save_to(&path), "{name}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "{name} overwritten"
+            );
+            // apply_to_config never downgrades a future stamp.
+            if name == "future" {
+                let mut cfg = Config::parse(text).unwrap();
+                assert_eq!(migrate_settings_config(&mut cfg), SchemaState::Future(99));
+                assert_eq!(cfg.serialize(), Config::parse(text).unwrap().serialize());
+                changed.apply_to_config(&mut cfg);
+                assert_eq!(cfg.get_int("meta.schema_version"), Some(99));
+                assert_eq!(cfg.get_int("future.knob"), Some(7));
+            }
+        }
+        // Corrupt original also preserved as backup.
+        assert!(dir.join("settings-corrupt.toml.corrupt-backup").exists());
+        // Legacy + current files save normally and stamp the version.
+        for (name, text) in [
+            (
+                "legacy",
+                "[personalization]\ntheme = \"glass\"\n[custom]\nkeep = 1\n",
+            ),
+            (
+                "current",
+                "[meta]\nschema_version = 1\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            ("fresh", ""),
+        ] {
+            let path = dir.join(format!("settings-{name}.toml"));
+            if name != "fresh" {
+                std::fs::write(&path, text).unwrap();
+            }
+            let s = AppSettings::load_from(&path);
+            assert!(!s.schema_blocked, "{name}");
+            assert!(s.save_to(&path), "{name}");
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let cfg = Config::parse(&saved).unwrap();
+            assert_eq!(
+                cfg.get_int("meta.schema_version"),
+                Some(SETTINGS_SCHEMA_VERSION),
+                "{name}: {saved}"
+            );
+            if name == "legacy" {
+                assert_eq!(cfg.get_string("appearance.theme"), Some("glass"), "{saved}");
+                assert_eq!(cfg.get_int("custom.keep"), Some(1), "{saved}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

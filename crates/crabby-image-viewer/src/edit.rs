@@ -407,10 +407,14 @@ impl EditStack {
     pub fn to_sidecar(&self) -> String {
         let s = self.clamped();
         format!(
-            "crabby-edit 1\ncrop {:.5} {:.5} {:.5} {:.5}\nturns {}\nflip {} {}\nstraighten {:.3}\n\
-             exposure {:.4}\nbrightness {:.4}\ncontrast {:.4}\nhighlights {:.4}\nshadows {:.4}\n\
-             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n\
-             hue {:.3}\ngrayscale {:.4}\nsepia {:.4}\n",
+            // Shortest round-trip float formatting: fixed
+            // decimals quantized small adjustments to zero,
+            // so the applied edit differed from the reloaded
+            // one while reporting success.
+            "crabby-edit 1\ncrop {} {} {} {}\nturns {}\nflip {} {}\nstraighten {}\n\
+             exposure {}\nbrightness {}\ncontrast {}\nhighlights {}\nshadows {}\n\
+             saturation {}\ntemperature {}\ntint {}\nvignette {}\nblacks {}\nwhites {}\n\
+             hue {}\ngrayscale {}\nsepia {}\n",
             s.crop.x,
             s.crop.y,
             s.crop.w,
@@ -1166,6 +1170,15 @@ impl ExportFormat {
     }
 }
 
+/// One channel flattened onto white (PPM/BMP have no alpha;
+/// dropping the alpha byte exported transparent red as
+/// saturated red, unlike the JPEG/PCX paths which flatten).
+fn flattened_channel(px: u32, shift: u32) -> u8 {
+    let a = (px >> 24) & 0xff;
+    let c = (px >> shift) & 0xff;
+    ((c * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
 pub fn encode_ppm(img: &Image) -> Vec<u8> {
     if img.width == 0
         || img.height == 0
@@ -1177,9 +1190,9 @@ pub fn encode_ppm(img: &Image) -> Vec<u8> {
     out.reserve(img.pixels.len() * 3);
     for px in &img.pixels {
         out.extend_from_slice(&[
-            ((px >> 16) & 0xff) as u8,
-            ((px >> 8) & 0xff) as u8,
-            (px & 0xff) as u8,
+            flattened_channel(*px, 16),
+            flattened_channel(*px, 8),
+            flattened_channel(*px, 0),
         ]);
     }
     out
@@ -1222,9 +1235,9 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
         for x in 0..w {
             let px = img.pixel(x, y);
             out.extend_from_slice(&[
-                (px & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                ((px >> 16) & 0xff) as u8,
+                flattened_channel(px, 0),
+                flattened_channel(px, 8),
+                flattened_channel(px, 16),
             ]);
         }
         out.extend(std::iter::repeat(0u8).take(pad));

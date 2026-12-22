@@ -748,21 +748,29 @@ fn zip64_extra(extra: &[u8], need: [bool; 4]) -> [Option<u64>; 4] {
 }
 
 /// Judge one header's extra field for the Info-ZIP Unicode
-/// Path extra (0x7075) and duplicate singleton extras.
-/// Some extractors prefer the Unicode-path twin over the
-/// header name, so a twin naming a different destination
-/// is a checker/extractor split; duplicate singleton
-/// extras (UT timestamps, NTFS, Unicode path/comment) are
-/// first-wins vs last-wins splits. ZIP64/AES duplicates
-/// are judged by their own walks.
+/// Path extra (0x7075), duplicate singleton extras, and the
+/// internal shape of the timestamp/ownership extras readers
+/// actually consume (UT 0x5455, NTFS 0x000a, Unicode
+/// Comment 0x6375, Unix UID/GID 0x7875). Some extractors
+/// prefer the Unicode-path twin over the header name, so a
+/// twin naming a different destination is a checker/
+/// extractor split; duplicate singleton extras are
+/// first-wins vs last-wins splits; a UT/NTFS/unix body
+/// whose declared subfields run past its length is read as
+/// different metadata (or rejected) by different readers.
+/// ZIP64/AES duplicates are judged by their own walks.
+/// `comment_bytes` is the central comment the Unicode
+/// Comment twin CRCs over (`None` for a local header,
+/// which has no comment field to twin).
 fn judge_extra_singletons(
     extra: &[u8],
     name_bytes: &[u8],
+    comment_bytes: Option<&[u8]>,
     name: &str,
     where_: &str,
     f: &mut Findings,
 ) {
-    const SINGLETONS: [u16; 4] = [0x5455, 0x000a, 0x7075, 0x6375];
+    const SINGLETONS: [u16; 6] = [0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855];
     let mut seen: Vec<u16> = Vec::new();
     let mut at = 0usize;
     while at + 4 <= extra.len() {
@@ -782,6 +790,110 @@ fn judge_extra_singletons(
                 );
             }
             seen.push(tag);
+        }
+        match tag {
+            0x5455 => {
+                // UT: flags byte, then 4-byte times for each
+                // set bit (mtime/atime/ctime). The central
+                // copy carries only mtime; the local copy
+                // carries every claimed time.
+                let claimed = body.first().map(|b| b & 0x07).unwrap_or(0);
+                let full = 1 + 4 * claimed.count_ones() as usize;
+                // Central copies carry only mtime by spec,
+                // but some writers copy the full local body;
+                // either exact shape is readable, a body
+                // shorter than its claimed mtime (or an
+                // in-between length) is not.
+                let shape_ok = if where_ == "central" {
+                    body.len() == full || body.len() == if claimed & 0x01 != 0 { 5 } else { 1 }
+                } else {
+                    body.len() == full
+                };
+                if body.is_empty() || body[0] & !0x07 != 0 || !shape_ok {
+                    f.refusal(
+                        "zip.extra-malformed",
+                        format!(
+                            "entry {name:?} {where_} extended-timestamp extra does not carry the times its flags claim"
+                        ),
+                    );
+                }
+            }
+            0x000a => {
+                // NTFS: 4 reserved bytes, then tag/length
+                // subfields tiling the rest (tag 1 = the
+                // three FILETIMEs, exactly 24 bytes).
+                let mut sub = 4usize;
+                let mut malformed = body.len() < 4;
+                while !malformed && sub < body.len() {
+                    let (Some(sub_tag), Some(sub_len)) = (u16le(body, sub), u16le(body, sub + 2))
+                    else {
+                        malformed = true;
+                        break;
+                    };
+                    let sub_len = sub_len as usize;
+                    if sub + 4 + sub_len > body.len() || (sub_tag == 1 && sub_len != 24) {
+                        malformed = true;
+                        break;
+                    }
+                    sub += 4 + sub_len;
+                }
+                if malformed {
+                    f.refusal(
+                        "zip.extra-malformed",
+                        format!(
+                            "entry {name:?} {where_} NTFS extra subfields do not tile the body"
+                        ),
+                    );
+                }
+            }
+            0x7875 => {
+                // Unix UID/GID: version 1, then size-prefixed
+                // uid and gid, exactly filling the body.
+                let mut off = 1usize;
+                let mut malformed = body.first() != Some(&1);
+                for _ in 0..2 {
+                    if malformed {
+                        break;
+                    }
+                    match body.get(off) {
+                        Some(&size) if size <= 8 && off + 1 + size as usize <= body.len() => {
+                            off += 1 + size as usize;
+                        }
+                        _ => malformed = true,
+                    }
+                }
+                if malformed || off != body.len() {
+                    f.refusal(
+                        "zip.extra-malformed",
+                        format!("entry {name:?} {where_} Unix UID/GID extra is malformed"),
+                    );
+                }
+            }
+            0x6375 => {
+                // Unicode Comment twin, judged like the
+                // Unicode Path twin: shape, CRC over the
+                // header comment, valid UTF-8.
+                let valid_shape = body.len() >= 5 && body[0] == 1;
+                if !valid_shape {
+                    f.refusal(
+                        "zip.unicode-comment-malformed",
+                        format!("entry {name:?} {where_} Unicode-comment extra is malformed"),
+                    );
+                } else if comment_bytes.is_some_and(|c| u32le(body, 1) != Some(crc32(c))) {
+                    f.refusal(
+                        "zip.unicode-comment-mismatch",
+                        format!(
+                            "entry {name:?} {where_} Unicode-comment extra CRC does not match the header comment"
+                        ),
+                    );
+                } else if std::str::from_utf8(&body[5..]).is_err() {
+                    f.refusal(
+                        "zip.unicode-comment-malformed",
+                        format!("entry {name:?} {where_} Unicode-comment extra is not valid UTF-8"),
+                    );
+                }
+            }
+            _ => {}
         }
         if tag == 0x7075 {
             let valid_shape = body.len() >= 5 && body[0] == 1;
@@ -948,7 +1060,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
         // Extra and comment must actually be in the file: a
         // declared extra running over the EOCD silently
         // became an empty extra and audited clean.
-        let (Some(extra), Some(_comment)) = (
+        let (Some(extra), Some(comment)) = (
             data.get(name_at + nl as usize..name_at + nl as usize + el as usize),
             data.get(
                 name_at + nl as usize + el as usize
@@ -1042,7 +1154,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 );
             }
         }
-        judge_extra_singletons(extra, name_bytes, &name, "central", &mut f);
+        judge_extra_singletons(extra, name_bytes, Some(comment), &name, "central", &mut f);
         // WinZip AES (method 99) is only readable with its
         // 0x9901 extra: vendor version AE-1/AE-2, vendor
         // "AE", strength 1-3, and the real compression
@@ -1512,7 +1624,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 if let Some(local_extra) =
                     data.get(local + 30 + local_nl..local + 30 + local_nl + local_el)
                 {
-                    judge_extra_singletons(local_extra, name_bytes, &name, "local", &mut f);
+                    judge_extra_singletons(local_extra, name_bytes, None, &name, "local", &mut f);
                     let local_comp_field = u32le(data, local + 18).unwrap_or(0);
                     let local_uncomp_field = u32le(data, local + 22).unwrap_or(0);
                     let mut at = 0usize;
@@ -1861,6 +1973,30 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
 /// error naming the offset — a lenient parse here is how a
 /// forged `path=` slips past a checker that read a different
 /// record boundary than the extractor.
+/// Strict pax integer: decimal digits only. Rust's `u64`
+/// parser also accepts a leading `+`, which no pax writer
+/// emits and other tar readers reject (the round-6 octal
+/// `+` shape in pax clothing).
+pub(crate) fn pax_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Strict pax timestamp: optional `-`, digits, optional
+/// fractional part. Anything else is a forged override.
+fn pax_time_ok(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let (whole, frac) = match text.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (text, None),
+    };
+    !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let mut pos = 0usize;
@@ -1907,6 +2043,12 @@ pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String
         let value = &body[eq + 1..];
         if value.contains(&0) {
             return Err(format!("pax record at {pos} value contains NUL"));
+        }
+        // Control bytes (an embedded newline above all) in a
+        // value forge extra lines in every surface that
+        // shows the override; no pax value needs them.
+        if value.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            return Err(format!("pax record at {pos} value contains control bytes"));
         }
         // Pax values are UTF-8 by spec; a lossy rendering
         // of path=/linkpath= is a different name than the
@@ -1981,6 +2123,11 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     let mut pos = 0usize;
     let mut pending_name: Option<String> = None;
     let mut pending_link: Option<String> = None;
+    // Which pending slots a pax `x` set: a replacement `x`
+    // clears its own prior set (core replaces the whole
+    // record set), but must not clear a GNU longname.
+    let mut pending_name_from_pax = false;
+    let mut pending_link_from_pax = false;
     let mut pending_pax_size: Option<u64> = None;
     let mut pending_sparse_realsize: Option<u64> = None;
     // Global pax (`g`) applies to every following entry
@@ -1994,6 +2141,30 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     let mut aggregate: Option<u64> = Some(0);
     let mut seen: HashMap<String, usize> = HashMap::new();
+    // Cap a stored name/link override: a 100 KB global pax
+    // path cloned into every entry's name lists was
+    // amplification from a ~10 MB input. Past the name cap
+    // the entry is refusal-bound anyway; keep enough to
+    // judge it unsafe, not enough to multiply.
+    fn cap_override(name: Option<String>, f: &mut Findings) -> Option<String> {
+        name.map(|mut n| {
+            if n.len() > 4096 {
+                f.refusal(
+                    "tar.pax-name-too-long",
+                    format!(
+                        "pax/GNU name override is {} bytes, over the 4096-byte cap",
+                        n.len()
+                    ),
+                );
+                let mut end = 4097;
+                while !n.is_char_boundary(end) {
+                    end -= 1;
+                }
+                n.truncate(end);
+            }
+            n
+        })
+    }
     loop {
         if audit.headers_walked >= MAX_AUDIT_ENTRIES {
             audit.scan_capped = true;
@@ -2160,6 +2331,38 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 format!("{prefix}/{name}")
             }
         };
+        // Non-zero bytes after a fixed field's NUL
+        // terminator: C readers stop at the NUL, fixed-width
+        // readers see a second value smuggled in the same
+        // field (the GNU longname shape, in the header
+        // itself). Prefix/uname/gname exist only in ustar
+        // layouts, and the GNU sparse header reuses that
+        // region for its sparse map, so both are gated.
+        {
+            let ustar = block[257..263].starts_with(b"ustar");
+            let fields: [(&[u8], &str, bool); 5] = [
+                (&block[0..100], "name", true),
+                (&block[157..257], "link name", true),
+                (&block[345..500], "prefix", ustar && typeflag != b'S'),
+                (&block[265..297], "user name", ustar && typeflag != b'S'),
+                (&block[297..329], "group name", ustar && typeflag != b'S'),
+            ];
+            for (field, what, judged) in fields {
+                if !judged {
+                    continue;
+                }
+                if let Some(nul) = field.iter().position(|&b| b == 0) {
+                    if field[nul + 1..].iter().any(|&b| b != 0) {
+                        f.warning(
+                            "tar.field-after-nul",
+                            format!(
+                                "header at {pos} carries bytes after the {what} field's NUL terminator; readers split on the value"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         match typeflag {
             b'x' | b'g' => match parse_pax_records(body) {
                 Ok(records) => {
@@ -2171,12 +2374,37 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         .get("path")
                         .or_else(|| records.get("GNU.sparse.name"))
                         .cloned();
+                    if name.as_deref() == Some("") {
+                        f.refusal(
+                            "tar.pax-empty-path",
+                            "pax path override is empty; the entry name is overridden to nothing"
+                                .into(),
+                        );
+                        name = None;
+                    }
                     let mut link = records.get("linkpath").cloned();
+                    if link.as_deref() == Some("") {
+                        f.refusal(
+                            "tar.pax-empty-path",
+                            "pax linkpath override is empty; the link target is overridden to nothing".into(),
+                        );
+                        link = None;
+                    }
+                    for key in ["mtime", "atime", "ctime"] {
+                        if let Some(value) = records.get(key) {
+                            if !pax_time_ok(value) {
+                                f.refusal(
+                                    "tar.pax-bad-time",
+                                    format!("pax {key} override {value:?} is not a timestamp"),
+                                );
+                            }
+                        }
+                    }
                     let mut size = None;
                     if let Some(sz) = records.get("size") {
-                        match sz.parse::<u64>() {
-                            Ok(parsed) => size = Some(parsed),
-                            Err(_) => f.refusal(
+                        match pax_u64(sz) {
+                            Some(parsed) => size = Some(parsed),
+                            None => f.refusal(
                                 "tar.pax-bad-size",
                                 format!("pax size override {sz:?} is not a number"),
                             ),
@@ -2187,9 +2415,9 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     let mut sparse = None;
                     for key in ["GNU.sparse.realsize", "SCHILY.realsize", "GNU.sparse.size"] {
                         if let Some(rs) = records.get(key) {
-                            match rs.parse::<u64>() {
-                                Ok(parsed) => sparse = Some(parsed),
-                                Err(_) => f.refusal(
+                            match pax_u64(rs) {
+                                Some(parsed) => sparse = Some(parsed),
+                                None => f.refusal(
                                     "tar.pax-bad-size",
                                     format!("pax sparse realsize {rs:?} is not a number"),
                                 ),
@@ -2197,31 +2425,33 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         }
                     }
                     if typeflag == b'x' {
+                        // Replacement x clears the prior pax
+                        // set whole; stale size/name slots
+                        // walked/judged by overrides core
+                        // no longer applies.
+                        if pending_name_from_pax {
+                            pending_name = None;
+                            pending_name_from_pax = false;
+                        }
+                        if pending_link_from_pax {
+                            pending_link = None;
+                            pending_link_from_pax = false;
+                        }
                         if name.is_some() {
-                            pending_name = name.take();
+                            pending_name = cap_override(name.take(), &mut f);
+                            pending_name_from_pax = true;
                         }
                         if link.is_some() {
-                            pending_link = link.take();
+                            pending_link = cap_override(link.take(), &mut f);
+                            pending_link_from_pax = true;
                         }
-                        if size.is_some() {
-                            pending_pax_size = size;
-                        }
-                        if sparse.is_some() {
-                            pending_sparse_realsize = sparse;
-                        }
+                        pending_pax_size = size;
+                        pending_sparse_realsize = sparse;
                     } else {
-                        if name.is_some() {
-                            global_name = name.take();
-                        }
-                        if link.is_some() {
-                            global_link = link.take();
-                        }
-                        if size.is_some() {
-                            global_pax_size = size;
-                        }
-                        if sparse.is_some() {
-                            global_sparse_realsize = sparse;
-                        }
+                        global_name = cap_override(name.take(), &mut f);
+                        global_link = cap_override(link.take(), &mut f);
+                        global_pax_size = size;
+                        global_sparse_realsize = sparse;
                     }
                 }
                 Err(why) => f.refusal("tar.pax-malformed", why),
@@ -2254,9 +2484,11 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     );
                 }
                 if typeflag != b'K' {
-                    pending_name = Some(tar_cstr(body));
+                    pending_name = cap_override(Some(tar_cstr(body)), &mut f);
+                    pending_name_from_pax = false;
                 } else {
-                    pending_link = Some(tar_cstr(body));
+                    pending_link = cap_override(Some(tar_cstr(body)), &mut f);
+                    pending_link_from_pax = false;
                 }
             }
             _ => {
@@ -2294,6 +2526,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         .max(effective_size);
                     aggregate = aggregate.and_then(|acc| acc.checked_add(counted));
                 }
+                pending_name_from_pax = false;
                 let name = pending_name
                     .take()
                     .or_else(|| global_name.clone())
@@ -2341,6 +2574,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         );
                     }
                 }
+                pending_link_from_pax = false;
                 let link = pending_link
                     .take()
                     .or_else(|| global_link.clone())
@@ -2557,6 +2791,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                     Some(extra) => {
                         // Subfields: SI1 SI2 LEN(2) data[LEN].
                         let mut at = 0usize;
+                        let mut seen_subfields: Vec<[u8; 2]> = Vec::new();
                         while at < extra.len() {
                             if at + 4 > extra.len() {
                                 f.refusal(
@@ -2565,6 +2800,17 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                 );
                                 break;
                             }
+                            let sub_id = [extra[at], extra[at + 1]];
+                            if seen_subfields.contains(&sub_id) {
+                                f.warning(
+                                    "gzip.duplicate-extra",
+                                    format!(
+                                        "extra field repeats subfield {:?}; readers split on first vs last",
+                                        String::from_utf8_lossy(&sub_id)
+                                    ),
+                                );
+                            }
+                            seen_subfields.push(sub_id);
                             let sub_len = u16le(extra, at + 2).unwrap_or(0) as usize;
                             if at + 4 + sub_len > extra.len() {
                                 f.refusal(
@@ -2608,6 +2854,18 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                 format!("{what} field is not valid UTF-8; readers decode it differently"),
             );
         }
+        // Control bytes (terminal escapes, forged lines) in
+        // archive-controlled header metadata every surface
+        // may show verbatim.
+        if data[start..*pos]
+            .iter()
+            .any(|&b| b < 0x20 && b != b'\t' || b == 0x7f)
+        {
+            f.warning(
+                "gzip.field-control",
+                format!("{what} field contains control bytes"),
+            );
+        }
         let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
         *pos += 1;
         Some(s)
@@ -2628,8 +2886,19 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             }
         }
     }
+    if audit.original_name.as_deref() == Some("") {
+        f.warning(
+            "gzip.empty-original-name",
+            "original-name flag set but the stored name is empty".into(),
+        );
+    }
     if flags & 0x10 != 0 {
-        let _ = read_cstr(data, &mut pos, "comment", &mut f);
+        if read_cstr(data, &mut pos, "comment", &mut f).as_deref() == Some("") {
+            f.warning(
+                "gzip.empty-comment",
+                "comment flag set but the stored comment is empty".into(),
+            );
+        }
     }
     if flags & 0x02 != 0 {
         match u16le(data, pos) {
@@ -2643,6 +2912,96 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         }
     }
     audit.header_len = (pos <= data.len()).then_some(pos);
+    // Later members get the same header judging as the
+    // first: a concatenated member's stored name/flags are
+    // decoded as part of the file, so judging only member
+    // one called a forged second header clean.
+    {
+        let mut member_at = pos;
+        let mut decoded_total: u64 = 0;
+        for _ in 0..1000 {
+            if member_at >= data.len() {
+                break;
+            }
+            let remaining =
+                crate::wrapper_decode_cap(data.len() as u64).saturating_sub(decoded_total);
+            let Ok((decoded, consumed)) =
+                crabby_core::archive::inflate_consumed_capped(&data[member_at..], remaining)
+            else {
+                break;
+            };
+            decoded_total = decoded_total.saturating_add(decoded.len() as u64);
+            let next = member_at + consumed + 8;
+            if next >= data.len() || data.len() - next < 18 {
+                break;
+            }
+            if data[next] != 0x1f || data[next + 1] != 0x8b {
+                break;
+            }
+            if data[next + 2] != 8 {
+                f.refusal(
+                    "gzip.bad-method",
+                    format!(
+                        "later member compression method {} is not deflate (8)",
+                        data[next + 2]
+                    ),
+                );
+            }
+            let mflags = data[next + 3];
+            if mflags & 0xe0 != 0 {
+                f.refusal(
+                    "gzip.reserved-flags",
+                    format!("later member reserved flag bits set ({mflags:#04x})"),
+                );
+            }
+            let mut at = next + 10;
+            if mflags & 0x04 != 0 {
+                match u16le(data, at) {
+                    Some(xlen) => at += 2 + xlen as usize,
+                    None => break,
+                }
+            }
+            let mut header_ok = true;
+            if mflags & 0x08 != 0 {
+                match read_cstr(data, &mut at, "original name", &mut f) {
+                    Some(name) => {
+                        if let NameClass::Unsafe(why) = classify_entry_name(&name) {
+                            f.warning(
+                                "gzip.unsafe-original-name",
+                                format!(
+                                    "later member stored original name {name:?} is unsafe: {why}"
+                                ),
+                            );
+                        }
+                    }
+                    None => header_ok = false,
+                }
+            }
+            if header_ok && mflags & 0x10 != 0 {
+                if read_cstr(data, &mut at, "comment", &mut f).is_none() {
+                    header_ok = false;
+                }
+            }
+            if !header_ok || at > data.len() {
+                break;
+            }
+            if mflags & 0x02 != 0 {
+                match u16le(data, at) {
+                    Some(stored) => {
+                        if stored != crc32(&data[next..at]) as u16 {
+                            f.refusal(
+                                "gzip.header-crc",
+                                "later member header CRC16 mismatch".into(),
+                            );
+                        }
+                        at += 2;
+                    }
+                    None => break,
+                }
+            }
+            member_at = at;
+        }
+    }
     // Trailing bytes / concatenated members past the first
     // member (bounded shape walk; the listing path names
     // the same shapes, this audit must not call them clean
@@ -2734,6 +3093,10 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut tables_seen: Vec<&str> = Vec::new();
+    // Symbol-table member offsets, judged against the
+    // member boundaries the walk actually finds.
+    let mut member_starts: HashSet<usize> = HashSet::new();
+    let mut symbol_offsets: Vec<u64> = Vec::new();
     while pos < data.len() {
         if audit.members_walked >= MAX_AUDIT_ENTRIES {
             audit.scan_capped = true;
@@ -2776,6 +3139,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             break;
         };
         audit.members_walked += 1;
+        member_starts.insert(pos);
         aggregate = aggregate.and_then(|acc| acc.checked_add(size));
         // Mode field (octal) and the other numeric header
         // fields must parse; setuid bits are named, not
@@ -2845,13 +3209,76 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         let mut folder_shaped = false;
         if raw_name == "//" {
             long_names = body.to_vec();
+            // A replacement table invalidates every cached
+            // offset resolution from the previous table.
+            long_name_cache.clear();
             name = String::new();
         } else if raw_name == "/" || raw_name == "/SYM64/" {
             name = String::new(); // symbol table, not a file
+                                  // The table is a big-endian count, that many
+                                  // member offsets, then NUL-terminated symbol
+                                  // strings. A count claiming offsets/strings the
+                                  // member does not carry is an index readers
+                                  // split on (linkers trust it, listers ignore it).
+            let wide = raw_name == "/SYM64/";
+            let width = if wide { 8 } else { 4 };
+            let read_be = |at: usize| -> Option<u64> {
+                let bytes = body.get(at..at + width)?;
+                Some(bytes.iter().fold(0u64, |acc, &b| (acc << 8) | b as u64))
+            };
+            match read_be(0) {
+                Some(count) => {
+                    let offsets_end = width as u64 + count.saturating_mul(width as u64);
+                    if offsets_end > body.len() as u64 {
+                        f.refusal(
+                            "ar.symbol-table-malformed",
+                            format!(
+                                "symbol table claims {count} symbol(s) but the member carries {} byte(s)",
+                                body.len()
+                            ),
+                        );
+                    } else {
+                        for i in 0..count {
+                            if let Some(off) = read_be(width + i as usize * width) {
+                                symbol_offsets.push(off);
+                            }
+                        }
+                        let strings = &body[offsets_end as usize..];
+                        let found = strings
+                            .split(|&b| b == 0)
+                            .filter(|part| !part.is_empty())
+                            .count();
+                        if found as u64 != count
+                            || (!strings.is_empty() && strings.last() != Some(&0))
+                        {
+                            f.refusal(
+                                "ar.symbol-table-malformed",
+                                format!(
+                                    "symbol table claims {count} symbol(s) but carries {found} terminated string(s)"
+                                ),
+                            );
+                        }
+                    }
+                }
+                None => f.refusal(
+                    "ar.symbol-table-malformed",
+                    "symbol table is shorter than its count field".into(),
+                ),
+            }
         } else if let Some(offset) = raw_name
             .strip_prefix('/')
             .and_then(|d| d.parse::<usize>().ok())
         {
+            // Valid offsets land on a table entry boundary
+            // (start, or just past a previous entry's
+            // newline); a mid-entry offset resolves to a
+            // suffix name no writer wrote.
+            if offset > 0 && long_names.get(offset - 1).is_some_and(|&b| b != b'\n') {
+                f.refusal(
+                    "ar.longname-mid-entry",
+                    format!("long member name table offset {offset} lands inside a table entry"),
+                );
+            }
             if let Some(cached) = long_name_cache.get(&offset) {
                 name = cached.clone();
             } else {
@@ -3000,6 +3427,18 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         // Members are 2-byte aligned, padded with '\n'.
         pos = body_at + size as usize + (size as usize % 2);
     }
+    for off in &symbol_offsets {
+        if usize::try_from(*off)
+            .ok()
+            .is_none_or(|o| !member_starts.contains(&o))
+        {
+            f.refusal(
+                "ar.symbol-table-malformed",
+                format!("symbol table offset {off} does not land on a member header"),
+            );
+            break;
+        }
+    }
     for group in find_name_collisions(names.iter().map(|n| n.as_str())) {
         f.refusal(
             "ar.windows-collision",
@@ -3075,10 +3514,15 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
     let mut names: Vec<String> = Vec::new();
     let mut inodes: HashMap<u64, String> = HashMap::new();
     // Hardlink groups keyed by (devMajor, devMinor, ino):
-    // (members, carrier size, stored sum). Core resolves
-    // empty siblings to the carrier size, so the aggregate
-    // must count carrier x members, not stored bytes.
-    let mut hardlink_groups: HashMap<(u64, u64, u64), (u64, u64, u64)> = HashMap::new();
+    // (members, carrier size, stored sum, claimed nlink,
+    // first carrier body hash, carriers disagree). Core
+    // resolves empty siblings to the carrier size, so the
+    // aggregate must count carrier x members, not stored
+    // bytes; a set whose member count contradicts its
+    // claimed nlink, or whose data carriers disagree, is
+    // forged whatever the aggregate says.
+    let mut hardlink_groups: HashMap<(u64, u64, u64), (u64, u64, u64, u64, Option<u64>, bool)> =
+        HashMap::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     while pos < data.len() {
         if audit.entries_walked >= MAX_AUDIT_ENTRIES {
@@ -3234,6 +3678,12 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             }
             break;
         }
+        if nlink == 0 {
+            f.warning(
+                "cpio.bad-nlink",
+                format!("entry {name:?} claims nlink 0; no real file has zero links"),
+            );
+        }
         names.push(name.clone());
         name_kinds.push((name.clone(), mode & 0o170000 == 0o040000));
         if mode & 0o170000 == 0o100000 && name.ends_with('/') {
@@ -3321,6 +3771,24 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             group.0 += 1;
             group.1 = group.1.max(filesize);
             group.2 = group.2.saturating_add(filesize);
+            if group.3 != 0 && group.3 != nlink {
+                group.5 = true;
+            }
+            group.3 = nlink;
+            if filesize > 0 {
+                // FNV-1a over the carrier body: two carriers
+                // in one set must carry the same bytes, or
+                // members resolve to different contents by
+                // reader.
+                let hash = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
+                    (acc ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+                match group.4 {
+                    Some(first) if first != hash => group.5 = true,
+                    None => group.4 = Some(hash),
+                    _ => {}
+                }
+            }
             if let Some(first) = inodes.get(&ino) {
                 f.info(
                     "cpio.hardlink-set",
@@ -3347,7 +3815,21 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             format!("{parent:?} is both a file and a parent directory"),
         );
     }
-    for (members, carrier, stored) in hardlink_groups.values() {
+    for (members, carrier, stored, claimed, _hash, disagree) in hardlink_groups.values() {
+        if *disagree {
+            f.warning(
+                "cpio.hardlink-carriers",
+                "a hardlink set's data carriers or claimed link counts disagree; members resolve to different contents by reader".into(),
+            );
+        }
+        if *members != *claimed {
+            f.warning(
+                "cpio.hardlink-count",
+                format!(
+                    "hardlink set claims nlink {claimed} but carries {members} member(s) in this archive"
+                ),
+            );
+        }
         if *members > 1 {
             let resolved = carrier.checked_mul(*members);
             aggregate = match (aggregate, resolved) {
@@ -3536,6 +4018,68 @@ fn audit_listing(
             None
         }
     };
+    // Structural walk of the inner payload, not only the
+    // listing: a wrapper tar / DEB data tar / RPM cpio with
+    // appended entries, setuid modes, or a bad checksum
+    // audited clean while the plain format was refused.
+    {
+        let inner: Option<(Vec<u8>, bool)> = match archive_kind {
+            crate::ArchiveKind::Core(crate::ArchiveFormat::Gzip) => {
+                crabby_core::tar::gunzip_capped(data, crate::wrapper_decode_cap(data.len() as u64))
+                    .ok()
+                    .map(|inner| (inner, true))
+            }
+            crate::ArchiveKind::Core(crate::ArchiveFormat::Xz) => crabby_core::xz::decode_xz(data)
+                .ok()
+                .map(|inner| (inner, true)),
+            crate::ArchiveKind::Core(crate::ArchiveFormat::Bzip2) => {
+                crabby_core::bzip2::decode_bzip2(data)
+                    .ok()
+                    .map(|inner| (inner, true))
+            }
+            crate::ArchiveKind::Core(crate::ArchiveFormat::Zstd) => {
+                crabby_core::zstd::decode_zstd(data)
+                    .ok()
+                    .map(|inner| (inner, true))
+            }
+            crate::ArchiveKind::Lz4 => crabby_core::lz4::decode_lz4_capped(
+                data,
+                crate::wrapper_decode_cap(data.len() as u64),
+            )
+            .ok()
+            .map(|inner| (inner, true)),
+            crate::ArchiveKind::Deb => crabby_core::deb::deb_payload(data)
+                .ok()
+                .map(|inner| (inner, true)),
+            crate::ArchiveKind::Rpm => crabby_core::rpm::rpm_payload(data)
+                .ok()
+                .map(|inner| (inner, false)),
+            _ => None,
+        };
+        if let Some((inner, is_tar)) = inner {
+            if is_tar && crabby_core::tar::looks_like_tar(&inner) {
+                let a = audit_tar(&inner);
+                for finding in a.findings {
+                    f.push(
+                        finding.severity,
+                        finding.code,
+                        format!("inner tar: {}", finding.message),
+                    );
+                }
+                f.truncated |= a.findings_truncated;
+            } else if !is_tar {
+                let a = audit_cpio(&inner);
+                for finding in a.findings {
+                    f.push(
+                        finding.severity,
+                        finding.code,
+                        format!("inner cpio: {}", finding.message),
+                    );
+                }
+                f.truncated |= a.findings_truncated;
+            }
+        }
+    }
     // Stream/package shape facts beyond the listing.
     for warning in crate::shape_warnings(archive_kind, data) {
         f.warning("audit.shape", warning);

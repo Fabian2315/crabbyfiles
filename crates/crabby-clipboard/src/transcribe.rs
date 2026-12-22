@@ -22,7 +22,7 @@
 //! unsupported-position lists and Morse schedules are all
 //! capped; timing arithmetic is checked.
 
-use crate::model::Entry;
+use crate::model::{looks_sensitive, Entry};
 
 pub const MAX_TRANSCRIBE_BYTES: usize = 65_536;
 pub const MAX_TRANSCRIBE_OUTPUT_CHARS: usize = 262_144;
@@ -882,6 +882,13 @@ fn check_input(text: &str) -> Result<(), String> {
     if text.len() > MAX_TRANSCRIBE_BYTES {
         return Err("transcription input exceeds cap".into());
     }
+    // The text APIs follow the entry wrapper's rule:
+    // transcription must not launder a secret into
+    // another alphabet (or, decoding, back out of one —
+    // `finish` re-checks the output).
+    if looks_sensitive(text) {
+        return Err("refused: sensitive-looking text is never transcribed".into());
+    }
     Ok(())
 }
 
@@ -895,6 +902,9 @@ fn finish(
     let output_chars = output.chars().count();
     if output_chars > MAX_TRANSCRIBE_OUTPUT_CHARS {
         return Err("transcription output exceeds cap".into());
+    }
+    if looks_sensitive(&output) {
+        return Err("refused: transcription would reconstruct sensitive text".into());
     }
     Ok(Transcription {
         mode,

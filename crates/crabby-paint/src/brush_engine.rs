@@ -91,9 +91,12 @@ impl TextureKind {
         match self {
             TextureKind::None => 1.0,
             TextureKind::Checker => {
-                let cx = (x / s).floor() as i64;
-                let cy = (y / s).floor() as i64;
-                if (cx + cy).rem_euclid(2) == 0 {
+                // Reduce mod 2 before adding: extreme
+                // finite coordinates saturate both casts to
+                // i64::MAX and cx + cy overflowed.
+                let cx = ((x / s).floor() as i64).rem_euclid(2);
+                let cy = ((y / s).floor() as i64).rem_euclid(2);
+                if (cx + cy) % 2 == 0 {
                     1.0
                 } else {
                     0.0

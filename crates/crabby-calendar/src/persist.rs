@@ -538,6 +538,13 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 event.sequence
             ));
         }
+        if let Some(dtstamp) = event.dtstamp {
+            out.push_str(&format!(
+                "dtstamp\t{}\t{}\n",
+                escape(&event.id),
+                dtstamp.epoch_seconds_as_utc()
+            ));
+        }
         if let Some(rule) = &event.recurrence {
             out.push_str(&format!(
                 "rrule\t{}\t{}\n",
@@ -971,6 +978,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     url: String::new(),
                     busy: true,
                     sequence: 0,
+                    dtstamp: None,
                 });
             }
             "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
@@ -1038,6 +1046,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .find(|e| e.id == id)
                     .unwrap()
                     .sequence = n;
+            }
+            "dtstamp" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "dtstamp").map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.dtstamp.is_some() {
+                    return Err(at(fmt_err(format!("duplicate dtstamp for event {id:?}"))));
+                }
+                event.dtstamp = Some(when);
             }
             "rrule" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;

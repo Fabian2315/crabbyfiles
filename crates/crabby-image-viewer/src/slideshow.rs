@@ -141,9 +141,15 @@ impl SlideshowSettings {
                 continue;
             };
             if line.contains(['\n', '\r'])
+                || line.starts_with('#')
+                || line.len() > 1024
                 || matches!(k.trim(), "interval_secs" | "loop" | "shuffle")
             {
                 continue;
+            }
+            // Stay inside the bounded-load cap (see prefs).
+            if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
+                break;
             }
             out.push_str(line);
             out.push('\n');

@@ -65,7 +65,7 @@ const MAX_PROFILE: usize = 4 * 1024 * 1024;
 
 /// Extract the embedded ICC profile bytes + source label.
 pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
-    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+    let found = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         png_iccp(data).map(|p| (p, "PNG iCCP"))
     } else if data.starts_with(&[0xFF, 0xD8]) {
         jpeg_icc(data).map(|p| (p, "JPEG APP2"))
@@ -75,22 +75,18 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         tiff_icc(data).map(|p| (p, "TIFF 34675"))
     } else {
         None
-    }
+    }?;
+    // Bytes past the profile's declared size are not ICC:
+    // carrying them as "the profile" smuggled payload
+    // through extraction and ICC-keeping strips.
+    crate::metadata::profile_exact(&found.0).then_some(found)
 }
 
 fn png_crc32(kind: &[u8], body: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in kind.iter().chain(body.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    let mut buf = Vec::with_capacity(kind.len() + body.len());
+    buf.extend_from_slice(kind);
+    buf.extend_from_slice(body);
+    crate::hostile::crc32(&buf)
 }
 
 fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
@@ -98,6 +94,7 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
     let mut found: Option<Vec<u8>> = None;
     let mut first = true;
     let mut seen_srgb = false;
+    let mut seen_image = false;
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &data[pos + 4..pos + 8];
@@ -110,8 +107,10 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
         first = false;
         if kind == b"sRGB" {
             // sRGB and iCCP are mutually exclusive; both
-            // present makes the colour claim ambiguous.
-            if found.is_some() {
+            // present makes the colour claim ambiguous —
+            // including an sRGB after IDAT, which the old
+            // early return never saw.
+            if found.is_some() || seen_srgb || seen_image {
                 return None;
             }
             seen_srgb = true;
@@ -124,7 +123,7 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
             // nonempty profile name and a valid CRC: a
             // second or late or corrupt iCCP makes which
             // profile describes the pixels ambiguous.
-            if found.is_some() || png_crc32(kind, body) != stored_crc {
+            if found.is_some() || seen_image || png_crc32(kind, body) != stored_crc {
                 return None;
             }
             let nul = body.iter().position(|&b| b == 0)?;
@@ -141,76 +140,49 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
             }
             found = Some(raw);
         }
-        if kind == b"PLTE" || kind == b"IDAT" || kind == b"IEND" {
-            // iCCP after PLTE is out of order; either way
-            // the search ends here so a late duplicate
-            // cannot replace the profile already found.
-            return found;
+        if kind == b"PLTE" || kind == b"IDAT" {
+            // iCCP/sRGB after PLTE/IDAT is out of order and
+            // ambiguous; keep walking so a late duplicate
+            // voids the claim instead of being invisible.
+            seen_image = true;
+        }
+        if kind == b"IEND" {
+            // Trailing bytes after IEND are appended data.
+            return if crc_at.checked_add(4)? == data.len() {
+                found
+            } else {
+                None
+            };
         }
         pos = crc_at.checked_add(4)?;
     }
-    found
+    None
 }
 
 fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
+    // Walk every segment, including between progressive
+    // scans: stopping at the first SOS made a second ICC
+    // profile after the scan (or appended after EOI)
+    // invisible while the first was trusted.
     let mut chunks: Vec<(u8, &[u8])> = Vec::new();
     let mut total = 0u8;
-    let mut pos = 2usize;
-    loop {
-        if data.get(pos) != Some(&0xFF) {
-            // Non-marker garbage in the header area: a
-            // complete-looking chunk set before it does not
-            // make this a well-formed JPEG header.
-            return None;
+    let mut bad = false;
+    let ok = crate::metadata::walk_jpeg_segments_pub(data, &mut |marker, segment| {
+        if marker != 0xE2 || !segment.starts_with(b"ICC_PROFILE\0") {
+            return;
         }
-        // Skip 0xFF fill bytes before the marker code.
-        let mut marker_at = pos + 1;
-        while data.get(marker_at) == Some(&0xFF) {
-            marker_at += 1;
+        if segment.len() < 14 || chunks.len() >= 255 {
+            bad = true;
+            return;
         }
-        let marker = *data.get(marker_at)?;
-        pos = marker_at - 1;
-        if marker == 0x00 || marker == 0xD8 {
-            return None;
+        if total != 0 && segment[13] != total {
+            bad = true;
+            return;
         }
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            pos += 2;
-            continue;
-        }
-        let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
-        if len < 2 {
-            return None;
-        }
-        let segment = data.get(pos + 4..pos + 2 + len)?;
-        if marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0") && segment.len() < 14 {
-            // An ICC segment too short for seq/total is a
-            // forged chunk, not one to silently skip while
-            // trusting the rest of the set.
-            return None;
-        }
-        if marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0") && segment.len() >= 14 {
-            // Total is a u8: more chunks than that can never
-            // form a valid set. Refuse during the walk
-            // instead of collecting millions of tuples from
-            // tiny APP2 segments before checking the count.
-            if chunks.len() >= 255 {
-                return None;
-            }
-            // Every chunk must agree on the total count; a
-            // later chunk overwriting it could make a partial
-            // or spliced profile look complete.
-            if total != 0 && segment[13] != total {
-                return None;
-            }
-            total = segment[13];
-            chunks.push((segment[12], &segment[14..]));
-        }
-        pos += 2 + len;
-    }
-    if chunks.is_empty() || total == 0 || chunks.len() != total as usize {
+        total = segment[13];
+        chunks.push((segment[12], &segment[14..]));
+    });
+    if !ok || bad || chunks.is_empty() || total == 0 || chunks.len() != total as usize {
         return None;
     }
     chunks.sort_by_key(|(seq, _)| *seq);
@@ -235,16 +207,8 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
     // The RIFF size field bounds the container: an ICCP chunk
     // appended past it is not part of this image, however
     // well-formed it looks.
-    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
-    // A zero RIFF size is the streaming-writer placeholder;
-    // treat it as unbounded rather than empty. A nonzero
-    // size is a hard bound.
-    let end = if riff_len == 0 {
-        data.len()
-    } else {
-        8usize.checked_add(riff_len)?.min(data.len())
-    };
-    if (riff_len != 0 && riff_len < 4) || end < 12 {
+    let end = crate::metadata::webp_exact_end(data)?;
+    if end < 12 {
         return None;
     }
     let mut pos = 12usize;
@@ -278,6 +242,9 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
             _ => {}
         }
         pos = pos.checked_add(8 + len + (len & 1))?;
+    }
+    if pos != end {
+        return None; // partial trailing chunk
     }
     if vp8x_icc_flag == Some(false) && found.is_some() {
         return None;

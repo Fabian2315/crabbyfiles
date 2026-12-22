@@ -204,6 +204,7 @@ pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
 pub mod trash_service;
+pub mod unicode_norm;
 pub mod update;
 pub mod viewport;
 pub mod volumes;
@@ -338,9 +339,9 @@ pub use opqueue::{
     OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
-    copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
-    CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
-    MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
+    copy_path, copy_path_report, delete_path, delete_path_report, delete_path_report_progress,
+    move_path, ConflictPolicy, CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult,
+    UndoAction, UndoStack, MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
 };
 pub use organize_plan::{
     format_organize_plan_text, organize_category_for_extension, organize_extension_of,

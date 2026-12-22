@@ -176,6 +176,8 @@ impl ViewerPrefs {
                 continue;
             };
             if line.contains(['\n', '\r'])
+                || line.starts_with('#')
+                || line.len() > 1024
                 || matches!(
                     k.trim(),
                     "theme"
@@ -190,6 +192,12 @@ impl ViewerPrefs {
                 )
             {
                 continue;
+            }
+            // Stay inside the bounded-load cap: 256 preserved
+            // lines of 1024 bytes emitted a file the loader
+            // rejects whole, so save() failed forever after.
+            if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
+                break;
             }
             out.push_str(line);
             out.push('\n');

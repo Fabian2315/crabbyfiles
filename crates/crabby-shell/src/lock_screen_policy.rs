@@ -274,10 +274,11 @@ impl LockPolicy {
     /// cannot disable lockout or enable previews by accident.
     pub fn from_text(text: &str) -> LockPolicy {
         let mut p = LockPolicy::default();
-        // First occurrence of each key stands: a later
+        // First VALID occurrence of each key stands: a later
         // duplicate line must not weaken an earlier strict
-        // one (`idle 60` then `idle 0`, `require always`
-        // then `require never`) in a hand-edited/merged file.
+        // one (`idle 60` then `idle 0`), but a malformed first
+        // line must not block a later stricter valid one
+        // (`idle garbage` then `idle 60`) either.
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for line in text.lines().take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
@@ -293,72 +294,101 @@ impl LockPolicy {
                         | "preview"
                         | "media"
                         | "widgets"
-                ) && !seen.insert(key)
+                ) && seen.contains(key)
                 {
                     continue;
                 }
             }
-            match parts.as_slice() {
-                ["idle", v] => {
-                    if let Ok(n) = v.parse::<i64>() {
+            let applied = match parts.as_slice() {
+                ["idle", v] => match v.parse::<i64>() {
+                    Ok(n) => {
                         p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
+                        true
                     }
-                }
+                    Err(_) => false,
+                },
                 // Strict booleans only: a non-"0"/"1" value is
                 // corrupt and keeps the safe default, it does
                 // not flip the flag either way.
-                ["lock_on_sleep", v] => {
-                    if let Some(b) = parse_flag(v) {
+                ["lock_on_sleep", v] => match parse_flag(v) {
+                    Some(b) => {
                         p.lock_on_sleep = b;
+                        true
                     }
-                }
-                ["require", v] => {
-                    if let Some(r) = RequireSignIn::parse(v) {
+                    None => false,
+                },
+                ["require", v] => match RequireSignIn::parse(v) {
+                    Some(r) => {
                         p.require_sign_in_after_sleep = r;
+                        true
                     }
-                }
+                    None => false,
+                },
                 ["dynamic", on, rssi, grace] => {
+                    let mut any = false;
                     if let Some(b) = parse_flag(on) {
                         p.dynamic_lock = b;
+                        any = true;
                     }
                     if let Ok(n) = rssi.parse::<i32>() {
                         p.dynamic_lock_rssi_dbm = n.clamp(-120, -30);
+                        any = true;
                     }
                     if let Ok(n) = grace.parse::<i64>() {
                         p.dynamic_lock_grace_secs = n.clamp(0, 3600);
+                        any = true;
                     }
+                    any
                 }
                 ["attempts", max, base] => {
+                    let mut any = false;
                     if let Ok(n) = max.parse::<u32>() {
                         p.max_attempts = n.clamp(1, 20);
+                        any = true;
                     }
                     if let Ok(n) = base.parse::<i64>() {
                         p.base_lockout_secs = n.clamp(1, MAX_LOCKOUT_SECS);
+                        any = true;
                     }
+                    any
                 }
                 ["methods", v] => {
                     let set: BTreeSet<AuthMethod> =
                         v.split(',').filter_map(AuthMethod::parse).collect();
-                    if !set.is_empty() {
+                    if set.is_empty() {
+                        false
+                    } else {
                         p.configured_methods = set;
+                        true
                     }
                 }
-                ["preview", v] => {
-                    if let Some(m) = PreviewMode::parse(v) {
+                ["preview", v] => match PreviewMode::parse(v) {
+                    Some(m) => {
                         p.preview_mode = m;
+                        true
                     }
-                }
-                ["media", v] => {
-                    if let Some(b) = parse_flag(v) {
+                    None => false,
+                },
+                ["media", v] => match parse_flag(v) {
+                    Some(b) => {
                         p.media_controls_on_lock = b;
+                        true
                     }
-                }
-                ["widgets", v] => {
-                    if let Some(b) = parse_flag(v) {
+                    None => false,
+                },
+                ["widgets", v] => match parse_flag(v) {
+                    Some(b) => {
                         p.widgets_on_lock = b;
+                        true
                     }
+                    None => false,
+                },
+                _ => false,
+            };
+            if applied {
+                if let Some(key) = parts.first() {
+                    seen.insert(key);
                 }
-                _ => {}
             }
         }
         p
@@ -371,9 +401,7 @@ impl LockPolicy {
         crate::shell_surfaces::write_atomic(path, &self.to_text())
     }
     pub fn load_from(path: &Path) -> LockPolicy {
-        std::fs::read_to_string(path)
-            .map(|t| LockPolicy::from_text(&t))
-            .unwrap_or_default()
+        LockPolicy::from_text(&crate::core::read_text_bounded(path, 64 * 1024))
     }
 }
 
@@ -869,5 +897,18 @@ mod proof5_tests {
             "{:?}",
             p.warnings()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_malformed_first_key_does_not_block_stricter_valid() {
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\tgarbage\nidle\t60\n");
+        assert_eq!(p.idle_timeout_secs, 60);
+        // Valid-first still cannot be weakened by a later duplicate.
+        let p2 = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t60\nidle\t0\n");
+        assert_eq!(p2.idle_timeout_secs, 60);
     }
 }

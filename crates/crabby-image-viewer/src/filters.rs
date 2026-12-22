@@ -366,14 +366,28 @@ pub fn fit_dims(w: u32, h: u32, max_w: u32, max_h: u32, allow_upscale: bool) -> 
     if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
         return (0, 0);
     }
-    let mut scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
-    if !allow_upscale {
-        scale = scale.min(1.0);
+    if !allow_upscale && w <= max_w && h <= max_h {
+        return (w, h);
     }
-    (
-        ((w as f32 * scale).round() as u32).clamp(1, max_w),
-        ((h as f32 * scale).round() as u32).clamp(1, max_h),
-    )
+    // Exact rational scale: f32 cannot represent dimensions
+    // past 2^24, so a 16777217px image fitted into a
+    // 16777217px box came back a pixel short. The limiting
+    // axis is whichever of max_w/w, max_h/h is smaller;
+    // compare by cross-multiplication in u128.
+    let round_div =
+        |num: u128, den: u128| -> u32 { ((num + den / 2) / den).min(u32::MAX as u128) as u32 };
+    if max_w as u128 * h as u128 <= max_h as u128 * w as u128 {
+        // Width limits: w' = max_w, h' = h * max_w / w.
+        (
+            max_w,
+            round_div(h as u128 * max_w as u128, w as u128).clamp(1, max_h),
+        )
+    } else {
+        (
+            round_div(w as u128 * max_h as u128, h as u128).clamp(1, max_w),
+            max_h,
+        )
+    }
 }
 
 fn catmull_rom(t: f32) -> f32 {
@@ -396,23 +410,22 @@ fn catmull_rom(t: f32) -> f32 {
 /// pixel caps). Separable work is O(source + intermediate
 /// + destination).
 fn area_average(img: &Image, width: u32, height: u32) -> Image {
-    fn axis_weights(src: u32, dst: u32) -> Vec<Vec<(u32, f32)>> {
+    // Weights for one destination index, computed on demand
+    // into a reused buffer: materialising a Vec per
+    // destination index made a 1x1 -> 100M x 1 upscale
+    // allocate 100M Vec headers before writing a pixel.
+    fn axis_weights(src: u32, dst: u32, d: u32, weights: &mut Vec<(u32, f32)>) {
+        weights.clear();
         let scale = src as f64 / dst as f64;
-        (0..dst)
-            .map(|d| {
-                let (f0, f1) = (d as f64 * scale, (d as f64 + 1.0) * scale);
-                let mut weights = Vec::new();
-                let mut i = f0.floor() as i64;
-                while (i as f64) < f1 {
-                    let w = ((i as f64 + 1.0).min(f1) - (i as f64).max(f0)).max(0.0);
-                    if w > 0.0 {
-                        weights.push((i.clamp(0, src as i64 - 1) as u32, (w / scale) as f32));
-                    }
-                    i += 1;
-                }
-                weights
-            })
-            .collect()
+        let (f0, f1) = (d as f64 * scale, (d as f64 + 1.0) * scale);
+        let mut i = f0.floor() as i64;
+        while (i as f64) < f1 {
+            let w = ((i as f64 + 1.0).min(f1) - (i as f64).max(f0)).max(0.0);
+            if w > 0.0 {
+                weights.push((i.clamp(0, src as i64 - 1) as u32, (w / scale) as f32));
+            }
+            i += 1;
+        }
     }
     // Pass order keeps the intermediate within the pixel
     // cap: horizontal-first is width*src_h, vertical-first
@@ -424,14 +437,14 @@ fn area_average(img: &Image, width: u32, height: u32) -> Image {
     } else {
         (img.width, height)
     };
-    let xw = axis_weights(img.width, width);
-    let yw = axis_weights(img.height, height);
+    let mut weights: Vec<(u32, f32)> = Vec::new();
     let mut mid: Vec<[f32; 4]> = Vec::with_capacity((first_w as u64 * first_h as u64) as usize);
     if horiz_first {
         for y in 0..img.height {
-            for weights in &xw {
+            for dx in 0..width {
+                axis_weights(img.width, width, dx, &mut weights);
                 let mut acc = [0.0f32; 4];
-                for &(x, w) in weights {
+                for &(x, w) in &weights {
                     let c = channels(img.pixel(x, y));
                     for ch in 0..4 {
                         acc[ch] += c[ch] * w;
@@ -441,10 +454,11 @@ fn area_average(img: &Image, width: u32, height: u32) -> Image {
             }
         }
     } else {
-        for weights in &yw {
+        for dy in 0..height {
+            axis_weights(img.height, height, dy, &mut weights);
             for x in 0..img.width {
                 let mut acc = [0.0f32; 4];
-                for &(y, w) in weights {
+                for &(y, w) in &weights {
                     let c = channels(img.pixel(x, y));
                     for ch in 0..4 {
                         acc[ch] += c[ch] * w;
@@ -456,10 +470,11 @@ fn area_average(img: &Image, width: u32, height: u32) -> Image {
     }
     let mut out = Vec::with_capacity((width as u64 * height as u64) as usize);
     if horiz_first {
-        for weights in &yw {
+        for dy in 0..height {
+            axis_weights(img.height, height, dy, &mut weights);
             for x in 0..width {
                 let mut acc = [0.0f32; 4];
-                for &(y, w) in weights {
+                for &(y, w) in &weights {
                     let c = mid[(y as u64 * width as u64 + x as u64) as usize];
                     for ch in 0..4 {
                         acc[ch] += c[ch] * w;
@@ -470,9 +485,10 @@ fn area_average(img: &Image, width: u32, height: u32) -> Image {
         }
     } else {
         for y in 0..height {
-            for weights in &xw {
+            for dx in 0..width {
+                axis_weights(img.width, width, dx, &mut weights);
                 let mut acc = [0.0f32; 4];
-                for &(x, w) in weights {
+                for &(x, w) in &weights {
                     let c = mid[(y as u64 * img.width as u64 + x as u64) as usize];
                     for ch in 0..4 {
                         acc[ch] += c[ch] * w;

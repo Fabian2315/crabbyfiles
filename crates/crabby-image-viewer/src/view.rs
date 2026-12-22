@@ -121,7 +121,13 @@ impl ViewTransform {
     /// `anchor` (screen logical px) fixed under the cursor — the
     /// behaviour that makes wheel zoom feel right.
     pub fn zoom_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, factor: f32) {
-        if img_w == 0 || img_h == 0 || !factor.is_finite() || factor <= 0.0 {
+        if img_w == 0
+            || img_h == 0
+            || !factor.is_finite()
+            || factor <= 0.0
+            || !anchor.x.is_finite()
+            || !anchor.y.is_finite()
+        {
             return;
         }
         if !self.scale.is_finite() || self.scale <= 0.0 {
@@ -159,6 +165,15 @@ impl ViewTransform {
 
     /// Image-space (rotated) coordinates under a screen point.
     pub fn screen_to_image(&self, vp: Rect, img_w: u32, img_h: u32, p: Point) -> Point {
+        if !self.scale.is_finite()
+            || self.scale <= 0.0
+            || !self.pan.x.is_finite()
+            || !self.pan.y.is_finite()
+            || !p.x.is_finite()
+            || !p.y.is_finite()
+        {
+            return Point::ZERO;
+        }
         let (rw, rh) = self.rotation.dims(img_w, img_h);
         let c = vp.center();
         Point::new(
@@ -234,6 +249,17 @@ pub fn blit_transformed(
         || img.height == 0
         || !t.scale.is_finite()
         || t.scale <= 0.0
+        // A non-finite pan/viewport used to slip past the
+        // clip math (NaN comparisons are all false) and
+        // paint the corner pixel across the viewport.
+        || !t.pan.x.is_finite()
+        || !t.pan.y.is_finite()
+        || !vp.left().is_finite()
+        || !vp.top().is_finite()
+        || !vp.width().is_finite()
+        || !vp.height().is_finite()
+        || vp.width() <= 0.0
+        || vp.height() <= 0.0
         || img.pixels.len() as u64 != img.width as u64 * img.height as u64
     {
         return;

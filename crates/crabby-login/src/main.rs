@@ -475,6 +475,7 @@ impl App {
                 self.controller.entry.kind.min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
+            SubmitResult::NoSessionSelected => "No desktop session available.".into(),
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
             }

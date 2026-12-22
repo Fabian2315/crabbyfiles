@@ -265,13 +265,17 @@ fn chain_segments(segments: &[Segment]) -> Vec<Contour> {
         used[start] = true;
         let mut points = vec![segments[start].0, segments[start].1];
         // Grow from the tail, then from the head, until no
-        // unused segment touches either end.
+        // unused segment touches either end. Head growth
+        // collects into a side vec reversed once at the
+        // end: insert(0) per point was quadratic memmove
+        // near the segment cap (proof round 7).
+        let mut head: Vec<(f32, f32)> = Vec::new();
         for grow_tail in [true, false] {
             loop {
                 let end = if grow_tail {
                     *points.last().unwrap()
                 } else {
-                    points[0]
+                    *head.last().unwrap_or(&points[0])
                 };
                 let next = by_endpoint
                     .get(&key(end))
@@ -283,9 +287,14 @@ fn chain_segments(segments: &[Segment]) -> Vec<Contour> {
                 if grow_tail {
                     points.push(far);
                 } else {
-                    points.insert(0, far);
+                    head.push(far);
                 }
             }
+        }
+        if !head.is_empty() {
+            head.reverse();
+            head.extend(points);
+            points = head;
         }
         let closed = points.len() > 2 && key(points[0]) == key(*points.last().unwrap());
         if closed {

@@ -747,10 +747,32 @@ pub fn apply_patch(
             ));
         };
         let pattern_len = old_side.len() - trim_l - trim_r;
-        let replacement: Vec<String> = new_side[trim_l..new_side.len() - trim_r]
-            .iter()
-            .map(|l| l.text.clone())
-            .collect();
+        // Replacement walks the hunk lines, skipping only the
+        // trimmed context lines. Indexing new_side by the
+        // old_side trim counts dropped inserts sitting
+        // outside the context span and duplicated context.
+        let replacement: Vec<String> = {
+            let total_ctx = hunk
+                .lines
+                .iter()
+                .filter(|l| l.kind == PatchLineKind::Context)
+                .count();
+            let mut ctx_seen = 0usize;
+            let mut out = Vec::new();
+            for line in &hunk.lines {
+                match line.kind {
+                    PatchLineKind::Delete => {}
+                    PatchLineKind::Insert => out.push(line.text.clone()),
+                    PatchLineKind::Context => {
+                        ctx_seen += 1;
+                        if ctx_seen > trim_l && ctx_seen <= total_ctx - trim_r {
+                            out.push(line.text.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
         let reaches_eof = pos + pattern_len == lines.len();
         // "\ No newline" honesty on both sides.
         if let Some(last_old) = old_side.last() {
@@ -1119,5 +1141,20 @@ Subject: [PATCH] fix thing
             .unwrap();
         assert!(!doc2.dirty);
         assert!(!doc2.undo());
+    }
+    #[test]
+    fn proof7_patch_fuzz_edge_inserts_not_dropped() {
+        // Fuzz trim counts were computed on old_side (context
+        // only) but applied by index to new_side (with
+        // inserts): edge inserts were dropped and context
+        // duplicated, reported as success.
+        let text = "--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n+NEW\n A\n-OLD\n+NEW2\n B\n";
+        let patch = parse_patch(text).unwrap();
+        let fuzzy = ApplyOptions {
+            max_offset: 0,
+            fuzz: 1,
+        };
+        let out = apply_patch("Z\nOLD\nB\n", &patch.files[0], fuzzy).unwrap();
+        assert_eq!(out.text, "Z\nNEW\nNEW2\nB\n");
     }
 }

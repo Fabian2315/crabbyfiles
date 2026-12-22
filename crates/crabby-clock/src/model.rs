@@ -1585,14 +1585,36 @@ pub fn pinned_first<'a>(cities: Vec<&'a WorldCity>, pinned: &[String]) -> Vec<&'
     if pinned.is_empty() {
         return cities;
     }
-    let mut front: Vec<&WorldCity> = pinned
-        .iter()
-        .filter_map(|name| cities.iter().find(|c| c.name == name).copied())
-        .collect();
-    front.dedup_by(|a, b| a.name == b.name);
+    // Hash-indexed: the old per-pin linear scans were
+    // quadratic in a hostile pin list, and `dedup_by` only
+    // removes *adjacent* duplicates, so pins
+    // [London, Paris, London] duplicated London and dropped
+    // nothing to compensate (proof round 7). Each distinct
+    // pin consumes the first matching city entry; the rest
+    // keep their incoming order, duplicates included.
+    let mut first_index: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(cities.len());
+    for (i, city) in cities.iter().enumerate() {
+        first_index.entry(city.name).or_insert(i);
+    }
+    let mut consumed = vec![false; cities.len()];
+    let mut seen_pins: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(pinned.len());
+    let mut front: Vec<&WorldCity> = Vec::new();
+    for name in pinned {
+        if !seen_pins.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(&i) = first_index.get(name.as_str()) {
+            consumed[i] = true;
+            front.push(cities[i]);
+        }
+    }
     let mut back: Vec<&WorldCity> = cities
         .into_iter()
-        .filter(|c| !pinned.iter().any(|name| name == c.name))
+        .enumerate()
+        .filter(|(i, _)| !consumed[*i])
+        .map(|(_, city)| city)
         .collect();
     front.append(&mut back);
     front
@@ -1989,16 +2011,46 @@ pub fn upcoming_alarms(
     count: usize,
 ) -> Vec<(u64, i64)> {
     let count = count.min(MAX_PLAN_ENTRIES);
-    let mut out: Vec<(u64, i64)> = alarms
-        .iter()
-        .flat_map(|a| {
-            a.upcoming_triggers(now_unix, offset_min, count)
-                .into_iter()
-                .map(move |t| (a.id, t))
-        })
-        .collect();
-    out.sort_by_key(|(id, t)| (*t, *id));
-    out.truncate(count);
+    // Heap-merge the per-alarm trigger streams (each is
+    // increasing) instead of materialising `count` triggers
+    // for every alarm before truncating: with a hostile
+    // alarm slice that was count-times-linear work and
+    // allocation for a 64-entry answer (proof round 7).
+    // Inspecting each alarm's first trigger is unavoidable;
+    // everything after that is O(count log alarms).
+    use std::cmp::Reverse;
+    let mut heap: std::collections::BinaryHeap<Reverse<(i64, u64, usize)>> =
+        std::collections::BinaryHeap::new();
+    for (idx, alarm) in alarms.iter().enumerate() {
+        if count > 0 {
+            if let Some(first) = alarm.next_trigger(now_unix, offset_min) {
+                heap.push(Reverse((first, alarm.id, idx)));
+            }
+        }
+    }
+    let mut emitted = vec![0usize; alarms.len()];
+    let mut out: Vec<(u64, i64)> = Vec::with_capacity(count);
+    while out.len() < count {
+        let Some(Reverse((trigger, id, idx))) = heap.pop() else {
+            break;
+        };
+        out.push((id, trigger));
+        emitted[idx] += 1;
+        // Advance this alarm's stream exactly as
+        // `upcoming_triggers` does: after the first entry
+        // (possibly a snooze) the plain schedule resumes,
+        // and a one-shot has no second entry.
+        let alarm = &alarms[idx];
+        if alarm.repeats() && emitted[idx] < count {
+            let mut scheduled = alarm.clone();
+            scheduled.snooze_until_unix = None;
+            if let Some(next) = scheduled.next_trigger(trigger, offset_min) {
+                if next > trigger {
+                    heap.push(Reverse((next, id, idx)));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -2049,10 +2101,12 @@ impl FocusSession {
             FocusPhase::ShortBreak => self.short_break_minutes,
             FocusPhase::LongBreak => self.long_break_minutes,
         };
-        // Fields are public and could be hand-set out of range;
-        // saturate instead of overflowing like the plain
-        // `phase_duration_ms` multiplication would.
-        mins.max(0).saturating_mul(60_000)
+        // Fields are public and could be hand-set out of
+        // range; clamp exactly like `phase_duration_ms` so
+        // the plan cannot disagree with the session's own
+        // phase length (proof round 7: forged minutes made
+        // plan entries saturate at i64::MAX).
+        mins.clamp(0, 7 * 24 * 60).saturating_mul(60_000)
     }
 
     /// The next `count` phases as a back-to-back timeline from
@@ -2099,7 +2153,11 @@ impl FocusSession {
             phase = match phase {
                 FocusPhase::Focus => {
                     completed_in_set = completed_in_set.saturating_add(1);
-                    if completed_in_set >= self.cycles_before_long.max(1) {
+                    // Clamp like `new`/`configure`: a forged
+                    // huge cycle count would otherwise push
+                    // the long break past any plan window and
+                    // `set_finish_ms` would report `now`.
+                    if completed_in_set >= self.cycles_before_long.clamp(1, 12) {
                         completed_in_set = 0;
                         FocusPhase::LongBreak
                     } else {

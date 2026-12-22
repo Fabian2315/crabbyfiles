@@ -885,6 +885,9 @@ pub fn layout_prompt(left: &str, right: &str, cols: usize, ambiguous: Ambiguous)
     if cols == 0 {
         return String::new();
     }
+    // A hostile geometry value must not become an unbounded
+    // gap allocation (proof round 7, same cap as width.rs).
+    let cols = cols.min(crate::width::MAX_LINE_CHARS);
     let left_width = str_width(left, ambiguous);
     let right_width = str_width(right, ambiguous);
     if !right.is_empty() && left_width + 1 + right_width <= cols {

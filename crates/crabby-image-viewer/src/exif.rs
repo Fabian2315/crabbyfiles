@@ -214,12 +214,7 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
         // WebP chunks: type(4) len-le(4) data padded to even,
         // bounded by the RIFF size (an EXIF chunk appended
         // past it is not part of this image).
-        let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
-        let end = if riff_len == 0 {
-            data.len()
-        } else {
-            8usize.checked_add(riff_len)?.min(data.len())
-        };
+        let end = crate::metadata::webp_exact_end(data)?;
         let mut pos = 12usize;
         // EXIF exists only in extended WebP: VP8X first,
         // EXIF flag (0x08) agreeing with the chunk, as
@@ -252,6 +247,9 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             }
             first = false;
             pos = pos.checked_add(8 + len + (len % 2))?;
+        }
+        if pos != end {
+            return None; // partial trailing chunk
         }
         if found.is_some() && vp8x_exif_flag != Some(true) {
             return None;

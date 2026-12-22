@@ -70,6 +70,8 @@ pub mod print;
 pub mod print_titles;
 pub mod readability;
 pub mod regress;
+#[cfg(test)]
+mod roundtrip;
 pub mod sheet;
 pub mod slide_animation;
 pub mod slide_master;
@@ -280,4 +282,82 @@ pub(crate) fn own_color(s: &str) -> Option<Option<u32>> {
         return None;
     }
     u32::from_str_radix(s, 16).ok().map(Some)
+}
+
+/// FNV-1a 64 over the sealed prefix. This is a truncation /
+/// corruption detector for the own formats, not a security
+/// MAC: it makes a cut or mutated v2 file fail explicitly
+/// instead of loading as a shorter, different document.
+pub(crate) fn own_checksum(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Append the v2 terminator record `end|<lines>|<checksum>`
+/// sealing everything written so far. Writers emit v2;
+/// readers still accept unsealed v1 files (which cannot be
+/// truncation-checked, by construction of the old format).
+pub(crate) fn own_seal(mut out: String) -> String {
+    debug_assert!(out.ends_with('\n'));
+    let lines = out.lines().count();
+    let sum = own_checksum(out.as_bytes());
+    out.push_str(&format!("end|{lines}|{sum:016x}\n"));
+    out
+}
+
+/// Validate the header/seal of an own-format text. Returns
+/// the record text to parse (the sealed prefix for v2, the
+/// whole text for legacy v1) and whether it was sealed.
+/// A v2 text must end with exactly one canonical `end`
+/// record whose line count and checksum match the prefix;
+/// any truncation or mutation of a v2 file is refused here
+/// before a single record is interpreted.
+pub(crate) fn own_unseal<'a>(
+    s: &'a str,
+    v1_header: &str,
+    v2_header: &str,
+) -> Result<(&'a str, bool), String> {
+    let first = s.lines().next().unwrap_or("");
+    if first == v1_header {
+        return Ok((s, false));
+    }
+    if first != v2_header {
+        return Err(format!("not a {v2_header} file"));
+    }
+    let bad = |what: &str| format!("malformed {v2_header} file: {what}");
+    if !s.ends_with('\n') || s.contains('\r') {
+        return Err(bad("sealed file must end with a newline record"));
+    }
+    let body = &s[..s.len() - 1];
+    let (prefix, end_line) = match body.rfind('\n') {
+        Some(i) => (&s[..i + 1], &body[i + 1..]),
+        None => return Err(bad("missing end record")),
+    };
+    let fields: Vec<&str> = end_line.split('|').collect();
+    if fields.len() != 3 || fields[0] != "end" {
+        return Err(bad("missing or malformed end record"));
+    }
+    let lines = own_count(fields[1], usize::MAX)
+        .ok_or_else(|| bad("end record line count not canonical"))?;
+    if lines != prefix.lines().count() {
+        return Err(bad(
+            "end record line count mismatch (truncated or extended file)",
+        ));
+    }
+    let sum = fields[2];
+    if sum.len() != 16
+        || !sum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || u64::from_str_radix(sum, 16).ok() != Some(own_checksum(prefix.as_bytes()))
+    {
+        return Err(bad(
+            "end record checksum mismatch (corrupt or mutated file)",
+        ));
+    }
+    Ok((prefix, true))
 }

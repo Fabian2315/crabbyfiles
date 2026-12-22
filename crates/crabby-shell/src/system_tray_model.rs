@@ -349,7 +349,8 @@ impl TrayStore {
         std::fs::write(path, self.prefs_to_text())
     }
     pub fn load_prefs_from(&mut self, path: &Path) {
-        if let Ok(t) = std::fs::read_to_string(path) {
+        let t = crate::core::read_text_bounded(path, 256 * 1024);
+        if !t.is_empty() {
             self.load_prefs_text(&t);
         }
     }
@@ -634,9 +635,7 @@ impl DndSchedule {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> DndSchedule {
-        std::fs::read_to_string(path)
-            .map(|t| DndSchedule::from_text(&t))
-            .unwrap_or_default()
+        DndSchedule::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 

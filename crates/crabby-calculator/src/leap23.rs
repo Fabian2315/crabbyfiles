@@ -201,7 +201,9 @@ impl SectionProps {
     }
     /// Elastic section modulus about x, `i_x / c` (m^3), `c` = distance from centroidal x-axis to the extreme fibre (m, positive).
     pub fn section_modulus_x(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        // Public fields: a forged negative second moment must
+        // not dress up as a (negative) section modulus.
+        if sf_pos_bounded(c) && nonneg(self.i_x) {
             ok(self.i_x / c)
         } else {
             None
@@ -209,7 +211,7 @@ impl SectionProps {
     }
     /// Elastic section modulus about y, `i_y / c` (m^3).
     pub fn section_modulus_y(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        if sf_pos_bounded(c) && nonneg(self.i_y) {
             ok(self.i_y / c)
         } else {
             None

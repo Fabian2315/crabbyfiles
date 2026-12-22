@@ -100,10 +100,14 @@ impl EwmhSnapshot {
 /// `_NET_CLIENT_LIST` WINDOW[] -> ids, zeroes dropped,
 /// duplicates removed keeping first (stacking) occurrence.
 pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
+    // Hash-set dedupe: the property is WM/client-controlled
+    // and can hold ~10^5 ids; a linear `contains` scan per
+    // id was quadratic on hostile data.
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
     for v in values {
         let id = u64::from(*v);
-        if id != 0 && !out.contains(&id) {
+        if id != 0 && seen.insert(id) {
             out.push(id);
         }
     }

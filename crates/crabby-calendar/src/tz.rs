@@ -167,6 +167,29 @@ const fn nz_dst(dst_offset_minutes: i32, dst_abbr: &'static str) -> Option<DstRu
     })
 }
 
+/// Lord Howe Island: the world's only half-hour DST shift.
+/// 1st Sun Oct 02:00 std (+10:30) -> 1st Sun Apr 01:30 dst (+11).
+const fn lord_howe_dst() -> Option<DstRule> {
+    Some(DstRule {
+        dst_offset_minutes: 660,
+        dst_abbr: "LHDT",
+        start: tr(
+            10,
+            NthWeekday::First,
+            Weekday::Sun,
+            120,
+            TransitionBasis::StandardWall,
+        ),
+        end: tr(
+            4,
+            NthWeekday::First,
+            Weekday::Sun,
+            90,
+            TransitionBasis::DaylightWall,
+        ),
+    })
+}
+
 const fn fixed(id: &'static str, minutes: i32, abbr: &'static str) -> ZoneRule {
     ZoneRule {
         id,
@@ -210,6 +233,13 @@ static ZONES: &[ZoneRule] = &[
     fixed("America/Sao_Paulo", -180, "BRT"),
     fixed("America/Bogota", -300, "COT"),
     fixed("America/Lima", -300, "PET"),
+    // Paraguay adopted permanent -03 in Oct 2024; Magallanes has
+    // kept -03 year-round since 2017. Marquesas is a half-hour
+    // zone west of UTC.
+    fixed("America/Asuncion", -180, "-03"),
+    fixed("America/Punta_Arenas", -180, "-03"),
+    fixed("Pacific/Marquesas", -570, "MART"),
+    fixed("Pacific/Niue", -660, "NUT"),
     // Europe / Africa
     zoned("Europe/London", 0, "GMT", eu_dst(60, "BST")),
     zoned("Europe/Dublin", 0, "GMT", eu_dst(60, "IST")),
@@ -231,9 +261,18 @@ static ZONES: &[ZoneRule] = &[
     fixed("Africa/Nairobi", 180, "EAT"),
     // Middle East / Asia
     fixed("Asia/Dubai", 240, "GST"),
+    // Iran abolished DST in 2022 (+03:30 year-round). Kabul,
+    // Kolkata, Yangon and Kathmandu are the half/quarter-hour
+    // offsets a JSCalendar/VTIMEZONE corpus must not round away;
+    // Pyongyang returned to +08:30 in 2018.
+    fixed("Asia/Tehran", 210, "IRST"),
+    fixed("Asia/Kabul", 270, "AFT"),
     fixed("Asia/Karachi", 300, "PKT"),
     fixed("Asia/Kolkata", 330, "IST"),
+    fixed("Asia/Kathmandu", 345, "NPT"),
     fixed("Asia/Dhaka", 360, "BST"),
+    fixed("Asia/Yangon", 390, "MMT"),
+    fixed("Asia/Pyongyang", 510, "KST"),
     fixed("Asia/Bangkok", 420, "ICT"),
     fixed("Asia/Jakarta", 420, "WIB"),
     fixed("Asia/Singapore", 480, "SGT"),
@@ -245,13 +284,22 @@ static ZONES: &[ZoneRule] = &[
     fixed("Asia/Seoul", 540, "KST"),
     // Oceania
     fixed("Australia/Perth", 480, "AWST"),
+    // Eucla's unofficial-but-IANA-listed +08:45.
+    fixed("Australia/Eucla", 525, "ACWST"),
     zoned("Australia/Adelaide", 570, "ACST", au_dst(630, "ACDT")),
     fixed("Australia/Brisbane", 600, "AEST"),
+    zoned("Australia/Lord_Howe", 630, "LHST", lord_howe_dst()),
     zoned("Australia/Sydney", 600, "AEST", au_dst(660, "AEDT")),
     zoned("Australia/Melbourne", 600, "AEST", au_dst(660, "AEDT")),
     zoned("Australia/Hobart", 600, "AEST", au_dst(660, "AEDT")),
+    // Norfolk Island adopted DST (+11 -> +12, Sydney-shaped
+    // dates) in 2019; Samoa abolished it in 2021 (+13 fixed);
+    // Kiritimati is the +14 extreme.
+    zoned("Pacific/Norfolk", 660, "NFT", au_dst(720, "NFDT")),
     zoned("Pacific/Auckland", 720, "NZST", nz_dst(780, "NZDT")),
     zoned("Pacific/Chatham", 765, "CHAST", nz_dst(825, "CHADT")),
+    fixed("Pacific/Apia", 780, "WSST"),
+    fixed("Pacific/Kiritimati", 840, "LINT"),
 ];
 
 /// Common aliases / legacy names -> canonical id in the table.
@@ -267,6 +315,8 @@ static ALIASES: &[(&str, &str)] = &[
     ("Canada/Mountain", "America/Edmonton"),
     ("Canada/Pacific", "America/Vancouver"),
     ("Asia/Calcutta", "Asia/Kolkata"),
+    ("Asia/Katmandu", "Asia/Kathmandu"),
+    ("Asia/Rangoon", "Asia/Yangon"),
     ("Asia/Saigon", "Asia/Bangkok"),
     ("Australia/ACT", "Australia/Sydney"),
     ("Australia/NSW", "Australia/Sydney"),

@@ -361,6 +361,12 @@ impl DigestPolicy {
             self.max_per_app,
             self.due_window_mins
         ));
+        if self.schedules.is_empty() {
+            // Explicit marker: deliberate zero schedules must
+            // round-trip, distinct from corrupt input where
+            // defaults are restored.
+            out.push_str("schedules\t0\n");
+        }
         for sc in self.schedules.iter().take(MAX_SCHEDULES) {
             out.push_str(&format!(
                 "schedule\t{}\t{}\t{}\t{}\n",
@@ -388,10 +394,20 @@ impl DigestPolicy {
             app_rules: Vec::new(),
             ..DigestPolicy::default()
         };
+        let mut policy_seen = false;
+        let mut schedules_explicitly_empty = false;
         for line in text.lines().take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
-                ["policy", enabled, critical, read, max_items, max_per_app, due] => {
+                ["schedules", "0"] => {
+                    schedules_explicitly_empty = true;
+                }
+                // First policy line wins: an appended duplicate
+                // must not flip enabled/bypass/caps.
+                ["policy", enabled, critical, read, max_items, max_per_app, due]
+                    if !policy_seen =>
+                {
+                    policy_seen = true;
                     policy.enabled = *enabled == "1";
                     policy.critical_bypass = *critical == "1";
                     policy.include_read = *read == "1";
@@ -439,7 +455,7 @@ impl DigestPolicy {
                 _ => {}
             }
         }
-        if policy.schedules.is_empty() {
+        if policy.schedules.is_empty() && !schedules_explicitly_empty {
             policy.schedules = DigestPolicy::default().schedules;
         }
         policy
@@ -1237,5 +1253,28 @@ mod tests {
         assert_eq!(corrupt.max_items, MAX_DIGEST_ITEMS);
         assert!(!corrupt.schedules.is_empty(), "defaults restored");
         assert!(corrupt.app_rules.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_empty_schedules_round_trip_and_duplicate_policy_first_wins() {
+        let mut policy = DigestPolicy::surface_default();
+        policy.enabled = true;
+        policy.schedules = Vec::new();
+        let back = DigestPolicy::from_text(&policy.to_text());
+        assert!(
+            back.schedules.is_empty(),
+            "deliberate empty schedules resurrected"
+        );
+        let dup = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t0\t0\t0\t10\t5\t60\npolicy\t1\t1\t1\t10\t5\t60\n",
+        );
+        assert!(
+            !dup.enabled && !dup.critical_bypass,
+            "appended policy line won"
+        );
     }
 }

@@ -50,6 +50,7 @@ impl Document {
     /// of `delete_word_back`, which Ctrl+Backspace already had).
     /// A selection is deleted as-is, like Backspace/Delete.
     pub fn delete_word_forward(&mut self) {
+        self.normalize_caret();
         if self.has_selection() {
             self.backspace();
             return;
@@ -511,6 +512,7 @@ impl Document {
     /// selection reaching EOF.
     pub fn transpose_chars(&mut self) -> bool {
         use crate::grapheme::{next_grapheme, prev_grapheme};
+        self.normalize_caret();
         let (a, b) = self.selection();
         let (left, mid, right) = if self.has_selection() {
             if b >= self.text.len() {
@@ -1248,5 +1250,27 @@ mod tests {
         // documented skip: it is too large, so it is intact).
         assert_eq!(d.line_count(), 5);
         assert!(d.text.contains("99999999999999999999999999999999999999"));
+    }
+    #[test]
+    fn proof7_forged_caret_transforms_do_not_panic() {
+        // delete_word_forward/transpose_chars used the pub
+        // cursor raw: forged past-end / mid-char carets panicked.
+        for (text, cursor) in [
+            ("hello world", usize::MAX),
+            ("éx", 1),
+            ("aé b", 2),
+            ("hello", 999),
+        ] {
+            let mut doc = Document::untitled(1);
+            doc.text = text.to_string();
+            doc.cursor = cursor;
+            doc.anchor = cursor;
+            doc.delete_word_forward();
+            let mut doc = Document::untitled(1);
+            doc.text = text.to_string();
+            doc.cursor = cursor;
+            doc.anchor = cursor;
+            let _ = doc.transpose_chars();
+        }
     }
 }

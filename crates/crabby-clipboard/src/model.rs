@@ -635,7 +635,29 @@ fn fold_confusable_char(c: char) -> Option<char> {
     // Combining diacritical marks vanish.
     if matches!(
         cp,
-        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff
+            | 0xfe20..=0xfe2f
+            // Invisible format characters that split a key
+            // without changing how it reads: variation
+            // selectors, tag characters, Mongolian vowel
+            // separator, Khmer inherent vowels, Hangul
+            // fillers, braille blank, object replacement,
+            // halfwidth filler.
+            | 0xfe00..=0xfe0f
+            | 0xe0000..=0xe007f
+            | 0xe0100..=0xe01ef
+            | 0x180e
+            | 0x17b4
+            | 0x17b5
+            | 0x115f
+            | 0x1160
+            | 0x3164
+            | 0x2800
+            | 0xfffc
+            | 0xffa0
     ) {
         return None;
     }
@@ -758,6 +780,32 @@ fn fold_confusable_char(c: char) -> Option<char> {
         'ᴡ' => 'w',
         'ʏ' => 'y',
         'ᴢ' => 'z',
+        // Modifier / superscript letters (`pᵃssword`).
+        'ᵃ' => 'a',
+        'ᵇ' => 'b',
+        'ᶜ' => 'c',
+        'ᵈ' => 'd',
+        'ᵉ' => 'e',
+        'ᶠ' => 'f',
+        'ᵍ' => 'g',
+        'ʰ' => 'h',
+        'ⁱ' => 'i',
+        'ʲ' => 'j',
+        'ᵏ' => 'k',
+        'ˡ' => 'l',
+        'ᵐ' => 'm',
+        'ⁿ' => 'n',
+        'ᵒ' => 'o',
+        'ᵖ' => 'p',
+        'ʳ' => 'r',
+        'ˢ' => 's',
+        'ᵗ' => 't',
+        'ᵘ' => 'u',
+        'ᵛ' => 'v',
+        'ʷ' => 'w',
+        'ˣ' => 'x',
+        'ʸ' => 'y',
+        'ᶻ' => 'z',
         _ => homoglyph_fold(c),
     })
 }
@@ -829,6 +877,15 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
             }
         })
         .collect();
+    // The unfolded spelling counts too: leet folding
+    // rewrites the digit suffix of `pwd123`/`pin1234`
+    // (`pwdi23`), destroying the very part that names the
+    // secret. Either reading naming a secret is enough.
+    if has_secret_marker(key) || squashed_has_secret_marker(key) {
+        if let Some(strength) = secret_key_strength_parts(secret_key_parts(key)) {
+            return Some(strength);
+        }
+    }
     if !has_secret_marker(&folded) && !squashed_has_secret_marker(&folded) {
         return None;
     }
@@ -1188,7 +1245,36 @@ fn assignment_value_counts(
     spaced_label: bool,
 ) -> bool {
     let bytes = text.as_bytes();
-    let rest = text[after..].trim_start_matches(['"', '\'', ' ', '\t']);
+    let mut rest = text[after..].trim_start_matches(['"', '\'', ' ', '\t']);
+    // Comments between the key and its operator do not
+    // detach the value: `password /* note */ = …`,
+    // `password // note\n= …`, `password # note\n= …`,
+    // `password <!-- x --> = …`. Bounded comment bodies so
+    // an unterminated comment flood stays linear.
+    for _ in 0..4 {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let after_comment = if let Some(tail) = trimmed.strip_prefix("/*") {
+            tail.get(..1024.min(tail.len()))
+                .and_then(|window| window.find("*/"))
+                .map(|at| &tail[at + 2..])
+        } else if let Some(tail) = trimmed.strip_prefix("<!--") {
+            tail.get(..1024.min(tail.len()))
+                .and_then(|window| window.find("-->"))
+                .map(|at| &tail[at + 3..])
+        } else if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            trimmed.split_once('\n').map(|(_, tail)| tail)
+        } else {
+            None
+        };
+        match after_comment {
+            Some(tail) => rest = tail.trim_start_matches([' ', '\t']),
+            None => {
+                rest = trimmed;
+                break;
+            }
+        }
+    }
+    let rest = rest;
     // Bracket notation: the identifier was a quoted
     // subscript; the assignment follows the `]`.
     let rest = match rest.strip_prefix(']') {
@@ -1202,7 +1288,7 @@ fn assignment_value_counts(
     // next field never counts.
     let rest = if rest.starts_with(['\n', '\r']) {
         let candidate = rest.trim_start();
-        if candidate.starts_with(['=', ':']) {
+        if candidate.starts_with(['=', ':', '+', '?', '|', '&', '^', '%', '!']) {
             candidate
         } else {
             return false;
@@ -1212,7 +1298,7 @@ fn assignment_value_counts(
     };
     // `==`/`===` comparisons and R-style `<-` also carry
     // the literal secret (`password == "hunter2"`).
-    let comparison = rest.starts_with("==");
+    let comparison = rest.starts_with("==") || rest.starts_with("!=");
     let Some(value) = rest
         .strip_prefix(":=")
         .or_else(|| rest.strip_prefix("=>"))
@@ -1220,6 +1306,16 @@ fn assignment_value_counts(
         .or_else(|| rest.strip_prefix("<-"))
         .or_else(|| rest.strip_prefix("==="))
         .or_else(|| rest.strip_prefix("=="))
+        .or_else(|| rest.strip_prefix("!="))
+        // Compound assignment still writes the literal
+        // secret (`password += …`, Make `?=`, Ruby `||=`).
+        .or_else(|| rest.strip_prefix("+="))
+        .or_else(|| rest.strip_prefix("?="))
+        .or_else(|| rest.strip_prefix("||="))
+        .or_else(|| rest.strip_prefix("|="))
+        .or_else(|| rest.strip_prefix("&="))
+        .or_else(|| rest.strip_prefix("^="))
+        .or_else(|| rest.strip_prefix("%="))
         .or_else(|| rest.strip_prefix('='))
         .or_else(|| rest.strip_prefix(':'))
     else {
@@ -1606,6 +1702,15 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "api_key",
             "apikey",
             "passphrase",
+            "pin",
+            "otp",
+            "pwd",
+            "mypasswordis",
+            // Letter-spaced labels contain no contiguous
+            // marker (`p a s s w o r d = …`).
+            "p a s s",
+            "s e c r e t",
+            "t o k e n",
         ],
     ) {
         return false;
@@ -1674,6 +1779,105 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                 if credential_shaped && real_value(value) {
                     return true;
                 }
+            }
+        }
+        // Prose code shapes: `PIN is 1234`, `otp is
+        // 123456`, `pwd is hunter2x`. The value must be
+        // digits (codes) or credential-shaped (pwd), so
+        // `the pin is on the map` and `otp is sent by
+        // text` stay visible.
+        if matches!(word(i), "pin" | "otp" | "totp" | "passcode") && word(i + 1) == "is" {
+            if let Some(value) = tokens.get(i + 2) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                if (4..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        if word(i) == "pwd" && word(i + 1) == "is" {
+            if let Some(value) = tokens.get(i + 2) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                let credential_shaped = value.len() >= 6
+                    && !value.starts_with(['/', '.', '$', '<'])
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase())));
+                if credential_shaped && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // `password for the wifi is hunter2x`: a short
+        // qualifier between the label and `is`. The value
+        // rules match the plain `password is …` shape, so
+        // `password for the wifi is in the vault` (value
+        // `in`) stays visible.
+        if matches!(word(i), "password" | "passphrase") && word(i + 1) == "for" {
+            for j in i + 2..(i + 6).min(tokens.len()) {
+                if word(j) == "is" {
+                    if let Some(value) = tokens.get(j + 1) {
+                        let value = value.trim_end_matches(['.', ',', ';']);
+                        let credential_shaped = value.len() >= 6
+                            && (value.bytes().any(|b| b.is_ascii_digit())
+                                || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                                || (value.bytes().any(|b| b.is_ascii_lowercase())
+                                    && value.bytes().any(|b| b.is_ascii_uppercase()))
+                                || value.len() >= 16);
+                        if credential_shaped && real_value(value) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        // Camel-glued prose label: `myPasswordIs hunter2x`.
+        if matches!(
+            tok,
+            "mypasswordis" | "passwordis" | "mypassphraseis" | "passphraseis"
+        ) {
+            if let Some(value) = tokens.get(i + 1) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                if value.len() >= 6 && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // Value-first prose: `hunter2x is my password`.
+        if word(i + 1) == "is"
+            && word(i + 2) == "my"
+            && matches!(word(i + 3), "password" | "passphrase" | "pin" | "passcode")
+        {
+            let value = tokens[i].trim_end_matches(['.', ',', ';']);
+            let credential_shaped = value.len() >= 6
+                && (value.bytes().any(|b| b.is_ascii_digit())
+                    || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                    || (value.bytes().any(|b| b.is_ascii_lowercase())
+                        && value.bytes().any(|b| b.is_ascii_uppercase())));
+            if credential_shaped && real_value(value) {
+                return true;
+            }
+        }
+        // Letter-spaced label: `p a s s w o r d = hunter2x`.
+        if tok.len() == 1 && tok.bytes().all(|b| b.is_ascii_lowercase()) {
+            let mut spelled = String::new();
+            let mut j = i;
+            while j < tokens.len()
+                && lower[j].len() == 1
+                && lower[j].bytes().all(|b| b.is_ascii_lowercase())
+                && spelled.len() < 12
+            {
+                spelled.push_str(&lower[j]);
+                j += 1;
+            }
+            if matches!(
+                spelled.as_str(),
+                "password" | "passwd" | "passphrase" | "secret" | "token" | "apikey"
+            ) && matches!(tokens.get(j).copied(), Some("=" | ":"))
+                && tokens.get(j + 1).is_some_and(|v| real_value(v))
+            {
+                return true;
             }
         }
         // Space-separated strong label with no operator at
@@ -2159,6 +2363,18 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
                 }
             }
         }
+        // Properties-file escapes: `password\=…`,
+        // `password\:\ …` — the backslash quotes the
+        // operator (or a space) itself.
+        if c == '\\'
+            && chars
+                .get(i + 1)
+                .is_some_and(|n| matches!(n, '=' | ':' | '#' | '!' | ' '))
+        {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
         // Literal `\n` / `\t` / `\r` escapes (JSON string
         // bodies copied raw): `secretKey\n: …` is the same
         // assignment with the operator on the next line.
@@ -2206,7 +2422,19 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
             | '\u{2066}'..='\u{2069}'
             | '\u{feff}'
             | '\u{00ad}'
-            | '\u{061c}' => {}
+            | '\u{061c}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{180e}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{2800}'
+            | '\u{fffc}'
+            | '\u{ffa0}' => {}
             // Exotic spaces fold to a plain space.
             '\u{00a0}'
             | '\u{1680}'
@@ -2303,6 +2531,33 @@ fn homoglyph_fold(c: char) -> char {
 }
 
 fn decode_html_entity(chars: &[char]) -> Option<(char, usize)> {
+    // Numeric references decode without the semicolon in
+    // HTML parsers (`&#112assword`, `pass&#x77ord`): the
+    // digit/hex run ends at the first non-digit, and the
+    // letter after it is ordinary text.
+    if chars.get(1) == Some(&'#') {
+        let hex = matches!(chars.get(2), Some('x' | 'X'));
+        let start = if hex { 3 } else { 2 };
+        let mut end = start;
+        while end < chars.len()
+            && end - start < 8
+            && if hex {
+                chars[end].is_ascii_hexdigit()
+            } else {
+                chars[end].is_ascii_digit()
+            }
+        {
+            end += 1;
+        }
+        if end > start && chars.get(end) != Some(&';') {
+            let body: String = chars[start..end].iter().collect();
+            let value = u32::from_str_radix(&body, if hex { 16 } else { 10 }).ok()?;
+            if let Some(decoded) = char::from_u32(value) {
+                return Some((decoded, end));
+            }
+            return None;
+        }
+    }
     // Bounded scan for the terminating ';'.
     let semi = chars.iter().take(12).position(|c| *c == ';')?;
     if semi < 2 {
@@ -2994,8 +3249,10 @@ fn looks_sensitive_core(text: &str) -> bool {
                 let boundary = (i == 0 || !b[i - 1].is_ascii_digit())
                     && (i + 11 == b.len() || !b[i + 11].is_ascii_digit());
                 if boundary
-                    && w[3] == b'-'
-                    && w[6] == b'-'
+                    // Dashed or spaced (`123 45 6789` is the
+                    // same SSN typed without dashes).
+                    && ((w[3] == b'-' && w[6] == b'-') || (w[3] == b' ' && w[6] == b' '))
+                    && w[0] != b'9'
                     && w.iter()
                         .enumerate()
                         .all(|(j, c)| j == 3 || j == 6 || c.is_ascii_digit())
@@ -3237,12 +3494,25 @@ fn contains_iban(t: &str) -> bool {
     while i + 15 <= bytes.len() {
         // Candidate start: CCdd at a token boundary.
         let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        // IBANs are canonically uppercase, but a lowercased
+        // copy is the same account; the country list plus
+        // mod-97 keep prose from matching.
+        let country = [
+            bytes.get(i).map(|b| b.to_ascii_uppercase()),
+            bytes.get(i + 1).map(|b| b.to_ascii_uppercase()),
+        ];
         if !boundary
-            || !bytes[i].is_ascii_uppercase()
-            || !bytes[i + 1].is_ascii_uppercase()
+            || !bytes[i].is_ascii_alphabetic()
+            || !bytes[i + 1].is_ascii_alphabetic()
             || !bytes[i + 2].is_ascii_digit()
             || !bytes[i + 3].is_ascii_digit()
-            || !COUNTRIES.contains(&&t[i..i + 2])
+            || !country
+                .iter()
+                .all(|b| b.is_some_and(|b| b.is_ascii_uppercase()))
+            || !COUNTRIES.contains(
+                &std::str::from_utf8(&[country[0].unwrap_or(b' '), country[1].unwrap_or(b' ')])
+                    .unwrap_or(""),
+            )
         {
             i += 1;
             continue;
@@ -3254,10 +3524,7 @@ fn contains_iban(t: &str) -> bool {
         while j < bytes.len() && compact.len() < 34 {
             let b = bytes[j];
             if b.is_ascii_alphanumeric() {
-                if b.is_ascii_lowercase() {
-                    break; // IBANs are uppercase; prose is not
-                }
-                compact.push(b as char);
+                compact.push(b.to_ascii_uppercase() as char);
                 j += 1;
             } else if b == b' '
                 && bytes.get(j + 1).is_some_and(|n| n.is_ascii_alphanumeric())
@@ -3324,7 +3591,7 @@ fn contains_card_number(t: &str) -> bool {
             groups.push((start, j));
             // One separator then another digit group?
             if j + 1 < bytes.len()
-                && matches!(bytes[j], b' ' | b'-')
+                && matches!(bytes[j], b' ' | b'-' | b'.' | b'_')
                 && bytes[j + 1].is_ascii_digit()
             {
                 j += 1;

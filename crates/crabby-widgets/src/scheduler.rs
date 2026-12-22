@@ -61,10 +61,13 @@ impl Entry {
         let shift = self.consecutive_failures.min(5);
         Some(base.saturating_mul(1u64 << shift).min(3600))
     }
-    fn due_at(&self) -> Option<i64> {
-        let interval = self.effective_interval()? as i64;
+    fn due_at(&self, now: i64) -> Option<i64> {
+        let interval = i64::try_from(self.effective_interval()?).unwrap_or(i64::MAX);
         match self.last_attempt {
             None => Some(i64::MIN),
+            // Future-dated attempt (clock step/forged): due
+            // now, not when wall time catches up.
+            Some(at) if now >= 0 && at.saturating_sub(now) > 300 => Some(i64::MIN),
             // Saturating: a clock near i64::MAX must not wrap
             // a far-future due time into the distant past.
             Some(at) => Some(at.saturating_add(interval)),
@@ -195,7 +198,7 @@ impl RefreshScheduler {
             if !self.visible && !Self::always_on(entry.kind) {
                 continue;
             }
-            if let Some(due_at) = entry.due_at() {
+            if let Some(due_at) = entry.due_at(now) {
                 // A future last attempt must not suppress refresh
                 // until the skewed clock catches up.
                 if now >= due_at || entry.last_attempt.is_some_and(|at| at > now) {
@@ -244,8 +247,11 @@ impl RefreshScheduler {
     pub fn force_due(&mut self, widget_id: u64) -> bool {
         match self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
             Some(e) if e.interval_secs.is_some() => {
+                // Due now via last_attempt, but keep the
+                // failure count: clearing it erased the Error
+                // freshness before any success (doc above
+                // promises freshness stays Error).
                 e.last_attempt = None;
-                e.consecutive_failures = 0;
                 true
             }
             _ => false,
@@ -290,7 +296,11 @@ impl RefreshScheduler {
             // A future success (clock skew/forged state) is not
             // fresh data, mirroring RefreshState.
             (Some(at), Some(interval))
-                if at <= now && now.saturating_sub(at) <= (interval as i64).saturating_mul(2) =>
+                if at <= now
+                    && now.saturating_sub(at)
+                        <= i64::try_from(interval)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2) =>
             {
                 Freshness::Fresh
             }
@@ -321,7 +331,7 @@ impl RefreshScheduler {
         self.entries
             .iter()
             .filter(|e| self.visible || Self::always_on(e.kind))
-            .filter_map(|e| e.due_at())
+            .filter_map(|e| e.due_at(now))
             .map(|due_at| due_at.saturating_sub(now).max(0))
             .min()
     }
@@ -430,7 +440,7 @@ mod tests {
         assert!(!sched.due(2).contains(&id));
         assert!(sched.force_due(id));
         assert!(sched.due(2).contains(&id));
-        assert_eq!(sched.consecutive_failures(id), 0);
+        assert_eq!(sched.consecutive_failures(id), 2);
         assert_eq!(
             sched.last_error(id),
             Some("boom again"),
@@ -502,6 +512,21 @@ mod tests {
 }
 
 #[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_future_success_is_not_fresh() {
+        let board = Board::starter();
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let id = board.widgets[0].id;
+        assert!(sched.record_success(id, 1_000_000));
+        assert_eq!(sched.freshness(id, 2_000), Freshness::Stale);
+        assert!(sched.due(2_000).contains(&id) || sched.next_due_in(2_000) == Some(0));
+    }
+}
+
+#[cfg(test)]
 mod proof108_tests {
     use super::*;
     #[test]
@@ -523,6 +548,33 @@ mod proof108_tests {
         ] {
             assert_eq!(cap_error(&format!("a{c}b")), "ab", "{c:?} kept");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_force_due_keeps_error_freshness() {
+        let board = Board::starter();
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let id = board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Weather)
+            .unwrap()
+            .id;
+        assert!(sched.record_success(id, 1000));
+        assert!(sched.record_failure(id, 1001, "boom"));
+        assert_eq!(sched.freshness(id, 1002), Freshness::Error);
+        assert!(sched.force_due(id));
+        assert!(sched.due(1002).contains(&id), "forced refresh not due");
+        assert_eq!(
+            sched.freshness(id, 1002),
+            Freshness::Error,
+            "force_due erased error state"
+        );
     }
 }
 

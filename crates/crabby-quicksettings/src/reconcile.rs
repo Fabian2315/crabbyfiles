@@ -457,6 +457,49 @@ mod proof3_tests {
 }
 
 #[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_enforce_model_changes_are_plannable() {
+        let mut state = QuickState::default(); // airplane off, brightness 70
+        let p = Probe {
+            rfkill_blocked: Some(true),
+            brightness_pct: Some(30),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::EnforceModel);
+        assert_eq!(out.changes_to_confirm.len(), 2);
+        // The contract is "plan + confirm these": every returned
+        // change must actually produce a plan, even though it
+        // equals the model value (hardware is what differs).
+        for change in &out.changes_to_confirm {
+            assert!(
+                state.plan_forced(change.clone()).is_some(),
+                "{change:?} unplannable"
+            );
+        }
+    }
+    #[test]
+    fn proof7_forged_brightness_over_100_does_not_drift_forever() {
+        let mut state = QuickState::default();
+        let p = Probe {
+            brightness_pct: Some(255),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert_eq!(state.brightness, 100);
+        let out2 = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert!(
+            out2.report.in_sync(),
+            "perpetual drift: {:?}",
+            out2.report.entries
+        );
+        assert!(!out2.model_updated);
+        let _ = out;
+    }
+}
+
+#[cfg(test)]
 mod proof82_tests {
     use super::*;
     #[test]

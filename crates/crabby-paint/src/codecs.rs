@@ -60,11 +60,20 @@ pub const MAX_PNG_TEXT_CHARS: usize = 1024;
 pub const MAX_PNG_CHUNKS: usize = 4096;
 
 fn check_canvas(canvas: &Canvas) -> Result<(), String> {
-    if is_consistent_canvas(canvas) {
-        Ok(())
-    } else {
-        Err("canvas dimensions do not match its pixel buffer".into())
+    if !is_consistent_canvas(canvas) {
+        return Err("canvas dimensions do not match its pixel buffer".into());
     }
+    // Encoders must not emit files their own decoders
+    // refuse: check_dims caps decoded images at
+    // MAX_CODEC_PIXELS, so encoding past it is a
+    // false-ready success (proof round 7).
+    if canvas.pixels.len() as u64 > MAX_CODEC_PIXELS {
+        return Err(format!(
+            "canvas of {} pixels exceeds the {MAX_CODEC_PIXELS}-pixel codec cap",
+            canvas.pixels.len()
+        ));
+    }
+    Ok(())
 }
 
 fn check_dims(width: u32, height: u32) -> Result<usize, String> {
@@ -193,7 +202,7 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
         return false;
     }
     // TGA 2.0 footer signature.
-    if bytes.len() >= 26 && &bytes[bytes.len() - 18..bytes.len() - 1] == b"TRUEVISION-XFILE" {
+    if bytes.len() >= 26 && &bytes[bytes.len() - 18..bytes.len() - 2] == b"TRUEVISION-XFILE" {
         return true;
     }
     let id_len = bytes[0] as usize;
@@ -337,7 +346,11 @@ pub fn decode_qoi(bytes: &[u8]) -> Result<Canvas, String> {
         return Err("QOI stream is missing its end marker (truncated?)".into());
     }
     let body = &bytes[14..bytes.len() - 8];
-    let mut pixels = Vec::with_capacity(count);
+    // Reserve only what the body could produce (a run op
+    // yields at most 62 pixels per byte): a tiny file
+    // claiming the pixel cap must not force a 64 MiB
+    // reservation before a single op is read.
+    let mut pixels = Vec::with_capacity(count.min(body.len().saturating_mul(62) + 1));
     let mut index = [0u32; 64];
     let mut px = argb(0xff, 0, 0, 0);
     let mut i = 0usize;
@@ -511,7 +524,10 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
         .filter(|&s| s <= bytes.len())
         .ok_or("TGA image ID overruns the file")?;
     let data = &bytes[start..];
-    let mut raw: Vec<u32> = Vec::with_capacity(count);
+    // As QOI: bound the reservation by the input (an RLE
+    // packet yields at most 128 pixels per 2+ bytes;
+    // uncompressed data is checked exactly below).
+    let mut raw: Vec<u32> = Vec::with_capacity(count.min(data.len().saturating_mul(64) + 1));
     let read_px = |chunk: &[u8]| -> u32 {
         match bytes_per_px {
             1 => argb(0xff, chunk[0], chunk[0], chunk[0]),
@@ -736,7 +752,11 @@ pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
     let samples = count
         .checked_mul(channels_per_px)
         .ok_or("Netpbm size overflow")?;
-    let mut values: Vec<u8> = Vec::with_capacity(samples);
+    // Bound the reservation by the raster actually
+    // present (P4 packs 8 samples per byte); the exact
+    // length checks below refuse truncated rasters.
+    let mut values: Vec<u8> =
+        Vec::with_capacity(samples.min(header.rest.len().saturating_mul(8) + 1));
     match header.kind {
         b'4' => {
             // Packed bits, MSB first, rows padded to bytes.

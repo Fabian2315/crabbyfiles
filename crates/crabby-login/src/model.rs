@@ -764,6 +764,11 @@ pub enum SubmitResult {
     },
     EntryTooShort,
     NoUserSelected,
+    /// No desktop session to sign into: a greeter
+    /// configuration fault, not a wrong credential. The
+    /// authenticator is not consulted and no lockout penalty
+    /// is recorded.
+    NoSessionSelected,
     /// Demo flow already signed in; submit again is refused
     /// rather than re-running the authenticator.
     AlreadySignedInDemo,
@@ -1156,6 +1161,8 @@ impl GreeterController {
         }
         EntryFeedback::WrongEntry {
             failures: state.consecutive_failures,
+            // The lockout delay clamps free_attempts to 100;
+            // feedback must not promise more than that.
             attempts_before_lockout: self
                 .policy
                 .free_attempts
@@ -1205,10 +1212,11 @@ impl GreeterController {
         }
         let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
             // No session selected is not a sign-in target; an
-            // empty session id must not reach the authenticator.
+            // empty session id must not reach the authenticator,
+            // and it is not a credential failure (no lockout).
             self.entry_clear();
-            self.announcement = "No session is available to sign in to.".into();
-            return SubmitResult::BackendUnavailable;
+            self.announcement = "No desktop session is available to sign into.".into();
+            return SubmitResult::NoSessionSelected;
         };
         let remaining = self.lockout_state(&username).remaining_secs(now_unix);
         if remaining > 0 {
@@ -2060,7 +2068,7 @@ mod proof70_tests {
         let mut demo = DemoAuthenticator::new(false, "demo");
         assert_eq!(
             c.submit(&mut demo, 1_000),
-            SubmitResult::BackendUnavailable,
+            SubmitResult::NoSessionSelected,
             "no session selected is not a sign-in"
         );
         assert!(c.entry.is_empty());
@@ -2112,6 +2120,46 @@ mod proof154_tests {
                 "en_US.UTF-8",
                 "{lang:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_submit_without_session_is_not_credential_failure() {
+        let mut c = GreeterController::new(sample_users(), vec![], "s".into(), "s".into());
+        for ch in "secret".chars() {
+            c.entry_push(ch);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 1_000), SubmitResult::NoSessionSelected);
+        assert_eq!(
+            c.current_lockout().consecutive_failures,
+            0,
+            "no-session consumed lockout"
+        );
+        assert_eq!(c.phase, GreeterPhase::Greeter);
+    }
+    #[test]
+    fn proof7_lockout_feedback_clamps_free_attempts() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        let user = c.current_user().unwrap().username.clone();
+        c.note_auth_failure(&user, 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => {
+                assert!(
+                    attempts_before_lockout <= 100,
+                    "claimed {attempts_before_lockout} free attempts"
+                );
+            }
+            other => panic!("expected WrongEntry, got {other:?}"),
         }
     }
 }

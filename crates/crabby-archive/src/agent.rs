@@ -699,7 +699,7 @@ impl AgentApi {
         root_abs: &Path,
         src: &Path,
         now: i64,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, u64, usize), String> {
         let refuse = |api: &mut Self, reason: String| -> String {
             api.log(
                 now,
@@ -738,6 +738,7 @@ impl AgentApi {
         // is refused rather than walked forever.
         const MAX_SOURCE_ENTRIES: usize = 100_000;
         let mut seen = 0usize;
+        let mut total_bytes: u64 = 0;
         let mut stack = vec![canonical.clone()];
         while let Some(path) = stack.pop() {
             seen += 1;
@@ -780,6 +781,11 @@ impl AgentApi {
                     }
                 }
             }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
                     Ok(items) => {
@@ -812,7 +818,7 @@ impl AgentApi {
                 Err(e) => return Err(refuse(self, format!("cannot stat {}: {e}", path.display()))),
             }
         }
-        Ok(canonical)
+        Ok((canonical, total_bytes, seen))
     }
 
     /// Extract `indices` (or all when `None`) under `dest`,
@@ -964,7 +970,29 @@ impl AgentApi {
         );
         let mut confined = Vec::with_capacity(paths.len());
         for src in paths {
-            confined.push(self.gate_source("create_archive", &root_abs, src, now)?);
+            confined.push(self.gate_source("create_archive", &root_abs, src, now)?.0);
+        }
+        // Ancestor + descendant sources duplicate the
+        // subtree under two names silently; all-or-nothing
+        // means refusing the overlap by name.
+        for (i, a) in confined.iter().enumerate() {
+            for b in &confined[i + 1..] {
+                if a.starts_with(b) || b.starts_with(a) {
+                    let reason = format!(
+                        "overlapping source paths {} and {} (one is an ancestor of the other)",
+                        a.display(),
+                        b.display()
+                    );
+                    self.log(
+                        now,
+                        "create_archive",
+                        format!("refused: {reason}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(reason);
+                }
+            }
         }
         // No silent drops through this facade: a duplicate
         // source, a duplicate-basename source the queue marks
@@ -1239,14 +1267,34 @@ impl AgentApi {
         }
         // Snapshot the kept-entry facts first: the refusal
         // path logs through &mut self.
-        let kept: Vec<(usize, String, bool)> = self
+        let kept: Vec<(usize, String, bool, bool)> = self
             .doc
             .entries
             .iter()
             .filter(|e| !deleted.contains(&e.index))
-            .map(|e| (e.index, e.name.clone(), e.encryption.is_encrypted()))
+            .map(|e| {
+                (
+                    e.index,
+                    e.name.clone(),
+                    e.encryption.is_encrypted(),
+                    matches!(e.encryption, crate::Encryption::Unknown(_)),
+                )
+            })
             .collect();
-        for (entry_index, entry_name, entry_encrypted) in &kept {
+        for (entry_index, entry_name, entry_encrypted, entry_unknown) in &kept {
+            if *entry_unknown {
+                self.log(
+                    now,
+                    "edit",
+                    format!("refused: entry {:?} encryption state unknown", entry_name),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry {:?} encryption state unknown; refusing to edit as plain",
+                    entry_name
+                ));
+            }
             let rel = PathBuf::from(entry_name.replace('\\', "/"));
             if let Some(name) = sensitive_component(&rel) {
                 self.log(
@@ -1279,15 +1327,29 @@ impl AgentApi {
         }
         // Resolve ops into model ops, confining add/replace
         // sources and checking every resulting name.
+        // Cumulative caps across ops: each expansion used
+        // to get a fresh 512 MiB / 100k budget, so 1000 ops
+        // could materialize far past the edit cap before
+        // the plan judged the total.
+        let mut cumulative_bytes: u64 = 0;
+        let mut cumulative_items: usize = 0;
         let mut model_ops: Vec<EditOp> = Vec::new();
         for op in ops {
             match op {
                 AgentEditOp::Rename { index, new_name } => {
                     if new_name.len() > 4096 {
-                        return Err(format!(
+                        let reason = format!(
                             "rename target is {} bytes, over the 4096-byte cap",
                             new_name.len()
-                        ));
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     let rel = PathBuf::from(new_name.replace('\\', "/"));
                     if let Some(name) = sensitive_component(&rel) {
@@ -1309,10 +1371,42 @@ impl AgentApi {
                 }
                 AgentEditOp::Delete { index } => model_ops.push(EditOp::Delete { index: *index }),
                 AgentEditOp::Add { path } => {
-                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let (confined, src_bytes, src_items) =
+                        self.gate_source("edit", &root_abs, path, now)?;
+                    cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+                    cumulative_items = cumulative_items.saturating_add(src_items);
+                    if cumulative_bytes > crate::MAX_CREATE_BYTES
+                        || cumulative_items > crate::MAX_CREATE_ITEMS
+                    {
+                        let reason = format!(
+                            "cumulative add/replace sources exceed the edit cap ({} bytes, {} items)",
+                            cumulative_bytes, cumulative_items
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = match queue.expand() {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            self.log(
+                                now,
+                                "edit",
+                                format!("refused: {reason}"),
+                                false,
+                                "no state changed",
+                            );
+                            return Err(reason);
+                        }
+                    };
                     if !warnings.is_empty() {
                         // Same all-or-nothing rule as agent
                         // create: skipped symlink/special
@@ -1332,17 +1426,57 @@ impl AgentApi {
                         return Err(reason);
                     }
                     if items.is_empty() {
-                        return Err(format!("nothing to add from {}", path.display()));
+                        let reason = format!("nothing to add from {}", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     for item in items {
                         model_ops.push(EditOp::Add(item));
                     }
                 }
                 AgentEditOp::Replace { index, path } => {
-                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let (confined, src_bytes, src_items) =
+                        self.gate_source("edit", &root_abs, path, now)?;
+                    cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+                    cumulative_items = cumulative_items.saturating_add(src_items);
+                    if cumulative_bytes > crate::MAX_CREATE_BYTES
+                        || cumulative_items > crate::MAX_CREATE_ITEMS
+                    {
+                        let reason = format!(
+                            "cumulative add/replace sources exceed the edit cap ({} bytes, {} items)",
+                            cumulative_bytes, cumulative_items
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = match queue.expand() {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            self.log(
+                                now,
+                                "edit",
+                                format!("refused: {reason}"),
+                                false,
+                                "no state changed",
+                            );
+                            return Err(reason);
+                        }
+                    };
                     if !warnings.is_empty() {
                         let reason = format!(
                             "replace source {} would skip entries ({}); refusing to drop them silently",
@@ -1363,17 +1497,29 @@ impl AgentApi {
                     // drop the subfolders through this
                     // all-or-nothing facade.
                     if items.len() != 1 || items[0].is_dir {
-                        return Err(format!(
-                            "replace source {} must be exactly one file",
-                            path.display()
-                        ));
+                        let reason =
+                            format!("replace source {} must be exactly one file", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     let files: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
                     if files.len() != 1 {
-                        return Err(format!(
-                            "replace source {} must be exactly one file",
-                            path.display()
-                        ));
+                        let reason =
+                            format!("replace source {} must be exactly one file", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     let item = files.into_iter().next().unwrap();
                     model_ops.push(EditOp::Replace {

@@ -1221,7 +1221,10 @@ impl Regex {
     /// No match returns `input` unchanged (JS replace semantics,
     /// as in VS Code's documented examples).
     pub fn apply(&self, input: &str, format: &Format) -> Result<String> {
-        let text: Vec<char> = input.chars().collect();
+        // Cap before collecting: a huge variable value must
+        // not materialise a Vec<char> four times its size
+        // just to be refused.
+        let text: Vec<char> = input.chars().take(MAX_INPUT_CHARS + 1).collect();
         if text.len() > MAX_INPUT_CHARS {
             return Err(RegexError::TooComplex(format!(
                 "input over {MAX_INPUT_CHARS} characters"
@@ -2081,5 +2084,13 @@ mod tests {
         // Ordinary repeats and classes still compile and match.
         assert_eq!(apply_transform("[a-c]{3}", "$0", "", "abc").unwrap(), "abc");
         assert_eq!(apply_transform("(?:){5}a", "$0", "", "a").unwrap(), "a");
+    }
+    #[test]
+    fn proof7b_apply_over_cap_input_refused() {
+        let re = Regex::compile("a", "").unwrap();
+        let format = Format::parse("$0", &[]).unwrap();
+        let huge = "a".repeat(MAX_INPUT_CHARS * 4);
+        assert!(re.apply(&huge, &format).is_err());
+        assert!(re.apply("a", &format).is_ok());
     }
 }

@@ -786,18 +786,38 @@ impl BigInt {
         if modulus.mag == [1] {
             return Some(BigInt::zero());
         }
-        let work = exp.bit_len() as u128 * modulus.mag.len() as u128 * modulus.mag.len() as u128;
+        // Each bit costs up to two multiplications and two
+        // remainder divisions of modulus-sized operands, so
+        // charge four n^2 units per bit, not one.
+        let work =
+            4u128 * exp.bit_len() as u128 * modulus.mag.len() as u128 * modulus.mag.len() as u128;
         if work > MAX_LEAP12_WORK {
             return None;
+        }
+        // Multiply two residues and reduce, working on raw
+        // magnitudes: the unreduced product of two residues
+        // can reach twice the modulus limb count and must not
+        // be refused by the *result* limb cap that `mul`
+        // enforces (that made moduli over ~8192 bits unusable
+        // even for a two-bit exponent). The product is bounded
+        // by (2 * MAX_BIGINT_LIMBS) limbs and the work budget
+        // above.
+        fn mul_mod(a: &BigInt, b: &BigInt, modulus: &BigInt) -> BigInt {
+            let product = mul_mag(&a.mag, &b.mag);
+            let (_, rem) = divmod_mag(&product, &modulus.mag);
+            BigInt {
+                sign: if rem.is_empty() { 0 } else { 1 },
+                mag: rem,
+            }
         }
         let mut result = BigInt::one();
         let mut base = self.rem_euclid(modulus)?;
         for bit in 0..exp.bit_len() {
             if exp.test_bit(bit) {
-                result = result.mul(&base)?.rem_euclid(modulus)?;
+                result = mul_mod(&result, &base, modulus);
             }
             if bit + 1 < exp.bit_len() {
-                base = base.mul(&base)?.rem_euclid(modulus)?;
+                base = mul_mod(&base, &base, modulus);
             }
         }
         Some(result)
@@ -881,12 +901,17 @@ impl BigInt {
                 // Converged from above; x is the floor root
                 // (adjust defensively by at most a step).
                 let mut root = x;
-                while root.mul(&root)? > *self {
+                // Compare squares on raw magnitudes: near the
+                // limb cap, (root+1)^2 legitimately exceeds
+                // MAX_BIGINT_LIMBS and the capped `mul` refused
+                // the largest representable inputs outright.
+                let square_cmp = |v: &BigInt| cmp_mag(&mul_mag(&v.mag, &v.mag), &self.mag);
+                while square_cmp(&root) == Ordering::Greater {
                     root = root.sub(&BigInt::one())?;
                 }
                 loop {
                     let next = root.add(&BigInt::one())?;
-                    if next.mul(&next)? > *self {
+                    if square_cmp(&next) == Ordering::Greater {
                         return Some(root);
                     }
                     root = next;
@@ -899,7 +924,7 @@ impl BigInt {
 
     pub fn is_square(&self) -> Option<bool> {
         let root = self.isqrt()?;
-        Some(root.mul(&root)? == *self)
+        Some(cmp_mag(&mul_mag(&root.mag, &root.mag), &self.mag) == Ordering::Equal)
     }
 
     /// Miller–Rabin with the first twelve prime bases.

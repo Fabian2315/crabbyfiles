@@ -36,6 +36,8 @@ pub const MAX_BULK_IDS: usize = 512;
 pub const MAX_JOURNAL_OPS: usize = 256;
 /// Snapshot text bytes retained across the journal.
 pub const MAX_JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+/// Most entries one cleared snapshot may hold.
+pub const MAX_JOURNAL_SNAPSHOT_ENTRIES: usize = 8_192;
 
 // ---------------------------------------------------------------------
 // Bulk curation planning
@@ -259,17 +261,33 @@ impl JournalOp {
     }
 
     fn snapshot_bytes(&self) -> usize {
+        // Per-entry overhead counts too: a snapshot of
+        // 200k one-byte entries is not 200 KB of journal.
+        const ENTRY_OVERHEAD: usize = 256;
         match self {
-            JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => entry.text.len(),
-            JournalOp::ClearedUnpinned { removed } => removed
-                .iter()
-                .fold(0usize, |acc, (_, e)| acc.saturating_add(e.text.len())),
+            JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => {
+                entry.text.len().saturating_add(ENTRY_OVERHEAD)
+            }
+            JournalOp::ClearedUnpinned { removed } => removed.iter().fold(0usize, |acc, (_, e)| {
+                acc.saturating_add(e.text.len().saturating_add(ENTRY_OVERHEAD))
+            }),
             _ => 0,
         }
     }
 
     fn validate_snapshot(&self) -> Result<(), String> {
         let check = |entry: &Entry| -> Result<(), String> {
+            // Model invariants: undo must not resurrect
+            // entries the model itself would refuse.
+            if entry.id == 0
+                || entry.text.trim().is_empty()
+                || entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            {
+                return Err(format!(
+                    "entry {} violates model invariants; not snapshot",
+                    entry.id
+                ));
+            }
             if entry.is_sensitive() {
                 return Err(format!(
                     "entry {} is sensitive; the journal never snapshots secrets, \
@@ -282,11 +300,25 @@ impl JournalOp {
         match self {
             JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => check(entry),
             JournalOp::ClearedUnpinned { removed } => {
+                if removed.len() > MAX_JOURNAL_SNAPSHOT_ENTRIES {
+                    return Err(format!(
+                        "cleared snapshot holds {} entries; the limit is \
+                         {MAX_JOURNAL_SNAPSHOT_ENTRIES}",
+                        removed.len()
+                    ));
+                }
                 // Duplicate ids would half-apply undo/redo
                 // and wedge the op on the stack forever.
                 let mut seen = std::collections::HashSet::new();
                 for (_, entry) in removed {
                     check(entry)?;
+                    if entry.pinned {
+                        return Err(format!(
+                            "entry {} is pinned; a cleared-unpinned snapshot \
+                             cannot contain it",
+                            entry.id
+                        ));
+                    }
                     if !seen.insert(entry.id) {
                         return Err(format!(
                             "duplicate entry id {} in cleared snapshot",
@@ -307,9 +339,16 @@ impl JournalOp {
             JournalOp::PinChanged { id, now, .. } => set_pinned(history, *id, *now),
             JournalOp::Moved { id, to, .. } => move_id(history, *id, *to),
             JournalOp::ClearedUnpinned { removed } => {
-                for (_, entry) in removed {
-                    remove_id(history, entry.id)?;
+                // Batch: per-entry position scans are
+                // quadratic over a large snapshot.
+                let ids: std::collections::HashSet<u64> =
+                    removed.iter().map(|(_, e)| e.id).collect();
+                let present: std::collections::HashSet<u64> =
+                    history.entries.iter().map(|e| e.id).collect();
+                if !ids.is_subset(&present) {
+                    return Err("cleared entries not present; history diverged from journal".into());
                 }
+                history.entries.retain(|e| !ids.contains(&e.id));
                 Ok(())
             }
             JournalOp::CopyCountChanged { id, now, .. } => set_copy_count(history, *id, *now),
@@ -324,11 +363,21 @@ impl JournalOp {
             JournalOp::Moved { id, from, .. } => move_id(history, *id, *from),
             JournalOp::ClearedUnpinned { removed } => {
                 // Reinsert oldest index first so later
-                // indices still line up.
+                // indices still line up. Presence is
+                // pre-validated as a set: per-insert scans
+                // are quadratic over a large snapshot.
+                let present: std::collections::HashSet<u64> =
+                    history.entries.iter().map(|e| e.id).collect();
+                if removed.iter().any(|(_, e)| present.contains(&e.id)) {
+                    return Err(
+                        "cleared entry already present; history diverged from journal".into(),
+                    );
+                }
                 let mut sorted: Vec<&(usize, Entry)> = removed.iter().collect();
                 sorted.sort_by_key(|(index, _)| *index);
                 for (index, entry) in sorted {
-                    insert_at(history, entry.clone(), *index)?;
+                    let at = (*index).min(history.entries.len());
+                    history.entries.insert(at, entry.clone());
                 }
                 Ok(())
             }

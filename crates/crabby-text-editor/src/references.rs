@@ -218,11 +218,14 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             let end = if lang == Language::Rust {
                 let mut depth = 0usize;
                 let mut j = i;
+                // Compare bytes, never text[j..]: j advances
+                // bytewise through multibyte chars inside the
+                // comment, where slicing panics mid-char.
                 while j < text.len() {
-                    if text[j..].starts_with("/*") {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
                         depth += 1;
                         j += 2;
-                    } else if text[j..].starts_with("*/") {
+                    } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
                         depth -= 1;
                         j += 2;
                         if depth == 0 {
@@ -820,5 +823,19 @@ mod tests {
             rename_preview(&text, "count", "total", Language::Rust),
             Err(RenameError::TooManyReferences)
         );
+    }
+    #[test]
+    fn proof7_block_comment_multibyte_does_not_panic() {
+        // The nested-block-comment scan advanced byte-by-byte and
+        // sliced text[j..], panicking mid-char on any multibyte
+        // char inside a Rust block comment.
+        let r = find_references(
+            "/* café 🦀 /* nested é */ still */ count",
+            "count",
+            Language::Rust,
+        );
+        assert_eq!(r.code_count(), 1);
+        let r = find_references("/* ééé count */ count", "count", Language::Rust);
+        assert_eq!((r.code_count(), r.comment_count()), (1, 1));
     }
 }

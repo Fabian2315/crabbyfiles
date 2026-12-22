@@ -82,30 +82,34 @@ impl InstallTxn {
         if text.len() > 4096 {
             return Err("install journal too large".into());
         }
-        let mut lines = text.lines();
-        if lines.next() != Some(HEADER) {
-            return Err("bad install journal header".into());
+        // Canonical shape only (chief lane 4): LF-terminated
+        // records in exactly the order encode() emits. A
+        // truncated final record (no trailing newline), CRLF
+        // line endings, reordered/duplicated/extra fields are
+        // refused, never reinterpreted as the same journal.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("install journal is not LF-terminated".into());
         }
-        let (mut app, mut from, mut to, mut sha, mut size, mut started) =
-            (None, None, None, None, None, None);
-        for line in lines {
-            let (key, value) = line
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != 7 || lines[0] != HEADER {
+            return Err("bad install journal header or field count".into());
+        }
+        let mut fields = [""; 6];
+        for (i, key) in ["app", "from", "to", "sha256", "size", "started"]
+            .iter()
+            .enumerate()
+        {
+            let (k, value) = lines[i + 1]
                 .split_once(": ")
-                .ok_or_else(|| format!("bad install journal line {line:?}"))?;
-            let slot = match key {
-                "app" => &mut app,
-                "from" => &mut from,
-                "to" => &mut to,
-                "sha256" => &mut sha,
-                "size" => &mut size,
-                "started" => &mut started,
-                _ => return Err(format!("unknown install journal field {key:?}")),
-            };
-            if slot.is_some() {
-                return Err(format!("duplicate install journal field {key:?}"));
+                .ok_or_else(|| format!("bad install journal line {:?}", lines[i + 1]))?;
+            if k != *key {
+                return Err(format!(
+                    "install journal field {i} is {k:?}, expected {key:?}"
+                ));
             }
-            *slot = Some(value.to_string());
+            fields[i] = value;
         }
+        let [app, from, to, sha, size, started] = fields.map(|v| Some(v.to_string()));
         let app_id = app.ok_or("install journal missing app")?;
         if !valid_app_id(&app_id) {
             return Err("install journal has invalid app id".into());
@@ -190,15 +194,11 @@ pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
     InstallTxn::decode(&text).map(Some)
 }
 
-/// Atomic replace shared by every store journal writer: stage
-/// in a uniquely named `create_new` temp beside the target, so
-/// a symlink planted at a predictable temp name is never
-/// followed or truncated, fsync, then rename (the rename
-/// replaces a symlink at the target itself, never its target;
-/// the remove-then-rename fallback is for Windows, whose
-/// rename does not replace an existing file). A failed write
-/// removes its temp.
-pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Stage `bytes` in a uniquely named `create_new` temp beside
+/// `path`, fsynced, and return the temp path. The caller
+/// renames (replace) or hard-links (no-replace) it into place
+/// and removes the temp.
+fn stage_temp_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -240,6 +240,29 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    Ok(tmp)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Atomic replace shared by every store journal writer:
+/// stage in a uniquely named `create_new` temp beside the
+/// target (a symlink planted at a predictable temp name is
+/// never followed or truncated), fsync, then rename (the
+/// rename replaces a symlink at the target itself, never its
+/// target; the remove-then-rename fallback is for Windows,
+/// whose rename does not replace an existing file).
+pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_temp_unique(path, bytes)?;
     match fs::rename(&tmp, path) {
         Ok(()) => {}
         Err(e) => {
@@ -256,15 +279,32 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
             }
         }
     }
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    sync_parent_dir(path);
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_unique(path, bytes)
+/// Atomic create that never replaces an existing file: stage
+/// beside the target, then hard-link into place. The link
+/// fails with `AlreadyExists` if anything (a racing
+/// transaction, a planted symlink/file) is already there, so
+/// two concurrent `begin_install` calls cannot both pass the
+/// pending check and overwrite each other's journal — the
+/// loser is refused and the winner's journal is untouched.
+fn write_atomic_no_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_temp_unique(path, bytes)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} already exists; refusing to replace it",
+            path.display()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Begin a transaction. Refuses when one is already pending
@@ -283,7 +323,12 @@ pub fn begin_install(home: &Path, txn: &InstallTxn) -> Result<PathBuf, String> {
         );
     }
     let path = txn_path(home);
-    write_atomic(&path, txn.encode().as_bytes())?;
+    // No-replace create closes the check-then-write race:
+    // a journal that appeared after the pending check above
+    // is refused, never overwritten.
+    write_atomic_no_replace(&path, txn.encode().as_bytes()).map_err(|e| {
+        format!("an install transaction is already pending or the journal cannot be created: {e}")
+    })?;
     Ok(path)
 }
 
@@ -746,5 +791,129 @@ mod tests {
         assert!(pending_txn(home).unwrap().is_some());
         let (report, _) = recover_installs(home, 1).unwrap();
         assert_eq!(report.outcome, RecoveryOutcome::RolledForward);
+    }
+
+    #[test]
+    fn journal_decode_refuses_truncation_reorder_and_crlf() {
+        let t = txn(b"payload");
+        let good = t.encode();
+        assert!(InstallTxn::decode(&good).is_ok());
+        // Every proper prefix is refused, never a partial journal.
+        for cut in 0..good.len() {
+            assert!(InstallTxn::decode(&good[..cut]).is_err(), "prefix {cut}");
+        }
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 2);
+        assert!(InstallTxn::decode(&format!("{}\n", lines.join("\n"))).is_err());
+        assert!(InstallTxn::decode(&good.replace('\n', "\r\n")).is_err());
+        assert!(InstallTxn::decode(&format!("{good}\n")).is_err());
+        assert!(InstallTxn::decode(&good.replace("app: ", "app:")).is_err());
+    }
+
+    #[test]
+    fn begin_never_overwrites_an_existing_journal_file() {
+        let tmp = TempDir::new("no-replace");
+        let home = &tmp.0;
+        // A journal-shaped file planted after any pending
+        // check must survive a begin attempt byte-for-byte.
+        fs::write(txn_path(home), "planted\n").unwrap();
+        assert!(begin_install(home, &txn(b"new-bytes")).is_err());
+        assert_eq!(fs::read_to_string(txn_path(home)).unwrap(), "planted\n");
+        // And a successful begin leaves no temp behind and a
+        // second begin keeps the first journal intact.
+        fs::remove_file(txn_path(home)).unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let first = fs::read_to_string(txn_path(home)).unwrap();
+        assert!(begin_install(home, &txn(b"other-bytes")).is_err());
+        assert_eq!(fs::read_to_string(txn_path(home)).unwrap(), first);
+        let leftovers: Vec<_> = fs::read_dir(home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn recovery_matrix_is_exhaustive_and_idempotent() {
+        // recorded state x to-version artifact, from 0.1.3.
+        for recorded in [None, Some("0.1.3"), Some("0.1.4"), Some("0.2.0")] {
+            for artifact in ["missing", "verifies", "corrupt"] {
+                let tmp = TempDir::new("matrix");
+                let home = &tmp.0;
+                if let Some(v) = recorded {
+                    seed_state(home, v);
+                }
+                write_artifact(home, "0.1.3", b"old");
+                begin_install(home, &txn(b"new-bytes")).unwrap();
+                match artifact {
+                    "verifies" => write_artifact(home, "0.1.4", b"new-bytes"),
+                    "corrupt" => write_artifact(home, "0.1.4", b"tampered!"),
+                    _ => {}
+                }
+                let (report, state) = recover_installs(home, 1_765_100_000).unwrap();
+                let state = state.unwrap_or_default();
+                let now = state
+                    .installed
+                    .get("com.crabbyfiles.files")
+                    .map(|v| v.raw.as_str());
+                let ctx = format!("recorded={recorded:?} artifact={artifact}");
+                match (recorded, artifact) {
+                    (Some("0.2.0"), _) => {
+                        assert!(
+                            matches!(report.outcome, RecoveryOutcome::Refused(_)),
+                            "{ctx}"
+                        );
+                        assert_eq!(now, Some("0.2.0"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_some(), "{ctx} journal kept");
+                    }
+                    (Some("0.1.4"), "verifies") => {
+                        assert_eq!(report.outcome, RecoveryOutcome::AlreadyRecorded, "{ctx}");
+                        assert_eq!(now, Some("0.1.4"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                    }
+                    (_, "verifies") => {
+                        assert_eq!(report.outcome, RecoveryOutcome::RolledForward, "{ctx}");
+                        assert_eq!(now, Some("0.1.4"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                    }
+                    _ => {
+                        assert_eq!(report.outcome, RecoveryOutcome::RolledBack, "{ctx}");
+                        // State never claims bytes that are not
+                        // there: recorded-to restores from,
+                        // recorded-from/none is untouched.
+                        let expect = match recorded {
+                            Some("0.1.4") | Some("0.1.3") => Some("0.1.3"),
+                            _ => None,
+                        };
+                        assert_eq!(now, expect, "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                        assert!(
+                            !home.join("install/com.crabbyfiles.files/0.1.4").exists(),
+                            "{ctx} partial to-version removed"
+                        );
+                    }
+                }
+                // The from-version artifact is never touched.
+                assert_eq!(
+                    fs::read(home.join("install/com.crabbyfiles.files/0.1.3/artifact.bin"))
+                        .unwrap(),
+                    b"old",
+                    "{ctx}"
+                );
+                // Idempotent: a second recovery is a no-op,
+                // except a refusal stays refused with the
+                // journal kept for a human.
+                let (again, _) = recover_installs(home, 1_765_100_001).unwrap();
+                if recorded == Some("0.2.0") {
+                    assert!(
+                        matches!(again.outcome, RecoveryOutcome::Refused(_)),
+                        "{ctx}"
+                    );
+                } else {
+                    assert_eq!(again.outcome, RecoveryOutcome::NoJournal, "{ctx}");
+                }
+            }
+        }
     }
 }

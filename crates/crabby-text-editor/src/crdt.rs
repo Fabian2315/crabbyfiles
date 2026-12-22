@@ -170,7 +170,18 @@ pub struct Crdt {
     /// highest-ts sibling at Vec position 0 was quadratic
     /// memmove within the element cap.
     children: HashMap<Option<Id>, BTreeMap<Reverse<(u64, u32, u64)>, Id>>,
-    pending: Vec<Op>,
+    /// Buffered ops by id, plus an index from causal
+    /// dependency to the op ids waiting on it. A plain Vec
+    /// made the duplicate check, every drain pass, and GC's
+    /// anchored-on check scan the whole buffer per op /
+    /// per tombstone (quadratic at MAX_PENDING).
+    pending: HashMap<Id, Op>,
+    waiting: HashMap<Id, Vec<Id>>,
+    /// Maintained pending aggregates for admission checks:
+    /// rescanning the buffer per integrate near a cap was
+    /// quadratic in pending size.
+    pending_actor_counts: HashMap<u32, usize>,
+    pending_inserts: usize,
     seen: BTreeSet<Id>,
     /// Highest contiguous seq integrated per actor.
     vector: BTreeMap<u32, u64>,
@@ -187,7 +198,10 @@ impl Crdt {
             clock: 0,
             elements: HashMap::new(),
             children: HashMap::new(),
-            pending: Vec::new(),
+            pending: HashMap::new(),
+            waiting: HashMap::new(),
+            pending_actor_counts: HashMap::new(),
+            pending_inserts: 0,
             seen: BTreeSet::new(),
             vector: BTreeMap::new(),
             ahead: BTreeMap::new(),
@@ -468,30 +482,25 @@ impl Crdt {
             && !self.vector.contains_key(&actor)
             && self.vector.len() + self.pending.len() + 1 >= MAX_ACTORS
         {
-            // Distinct actors that exist only in the buffer.
-            let mut pending_actors: BTreeSet<u32> = BTreeSet::new();
-            for p in &self.pending {
-                let a = p.id().actor;
-                if a != self.actor && !self.vector.contains_key(&a) {
-                    pending_actors.insert(a);
-                }
-            }
+            // Distinct actors that exist only in the buffer
+            // (maintained counts; distinct pending actors are
+            // themselves bounded by the actor cap).
+            let pending_only = self
+                .pending_actor_counts
+                .keys()
+                .filter(|a| **a != self.actor && !self.vector.contains_key(a))
+                .count();
             let tracked = self.vector.len()
                 + usize::from(!self.vector.contains_key(&self.actor))
-                + pending_actors.len();
-            if !pending_actors.contains(&actor) && tracked >= MAX_ACTORS {
+                + pending_only;
+            if !self.pending_actor_counts.contains_key(&actor) && tracked >= MAX_ACTORS {
                 return true;
             }
         }
         if matches!(op, Op::Insert { .. })
             && self.elements.len() + self.pending.len() >= MAX_ELEMENTS
         {
-            let pending_inserts = self
-                .pending
-                .iter()
-                .filter(|p| matches!(p, Op::Insert { .. }))
-                .count();
-            if self.elements.len() + pending_inserts >= MAX_ELEMENTS {
+            if self.elements.len() + self.pending_inserts >= MAX_ELEMENTS {
                 return true;
             }
         }
@@ -510,7 +519,7 @@ impl Crdt {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
         }
-        if self.is_seen(op.id()) || self.pending.iter().any(|p| p.id() == op.id()) {
+        if self.is_seen(op.id()) || self.pending.contains_key(&op.id()) {
             self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
             return Integrated::Duplicate;
         }
@@ -523,43 +532,104 @@ impl Crdt {
                 self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
                 return Integrated::Refused;
             }
-            self.pending.push(op);
+            self.buffer_op(op);
             return Integrated::Buffered;
         }
+        let applied_id = op.id();
+        let was_insert = matches!(op, Op::Insert { .. });
         self.apply(op);
-        self.drain_pending();
+        if was_insert {
+            self.drain_pending(Some(applied_id));
+        }
         Integrated::Applied
     }
 
-    /// Retry buffered ops until none can progress. Each pass
-    /// applies at least one op or stops, so this terminates.
-    /// Caps are rechecked per op: a buffered op that would now
-    /// breach [`MAX_ACTORS`]/[`MAX_ELEMENTS`]/[`MAX_SEEN`] is
-    /// dropped and counted refused rather than applied.
-    fn drain_pending(&mut self) {
-        loop {
-            let mut progressed = false;
-            let mut i = 0;
-            while i < self.pending.len() {
-                let op = self.pending[i];
-                if self.is_seen(op.id()) {
-                    self.pending.swap_remove(i);
-                    progressed = true;
-                } else if self.dependency_met(&op) {
-                    self.pending.swap_remove(i);
-                    if self.apply_cap_refused(&op) {
-                        self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
-                    } else {
-                        self.apply(op);
+    /// Buffer an op whose dependency is missing, indexed by
+    /// that dependency so drains touch only unblocked ops.
+    fn buffer_op(&mut self, op: Op) {
+        if let Some(dep) = op.dependency() {
+            self.waiting.entry(dep).or_default().push(op.id());
+        }
+        *self.pending_actor_counts.entry(op.id().actor).or_insert(0) += 1;
+        if matches!(op, Op::Insert { .. }) {
+            self.pending_inserts += 1;
+        }
+        self.pending.insert(op.id(), op);
+    }
+
+    fn take_pending(&mut self, id: Id) -> Option<Op> {
+        let op = self.pending.remove(&id)?;
+        if let Some(count) = self.pending_actor_counts.get_mut(&op.id().actor) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_actor_counts.remove(&op.id().actor);
+            }
+        }
+        if matches!(op, Op::Insert { .. }) {
+            self.pending_inserts -= 1;
+        }
+        Some(op)
+    }
+
+    /// Retry buffered ops unblocked by `ready` (a newly
+    /// integrated element id), cascading to ops they unblock.
+    /// `None` retries everything whose dependency is present
+    /// (defense in depth for ops buffered without admission).
+    /// Caps are rechecked per op: a buffered op that would
+    /// now breach [`MAX_ACTORS`]/[`MAX_ELEMENTS`]/[`MAX_SEEN`]
+    /// is dropped and counted refused rather than applied.
+    fn drain_pending(&mut self, ready: Option<Id>) {
+        let mut queue: Vec<Id> = Vec::new();
+        match ready {
+            Some(id) => queue.push(id),
+            None => {
+                // Ops with no dependency should never buffer;
+                // apply/drop them here so None really drains.
+                let orphaned: Vec<Id> = self
+                    .pending
+                    .values()
+                    .filter(|op| op.dependency().is_none())
+                    .map(|op| op.id())
+                    .collect();
+                for id in orphaned {
+                    if let Some(op) = self.take_pending(id) {
+                        self.drain_one(op, &mut queue);
                     }
-                    progressed = true;
-                } else {
-                    i += 1;
+                }
+                queue.extend(
+                    self.waiting
+                        .keys()
+                        .filter(|dep| self.elements.contains_key(dep))
+                        .copied()
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        while let Some(dep) = queue.pop() {
+            let Some(waiters) = self.waiting.remove(&dep) else {
+                continue;
+            };
+            for id in waiters {
+                if let Some(op) = self.take_pending(id) {
+                    self.drain_one(op, &mut queue);
                 }
             }
-            if !progressed {
-                break;
-            }
+        }
+    }
+
+    fn drain_one(&mut self, op: Op, queue: &mut Vec<Id>) {
+        if self.is_seen(op.id()) {
+            return;
+        }
+        if self.apply_cap_refused(&op) {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return;
+        }
+        let was_insert = matches!(op, Op::Insert { .. });
+        let id = op.id();
+        self.apply(op);
+        if was_insert {
+            queue.push(id);
         }
     }
 
@@ -614,7 +684,7 @@ impl Crdt {
                 .children
                 .get(&Some(el.id))
                 .is_some_and(|c| !c.is_empty())
-                || self.pending.iter().any(|op| op.dependency() == Some(el.id));
+                || self.waiting.get(&el.id).is_some_and(|w| !w.is_empty());
             if !has_children && stable(el.id) && stable(deleter) {
                 doomed.push(el.id);
             }
@@ -658,7 +728,7 @@ impl Crdt {
         // in one pass; the pending buffer catches the rest.
         // Buffered ops the source knows about travel too, or a
         // late joiner silently misses them.
-        ops.extend(other.pending.iter().copied());
+        ops.extend(other.pending.values().copied());
         ops.sort_by_key(|op| (matches!(op, Op::Delete { .. }), op.id().seq, op.id().actor));
         let mut applied = 0;
         for op in ops {
@@ -1014,14 +1084,14 @@ mod tests {
         c.insert_local(0, "a").unwrap();
         let anchor = Id { actor: 1, seq: 1 };
         for actor in 1000..3000u32 {
-            c.pending.push(Op::Insert {
+            c.buffer_op(Op::Insert {
                 id: Id { actor, seq: 1 },
                 after: Some(anchor),
                 ch: 'x',
                 ts: 1,
             });
         }
-        c.drain_pending();
+        c.drain_pending(None);
         assert_eq!(c.stats().pending, 0);
         assert_eq!(c.stats().actors, MAX_ACTORS);
         assert!(c.stats().refused_ops > 0);
@@ -1043,14 +1113,14 @@ mod tests {
             );
         }
         for seq in 1..=10u64 {
-            c.pending.push(Op::Insert {
+            c.buffer_op(Op::Insert {
                 id: Id { actor: 60, seq },
                 after: Some(anchor),
                 ch: 'x',
                 ts: 1,
             });
         }
-        c.drain_pending();
+        c.drain_pending(None);
         assert_eq!(c.stats().elements, MAX_ELEMENTS);
         assert_eq!(c.stats().pending, 0);
         assert!(c.stats().refused_ops > 0);
@@ -1207,5 +1277,66 @@ mod tests {
         let mut late = Crdt::new(10);
         late.merge_state(&src);
         assert_eq!(late.stats().pending, 1);
+    }
+    #[test]
+    fn proof7_pending_chain_gc_and_duplicate_floods() {
+        // Reverse-order causal chain: drain_pending rescanned
+        // the whole buffer per applied op (quadratic), the
+        // duplicate check scanned pending per integrate, and
+        // collect_garbage scanned pending per tombstone.
+        let n = 9_000u64;
+        let mut c = Crdt::new(1);
+        for seq in (2..=n).rev() {
+            let op = Op::Insert {
+                id: Id { actor: 2, seq },
+                after: Some(Id {
+                    actor: 2,
+                    seq: seq - 1,
+                }),
+                ch: 'x',
+                ts: seq,
+            };
+            assert_eq!(c.integrate(op), Integrated::Buffered);
+        }
+        // Duplicate flood against a full pending buffer.
+        let dup = Op::Insert {
+            id: Id { actor: 2, seq: n },
+            after: Some(Id {
+                actor: 2,
+                seq: n - 1,
+            }),
+            ch: 'x',
+            ts: n,
+        };
+        for _ in 0..9_000 {
+            assert_eq!(c.integrate(dup), Integrated::Duplicate);
+        }
+        let first = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'x',
+            ts: 1,
+        };
+        assert_eq!(c.integrate(first), Integrated::Applied);
+        assert_eq!(c.stats().pending, 0);
+        assert_eq!(c.live_len(), n as usize);
+        // Tombstones x pending scan in collect_garbage.
+        let mut c2 = Crdt::new(1);
+        let ops = c2.insert_local(0, &"y".repeat(9_000)).unwrap();
+        for op in &ops {
+            let _ = op;
+        }
+        c2.delete_range_local(0, 9_000).unwrap();
+        for seq in 1..=9_000u64 {
+            let op = Op::Insert {
+                id: Id { actor: 3, seq },
+                after: Some(Id { actor: 9, seq }),
+                ch: 'z',
+                ts: seq,
+            };
+            let _ = c2.integrate(op);
+        }
+        let vector = c2.version_vector();
+        let _ = c2.collect_garbage(&[vector]);
     }
 }

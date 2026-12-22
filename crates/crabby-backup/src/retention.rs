@@ -1523,4 +1523,121 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn seeded_model_invariants_hold() {
+        // Seeded hostile-ish sets: duplicate timestamps, future
+        // snapshots, pins/locks, verified mix. Invariants are
+        // the naive spec: protections never prune, counts add
+        // up, prune set is exactly the no-reason set (modulo
+        // cap deferral), reclaim is the prune set's unique sum.
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        for _round in 0..60 {
+            let n = (next() % 80) as usize;
+            let snaps: Vec<SnapshotMeta> = (0..n)
+                .map(|i| {
+                    let age = next() % 900;
+                    let mut m = if next() % 19 == 0 {
+                        SnapshotMeta::new(format!("s{i}"), NOW + (next() % 10 + 1) * DAY)
+                    } else {
+                        meta(&format!("s{i}"), age)
+                    };
+                    m.logical_bytes = next() % 10_000;
+                    m.unique_bytes = if next() % 4 == 0 {
+                        None
+                    } else {
+                        Some(next() % 1_000)
+                    };
+                    m.pinned = next() % 23 == 0;
+                    m.locked = next() % 29 == 0;
+                    m.verified = match next() % 3 {
+                        0 => Some(true),
+                        1 => Some(false),
+                        _ => None,
+                    };
+                    m
+                })
+                .collect();
+            let policy = PrunePolicy {
+                keep_last: (next() % 6) as usize,
+                keep_daily: (next() % 10) as usize,
+                keep_weekly: (next() % 6) as usize,
+                keep_monthly: (next() % 8) as usize,
+                keep_yearly: (next() % 4) as usize,
+                min_age_days: next() % 30,
+                max_prune_per_run: if next() % 3 == 0 {
+                    None
+                } else {
+                    Some(1 + (next() % 20) as usize)
+                },
+                max_prune_percent: 100,
+                require_verified_kept: false,
+                max_coverage_gap_days: None,
+            };
+            let plan = plan_prune(&snaps, &policy, NOW).unwrap();
+            assert_eq!(
+                plan.kept_count + plan.prune_count + plan.deferred_count,
+                plan.decisions.len()
+            );
+            assert_eq!(plan.decisions.len(), n);
+            // Oldest first.
+            assert!(plan
+                .decisions
+                .windows(2)
+                .all(|w| w[0].created_unix <= w[1].created_unix));
+            let by_id: std::collections::HashMap<&str, &SnapshotMeta> =
+                snaps.iter().map(|m| (m.id.as_str(), m)).collect();
+            let mut reclaim = 0u64;
+            let mut unknown = 0usize;
+            for d in &plan.decisions {
+                let m = by_id[d.snapshot_id.as_str()];
+                if m.pinned || m.locked || m.created_unix > NOW {
+                    assert_eq!(d.action, PruneAction::Keep, "{d:?}");
+                }
+                if NOW.saturating_sub(m.created_unix) < policy.min_age_days * DAY
+                    && m.created_unix <= NOW
+                {
+                    assert_eq!(d.action, PruneAction::Keep, "{d:?}");
+                }
+                match d.action {
+                    PruneAction::Prune => {
+                        assert!(d.keep_reasons.is_empty(), "{d:?}");
+                        match d.unique_bytes {
+                            Some(u) => reclaim += u,
+                            None => unknown += 1,
+                        }
+                    }
+                    PruneAction::Deferred => assert!(d.keep_reasons.is_empty(), "{d:?}"),
+                    PruneAction::Keep => assert!(!d.keep_reasons.is_empty(), "{d:?}"),
+                }
+            }
+            assert_eq!(plan.reclaim_unique_bytes, reclaim);
+            assert_eq!(plan.reclaim_unknown_count, unknown);
+            // Newest non-future snapshot always kept.
+            if let Some(newest) = snaps
+                .iter()
+                .filter(|m| m.created_unix <= NOW)
+                .max_by(|a, b| {
+                    a.created_unix
+                        .cmp(&b.created_unix)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+            {
+                let d = plan
+                    .decisions
+                    .iter()
+                    .find(|d| d.snapshot_id == newest.id)
+                    .unwrap();
+                assert_eq!(d.action, PruneAction::Keep);
+            }
+            // Deterministic: same input, same plan.
+            assert_eq!(plan, plan_prune(&snaps, &policy, NOW).unwrap());
+        }
+    }
 }

@@ -514,11 +514,19 @@ impl Default for CommandExecutor {
 }
 
 /// Drain a child's stderr on a side thread, keeping only the
-/// first [`MAX_STDERR_BYTES`] bytes. Draining continues past
-/// the cap so the child never blocks on a full pipe.
+/// first [`MAX_STDERR_BYTES`] bytes in shared state. Draining
+/// continues past the cap so the child never blocks on a full
+/// pipe. The shared state (not a join) is how the executor
+/// collects: a grandchild inheriting stderr keeps the pipe
+/// open after the child exits, and joining would hang the
+/// executor past its timeout.
+type StderrState = std::sync::Arc<std::sync::Mutex<(String, bool)>>;
 fn drain_stderr(
     mut stderr: std::process::ChildStderr,
-) -> std::io::Result<std::thread::JoinHandle<(String, bool)>> {
+) -> std::io::Result<(StderrState, std::sync::mpsc::Receiver<()>)> {
+    let state: StderrState = std::sync::Arc::new(std::sync::Mutex::new((String::new(), false)));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let thread_state = std::sync::Arc::clone(&state);
     std::thread::Builder::new()
         .name("idle-actuator-stderr".to_string())
         .spawn(move || {
@@ -534,12 +542,42 @@ fn drain_stderr(
                             truncated = true;
                         }
                         kept.extend_from_slice(&buffer[..read.min(room)]);
+                        if let Ok(mut slot) = thread_state.lock() {
+                            *slot = (sanitise_stderr(&String::from_utf8_lossy(&kept)), truncated);
+                        }
                     }
                     Err(_) => break,
                 }
             }
-            (sanitise_stderr(&String::from_utf8_lossy(&kept)), truncated)
-        })
+            let _ = done_tx.send(());
+        })?;
+    Ok((state, done_rx))
+}
+
+/// Collect drained stderr, waiting only a short grace for EOF:
+/// the child has already exited/been killed, so anything
+/// still holding the pipe is a grandchild the executor must
+/// not hang on. The drainer thread is detached in that case.
+fn collect_stderr(handle: Option<(StderrState, std::sync::mpsc::Receiver<()>)>) -> (String, bool) {
+    let Some((state, done)) = handle else {
+        return (String::new(), false);
+    };
+    let _ = done.recv_timeout(Duration::from_millis(300));
+    state.lock().map(|slot| slot.clone()).unwrap_or_default()
+}
+
+/// Resolve a planned bare program name in trusted system
+/// directories only. Inherited PATH is session-environment
+/// controlled: a fake `systemctl` earlier in PATH exiting 0
+/// would report a suspend/lock that never happened.
+fn resolve_trusted_program(program: &str) -> Option<std::path::PathBuf> {
+    if program.contains('/') {
+        return None;
+    }
+    ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Make captured stderr safe for a one-line log/error string:
@@ -554,8 +592,18 @@ fn sanitise_stderr(stderr: &str) -> String {
         .to_string()
 }
 
-impl ActuatorExecutor for CommandExecutor {
-    fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+impl CommandExecutor {
+    /// Spawn an already-resolved program path with the
+    /// timeout/stderr discipline. Callers outside tests go
+    /// through `run`, which validates the plan and resolves
+    /// the program in trusted directories.
+    fn run_resolved(
+        &mut self,
+        program_path: &std::path::Path,
+        args: &[String],
+    ) -> Result<(), String> {
+        let program = program_path.display().to_string();
+        let program = &program;
         if self.timeout_secs == 0 {
             return Err("executor timeout is 0 seconds; refusing to run".to_string());
         }
@@ -565,26 +613,13 @@ impl ActuatorExecutor for CommandExecutor {
                 self.timeout_secs
             ));
         }
-        let Some((program, args)) = plan.argv.split_first() else {
+        if args.iter().any(|arg| arg.contains('\0')) {
             return Err(format!(
-                "plan for {:?} has an empty argv; refusing to run",
-                plan.action
-            ));
-        };
-        if program.is_empty() {
-            return Err(format!(
-                "plan for {:?} has an empty argv[0]; refusing to run",
-                plan.action
-            ));
-        }
-        if plan.argv.iter().any(|arg| arg.contains('\0')) {
-            return Err(format!(
-                "plan for {:?} contains a NUL byte in argv; refusing to run",
-                plan.action
+                "plan for {program:?} contains a NUL byte in argv; refusing to run"
             ));
         }
 
-        let mut child: Child = Command::new(program)
+        let mut child: Child = Command::new(program_path)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -607,11 +642,6 @@ impl ActuatorExecutor for CommandExecutor {
                 }
             },
             None => None,
-        };
-        let collect_stderr = |handle: Option<std::thread::JoinHandle<(String, bool)>>| {
-            handle
-                .and_then(|handle| handle.join().ok())
-                .unwrap_or_default()
         };
 
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
@@ -658,6 +688,32 @@ impl ActuatorExecutor for CommandExecutor {
                 }
             }
         }
+    }
+}
+
+impl ActuatorExecutor for CommandExecutor {
+    fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+        // Validate here too, not only in execute_batch: a
+        // direct caller must not run a forged plan (Lock
+        // labelled `/bin/true` exits 0 without locking).
+        if !argv_matches_action(plan) {
+            return Err(format!(
+                "argv {:?} is not the planned command for {:?}; refusing a forged plan",
+                plan.argv, plan.action
+            ));
+        }
+        let Some((program, args)) = plan.argv.split_first() else {
+            return Err(format!(
+                "plan for {:?} has an empty argv; refusing to run",
+                plan.action
+            ));
+        };
+        let Some(path) = resolve_trusted_program(program) else {
+            return Err(format!(
+                "failed to spawn {program:?}: not found in trusted system directories"
+            ));
+        };
+        self.run_resolved(&path, args)
     }
 }
 
@@ -1323,16 +1379,23 @@ mod tests {
     fn command_executor_true_false_and_missing() {
         if std::path::Path::new("/bin/true").exists() {
             let mut executor = CommandExecutor::new(5);
-            assert!(executor.run(&harmless_plan(&["/bin/true"])).is_ok());
+            assert!(executor
+                .run_resolved(std::path::Path::new("/bin/true"), &[])
+                .is_ok());
         }
         if std::path::Path::new("/bin/false").exists() {
             let mut executor = CommandExecutor::new(5);
-            let error = executor.run(&harmless_plan(&["/bin/false"])).unwrap_err();
+            let error = executor
+                .run_resolved(std::path::Path::new("/bin/false"), &[])
+                .unwrap_err();
             assert!(error.contains("exited with"), "{error}");
         }
         let mut executor = CommandExecutor::new(5);
         let error = executor
-            .run(&harmless_plan(&["/nonexistent/crabby-actuator-test"]))
+            .run_resolved(
+                std::path::Path::new("/nonexistent/crabby-actuator-test"),
+                &[],
+            )
             .unwrap_err();
         assert!(error.contains("failed to spawn"), "{error}");
     }
@@ -1348,13 +1411,17 @@ mod tests {
         assert!(executor.run(&empty).is_err());
         assert!(executor.run(&harmless_plan(&[""])).is_err());
         assert!(executor
-            .run(&harmless_plan(&["/bin/true", "a\0b"]))
+            .run_resolved(std::path::Path::new("/bin/true"), &["a\0b".to_string()])
             .is_err());
 
         let mut zero = CommandExecutor::new(0);
-        assert!(zero.run(&harmless_plan(&["/bin/true"])).is_err());
+        assert!(zero
+            .run_resolved(std::path::Path::new("/bin/true"), &[])
+            .is_err());
         let mut huge = CommandExecutor::new(MAX_TIMEOUT_SECS + 1);
-        assert!(huge.run(&harmless_plan(&["/bin/true"])).is_err());
+        assert!(huge
+            .run_resolved(std::path::Path::new("/bin/true"), &[])
+            .is_err());
         assert_eq!(CommandExecutor::default().timeout_secs, 15);
     }
 
@@ -1366,7 +1433,7 @@ mod tests {
         let mut executor = CommandExecutor::new(1);
         let started = Instant::now();
         let error = executor
-            .run(&harmless_plan(&["/bin/sleep", "30"]))
+            .run_resolved(std::path::Path::new("/bin/sleep"), &["30".to_string()])
             .unwrap_err();
         assert!(error.contains("timed out"), "{error}");
         // Killed at the timeout, not after the full sleep.
@@ -1382,11 +1449,13 @@ mod tests {
         // then a non-zero exit.
         let mut executor = CommandExecutor::new(5);
         let error = executor
-            .run(&harmless_plan(&[
-                "/bin/sh",
-                "-c",
-                "printf 'boom\\033[31m%2000s' x >&2; exit 3",
-            ]))
+            .run_resolved(
+                std::path::Path::new("/bin/sh"),
+                &[
+                    "-c".to_string(),
+                    "printf 'boom\\033[31m%2000s' x >&2; exit 3".to_string(),
+                ],
+            )
             .unwrap_err();
         assert!(error.contains("boom"), "{error}");
         assert!(error.contains("[stderr truncated]"), "{error}");
@@ -1465,5 +1534,34 @@ mod proof5_tests {
             fake.ran
         );
         assert!(results.iter().all(|(_, r)| r.is_err()), "{results:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_direct_executor_refuses_forged_plan() {
+        let mut executor = CommandExecutor::new(5);
+        let forged = ActuatorPlan::new(IdleAction::Lock, &["/bin/true"], "forged");
+        assert!(executor.run(&forged).is_err(), "forged lock plan ran");
+    }
+    #[test]
+    fn proof7_stderr_grandchild_does_not_hang_executor() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let mut executor = CommandExecutor::new(2);
+        let started = Instant::now();
+        // Child exits at once; grandchild holds stderr open.
+        let result = executor.run_resolved(
+            std::path::Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 30 >&2 & exit 0".to_string()],
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "hung on grandchild stderr"
+        );
     }
 }

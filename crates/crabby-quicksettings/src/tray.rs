@@ -347,6 +347,18 @@ impl TrayItem {
             self.icon_name.clear();
         }
         self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
+        // Pinning is the user's act, never the app's:
+        // registration cannot grant itself never-overflow.
+        // (Re-registration restores the user's existing pin in
+        // try_register after validation.)
+        self.pinned = false;
+        if self.menu_path.is_empty() {
+            // Clickable entries without a menu path can never
+            // be clicked through a valid menu; do not retain
+            // them. (Label-only menu_items stay: display/search
+            // data, not click targets.)
+            self.menu_entries.clear();
+        }
         if !self.menu_path.is_empty() {
             // A spoof-bearing menu path clears the menu like an
             // invalid-shaped one (proof156); refusing the whole
@@ -595,10 +607,15 @@ impl TrayRegistry {
                     i.tooltip = sanitize_text(t, MAX_TOOLTIP_CHARS);
                 }
                 if let Some(n) = icon_name {
-                    i.icon_name = sanitize_text(n, MAX_ID_CHARS);
-                    if !valid_icon_name(&i.icon_name) {
-                        i.icon_name.clear();
-                    }
+                    // Same validation as registration: a
+                    // path-like icon name must not be stored
+                    // (or spoof a themed glyph by substring).
+                    let n = sanitize_text(n, MAX_ID_CHARS);
+                    i.icon_name = if valid_icon_name(&n) {
+                        n
+                    } else {
+                        String::new()
+                    };
                 }
                 true
             }
@@ -1314,5 +1331,66 @@ mod proof175_tests {
             .unwrap();
         let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
         assert_eq!(stored.menu_entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn item() -> TrayItem {
+        TrayItem {
+            service: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            }],
+            menu_items: vec!["Open".into()],
+            pinned: true,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof7_app_cannot_self_pin_or_advertise_menuless_entries() {
+        let mut r = TrayRegistry::new();
+        r.register(item());
+        let got = r.get(":1.9", "/StatusNotifierItem").unwrap();
+        assert!(!got.pinned, "app granted itself the never-overflow pin");
+        assert!(
+            got.menu_entries.is_empty(),
+            "clickable entries without a menu path"
+        );
+    }
+    #[test]
+    fn proof7_update_display_validates_icon_name() {
+        let mut r = TrayRegistry::new();
+        let mut it = item();
+        it.pinned = false;
+        it.menu_entries.clear();
+        it.menu_items.clear();
+        r.register(it);
+        assert!(r.update_display(
+            ":1.9",
+            "/StatusNotifierItem",
+            None,
+            None,
+            Some("../../network")
+        ));
+        let got = r.get(":1.9", "/StatusNotifierItem").unwrap();
+        assert_eq!(
+            got.icon_name, "",
+            "path-like icon stored via update_display"
+        );
     }
 }

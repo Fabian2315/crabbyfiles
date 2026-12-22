@@ -242,10 +242,28 @@ impl ColumnSelection {
         out
     }
 
+    /// Effective spanned height within `text`, refusing past
+    /// [`MAX_BLOCK_LINES`]: block ops used to silently apply
+    /// to only the first capped lines and report success.
+    fn check_height(&self, text: &str) -> Result<BlockRect, String> {
+        let rect = self.normalized();
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        if rect.top < line_total {
+            let effective = rect.bottom.min(line_total - 1) - rect.top + 1;
+            if effective > MAX_BLOCK_LINES {
+                return Err(format!(
+                    "column block spans {effective} lines (max {MAX_BLOCK_LINES})"
+                ));
+            }
+        }
+        Ok(rect)
+    }
+
     /// The block's text: each line's slice joined by `\n`
     /// (short lines contribute an empty row, preserving shape).
     /// Refuses past [`MAX_BLOCK_BYTES`].
     pub fn extract(&self, text: &str) -> Result<String, String> {
+        self.check_height(text)?;
         let ranges = self.line_ranges(text);
         let total: usize = ranges.iter().map(|(_, s, e)| e - s + 1).sum();
         if total > MAX_BLOCK_BYTES {
@@ -266,10 +284,11 @@ impl ColumnSelection {
     /// Delete the block from `text`, returning the new text.
     /// Lines and their newlines survive; only the rectangle's
     /// columns are removed.
-    pub fn delete(&self, text: &str) -> String {
+    pub fn delete(&self, text: &str) -> Result<String, String> {
+        self.check_height(text)?;
         let ranges = self.line_ranges(text);
         if ranges.is_empty() {
-            return text.to_string();
+            return Ok(text.to_string());
         }
         let mut out = String::with_capacity(text.len());
         let mut pos = 0usize;
@@ -278,7 +297,7 @@ impl ColumnSelection {
             pos = e;
         }
         out.push_str(&text[pos..]);
-        out
+        Ok(out)
     }
 
     /// Insert `insert` at the block's left column on every
@@ -289,7 +308,7 @@ impl ColumnSelection {
         if insert.contains('\n') {
             return Err("column insert must be a single line".into());
         }
-        let rect = self.normalized();
+        let rect = self.check_height(text)?;
         let height = rect.height().min(MAX_BLOCK_LINES);
         // Padding counts toward the cap: a hostile left
         // column (e.g. usize::MAX) previously reached
@@ -334,6 +353,7 @@ impl ColumnSelection {
     /// delete, extra rows are dropped, so the document's line
     /// count never changes. This is paste-over-block.
     pub fn replace(&self, text: &str, replacement: &str) -> Result<String, String> {
+        self.check_height(text)?;
         if replacement.len() > MAX_BLOCK_BYTES {
             return Err(format!(
                 "column replacement too large (max {MAX_BLOCK_BYTES} bytes)"
@@ -370,7 +390,7 @@ impl ColumnSelection {
         if suffix.contains('\n') || suffix.len() > 64 {
             return Err("sequence suffix must be a short single line".into());
         }
-        let rect = self.normalized();
+        let rect = self.check_height(text)?;
         let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
         let height = rect
             .height()
@@ -420,11 +440,13 @@ impl ColumnSelection {
 
     /// The block as multi-cursor selections (one per line), so
     /// the existing multi-cursor editing paths can take over.
-    pub fn to_selections(&self, text: &str) -> Vec<Selection> {
-        self.line_ranges(text)
+    pub fn to_selections(&self, text: &str) -> Result<Vec<Selection>, String> {
+        self.check_height(text)?;
+        Ok(self
+            .line_ranges(text)
             .into_iter()
             .map(|(_, s, e)| Selection { anchor: s, head: e })
-            .collect()
+            .collect())
     }
 
     /// Widen/narrow the rectangle horizontally by `delta`
@@ -465,7 +487,10 @@ mod tests {
     #[test]
     fn delete_rectangle_keeps_lines() {
         let sel = ColumnSelection::new(0, 6, 2, 10, 4);
-        assert_eq!(sel.delete(TABLE), "name  city\nalice NYC\nbob   LA\n");
+        assert_eq!(
+            sel.delete(TABLE).unwrap(),
+            "name  city\nalice NYC\nbob   LA\n"
+        );
     }
 
     #[test]
@@ -546,7 +571,7 @@ mod tests {
     #[test]
     fn to_selections_matches_ranges() {
         let sel = ColumnSelection::new(0, 6, 1, 9, 4);
-        let sels = sel.to_selections(TABLE);
+        let sels = sel.to_selections(TABLE).unwrap();
         assert_eq!(sels.len(), 2);
         assert_eq!(&TABLE[sels[0].range().0..sels[0].range().1], "age");
         assert_eq!(&TABLE[sels[1].range().0..sels[1].range().1], "30 ");
@@ -557,7 +582,20 @@ mod tests {
         let sel = ColumnSelection::new(0, 0, 0, 0, 4);
         assert!(sel.normalized().is_caret());
         assert_eq!(sel.extract("").unwrap(), "");
-        assert_eq!(sel.delete(""), "");
+        assert_eq!(sel.delete("").unwrap(), "");
         assert_eq!(sel.insert_each_line("", "#").unwrap(), "#");
+    }
+    #[test]
+    fn proof7_column_over_height_refused_not_partial() {
+        // Block ops silently applied to only the first
+        // MAX_BLOCK_LINES lines and reported success.
+        let text = "ab\n".repeat(MAX_BLOCK_LINES + 5);
+        let sel = ColumnSelection::new(0, 0, MAX_BLOCK_LINES + 4, 1, 4);
+        assert!(sel.extract(&text).is_err());
+        assert!(sel.delete(&text).is_err());
+        assert!(sel.insert_each_line(&text, "#").is_err());
+        assert!(sel.replace(&text, "x").is_err());
+        assert!(sel.insert_sequence(&text, 1, 1, "").is_err());
+        assert!(sel.to_selections(&text).is_err());
     }
 }

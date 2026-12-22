@@ -110,9 +110,10 @@ use std::path::{Path, PathBuf};
 
 pub use crabby_core::archive::MtimeWarning;
 use crabby_core::archive::{
-    contained_join, create_contained_dir, detect_format, list_zip, mtime_warning_summary,
-    prepare_dest, read_archive_entry, safe_join, write_contained_file, ArchiveError,
-    ExtractionBudget, ExtractionLimits, MtimeRestorer, ZipWriter,
+    contained_join, create_contained_dir, detect_format, inflate_consumed_capped, list_zip,
+    mtime_warning_summary, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionLimits, MtimeRestorer,
+    ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
@@ -138,6 +139,8 @@ mod proof4;
 mod proof5;
 #[cfg(test)]
 mod proof6;
+#[cfg(test)]
+mod proof7;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -502,7 +505,7 @@ pub(crate) fn lz4_shape_warnings(data: &[u8]) -> Vec<String> {
             break;
         }
     }
-    if frames >= 1 && pos < data.len() {
+    if (frames >= 1 || skippable >= 1) && pos < data.len() {
         warnings.push(format!(
             "{} trailing byte(s) after the last LZ4 frame (not part of the file)",
             data.len() - pos
@@ -754,12 +757,70 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
 /// members/trailing bytes. One entry point so open, probe,
 /// package lines, convert warnings, and strict audit all
 /// name the same shapes.
+/// XZ stream shape: concatenated streams (decoded as one
+/// file) and stream padding. A later stream header is
+/// judged by magic + stream-flags CRC32, so compressed
+/// payload bytes merely containing the magic do not count.
+pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
+    const MAGIC: &[u8] = &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+    let mut streams = 0usize;
+    let mut pos = 0usize;
+    while pos + 12 <= data.len() {
+        if &data[pos..pos + 6] == MAGIC
+            && crate::strict::crc32(&data[pos + 6..pos + 8])
+                == u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap())
+        {
+            streams += 1;
+            pos += 12;
+        } else {
+            pos += 1;
+        }
+    }
+    let mut warnings = Vec::new();
+    if streams > 1 {
+        warnings.push(format!(
+            "concatenated xz stream: {streams} streams decoded as one file"
+        ));
+    }
+    warnings
+}
+
+/// Bzip2 stream shape: concatenated streams decoded as
+/// one file. A later header is `BZh[1-9]` followed by the
+/// block magic, so payload bytes do not count.
+pub(crate) fn bzip2_shape_warnings(data: &[u8]) -> Vec<String> {
+    const BLOCK_MAGIC: &[u8] = &[0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+    let mut streams = 0usize;
+    let mut pos = 0usize;
+    while pos + 10 <= data.len() {
+        if &data[pos..pos + 3] == b"BZh"
+            && data[pos + 3].is_ascii_digit()
+            && data[pos + 3] != b'0'
+            && &data[pos + 4..pos + 10] == BLOCK_MAGIC
+        {
+            streams += 1;
+            pos += 10;
+        } else {
+            pos += 1;
+        }
+    }
+    let mut warnings = Vec::new();
+    if streams > 1 {
+        warnings.push(format!(
+            "concatenated bzip2 stream: {streams} streams decoded as one file"
+        ));
+    }
+    warnings
+}
+
 pub(crate) fn shape_warnings(kind: ArchiveKind, data: &[u8]) -> Vec<String> {
     match kind {
         ArchiveKind::Cab => cab_shape_warnings(data),
         ArchiveKind::Lz4 => lz4_shape_warnings(data),
         ArchiveKind::Core(ArchiveFormat::Gzip) => gzip_shape_warnings(data),
         ArchiveKind::Core(ArchiveFormat::Zstd) => zstd_shape_warnings(data),
+        ArchiveKind::Core(ArchiveFormat::Xz) => xz_shape_warnings(data),
+        ArchiveKind::Core(ArchiveFormat::Bzip2) => bzip2_shape_warnings(data),
         _ => Vec::new(),
     }
 }
@@ -1057,6 +1118,35 @@ impl ArchiveKind {
     /// container they are built from (a `.deb` is an `ar`
     /// archive; it must not list as one).
     pub fn detect(data: &[u8]) -> Option<Self> {
+        // Skippable-frame magic is shared by LZ4 and zstd:
+        // walk skippable frames and let the first real
+        // frame decide, or a seekable zstd stream starting
+        // with metadata misdetects as LZ4 and fails to open.
+        if data.len() >= 8 {
+            let magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+                let mut pos = 0usize;
+                loop {
+                    let Some(head) = data.get(pos..pos + 8) else {
+                        break;
+                    };
+                    let m = u32::from_le_bytes(head[0..4].try_into().unwrap());
+                    if !(0x184D_2A50..=0x184D_2A5F).contains(&m) {
+                        break;
+                    }
+                    let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                    match (pos + 8).checked_add(size).filter(|&e| e <= data.len()) {
+                        Some(end) => pos = end,
+                        None => break,
+                    }
+                    if let Some(next) = data.get(pos..pos + 4) {
+                        if next == [0x28, 0xb5, 0x2f, 0xfd] {
+                            return Some(ArchiveKind::Core(ArchiveFormat::Zstd));
+                        }
+                    }
+                }
+            }
+        }
         if crabby_core::cab::is_cab(data) {
             Some(ArchiveKind::Cab)
         } else if crabby_core::deb::is_deb(data) {
@@ -1083,82 +1173,6 @@ fn zip_method_label(method: u16) -> String {
         99 => "AES".into(),
         other => format!("Method {other}"),
     }
-}
-
-/// Per-entry central-directory field core's `ZipEntry` drops:
-/// general-purpose flags (bit 0 = encrypted). `None` if the
-/// directory cannot be walked (caller then reports
-/// `Encryption::Unknown`).
-struct ZipEntryMeta {
-    flags: u16,
-}
-
-fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
-    if data.len() < 22 {
-        return None;
-    }
-    let search_start = data.len().saturating_sub(22 + 65536);
-    let mut eocd = None;
-    for i in (search_start..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let comment = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
-            if i + 22 + comment == data.len() {
-                eocd = Some(i);
-                break;
-            }
-        }
-    }
-    let eocd = eocd?;
-    let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
-    let cd_size = u32::from_le_bytes([
-        data[eocd + 12],
-        data[eocd + 13],
-        data[eocd + 14],
-        data[eocd + 15],
-    ]) as usize;
-    let mut pos = u32::from_le_bytes([
-        data[eocd + 16],
-        data[eocd + 17],
-        data[eocd + 18],
-        data[eocd + 19],
-    ]) as usize;
-    // ZIP64 saturation markers: core's lister rejects ZIP64 as
-    // Unsupported before this matters, so report unreadable
-    // rather than walking a bogus directory.
-    if total == 0xFFFF || pos == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
-        return None;
-    }
-    // The directory must end exactly at the EOCD (or at the
-    // ZIP64 locator/record immediately before it). A forged
-    // offset/size walking a decoy directory inside entry data
-    // would otherwise assign encryption flags to the wrong
-    // entries; unreadable is reported as Unknown instead.
-    let cd_end = pos.checked_add(cd_size)?;
-    if cd_end > eocd {
-        return None;
-    }
-    let mut meta = Vec::with_capacity(total);
-    for _ in 0..total {
-        if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
-            return None;
-        }
-        let u16at = |o: usize| -> Option<u16> {
-            data.get(pos + o..pos + o + 2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        };
-        meta.push(ZipEntryMeta { flags: u16at(8)? });
-        let name = u16at(28)? as usize;
-        let extra = u16at(30)? as usize;
-        let comment = u16at(32)? as usize;
-        pos += 46 + name + extra + comment;
-        if pos > cd_end {
-            return None;
-        }
-    }
-    if pos != cd_end {
-        return None;
-    }
-    Some(meta)
 }
 
 /// An opened archive: bytes retained so entries can be read/tested/
@@ -1271,7 +1285,28 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                         ));
                     }
                 }
-                if paths.len() == 1 && index == Some(1) && !vol(3).is_file() {
+                // A farther volume proves a gap even when it
+                // is not the immediate next-but-one: probing
+                // only vol(n+2) opened a.001+a.004 as a plain
+                // fragment. Scan siblings (bounded by the
+                // directory listing itself) for any index
+                // past the missing one.
+                let farther = fs::read_dir(parent).is_ok_and(|items| {
+                    items.flatten().any(|item| {
+                        let fname = item.file_name().to_string_lossy().into_owned();
+                        fname
+                            .strip_prefix(base)
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            .is_some_and(|digits| {
+                                digits.len() >= 3
+                                    && digits.bytes().all(|b| b.is_ascii_digit())
+                                    && digits
+                                        .parse::<u64>()
+                                        .is_ok_and(|n| n > paths.len() as u64 + 1)
+                            })
+                    })
+                });
+                if paths.len() == 1 && index == Some(1) && !farther {
                     return Ok(None);
                 }
                 // A gap after the opened volume means the set on
@@ -1281,9 +1316,7 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                 // beyond the consecutive run, when the index is
                 // unrepresentably large, or when a volume past
                 // the gap proves the set was meant to continue.
-                if index.is_none_or(|i| i as usize > paths.len())
-                    || vol(paths.len() as u32 + 2).is_file()
-                {
+                if index.is_none_or(|i| i as usize > paths.len()) || farther {
                     return Err(ArchiveError::MissingVolume(
                         vol(paths.len() as u32 + 1)
                             .file_name()
@@ -1311,11 +1344,29 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
         None
     };
     if let Some(base) = spanned {
-        let first = parent.join(format!("{base}.z01"));
+        // Preserve the set's extension case: A.Z01/A.ZIP on
+        // a case-sensitive filesystem is the same scheme,
+        // and constructing lowercase siblings opened the
+        // lone last volume as a fragment.
+        let upper =
+            name.ends_with(".ZIP") || (name.len() > 4 && name[name.len() - 4..].starts_with(".Z"));
+        let zext = if upper { "Z" } else { "z" };
+        let zipext = if upper { "ZIP" } else { "zip" };
+        // Fall back to the other case for the first volume
+        // when the opened name's case has no set beside it.
+        let (zext, zipext) = if parent.join(format!("{base}.{zext}01")).is_file() {
+            (zext, zipext)
+        } else {
+            let alt_z = if upper { "z" } else { "Z" };
+            if parent.join(format!("{base}.{alt_z}01")).is_file() {
+                (alt_z, if upper { "zip" } else { "ZIP" })
+            } else {
+                (zext, zipext)
+            }
+        };
+        let vol = |i: u32| parent.join(format!("{base}.{zext}{i:02}"));
+        let first = vol(1);
         if first.is_file() {
-            // The opened volume's own index, when it is a
-            // .zNN volume: a gap before it must be named,
-            // not silently joined around.
             let opened_index: Option<u32> = if lower.ends_with(".zip") {
                 None
             } else {
@@ -1324,9 +1375,9 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
             let mut paths = Vec::new();
             let mut i = 1u32;
             loop {
-                let vol = parent.join(format!("{base}.z{i:02}"));
-                if vol.is_file() {
-                    paths.push(vol);
+                let v = vol(i);
+                if v.is_file() {
+                    paths.push(v);
                     i += 1;
                     if i > 10_000 {
                         return Err(ArchiveError::LimitExceeded(
@@ -1337,17 +1388,31 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                     break;
                 }
             }
-            let gap = opened_index.is_some_and(|idx| idx as usize > paths.len())
-                || parent
-                    .join(format!("{base}.z{:02}", paths.len() + 2))
-                    .is_file();
+            // Any farther .zNN (either case) proves a gap,
+            // not just the immediate next-but-one.
+            let farther = fs::read_dir(parent).is_ok_and(|items| {
+                items.flatten().any(|item| {
+                    let fname = item.file_name().to_string_lossy().into_owned();
+                    fname.strip_prefix(&base).is_some_and(|rest| {
+                        let rest = rest.to_ascii_lowercase();
+                        rest.strip_prefix(".z").is_some_and(|digits| {
+                            !digits.is_empty()
+                                && digits.bytes().all(|b| b.is_ascii_digit())
+                                && digits
+                                    .parse::<u64>()
+                                    .is_ok_and(|n| n > paths.len() as u64 + 1)
+                        })
+                    })
+                })
+            });
+            let gap = opened_index.is_some_and(|idx| idx as usize > paths.len()) || farther;
             if gap {
-                let missing = parent.join(format!("{base}.z{:02}", paths.len() + 1));
+                let missing = vol(paths.len() as u32 + 1);
                 return Err(ArchiveError::MissingVolume(
                     missing.file_name().unwrap().to_string_lossy().into_owned(),
                 ));
             }
-            let last = parent.join(format!("{base}.zip"));
+            let last = parent.join(format!("{base}.{zipext}"));
             if !last.is_file() {
                 return Err(ArchiveError::MissingVolume(
                     last.file_name().unwrap().to_string_lossy().into_owned(),
@@ -1370,7 +1435,7 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
 fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let mut data = Vec::new();
-    let mut last_len = 0u64;
+    let mut volume_lens: Vec<u64> = Vec::new();
     for vol in paths {
         let meta = fs::metadata(vol)?;
         if (data.len() as u64)
@@ -1386,10 +1451,10 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
         let file = open_regular_file(vol)?;
         file.take(MAX_ARCHIVE_BYTES + 1 - before)
             .read_to_end(&mut data)?;
-        // The last volume's contribution as actually read:
-        // re-statting it here underflowed the prefix math
-        // when the file grew between read and stat.
-        last_len = data.len() as u64 - before;
+        // Each volume's contribution as actually read:
+        // re-statting underflowed the prefix math when a
+        // file grew between read and stat.
+        volume_lens.push(data.len() as u64 - before);
     }
     if data.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(ArchiveError::LimitExceeded(format!(
@@ -1397,37 +1462,137 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
             format_size(MAX_ARCHIVE_BYTES)
         )));
     }
-    // Spanned ZIP (Info-ZIP `-s`): the joined bytes carry the
-    // PK\x07\x08 spanning signature and the classic EOCD still
-    // describes the last disk (disk numbers set, central
-    // directory offset relative to that disk's start). Local
-    // header offsets are already absolute in the joined stream,
-    // so normalize just the EOCD to single-disk form.
-    if data.starts_with(b"PK\x07\x08") && paths.len() > 1 {
-        let prefix = (data.len() as u64).saturating_sub(last_len);
-        if data.len() >= 22 {
-            let search_start = data.len().saturating_sub(22 + 65536);
-            for i in (search_start..=data.len() - 22).rev() {
-                if &data[i..i + 4] == b"PK\x05\x06"
-                    && i + 22 + u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize
-                        == data.len()
-                {
-                    data[i + 4..i + 6].copy_from_slice(&0u16.to_le_bytes());
-                    data[i + 6..i + 8].copy_from_slice(&0u16.to_le_bytes());
-                    // Entries-on-this-disk must equal the
-                    // total in single-disk form, or every
-                    // later probe/audit still calls the joined
-                    // set multi-disk.
-                    let total = u16::from_le_bytes([data[i + 10], data[i + 11]]);
-                    if total != 0xFFFF {
-                        data[i + 8..i + 10].copy_from_slice(&total.to_le_bytes());
+    // A complete joined set is a single-disk archive:
+    // normalize every disk field that still describes the
+    // split layout, or core refuses the joined bytes as
+    // multi-disk and every probe contradicts the join.
+    // Spanned ZIP (Info-ZIP `-s`, PK\x07\x08 signature)
+    // additionally stores the central-directory offset
+    // relative to the disk the directory starts on; a
+    // numeric split is the original archive cut in pieces,
+    // so its offsets are already absolute.
+    if paths.len() > 1 && data.len() >= 22 {
+        let spanned_sig = data.starts_with(b"PK\x07\x08");
+        let search_start = data.len().saturating_sub(22 + 65536);
+        let eocd = (search_start..=data.len() - 22).rev().find(|&i| {
+            &data[i..i + 4] == b"PK\x05\x06"
+                && i + 22 + u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize == data.len()
+        });
+        if let Some(i) = eocd {
+            let u16at = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+            let u32at = |d: &[u8], o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+            let u64at = |d: &[u8], o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+            // ZIP64 locator/record immediately before EOCD.
+            let locator = (i >= 20 && &data[i - 20..i - 16] == b"PK\x06\x07").then(|| i - 20);
+            let mut record = None;
+            if let Some(loc) = locator {
+                let declared = u64at(&data, loc + 8);
+                let prefix_last: u64 = volume_lens[..volume_lens.len() - 1].iter().sum();
+                let mut at = usize::try_from(declared).unwrap_or(usize::MAX);
+                if data.get(at..at + 4) != Some(b"PK\x06\x06".as_slice()) {
+                    // Record offset relative to its disk:
+                    // absolutize against the last volume.
+                    if let Some(abs) = declared
+                        .checked_add(prefix_last)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&abs| data.get(abs..abs + 4) == Some(b"PK\x06\x06".as_slice()))
+                    {
+                        at = abs;
+                        data[loc + 8..loc + 16].copy_from_slice(&(abs as u64).to_le_bytes());
+                    } else if loc >= 56 && &data[loc - 56..loc - 52] == b"PK\x06\x06" {
+                        at = loc - 56;
+                        data[loc + 8..loc + 16].copy_from_slice(&(at as u64).to_le_bytes());
                     }
-                    let cd = u32::from_le_bytes(data[i + 16..i + 20].try_into().unwrap()) as u64;
-                    if cd != 0xFFFF_FFFF {
-                        let fixed = (cd + prefix).min(0xFFFF_FFFF) as u32;
-                        data[i + 16..i + 20].copy_from_slice(&fixed.to_le_bytes());
+                }
+                if data.get(at..at + 4) == Some(b"PK\x06\x06".as_slice()) {
+                    record = Some(at);
+                }
+                data[loc + 4..loc + 8].copy_from_slice(&0u32.to_le_bytes());
+                data[loc + 16..loc + 20].copy_from_slice(&1u32.to_le_bytes());
+            }
+            // Effective directory description.
+            let classic_total = u16at(&data, i + 10);
+            let classic_cd = u32at(&data, i + 16);
+            let (mut total, mut cd_offset, cd_disk) = match record {
+                Some(rec) => (
+                    u64at(&data, rec + 32),
+                    u64at(&data, rec + 48),
+                    u32at(&data, rec + 20) as usize,
+                ),
+                None => (
+                    classic_total as u64,
+                    classic_cd as u64,
+                    u16at(&data, i + 6) as usize,
+                ),
+            };
+            if classic_total != 0xFFFF {
+                total = classic_total as u64;
+            }
+            if classic_cd != 0xFFFF_FFFF {
+                cd_offset = classic_cd as u64;
+            }
+            let prefix_cd: u64 = if spanned_sig {
+                volume_lens
+                    .iter()
+                    .take(cd_disk.min(volume_lens.len().saturating_sub(1)))
+                    .sum()
+            } else {
+                0
+            };
+            cd_offset = cd_offset.saturating_add(prefix_cd);
+            // Classic EOCD to single-disk form.
+            data[i + 4..i + 6].copy_from_slice(&0u16.to_le_bytes());
+            data[i + 6..i + 8].copy_from_slice(&0u16.to_le_bytes());
+            if classic_total != 0xFFFF {
+                data[i + 8..i + 10].copy_from_slice(&classic_total.to_le_bytes());
+            }
+            if classic_cd != 0xFFFF_FFFF {
+                let fixed = cd_offset.min(0xFFFF_FFFF) as u32;
+                data[i + 16..i + 20].copy_from_slice(&fixed.to_le_bytes());
+            }
+            if let Some(rec) = record {
+                let rec_total = u64at(&data, rec + 32);
+                data[rec + 16..rec + 20].copy_from_slice(&0u32.to_le_bytes());
+                data[rec + 20..rec + 24].copy_from_slice(&0u32.to_le_bytes());
+                data[rec + 24..rec + 32].copy_from_slice(&rec_total.to_le_bytes());
+                data[rec + 48..rec + 56].copy_from_slice(&cd_offset.to_le_bytes());
+            }
+            // Per-entry disk_start: a complete set has every
+            // entry on the joined disk.
+            if let Ok(mut pos) = usize::try_from(cd_offset) {
+                for _ in 0..total.min(100_000) {
+                    if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+                        break;
                     }
-                    break;
+                    let name_len = u16at(&data, pos + 28) as usize;
+                    let extra_len = u16at(&data, pos + 30) as usize;
+                    let comment_len = u16at(&data, pos + 32) as usize;
+                    let disk_start = u16at(&data, pos + 34);
+                    if disk_start == 0xFFFF {
+                        // ZIP64 extra disk value: after the
+                        // saturated size/offset values.
+                        let mut off = pos + 46 + name_len;
+                        let extra_end = off + extra_len;
+                        while off + 4 <= extra_end && off + 4 <= data.len() {
+                            let tag = u16at(&data, off);
+                            let size = u16at(&data, off + 2) as usize;
+                            if tag == 0x0001 {
+                                let mut v = off + 4;
+                                for field in [20usize, 24, 42] {
+                                    if u32at(&data, pos + field) == 0xFFFF_FFFF {
+                                        v += 8;
+                                    }
+                                }
+                                if v + 4 <= data.len() {
+                                    data[v..v + 4].copy_from_slice(&0u32.to_le_bytes());
+                                }
+                                break;
+                            }
+                            off += 4 + size;
+                        }
+                    }
+                    data[pos + 34..pos + 36].copy_from_slice(&0u16.to_le_bytes());
+                    pos += 46 + name_len + extra_len + comment_len;
                 }
             }
         }
@@ -1615,6 +1780,7 @@ fn glob_match(pattern: &[char], text: &str) -> bool {
 /// listing-only docs never retain a decoded payload.
 #[derive(Default)]
 pub(crate) struct PayloadCache {
+    zip_entries: Option<std::sync::Arc<Vec<crabby_core::archive::ZipEntry>>>,
     inner: Option<std::sync::Arc<Vec<u8>>>,
     tar_entries: Option<std::sync::Arc<Vec<crabby_core::tar::TarEntry>>>,
     container_entries: Option<std::sync::Arc<Vec<crabby_core::containers::ContainerEntry>>>,
@@ -1644,6 +1810,79 @@ fn note_payload_decode() {
     PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
 }
 
+/// Removes destination directories this extraction
+/// created when it refuses/fails, so a refused extraction
+/// leaves no destination tree behind. Only empty
+/// directories are removed (`remove_dir`), deepest first,
+/// so anything a concurrent writer placed there survives.
+struct DestCleanupGuard {
+    missing: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl Drop for DestCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for dir in &self.missing {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+/// Count central-directory entries carrying a comment
+/// (bounded walk; 0 when the directory cannot be walked).
+fn zip_entry_comment_count(data: &[u8]) -> usize {
+    let Some(probe) = probe::probe_zip(data) else {
+        return 0;
+    };
+    if probe.multi_disk || probe.entries_total > MAX_LISTED_ENTRIES as u64 {
+        return 0;
+    }
+    let Ok(mut pos) = usize::try_from(probe.central_dir_offset) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for _ in 0..probe.entries_total {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+            return 0;
+        }
+        let u16at = |o: usize| -> Option<usize> {
+            data.get(pos + o..pos + o + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+        };
+        let (Some(name), Some(extra), Some(comment)) = (u16at(28), u16at(30), u16at(32)) else {
+            return 0;
+        };
+        if comment > 0 {
+            count += 1;
+        }
+        pos += 46 + name + extra + comment;
+    }
+    count
+}
+
+/// A forged ZIP EOCD inside another format's payload must
+/// not lend the doc ZIP verdicts: when the detected format
+/// is not ZIP, the ZIP probe and its warnings are dropped
+/// (the standalone `probe_archive` still reports the raw
+/// structural facts; a listed tar is not a multi-disk zip).
+fn gate_zip_probe(format: ArchiveKind, probe: &mut ArchiveProbe) {
+    if format == ArchiveKind::Core(ArchiveFormat::Zip) {
+        return;
+    }
+    if probe.zip.take().is_some() {
+        probe.warnings.retain(|w| {
+            !w.starts_with("ZIP64 directory")
+                && !w.starts_with("multi-disk ZIP")
+                && !w.starts_with("strong encryption flag")
+                && !w.starts_with("classic directory record disagrees")
+                && !w.starts_with("encryption state unknown: central directory")
+                && !w.contains("password-protected entr")
+        });
+    }
+}
+
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
         Self::open_path_with_password(path, None)
@@ -1666,9 +1905,9 @@ impl ArchiveDoc {
             doc.path = Some(path.to_path_buf());
             doc.volume_count = paths.len();
             doc.probe.split = None;
-            doc.probe
-                .warnings
-                .retain(|w| !w.contains("split") && !w.contains("volume"));
+            doc.probe.warnings.retain(|w| {
+                !w.contains("split") && !w.contains("volume") && !w.contains("multi-disk")
+            });
             if let Some(zip) = &mut doc.probe.zip {
                 zip.multi_disk = false;
             }
@@ -1722,9 +1961,10 @@ impl ArchiveDoc {
             }
             let mut probe = probe_archive(&name, &data);
             probe.split = None;
-            probe
-                .warnings
-                .retain(|w| !w.contains("split") && !w.contains("volume"));
+            probe.warnings.retain(|w| {
+                !w.contains("split") && !w.contains("volume") && !w.contains("multi-disk")
+            });
+            gate_zip_probe(ArchiveKind::Core(ArchiveFormat::Rar), &mut probe);
             let volume_count = set.volume_count();
             let archive_size = set.total_bytes();
             let (data, rar_set) = (Vec::new(), Some(set));
@@ -1781,7 +2021,8 @@ impl ArchiveDoc {
                     "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
                 )));
             }
-            let probe = probe_archive(&display_name, set.first_volume_bytes());
+            let mut probe = probe_archive(&display_name, set.first_volume_bytes());
+            gate_zip_probe(format, &mut probe);
             return Ok(Self {
                 path: None,
                 display_name,
@@ -1814,6 +2055,7 @@ impl ArchiveDoc {
             )));
         }
         let mut probe = probe_archive(&display_name, &data);
+        gate_zip_probe(format, &mut probe);
         // Shape facts the probe's signature-level walk does
         // not establish for the package/container formats:
         // cabinet set membership, trailing/aliased/hidden
@@ -2108,6 +2350,8 @@ impl ArchiveDoc {
             // reader must not silently swallow.
             ArchiveKind::Lz4
             | ArchiveKind::Core(ArchiveFormat::Gzip)
+            | ArchiveKind::Core(ArchiveFormat::Xz)
+            | ArchiveKind::Core(ArchiveFormat::Bzip2)
             | ArchiveKind::Core(ArchiveFormat::Zstd) => shape_warnings(self.format, &self.data),
             _ => Vec::new(),
         };
@@ -2165,6 +2409,15 @@ impl ArchiveDoc {
                 &self.data,
                 wrapper_decode_cap(self.data.len() as u64),
             )?,
+            ArchiveKind::Core(ArchiveFormat::Gzip) => crabby_core::tar::gunzip_capped(
+                &self.data,
+                wrapper_decode_cap(self.data.len() as u64),
+            )?,
+            ArchiveKind::Core(ArchiveFormat::Xz) => crabby_core::xz::decode_xz(&self.data)?,
+            ArchiveKind::Core(ArchiveFormat::Bzip2) => {
+                crabby_core::bzip2::decode_bzip2(&self.data)?
+            }
+            ArchiveKind::Core(ArchiveFormat::Zstd) => crabby_core::zstd::decode_zstd(&self.data)?,
             _ => return Err(ArchiveError::Unsupported("archive format")),
         };
         let inner = std::sync::Arc::new(inner);
@@ -2179,6 +2432,10 @@ impl ArchiveDoc {
     ) -> Result<std::sync::Arc<Vec<crabby_core::tar::TarEntry>>> {
         if let Some(entries) = &cache.tar_entries {
             return Ok(entries.clone());
+        }
+        #[cfg(test)]
+        if self.format == ArchiveKind::Core(ArchiveFormat::Tar) {
+            note_payload_decode();
         }
         let entries = std::sync::Arc::new(crabby_core::tar::list_tar(inner)?);
         cache.tar_entries = Some(entries.clone());
@@ -2215,6 +2472,20 @@ impl ArchiveDoc {
         note_payload_decode();
         let entries = std::sync::Arc::new(crabby_core::cab::list_cab(&self.data)?);
         cache.cab_entries = Some(entries.clone());
+        Ok(entries)
+    }
+
+    fn cached_zip_entries(
+        &self,
+        cache: &mut PayloadCache,
+    ) -> Result<std::sync::Arc<Vec<crabby_core::archive::ZipEntry>>> {
+        if let Some(entries) = &cache.zip_entries {
+            return Ok(entries.clone());
+        }
+        #[cfg(test)]
+        note_payload_decode();
+        let entries = std::sync::Arc::new(list_zip(&self.data)?);
+        cache.zip_entries = Some(entries.clone());
         Ok(entries)
     }
 
@@ -2262,6 +2533,14 @@ impl ArchiveDoc {
                 "{} ({kind} entry; special files list only)",
                 entry.name
             )));
+        }
+        if let Encryption::Unknown(why) = entry.encryption {
+            if !entry.is_dir {
+                return Err(ArchiveError::Unsupported(
+                    "encryption state unknown; refusing to read as plain",
+                ));
+            }
+            let _ = why;
         }
         // Decompression-bomb budget on the declared sizes before
         // any bytes are decrypted or inflated into memory.
@@ -2394,6 +2673,89 @@ impl ArchiveDoc {
             } else {
                 return Err(ArchiveError::Invalid("archive entry index"));
             }
+        } else if self.format == ArchiveKind::Core(ArchiveFormat::Tar) {
+            // Cached tar listing: core's index reader
+            // re-listed the whole tar per entry.
+            let listed = self.cached_tar_entries(cache, &self.data)?;
+            let listed = listed
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crabby_core::tar::read_tar_entry(&self.data, listed)?
+        } else if matches!(
+            self.format,
+            ArchiveKind::Core(
+                ArchiveFormat::Gzip
+                    | ArchiveFormat::Xz
+                    | ArchiveFormat::Bzip2
+                    | ArchiveFormat::Zstd
+            )
+        ) {
+            // Cached wrapper decode + tar listing: the
+            // generic reader re-decoded the whole wrapper
+            // and re-listed its tar for every entry.
+            let inner = self.cached_inner(cache)?;
+            if crabby_core::tar::looks_like_tar(&inner) {
+                let listed = self.cached_tar_entries(cache, &inner)?;
+                let listed = listed
+                    .get(index)
+                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                crabby_core::tar::read_tar_entry(&inner, listed)?
+            } else if index == 0 {
+                (*inner).clone()
+            } else {
+                return Err(ArchiveError::Invalid("archive entry index"));
+            }
+        } else if self.format == ArchiveKind::Core(ArchiveFormat::Zip) {
+            // Through the cached central-directory listing:
+            // core's index reader re-listed the whole
+            // directory per entry (quadratic integrity /
+            // extract / convert on many-entry archives).
+            let listed = self.cached_zip_entries(cache)?;
+            let listed = listed
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if listed.method == 8 {
+                // Deflate must fill its declared packed
+                // size exactly: trailing padding inside the
+                // extent launders the expansion ratio (the
+                // budget judged the padded size) while
+                // inflate ignores everything past the final
+                // block. Refuse padding, verify CRC here.
+                let pos = usize::try_from(listed.local_header_offset)
+                    .map_err(|_| ArchiveError::Invalid("local header offset"))?;
+                if self.data.get(pos..pos + 4) != Some(b"PK\x03\x04".as_slice()) {
+                    return Err(ArchiveError::Invalid("bad local header signature"));
+                }
+                let name_len =
+                    u16::from_le_bytes([self.data[pos + 26], self.data[pos + 27]]) as usize;
+                let extra_len =
+                    u16::from_le_bytes([self.data[pos + 28], self.data[pos + 29]]) as usize;
+                let start = pos
+                    .checked_add(30 + name_len + extra_len)
+                    .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+                let end = start
+                    .checked_add(
+                        usize::try_from(listed.compressed_size)
+                            .map_err(|_| ArchiveError::Invalid("compressed size"))?,
+                    )
+                    .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+                let payload = self
+                    .data
+                    .get(start..end)
+                    .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+                let (out, consumed) = inflate_consumed_capped(payload, listed.uncompressed_size)?;
+                if consumed != payload.len() {
+                    return Err(ArchiveError::Invalid(
+                        "deflate stream does not fill its declared packed size (trailing padding)",
+                    ));
+                }
+                if crate::strict::crc32(&out) != listed.crc32 {
+                    return Err(ArchiveError::Invalid("crc32 mismatch"));
+                }
+                out
+            } else {
+                read_zip_entry(&self.data, listed)?
+            }
         } else {
             read_archive_entry(&self.data, index)?
         };
@@ -2503,6 +2865,14 @@ impl ArchiveDoc {
     /// encrypted entries that cannot be decrypted (no
     /// password, ZIP strong) stay `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
+        self.test_integrity_cached(password, &mut PayloadCache::default())
+    }
+
+    pub(crate) fn test_integrity_cached(
+        &self,
+        password: Option<&[u8]>,
+        cache: &mut PayloadCache,
+    ) -> IntegrityReport {
         let zip_kinds = self.zip_encryptions();
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
@@ -2526,6 +2896,7 @@ impl ArchiveDoc {
         for entry in &self.entries {
             if entry.is_dir
                 || entry.is_refused_kind()
+                || matches!(entry.encryption, Encryption::Unknown(_))
                 || (entry.encryption.is_encrypted() && !decryptable(entry))
             {
                 continue;
@@ -2542,8 +2913,8 @@ impl ArchiveDoc {
         }
         let mut results = Vec::new();
         // One payload cache for the whole test: DEB/RPM/LZ4/
-        // CAB payloads decode/list once, not per entry.
-        let mut cache = PayloadCache::default();
+        // CAB payloads and the ZIP central directory
+        // decode/list once, not per entry.
         for entry in &self.entries {
             let status = if entry.is_dir && entry.size > 0 {
                 EntryStatus::Failed(format!(
@@ -2552,6 +2923,8 @@ impl ArchiveDoc {
                 ))
             } else if entry.is_dir {
                 EntryStatus::Directory
+            } else if matches!(entry.encryption, Encryption::Unknown(_)) {
+                EntryStatus::EncryptedSkipped
             } else if entry.encryption.is_encrypted() && !decryptable(entry) {
                 EntryStatus::EncryptedSkipped
             } else if entry.is_refused_kind() {
@@ -2559,7 +2932,7 @@ impl ArchiveDoc {
             } else if let Some(e) = &budget_error {
                 EntryStatus::Failed(format!("not tested: {e}"))
             } else {
-                match self.read_entry_cached(entry.index, password, &mut cache) {
+                match self.read_entry_cached(entry.index, password, cache) {
                     Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
                     Ok(bytes) => EntryStatus::Failed(format!(
                         "size mismatch: listed {}, decoded {}",
@@ -2685,7 +3058,14 @@ impl ArchiveDoc {
                     entry.name, entry.size
                 )));
             }
-            if entry.encryption.is_encrypted() {
+            if matches!(entry.encryption, Encryption::Unknown(_)) && !entry.is_dir {
+                return Err(ArchiveError::Unsupported(
+                    "encryption state unknown; refusing to extract as plain",
+                ));
+            }
+            // An encrypted empty directory has no data to
+            // decrypt and must not demand a password.
+            if entry.encryption.is_encrypted() && !entry.is_dir {
                 if self.format == ArchiveKind::Core(ArchiveFormat::Rar) {
                     if !entry.decryptable {
                         return Err(ArchiveError::Unsupported(
@@ -2742,6 +3122,21 @@ impl ArchiveDoc {
             safe_join(dest, &entry.name)?;
             entries.push(entry);
         }
+        let mut missing_dest: Vec<PathBuf> = Vec::new();
+        {
+            let mut cur = Some(dest);
+            while let Some(dir) = cur {
+                if fs::symlink_metadata(dir).is_ok() {
+                    break;
+                }
+                missing_dest.push(dir.to_path_buf());
+                cur = dir.parent();
+            }
+        }
+        let mut dest_guard = DestCleanupGuard {
+            missing: missing_dest,
+            armed: true,
+        };
         let dest = prepare_dest(dest)?;
         // (entry, destination, existed-before-write) — the last
         // drives rollback: a mid-write failure removes files and
@@ -2947,11 +3342,34 @@ impl ArchiveDoc {
                     mtimes.dir(&dir, entry.modified_unix);
                     continue;
                 }
-                if *existed && overwrite == Overwrite::Skip {
+                // Re-judge existence at write time: the
+                // plan snapshot is stale by the verify pass.
+                // A file planted after preflight must not be
+                // replaced under Skip/Fail, and a file deleted
+                // after preflight must not be reported skipped
+                // when nothing was extracted.
+                let now_exists = fs::symlink_metadata(path).is_ok();
+                let mut existed_now = *existed;
+                if !existed && now_exists {
+                    match overwrite {
+                        Overwrite::Skip => {
+                            report.skipped.push(path.clone());
+                            continue;
+                        }
+                        Overwrite::Fail => {
+                            return Err(ArchiveError::Invalid("destination file exists"));
+                        }
+                        Overwrite::Replace => existed_now = true,
+                    }
+                }
+                if *existed && overwrite == Overwrite::Skip && now_exists {
                     // Not written, so not stamped either: the existing
                     // file keeps its own time.
                     report.skipped.push(path.clone());
                     continue;
+                }
+                if *existed && !now_exists {
+                    existed_now = false;
                 }
                 let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
                 if bytes.len() as u64 != entry.size {
@@ -2960,7 +3378,7 @@ impl ArchiveDoc {
                     ));
                 }
                 let written = write_contained_file(&dest, &entry.name, &bytes)?;
-                if !existed {
+                if !existed_now {
                     created_files.push(written.clone());
                 }
                 mtimes.file(&written, entry.modified_unix);
@@ -2987,6 +3405,7 @@ impl ArchiveDoc {
         let (restored, warnings) = mtimes.finish();
         report.mtimes_restored = restored;
         report.mtime_warnings = warnings;
+        dest_guard.armed = false;
         Ok(report)
     }
 
@@ -3355,7 +3774,15 @@ fn container_views(
                     None
                 },
                 link_target: e.link_target.clone(),
-                special: special_from_mode(e.mode),
+                // A multiply-linked cpio entry whose carrier
+                // is absent lists with this exact detail and
+                // size 0: it is missing content, not an
+                // empty file, and must refuse like a special.
+                special: if e.detail == "hardlink; data carried by another entry" {
+                    Some("dangling hardlink (carrier missing)")
+                } else {
+                    special_from_mode(e.mode)
+                },
                 crc32: None,
                 solid: false,
                 split: false,
@@ -3489,22 +3916,20 @@ fn build_entries(
         }
         ArchiveKind::Core(ArchiveFormat::Zip) => {
             let listed = list_zip(data)?;
-            // Flags are only trustworthy when the directory we
-            // walked has exactly the entries core listed; a
-            // count mismatch means misalignment, so every
-            // entry's encryption is Unknown, never guessed No.
-            let meta = zip_entry_meta(data).filter(|m| m.len() == listed.len());
             Ok(listed
                 .into_iter()
                 .enumerate()
                 .map(|(index, e)| {
-                    let encryption = match (&meta, e.method) {
-                        (_, 99) => Encryption::Yes,
-                        (Some(m), _) if m.get(index).is_some_and(|m| m.flags & 1 != 0) => {
-                            Encryption::Yes
-                        }
-                        (Some(_), _) => Encryption::No,
-                        (None, _) => Encryption::Unknown("central directory flags unreadable"),
+                    // Core carries the central flags (ZIP64
+                    // included) and the one classification:
+                    // method 99 AES, else bit 6 strong, else
+                    // bit 0 traditional. Re-walking the
+                    // directory here reported every genuine
+                    // ZIP64 entry as unknown encryption and
+                    // missed strong-only entries entirely.
+                    let encryption = match e.encryption() {
+                        ZipEncryption::None => Encryption::No,
+                        _ => Encryption::Yes,
                     };
                     let unix_mode = e.external_attrs >> 16;
                     EntryView {
@@ -4016,9 +4441,13 @@ pub(crate) fn verify_reopened(
     items: &[CreateItem],
     total_unpacked: u64,
 ) -> bool {
+    // One cache across integrity + verification reads:
+    // fresh caches re-listed the ZIP central directory
+    // (and re-decoded package payloads) per pass/entry.
+    let mut cache = PayloadCache::default();
     if reopened.entries.len() != items.len()
         || reopened.total_unpacked() != total_unpacked
-        || !reopened.test_integrity().is_clean()
+        || !reopened.test_integrity_cached(None, &mut cache).is_clean()
     {
         return false;
     }
@@ -4038,7 +4467,7 @@ pub(crate) fn verify_reopened(
                 && entry.size == item.data.len() as u64
                 && (item.is_dir
                     || reopened
-                        .read_entry(entry.index)
+                        .read_entry_cached(entry.index, None, &mut cache)
                         .is_ok_and(|bytes| bytes == item.data))
         })
 }
@@ -4288,8 +4717,42 @@ impl ArchiveDoc {
             }
             ArchiveKind::Lz4
             | ArchiveKind::Core(ArchiveFormat::Gzip)
+            | ArchiveKind::Core(ArchiveFormat::Xz)
+            | ArchiveKind::Core(ArchiveFormat::Bzip2)
             | ArchiveKind::Core(ArchiveFormat::Zstd) => {
                 warnings.extend(shape_warnings(self.format, &self.data));
+            }
+            ArchiveKind::Core(ArchiveFormat::Zip) => {
+                // ZIP metadata conversion drops must be named
+                // like package metadata is: archive comment,
+                // per-entry comments, executable bits.
+                if let Some(zip) = &self.probe.zip {
+                    if zip.comment_len > 0 {
+                        warnings.push(
+                            "ZIP archive comment is not carried into the converted archive"
+                                .to_string(),
+                        );
+                    }
+                }
+                if let Ok(listed) = list_zip(&self.data) {
+                    let executable = listed
+                        .iter()
+                        .filter(|e| !e.is_dir && (e.external_attrs >> 16) & 0o111 != 0)
+                        .count();
+                    if executable > 0 {
+                        warnings.push(format!(
+                            "executable permission bits on {executable} entr{} are not carried into the converted archive",
+                            if executable == 1 { "y" } else { "ies" }
+                        ));
+                    }
+                }
+                let commented = zip_entry_comment_count(&self.data);
+                if commented > 0 {
+                    warnings.push(format!(
+                        "per-entry ZIP comments on {commented} entr{} are not carried into the converted archive",
+                        if commented == 1 { "y" } else { "ies" }
+                    ));
+                }
             }
             _ => {}
         }
@@ -4306,10 +4769,15 @@ impl ArchiveDoc {
             );
             return plan;
         }
-        let wanted: Vec<usize> = match indices {
+        // Archive order, duplicates dropped: the plan's
+        // indices are documented that way, and caller order
+        // silently reordered the converted archive.
+        let mut wanted: Vec<usize> = match indices {
             Some(idxs) => idxs.to_vec(),
             None => (0..self.entries.len()).collect(),
         };
+        wanted.sort_unstable();
+        wanted.dedup();
         let mut seen: HashSet<usize> = HashSet::new();
         let zip_kinds = self.zip_encryptions();
         let mut shells: Vec<CreateItem> = Vec::new();
@@ -4353,7 +4821,19 @@ impl ArchiveDoc {
                     entry.name, entry.size
                 ));
             }
+            if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
+                && !entry.is_dir
+                && !matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
+            {
+                plan.problems.push(format!(
+                    "{} uses compression method {} which cannot be read here",
+                    entry.name, entry.method
+                ));
+            }
             match &entry.encryption {
+                // Encrypted empty directory: no data to
+                // decrypt, never counted as decrypted.
+                Encryption::Yes if entry.is_dir => {}
                 Encryption::Yes => {
                     plan.encrypted += 1;
                     if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
@@ -4434,8 +4914,8 @@ impl ArchiveDoc {
     /// names, directory entries, and modification times carry
     /// over; permissions, ownership, comments, and encryption
     /// do not (the output is never encrypted). TAR.GZ at Store
-    /// level is refused rather than mislabeled: that spec would
-    /// produce plain TAR bytes under a `.tar.gz` name.
+    /// level emits a real gzip member with stored DEFLATE
+    /// blocks, exactly like `create_archive`.
     pub fn convert(
         &self,
         indices: Option<&[usize]>,
@@ -4453,11 +4933,6 @@ impl ArchiveDoc {
         spec: CreateSpec,
         password: Option<&[u8]>,
     ) -> Result<(Vec<u8>, ConvertReport)> {
-        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
-            return Err(ArchiveError::Unsupported(
-                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level",
-            ));
-        }
         let plan = self.convert_plan(indices);
         if !plan.is_ready() {
             return Err(ArchiveError::UnsafePath(format!(
@@ -5149,6 +5624,21 @@ impl DropQueue {
                 &mut warnings,
                 &mut suppressed,
             )?;
+        }
+        // Judge the resulting set, not just each source:
+        // a tree colliding with itself (A.txt + a.txt)
+        // expanded warning-free and create then refused
+        // the whole queue. Surface preflight problems as
+        // expansion warnings (agent create refuses on any
+        // warning; the GUI shows them before writing).
+        if !out.is_empty() {
+            for problem in preflight_create(&out).problems {
+                expand_warn(
+                    &mut warnings,
+                    &mut suppressed,
+                    format!("expanded set cannot be archived as-is: {problem}"),
+                );
+            }
         }
         if suppressed > 0 {
             warnings.push(format!(
@@ -8071,13 +8561,15 @@ mod agent_audit_tests {
             // in every format that carries one.
             assert_eq!(hello.modified_unix, Some(1_709_251_200), "{format:?}");
         }
-        // TAR.GZ at Store would be plain TAR under a .tar.gz
-        // name: refused, not mislabeled.
+        // TAR.GZ at Store is a real gzip member with stored
+        // DEFLATE blocks (like create), not plain TAR under
+        // a .tar.gz name and not a refusal.
         let store_gz = CreateSpec {
             format: CreateFormat::TarGz,
             level: CompressionLevel::Store,
         };
-        assert!(doc.convert(None, store_gz).is_err());
+        let (bytes, _) = doc.convert(None, store_gz).unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
         assert_eq!(
             converted_name("a.tar.gz", CreateSpec::default()),
             "a-converted.zip"
@@ -8683,10 +9175,17 @@ mod chunk4_lib_tests {
         assert_eq!(doc.entries[0].encryption, Encryption::No);
         let eocd = bytes.len() - 22;
         bytes[eocd + 12..eocd + 16].copy_from_slice(&4u32.to_le_bytes());
-        // Core may refuse the forged directory outright; if it
-        // lists, encryption must be Unknown, never guessed No.
+        // Core may refuse the forged directory outright; if
+        // it lists, the flags come from that same directory
+        // core walked (so No is read, not guessed), while
+        // the probe still reports the directory extent as
+        // unwalkable/unknown.
         if let Ok(doc) = ArchiveDoc::open_bytes("x.zip".into(), bytes) {
-            assert!(matches!(doc.entries[0].encryption, Encryption::Unknown(_)));
+            assert_eq!(doc.entries[0].encryption, Encryption::No);
+            assert_eq!(
+                doc.probe.zip.as_ref().and_then(|z| z.encrypted_entries),
+                None
+            );
         }
     }
 

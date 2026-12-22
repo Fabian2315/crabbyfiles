@@ -658,7 +658,15 @@ pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
     let mut prev: Option<f64> = None;
     for shrink in [1.0, 0.5, 0.25, 0.125] {
         let h = base * shrink;
-        let est = (f(expr, x + h)? - 2.0 * fx + f(expr, x - h)?) / (h * h);
+        // Scaled arithmetic: h*h overflows for |x| > ~1e154,
+        // making every estimate finite/inf = 0, and successive
+        // zeros agreed into a fabricated zero derivative.
+        let est = ScaledFloat::from_f64(f(expr, x + h)?)
+            .sub(ScaledFloat::from_f64(fx).mul_f64(2.0))
+            .add(ScaledFloat::from_f64(f(expr, x - h)?))
+            .div_f64(h)
+            .div_f64(h)
+            .to_f64()?;
         if !est.is_finite() {
             return None;
         }
@@ -706,7 +714,7 @@ pub fn tangent_line(expr: &str, x: f64) -> Option<(f64, f64)> {
         // slope * x overflows: the derivative's rounding
         // error, amplified by x, would swamp the intercept,
         // so prefer the secant extrapolation when it works.
-        if let Some(line) = tangent_via_secants(expr, x) {
+        if let Some(line) = tangent_via_secants(expr, x, false) {
             return Some(line);
         }
         return Some((slope, intercept.to_f64()?));
@@ -717,7 +725,12 @@ pub fn tangent_line(expr: &str, x: f64) -> Option<(f64, f64)> {
     // available but the derivative refused, that is a kink
     // or jump and stays refused.
     if y.is_none() && x.abs() > 1.0 {
-        return tangent_via_secants(expr, x);
+        // Only when the secant values themselves are at
+        // overflow scale: |x| > 1 alone is not evidence of
+        // overflow, and an ordinary jump discontinuity
+        // (abs(x-2)/(x-2) at 2) otherwise fabricates a
+        // tangent from one-sided secants.
+        return tangent_via_secants(expr, x, true);
     }
     None
 }
@@ -730,7 +743,7 @@ pub fn tangent_line(expr: &str, x: f64) -> Option<(f64, f64)> {
 /// representable. When successive estimates already agree
 /// to rounding level, the closest pair is used directly:
 /// extrapolation would only amplify rounding there.
-fn tangent_via_secants(expr: &str, x: f64) -> Option<(f64, f64)> {
+fn tangent_via_secants(expr: &str, x: f64, require_huge_values: bool) -> Option<(f64, f64)> {
     let mut slopes: Vec<(f64, ScaledFloat)> = Vec::new();
     let mut intercepts: Vec<(f64, ScaledFloat)> = Vec::new();
     for k in 1..=3 {
@@ -743,6 +756,9 @@ fn tangent_via_secants(expr: &str, x: f64) -> Option<(f64, f64)> {
             (Some(fa), Some(fb)) => (fa, fb),
             _ => continue,
         };
+        if require_huge_values && fa.abs().max(fb.abs()) <= 1e100 {
+            continue;
+        }
         let (sa, sb) = (ScaledFloat::from_f64(a), ScaledFloat::from_f64(b));
         let (sfa, sfb) = (ScaledFloat::from_f64(fa), ScaledFloat::from_f64(fb));
         let run = sb.sub(sa);
@@ -1297,7 +1313,14 @@ pub struct Intersection {
 }
 
 fn diff(a: &str, b: &str, x: f64) -> Option<f64> {
-    Some(f(a, x)? - f(b, x)?)
+    // Both values are finite, but their difference can
+    // overflow to +-inf (curves near +1e308 and -1e308).
+    // An infinite difference poisoned every scale guard in
+    // the bisection (thresholds became inf, so a jump
+    // discontinuity "collapsed" into a fabricated
+    // intersection). Clamp to the f64 range: the sign and
+    // the huge magnitude are what the guards need.
+    Some((f(a, x)? - f(b, x)?).clamp(-f64::MAX, f64::MAX))
 }
 
 /// Continuity guard for a candidate crossing at `x`: the
@@ -1491,7 +1514,7 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 .iter()
                 .zip(&sampled[q])
                 .map(|(u, v)| match (u, v) {
-                    (Some(u), Some(v)) => Some(u - v),
+                    (Some(u), Some(v)) => Some((u - v).clamp(-f64::MAX, f64::MAX)),
                     _ => None,
                 })
                 .collect();

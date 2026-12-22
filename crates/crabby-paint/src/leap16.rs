@@ -214,20 +214,30 @@ pub struct GradientField {
 impl GradientField {
     /// Gradient magnitude at `(x, y)`, 0 outside.
     pub fn magnitude_at(&self, x: usize, y: usize) -> f32 {
+        // Forged pub-field geometry must not panic.
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        let (a, b) = (self.gx[i], self.gy[i]);
-        (a * a + b * b).sqrt()
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.gx.get(i), self.gy.get(i)) {
+            (Some(&a), Some(&b)) => (a * a + b * b).sqrt(),
+            _ => 0.0,
+        }
     }
     /// Gradient direction in radians, `(-π, π]`, 0 outside.
     pub fn direction_at(&self, x: usize, y: usize) -> f32 {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        self.gy[i].atan2(self.gx[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.gx.get(i), self.gy.get(i)) {
+            (Some(&a), Some(&b)) => b.atan2(a),
+            _ => 0.0,
+        }
     }
     pub fn magnitudes(&self) -> Vec<f32> {
         self.gx
@@ -549,8 +559,13 @@ impl StructureTensor {
         if x >= self.width || y >= self.height {
             return (0.0, 0.0);
         }
-        let i = y * self.width + x;
-        eigen(self.jxx[i], self.jxy[i], self.jyy[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return (0.0, 0.0);
+        };
+        match (self.jxx.get(i), self.jxy.get(i), self.jyy.get(i)) {
+            (Some(&a), Some(&b), Some(&c)) => eigen(a, b, c),
+            _ => (0.0, 0.0),
+        }
     }
     /// Coherence `(λ1-λ2)/(λ1+λ2)` in `0..=1`: 1 = perfectly
     /// oriented structure, 0 = flat or isotropic.
@@ -569,8 +584,13 @@ impl StructureTensor {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        0.5 * (2.0 * self.jxy[i]).atan2(self.jxx[i] - self.jyy[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.jxx.get(i), self.jxy.get(i), self.jyy.get(i)) {
+            (Some(&a), Some(&b), Some(&c)) => 0.5 * (2.0 * b).atan2(a - c),
+            _ => 0.0,
+        }
     }
     /// Shi–Tomasi cornerness: the smaller eigenvalue. Large
     /// only where gradients point in two directions (a corner).
@@ -578,7 +598,14 @@ impl StructureTensor {
         self.eigenvalues_at(x, y).1
     }
     pub fn coherence_field(&self) -> Vec<f32> {
-        (0..self.width * self.height)
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .unwrap_or(0)
+            .min(self.jxx.len())
+            .min(self.jxy.len())
+            .min(self.jyy.len());
+        (0..n)
             .map(|i| {
                 let (l1, l2) = eigen(self.jxx[i], self.jxy[i], self.jyy[i]);
                 let d = l1 + l2;
@@ -698,7 +725,10 @@ impl DistanceField {
         if x >= self.width || y >= self.height {
             return f32::INFINITY;
         }
-        self.distances[y * self.width + x]
+        y.checked_mul(self.width)
+            .and_then(|r| r.checked_add(x))
+            .and_then(|i| self.distances.get(i).copied())
+            .unwrap_or(f32::INFINITY)
     }
     pub fn max_finite(&self) -> f32 {
         self.distances
@@ -1121,9 +1151,25 @@ pub fn distance_outline(canvas: &Canvas, level: f32, width_px: f32, color: u32) 
     for (i, px) in out.pixels.iter_mut().enumerate() {
         let d = field.distances[i];
         if d.is_finite() && d > 0.0 && d <= width_px {
+            // Composite the outline colour over the pixel
+            // premultiplied, preserving the pixel's alpha:
+            // forcing opaque turned transparent pixels
+            // into opaque black even at t = 0.
             let t = (1.0 - d / (width_px + 1.0)) * ca;
+            let a = ((*px >> 24) & 0xff) as f32 / 255.0;
             let [r, g, b] = rgb(*px);
-            *px = argb(0xff, r + (cr - r) * t, g + (cg - g) * t, b + (cb - b) * t);
+            let out_a = t + a * (1.0 - t);
+            if out_a <= 0.0 {
+                *px = 0;
+            } else {
+                let mix = |dst: f32, src: f32| (src * t + dst * a * (1.0 - t)) / out_a;
+                *px = argb(
+                    (out_a * 255.0).round() as u32,
+                    mix(r, cr),
+                    mix(g, cg),
+                    mix(b, cb),
+                );
+            }
         }
     }
     Some(out)
@@ -1366,9 +1412,18 @@ pub fn mean_shift_segment(canvas: &Canvas, spec: MeanShiftSpec) -> Option<MeanSh
         }
     }
     // Merge modes: greedy union against region representatives.
+    // The merge scan is pixels x reps and reps can reach
+    // the pixel count (checkerboard, zero merge radii):
+    // charge it against the same work budget and refuse
+    // rather than running ~1e10 hypot/sqrt pairs.
     let mut labels = vec![0u32; w * h];
     let mut reps: Vec<[f32; 5]> = Vec::new();
+    let mut merge_work: u64 = 0;
     for (i, mode) in modes.iter().enumerate() {
+        merge_work = merge_work.saturating_add(reps.len() as u64);
+        if merge_work > 536_870_912 {
+            return None;
+        }
         let mut assigned = None;
         for (r, rep) in reps.iter().enumerate() {
             let ds = (mode[0] - rep[0]).hypot(mode[1] - rep[1]);
@@ -1564,8 +1619,23 @@ pub struct Glcm {
 
 impl Glcm {
     pub fn features(&self) -> GlcmFeatures {
-        let levels = self.levels;
-        let p = |i: usize, j: usize| self.matrix[i * levels + j];
+        // Forged levels/matrix geometry: missing entries
+        // read as 0 instead of panicking; absurd levels
+        // (quadratic loops) read as an empty matrix.
+        let levels = if self.levels.checked_mul(self.levels) == Some(self.matrix.len())
+            && self.levels <= 4096
+        {
+            self.levels
+        } else {
+            0
+        };
+        let p = |i: usize, j: usize| {
+            self.matrix
+                .get(i * self.levels + j)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0)
+        };
         let (mut contrast, mut dissimilarity, mut homogeneity, mut asm) = (0.0, 0.0, 0.0, 0.0);
         let (mut entropy, mut max_prob, mut idm) = (0.0, 0.0f64, 0.0);
         let (mut mu_i, mut mu_j) = (0.0, 0.0);
@@ -1856,6 +1926,15 @@ pub fn lbp_descriptor(canvas: &Canvas) -> Option<LbpDescriptor> {
 
 /// Chi-square distance between two LBP uniform histograms.
 pub fn lbp_distance(a: &LbpDescriptor, b: &LbpDescriptor) -> f64 {
+    // Forged negative/non-finite histograms are not a
+    // distance-0 match; report infinite distance.
+    if a.uniform_histogram
+        .iter()
+        .chain(&b.uniform_histogram)
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return f64::INFINITY;
+    }
     a.uniform_histogram
         .iter()
         .zip(&b.uniform_histogram)
