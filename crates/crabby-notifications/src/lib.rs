@@ -13,6 +13,11 @@
 //! is a tabbed notification center on the shared Crabby UI
 //! engine.
 //!
+//! Quiet-hours/focus-schedule clock is DST-aware (`tz`:
+//! pure-Rust TZif + POSIX footer rules over the host
+//! zoneinfo, `--tz NAME` / `TZ` / `/etc/localtime`, with the
+//! legacy fixed offset as fallback).
+//!
 //! Honest limits: the D-Bus server center is not merged with
 //! the GUI center yet (`--serve-dbus` runs it headless), banners
 //! are drawn by this window rather than the OS, and the digest model (`digest`) is not yet
@@ -30,6 +35,7 @@ pub mod persist;
 pub mod platform_bridge;
 pub mod post;
 pub mod schedule;
+pub mod tz;
 pub use crabby_suite_ui::png;
 
 pub use a11y::{inbox_lines, inbox_tree, A11yNode};
@@ -60,11 +66,17 @@ pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use post::{
     default_store_path, default_store_path_from, post_coalescing, post_to_store,
-    post_to_store_with_offset, store_summary_line, store_summary_line_with_offset, Poster,
+    post_to_store_with_clock, post_to_store_with_offset, store_summary_line,
+    store_summary_line_with_clock, store_summary_line_with_offset, Poster,
 };
 pub use schedule::{
     days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,
     parse_offset_hhmm, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+};
+pub use tz::{
+    discover_local_clock, discover_local_zone, format_utc_offset, load_zone_named, parse_posix_tz,
+    valid_zone_name, zone_from_tz_value, CivilDateTime, LocalClock, LocalOffset, PosixTz, TimeZone,
+    TzType, MAX_TZIF_BYTES,
 };
 
 /// Wall-clock Unix seconds.

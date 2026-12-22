@@ -211,8 +211,17 @@ library facade, not a network endpoint.
   calls `take_due_digest` on a timer or banners the summary,
   there is no per-app digest opt-out (global policy only),
   and no agent verb exposes it yet.
-- Quiet-hours/schedule clock uses a fixed local UTC offset
-  (env / system `date`, `--offset-min` override); there is no
-  timezone database, so DST transitions are not applied.
+- Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
+  pure-Rust TZif v1-v4 reader + POSIX footer rules over the
+  host zoneinfo, resolved `--tz NAME` > `--offset-min` >
+  `CRABBY_TZ_OFFSET_SECS` > `TZ` (name or POSIX rule) >
+  `/etc/localtime` > fixed offset from system `date`. The
+  GUI/D-Bus/post paths re-evaluate the offset every tick /
+  post, so a DST transition applies without a restart.
+  Limits: no bundled tzdata (hosts without zoneinfo files,
+  e.g. stock Windows, fall back to the fixed offset unless
+  `TZ` carries a POSIX rule), leap seconds are validated
+  but not applied, and a POSIX DST name without start/end
+  rules is refused rather than guessed.
 
 See `docs/NOTIFICATIONS.md` for the full design.

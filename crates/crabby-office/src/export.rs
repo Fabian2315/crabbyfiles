@@ -1597,6 +1597,10 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "CHOOSEROWS"
                         | "TEXTSPLIT"
                         | "RANDARRAY"
+                        | "TEXTBEFORE"
+                        | "TEXTAFTER"
+                        | "VALUETOTEXT"
+                        | "ARRAYTOTEXT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2078,6 +2082,10 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "CHOOSEROWS" => "COM.MICROSOFT.CHOOSEROWS",
                         "TEXTSPLIT" => "COM.MICROSOFT.TEXTSPLIT",
                         "RANDARRAY" => "COM.MICROSOFT.RANDARRAY",
+                        "TEXTBEFORE" => "COM.MICROSOFT.TEXTBEFORE",
+                        "TEXTAFTER" => "COM.MICROSOFT.TEXTAFTER",
+                        "VALUETOTEXT" => "COM.MICROSOFT.VALUETOTEXT",
+                        "ARRAYTOTEXT" => "COM.MICROSOFT.ARRAYTOTEXT",
                         _ => &upper,
                     });
                     i = next;
@@ -6733,6 +6741,20 @@ mod tests {
             "_xlfn.XMATCH(\"pear\",A1:A3)"
         );
         assert_eq!(xlsx_formula_text("MYXMATCH(A1)"), "MYXMATCH(A1)");
+        // Leap-48 text family: post-2007 names, _xlfn. in XLSX.
+        assert_eq!(
+            xlsx_formula_text("TEXTBEFORE(A1,\"-\")+TEXTAFTER(A1,\"-\")"),
+            "_xlfn.TEXTBEFORE(A1,\"-\")+_xlfn.TEXTAFTER(A1,\"-\")"
+        );
+        assert_eq!(
+            xlsx_formula_text("VALUETOTEXT(A1,1)&ARRAYTOTEXT(A1:B2,1)"),
+            "_xlfn.VALUETOTEXT(A1,1)&_xlfn.ARRAYTOTEXT(A1:B2,1)"
+        );
+        assert_eq!(xlsx_formula_text("MYTEXTBEFORE(A1)"), "MYTEXTBEFORE(A1)");
+        assert_eq!(
+            crabby_formula_to_odf("TEXTAFTER(A1,\"-\")&VALUETOTEXT(B1,1)"),
+            "COM.MICROSOFT.TEXTAFTER([.A1];\"-\")&COM.MICROSOFT.VALUETOTEXT([.B1];1)"
+        );
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
         sheet.set(
