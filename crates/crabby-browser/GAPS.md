@@ -11,21 +11,110 @@ what is real today; this file is the owed list.
   over layout element offsets), and
   `documentElement/body.scrollTop/scrollLeft` read/write,
   clamped by the laid-out viewport overflow (a propagated
-  `hidden` axis refuses, as in browsers). Still owed: smooth
-  scroll animation (behavior accepted, applied instantly),
-  element scroll boxes (`el.scrollTop` on overflow elements
-  reports 0), scroll events, and the Light/Dark/Glass trio
-  for a scroll fixture.
+  `hidden` axis refuses, as in browsers). Element scroll
+  boxes landed after that: `el.scrollTop/scrollLeft`
+  read/write, `el.scrollTo/scroll/scrollBy` (numeric +
+  options), shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` with metric clamping, every
+  window/element request queued in order for the shell
+  (applied + relaid out same frame), and coalesced
+  non-bubbling `scroll`/`scrollend` events (capture
+  ancestors see them; `onscroll` property handlers work on
+  elements/window/document) at load/dispatch checkpoints
+  for programmatic and shell wheel/drag/keyboard scrolls.
+  Still owed: smooth scroll animation (behavior accepted,
+  applied instantly, so `scrollend` fires at the same
+  checkpoint), forced layout on metric reads (metrics are
+  0 until the shell's first layout sync), `scrollIntoView`
+  scrolling ancestor scroll boxes (page only today), and
+  the Light/Dark/Glass trio for a scroll fixture.
 - Cookies: curated Public Suffix List subset
   (`src/public_suffix.rs`, exact/wildcard/exception rules,
   private suffixes like `github.io`, US state second-level)
   drives same-site and `Domain=` rejection; CHIPS
-  partitioned cookies (`Partitioned; Secure`, top-level-site
-  key, persistence v2 with v1 read compat) store/send under
-  the third-party block only within their partition. Still
-  owed: full upstream PSL refresh (unlisted multi-label
-  registries fall back to last-two-labels), partitioned
-  `document.cookie` in cross-site iframes (no iframe model).
+  partitioned cookies (`Partitioned; Secure`, schemeful
+  top-level-site key, persistence v3 with v1/v2 read compat)
+  store/send under the third-party block only within their
+  partition. Schemeful same-site landed (2026-12-22): the
+  site is (scheme, registrable domain) end to end (engine
+  plumbs the initiator/client scheme into the jar), so an
+  http top level embedding https on one domain is cross-site
+  (Strict withheld, third-party block applies) and vice
+  versa; the Lax-Allow-Unsafe grace is modeled (Lax-by-default
+  cookies only, 2 minutes from set/refresh, cross-site
+  top-level unsafe-method navigation; explicit `SameSite=Lax`
+  never); a top-level navigation target is first-party for
+  the third-party block (previously Lax navigation cookies
+  were refused wholesale under the default block, and form
+  POSTs carried no initiator, so Strict rode cross-site
+  posts -- both fixed, `fetch_request_from`). Still owed:
+  full upstream PSL refresh (unlisted multi-label registries
+  fall back to last-two-labels), partitioned
+  `document.cookie` in cross-site iframes (no iframe model),
+  a trustworthy-localhost scheme exception (http vs https on
+  localhost counts cross-site today), pre-v3 profile files
+  lose the Lax grace (set time was not recorded; fail-closed)
+  and pre-schemeful CHIPS partitions do not match the new
+  schemeful keys (those cookies simply stop being sent until
+  re-set), and real-Windows proof of the cookie path.
+- Redirects/cache (2026-12-21 depth): 20-hop cap (fetch
+  spec), 303/301/302 method rewriting per spec (only POST
+  becomes GET on 301/302; PUT/PATCH/DELETE keep method+body),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards, cacheable statuses beyond 200
+  (203/204/300/301/308/404/405/410/414/501), repeated
+  Cache-Control/Vary lines combined, Age/Date corrected-age
+  freshness, heuristic cap 24h, authorized GETs neither
+  served from nor stored in cache, unsafe-method
+  invalidation incl. same-origin Location/Content-Location.
+  Cache directives depth (2026-12-22): RFC 5861
+  `stale-while-revalidate` (serve stale with `Warning: 110`,
+  then revalidate synchronously before returning -- fetch is
+  synchronous, so no background thread; the next request
+  gets the refreshed entry) and `stale-if-error` (transport
+  failure or 500/502/503/504 only, `Warning: 111`, never
+  masking a 4xx), both forbidden by `must-revalidate` /
+  response `no-cache`; request `Cache-Control`
+  (`no-store`/`no-cache`/`max-age`/`max-stale`/`min-fresh`/
+  `only-if-cached`, legacy `Pragma: no-cache`); fetch()
+  cache modes (`default`/`no-store`/`reload`/`no-cache`/
+  `force-cache`/`only-if-cached`) wired through the JS
+  `fetch()` init and `Request`, with GET/HEAD fetch() now
+  using the HTTP cache; RFC 9111 section 3.5 authorized
+  store/reuse exceptions (`public`/`s-maxage`/
+  `must-revalidate`); fresh `immutable` entries survive
+  reload; HEAD responses update/remove the stored GET entry
+  without creating one; cache-entry disk format v2 tail
+  (v1 entries still load, fields re-derived from headers).
+  Still owed: multi-variant `Vary` secondary keys (non-
+  Accept-Encoding Vary is not stored), background (async)
+  stale-while-revalidate revalidation, `Age` header
+  synthesis on cache hits (stored `Age` is replayed as-is),
+  and real-Windows proof of the whole network path (TLS
+  root-store fix landed earlier is still not
+  real-Windows-proven).
+- WebSocket protocol model landed (2026-12-22,
+  `src/websocket.rs`): RFC 6455 client handshake (request
+  build, accept verification, subprotocol selection, any
+  selected extension refused since none is offered), frame
+  codec + streaming decoder (masking rules, minimal lengths,
+  RSV/reserved-opcode/control rules, over-cap declared
+  lengths fail on the header), message reassembly (UTF-8,
+  close rules), WHATWG URL/subprotocol/`close()` rules,
+  mixed-content block, and the ready-state/`bufferedAmount`
+  state machine with automatic pong/close echo. Still owed:
+  the JS `WebSocket` constructor and live socket wiring
+  (event delivery needs checkpoint integration with the
+  synchronous interpreter plus a non-blocking transport
+  beside synchronous fetch; `binaryType`/`bufferedAmount`
+  JS surface comes with it), `permessage-deflate` and any
+  other extension, handshake redirect following, cookies on
+  the handshake from the jar at connect time (the request
+  builder accepts a computed `Cookie:` value; nothing calls
+  it live yet), and real-server/real-Windows proof. Message
+  cap is a labeled 16 MiB subset limit (fail 1009).
 - Image submit buttons submit click coordinates
   (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
   through forms + shell wiring.
@@ -114,8 +203,60 @@ what is real today; this file is the owed list.
   holes clone as `undefined`, and some host objects without
   a type marker clone as plain objects instead of throwing.
   No push, periodic sync or notifications (absent APIs).
-  No WebRTC/media capture, no extensions, no sync account,
+  No WebRTC/media capture, no sync account,
   no password manager.
+- Extensions: the manifest model landed (2026-12-22,
+  `src/extensions.rs`): MV2/MV3 `manifest.json`
+  parse/validate with all diagnostics collected, Chrome
+  match patterns + glob matching, and a permission-risk /
+  host-access install-consent inventory, over a strict
+  bounded JSON parser (duplicate keys refused). The package
+  layer landed on top of it (2026-12-22,
+  `src/extension_package.rs`): CRX3 header parse with
+  RSA/ECDSA proof verification over the signed data,
+  `crx_id` binding and extension-ID derivation, legacy CRX2
+  (SHA-256 signatures verified; SHA-1-era signatures are
+  reported unverified and not installable), plain-zip
+  sideload packages (ID from the manifest `key` when
+  present), a bounded zip reader (zip64, self-extracting
+  prefix shift, stored/deflate, CRC-32, encrypted/symlink/
+  traversal/duplicate/case-collision refusal, entry/size/
+  ratio caps), manifest cross-checks (root `manifest.json`,
+  every referenced file present, declarativeNetRequest
+  rulesets loaded and validated from the package,
+  `_locales` `__MSG_` name/description resolution), and a
+  contained unpack-to-directory writer. The
+  installed-extension registry landed on top of the package
+  layer (2026-12-22, `src/extension_registry.rs`):
+  consent-gated install/update/uninstall (unsigned opt-in,
+  downgrade/vetting-downgrade refusal, escalation warnings),
+  enable/disable, optional permission/host grant+revoke
+  (revoked host access survives updates), static-ruleset
+  enablement, atomic dynamic/session rule updates,
+  cross-extension evaluation with per-extension permission
+  and host-access enforcement (suppressed-rule reporting,
+  modifyHeaders merged across extensions, per-tab
+  allowAllRequests grants), permission-gated matched-rule
+  feedback, content-script/web-accessible/`chrome-extension://`
+  queries, and bounded persistence that re-validates on
+  load. Still owed: everything that makes an extension run
+  -- content-script injection, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface,
+  options/popup/action UI, update checks, per-extension
+  storage isolation, an install/consent UI driving the
+  registry, wiring registry decisions into the live fetch
+  path (evaluation returns a decision; nothing is blocked
+  or rewritten yet), a compiled rule index (evaluation is a
+  linear scan), and `_metadata/` verified-contents proof
+  checking (inventoried with a warning today). Inspecting,
+  unpacking, or registering a package executes nothing. The
+  declarativeNetRequest static-ruleset model landed on top
+  of the manifest model (2026-12-22,
+  `src/declarative_net.rs`): ruleset parse/validate with
+  collected diagnostics, Chrome `urlFilter`/`regexFilter`
+  matching, all six actions, priority + action-precedence
+  evaluation, redirect transform/regex-substitution
+  resolution, and merged modifyHeaders ops.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no
@@ -127,21 +268,60 @@ what is real today; this file is the owed list.
   per-site expiry editor in the shell yet (expiry is settable
   via the model/agent tightening verb and shown in rows),
   and no "ask every time" one-shot grants.
+  `Permissions-Policy` is parsed/evaluated
+  (`src/transport_security.rs`, `document.permissionsPolicy`)
+  but gates nothing yet for the same reason: no
+  powerful-feature API exists to veto.
+- Cross-origin isolation (2026-12-22): COOP/COEP/CORP,
+  `window.crossOriginIsolated`/`isSecureContext`, and
+  `X-Frame-Options` (CSP `frame-ancestors` precedence)
+  landed in `src/transport_security.rs`; CORP/COEP block
+  cross-origin stylesheet/`@import`/script/image use and
+  cross-origin fonts/modules need CORS approval. Still
+  owed: COOP opener/popup severing (no multi-window opener
+  graph), COEP `credentialless` credential omission
+  (same-site cross-origin loads may still carry cookies;
+  third-party cookies are already blocked by default),
+  COOP/COEP `report-to` reporting (no reporting client,
+  same as CSP), an iframe model for XFO/`frame-ancestors`
+  to refuse in, `crossorigin` attribute modes on element
+  loads (all element loads are no-cors today), and
+  real-Windows proof of the whole network path (the TLS
+  root-store fix is still not real-Windows-proven; this
+  bundle is offline-tested policy, not hardware proof).
 
 ## Localization / accessibility
-- Chrome i18n is partial: 170 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 189 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
   page/menu, Leap-15 editor/filter and Leap-16 drag/save
-  labels wired); engine/error text, page content and long
+  labels, Leap-17 selection/tear-off, Leap-18 offline-
+  snapshot and Leap-19 retry/snapshot-export/delete
+  labels wired);
+  engine/error text, page content and long
   dynamic status strings remain English (fallback, labeled
   in the settings language row).
 - Mirrored RTL chrome landed in Leap-16 for the tab strip,
   toolbar, bookmarks bar, menu, omnibox and status bar
-  (Arabic also sets RTL Tab order). Still owed: internal-
-  page bodies (history/bookmarks/reading/settings rows),
-  find bar, dialogs and the editor do not mirror yet, and
-  Arabic text shaping/bidi in the text engine is unproven.
+  (Arabic also sets RTL Tab order); Leap-18 mirrors the
+  internal-page bodies (history/bookmarks/reading/
+  downloads/settings/permissions titles, search, rows,
+  filter chips, toggles, segmented controls), the find
+  bar, the reader overlay and the dialogs (script,
+  clear-data, chrome editor, picker/autofill buttons)
+  through the `src/mirror.rs` planner (`--page
+  rtl-internal|rtl-find|rtl-dialog` seeds). Leap-19
+  mirrors the remaining bodies: start (hero leading,
+  search pill, shortcut tiles flow, Engine/Privacy cards
+  swap), about (mark/title centered, version/body
+  start-aligned), print (preview leading, settings
+  trailing, scale stepper and Save/Cancel mirror; page
+  content never mirrored) and autofill (sheet hugs the
+  trailing edge, header/rows/chips/notes mirror)
+  (`--page rtl-start|rtl-about|rtl-print|rtl-autofill`
+  seeds, gallery trio owed). Still owed: Arabic text
+  shaping/bidi in the text engine is unproven (mirrored
+  layout, unproven glyph shaping).
 - Screen-reader bridge owed: semantic labels/roles exist
   (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
 
@@ -168,7 +348,9 @@ what is real today; this file is the owed list.
   site-permission verbs (`list_site_permissions`,
   `site_permission`, `set_site_permission`,
   `reset_site_permission`; `set_default_permission` is
-  never-delegable by design) in
+  never-delegable by design) and the Leap-19 snapshot
+  verbs (`reading_snapshot`, `export_reading_snapshot`,
+  `clear_reading_snapshot`) in
   `crates/crabby-agent` (shared lane); facade methods +
   gating/audit are in and tested.
 - Tab groups render in the strip (Leap-8: chips, color bars,
@@ -181,9 +363,20 @@ what is real today; this file is the owed list.
   landed in Leap-16 (`src/strip.rs` planner + drag machine,
   ghost/ring/insertion bar, Ctrl+Shift+arrow keyboard move;
   `--page tabdrag` and `--page tabgroups-narrow --width 760`
-  seeds, gallery trio owed). Still owed: dragging a whole
-  group by its chip, tab tear-off into a new window, and
-  multi-select drag.
+  seeds, gallery trio owed). Leap-17 closes the strip:
+  multi-select (Ctrl/Cmd toggle, Shift visible range,
+  pinned excluded) with block drag, whole-group drag by
+  its chip (never nests/splits another group, click still
+  collapses), and tear-off into a new window by dragging
+  below the strip or menu/Ctrl+Shift+N (bounded `--tearoff`
+  handoff with stacks/zoom/scroll and whole-group
+  name/color/collapsed; source tabs leave only after the
+  spawn succeeds; `--page tabselect|groupdrag|tearoff`
+  seeds, gallery trio owed). Still owed: real-window proof
+  of the spawn/tear-off gesture on Windows/macOS (headless
+  model + screenshot seeds only), dragging between two
+  existing windows, and multi-window profile saves are
+  last-writer-wins (no cross-window profile merge).
 - Suggestions dropdown renders in the GUI address bar
   (Leap-7: merged bookmark/reading/history rows, badges,
   search fallback, keyboard cycle, Esc dismissal, ghost-text
@@ -199,16 +392,63 @@ what is real today; this file is the owed list.
   the loaded page's reader paragraphs (site tag only when
   unloaded; user-edited tags/notes survive re-saves;
   `--page reading-meta` seed, trio owed). Still owed:
-  favicon/thumbnail capture and offline page snapshots.
-- Download resume is a verified model, not yet a streaming
-  fetch: validators (ETag/Last-Modified), Range/If-Range
-  resume planning, 206-vs-200 verdicts, bounded retry and
-  size/SHA-256 verification before save are in and tested,
-  and completed downloads record their SHA-256; but the
-  fetch itself is still whole-body synchronous, so a retry
-  re-fetches rather than appending a ranged body, and the
-  GUI pause button only flips model state. Agent catalog
-  wiring owed for `retry_download` (shared lane).
+  Leap-18 lands offline snapshots:
+  saving a loaded page captures its reader paragraphs
+  (capped 40 paras / 24k chars, SHA-256 pinned, profile
+  format v2 with v1 load), rows paint a generated
+  thumbnail tile (host initial + hue, snapshot dot) and a
+  Read offline button reopening the capture in the reader
+  with no fetch; snapshot text is searchable. Leap-19
+  closes the rest: real favicon pipeline (`src/favicon.rs`
+  -- ranked `<link rel=icon>` discovery, engine
+  binary-subresource fetch with cookie/third-party rules,
+  origin `/favicon.ico` fallback, PNG/JPEG/GIF/WebP/BMP/
+  SVG decode plus own ICO container parser (PNG and
+  BMP/DIB XOR+AND entries), 48px PNG thumbnail pinned by
+  SHA-256, profile format v3 with v1/v2 load; reading
+  rows and start tiles paint the real icon, generated
+  tile remains the fallback; `--page favicon` seed),
+  standalone snapshot archive export (one item from the
+  row Export button, or all via the agent verb; escaped,
+  script-free deny-all CSP, favicon inlined as data URI;
+  Netscape export still deliberately excludes bodies),
+  per-item snapshot delete in the shell, and agent verbs
+  `reading_snapshot` / `export_reading_snapshot`
+  (read-gated, audited counts only) /
+  `clear_reading_snapshot` (always confirmed) with
+  snapshot/favicon counts in health. Still owed: page-
+  image (og:image) thumbnails, favicons in tab strip /
+  bookmarks bar / history rows, and suite catalog wiring
+  for the Leap-19 verbs (shared lane).
+- Download resume: validators (ETag/Last-Modified),
+  Range/If-Range resume planning, 206-vs-200 verdicts,
+  bounded retry and size/SHA-256 verification are in and
+  tested, and Leap-18 adds the streaming writer
+  (`PartDownload`): chunked append to a stable `.part`,
+  resume at the exact on-disk offset (size mismatch
+  reported, symlink parts refused), verdict application
+  (206 append / 200 truncate-restart / reject keeps held
+  bytes), per-chunk cap, streaming SHA-256 verify before
+  no-clobber publish; the GUI download path writes
+  through it in 64 KiB chunks. Leap-19 wires the GUI
+  pause/resume/retry end to end: Pause records the exact
+  held `.part` size and holds the row Paused; Resume
+  (Paused) and Retry (Failed) re-plan from on-disk truth
+  and issue a real `Range`/`If-Range` request
+  (`engine::fetch_range`: service-worker and HTTP-cache
+  bypass so no cached/worker body is spliced, Range/
+  If-Range stripped on cross-origin redirects), apply
+  the verdict (206 append / 200 restart / reject keeps
+  held bytes), stream through the writer, and verify
+  size + SHA-256 before publish; VerifyOnly publishes
+  held bytes with no fetch, Fresh restarts honestly when
+  no strong validator or no `.part` exists (`--page
+  download-retry` seed). Still owed: the fetch itself is
+  whole-body synchronous, so Pause cannot interrupt an
+  in-flight body (it holds state + held bytes between
+  attempts) and progress does not tick during a resume;
+  agent catalog wiring owed for `retry_download` and the
+  Leap-19 snapshot verbs (shared lane).
 - Live host wiring owed: agent facade is a library over
   in-process models; the running GUI does not yet serve the
   agent bus live (host opt-in), and tab open/navigate record

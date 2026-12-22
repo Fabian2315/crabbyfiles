@@ -25,6 +25,7 @@
 //! rather than CIE Lab, and dithering is the classic
 //! left-to-right Floyd–Steinberg (no serpentine scan).
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::{clamp_or, Canvas};
 
 /// Most colours a palette may hold (`.gpl` files in the wild
@@ -38,6 +39,26 @@ pub const MAX_PALETTE_NAME_CHARS: usize = 128;
 /// Most pixels sampled for palette extraction; larger
 /// canvases are stride-sampled deterministically.
 const MAX_EXTRACT_SAMPLES: usize = 262_144;
+/// Work budget for one quantize pass: pixels x palette
+/// colours actually compared. Each factor was capped
+/// separately (canvas dims, palette colours in `new`), but
+/// a forged palette bypasses `new` and even a legal
+/// 1024-colour palette on a 16M-pixel canvas is 16B
+/// distance evaluations.
+pub const MAX_QUANTIZE_WORK: u64 = 536_870_912;
+
+/// A palette swatch is opaque RGB. A fully transparent
+/// input has no colour to keep (its stored RGB is not a
+/// colour), so it canonicalises to opaque black instead
+/// of leaking hidden RGB as a swatch; semi-transparent
+/// inputs keep their RGB and become opaque.
+fn opaque_swatch(color: u32) -> u32 {
+    if color >> 24 == 0 {
+        0xff00_0000
+    } else {
+        color | 0xff00_0000
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -48,8 +69,14 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(name: impl Into<String>, colors: Vec<u32>) -> Self {
-        let mut colors = colors;
-        colors.truncate(MAX_PALETTE_COLORS);
+        // Take before mapping: collecting a hostile
+        // multi-million-colour vec only to truncate it
+        // allocated the whole thing again.
+        let colors: Vec<u32> = colors
+            .into_iter()
+            .take(MAX_PALETTE_COLORS)
+            .map(opaque_swatch)
+            .collect();
         Self {
             name: sanitize_palette_name(&name.into()),
             colors,
@@ -59,10 +86,12 @@ impl Palette {
     /// Nearest palette colour to `color` by redmean distance
     /// (alpha ignored), or `None` for an empty palette.
     pub fn nearest(&self, color: u32) -> Option<u32> {
+        let probe = opaque_swatch(color);
         self.colors
             .iter()
-            .min_by_key(|&&c| color_distance(color, c))
-            .copied()
+            .take(MAX_PALETTE_COLORS)
+            .map(|&c| opaque_swatch(c))
+            .min_by_key(|&c| color_distance(probe, c))
     }
 
     /// Serialize as a GIMP palette. The name is sanitised
@@ -78,7 +107,10 @@ impl Palette {
             if name.is_empty() { "Untitled" } else { &name }
         ));
         out.push_str("Columns: 8\n#\n");
-        for &c in self.colors.iter().take(MAX_PALETTE_COLORS) {
+        for &raw in self.colors.iter().take(MAX_PALETTE_COLORS) {
+            // Hand-built palettes may bypass `new`; never
+            // export a transparent pixel's hidden RGB.
+            let c = opaque_swatch(raw);
             out.push_str(&format!(
                 "{:3} {:3} {:3}\t#{:02X}{:02X}{:02X}\n",
                 (c >> 16) & 0xff,
@@ -108,12 +140,15 @@ impl Palette {
                 text.len()
             ));
         }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = text.lines().enumerate();
         let (_, first) = lines.next().ok_or("empty palette file")?;
         if first.trim() != "GIMP Palette" {
             return Err("not a GIMP palette (missing 'GIMP Palette' header)".to_string());
         }
         let mut name = String::new();
+        let mut seen_name = false;
+        let mut seen_columns = false;
         let mut colors: Vec<u32> = Vec::new();
         let mut seen_color = false;
         for (idx, raw) in lines {
@@ -124,10 +159,29 @@ impl Palette {
             }
             if !seen_color {
                 if let Some(rest) = line.strip_prefix("Name:") {
+                    if seen_name {
+                        return Err(format!("line {line_no}: duplicate Name header"));
+                    }
+                    seen_name = true;
                     name = sanitize_palette_name(rest.trim());
                     continue;
                 }
-                if line.starts_with("Columns:") {
+                if let Some(rest) = line.strip_prefix("Columns:") {
+                    if seen_columns {
+                        return Err(format!("line {line_no}: duplicate Columns header"));
+                    }
+                    seen_columns = true;
+                    // Columns is a count other tools lay out
+                    // by; a non-numeric/zero value is corrupt,
+                    // not a header to wave through.
+                    match rest.trim().parse::<u32>() {
+                        Ok(n) if (1..=1024).contains(&n) => {}
+                        _ => {
+                            return Err(format!(
+                                "line {line_no}: Columns is not a count in 1..=1024"
+                            ))
+                        }
+                    }
                     continue;
                 }
                 // Unknown header (e.g. from another editor):
@@ -176,7 +230,7 @@ impl Palette {
 /// name can sit on one header line.
 pub fn sanitize_palette_name(name: &str) -> String {
     name.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
         .take(MAX_PALETTE_NAME_CHARS)
         .collect::<String>()
         .trim()
@@ -186,6 +240,11 @@ pub fn sanitize_palette_name(name: &str) -> String {
 /// Redmean colour distance (a cheap perceptual approximation
 /// of Lab distance), alpha ignored. 0 = identical RGB.
 pub fn color_distance(a: u32, b: u32) -> u32 {
+    // Alpha-0 stored RGB is invisible: it must not make
+    // two transparent pixels "far apart" or a transparent
+    // pixel match its hidden colour. Canonicalise like
+    // `opaque_swatch` (transparent = black swatch).
+    let (a, b) = (opaque_swatch(a), opaque_swatch(b));
     let (ar, ag, ab) = (
         ((a >> 16) & 0xff) as i32,
         ((a >> 8) & 0xff) as i32,
@@ -216,7 +275,11 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
             Some(0xff00_0000 | (r * 17 << 16) | (g * 17 << 8) | (b * 17))
         }
         6 => Some(0xff00_0000 | u32::from_str_radix(t, 16).ok()?),
-        8 => u32::from_str_radix(t, 16).ok(),
+        // An alpha-0 colour canonicalises: its RGB is
+        // invisible and must not round-trip as a colour.
+        8 => u32::from_str_radix(t, 16)
+            .ok()
+            .map(|c| if c >> 24 == 0 { 0 } else { c }),
         _ => None,
     }
 }
@@ -224,11 +287,18 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
 /// Format as `#RRGGBB` (alpha dropped; use
 /// [`format_hex_color_argb`] to keep it).
 pub fn format_hex_color(color: u32) -> String {
-    format!("#{:06X}", color & 0x00ff_ffff)
+    // Alpha-0: the stored RGB is not a colour to name.
+    let rgb = if color >> 24 == 0 {
+        0
+    } else {
+        color & 0x00ff_ffff
+    };
+    format!("#{rgb:06X}")
 }
 
 /// Format as `#AARRGGBB`.
 pub fn format_hex_color_argb(color: u32) -> String {
+    let color = if color >> 24 == 0 { 0 } else { color };
     format!("#{color:08X}")
 }
 
@@ -293,6 +363,12 @@ pub fn hsl_to_argb(hue: f32, sat: f32, lightness: f32) -> u32 {
 /// A canvas with no such pixels yields an empty palette.
 pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
     let max_colors = max_colors.clamp(1, 256);
+    if !canvas.buffer_matches() {
+        // Declared geometry disagrees with the buffer:
+        // sampling the orphan pixels would invent a
+        // palette for a canvas that does not exist.
+        return Palette::new("Extracted", Vec::new());
+    }
     let total = canvas.pixels.len();
     let stride = (total / MAX_EXTRACT_SAMPLES).max(1);
     let mut samples: Vec<[u8; 3]> = Vec::new();
@@ -357,7 +433,9 @@ pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
 impl Canvas {
     /// Reduce every pixel to its nearest palette colour,
     /// preserving each pixel's alpha; fully transparent
-    /// pixels are left exactly as they are. With `dither`,
+    /// pixels are canonicalised to `0` (their stored RGB
+    /// is not a colour and must not survive quantizing).
+    /// With `dither`,
     /// Floyd–Steinberg error diffusion spreads the
     /// quantization error to neighbours (in RGB; error is
     /// not diffused into or out of transparent pixels), so
@@ -372,8 +450,21 @@ impl Canvas {
         if self.pixels.len() as u64 != w as u64 * h as u64 {
             return 0;
         }
-        // Per-pixel RGB error carried from neighbours.
-        let mut err = vec![[0f32; 3]; self.pixels.len()];
+        // Work budget (proof round 8): pixels x colours
+        // compared (nearest caps at MAX_PALETTE_COLORS).
+        // Refuse whole and unmutated past the budget.
+        let compared = palette.colors.len().min(MAX_PALETTE_COLORS) as u64;
+        if (self.pixels.len() as u64).saturating_mul(compared) > MAX_QUANTIZE_WORK {
+            return 0;
+        }
+        // Per-pixel RGB error carried from neighbours;
+        // only allocated when dithering actually uses it
+        // (it was 12 bytes/pixel even for a plain pass).
+        let mut err: Vec<[f32; 3]> = if dither {
+            vec![[0f32; 3]; self.pixels.len()]
+        } else {
+            Vec::new()
+        };
         let mut changed = 0;
         for y in 0..h {
             for x in 0..w {
@@ -381,6 +472,10 @@ impl Canvas {
                 let px = self.pixels[i];
                 let a = (px >> 24) & 0xff;
                 if a == 0 {
+                    if px != 0 {
+                        self.pixels[i] = 0;
+                        changed += 1;
+                    }
                     continue;
                 }
                 let mut rgb = [0f32; 3];
@@ -552,8 +647,8 @@ mod tests {
         let changed = q.quantize_to_palette(&bw, false);
         assert_eq!(q.pixels[0], BLACK);
         assert_eq!(q.pixels[1], 0x80ff_ffff, "alpha preserved");
-        assert_eq!(q.pixels[2], 0x00ff_0000, "transparent untouched");
-        assert_eq!(changed, 2);
+        assert_eq!(q.pixels[2], 0, "transparent canonicalised");
+        assert_eq!(changed, 3);
         // Empty palette is a no-op.
         let mut q2 = Canvas::new(2, 2, RED);
         assert_eq!(q2.quantize_to_palette(&Palette::new("e", vec![]), true), 0);

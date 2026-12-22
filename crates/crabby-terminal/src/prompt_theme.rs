@@ -502,7 +502,10 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
     }
     // Control characters in a theme are an injection attempt
     // or a paste accident; either way they do not render.
-    if format.chars().any(|c| c.is_control() && c != '\n') {
+    if format
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || crate::proof3::is_spoof_format(c))
+    {
         return Err("format contains control characters".into());
     }
     let mut parser = FormatParser {
@@ -518,7 +521,7 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
 fn sanitize(field: &str) -> String {
     field
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_FIELD_CHARS)
         .collect()
 }
@@ -882,6 +885,9 @@ pub fn layout_prompt(left: &str, right: &str, cols: usize, ambiguous: Ambiguous)
     if cols == 0 {
         return String::new();
     }
+    // A hostile geometry value must not become an unbounded
+    // gap allocation (proof round 7, same cap as width.rs).
+    let cols = cols.min(crate::width::MAX_LINE_CHARS);
     let left_width = str_width(left, ambiguous);
     let right_width = str_width(right, ambiguous);
     if !right.is_empty() && left_width + 1 + right_width <= cols {

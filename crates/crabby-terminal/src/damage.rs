@@ -148,9 +148,9 @@ impl FramePlan {
     pub fn repaint_cells(&self, cols: usize, rows: usize) -> u64 {
         match self {
             FramePlan::Clean => 0,
-            FramePlan::Rects(rects) | FramePlan::ScrollThenRects { rects, .. } => {
-                rects.iter().map(|r| r.area()).sum()
-            }
+            FramePlan::Rects(rects) | FramePlan::ScrollThenRects { rects, .. } => rects
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.area())),
             FramePlan::Full => (cols as u64).saturating_mul(rows as u64),
         }
     }
@@ -290,11 +290,14 @@ impl DamageTracker {
 
     /// Record a region scroll. `dy < 0` scrolls content up
     /// (new lines at the bottom — the output case); `dy > 0`
-    /// scrolls down. Only one scroll per frame is modelled;
-    /// a second, different scroll degrades to marking the
-    /// union region dirty (still correct, just repainted).
-    /// Damage already marked *inside* the region is moved with
-    /// the content where it stays in bounds.
+    /// scrolls down. Repeated scrolls of the same region in
+    /// one frame accumulate (multi-line output is the common
+    /// case; proof round 4: they used to plan as one scroll,
+    /// leaving a stale row). A scroll of a *different* region
+    /// degrades to marking the union dirty (still correct,
+    /// just repainted). Damage already marked *inside* the
+    /// region is moved with the content where it stays in
+    /// bounds.
     pub fn mark_scroll(&mut self, region: DamageRect, dy: i32) {
         if self.full || dy == 0 {
             return;
@@ -324,8 +327,36 @@ impl DamageTracker {
                 self.scroll = Some(op);
                 self.mark_rect(exposed);
             }
-            Some(existing) if existing.region == region && existing.dy == dy => {
-                self.mark_rect(exposed);
+            Some(existing) if existing.region == region => {
+                // Same region again: accumulate. The exposed
+                // strip grows with the total displacement;
+                // spans shift once more with the content.
+                let total = existing.dy.saturating_add(dy);
+                if total == 0 {
+                    // Scrolled there and back: no copy, but
+                    // the strips exposed on the way are dirty.
+                    self.scroll = None;
+                    self.shift_spans(region, dy);
+                    self.mark_rect(exposed);
+                    self.mark_rect(existing.exposed);
+                } else if total.unsigned_abs() as usize >= region.h {
+                    self.scroll = None;
+                    self.mark_rect(region);
+                } else {
+                    self.shift_spans(region, dy);
+                    let n = total.unsigned_abs() as usize;
+                    let exposed_total = if total < 0 {
+                        DamageRect::new(region.x, region.bottom() - n, region.w, n)
+                    } else {
+                        DamageRect::new(region.x, region.y, region.w, n)
+                    };
+                    self.scroll = Some(ScrollOp {
+                        region,
+                        dy: total,
+                        exposed: exposed_total,
+                    });
+                    self.mark_rect(exposed_total);
+                }
             }
             Some(existing) => {
                 // Conflicting scrolls: repaint the union.
@@ -342,30 +373,31 @@ impl DamageTracker {
         let mut moved: Vec<(usize, usize, usize)> = Vec::new(); // (row, x0, x1)
         for row in region.y..region.bottom() {
             if let Some(spans) = self.spans.get_mut(row) {
-                let kept: Vec<(usize, usize)> = spans
-                    .drain(..)
-                    .filter_map(|(x0, x1)| {
-                        // Only spans intersecting the region move;
-                        // the x-range is clamped to the region.
-                        let ix0 = x0.max(region.x);
-                        let ix1 = x1.min(region.right());
-                        if ix0 >= ix1 {
-                            return Some((x0, x1));
-                        }
-                        let new_row = row as i64 + i64::from(dy);
-                        if new_row >= region.y as i64 && new_row < region.bottom() as i64 {
-                            moved.push((new_row as usize, ix0, ix1));
-                        }
-                        // Parts outside the region stay dirty.
-                        if x0 < region.x {
-                            Some((x0, region.x))
-                        } else if x1 > region.right() {
-                            Some((region.right(), x1))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let mut kept: Vec<(usize, usize)> = Vec::new();
+                for (x0, x1) in spans.drain(..) {
+                    // Only spans intersecting the region move;
+                    // the x-range is clamped to the region.
+                    let ix0 = x0.max(region.x);
+                    let ix1 = x1.min(region.right());
+                    if ix0 >= ix1 {
+                        kept.push((x0, x1));
+                        continue;
+                    }
+                    let new_row = row as i64 + i64::from(dy);
+                    if new_row >= region.y as i64 && new_row < region.bottom() as i64 {
+                        moved.push((new_row as usize, ix0, ix1));
+                    }
+                    // Parts outside the region stay dirty —
+                    // both sides (proof round 4: a span
+                    // straddling the whole region kept only
+                    // its left part).
+                    if x0 < region.x {
+                        kept.push((x0, region.x));
+                    }
+                    if x1 > region.right() {
+                        kept.push((region.right(), x1));
+                    }
+                }
                 *spans = kept;
             }
         }

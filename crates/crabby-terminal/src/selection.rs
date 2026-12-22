@@ -31,7 +31,7 @@
 /// selection spanning `0..=usize::MAX` lines or columns would
 /// loop/allocate without bound building the copy text.
 pub const MAX_EXTRACT_LINES: usize = 100_000;
-/// Widest block row [`Selection::extract`] will materialise.
+/// Widest row [`Selection::extract`] will materialise.
 pub const MAX_EXTRACT_COLS: usize = 16_384;
 /// Largest copy text [`Selection::extract`] will build.
 pub const MAX_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
@@ -362,10 +362,15 @@ impl Selection {
         } else {
             char_len
         };
+        // The column cap binds linear rows too, not just
+        // block rows (proof round 10).
+        if to.saturating_sub(from) > MAX_EXTRACT_COLS {
+            *truncated = true;
+        }
         let row: String = line
             .chars()
             .skip(from)
-            .take(to.saturating_sub(from))
+            .take(to.saturating_sub(from).min(MAX_EXTRACT_COLS))
             .collect();
         row.trim_end().to_string()
     }

@@ -372,8 +372,19 @@ fn is_ipv4(host: &str) -> bool {
 /// optionally followed by `/path`, `?query` or `#frag`)?
 fn looks_like_host(token: &str) -> bool {
     let authority = token.split(['/', '?', '#']).next().unwrap_or("");
+    // A numeric-ish port (including signed/leading-zero
+    // spellings parse_absolute will refuse) still makes the
+    // token host-shaped, so it is judged as a URL, not sent
+    // to a search engine.
     let host = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, p))
+            if !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+                && p.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
         _ => authority,
     };
     let host = host.trim_end_matches('.');
@@ -401,6 +412,55 @@ fn looks_like_host(token: &str) -> bool {
             .last()
             .map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
             .unwrap_or(false)
+}
+
+/// Percent-encode bytes that must never survive verbatim in a
+/// stored/displayed URL component: C0 controls, space, DEL,
+/// bidi/format characters (address-bar spoofing) and the
+/// HTML-unsafe delimiters. Everything else (including existing
+/// percent-escapes and non-ASCII text) is kept as typed.
+fn encode_url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c as u32) <= 0x20
+            || c == '\u{7f}'
+            || matches!(
+                c,
+                '"' | '<'
+                    | '>'
+                    | '`'
+                    | '\u{ad}'
+                    | '\u{61c}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A canonical origin port: decimal digits only, no sign, no
+/// leading zeros (`0443`/`+443` are spellings other parsers
+/// disagree on, so they are refused rather than repaired).
+fn parse_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u16>().ok()
 }
 
 /// Resolve `.` / `..` segments and guarantee a leading `/`.
@@ -434,7 +494,7 @@ fn normalize_path(path: &str) -> String {
     {
         out.push('/');
     }
-    out.replace(' ', "%20")
+    encode_url_component(&out)
 }
 
 fn default_port(scheme: &str) -> Option<u16> {
@@ -480,11 +540,11 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         return None;
     }
     let (before_frag, fragment) = match rest.split_once('#') {
-        Some((a, f)) => (a, Some(f.to_string())),
+        Some((a, f)) => (a, Some(encode_url_component(f))),
         None => (rest, None),
     };
     let (before_query, query) = match before_frag.split_once('?') {
-        Some((a, q)) => (a, Some(q.replace(' ', "%20"))),
+        Some((a, q)) => (a, Some(encode_url_component(q))),
         None => (before_frag, None),
     };
     // Windows file URLs: file://C:\path, file://C:/path and
@@ -528,15 +588,17 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         // IPv6 literal [::1]:8080
         let (h, tail) = stripped.split_once(']')?;
         let p = match tail.strip_prefix(':') {
-            Some(p) => Some(p.parse::<u16>().ok()?),
+            Some("") => None,
+            Some(p) => Some(parse_port(p)?),
             None if tail.is_empty() => None,
             None => return None,
         };
         (h.to_ascii_lowercase(), p)
     } else {
         match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() => (h.to_string(), Some(p.parse::<u16>().ok()?)),
-            _ => (authority.to_string(), None),
+            Some((h, "")) => (h.to_string(), None),
+            Some((h, p)) => (h.to_string(), Some(parse_port(p)?)),
+            None => (authority.to_string(), None),
         }
     };
     let host = host.trim_end_matches('.').to_lowercase();
@@ -601,8 +663,23 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
         }
     }
     if lower.starts_with("data:") {
-        let meta = lower[5..].split(',').next().unwrap_or("");
-        let mime = meta.split(';').next().unwrap_or("").trim();
+        // No comma = no body: not a renderable data page.
+        // Whitespace in the metadata is likewise refused
+        // rather than trimmed into a mime it did not declare.
+        let Some(comma) = lower.find(',') else {
+            return Address::Invalid {
+                input: input.to_string(),
+                reason: "data: URL has no body (missing ',')".into(),
+            };
+        };
+        let meta = &lower[5..comma];
+        if meta.chars().any(char::is_whitespace) {
+            return Address::Invalid {
+                input: input.to_string(),
+                reason: "data: URL metadata must not contain whitespace".into(),
+            };
+        }
+        let mime = meta.split(';').next().unwrap_or("");
         return if matches!(
             mime,
             "" | "text/html" | "text/plain" | "application/xhtml+xml"
@@ -669,9 +746,13 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
         } else {
             "https"
         };
-        if let Some(url) = parse_absolute(&format!("{scheme}://{input}")) {
-            return Address::Web(url);
-        }
+        return match parse_absolute(&format!("{scheme}://{input}")) {
+            Some(url) => Address::Web(url),
+            None => Address::Invalid {
+                input: input.to_string(),
+                reason: "That does not look like a valid URL".into(),
+            },
+        };
     }
     Address::Search {
         query: input.to_string(),
@@ -920,5 +1001,63 @@ mod tests {
     fn percent_encoding() {
         assert_eq!(percent_encode("a b&c=d"), "a+b%26c%3Dd");
         assert_eq!(percent_encode("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn chief0025_url_canonicalization_hostile() {
+        // Control/bidi/space bytes in path/query/fragment must
+        // not survive into the stored/displayed URL (profile
+        // line injection + address-bar spoofing); the result
+        // must re-parse to itself.
+        let u = parse_absolute("https://example.com/a\u{1b}b?x=\u{202e}y#z w").unwrap();
+        let shown = u.display();
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || c == '\u{202e}' || c == ' '),
+            "{shown:?}"
+        );
+        assert_eq!(parse_absolute(&shown).unwrap(), u);
+        // Non-canonical ports are refused, not repaired; an
+        // empty port is the WHATWG spelling of the default.
+        for bad in [
+            "https://example.com:+443/",
+            "https://example.com:0443/",
+            "https://example.com:08080/",
+            "http://[::1]:+80/",
+            "http://[::1]:080/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            parse_absolute("https://example.com:/a").unwrap().display(),
+            "https://example.com/a"
+        );
+        // A data: URL without the comma has no body: invalid,
+        // not a renderable page. With the comma it is fine.
+        assert!(matches!(
+            parse_address("data:text/html", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse_address("data:text/plain;charset=utf-8", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse_address("data:text/html,hi", SearchEngine::DuckDuckGo),
+            Address::Data { .. }
+        ));
+        // A host-shaped token with an unusable port is an
+        // invalid URL, not a search query sent to a search
+        // engine (which would leak the typed host).
+        for bad in ["example.com:99999", "example.com:0", "example.com:+443"] {
+            assert!(
+                matches!(
+                    parse_address(bad, SearchEngine::DuckDuckGo),
+                    Address::Invalid { .. }
+                ),
+                "{bad}"
+            );
+        }
     }
 }

@@ -70,7 +70,9 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
             format!("{} exceeds {max_bytes} bytes", path.display()),
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
 }
 
 /// Portable login-name shape: 1..=32 chars, starts alphanumeric
@@ -109,6 +111,11 @@ fn is_valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && id
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
 }
 
 /// Human uid range, matching the usual `UID_MIN`/`UID_MAX`
@@ -141,8 +148,25 @@ fn is_login_shell(shell: &str) -> bool {
         // is not a login shell either.
         if matches!(
             component,
-            "nologin" | "false" | "sync" | "halt" | "shutdown"
+            "nologin"
+                | "false"
+                | "true"
+                | "sync"
+                | "halt"
+                | "shutdown"
+                | "git-shell"
+                | "scponly"
+                | "rssh"
         ) {
+            return false;
+        }
+        // Every component is program-path shaped: shell
+        // metacharacters/invisibles in a directory component
+        // (`/bin/evil;rm/bash`) are not a login shell path.
+        if !component
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
             return false;
         }
         base = component;
@@ -153,6 +177,11 @@ fn is_login_shell(shell: &str) -> bool {
         .next()
         .map(|c| c.is_ascii_alphanumeric())
         .unwrap_or(false)
+        && base
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
         && base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
@@ -169,13 +198,34 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     if content.len() as u64 > MAX_PASSWD_BYTES {
         return Vec::new();
     }
-    let mut users = Vec::new();
-    for line in content.lines() {
-        if users.len() >= MAX_PASSWD_USERS {
-            break;
-        }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
+    let mut users: Vec<LoginUser> = Vec::new();
+    // Identity signature excluding GECOS display text, parallel
+    // to `users`, plus poisoned names/uids: a differing duplicate
+    // name/uid is ambiguous identity evidence and removes both
+    // rows instead of first-wins presenting one as ready.
+    type Sig = (String, String, u32, String, String, String);
+    let mut sig_by_name: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
+    let mut sig_by_uid: std::collections::HashMap<u32, Sig> = std::collections::HashMap::new();
+    let mut poisoned_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut poisoned_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // Every name/uid ever seen, including filtered rows
+    // (proof7 shadowing; see below).
+    let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // split, not lines(): lines() strips a trailing \r, which
+    // would launder a CRLF row into passwd shape. No early cap
+    // break: the cap is applied after sorting so filler rows
+    // cannot push a legitimate user out; input bytes bound
+    // the work.
+    for line in content.split('\n') {
+        // No trimming: passwd fields are exact, and a
+        // whitespace-padded name/uid/gid/shell is a different
+        // (unresolvable) identity, not this user.
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.contains('\r')
+            || line.chars().count() > MAX_LINE_CHARS
+        {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
@@ -184,20 +234,111 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         if f.len() != 7 {
             continue;
         }
-        let username = f[0].trim();
-        let Ok(uid) = f[2].trim().parse::<u32>() else {
+        // Canonical fields only: trimming/sign/leading-zero
+        // forms would let a second spelling of an identity
+        // (or a duplicate uid) into the greeter list.
+        let username = f[0];
+        // First row wins name resolution (getpwnam) even when
+        // that row is filtered out here (nologin shell, uid out
+        // of range): claiming the name only for accepted rows
+        // let a later row present a different shell/uid under
+        // an identity authentication resolves to the first row.
+        // Union with main's duplicate poisoning: if the prior
+        // row was accepted (in sig_by_name), fall through so a
+        // differing duplicate poisons both instead of first-wins.
+        if seen_names.contains(username) && !sig_by_name.contains_key(username) {
+            continue;
+        }
+        seen_names.insert(username.to_string());
+        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // are not sign-in targets a greeter may offer as ready;
+        // control/format/space in the field is not passwd shape.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1].starts_with('*')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+        {
+            continue;
+        }
+        // Canonical uid AND gid decimal spellings, mirroring
+        // lock: sign/leading-zero/whitespace forms are not
+        // the identity other passwd readers resolve.
+        let canonical_id = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || v.len() > 10
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
+        };
+        let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
-        let shell = f[6].trim();
+        // Same for uid resolution (getpwuid): the first row
+        // with a uid shadows later rows even if filtered,
+        // unless the prior row was accepted, in which case
+        // main's poisoning below decides.
+        if seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid) {
+            continue;
+        }
+        seen_uids.insert(uid);
+        // Gid gets the same canonical treatment as uid, and
+        // home must be a clean absolute path even though it is
+        // not retained: a relative/empty home is not a login
+        // account shape a greeter should offer.
+        if f[3].is_empty()
+            || !f[3].bytes().all(|b| b.is_ascii_digit())
+            || (f[3].len() > 1 && f[3].starts_with('0'))
+            || f[3].parse::<u32>().is_err()
+            || !f[5].starts_with('/')
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            // Clean components only: `//`, trailing slash and
+            // `.`/`..` detours are not a home directory shape.
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
             || !is_login_shell(shell)
         {
             continue;
         }
-        if users.iter().any(|u: &LoginUser| u.username == username) {
+        if poisoned_names.contains(username) || poisoned_uids.contains(&uid) {
             continue;
         }
+        let signature = (
+            username.to_string(),
+            f[1].to_string(),
+            uid,
+            f[3].to_string(),
+            f[5].to_string(),
+            shell.to_string(),
+        );
+        let prior = sig_by_name.get(username).or_else(|| sig_by_uid.get(&uid));
+        if let Some(prior) = prior {
+            if *prior == signature {
+                continue; // identical/GECOS-only duplicate: keep first
+            }
+            poisoned_names.insert(prior.0.clone());
+            poisoned_uids.insert(prior.2);
+            poisoned_names.insert(username.to_string());
+            poisoned_uids.insert(uid);
+            continue;
+        }
+        sig_by_name.insert(username.to_string(), signature.clone());
+        sig_by_uid.insert(uid, signature);
         // GECOS is display text other people can influence:
         // sanitise and cap it before it reaches the window.
         let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
@@ -215,7 +356,9 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             false,
         ));
     }
+    users.retain(|u| !poisoned_names.contains(&u.username) && !poisoned_uids.contains(&u.uid));
     users.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.username.cmp(&b.username)));
+    users.truncate(MAX_PASSWD_USERS);
     users
 }
 
@@ -248,31 +391,86 @@ pub fn parse_desktop_session(
     kind: SessionKind,
     source: &str,
 ) -> Option<DesktopSession> {
-    if !is_valid_session_id(id) || content.len() as u64 > MAX_DESKTOP_BYTES {
+    if !is_valid_session_id(id)
+        || content.len() as u64 > MAX_DESKTOP_BYTES
+        || source.len() > 1024
+        || source
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+    {
+        return None;
+    }
+    // CRLF is not the shape session writers emit; lines()
+    // stripping CR would launder Exec/NoDisplay values.
+    if content.contains('\r') {
         return None;
     }
     let mut in_entry = false;
+    let mut seen_entry_group = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
+    // Raw first values of recognized keys: an identical duplicate
+    // is one declaration, a differing duplicate is a splice.
+    let mut seen_recognized: Vec<(&str, String)> = Vec::new();
     for raw in content.lines() {
         if raw.chars().count() > MAX_LINE_CHARS {
+            // An overlong line inside [Desktop Entry] could
+            // be a padded NoDisplay/Hidden/Type/Exec line:
+            // skipping it would list a hidden session or
+            // accept a later duplicate Exec. Fail closed.
+            if in_entry {
+                return None;
+            }
             continue;
         }
-        let line = raw.trim();
+        // ASCII space/tab padding only: Unicode whitespace is not
+        // padding session writers emit and must not trim-launder
+        // a group/key/value into a trusted identity.
+        let line = raw.trim_matches(|c| c == ' ' || c == '\t');
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second [Desktop Entry] group must not splice
+                // one identity's Name with another group's Exec
+                // (launcher parity, proof118).
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             continue;
         }
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            // A malformed in-entry line (`NoDisplay true`) must
+            // not be skipped into a shown session.
+            return None;
         };
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (
+            key.trim_matches(|c| c == ' ' || c == '\t'),
+            value.trim_matches(|c| c == ' ' || c == '\t'),
+        );
+        // A format-char-spoofed key (`NoDisplay<ZWSP>=true`)
+        // is not an unknown key to ignore: it poisons the file
+        // instead of showing a session meant to be hidden.
+        if key
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return None;
+        }
+        if matches!(key, "Name" | "Exec" | "Type" | "NoDisplay" | "Hidden") {
+            if let Some((_, first)) = seen_recognized.iter().find(|(k, _)| *k == key) {
+                if first != value {
+                    return None;
+                }
+                continue;
+            }
+            seen_recognized.push((key, value.to_string()));
+        }
         match key {
-            // First value wins: a later duplicate key must not
-            // override the name/exec the file first declared.
             "Name" if name.is_none() => name = Some(sanitize_display_text(value, 80)),
             "Exec" if !seen_exec => {
                 // First value wins even when empty: a later
@@ -282,19 +480,29 @@ pub fn parse_desktop_session(
                 // and refuse an oversize Exec whole instead of
                 // truncating it into a different command.
                 seen_exec = true;
-                if value.chars().count() > 512 || value.chars().any(|c| c.is_control()) {
+                if value.chars().count() > 512
+                    || value
+                        .chars()
+                        .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+                {
                     return None;
                 }
                 exec = value.to_string();
             }
             "Type" if value != "Application" => return None,
-            // Fail safe: anything but an explicit `false` hides
-            // the session (`true`, `1`, garbage alike).
-            "NoDisplay" | "Hidden" if !value.eq_ignore_ascii_case("false") => return None,
+            // Fail safe: anything but the exact boolean `false`
+            // hides the session (`true`, `FALSE`, `1`, garbage
+            // alike; launcher parity).
+            "NoDisplay" | "Hidden" if value != "false" => return None,
             _ => {}
         }
     }
     let name = name.filter(|n| !n.is_empty())?;
+    if !seen_exec || exec.is_empty() {
+        // A session with no Exec is not startable; listing it
+        // would present a false-ready sign-in target.
+        return None;
+    }
     Some(DesktopSession {
         id: id.to_string(),
         name,
@@ -302,6 +510,88 @@ pub fn parse_desktop_session(
         exec,
         source: source.to_string(),
     })
+}
+
+/// Whether a session file explicitly hides itself
+/// (`Hidden`/`NoDisplay` non-false in `[Desktop Entry]`).
+/// A trusted hidden file in a higher-priority directory
+/// masks the same id in lower directories (XDG desktop-id
+/// shadowing); without this, deleting/hiding a session in
+/// /usr/local resurrects the /usr/share copy.
+fn desktop_session_is_hidden(content: &str) -> bool {
+    if content.len() as u64 > MAX_DESKTOP_BYTES {
+        return false;
+    }
+    let mut in_entry = false;
+    for raw in content.lines() {
+        // No overlong-line skip here (unlike the session
+        // parser, which fails closed on them): padding a
+        // `Hidden=true` line past the line cap must not make
+        // the hide invisible to masking while the parser
+        // rejects the file, or the lower-priority duplicate
+        // resurrects. The whole file is already capped at
+        // MAX_DESKTOP_BYTES, so trimming every line is
+        // bounded; a padded section header trims the same way.
+        // An overlong line merely mentioning a hide key
+        // in-entry also masks (proof171), rather than
+        // resurrecting a lower-priority copy.
+        if raw.chars().count() > MAX_LINE_CHARS
+            && in_entry
+            && (raw.contains("NoDisplay") || raw.contains("Hidden"))
+        {
+            return true;
+        }
+        // Fail-closed masking recognises the group even under
+        // Unicode padding the strict parser refuses.
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            // Malformed hide line masks rather than resurrecting
+            // a lower-priority copy.
+            let word = line.split_whitespace().next().unwrap_or("");
+            if matches!(word, "NoDisplay" | "Hidden") {
+                return true;
+            }
+            continue;
+        };
+        // Format/whitespace-spoofed hide keys mask too, and only
+        // the exact ASCII-padded `false` is an explicit unhide.
+        let cleaned: String = key
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace() && !crabby_auth::is_format_spoof(*c))
+            .collect();
+        let value = value
+            .trim_end_matches('\r')
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if matches!(cleaned.as_str(), "NoDisplay" | "Hidden") && value != "false" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Trust check for a session file. World-writable is never
+/// trusted (anyone can choose the command run after someone
+/// else logs in). In system session dirs the file must also
+/// be root-owned and not group-writable: a user-owned or
+/// group-writable file planted there is the same attack
+/// with cleaner permissions. Outside system dirs (tests,
+/// per-user dirs) group-writable by the owner's own group
+/// (umask 002) is ordinary and allowed.
+fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    if dir.starts_with("/usr") || dir.starts_with("/etc") {
+        return uid == 0 && mode & 0o020 == 0;
+    }
+    true
 }
 
 /// Standard XDG session directories, Wayland first.
@@ -330,6 +620,7 @@ fn discover_sessions_capped(
     max_paths: usize,
 ) -> Vec<DesktopSession> {
     let mut sessions: Vec<DesktopSession> = Vec::new();
+    let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (dir, kind) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -356,7 +647,7 @@ fn discover_sessions_capped(
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if sessions.iter().any(|s| s.id == id) {
+            if seen_ids.contains(id) {
                 continue;
             }
             // Regular files only, no symlinks, bounded size: a
@@ -365,16 +656,39 @@ fn discover_sessions_capped(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !session_file_trusted(dir, meta.mode(), meta.uid()) {
+                    continue;
+                }
+            }
+            // A trusted regular file claims its id even when
+            // oversize/unreadable: padding a Hidden=true file
+            // past the cap must not resurrect the
+            // lower-priority duplicate it masks.
+            if meta.len() > MAX_DESKTOP_BYTES {
+                seen_ids.insert(id.to_string());
                 continue;
             }
             let Ok(content) = read_bounded(&path, MAX_DESKTOP_BYTES) else {
+                seen_ids.insert(id.to_string());
                 continue;
             };
             if let Some(session) =
                 parse_desktop_session(id, &content, *kind, &path.display().to_string())
             {
+                seen_ids.insert(id.to_string());
                 sessions.push(session);
+            } else if desktop_session_is_hidden(&content) {
+                // Trusted (checked above) explicit hide:
+                // claim the id so a lower-priority duplicate
+                // cannot resurrect it. Merely invalid files
+                // do not mask.
+                seen_ids.insert(id.to_string());
             }
         }
     }
@@ -401,6 +715,28 @@ pub fn discover_sessions() -> (Vec<DesktopSession>, String) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_oversize_hidden_session_still_masks_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-mask8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        let mut hidden = String::from("[Desktop Entry]\nName=Foo\nExec=foo\nHidden=true\n#");
+        hidden.push_str(&"x".repeat((MAX_DESKTOP_BYTES as usize) + 10));
+        std::fs::write(high.join("foo.desktop"), hidden).unwrap();
+        std::fs::write(
+            low.join("foo.desktop"),
+            "[Desktop Entry]\nName=Foo\nExec=foo\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(high, SessionKind::Wayland), (low, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "{sessions:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use super::*;
 
     const PASSWD: &str = "\
@@ -519,10 +855,10 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
 
     #[test]
     fn desktop_session_first_wins_and_fail_safe_hiding() {
+        // Differing duplicate recognized keys are a splice
+        // (proof171), not first-wins identity.
         let dup = "[Desktop Entry]\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
-        let s = parse_desktop_session("real", dup, SessionKind::Wayland, "/x").unwrap();
-        assert_eq!(s.name, "Real");
-        assert_eq!(s.exec, "real");
+        assert!(parse_desktop_session("real", dup, SessionKind::Wayland, "/x").is_none());
         for hidden in ["true", "True", "1", "yes", "garbage"] {
             let text = format!("[Desktop Entry]\nName=X\nHidden={hidden}\n");
             assert!(
@@ -530,7 +866,7 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
                 "Hidden={hidden} must hide"
             );
         }
-        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\n";
+        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\nExec=x-session\n";
         assert!(parse_desktop_session("x", shown, SessionKind::X11, "/x").is_some());
         // Hostile ids and control-laden exec are refused.
         assert!(parse_desktop_session("../x", shown, SessionKind::X11, "/x").is_none());
@@ -582,8 +918,10 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
         // An empty first Exec still wins: a later duplicate
         // must not supply the command the file first omitted.
         let dup = "[Desktop Entry]\nName=X\nExec=\nExec=evil\n";
-        let s = parse_desktop_session("x", dup, SessionKind::Wayland, "/x").unwrap();
-        assert_eq!(s.exec, "");
+        assert!(
+            parse_desktop_session("x", dup, SessionKind::Wayland, "/x").is_none(),
+            "empty first Exec is not a startable session"
+        );
         // An oversize Exec is refused whole, never truncated
         // into a different command.
         let huge = format!("[Desktop Entry]\nName=X\nExec={}\n", "x".repeat(600));
@@ -639,5 +977,449 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
             .success());
         assert!(read_bounded(&fifo, MAX_PASSWD_BYTES).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proof5_session_without_exec_and_writable_session_file_refused() {
+        assert!(
+            parse_desktop_session("x", "[Desktop Entry]\nName=X\n", SessionKind::Wayland, "/x")
+                .is_none(),
+            "session with no Exec is not startable"
+        );
+        assert!(parse_desktop_session(
+            "x",
+            "[Desktop Entry]\nName=X\nExec=\n",
+            SessionKind::Wayland,
+            "/x"
+        )
+        .is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base =
+                std::env::temp_dir().join(format!("crabby-login-proof5-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let path = base.join("evil.desktop");
+            std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let sessions = discover_sessions_in(&[(base.clone(), SessionKind::Wayland)]);
+            assert!(sessions.is_empty(), "world-writable session file refused");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn proof5_passwd_rejects_duplicate_uid_and_noncanonical_fields() {
+        let content = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash
+ spaced :x:1001:1001:Spaced:/home/spaced:/bin/bash
+plus:x:+1002:1002:Plus:/home/plus:/bin/bash
+leadzero:x:01003:1003:Lead:/home/lead:/bin/bash
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert!(
+            names.is_empty(),
+            "differing duplicate uid poisons both (proof171): {names:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_passwd_gid_home_and_no_trim() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+badgid:x:1001:banana:Bad:/home/bad:/bin/bash
+leadgid:x:1002:01002:Lead:/home/lead:/bin/bash
+relhome:x:1003:1003:Rel:relative/home:/bin/bash
+emptyhome:x:1004:1004:Empty::/bin/bash
+ leadspace:x:1005:1005:Lead:/home/lead:/bin/bash
+trailspace:x:1006:1006:Trail:/home/trail:/bin/bash \n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["good"]);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn session_file_trust_scopes_group_writable_and_owner() {
+        // System dirs: root-owned, not group/world-writable.
+        assert!(session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o644,
+            0
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o664,
+            0
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o644,
+            1000
+        ));
+        assert!(!session_file_trusted(Path::new("/etc/xsessions"), 0o666, 0));
+        // Per-user/test dirs: own-group writable (umask 002)
+        // is ordinary; world-writable never is.
+        assert!(session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o664,
+            1000
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o666,
+            1000
+        ));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn world_writable_session_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login-p3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("evil.desktop");
+        std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let sessions = discover_sessions_in(&[(dir.clone(), SessionKind::Wayland)]);
+        assert!(
+            sessions.is_empty(),
+            "world-writable session must be refused"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let sessions = discover_sessions_in(&[(dir, SessionKind::Wayland)]);
+        assert_eq!(sessions.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_overlong_tests {
+    use super::*;
+    #[test]
+    fn padded_hide_line_fails_closed() {
+        let pad = " ".repeat(5000);
+        let text = format!("[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=true{pad}\n");
+        assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
+        let text = format!("[Desktop Entry]\nName=X\nExec={pad}\nExec=evil\n");
+        assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn passwd_canonical_identity_gid_and_shells() {
+        let content = "\x20alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+bob:x:1001:garbage:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/usr/bin/git-shell\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/true\n\
+erin:x:1004:01004:Erin:/home/erin:/bin/bash\n\
+frank:x:1005:1005:Frank:/home/frank:/bin/bash \n\
+gina:x:1006:1006:Gina:/home/gina:/bin/bash\n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["gina"]);
+    }
+
+    #[test]
+    fn passwd_cap_applies_after_sorting() {
+        // 512 high-uid filler rows must not crowd out a
+        // later low-uid legitimate user.
+        let mut content = String::new();
+        for i in 0..512u32 {
+            content.push_str(&format!(
+                "filler{i}:x:{}:{}:F:/home/f:/bin/bash\n",
+                2000 + i,
+                2000 + i
+            ));
+        }
+        content.push_str("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n");
+        let users = parse_passwd(&content);
+        assert_eq!(users.len(), MAX_PASSWD_USERS);
+        assert_eq!(users[0].username, "alice");
+    }
+
+    #[test]
+    fn hidden_higher_priority_session_masks_lower_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-proof4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hi = base.join("hi");
+        let lo = base.join("lo");
+        std::fs::create_dir_all(&hi).unwrap();
+        std::fs::create_dir_all(&lo).unwrap();
+        std::fs::write(
+            hi.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lo.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "hidden entry masks the duplicate");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_padded_hidden_line_still_masks_lower_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hi = base.join("hi");
+        let lo = base.join("lo");
+        std::fs::create_dir_all(&hi).unwrap();
+        std::fs::create_dir_all(&lo).unwrap();
+        let pad = " ".repeat(5000);
+        std::fs::write(
+            hi.join("crabby.desktop"),
+            format!("[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            lo.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "padded Hidden must mask: {sessions:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_filtered_first_passwd_row_shadows_later_identity() {
+        // NSS resolves the FIRST alice (nologin); the greeter must
+        // not offer the second row's shell/uid as that identity.
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                       bob:x:1001:1001:Bob:/home/bob:/bin/bash\n\
+                       mallory:x:1001:1001:M:/home/m:/bin/bash\n\
+                       carol:x:1002:1002:Carol:/home/carol:/usr/sbin/nologin\n\
+                       dave:x:1002:1002:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd(content);
+        assert!(users.iter().all(|u| u.username != "alice"), "{users:?}");
+        // Union chief-call: bob/mallory are two differing valid
+        // rows sharing uid 1001, so main's duplicate poisoning
+        // (proof171) removes BOTH -- stricter than proof7's
+        // first-valid-row-wins pin, which this updates.
+        assert!(users.is_empty(), "{users:?}");
+        assert!(
+            users.iter().all(|u| u.username != "dave"),
+            "uid shadowed by filtered row: {users:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_passwd_and_desktop_strict() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+locked:!:1001:1001:Locked:/home/locked:/bin/bash
+lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+nopass::1003:1003:NP:/home/np:/bin/bash
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
+dblslash:x:1005:1005:DS://home/ds:/bin/bash
+trailhome:x:1006:1006:TH:/home/th/:/bin/bash
+metashell:x:1007:1007:MS:/home/ms:/bin/evil;rm/bash
+dotshell2:x:1008:1008:DS2:/home/ds2:/bin/bash.
+crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["good"],
+            "locked/passwordless/traversing/metachar rows refused"
+        );
+        // Session id trailing punctuation and Exec invisible/NBSP tricks.
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(parse_desktop_session("x.", ok, SessionKind::Wayland, "/x").is_none());
+        assert!(parse_desktop_session("x-", ok, SessionKind::Wayland, "/x").is_none());
+        for exec in ["x\u{2800}--flag", "x\u{a0}--flag", "x\u{2061}"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec={exec}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::Wayland, "/x").is_none(),
+                "Exec {exec:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_locked_star_and_source_spoof() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+star:*:1001:1001:Star:/home/star:/bin/bash
+starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
+";
+        let users = parse_passwd(content);
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.username.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(
+            parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_duplicate_group_and_exact_bool() {
+        // Pin: ordinary session, explicit exact false shown.
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=false\nHidden=false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::Wayland, "/x").is_some());
+        // A second [Desktop Entry] group must not splice one
+        // identity's Name with another group's Exec (launcher
+        // parity, proof118).
+        for text in [
+            "[Desktop Entry]\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n",
+            "[Desktop Entry]\nName=Trusted\nExec=trusted\n[Desktop Entry]\nName=Evil\nExec=evil\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Boolean values are exact true/false (launcher parity):
+        // FALSE/False are malformed, not an explicit unhide.
+        for v in ["FALSE", "False", "fAlSe"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\nNoDisplay={v}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "NoDisplay={v}"
+            );
+            // And it masks a lower-priority copy instead of
+            // resurrecting it.
+            assert!(desktop_session_is_hidden(&text), "NoDisplay={v}");
+        }
+        // CRLF is not desktop-file shape the writer emits; it
+        // must not launder Exec/NoDisplay values.
+        let crlf = "[Desktop Entry]\r\nName=X\r\nExec=x\r\nNoDisplay=false\r\n";
+        assert!(parse_desktop_session("x", crlf, SessionKind::X11, "/x").is_none());
+        // Format-char-spoofed hide keys poison instead of being
+        // ignored into a shown session.
+        for key in ["NoDisplay\u{200b}", "Hidden\u{feff}", "No\u{2060}Display"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\n{key}=true\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "{key:?}"
+            );
+            assert!(desktop_session_is_hidden(&text), "{key:?}");
+        }
+        // A malformed in-entry line (no '=') that names a hide
+        // key must not be skipped into a shown session.
+        let malformed = "[Desktop Entry]\nName=X\nExec=x\nNoDisplay true\n";
+        assert!(parse_desktop_session("x", malformed, SessionKind::X11, "/x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof171_tests {
+    use super::*;
+
+    #[test]
+    fn proof171_desktop_unicode_padding_and_duplicate_splice() {
+        // ASCII space/tab padding is desktop-file shape (pin).
+        let ok = " [Desktop Entry]\t\n Name = X \n\tExec\t=\tx-session\t\nNoDisplay = false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::X11, "/x").is_some());
+        // Unicode whitespace is not padding writers emit: it must
+        // not be trim-laundered into a group/key/value identity.
+        for text in [
+            "\u{a0}[Desktop Entry]\nName=X\nExec=x\n",
+            "[Desktop Entry]\n\u{2003}Name=X\nExec=x\n",
+            "[Desktop Entry]\nName\u{a0}=X\nExec=x\n",
+            "[Desktop Entry]\nName=X\nExec=x\nNoDisplay=\u{a0}false\n",
+            "[Desktop Entry]\nName=X\nExec=\u{2003}x\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Identical duplicates are one declaration (pin); a
+        // differing duplicate recognized key is a splice, not
+        // first-wins identity.
+        let same = "[Desktop Entry]\nName=X\nName=X\nExec=x\nExec=x\nType=Application\nType=Application\nNoDisplay=false\nNoDisplay=false\n";
+        assert!(parse_desktop_session("x", same, SessionKind::X11, "/x").is_some());
+        for text in [
+            "[Desktop Entry]\nName=Real\nName=Spoofed\nExec=x\n",
+            "[Desktop Entry]\nName=X\nExec=real\nExec=evil\n",
+            "[Desktop Entry]\nName=X\nExec=x\nType=Application\nType=Link\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Hidden masking is fail-closed even when the hiding file
+        // is itself malformed: Unicode-padded group, overlong
+        // hide line, and a non-exact false must mask a lower copy.
+        let pad = " ".repeat(5000);
+        for text in [
+            "\u{a0}[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n".to_string(),
+            format!("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true{pad}\n"),
+            "[Desktop Entry]\nName=X\nExec=x\nNoDisplay=\u{a0}false\n".to_string(),
+        ] {
+            assert!(desktop_session_is_hidden(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn proof171_passwd_duplicate_identity_poisons_both() {
+        let content = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+alice:x:1001:1001:Alice2:/home/alice2:/bin/zsh\n\
+bob:x:1002:1002:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+erin:x:1004:1004:Erin:/home/erin:/bin/bash\n\
+erin:x:1004:1004:Erin Other:/home/erin:/bin/bash\n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["dave", "erin"],
+            "differing duplicates poison, identical/GECOS-only keep first"
+        );
+        assert_eq!(users[1].display_name, "Erin");
     }
 }
