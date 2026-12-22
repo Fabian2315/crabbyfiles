@@ -215,8 +215,8 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 
 Known limits unchanged: no pidfd (check-then-signal window
 narrowed, not eliminated), Windows/macOS start-time not
-mapped, registry Run keys/LaunchDaemons/Login Items not
-read. A state file swapped between the no-clobber check
+mapped, registry Run keys and Login Items not read
+(LaunchDaemons are listed read-only). A state file swapped between the no-clobber check
 and the atomic rename can still be replaced (rename is
 atomic; there is no compare-and-swap for files).
 
@@ -285,8 +285,14 @@ DEFLATE) is in the crate — no image dependencies.
   in the file's own format — a binary plist stays binary
   with every modelled value preserved); system agents are
   read-only here, duplicate labels are both listed, and
-  malformed plists are counted as skipped.
-  LaunchDaemons and Login Items are not shown. Process sampler
+  malformed plists are counted as skipped. LaunchDaemons
+  (`/Library/LaunchDaemons`, `/System/Library/LaunchDaemons`)
+  are listed in the same tab with their kind labelled —
+  boot-time trigger wording, run-as identity (`UserName`, or
+  root when absent), duplicate agent/daemon labels both
+  listed — and are always read-only: changing one needs
+  administrator rights and a launchd reload. Login Items
+  are not shown. Process sampler
   via libproc (`proc_listpids` +
   `proc_pidinfo` `PROC_PIDTASKALLINFO`, executable path from
   `proc_pidpath`, usernames from `getpwuid_r`; CPU times are Mach
@@ -358,7 +364,8 @@ rates, unmeasured = null), `usage_history` (recorded
 per-app usage, names only) and `history_series` (recorded
 system series, gaps counted) are read-only bus verbs, as is
 `list_startup_apps` (Exec lines still need the cmdline
-grant). There is no agent verb to clear history or toggle
+grant; each row carries its mechanism `kind`, e.g.
+LaunchAgent vs LaunchDaemon). There is no agent verb to clear history or toggle
 recording — that stays a human action in the History tab. Suspend/resume and priority set/step are separate
 default-off grants (`can_suspend`/`can_priority`; `can_kill`
 implies both, never the converse), each confirmation-gated

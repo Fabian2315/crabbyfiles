@@ -47,17 +47,18 @@
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
-//! LaunchAgents, labelled as sample data in the status line
+//! LaunchAgents and LaunchDaemons, labelled as sample data
 //! (the live tab scans the real autostart directories);
 //! =startup-empty renders a supported scan with no entries.
 //!
 //! The Startup tab lists login autostart apps: Linux XDG
 //! `.desktop` files (user entries shadowing system ones,
 //! Enable/Disable writing the user override — never editing a
-//! system file) and macOS LaunchAgents (only the user's own
+//! system file), macOS LaunchAgents (only the user's own
 //! plists toggle, via the `Disabled` key; system agents are
-//! read-only). Windows has no startup backend yet and the tab
-//! says so instead of showing an empty list.
+//! read-only) beside read-only LaunchDaemons, and Windows
+//! Startup folders (user folder toggles via its `Disabled`
+//! subfolder; common entries read-only).
 //!
 //! The Processes tab has a Tree toggle (Alt+T): rows group by
 //! ppid with indentation, triangle expanders collapse/expand a
@@ -2488,8 +2489,9 @@ fn register_hits(
                 rect,
                 format!("startup:{}", entry.id),
                 HitMeta::button(format!(
-                    "{}, {}, {} source{}",
+                    "{}, {}, {}, {} source{}",
                     entry.name,
+                    entry.kind.label(),
                     entry.status.label(),
                     entry.source.label(),
                     entry
@@ -4587,12 +4589,16 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 StartupKind::LaunchAgent => {
                     format!("{} (same label)", entry.source.label())
                 }
+                StartupKind::LaunchDaemon => "LaunchDaemon".to_string(),
                 StartupKind::WindowsStartupFolder => {
                     format!("{} (Startup folder)", entry.source.label())
                 }
             }
         } else {
-            entry.source.label().to_string()
+            match entry.kind {
+                StartupKind::LaunchDaemon => "LaunchDaemon".to_string(),
+                _ => entry.source.label().to_string(),
+            }
         };
         text.draw(
             p,
@@ -4910,14 +4916,16 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if app.tab == TabChoice::Startup {
         let detail = match app.selected_startup() {
             Some(e) => format!(
-                "{}  ·  {}  ·  {} source{}  ·  {}  ·  {}",
+                "{}  ·  {}  ·  {}  ·  {} source{}  ·  {}  ·  {}",
                 e.name,
+                e.kind.label(),
                 e.status.label(),
                 e.source.label(),
                 if e.overrides_system {
                     match e.kind {
                         StartupKind::XdgDesktop => " (shadows system entry)",
                         StartupKind::LaunchAgent => " (same label as a system agent)",
+                        StartupKind::LaunchDaemon => " (same label as a system entry)",
                         StartupKind::WindowsStartupFolder => " (same name in both Startup folders)",
                     }
                 } else {
@@ -4928,7 +4936,8 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
             None => match app.startup.kind {
                 StartupKind::XdgDesktop => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited.".to_string(),
-                StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents are read-only here.".to_string(),
+                StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents and LaunchDaemons are read-only here.".to_string(),
+                StartupKind::LaunchDaemon => "LaunchDaemons run at boot and are read-only here; changing one needs administrator rights.".to_string(),
                 StartupKind::WindowsStartupFolder => "Select a Startup-folder app to enable or disable it. Only your own folder toggles (moved to/from Disabled); common entries are read-only.".to_string(),
             },
         };
@@ -4943,11 +4952,20 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let hint = if !app.status.is_empty() {
             app.status.clone()
         } else if app.selected_startup().is_some_and(|e| !e.can_toggle()) {
-            match app.startup.kind {
-                StartupKind::WindowsStartupFolder => {
-                    "Common Startup-folder entries are read-only here · F5 refreshes".to_string()
+            if app
+                .selected_startup()
+                .is_some_and(|e| e.kind == StartupKind::LaunchDaemon)
+            {
+                "LaunchDaemons are read-only here (administrator-owned, boot-time) · F5 refreshes"
+                    .to_string()
+            } else {
+                match app.startup.kind {
+                    StartupKind::WindowsStartupFolder => {
+                        "Common Startup-folder entries are read-only here · F5 refreshes"
+                            .to_string()
+                    }
+                    _ => "System LaunchAgents are read-only here · F5 refreshes".to_string(),
                 }
-                _ => "System LaunchAgents are read-only here · F5 refreshes".to_string(),
             }
         } else {
             "Changes take effect at next login · F5 refreshes".to_string()
@@ -5481,6 +5499,7 @@ fn sample_windows_startup() -> StartupScan {
         kind: StartupKind::WindowsStartupFolder,
         user_dir: "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into(),
         system_dirs: vec!["C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into()],
+        daemon_dirs: Vec::new(),
         supported: true,
         note: None,
     }
@@ -5799,6 +5818,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 ],
                 user_dir: "/home/user/.config/autostart".into(),
                 system_dirs: vec!["/etc/xdg/autostart".into()],
+                daemon_dirs: Vec::new(),
                 supported: true,
                 note: None,
             };
@@ -5809,9 +5829,9 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     .into();
         }
         Some("startup-macos") => {
-            // Sample LaunchAgents for screenshot QA, labelled as
-            // sample data; the live tab scans the real
-            // LaunchAgents folders on macOS.
+            // Sample LaunchAgents + LaunchDaemons for screenshot
+            // QA, labelled as sample data; the live tab scans
+            // the real launchd folders on macOS.
             app.tab = TabChoice::Startup;
             let agent = |label: &str,
                          comment: &str,
@@ -5882,21 +5902,54 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                         StartupStatus::Enabled,
                         false,
                     ),
+                    StartupEntry {
+                        id: "/Library/LaunchDaemons/com.example.vpn-helper.plist".into(),
+                        name: "com.example.vpn-helper".into(),
+                        comment: "runs at boot · as root · kept alive".into(),
+                        exec: "/Library/PrivilegedHelperTools/com.example.vpn-helper".into(),
+                        icon: String::new(),
+                        path: "/Library/LaunchDaemons/com.example.vpn-helper.plist".into(),
+                        source: StartupSource::System,
+                        kind: StartupKind::LaunchDaemon,
+                        status: StartupStatus::Enabled,
+                        overrides_system: false,
+                        only_show_in: Vec::new(),
+                        not_show_in: Vec::new(),
+                    },
+                    StartupEntry {
+                        id: "/Library/LaunchDaemons/com.example.backup-agent.plist".into(),
+                        name: "com.example.backup-agent".into(),
+                        comment: "on a calendar schedule · as user _backup".into(),
+                        exec: "/usr/local/libexec/backup-agent --scheduled".into(),
+                        icon: String::new(),
+                        path: "/Library/LaunchDaemons/com.example.backup-agent.plist".into(),
+                        source: StartupSource::System,
+                        kind: StartupKind::LaunchDaemon,
+                        status: StartupStatus::Disabled,
+                        overrides_system: false,
+                        only_show_in: Vec::new(),
+                        not_show_in: Vec::new(),
+                    },
                 ],
                 user_dir: "/Users/user/Library/LaunchAgents".into(),
                 system_dirs: vec![
                     "/Library/LaunchAgents".into(),
                     "/System/Library/LaunchAgents".into(),
                 ],
+                daemon_dirs: vec![
+                    "/Library/LaunchDaemons".into(),
+                    "/System/Library/LaunchDaemons".into(),
+                ],
                 supported: true,
                 note: Some("1 plist skipped (binary, oversized or unreadable)".into()),
             };
-            // Select the system agent so the read-only footer and
+            // Select the daemon so the read-only footer and
             // disabled toggle are part of the shot.
-            app.startup_selected = Some("/Library/LaunchAgents/com.example.updates.plist".into());
+            app.startup_selected =
+                Some("/Library/LaunchDaemons/com.example.vpn-helper.plist".into());
             app.startup_scroll = 0;
             app.status =
-                "Sample LaunchAgents (screenshot state) — the live tab scans your LaunchAgents folders."
+                "Sample LaunchAgents and LaunchDaemons (screenshot state) — the live tab scans the real launchd folders."
                     .into();
         }
         Some("startup-empty") => {
@@ -5910,6 +5963,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 kind: StartupKind::XdgDesktop,
                 user_dir: "/home/user/.config/autostart".into(),
                 system_dirs: vec!["/etc/xdg/autostart".into()],
+                daemon_dirs: Vec::new(),
                 supported: true,
                 note: None,
             };
