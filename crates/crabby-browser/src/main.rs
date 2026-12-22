@@ -3304,7 +3304,14 @@ impl App {
                 self.pending_document_referrer =
                     referrer_header(document_policy, &document_url, &submission.url)
                         .unwrap_or_default();
-                let fetched = fetch_request(&submission.url, &request);
+                // Form POST navigation: SameSite compares
+                // against the submitting document.
+                let fetched = fetch_request_from(
+                    &submission.url,
+                    &request,
+                    &document_url,
+                    document_policy,
+                );
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
                 {

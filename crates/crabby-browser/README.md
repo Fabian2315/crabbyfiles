@@ -329,9 +329,14 @@ Real today:
 - **Cookies + HTTP cache** (`src/netstate.rs`, pure Rust, no new
   dependencies): real cookie jar (Domain/Path scoping, Secure,
   HttpOnly, SameSite Strict/Lax/None with Lax-by-default,
+  schemeful same-site (scheme + registrable domain),
+  Lax-Allow-Unsafe 2-minute grace for Lax-by-default cookies
+  on cross-site top-level POST navigations, CHIPS partitioned
+  cookies under a schemeful top-level-site key,
   `__Secure-`/`__Host-` prefixes, Max-Age/Expires with a 400-day
   cap, per-domain and total caps, third-party blocking enforced
-  from the privacy setting, `document.cookie` on the same jar)
+  from the privacy setting (top-level navigations are
+  first-party), `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
   must-revalidate incl. repeated header lines and field-name
   forms, Expires, Age/Date corrected-age, Last-Modified heuristic

@@ -16044,6 +16044,9 @@ pub fn set_document_cookie(url: &str, value: &str) -> bool {
 #[derive(Clone, Debug)]
 struct RequestContext {
     top_level_host: Option<String>,
+    /// Scheme of the top-level/initiator document, for
+    /// schemeful same-site cookie decisions.
+    top_level_scheme: Option<String>,
     top_level_navigation: bool,
     /// Agent downloads: every hop must stay on a public host
     /// (literal and, when resolvable without a proxy, DNS).
@@ -16070,6 +16073,7 @@ impl RequestContext {
     fn navigation() -> Self {
         RequestContext {
             top_level_host: None,
+            top_level_scheme: None,
             top_level_navigation: true,
             require_public: false,
             client_url: None,
@@ -16085,10 +16089,10 @@ impl RequestContext {
         top_level_url: Option<&str>,
         referrer_policy: ReferrerPolicy,
     ) -> Self {
+        let top_parsed = top_level_url.and_then(|u| parse_absolute(u));
         RequestContext {
-            top_level_host: top_level_url
-                .and_then(|u| parse_absolute(u))
-                .map(|u| u.host),
+            top_level_host: top_parsed.as_ref().map(|u| u.host.clone()),
+            top_level_scheme: top_parsed.map(|u| u.scheme),
             top_level_navigation: false,
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
@@ -16242,6 +16246,13 @@ impl HttpRequest {
     fn is_get_or_head(&self) -> bool {
         self.is_get() || self.method.eq_ignore_ascii_case("HEAD")
     }
+    /// Safe method (RFC 9110): GET/HEAD/OPTIONS/TRACE. Drives
+    /// the Lax top-level-navigation cookie rule.
+    fn is_safe_method(&self) -> bool {
+        ["GET", "HEAD", "OPTIONS", "TRACE"]
+            .iter()
+            .any(|m| self.method.eq_ignore_ascii_case(m))
+    }
 }
 
 /// Standard reason phrase, for responses rebuilt from cache or
@@ -16318,8 +16329,10 @@ pub fn fetch_from_with_policy(
     initiator_url: &str,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
     let ctx = RequestContext {
-        top_level_host: parse_absolute(initiator_url).map(|u| u.host),
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
@@ -16339,6 +16352,33 @@ pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
         request,
         &RequestContext::navigation(),
     )
+}
+
+/// [`fetch_request`] for a top-level navigation initiated by
+/// another document (form POST): SameSite compares against the
+/// initiator, so Strict cookies are withheld cross-site and
+/// Lax-by-default cookies get only the Lax-Allow-Unsafe grace
+/// window, exactly as a browser treats a cross-site form post.
+/// Without this the POST looked like a typed navigation and
+/// every cookie rode along.
+pub fn fetch_request_from(
+    url: &str,
+    request: &HttpRequest,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
+    let ctx = RequestContext {
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
+        top_level_navigation: true,
+        require_public: false,
+        client_url: None,
+        bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
+    };
+    fetch_kind(url, FetchKind::Document, request, &ctx)
 }
 
 /// Ranged download-resume fetch (Leap-19): a real
@@ -17524,8 +17564,9 @@ fn fetch_http_via_ctx(
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         state.cookies.cookie_header(url, &cookie_ctx, now)
     };
@@ -17635,8 +17676,9 @@ fn fetch_http_via_ctx(
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         let mut stored_any = false;
         for (name, value) in &response.headers {
@@ -19534,6 +19576,73 @@ mod tests {
         let echo = fetch(&format!("http://127.0.0.1:{port}/echo")).unwrap();
         assert!(echo.body.contains("echo"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cross_site_navigation_cookie_rules_against_local_server() {
+        // Plant Strict / explicit-Lax / Lax-by-default cookies,
+        // then arrive cross-site: a GET navigation carries both
+        // Lax cookies but not Strict (and the default
+        // third-party block must not refuse the navigation), a
+        // form POST carries only the freshly set Lax-by-default
+        // cookie (Lax-Allow-Unsafe grace).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                requests.push(req);
+                let body = "<html><body>ok</body></html>";
+                let cookies = if i == 0 {
+                    "Set-Cookie: lane2_strict=1; Path=/; SameSite=Strict\r\n\
+                     Set-Cookie: lane2_lax=1; Path=/; SameSite=Lax\r\n\
+                     Set-Cookie: lane2_default=1; Path=/\r\n"
+                } else {
+                    ""
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookies}\
+                             Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        fetch(&format!("http://127.0.0.1:{port}/plant")).unwrap();
+        fetch_from(
+            &format!("http://127.0.0.1:{port}/landing"),
+            "https://news.example.com/article",
+        )
+        .unwrap();
+        let mut request = HttpRequest::post("application/x-www-form-urlencoded", b"a=b".to_vec());
+        request.credentials = CredentialsMode::Include;
+        fetch_request_from(
+            &format!("http://127.0.0.1:{port}/callback"),
+            &request,
+            "https://news.example.com/form",
+            ReferrerPolicy::default(),
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /landing "), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_lax=1"), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_default=1"), "{}", requests[1]);
+        assert!(!requests[1].contains("lane2_strict"), "{}", requests[1]);
+        assert!(
+            requests[2].starts_with("POST /callback "),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains("lane2_default=1"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_lax"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_strict"), "{}", requests[2]);
     }
 
     #[test]
