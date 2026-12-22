@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: declarativeNetRequest static-ruleset model (2026-12-22)
+- **New `crates/crabby-browser/src/declarative_net.rs`** (AI-assisted,
+  Roshan-directed), building on the extension manifest model: the
+  manifest recorded `declarative_net_request.rule_resources` but no
+  rule could be parsed or evaluated. Now a static ruleset JSON file
+  parses/validates with every diagnostic collected (path-annotated,
+  duplicate keys refused via the manifest model's strict bounded JSON
+  parser, invalid rules dropped and reported, `is_valid()` as the
+  loader gate) and evaluates against a request context.
+- **Rules**: id/priority (unique positive ids), actions block / allow /
+  allowAllRequests (frame-only, per-frame state consumed via the
+  request context) / upgradeScheme / redirect (url, extensionPath,
+  transform with queryTransform, regexSubstitution) / modifyHeaders
+  (append allowlist, remove-with-value and CRLF values refused, ops
+  merged across matching rules). Conditions: `urlFilter` (Chrome
+  `||`/`|` anchors, `*`, `^` separator incl. end-of-URL, case rule),
+  `regexFilter` (own regex engine; RE2-incompatible backreferences /
+  lookaround / atomic groups refused by name), resource types (Chrome
+  default: all except `main_frame`), request/initiator domains with
+  dot-boundary matching (legacy `domains` aliases warned),
+  first/third-party via the public-suffix site rule, methods, tab ids.
+  Highest priority wins; ties break allow > block > upgradeScheme >
+  redirect > modifyHeaders.
+- **Honest limits**: model only -- not wired into the network stack,
+  no extension install/runtime to load rulesets from, no dynamic or
+  session rules, no matched-rules feedback, linear-scan evaluation
+  (no compiled index), labeled caps (30,000 rules, 16 MiB file,
+  filter/URL match lengths). Evaluating a ruleset blocks or rewrites
+  nothing by itself. See `crates/crabby-browser/GAPS.md`.
+
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
   was a stub that always returned the home trash; it now
