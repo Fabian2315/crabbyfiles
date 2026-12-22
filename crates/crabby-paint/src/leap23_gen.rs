@@ -47,6 +47,12 @@ pub const MAX_LSYSTEM_LEN: usize = 1_000_000;
 /// string rewritten for the full iteration count is
 /// charged work, not a free loop (proof round 12).
 pub const MAX_STOCHASTIC_VISITS: usize = 8_000_000;
+/// Most symbol visits (summed over iterations) one
+/// deterministic expansion may process; same budget as
+/// the stochastic expander (proof16). A stable near-cap
+/// string rewritten for the full iteration count is
+/// charged work, not a free loop.
+pub const MAX_LSYSTEM_VISITS: usize = MAX_STOCHASTIC_VISITS;
 /// Most segments one turtle interpretation may emit.
 pub const MAX_TURTLE_SEGMENTS: usize = 262_144;
 /// Deepest bracket nesting a turtle may push.
@@ -249,7 +255,10 @@ impl LSystem {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
         let replacements = self.replacement_map();
         let mut current = self.axiom.clone();
+        let mut visits = 0usize;
         for _ in 0..iterations {
+            visits = visits.checked_add(current.chars().count())?;
+            ensure(visits <= MAX_LSYSTEM_VISITS)?;
             let (mut chars, mut bytes) = (0usize, 0usize);
             for symbol in current.chars() {
                 let (c, b) = match replacements.get(&symbol) {
@@ -772,7 +781,13 @@ pub fn chaos_game(t: &[Affine2], points: usize, seed: u64, burn: usize) -> Optio
     ensure(!t.is_empty() && t.len() <= MAX_IFS_TRANSFORMS)?;
     ensure(points >= 1 && points <= MAX_IFS_POINTS && burn <= MAX_IFS_BURN_IN)?;
     ensure(t.iter().all(|t| t.is_valid()))?;
-    let total: f64 = t.iter().map(|t| t.probability).sum();
+    // Probabilities are weights: normalise by the largest
+    // so [1e308, 1e308] is the same game as [1, 1], not an
+    // overflow refusal (proof16).
+    let max_p = t.iter().map(|t| t.probability).fold(0.0f64, f64::max);
+    ensure(max_p > 0.0)?;
+    let weights: Vec<f64> = t.iter().map(|t| t.probability / max_p).collect();
+    let total: f64 = weights.iter().sum();
     ensure(total.is_finite() && total > 0.0)?;
     let mut rng = Rng::new(seed);
     let (mut x, mut y) = (0.0f64, 0.0f64);
@@ -780,12 +795,12 @@ pub fn chaos_game(t: &[Affine2], points: usize, seed: u64, burn: usize) -> Optio
     for i in 0..(burn + points) {
         let mut pick = rng.next_f64() * total;
         let mut chosen = &t[t.len() - 1];
-        for t in t {
-            if pick < t.probability {
+        for (t, &w) in t.iter().zip(&weights) {
+            if pick < w {
                 chosen = t;
                 break;
             }
-            pick -= t.probability;
+            pick -= w;
         }
         let next = chosen.apply(x, y);
         x = next.0;

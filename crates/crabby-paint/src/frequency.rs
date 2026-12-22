@@ -93,6 +93,12 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
     if n == 1 {
         return true; // identity (and inverse scale is 1)
     }
+    // Compute on a copy and commit only a finite result:
+    // huge finite inputs overflowed the butterflies and
+    // returned true with inf/NaN bins (proof16).
+    let mut work = data.to_vec();
+    let original = data;
+    let data = &mut work[..];
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
@@ -129,6 +135,13 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
             sample.1 *= scale;
         }
     }
+    if data
+        .iter()
+        .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return false;
+    }
+    original.copy_from_slice(data);
     true
 }
 
@@ -176,7 +189,7 @@ impl Spectrum {
         else {
             return 0.0;
         };
-        (re * re + im * im).sqrt()
+        re.hypot(im)
     }
 
     /// Phase of one bin in radians (0 out of range).
@@ -219,7 +232,13 @@ impl Spectrum {
         let mut out = Vec::with_capacity(self.source_width * self.source_height);
         for y in 0..self.source_height {
             for x in 0..self.source_width {
-                out.push(data[y * self.width + x].0 as f32);
+                let v = data[y * self.width + x].0;
+                // Past f32 range the cast is inf: refuse
+                // rather than report an infinite field.
+                if !v.is_finite() || v.abs() > f32::MAX as f64 {
+                    return None;
+                }
+                out.push(v as f32);
             }
         }
         Some(out)
@@ -493,8 +512,16 @@ pub fn detect_spectral_peaks(
     if !spectrum.consistent() {
         return Vec::new();
     }
-    let max_peaks = max_peaks.clamp(1, MAX_SPECTRAL_PEAKS);
-    let min_radius = sane(min_radius, 1.0, 512.0, 4.0) as f64;
+    // Refuse, never clamp/sanitise (proof16): max_peaks 0
+    // returned a peak nobody asked for.
+    if max_peaks == 0
+        || max_peaks > MAX_SPECTRAL_PEAKS
+        || !min_radius.is_finite()
+        || !(1.0..=512.0).contains(&min_radius)
+    {
+        return Vec::new();
+    }
+    let min_radius = min_radius as f64;
     let (w, h) = (spectrum.width, spectrum.height);
     let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
     for y in 0..h {
@@ -553,8 +580,29 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
     if !canvas_ok(canvas) {
         return None;
     }
-    let radius = sane(radius, 0.5, 64.0, 2.0) as f64;
-    let peaks: Vec<&SpectralPeak> = peaks.iter().take(MAX_SPECTRAL_PEAKS).collect();
+    // Refuse, never sanitise/drop (proof16): a forged
+    // non-finite peak notched nothing yet reported a
+    // cleaned canvas; peaks past the cap were dropped.
+    if !radius.is_finite() || !(0.5..=64.0).contains(&radius) {
+        return None;
+    }
+    if peaks.is_empty() || peaks.len() > MAX_SPECTRAL_PEAKS {
+        return None;
+    }
+    if peaks.iter().any(|p| {
+        !p.fx.is_finite()
+            || !p.fy.is_finite()
+            || p.fx.abs() > 0.5
+            || p.fy.abs() > 0.5
+            || !p.magnitude.is_finite()
+            || p.magnitude < 0.0
+            || !p.period_px.is_finite()
+            || p.period_px <= 0.0
+    }) {
+        return None;
+    }
+    let radius = radius as f64;
+    let peaks: Vec<&SpectralPeak> = peaks.iter().collect();
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (i, shift) in [16u32, 8, 0].iter().enumerate() {
         // Premultiplied by alpha: alpha-0 stored RGB

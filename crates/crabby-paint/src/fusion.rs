@@ -569,7 +569,7 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
 /// as in the paper. `gamma` typical 2.2.
 pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Option<HdrImage> {
     let (w, h) = validate_stack(frames)?;
-    if exposure_times.len() != frames.len() || !gamma.is_finite() || gamma <= 0.0 {
+    if exposure_times.len() != frames.len() || !gamma.is_finite() || !(0.5..=4.0).contains(&gamma) {
         return None;
     }
     if exposure_times
@@ -578,7 +578,6 @@ pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Optio
     {
         return None;
     }
-    let gamma = gamma.clamp(0.5, 4.0);
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
     let hat = |z: f32| -> f32 {
         // Debevec hat: rises to mid, falls to both ends.
@@ -604,6 +603,12 @@ pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Optio
             }
             radiance[3 * i + ch] = (acc / wsum.max(1e-12)).exp() as f32;
         }
+    }
+    // A producer must not emit radiance its own renderer
+    // refuses as non-finite (proof16: tiny exposure times
+    // overflowed exp to inf).
+    if radiance.iter().any(|v| !v.is_finite()) {
+        return None;
     }
     Some(HdrImage {
         width: frames[0].width,

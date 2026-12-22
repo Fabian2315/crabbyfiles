@@ -180,6 +180,9 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 }
 
 fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {
+    if alpha & 0xff == 0 {
+        return 0;
+    }
     let c = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -1029,29 +1032,67 @@ pub fn estimate_affine(pairs: &[((f32, f32), (f32, f32))]) -> Option<AffineModel
     {
         return None;
     }
-    // Normal matrix sum of [x y 1]^T [x y 1].
+    // Centre/scale-normalise both point sets before the
+    // normal equations (proof16): absolute pivot thresholds
+    // refused exact identity at 1e-7 scale, and singular
+    // destinations (all points one place, or one line)
+    // fitted a zero linear model reported as perfect.
+    let n = pairs.len() as f64;
+    let (mut cs, mut cd) = ([0.0f64; 2], [0.0f64; 2]);
+    for &((x, y), (u, v)) in pairs {
+        cs[0] += x as f64 / n;
+        cs[1] += y as f64 / n;
+        cd[0] += u as f64 / n;
+        cd[1] += v as f64 / n;
+    }
+    let (mut ss, mut sd) = (0.0f64, 0.0f64);
+    for &((x, y), (u, v)) in pairs {
+        ss += (x as f64 - cs[0]).powi(2) + (y as f64 - cs[1]).powi(2);
+        sd += (u as f64 - cd[0]).powi(2) + (v as f64 - cd[1]).powi(2);
+    }
+    let (ss, sd) = ((ss / n).sqrt(), (sd / n).sqrt());
+    if !(ss > 0.0) || !(sd > 0.0) || !ss.is_finite() || !sd.is_finite() {
+        return None;
+    }
+    // Normal matrix sum of [x y 1]^T [x y 1] on normalised
+    // coordinates.
     let mut ata = [[0.0f64; 3]; 3];
     let mut atx = [0.0f64; 3];
     let mut aty = [0.0f64; 3];
     for &((x, y), (u, v)) in pairs {
-        let row = [x as f64, y as f64, 1.0];
+        let row = [(x as f64 - cs[0]) / ss, (y as f64 - cs[1]) / ss, 1.0];
+        let (u, v) = ((u as f64 - cd[0]) / sd, (v as f64 - cd[1]) / sd);
         for i in 0..3 {
             for j in 0..3 {
                 ata[i][j] += row[i] * row[j];
             }
-            atx[i] += row[i] * u as f64;
-            aty[i] += row[i] * v as f64;
+            atx[i] += row[i] * u;
+            aty[i] += row[i] * v;
         }
     }
     let sol_x = solve3(ata, atx)?;
     let sol_y = solve3(ata, aty)?;
+    // Singular linear part (destinations on a line) is not
+    // an affine model of the plane.
+    let det = sol_x[0] * sol_y[1] - sol_x[1] * sol_y[0];
+    let det_scale = (sol_x[0] * sol_y[1]).abs() + (sol_x[1] * sol_y[0]).abs();
+    if !det.is_finite() || det.abs() <= 1.0e-9 * det_scale.max(1.0e-300) {
+        return None;
+    }
+    let ratio = sd / ss;
+    let (a, b, d, e) = (
+        sol_x[0] * ratio,
+        sol_x[1] * ratio,
+        sol_y[0] * ratio,
+        sol_y[1] * ratio,
+    );
     let model = AffineModel {
-        a: sol_x[0] as f32,
-        b: sol_x[1] as f32,
-        c: sol_x[2] as f32,
-        d: sol_y[0] as f32,
-        e: sol_y[1] as f32,
-        f: sol_y[2] as f32,
+        a: a as f32,
+        b: b as f32,
+        c: (cd[0] + sd * sol_x[2] - a * cs[0] - b * cs[1]) as f32,
+        d: d as f32,
+        e: e as f32,
+        f: (cd[1] + sd * sol_y[2] - d * cs[0] - e * cs[1]) as f32,
     };
     if affine_ok(&model) {
         Some(model)
@@ -1119,8 +1160,12 @@ pub fn ransac_affine(
         let (x0, y0) = sample[0].0;
         let (x1, y1) = sample[1].0;
         let (x2, y2) = sample[2].0;
-        let area2 = ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs();
-        if area2 < 1.0e-3 {
+        let area2 =
+            ((x1 - x0) as f64 * (y2 - y0) as f64 - (x2 - x0) as f64 * (y1 - y0) as f64).abs();
+        let edge_scale = ((x1 - x0) as f64)
+            .hypot((y1 - y0) as f64)
+            .max(((x2 - x0) as f64).hypot((y2 - y0) as f64));
+        if area2 <= 1.0e-9 * edge_scale * edge_scale {
             continue;
         }
         let Some(model) = estimate_affine(&sample) else {
@@ -1686,9 +1731,15 @@ fn integral_ok(ii: &IntegralImage) -> bool {
                     + t[y * stride + x]
             };
             let (inc, sq_inc) = (cell(&ii.sum), cell(&ii.sq_sum));
+            // Defining identity (proof16): one pixel
+            // contributes v and v^2, so sq_inc == inc^2.
+            // Tolerance covers summed-area cancellation in
+            // large genuine tables.
+            let tol = 1.0e-6 + 1.0e-9 * pixels as f64;
             if !(-1.0e-9..=1.0 + 1.0e-9).contains(&inc)
                 || !(-1.0e-9..=1.0 + 1.0e-9).contains(&sq_inc)
                 || sq_inc > inc + 1.0e-9
+                || (sq_inc - inc * inc).abs() > tol
             {
                 return false;
             }
@@ -2285,7 +2336,56 @@ fn moments_ok(m: &Moments) -> bool {
     if m.mu11 * m.mu11 > m.mu20 * m.mu02 * (1.0 + 1.0e-6) + 1.0e-9 {
         return false;
     }
-    m.hu.iter().all(|&h| h.is_finite() && h.abs() <= 1.0e6)
+    if !m.hu.iter().all(|&h| h.is_finite() && h.abs() <= 1.0e6) {
+        return false;
+    }
+    // Cross-field identities (proof16): centroid, central
+    // moments and Hu invariants are functions of the raw
+    // moments; forged combinations (m20 = 100 with zero
+    // central moments) reported zero axes.
+    let (cx, cy) = (m.m10 / m.m00, m.m01 / m.m00);
+    let mu20 = m.m20 - cx * m.m10;
+    let mu02 = m.m02 - cy * m.m01;
+    let mu11 = m.m11 - cx * m.m01;
+    let mu30 = m.m30 - 3.0 * cx * m.m20 + 2.0 * cx * cx * m.m10;
+    let mu03 = m.m03 - 3.0 * cy * m.m02 + 2.0 * cy * cy * m.m01;
+    let mu21 = m.m21 - 2.0 * cx * m.m11 - cy * m.m20 + 2.0 * cx * cx * m.m01;
+    let mu12 = m.m12 - 2.0 * cy * m.m11 - cx * m.m02 + 2.0 * cy * cy * m.m10;
+    let eta = |mu: f64, order: f64| mu / m.m00.powf(1.0 + order / 2.0);
+    let (e20, e02, e11) = (eta(mu20, 2.0), eta(mu02, 2.0), eta(mu11, 2.0));
+    let (e30, e03, e21, e12) = (
+        eta(mu30, 3.0),
+        eta(mu03, 3.0),
+        eta(mu21, 3.0),
+        eta(mu12, 3.0),
+    );
+    let hu = [
+        e20 + e02,
+        (e20 - e02).powi(2) + 4.0 * e11 * e11,
+        (e30 - 3.0 * e12).powi(2) + (3.0 * e21 - e03).powi(2),
+        (e30 + e12).powi(2) + (e21 + e03).powi(2),
+        (e30 - 3.0 * e12) * (e30 + e12) * ((e30 + e12).powi(2) - 3.0 * (e21 + e03).powi(2))
+            + (3.0 * e21 - e03) * (e21 + e03) * (3.0 * (e30 + e12).powi(2) - (e21 + e03).powi(2)),
+        (e20 - e02) * ((e30 + e12).powi(2) - (e21 + e03).powi(2))
+            + 4.0 * e11 * (e30 + e12) * (e21 + e03),
+        (3.0 * e21 - e03) * (e30 + e12) * ((e30 + e12).powi(2) - 3.0 * (e21 + e03).powi(2))
+            - (e30 - 3.0 * e12) * (e21 + e03) * (3.0 * (e30 + e12).powi(2) - (e21 + e03).powi(2)),
+    ];
+    let close = |got: f64, want: f64| {
+        got.is_finite()
+            && want.is_finite()
+            && (got - want).abs() <= 1.0e-6 * want.abs().max(1.0) + 1.0e-9
+    };
+    close(m.centroid.0, cx)
+        && close(m.centroid.1, cy)
+        && close(m.mu20, mu20)
+        && close(m.mu02, mu02)
+        && close(m.mu11, mu11)
+        && close(m.mu30, mu30)
+        && close(m.mu03, mu03)
+        && close(m.mu21, mu21)
+        && close(m.mu12, mu12)
+        && m.hu.iter().zip(&hu).all(|(&got, &want)| close(got, want))
 }
 
 /// Moments of a weight field (values 0..=1). Zero-mass fields

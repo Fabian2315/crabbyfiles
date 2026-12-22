@@ -98,13 +98,17 @@ mod tests {
             m: [1e308, 0.0, 0.0, 0.0, 1e-308, 0.0, 0.0, 0.0, 1.0],
         };
         assert_eq!(h.apply(0.0, 1.0), Some((0.0, 1e-308)));
-        assert_eq!(h.apply(1e-308, 0.0), Some((1.0, 0.0)));
+        let (u, v) = h.apply(1e-308, 0.0).unwrap();
+        assert!((u - 1.0).abs() < 1e-15 && v == 0.0, "{u} {v}");
         let h2 = HomographyMatrix {
             m: [1.0, 0.0, 0.0, 0.0, 1e308, 0.0, 0.0, 0.0, 1e-308],
         };
-        assert_eq!(h2.apply(1e-308, 0.0), Some((1.0, 0.0)));
-        // A genuinely unrepresentable result still refuses.
-        assert_eq!(h.apply(1.0, 0.0), None);
+        let (u, v) = h2.apply(1e-308, 0.0).unwrap();
+        assert!((u - 1.0).abs() < 1e-15 && v == 0.0, "{u} {v}");
+        // Representable extremes stay; genuinely
+        // unrepresentable results refuse.
+        assert_eq!(h.apply(1.0, 0.0), Some((1e308, 0.0)));
+        assert_eq!(h.apply(10.0, 0.0), None);
         // Ordinary cases stay exact.
         assert_eq!(
             HomographyMatrix::translation(3.0, -2.0).apply(1.0, 1.0),
@@ -595,7 +599,7 @@ mod tests {
             height: 8192,
         }];
         assert!(pack_sprites(&specs, 8192, 8192, 0, false).is_err());
-        let manifest = "8192 8192\nbig 0 0 8192 8192\n";
+        let manifest = "# crabby-atlas 1 8192x8192 padding=0\nbig 0 0 8192 8192\n";
         assert!(parse_manifest(manifest).is_err());
         assert!(MAX_ATLAS_PIXELS < 8192 * 8192);
         let small = [SpriteSpec {

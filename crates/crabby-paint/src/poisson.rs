@@ -211,6 +211,11 @@ pub fn seamless_clone(
     {
         return None;
     }
+    // All-masked has no Dirichlet boundary: the solve is
+    // unanchored yet reported converged (proof16).
+    if mask.iter().all(|&m| m) {
+        return None;
+    }
     let (w, h) = (destination.width as usize, destination.height as usize);
     let boundary: Vec<[f32; 3]> = destination.pixels.iter().map(|p| rgb_f(*p)).collect();
     let src: Vec<[f32; 3]> = source.pixels.iter().map(|p| rgb_f(*p)).collect();
@@ -274,6 +279,9 @@ pub fn membrane_fill(
     max_iterations: usize,
 ) -> Option<PoissonReport> {
     if !canvas_ok(canvas) || mask.len() != canvas.pixels.len() {
+        return None;
+    }
+    if mask.iter().all(|&m| m) {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
