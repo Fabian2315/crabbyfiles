@@ -105,6 +105,16 @@
 //! periodic/manual check scheduling with backoff and
 //! declined-version suppression); neither fetches, downloads,
 //! or executes extension code.
+//! [`content_script_injection`] adds the content-script
+//! injection planner above the registry query: frame-tree /
+//! `run_at`-phase / world ordering, `all_frames` and
+//! `match_about_blank` / `match_origin_as_fallback`
+//! inheritance, restricted-scheme and file-access refusal,
+//! granted-host-access gating, the `chrome.scripting`
+//! dynamic-registration model with bounded persistence,
+//! one-off `executeScript`/`insertCSS` planning, and
+//! navigation lifecycle records. It plans and tracks; no
+//! script executes until an extension runtime hosts it.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -143,6 +153,7 @@
 pub mod agent;
 pub mod anim_clock;
 pub mod autofill;
+pub mod content_script_injection;
 pub mod css_anim;
 pub mod declarative_net;
 pub mod download_queue;
@@ -205,6 +216,13 @@ pub use anim_clock::{
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
+};
+pub use content_script_injection::{
+    ContentScriptEngine, ContentScriptStats, ExtensionScriptSource, FrameKind, FrameNode,
+    InjectionOrigin, InjectionPlan, InjectionStep, OneOffInjection, OneOffTarget,
+    RegisteredContentScript, RunAt, ScriptWorld, SkipReason as InjectionSkipReason,
+    SkippedInjection, MAX_DYNAMIC_CONTENT_SCRIPTS, MAX_DYNAMIC_STATE_BYTES, MAX_FRAMES_PER_TAB,
+    MAX_PLAN_STEPS, MAX_REGISTRATION_FILES, MAX_REGISTRATION_ID_CHARS, MAX_REGISTRATION_PATTERNS,
 };
 pub use css_anim::{
     animation_progress, apply_animation_longhand, apply_transition_longhand, find_keyframes,

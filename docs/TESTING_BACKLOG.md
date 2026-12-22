@@ -5949,3 +5949,19 @@ app, the testing still owed before the app can be called done.
       installed through package inspection + registry
       consent, store/Omaha client, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
+## Browser content-script injection planner (2026-12-22, chief/1241-lane2)
+      --offline -j2 --lib content_script_injection` --
+      11 passed, 0 failed (phase/frame/file
+      ordering + re-plan dedup, host-access/exclude gating,
+      inherited-frame flags, restricted/file refusal,
+      dynamic registration lifecycle, persistence round-trip
+      + tamper refusal, navigation lifecycle, one-off
+      gating, hostile frame trees, 2,000-case seeded
+      differential vs the registry query rule, caps/worlds).
+      826 (815 base + 11 new) passed, 0 failed; `rustfmt` clean on
+      touched modules.
+- [ ] Real-host proof still owed: an extension runtime
+      executing planned injections in isolated worlds on
+      Windows/macOS/Linux, shell frame-tree reporting wired
+      to the planner, and Roshan's real-Windows Browser TLS
+      ROOT-store retest (not claimed by this bundle).

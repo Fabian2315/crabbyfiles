@@ -294,6 +294,30 @@ what is real today; this file is the owed list.
   (including dispatching it into the storage model),
   options/popup/action UI, update checks, an
   install/consent UI driving the
+  load. The content-script injection planner landed on top
+  of the registry query (2026-12-22,
+  `src/content_script_injection.rs`): deterministic
+  phase/frame/extension ordering over a tab frame tree
+  (`document_start`/`end`/`idle`, CSS before JS per entry),
+  `all_frames` gating, `match_about_blank` /
+  `match_origin_as_fallback` creator-URL inheritance for
+  about:/srcdoc/data:/blob: frames, restricted-scheme and
+  file-access refusal, granted-host-access gating with
+  named skip reasons, ISOLATED/MAIN worlds (manifest
+  `world` + `match_origin_as_fallback` now parsed), the
+  `chrome.scripting` dynamic-registration model
+  (register/update/unregister/get, `persistAcrossSessions`,
+  bounded persistence re-validated on load), one-off
+  `executeScript`/`insertCSS` planning (host-access or
+  `activeTab` gating; function injection refused by name),
+  and navigation lifecycle records (new document re-injects,
+  same-document does not, failed steps release for retry).
+  Still owed: everything that makes an extension run
+  -- executing planned injections in a real isolated-world
+  runtime, background service-worker
+  hosting, the `chrome.*`/`browser.*` API surface,
+  options/popup/action UI, update checks, per-extension
+  storage isolation, an install/consent UI driving the
   registry, wiring registry decisions into the live fetch
   path (evaluation returns a decision; nothing is blocked
   or rewritten yet), and `_metadata/` verified-contents proof

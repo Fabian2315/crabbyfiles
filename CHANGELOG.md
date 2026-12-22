@@ -485,6 +485,29 @@ version (currently 0.2.0, pre-release; packaging prep on
   Windows hidden/system attributes and the folder read-only
   bit are still not set on non-Windows hosts; no
   real-Windows/Dolphin proof yet (VM tests only).
+### Browser: content-script injection planner (2026-12-22)
+- **Content scripts now have an injection planner**
+  `crates/crabby-browser/src/content_script_injection.rs`
+  sits above the registry's match query: deterministic
+  `run_at`-phase / frame-tree / extension ordering (CSS
+  before JS per entry), `all_frames` gating,
+  `match_about_blank` / `match_origin_as_fallback`
+  creator-URL inheritance for about:/srcdoc/data:/blob:
+  frames, restricted-scheme and per-extension file-access
+  refusal, granted-host-access gating with named skip
+  reasons, ISOLATED/MAIN worlds (manifest `world` and
+  `match_origin_as_fallback` now parsed in `extensions.rs`),
+  the `chrome.scripting` dynamic-registration model
+  (register/update/unregister/get, `persistAcrossSessions`,
+  bounded persistence re-validated whole on load), one-off
+  `executeScript`/`insertCSS` planning (host-access or
+  `activeTab` gating; function injection refused by name),
+  and navigation lifecycle records (new document re-injects,
+  same-document navigation does not, failed steps release
+  for retry). Honest limit: plans and tracks only -- no
+  script executes until an extension runtime hosts it, and
+  identical file injections from two entries of one
+  extension dedup per document (labelled subset choice).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
