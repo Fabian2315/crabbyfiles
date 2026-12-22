@@ -7,6 +7,42 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Store: update/rollback depth — channels, rollout, recovery (2026-12-21)
+- Stable-channel devices are never offered a prerelease
+  candidate (`PrereleaseOnStable`), whatever channel the
+  manifest claims; beta/nightly/custom opted in. Entitlement
+  channel resolution likewise filters prereleases for stable
+  (a lower stable release still resolves over a higher
+  prerelease). Version-ordering hostile chain pinned by test
+  (semver precedence, numeric-vs-alphanumeric identifiers,
+  build-metadata/leading-zero/overflow spellings refused).
+- Staged rollout fails closed at every evaluator: partial
+  wave with no device/install id defers by name (never
+  bucket-the-empty-id), and a rollout percent over 100 defers
+  instead of clamping to everyone. Security/revocation
+  escapes still bypass the wave, never entitlement/channel.
+- Rollback planning re-validates even a "verified" manifest
+  (zero size, malformed hash, plain-http URL, rollout over
+  100, duplicate app ids refuse as `ManifestInvalid` before
+  any download), canonicalizes the pinned hash to lowercase,
+  and names a prerelease rollback target in warnings. The
+  unified update plan likewise blocks on an invalid manifest,
+  an invalid policy wave, or duplicate installed rows.
+  Detailed rollback names signature refusal before the
+  downgrade-across-schema block (both fail closed).
+- Interrupted-update recovery: journal refuses zero-size pins
+  and absurd start stamps; artifact verification refuses
+  symlinked app/version directories; when the new artifact
+  is corrupt and the previous version's artifact is
+  missing/corrupt/markerless too, recovery reports
+  `RolledBackPreviousMissing`, clears the partial install,
+  and marks the app not installed (reinstall required)
+  instead of claiming a rollback to bytes that are not there.
+- Honest limits: planning/policy/recovery only — no real
+  signing, store submission, or hardware proof in this slice;
+  previous-version usability is marker self-consistency
+  (unsigned), the same bar as the library audit.
+  AI-assisted (Muse, chief lane 4).
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
