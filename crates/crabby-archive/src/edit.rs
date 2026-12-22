@@ -41,9 +41,11 @@ use std::path::Path;
 
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
+use crate::analysis::{destination_key, subtree_suffix};
 use crate::{
-    create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat, CreateFormat,
-    CreateItem, CreateSpec, Encryption, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+    cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
+    ArchiveKind, CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result,
+    MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -192,7 +194,13 @@ impl EditReport {
 /// Output file name for an edit: source stem plus
 /// `-edited.<ext>` (same stem rules as `converted_name`).
 pub fn edited_name(display_name: &str, spec: CreateSpec) -> String {
-    crate::converted_name(display_name, spec).replacen("-converted.", "-edited.", 1)
+    // Replace the suffix converted_name appended, not an
+    // earlier "-converted." inside the stem itself.
+    let converted = crate::converted_name(display_name, spec);
+    match converted.rfind("-converted.") {
+        Some(at) => format!("{}-edited.{}", &converted[..at], &converted[at + 11..]),
+        None => converted,
+    }
 }
 
 /// The writable spec that keeps an opened archive's format
@@ -251,6 +259,33 @@ impl ArchiveDoc {
             plan.problems.push("no edit operations given".into());
             return (Vec::new(), plan);
         }
+        // Cap before any per-op work or payload cloning:
+        // edit_plan is a listing-only preflight, so an
+        // unbounded ops slice (or add/replace payloads past
+        // the in-memory cap) must refuse by name instead of
+        // being cloned into the resolved set first.
+        if ops.len() > MAX_CREATE_ITEMS {
+            plan.problems.push(format!(
+                "more than {MAX_CREATE_ITEMS} edit operations in one edit"
+            ));
+            return (Vec::new(), plan);
+        }
+        let payload_bytes: u64 = ops.iter().fold(0u64, |acc, op| {
+            let n = match op {
+                EditOp::Add(item) => item.data.len() as u64,
+                EditOp::Replace { data, .. } => data.len() as u64,
+                _ => 0,
+            };
+            acc.saturating_add(n)
+        });
+        if payload_bytes > MAX_CREATE_BYTES {
+            plan.problems.push(format!(
+                "added/replaced data is {}, over the {} in-memory edit cap",
+                format_size(payload_bytes),
+                format_size(MAX_CREATE_BYTES)
+            ));
+            return (Vec::new(), plan);
+        }
         // One operation per entry: rename+delete on the same
         // row is a caller bug, named rather than ordered.
         let mut targeted: HashSet<usize> = HashSet::new();
@@ -282,9 +317,15 @@ impl ArchiveDoc {
                     };
                     deleted.insert(*index);
                     if entry.is_dir {
-                        let prefix = dir_prefix(&entry.name);
+                        // Destination-fold subtree: `./docs/`
+                        // owns `docs/a.txt` (the RPM/DEB
+                        // payload spelling) and `Docs/` owns
+                        // `docs/a.txt` (case/normalization
+                        // equivalence); a raw prefix match
+                        // left the children behind.
                         for other in &self.entries {
-                            if other.index != *index && other.name.starts_with(&prefix) {
+                            let in_subtree = subtree_suffix(&entry.name, &other.name).is_some();
+                            if other.index != *index && in_subtree {
                                 if targeted.contains(&other.index) {
                                     plan.problems.push(format!(
                                         "{} is inside deleted folder {} but also has its own edit operation",
@@ -300,37 +341,87 @@ impl ArchiveDoc {
                     let Some(entry) = self.entries.get(*index) else {
                         continue;
                     };
-                    let new_name = new_name.trim().to_string();
-                    if new_name.is_empty() {
+                    // No silent trimming: surrounding
+                    // whitespace is part of the typed name
+                    // (and Windows-hostile), not noise to
+                    // discard on the user's behalf.
+                    // Cap before subtree expansion builds a
+                    // rename string per descendant.
+                    if new_name.len() > 4096 {
+                        plan.problems.push(format!(
+                            "rename of {}: new name is {} bytes, over the 4096-byte cap",
+                            entry.name,
+                            new_name.len()
+                        ));
+                        continue;
+                    }
+                    if new_name.trim().is_empty() {
                         plan.problems
                             .push(format!("rename of {}: new name is empty", entry.name));
                         continue;
                     }
-                    if new_name == entry.name.trim_end_matches('/') || new_name == entry.name {
+                    if new_name.trim() != new_name.as_str() {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} has leading/trailing whitespace",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    // Same destination in another spelling
+                    // (`./a.txt`, `a//b.txt` for `a/b.txt`) is
+                    // a no-op, not a rename.
+                    if destination_key(new_name) == destination_key(&entry.name) {
                         plan.problems.push(format!(
                             "rename of {}: new name is the same name",
                             entry.name
                         ));
                         continue;
                     }
+                    if destination_key(new_name).is_empty() {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} has no destination component",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    if !entry.is_dir && (new_name.ends_with('/') || new_name.ends_with('\\')) {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} is a folder shape; files cannot be renamed into folders",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    // Canonicalize spelling noise (`x//y`,
+                    // `x/./y`, backslash separators) in the
+                    // plan the user approves, instead of
+                    // storing it verbatim in the output.
+                    let new_name = destination_key(new_name);
                     if entry.is_dir {
-                        let prefix = dir_prefix(&entry.name);
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
                         for other in &self.entries {
-                            if other.index != *index && other.name.starts_with(&prefix) {
-                                if targeted.contains(&other.index) {
-                                    plan.problems.push(format!(
-                                        "{} is inside renamed folder {} but also has its own edit operation",
-                                        other.name, entry.name
-                                    ));
+                            let suffix = subtree_suffix(&entry.name, &other.name);
+                            if other.index != *index {
+                                if let Some(suffix) = suffix {
+                                    if targeted.contains(&other.index) {
+                                        plan.problems.push(format!(
+                                            "{} is inside renamed folder {} but also has its own edit operation",
+                                            other.name, entry.name
+                                        ));
+                                    }
+                                    renames.push((other.index, format!("{new_prefix}{suffix}")));
                                 }
-                                renames.push((
-                                    other.index,
-                                    format!("{new_prefix}{}", &other.name[prefix.len()..]),
-                                ));
                             }
                         }
+                    } else if new_name.ends_with('/') || new_name.ends_with('\\') {
+                        // A file renamed to a directory shape
+                        // became a folder in the output,
+                        // silently for empty files.
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} is a folder shape; files cannot be renamed into folders",
+                            entry.name
+                        ));
+                        continue;
                     } else {
                         renames.push((*index, new_name));
                     }
@@ -388,6 +479,7 @@ impl ArchiveDoc {
             .map(|(pos, (i, _, _))| (*i, pos))
             .collect();
         let rename_of = |index: usize| rename_map.get(&index).map(|n| n.to_string());
+        let zip_kinds = self.zip_encryptions();
         let mut resulting: Vec<Resulting> = Vec::new();
         let mut shells: Vec<CreateItem> = Vec::new();
         let mut budget = ExtractionBudget::default();
@@ -420,14 +512,33 @@ impl ArchiveDoc {
                     entry.name
                 ));
             }
+            if entry.is_dir && entry.size > 0 {
+                plan.problems.push(format!(
+                    "{} is a directory entry carrying {} data byte(s) editing would drop (delete it to edit the rest)",
+                    entry.name, entry.size
+                ));
+            }
             // A replaced entry's old bytes are never decoded,
             // so its encryption cannot block the edit; a kept
             // encrypted entry must be decryptable.
             if replacement.is_none() {
+                if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
+                    && !entry.is_dir
+                    && !matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
+                {
+                    plan.problems.push(format!(
+                        "{} uses compression method {} which cannot be read here",
+                        entry.name, entry.method
+                    ));
+                }
                 match &entry.encryption {
+                    // An encrypted empty directory carries no
+                    // data to decrypt: never counted, never
+                    // blocking (same rule as convert/extract).
+                    Encryption::Yes if entry.is_dir => {}
                     Encryption::Yes => {
                         plan.encrypted += 1;
-                        if !self.entry_decryptable(entry) {
+                        if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
                             plan.problems.push(format!(
                                 "{} is password-protected with encryption that cannot be decrypted here",
                                 entry.name
@@ -528,6 +639,7 @@ impl ArchiveDoc {
                 plan.problems.push(problem.to_string());
             }
         }
+        cap_problems(&mut plan.problems);
         (resulting, plan)
     }
 
@@ -550,11 +662,6 @@ impl ArchiveDoc {
         spec: CreateSpec,
         password: Option<&[u8]>,
     ) -> Result<(Vec<u8>, EditReport)> {
-        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
-            return Err(ArchiveError::Unsupported(
-                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level",
-            ));
-        }
         let (resulting, plan) = self.resolve_edit(ops);
         if !plan.is_ready() {
             return Err(ArchiveError::UnsafePath(format!(
@@ -563,6 +670,10 @@ impl ArchiveDoc {
             )));
         }
         let mut items: Vec<CreateItem> = Vec::with_capacity(resulting.len());
+        // One payload cache for the whole edit: DEB/RPM/LZ4/
+        // CAB kept entries decode/list once, not per entry
+        // (convert got this in round 1; edit was quadratic).
+        let mut cache = PayloadCache::default();
         for item in resulting {
             match item {
                 Resulting::Added(item) => items.push(item),
@@ -576,7 +687,7 @@ impl ArchiveDoc {
                         Some((data, mtime)) => (data, mtime),
                         None if entry.is_dir => (Vec::new(), entry.modified_unix),
                         None => (
-                            self.read_entry_with_password(index, password)?,
+                            self.read_entry_cached(index, password, &mut cache)?,
                             entry.modified_unix,
                         ),
                     };
@@ -593,11 +704,7 @@ impl ArchiveDoc {
         let reopened =
             ArchiveDoc::open_bytes(format!("edited.{}", spec.format.extension()), bytes.clone())
                 .map_err(|_| ArchiveError::Invalid("edited archive does not reopen"))?;
-        let integrity = reopened.test_integrity();
-        if !integrity.is_clean()
-            || reopened.entries.len() != items.len()
-            || reopened.total_unpacked() != plan.total_unpacked
-        {
+        if !crate::verify_reopened(&reopened, &items, plan.total_unpacked) {
             return Err(ArchiveError::Invalid(
                 "edited archive failed reopen verification",
             ));
@@ -612,7 +719,14 @@ impl ArchiveDoc {
             bytes_out: bytes.len() as u64,
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
-            warnings: Vec::new(),
+            // Package/container metadata the edit drops is
+            // named exactly as convert names it, plus any
+            // modification times the output format clamped.
+            warnings: {
+                let mut warnings = self.conversion_warnings();
+                warnings.extend(crate::mtime_clamp_warnings(&items, &reopened));
+                warnings
+            },
         };
         Ok((bytes, report))
     }

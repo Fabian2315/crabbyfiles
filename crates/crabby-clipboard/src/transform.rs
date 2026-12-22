@@ -251,6 +251,39 @@ impl Transform {
     }
 }
 
+/// Pure encoders: input is sensitivity-checked, output is
+/// not (an encoded form of ordinary text is a long blob
+/// that merely looks key-shaped; encoding a secret never
+/// happens because the input check refuses it).
+fn is_encoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Encode
+            | Transform::Base64UrlEncode
+            | Transform::HexEncode
+            | Transform::UrlEncode
+            | Transform::HtmlEscape
+    )
+}
+
+/// Decoders/cleaners: the carrier itself may look
+/// sensitive (a long base64/hex blob, ANSI gibberish), so
+/// the input is not checked; the decoded/cleaned output
+/// is, and a secret assignment coming out refuses.
+fn is_decoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Decode
+            | Transform::Base64UrlDecode
+            | Transform::HexDecode
+            | Transform::UrlDecode
+            | Transform::HtmlUnescape
+            | Transform::StripHtml
+            | Transform::StripAnsiEscapes
+            | Transform::Rot13
+    )
+}
+
 /// Apply to an entry, refusing sensitive entries (see module
 /// docs). Errors name the problem; nothing is mutated.
 pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
@@ -263,8 +296,11 @@ pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
     // ROT13/reversed) does not look sensitive on the way
     // in, and a single decode must not launder it into a
     // fresh, persistable entry. The refusal names the
-    // transform, never the produced text.
-    if looks_sensitive(&out) {
+    // transform, never the produced text. Pure encoders
+    // are exempt: their input was checked, and an encoded
+    // form of ordinary text is a long blob that merely
+    // looks key-shaped.
+    if !is_encoder(transform) && looks_sensitive(&out) {
         return Err(format!(
             "{} produced sensitive-looking text; refusing",
             transform.name()
@@ -274,6 +310,22 @@ pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
 }
 
 pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
+    // Proof round 2: the raw-text entry point carries the
+    // same privacy rule as `apply`. It previously decoded
+    // base64/hex/ROT13/HTML-entity/URL carriers straight
+    // into a secret assignment and returned it, and would
+    // slugify/snake-case a secret into a form the detector
+    // no longer recognises. Sensitive in, or sensitive
+    // out, refuses; the error names only the transform.
+    // Decoders/cleaners check only the output (their
+    // carrier may itself look key-shaped), encoders only
+    // the input (their output blob merely looks key-shaped).
+    if !is_decoder(transform) && looks_sensitive(text) {
+        return Err(format!(
+            "{} refused: sensitive text cannot be transformed",
+            transform.name()
+        ));
+    }
     if text.len() > MAX_TRANSFORM_INPUT_BYTES {
         return Err(format!(
             "input exceeds {} KiB transform cap",
@@ -439,6 +491,12 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
     if out.is_empty() && !text.trim().is_empty() {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
+    if !is_encoder(transform) && looks_sensitive(&out) {
+        return Err(format!(
+            "{} produced sensitive-looking text; refusing",
+            transform.name()
+        ));
+    }
     Ok(out)
 }
 
@@ -558,8 +616,10 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
         // Every intermediate is checked, not just the final
         // output: a secret that exists only mid-pipeline
         // (base64-decoded, then re-encoded) must not ride a
-        // step preview out of the dry-run.
-        if looks_sensitive(&next) {
+        // step preview out of the dry-run. Encoder steps
+        // are exempt as in apply_text (input was checked;
+        // the blob merely looks key-shaped).
+        if !is_encoder(*step) && looks_sensitive(&next) {
             return Err(format!(
                 "pipeline step {} ({}) produced sensitive-looking text; refusing",
                 index + 1,
@@ -582,7 +642,11 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
 /// audit log, or a persisted entry (e.g. base64-decoding an
 /// encoded token). The refusal names the step, never text.
 pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<PipelinePreview, String> {
-    if looks_sensitive(text) {
+    // A decoder first step may start from a carrier that
+    // itself looks key-shaped; its output is checked in
+    // run_pipeline, so a decoded secret still refuses at
+    // step 1.
+    if !steps.first().is_some_and(|step| is_decoder(*step)) && looks_sensitive(text) {
         return Err("sensitive text cannot be pipelined".into());
     }
     run_pipeline(text, steps)
@@ -893,25 +957,32 @@ fn strip_html(text: &str) -> String {
             // ASCII-lowercasing preserves byte length.
             let tag = text[i + 1..j].trim_start().to_ascii_lowercase();
             i = j + 1;
-            // Drop script/style bodies entirely.
+            // Drop script/style bodies entirely. Tag-name
+            // boundaries include CR and form feed (HTML tag
+            // whitespace), and a fake close (`</scriptx>`)
+            // inside the body does not end the drop.
             for name in ["script", "style"] {
-                if tag == name
-                    || tag.starts_with(&format!("{name} "))
-                    || tag.starts_with(&format!("{name}\t"))
-                    || tag.starts_with(&format!("{name}\n"))
-                    || tag.starts_with(&format!("{name}/"))
-                {
+                let is_drop_tag = tag == name
+                    || tag.strip_prefix(name).is_some_and(|rest| {
+                        rest.starts_with([' ', '\t', '\n', '\r', '\u{c}', '/'])
+                    });
+                if is_drop_tag {
                     let close = format!("</{name}");
-                    match find_ci(&bytes[i..], &close) {
-                        Some(end) => {
-                            i += end;
-                            if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
-                                i += gt + 1;
-                            } else {
-                                i = bytes.len();
-                            }
+                    let mut search = i;
+                    i = bytes.len();
+                    while let Some(end) = find_ci(&bytes[search..], &close) {
+                        let at = search + end;
+                        let after = bytes.get(at + close.len());
+                        if after.is_none_or(|b| {
+                            matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')
+                        }) {
+                            i = match bytes[at..].iter().position(|&b| b == b'>') {
+                                Some(gt) => at + gt + 1,
+                                None => bytes.len(),
+                            };
+                            break;
                         }
-                        None => i = bytes.len(),
+                        search = at + close.len();
                     }
                 }
             }
@@ -2317,7 +2388,7 @@ mod tests {
         assert!(preview_pipeline(&entry, &[Transform::Uppercase]).is_err());
         // A secret that only appears mid-pipeline (decoded,
         // then would be re-encoded) is refused at that step.
-        let encoded = apply_text("token=abc", Transform::Base64Encode).unwrap();
+        let encoded = base64_encode("token=abc".as_bytes());
         let err = preview_pipeline_text(
             &encoded,
             &[Transform::Base64Decode, Transform::Base64Encode],
@@ -2396,10 +2467,7 @@ mod proof_tests {
                 "<p >ghp_</p >123456789".to_string(),
                 Transform::StripHtml,
             ),
-            (
-                apply_text(SECRET, Transform::Rot13).unwrap(),
-                Transform::Rot13,
-            ),
+            ("tuc_123456789".to_string(), Transform::Rot13),
             (
                 // ReverseLines of a two-line secret carrier:
                 // neither line alone looks sensitive, the
@@ -2409,10 +2477,10 @@ mod proof_tests {
             ),
         ];
         for (encoded, transform) in cases {
-            assert!(
-                !looks_sensitive(&encoded),
-                "fixture must start non-sensitive: {encoded:?}"
-            );
+            // Proof round 2 catches some carriers at input
+            // (encoded assignments, escaped prefixes); the
+            // rest are caught by the output check. Either
+            // way the secret must not come back.
             let result = apply(&entry(&encoded), transform);
             assert!(
                 result.is_err(),
@@ -2574,7 +2642,10 @@ mod proof_tests {
             let text: String = (0..len)
                 .map(|_| alphabet[(rng() as usize) % alphabet.len()] as char)
                 .collect();
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || looks_sensitive(&text) {
+                // Round-trips are a property of ordinary
+                // text; sensitive-looking text is refused
+                // by design (proof round 2).
                 continue;
             }
             let encoded = apply_text(&text, Transform::Base64Encode).unwrap();

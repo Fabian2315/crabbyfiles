@@ -14,7 +14,9 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     if t.chars().count() > m {
         return Err(format!("{w} over {m} chars; refusing"));
     }
-    if t.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if t.chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{w} holds control or separator characters"));
     }
     let l = t.to_ascii_lowercase();
@@ -43,15 +45,12 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    crate::parse_canonical_u64(t).ok_or_else(|| format!("{w} wants a canonical number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    crate::parse_canonical_i64(t)
+        .ok_or_else(|| format!("{w} wants a canonical whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
     t.replace('%', "%25")
@@ -60,28 +59,7 @@ fn esc(t: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(t: &str) -> Result<String, String> {
-    let b = t.as_bytes();
-    let mut o = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return Err("bad escape".into());
-            }
-            o.push(
-                u8::from_str_radix(
-                    std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| "bad escape".to_string())?,
-                    16,
-                )
-                .map_err(|_| "bad escape".to_string())?,
-            );
-            i += 3
-        } else {
-            o.push(b[i]);
-            i += 1
-        }
-    }
-    String::from_utf8(o).map_err(|_| "not UTF-8".into())
+    crate::unesc_canonical(t, false)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
     if a.contains(&v) {
@@ -135,13 +113,13 @@ impl RatingsHistogram {
             return Err(format!("ratings_histogram spec {spec:?} wants app|one|two|three|four|five|state(current|stale|hidden)"));
         }
         let e = Self {
-            app: p[0].trim().into(),
+            app: p[0].into(),
             one: num(p[1], "one-star")?,
             two: num(p[2], "two-star")?,
             three: num(p[3], "three-star")?,
             four: num(p[4], "four-star")?,
             five: num(p[5], "five-star")?,
-            state: p[6].trim().into(),
+            state: p[6].into(),
         };
         e.validate()?;
         Ok(e)
@@ -230,20 +208,21 @@ impl RatingsHistogramBook {
     }
     pub fn parse_spec(owner: &str, header: &str, entries: &str) -> Result<Self, String> {
         let mut b = Self {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             b.header = num(header, "min_reviews")?
         }
-        for p in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            b.record_entry(p.trim())?;
+        if !entries.is_empty() {
+            for p in entries.split(';') {
+                b.record_entry(p)?;
+            }
         }
         b.validate()?;
         Ok(b)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("state:") {
             let (k, v) = rest
                 .rsplit_once(':')
@@ -254,7 +233,7 @@ impl RatingsHistogramBook {
                 .find(|e| e.app == k)
                 .ok_or_else(|| format!("no ratings_histogram {k} recorded; refusing"))?;
             let mut c = e.clone();
-            c.state = v.trim().into();
+            c.state = v.into();
             c.validate()?;
             *e = c;
             let l = e.line();

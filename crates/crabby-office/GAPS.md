@@ -9,7 +9,7 @@ external dependencies, no telemetry):
   bullet/numbered lists with restart numbering, tables
   (header row, column weights), find/replace, undo/redo,
   plain-text and Markdown-subset import/export, and the own
-  line format `CRABDOC 1` (`.crabdoc`).
+  sealed line format `CRABDOC 2` (`.crabdoc`; legacy `CRABDOC 1` still read).
 - **Sheets**: sparse cells, formula lexer/parser/evaluator
   (refs, `$` refs, ranges, `+ - * / ^ % &`, comparisons,
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
@@ -96,7 +96,7 @@ external dependencies, no telemetry):
   each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
-  own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
+  sealed own format `CRABSHEET 2` (`.crabsheet`; legacy `CRABSHEET 1` still read), frozen panes +
   AutoFilter (Leap-16 model, Leap-17 completion: per-column
   checkbox values + include-blanks *or* comparison/custom
   criteria (`>100`, `>=20 and <30`, contains/begins/ends/
@@ -143,7 +143,7 @@ external dependencies, no telemetry):
   (text box, rect, rounded rect, ellipse, triangle, line,
   arrow, bar chart with data), z-order reorder, duplicate/
   move/delete slides, speaker notes, outline export, undo/
-  redo, own format `CRABDECK 1` (`.crabdeck`).
+  redo, sealed own format `CRABDECK 2` (`.crabdeck`; legacy `CRABDECK 1` still read).
 - **UI**: one window, app switcher + ribbon (File/Home/
   Insert/… tabs with grouped tools), Writer ruler + navigation
   + style gallery + computed page count/thumbnails/scrollbar

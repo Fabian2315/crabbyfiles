@@ -1935,7 +1935,7 @@ fn parse_audio_entry(
     }
     let children = &body[children_at.min(body.len())..];
     let mut chan_layout: Option<u32> = None;
-    parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings)?;
+    parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings, 0)?;
     if let (Some(config), Some(tag)) = (&mut track.alac, chan_layout) {
         // Only claim a sibling layout that describes the
         // config's own channel count.
@@ -1968,7 +1968,15 @@ fn parse_audio_children(
     audio: &mut AudioTrackInfo,
     chan_layout: &mut Option<u32>,
     warnings: &mut Vec<String>,
+    depth: usize,
 ) -> Result<()> {
+    // `wave` wrappers nest recursively; a hostile entry with
+    // thousands of nested waves would overflow the stack
+    // (abort, not a catchable error). Real files nest at most
+    // a couple of levels.
+    if depth > 4 {
+        return invalid("audio sample entry: wave nesting too deep");
+    }
     for_each_child(children, "audio sample entry", &mut |typ, child| {
         match typ {
             b"esds" => {
@@ -2034,7 +2042,7 @@ fn parse_audio_children(
             b"btrt" => parse_btrt(child, track)?,
             b"wave" => {
                 // QuickTime wrapper around the real config boxes.
-                parse_audio_children(child, track, audio, chan_layout, warnings)?;
+                parse_audio_children(child, track, audio, chan_layout, warnings, depth + 1)?;
             }
             _ => {}
         }
@@ -2791,8 +2799,12 @@ impl AlacFrameIndex {
                     sample: frame.start_sample,
                     secs: frame.start_secs,
                 });
-                while next <= frame.start_secs {
-                    next += every_secs;
+                // Jump arithmetically (mirrors the AAC index):
+                // stepping by a tiny interval loops
+                // ~start_secs/every times.
+                next = every_secs * (frame.start_secs / every_secs).floor() + every_secs;
+                if next <= frame.start_secs {
+                    next = frame.start_secs + every_secs;
                 }
             }
         }
@@ -9620,5 +9632,46 @@ mod proof8_tests {
             "warnings: {:?}",
             info.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    #[test]
+    fn proof34_nested_wave_depth_capped() {
+        let mut nested = Vec::new();
+        for _ in 0..200 {
+            nested = bx(b"wave", &nested);
+        }
+        let mut body = vec![0u8; 28];
+        body[16..18].copy_from_slice(&2u16.to_be_bytes());
+        body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+        body.extend_from_slice(&nested);
+        let entry = bx(b"mp4a", &body);
+        let trak = trak(
+            tkhd(1, 1000, 0, 0),
+            mdhd(44100, 44100, "eng"),
+            hdlr(b"soun", "SoundHandler"),
+            vec![stsd(entry)],
+        );
+        let mut ftyp_body = b"isom".to_vec();
+        ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isomiso2mp41");
+        let data = [
+            bx(b"ftyp", &ftyp_body),
+            bx(b"moov", &[mvhd(1000, 1000), trak].concat()),
+        ]
+        .concat();
+        assert!(parse_mp4(&data).is_err(), "200-deep wave accepted");
+    }
+    #[test]
+    fn proof34_alac_cues_every_tiny_interval() {
+        let index = index_alac_frames(&sample_alac_m4a()).unwrap();
+        let cues = index.cues_every(1e-12);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[2].frame_index, 2);
     }
 }

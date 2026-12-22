@@ -107,7 +107,8 @@ fn valid_dims(w: u32, h: u32) -> bool {
 }
 fn new_canvas(w: u32, h: u32, bg: u32) -> Option<Canvas> {
     ensure(valid_dims(w, h))?;
-    let canvas = Canvas::new(w, h, bg);
+    // Alpha-0 background is canonical transparent black.
+    let canvas = Canvas::new(w, h, if bg >> 24 == 0 { 0 } else { bg });
     let ok = is_consistent_canvas(&canvas) && canvas.width == w && canvas.height == h;
     ok.then_some(canvas)
 }
@@ -130,14 +131,34 @@ fn coord_ok(x: f64, y: f64, cap: f64) -> bool {
 }
 /// Lerp two ARGB colours; `t` clamped, non-finite yields `a`.
 fn lerp_argb(a: u32, b: u32, t: f64) -> u32 {
+    // Premultiplied interpolation (proof round 6): stored
+    // RGB under alpha 0 is invisible and must not lighten
+    // the result; alpha-0 results are canonical.
+    let a = if a >> 24 == 0 { 0 } else { a };
     if !t.is_finite() {
         return a;
     }
     let t = t.clamp(0.0, 1.0);
-    [24, 16, 8, 0].iter().fold(0u32, |out, shift| {
-        let (ca, cb) = (((a >> shift) & 0xFF) as f64, ((b >> shift) & 0xFF) as f64);
-        out | ((ca + (cb - ca) * t).round() as u32) << shift
-    })
+    let premul = |c: u32| -> [f64; 4] {
+        let alpha = (c >> 24) as f64;
+        [
+            alpha,
+            ((c >> 16) & 0xFF) as f64 * alpha / 255.0,
+            ((c >> 8) & 0xFF) as f64 * alpha / 255.0,
+            (c & 0xFF) as f64 * alpha / 255.0,
+        ]
+    };
+    let (pa, pb) = (premul(a), premul(b));
+    let mut mixed = [0f64; 4];
+    for i in 0..4 {
+        mixed[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    let alpha = mixed[0].round().clamp(0.0, 255.0) as u32;
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |v: f64| (v * 255.0 / mixed[0]).round().clamp(0.0, 255.0) as u32;
+    (alpha << 24) | (channel(mixed[1]) << 16) | (channel(mixed[2]) << 8) | channel(mixed[3])
 }
 
 /// Fit `bounds` into a canvas with margin, preserving aspect;
@@ -209,20 +230,23 @@ impl LSystem {
                 .iter()
                 .all(|(_, r)| r.chars().count() <= MAX_LSYSTEM_RULE_LEN)
     }
-    fn replacement(&self, symbol: char) -> Option<&str> {
-        let hit = |r: &&(char, String)| r.0 == symbol;
-        self.rules.iter().find(hit).map(|(_, r)| r.as_str())
+    fn replacement_map(&self) -> std::collections::HashMap<char, &str> {
+        // Built once per expansion: a linear rule scan per
+        // symbol made stable 1M-char expansions with 64 rules
+        // do billions of comparisons (proof round 6).
+        self.rules.iter().map(|(s, r)| (*s, r.as_str())).collect()
     }
     /// Expand `iterations` rounds (`0` returns the axiom). Each
     /// next length is charged against [`MAX_LSYSTEM_LEN`] *before*
     /// allocating, so exponential grammars are refused.
     pub fn expand(&self, iterations: u32) -> Option<String> {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
+        let replacements = self.replacement_map();
         let mut current = self.axiom.clone();
         for _ in 0..iterations {
             let (mut chars, mut bytes) = (0usize, 0usize);
             for symbol in current.chars() {
-                let (c, b) = match self.replacement(symbol) {
+                let (c, b) = match replacements.get(&symbol) {
                     Some(r) => (r.chars().count(), r.len()),
                     None => (1, symbol.len_utf8()),
                 };
@@ -232,7 +256,7 @@ impl LSystem {
             }
             let mut next = String::with_capacity(bytes);
             for symbol in current.chars() {
-                match self.replacement(symbol) {
+                match replacements.get(&symbol) {
                     Some(r) => next.push_str(r),
                     None => next.push(symbol),
                 }
@@ -273,20 +297,19 @@ impl StochasticLSystem {
     /// bounding allocation by [`MAX_LSYSTEM_LEN`] plus one rule.
     pub fn expand_stochastic(&self, iterations: u32, seed: u64) -> Option<String> {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
+        let rule_map: std::collections::HashMap<char, &Vec<(f64, String)>> =
+            self.rules.iter().map(|(s, a)| (*s, a)).collect();
         let mut rng = Rng::new(seed);
         let mut current = self.axiom.clone();
         for _ in 0..iterations {
             let mut next = String::new();
             let mut next_chars = 0usize;
             for symbol in current.chars() {
-                let hit = |r: &&(char, Vec<(f64, String)>)| r.0 == symbol;
-                let alts = self.rules.iter().find(hit).map(|(_, a)| a);
-                let owned;
-                let piece: &str = match alts {
-                    None => {
-                        owned = symbol.to_string();
-                        &owned
-                    }
+                let alts = rule_map.get(&symbol).copied();
+                // Unruled symbols copy through without an
+                // allocation per symbol.
+                let piece: Option<&str> = match alts {
+                    None => None,
                     Some(alts) => {
                         let total: f64 = alts.iter().map(|(w, _)| w).sum();
                         let mut pick = rng.next_f64() * total;
@@ -298,12 +321,15 @@ impl StochasticLSystem {
                             }
                             pick -= weight;
                         }
-                        chosen
+                        Some(chosen.as_str())
                     }
                 };
-                next_chars += piece.chars().count();
+                next_chars += piece.map_or(1, |p| p.chars().count());
                 ensure(next_chars <= MAX_LSYSTEM_LEN)?;
-                next.push_str(piece);
+                match piece {
+                    Some(p) => next.push_str(p),
+                    None => next.push(symbol),
+                }
             }
             current = next;
         }
@@ -1063,6 +1089,14 @@ impl FractalField {
                 .smooth
                 .iter()
                 .all(|v| v.is_finite() && *v >= 0.0 && *v <= cap)
+            // Interior pixels carry smooth == max_iter by
+            // construction; anything else is a forged field
+            // fractal_stats would report on as real.
+            && self
+                .smooth
+                .iter()
+                .zip(&self.interior)
+                .all(|(v, &inside)| !inside || (*v - cap).abs() <= 1.0e-9)
     }
 }
 

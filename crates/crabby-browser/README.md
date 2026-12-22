@@ -259,8 +259,13 @@ Real today:
   bars take no layout space, negative (left/top) overflow is
   not scrollable, inline-block baseline is approximated by
   the bottom margin edge, `contain` is not parsed (so it
-  cannot disable body propagation), and `scrollTop` etc.
-  are not exposed to JS yet.
+  cannot disable body propagation). JS sees the boxes:
+  `el.scrollTop/scrollLeft` read/write, `el.scrollTo/
+  scroll/scrollBy`, shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` (0 until first layout sync; no
+  forced layout), and coalesced non-bubbling `scroll`/
+  `scrollend` events for programmatic and wheel/drag
+  scrolls; smooth behavior applies instantly.
 - **Service workers** (Leap-17/18/19, `src/service_worker.rs` +
   `src/js.rs`): wired in secure contexts (https, localhost
   http) -- `navigator.serviceWorker.register/getRegistration(s)/

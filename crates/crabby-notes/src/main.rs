@@ -302,7 +302,7 @@ impl Text {
     }
 }
 
-// ---------- palette: navy chrome, paper content, crab accent ----------
+// ---------- palette: shared suite tokens (neutral OS chrome) ----------
 #[derive(Clone, Copy)]
 struct Pal {
     chrome: Color,
@@ -317,6 +317,14 @@ struct Pal {
     chip: Color,
     code_bg: Color,
     field: Color,
+    on_chrome: Color,
+    on_chrome_muted: Color,
+    divider: Color,
+    hover: Color,
+    accent: Color,
+    accent_ink: Color,
+    accent_soft: Color,
+    border_strong: Color,
 }
 fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
@@ -338,6 +346,14 @@ fn palette_from(pal: suite::Pal) -> Pal {
         chip: pal.chip,
         code_bg: pal.surface1,
         field: pal.field,
+        on_chrome: pal.on_chrome,
+        on_chrome_muted: pal.on_chrome_muted,
+        divider: pal.divider,
+        hover: pal.hover,
+        accent: pal.accent,
+        accent_ink: pal.accent_ink,
+        accent_soft: pal.accent_soft,
+        border_strong: pal.border_strong,
     }
 }
 
@@ -3205,13 +3221,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     // Background.
     if glass {
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, hex(0x1d3d63), hex(0x0a1626));
-        p.circle(Point::new(w - 140.0, 60.0), 190.0, CRAB.with_alpha(52));
-        p.circle(
-            Point::new(120.0, h - 40.0),
-            220.0,
-            Color::rgb(0x1f, 0x9d, 0x6b).with_alpha(44),
-        );
+        let spal = app.a11y.palette(kind);
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, spal.bg_top, spal.bg_bottom);
     } else {
         p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.list_bg);
     }
@@ -3225,18 +3236,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_panel(app, text, &mut p, &l, &pal);
     }
 
-    // Status bar: opaque in every theme.
-    let status_bg = if glass { hex(0x10243e) } else { pal.chrome };
-    p.fill_rect(l.status, status_bg);
+    // Status bar: flat chrome + hairline divider.
+    p.fill_rect(l.status, pal.chrome);
+    p.fill_rect(Rect::new(0.0, l.status.y(), w, 1.0), pal.divider);
     let status = text.fit(&app.status, 12.0, (w - 470.0).max(80.0));
-    text.draw(
-        &mut p,
-        &status,
-        14.0,
-        h - 10.0,
-        12.0,
-        Color::WHITE.with_alpha(215),
-    );
+    text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     let right = if app.demo {
         "Demo data  ·  Ctrl+N new  ·  Ctrl+F search"
     } else {
@@ -3249,7 +3253,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w - rw - 14.0,
         h - 10.0,
         12.0,
-        Color::WHITE.with_alpha(165),
+        pal.on_chrome_muted,
     );
     // One registry for pointer, keyboard and AT: register
     // this frame's controls, sync focus, paint the ring on
@@ -3280,18 +3284,16 @@ fn draw_titlebar(
     w: f32,
 ) {
     chrome_panel(p, l.title, pal.chrome, glass);
-    p.fill_rect(
-        Rect::new(0.0, title_h() - 1.0, w, 1.0),
-        Color::WHITE.with_alpha(38),
-    );
-    crab_mark(p, Point::new(38.0, 27.0), 11.0);
-    text.draw_styled(p, "Crabby Notes", 66.0, 33.0, 17.0, Color::WHITE, true);
-    let mut x = 66.0 + text.width("Crabby Notes", 17.0) + 14.0;
+    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.divider);
+    let cy = title_h() / 2.0;
+    crab_mark(p, Point::new(38.0, cy), 11.0);
+    text.draw_styled(p, "Crabby Notes", 66.0, cy + 6.0, 16.0, pal.on_chrome, true);
+    let mut x = 66.0 + text.width("Crabby Notes", 16.0) + 14.0;
     if app.demo {
         let label = "DEMO DATA";
         let bw = text.width(label, 10.5) + 16.0;
-        p.rounded_rect(Rect::new(x, 16.0, bw, 20.0), 10.0, CRAB);
-        text.draw_styled(p, label, x + 8.0, 30.0, 10.5, Color::WHITE, true);
+        p.rounded_rect(Rect::new(x, cy - 10.0, bw, 20.0), 10.0, pal.accent);
+        text.draw_styled(p, label, x + 8.0, cy + 3.5, 10.5, Color::WHITE, true);
         x += bw + 12.0;
     }
     let sub = text.fit(
@@ -3300,11 +3302,12 @@ fn draw_titlebar(
         (w - 560.0).max(0.0),
     );
     if !sub.is_empty() && x + text.width(&sub, 12.5) < w - 262.0 {
-        text.draw(p, &sub, x, 32.0, 12.5, Color::WHITE.with_alpha(175));
+        text.draw(p, &sub, x, cy + 4.5, 12.5, pal.on_chrome_muted);
     }
     // Theme segmented control.
-    let track = Rect::new(w - 254.0, 9.0, 240.0, 34.0);
-    p.rounded_rect(track, 9.0, Color::WHITE.with_alpha(28));
+    let track = Rect::new(w - 254.0, cy - 17.0, 240.0, 34.0);
+    p.rounded_rect(track, 8.0, pal.chip);
+    p.border(track, 8.0, 1.0, pal.divider);
     for (i, (label, kind)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -3316,15 +3319,10 @@ fn draw_titlebar(
         let r = theme_seg_rect(i, w);
         let active = app.theme.kind == *kind;
         if active {
-            suite::button_surface(
-                p,
-                r,
-                suite::Btn::Accent,
-                &app.a11y.palette(app.theme.kind),
-                suite::BtnState::default(),
-            );
+            p.rounded_rect(r, 6.0, pal.paper);
+            p.border(r, 6.0, 1.0, pal.border_strong);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 7.0, Color::WHITE.with_alpha(34));
+            p.rounded_rect(r, 6.0, pal.hover);
         }
         let tw = text.width(label, 13.0);
         text.draw_styled(
@@ -3333,7 +3331,11 @@ fn draw_titlebar(
             r.center().x - tw / 2.0,
             r.center().y + 4.5,
             13.0,
-            Color::WHITE,
+            if active {
+                pal.on_chrome
+            } else {
+                pal.on_chrome_muted
+            },
             active,
         );
     }
@@ -3344,6 +3346,7 @@ fn nav_row(
     text: &Text,
     p: &mut Painter,
     l: &Layout,
+    pal: &Pal,
     y: f32,
     view: View,
     label: &str,
@@ -3359,15 +3362,16 @@ fn nav_row(
     );
     let active = app.view == view && app.query.trim().is_empty();
     if active {
-        suite::button_surface(
-            p,
-            r,
-            suite::Btn::Accent,
-            &app.a11y.palette(app.theme.kind),
-            suite::BtnState::default(),
+        // Explorer nav selection: soft tint + accent bar,
+        // not a full saturated fill.
+        p.rounded_rect(r, 6.0, pal.accent_soft);
+        p.rounded_rect(
+            Rect::new(r.x() + 3.0, r.y() + 7.0, 3.0, (r.height() - 14.0).max(4.0)),
+            1.5,
+            pal.accent_ink,
         );
     } else if r.contains(app.hover) {
-        p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(30));
+        p.rounded_rect(r, 6.0, pal.hover);
     }
     if let Some(dot) = dot {
         p.circle(Point::new(r.x() + 20.0, r.center().y), 6.0, dot);
@@ -3375,7 +3379,7 @@ fn nav_row(
             Point::new(r.x() + 20.0, r.center().y),
             6.0,
             1.2,
-            Color::WHITE.with_alpha(90),
+            pal.border_strong,
         );
     } else if let Some(kind) = icon_kind {
         icon(
@@ -3383,7 +3387,7 @@ fn nav_row(
             kind,
             Point::new(r.x() + 20.0, r.center().y),
             8.0,
-            Color::WHITE.with_alpha(225),
+            pal.on_chrome,
         );
     }
     let label = text.fit(label, 13.5, r.width() - 84.0);
@@ -3393,7 +3397,7 @@ fn nav_row(
         r.x() + 38.0,
         r.center().y + 4.5,
         13.5,
-        Color::WHITE,
+        pal.on_chrome,
         active,
     );
     let count_s = count.to_string();
@@ -3404,13 +3408,13 @@ fn nav_row(
         r.right() - cw - 12.0,
         r.center().y + 4.0,
         12.0,
-        Color::WHITE.with_alpha(180),
+        pal.on_chrome_muted,
     );
     app.nav_rects.push((r, view));
 }
 
-fn section_label(text: &Text, p: &mut Painter, x: f32, y: f32, label: &str) {
-    text.draw_styled(p, label, x, y, 10.5, Color::WHITE.with_alpha(150), true);
+fn section_label(text: &Text, p: &mut Painter, pal: &Pal, x: f32, y: f32, label: &str) {
+    text.draw_styled(p, label, x, y, 10.5, pal.on_chrome_muted, true);
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
@@ -3422,7 +3426,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             1.0,
             l.sidebar.height(),
         ),
-        Color::WHITE.with_alpha(30),
+        pal.divider,
     );
     app.nav_rects.clear();
     let x = l.sidebar.x() + 20.0;
@@ -3431,6 +3435,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     section_label(
         text,
         p,
+        pal,
         x,
         y + 10.0,
         &app.tr(ChromeKey::Library).to_uppercase(),
@@ -3444,30 +3449,31 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     ];
     for (view, label, ic) in rows {
         let count = app.store.count(&view);
-        nav_row(app, text, p, l, y, view, label, count, Some(ic), None);
+        nav_row(app, text, p, l, pal, y, view, label, count, Some(ic), None);
         y += nav_row_h() + 4.0;
     }
 
     y += 12.0;
-    section_label(text, p, x, y + 10.0, app.tr(ChromeKey::Notebooks));
+    section_label(text, p, pal, x, y + 10.0, app.tr(ChromeKey::Notebooks));
     let nb_rect = new_notebook_rect(l.sidebar, y);
     app.new_notebook_rect = Some(nb_rect);
     p.rounded_rect(
         nb_rect,
-        7.0,
+        6.0,
         if nb_rect.contains(app.hover) {
-            Color::WHITE.with_alpha(52)
+            pal.hover
         } else {
-            Color::WHITE.with_alpha(28)
+            pal.chip
         },
     );
+    p.border(nb_rect, 6.0, 1.0, pal.divider);
     text.draw_styled(
         p,
         app.tr(ChromeKey::NewNotebook),
         nb_rect.x() + 10.0,
         nb_rect.center().y + 4.0,
         11.5,
-        Color::WHITE,
+        pal.on_chrome,
         true,
     );
     y += 22.0;
@@ -3479,7 +3485,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             x + 8.0,
             y + 18.0,
             12.5,
-            Color::WHITE.with_alpha(150),
+            pal.on_chrome_muted,
         );
         y += 30.0;
     }
@@ -3490,6 +3496,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             text,
             p,
             l,
+            pal,
             y,
             View::Notebook(nb.id),
             &nb.name,
@@ -3501,7 +3508,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     }
 
     y += 12.0;
-    section_label(text, p, x, y + 10.0, app.tr(ChromeKey::Tags));
+    section_label(text, p, pal, x, y + 10.0, app.tr(ChromeKey::Tags));
     y += 22.0;
     let tags = app.store.tag_counts();
     if tags.is_empty() {
@@ -3511,7 +3518,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             x + 8.0,
             y + 18.0,
             12.5,
-            Color::WHITE.with_alpha(150),
+            pal.on_chrome_muted,
         );
         y += 30.0;
     }
@@ -3524,6 +3531,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             text,
             p,
             l,
+            pal,
             y,
             View::Tag(tag.clone()),
             &format!("#{tag}"),
@@ -3543,7 +3551,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             l.sidebar.width() - 32.0,
             1.0,
         ),
-        Color::WHITE.with_alpha(34),
+        pal.divider,
     );
     let archived = app.store.count(&View::Archived);
     nav_row(
@@ -3551,6 +3559,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         text,
         p,
         l,
+        pal,
         bottom,
         View::Archived,
         app.tr(ChromeKey::Archived),
@@ -3564,6 +3573,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         text,
         p,
         l,
+        pal,
         bottom + nav_row_h() + 6.0,
         View::Trash,
         app.tr(ChromeKey::Trash),
@@ -3649,9 +3659,9 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         nr,
         8.0,
         if nr.contains(app.hover) {
-            CRAB.lerp(Color::WHITE, 0.12)
+            pal.accent_ink
         } else {
-            CRAB
+            pal.accent
         },
     );
     icon(

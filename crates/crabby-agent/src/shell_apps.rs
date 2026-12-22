@@ -7576,8 +7576,12 @@ impl SemanticApp for QuickSettingsApp {
                     "bluetooth" => self.api.state.bluetooth,
                     "airplane" => self.api.state.airplane,
                     "dnd" => self.api.state.dnd,
-                    "night_light" => self.api.state.night_light,
-                    "dark_mode" => self.api.state.dark_mode,
+                    // Toggle::id spells these with hyphens; the
+                    // state JSON keys use underscores. Accept
+                    // both so the captured previous value (and
+                    // therefore the undo token) is exact.
+                    "night-light" | "night_light" => self.api.state.night_light,
+                    "dark-mode" | "dark_mode" => self.api.state.dark_mode,
                     _ => false,
                 };
                 let message = self
@@ -11129,6 +11133,11 @@ mod tests {
     fn settings_journal_undo_redo_through_registry() {
         let mut registry = registry_with("settings.*");
         registry.set_trust_client_confirmation(true);
+        // settings.set is host-confirmation-only: client-asserted
+        // confirmation alone is refused (see
+        // settings_sensitive_gate_through_registry), so the
+        // journal flow needs the host prompt approval.
+        registry.set_prompt(Box::new(|_| true));
         let confirmed = CallOptions {
             dry_run: false,
             confirmed: true,

@@ -14,19 +14,73 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     if t.chars().count() > m {
         return Err(format!("{w} over {m} chars; refusing"));
     }
-    if t.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if t.chars().any(|c| {
+        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
+    }) {
         return Err(format!("{w} holds control or separator characters"));
     }
-    let l = t.to_ascii_lowercase();
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let l: String = t
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     for x in [
         "password=",
         "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
         "token=",
+        "token:",
         "secret=",
+        "secret:",
         "api_key=",
+        "api_key:",
         "apikey=",
-        "private key",
-        "bearer ",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
     ] {
         if l.contains(x) {
             return Err(format!(
@@ -34,23 +88,42 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
             ));
         }
     }
-    if let Some(p) = l.find("://") {
-        let a = l[p + 3..].split('/').next().unwrap_or("");
-        if a.contains('@') {
-            return Err(format!("{w} carries URL credentials; refusing"));
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(p) = l.find(marker) {
+            let a = l[p + marker.len()..].split('/').next().unwrap_or("");
+            if a.contains('@') || a.contains("%40") {
+                return Err(format!("{w} carries URL credentials; refusing"));
+            }
         }
     }
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    t.trim()
-        .parse()
+    // Canonical decimal only (after spec-field trimming):
+    // no sign, no leading zeros -- "+7"/"007" are not shapes
+    // the writer emits and must not alias the same value.
+    let t = t.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) || (t.len() > 1 && t.starts_with('0'))
+    {
+        return Err(format!("{w} wants a number, got {t:?}"));
+    }
+    t.parse()
         .map_err(|_| format!("{w} wants a number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    t.trim()
-        .parse()
+    let t = t.trim();
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || t == "-0"
+    {
+        return Err(format!("{w} wants a whole number, got {t:?}"));
+    }
+    t.parse()
         .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
@@ -60,21 +133,22 @@ fn esc(t: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(t: &str) -> Result<String, String> {
+    // Only the escapes `esc` emits, in canonical uppercase:
+    // a percent-escape of an ordinary byte (%50 = 'P') or a
+    // lowercase/foreign escape is a spliced file, not ours.
     let b = t.as_bytes();
     let mut o = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return Err("bad escape".into());
-            }
-            o.push(
-                u8::from_str_radix(
-                    std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| "bad escape".to_string())?,
-                    16,
-                )
-                .map_err(|_| "bad escape".to_string())?,
-            );
+            let code = t.get(i + 1..i + 3).ok_or("bad escape")?;
+            o.push(match code {
+                "25" => b'%',
+                "7C" => b'|',
+                "0A" => b'\n',
+                "0D" => b'\r',
+                _ => return Err("bad escape".into()),
+            });
             i += 3
         } else {
             o.push(b[i]);
@@ -188,7 +262,10 @@ impl TextBoxesBook {
         }
         for (i, e) in self.entries.iter().enumerate() {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if self.entries[..i]
+                .iter()
+                .any(|x| x.name.to_lowercase() == e.name.to_lowercase())
+            {
                 return Err(format!(
                     "text_boxes {} recorded twice; refusing duplicate",
                     e.name
@@ -202,15 +279,23 @@ impl TextBoxesBook {
         if self.entries.len() >= MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        if self.entries.iter().any(|x| x.name == e.name) {
+        if self
+            .entries
+            .iter()
+            .any(|x| x.name.to_lowercase() == e.name.to_lowercase())
+        {
             return Err(format!(
                 "text_boxes {} already recorded; refusing duplicate",
                 e.name
             ));
         }
+        self.validate()?;
         let l = e.line();
         self.entries.push(e);
-        self.validate()?;
+        if let Err(err) = self.validate() {
+            self.entries.pop();
+            return Err(err);
+        }
         Ok(l)
     }
     pub fn parse_spec(owner: &str, header: &str, entries: &str) -> Result<Self, String> {
@@ -233,17 +318,24 @@ impl TextBoxesBook {
             let (k, v) = rest
                 .rsplit_once(':')
                 .ok_or("state step wants state:<key>:<state>")?;
+            self.validate()?;
             let e = self
                 .entries
                 .iter_mut()
                 .find(|e| e.name == k)
                 .ok_or_else(|| format!("no text_boxes {k} recorded; refusing"))?;
+            let original = e.clone();
             let mut c = e.clone();
             c.state = v.trim().into();
             c.validate()?;
             *e = c;
             let l = e.line();
-            self.validate()?;
+            if let Err(err) = self.validate() {
+                if let Some(e) = self.entries.iter_mut().find(|e| e.name == k) {
+                    *e = original;
+                }
+                return Err(err);
+            }
             return Ok(vec![
                 format!("Updated {l} in {:?}.", self.owner),
                 "Recorded model only: no document was read and no box was placed.".into(),
@@ -272,6 +364,12 @@ impl TextBoxesBook {
             }
             if e.state == "draft" {
                 l.push(format!("draft: text box {} is unplaced", e.name))
+            }
+            if self.header == 0 && e.state == "placed" {
+                l.push(format!(
+                    "too-wide: text box {} placed with no page width recorded",
+                    e.name
+                ))
             }
             if self.header > 0 && e.width > self.header {
                 l.push(format!(
@@ -370,6 +468,9 @@ impl TextBoxesBook {
         }
         let b = book.ok_or("no book record")?;
         b.validate()?;
+        if !text.ends_with('\n') || text.contains('\r') || b.encode() != text {
+            return Err("non-canonical file shape; refusing".into());
+        }
         Ok(b)
     }
 }

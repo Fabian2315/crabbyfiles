@@ -483,10 +483,7 @@ impl StackLayer {
         StackLayer::Fullscreen,
     ];
     pub fn from_label(s: &str) -> Option<StackLayer> {
-        StackLayer::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        StackLayer::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -981,5 +978,19 @@ mod proof3_tests {
             total_overlap(area, &[Geo::new(0, 0, i32::MAX, i32::MAX); 4]),
             4 * 1920 * 1080
         );
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_stack_layer_label_exact() {
+        for bad in ["above", "Above", "fullscreen", "Desktop ", "Dock "] {
+            assert_eq!(StackLayer::from_label(bad), None, "{bad:?}");
+        }
+        for l in StackLayer::ALL {
+            assert_eq!(StackLayer::from_label(l.label()), Some(l));
+        }
     }
 }

@@ -130,34 +130,37 @@ pub fn placement_cells(
     want_cols: Option<u32>,
     want_rows: Option<u32>,
 ) -> (u32, u32) {
-    let cw = cell_w.max(1) as u64;
-    let ch = cell_h.max(1) as u64;
-    let natural_cols = ((w as u64).div_ceil(cw)).max(1);
-    let natural_rows = ((h as u64).div_ceil(ch)).max(1);
+    // u128 throughout: direct callers are not parser-capped,
+    // and c * cell_w * h overflows u64 at u32 extremes
+    // (proof round 4). The result is clamped below anyway.
+    let cw = u128::from(cell_w.max(1));
+    let ch = u128::from(cell_h.max(1));
+    let natural_cols = u128::from(w).div_ceil(cw).max(1);
+    let natural_rows = u128::from(h).div_ceil(ch).max(1);
     let (cols, rows) = match (want_cols, want_rows) {
-        (Some(c), Some(r)) => (c as u64, r as u64),
+        (Some(c), Some(r)) => (u128::from(c), u128::from(r)),
         (Some(c), None) => {
             // rows = cols * cell_w * h / (w * cell_h)
             let rows = if w == 0 {
                 natural_rows
             } else {
-                (c as u64 * cw * h as u64).div_ceil(w as u64 * ch)
+                (u128::from(c) * cw * u128::from(h)).div_ceil(u128::from(w) * ch)
             };
-            (c as u64, rows)
+            (u128::from(c), rows)
         }
         (None, Some(r)) => {
             let cols = if h == 0 {
                 natural_cols
             } else {
-                (r as u64 * ch * w as u64).div_ceil(h as u64 * cw)
+                (u128::from(r) * ch * u128::from(w)).div_ceil(u128::from(h) * cw)
             };
-            (cols, r as u64)
+            (cols, u128::from(r))
         }
         (None, None) => (natural_cols, natural_rows),
     };
     (
-        cols.clamp(1, MAX_PLACEMENT_CELLS as u64) as u32,
-        rows.clamp(1, MAX_PLACEMENT_CELLS as u64) as u32,
+        cols.clamp(1, u128::from(MAX_PLACEMENT_CELLS)) as u32,
+        rows.clamp(1, u128::from(MAX_PLACEMENT_CELLS)) as u32,
     )
 }
 
@@ -912,7 +915,11 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
         Err(e) => format!("EINVAL:{e}"),
     };
     // Error text is ours, but keep the reply single-line safe.
-    let body: String = body.chars().filter(|c| !c.is_control()).take(120).collect();
+    let body: String = body
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(120)
+        .collect();
     Some(format!("\x1b_Gi={id};{body}\x1b\\").into_bytes())
 }
 
@@ -942,8 +949,17 @@ impl KittyAssembler {
         self.decoded_total = 0;
     }
     pub fn feed(&mut self, chunk: KittyCommand) -> Result<Option<KittyCommand>, GraphicsError> {
-        if self.pending.is_none() && !chunk.more_chunks {
-            return Ok(Some(chunk)); // single-shot
+        if self.pending.is_none() {
+            if chunk.continuation {
+                // Orphan continuation: geometry lived on a
+                // head we never saw; refuse, don't invent it.
+                return Err(GraphicsError::Malformed(
+                    "kitty continuation chunk with no transmission in progress",
+                ));
+            }
+            if !chunk.more_chunks {
+                return Ok(Some(chunk)); // single-shot
+            }
         }
         match &mut self.pending {
             None => {
@@ -953,6 +969,19 @@ impl KittyAssembler {
                 Ok(None)
             }
             Some(head) => {
+                // Only a continuation chunk may continue a
+                // transmission (proof round 4): a delete or a
+                // fresh transmission arriving mid-stream was
+                // swallowed as payload, its action/geometry
+                // silently lost. Refuse and abandon, so the
+                // caller can re-feed the chunk as its own
+                // command if it still wants it.
+                if !chunk.continuation {
+                    self.abandon();
+                    return Err(GraphicsError::Malformed(
+                        "non-continuation kitty chunk during chunked transmission",
+                    ));
+                }
                 // Continuation chunks carry only m= (and payload)
                 // per spec; an id, if present, must agree.
                 if let (Some(a), Some(b)) = (head.image_id, chunk.image_id) {

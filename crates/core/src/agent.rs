@@ -3719,6 +3719,21 @@ impl Agent {
                 dest,
                 conflict,
             } => {
+                // Agent contract is per-item: Fail/Skip see any
+                // existing destination (folder included) as a
+                // conflict/skip, even though ops copy merges
+                // folder-into-folder for the host UI.
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    match conflict {
+                        AgentConflict::Fail => {
+                            return Err(OpError::Conflict(dest.clone()).into());
+                        }
+                        AgentConflict::Skip => {
+                            return Ok(AgentResponse::Copied { src, dest: None });
+                        }
+                        AgentConflict::Rename => {}
+                    }
+                }
                 let actual = copy_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
                 if let Some(actual) = &actual {
                     self.push_record(Record::Copy {

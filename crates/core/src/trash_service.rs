@@ -157,7 +157,7 @@ pub fn parse_deletion_date(s: &str) -> Option<i64> {
 /// (negative ages clamp to 0: a clock-skewed future date is
 /// "today", never a negative retention input).
 pub fn trash_age_days(deleted_unix: i64, now_unix: i64) -> i64 {
-    (now_unix - deleted_unix).max(0) / 86_400
+    now_unix.saturating_sub(deleted_unix).max(0) / 86_400
 }
 
 impl TrashItem {
@@ -196,14 +196,16 @@ pub struct TrashSize {
 /// one file of its own link length, never its target's tree).
 pub fn trash_payload_size(path: &Path, max_entries: usize) -> TrashSize {
     let mut size = TrashSize::default();
+    if max_entries == 0 {
+        size.truncated = true;
+        return size;
+    }
+    // Count entries as they are queued, not as they are popped:
+    // one folder with millions of children must not stack them
+    // all before the bound is noticed.
     let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
-    let mut visited = 0usize;
+    let mut queued = 1usize;
     while let Some(current) = stack.pop() {
-        visited += 1;
-        if visited > max_entries {
-            size.truncated = true;
-            break;
-        }
         let Ok(meta) = fs::symlink_metadata(&current) else {
             continue;
         };
@@ -211,6 +213,11 @@ pub fn trash_payload_size(path: &Path, max_entries: usize) -> TrashSize {
             size.dirs += 1;
             if let Ok(entries) = fs::read_dir(&current) {
                 for entry in entries.flatten() {
+                    if queued >= max_entries {
+                        size.truncated = true;
+                        break;
+                    }
+                    queued += 1;
                     stack.push(entry.path());
                 }
             }
@@ -356,7 +363,14 @@ impl PrunePlan {
     pub fn fingerprint(&self) -> String {
         let mut material = String::new();
         for c in &self.candidates {
-            material.push_str(&format!("{}\t{}\t{}\n", c.name, c.deletion_date, c.bytes));
+            material.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{:?}\n",
+                c.name,
+                c.original_path.display(),
+                c.deletion_date,
+                c.bytes,
+                c.reason
+            ));
         }
         crate::sha256::sha256_hex(material.as_bytes())
     }
@@ -420,7 +434,13 @@ pub fn parse_directorysizes(content: &str) -> Vec<DirectorySize> {
         let name = percent_decode_path(name.trim())
             .to_string_lossy()
             .into_owned();
-        if name.is_empty() || name.contains('/') || name.contains('\\') {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || !valid_directorysizes_stamp(stamp.trim())
+        {
             continue;
         }
         out.push(DirectorySize {
@@ -432,13 +452,29 @@ pub fn parse_directorysizes(content: &str) -> Vec<DirectorySize> {
     out
 }
 
+fn valid_directorysizes_stamp(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    b.len() == 15
+        && b[8] == b'T'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+}
+
 pub fn format_directorysizes(entries: &[DirectorySize]) -> String {
     let mut out = String::new();
     for e in entries {
+        // A stamp is one token on one line; anything else would
+        // inject extra cache lines. Emit the epoch stamp instead.
+        let stamp = if valid_directorysizes_stamp(&e.stamp) {
+            e.stamp.as_str()
+        } else {
+            "19700101T000000"
+        };
         out.push_str(&format!(
             "{} {} {}\n",
             e.bytes,
-            e.stamp,
+            stamp,
             percent_encode_path(Path::new(&e.name))
         ));
     }
@@ -568,7 +604,13 @@ pub fn parse_recycle_info(bytes: &[u8]) -> Option<RecycleInfo> {
 /// never writes these into a real bin).
 pub fn encode_recycle_info_v2(original_size: u64, deleted_unix: i64, path: &str) -> Vec<u8> {
     const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
-    let filetime = ((deleted_unix + EPOCH_DIFF_SECS).max(0) as u64) * 10_000_000;
+    let secs = deleted_unix
+        .saturating_add(EPOCH_DIFF_SECS)
+        .clamp(0, (u64::MAX / 10_000_000) as i64);
+    let filetime = (secs as u64) * 10_000_000;
+    // An interior NUL would truncate the path on parse; encode
+    // only up to it so encode/parse round-trip honestly.
+    let path = path.split('\0').next().unwrap_or("");
     let units: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut out = Vec::with_capacity(28 + units.len() * 2);
     out.extend_from_slice(&2u64.to_le_bytes());
@@ -726,8 +768,16 @@ impl Trash {
     /// Restore with an explicit conflict policy.
     pub fn restore_with(&self, name: &str, policy: RestorePolicy) -> io::Result<PathBuf> {
         let item = self.find(name)?;
+        if policy == RestorePolicy::Fail && Self::occupied(&item.original_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", item.original_path.display()),
+            ));
+        }
         if let Some(parent) = item.original_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let dest = if !Self::occupied(&item.original_path) {
             item.original_path.clone()
@@ -800,6 +850,12 @@ impl Trash {
     /// file name, unique-sibling on conflict).
     pub fn restore_to(&self, name: &str, dest_dir: &Path) -> io::Result<PathBuf> {
         let item = self.find(name)?;
+        if crate::ops::is_same_or_descendant(dest_dir, &item.trashed_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restore destination is inside the trashed item",
+            ));
+        }
         fs::create_dir_all(dest_dir)?;
         let wanted = dest_dir.join(item.original_name());
         let dest = if Self::occupied(&wanted) {
@@ -855,7 +911,9 @@ impl Trash {
         let mut entries = self.entries(TrashSort::DeletedOldest)?;
         // Oldest first for cap pruning; undated sort last.
         entries.sort_by_key(|e| e.deleted_unix.unwrap_or(i64::MAX));
-        let total_bytes: u64 = entries.iter().map(|e| e.size.bytes).sum();
+        let total_bytes: u64 = entries
+            .iter()
+            .fold(0u64, |a, e| a.saturating_add(e.size.bytes));
         let mut plan = PrunePlan {
             kept_items: entries.len(),
             kept_bytes: total_bytes,
@@ -867,9 +925,9 @@ impl Trash {
         let mut chosen: HashSet<String> = HashSet::new();
         let mut add = |plan: &mut PrunePlan, entry: &TrashEntry, reason: PruneReason| {
             if chosen.insert(entry.item.name.clone()) {
-                plan.bytes_to_reclaim += entry.size.bytes;
-                plan.kept_items -= 1;
-                plan.kept_bytes -= entry.size.bytes;
+                plan.bytes_to_reclaim = plan.bytes_to_reclaim.saturating_add(entry.size.bytes);
+                plan.kept_items = plan.kept_items.saturating_sub(1);
+                plan.kept_bytes = plan.kept_bytes.saturating_sub(entry.size.bytes);
                 plan.candidates.push(PruneCandidate {
                     name: entry.item.name.clone(),
                     original_path: entry.item.original_path.clone(),
@@ -879,7 +937,7 @@ impl Trash {
                 });
             }
         };
-        if let Some(max_age) = policy.max_age_days {
+        if let Some(max_age) = policy.max_age_days.filter(|d| *d >= 0) {
             for entry in &entries {
                 if let Some(age) = entry.age_days(now_unix) {
                     if age > max_age {
@@ -921,8 +979,31 @@ impl Trash {
                 "prune confirmation does not match the reviewed plan",
             ));
         }
-        let names: Vec<String> = plan.candidates.iter().map(|c| c.name.clone()).collect();
-        Ok(self.delete_many(&names))
+        // The fingerprint binds the reviewed plan; re-check each
+        // candidate against the live trash so an item replaced
+        // since review (same name, different payload) is not
+        // deleted under the old confirmation.
+        let current = self.entries(TrashSort::DeletedOldest)?;
+        let mut report = TrashBatchReport::default();
+        for candidate in &plan.candidates {
+            let matches = current.iter().any(|e| {
+                e.item.name == candidate.name
+                    && e.item.original_path == candidate.original_path
+                    && e.item.deletion_date == candidate.deletion_date
+                    && e.size.bytes == candidate.bytes
+            });
+            if !matches {
+                report.failed.push((
+                    candidate.name.clone(),
+                    "changed since the prune plan was reviewed".into(),
+                ));
+                continue;
+            }
+            let one = self.delete_many(std::slice::from_ref(&candidate.name));
+            report.done.extend(one.done);
+            report.failed.extend(one.failed);
+        }
+        Ok(report)
     }
 
     /// Structural health check (orphans / malformed info).
@@ -1043,19 +1124,32 @@ impl Trash {
             })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let tmp = self.root().join("directorysizes.tmp");
-        {
+        // Unique create-new temp: a planted symlink at a fixed
+        // temp name must never be written through.
+        let mut attempt = 0u32;
+        let (tmp, mut file) = loop {
+            let candidate = self.root().join(format!(
+                "directorysizes.tmp-{}-{attempt}",
+                std::process::id()
+            ));
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(format_directorysizes(&entries).as_bytes())?;
-            file.sync_all()?;
-        }
+            match opts.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        file.write_all(format_directorysizes(&entries).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, self.root().join("directorysizes"))?;
         Ok(entries)
     }
@@ -1551,5 +1645,52 @@ mod tests {
         let bounded = trash_payload_size(&base, 1);
         assert!(bounded.truncated);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief_lane1_age_and_encode_extremes_no_overflow() {
+        assert_eq!(trash_age_days(i64::MIN, i64::MAX), i64::MAX / 86_400);
+        let bytes = encode_recycle_info_v2(1, i64::MAX, "C:\\a\0b.txt");
+        let info = parse_recycle_info(&bytes).unwrap();
+        assert!(!info.original_path.contains('\0'));
+    }
+    #[test]
+    fn chief_lane1_directorysizes_rejects_traversal_and_bad_stamp() {
+        let parsed = parse_directorysizes(
+            "10 20260101T000000 ..\n10 bad stamp name\n10 20260101T000000 good\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "good");
+        let out = format_directorysizes(&[DirectorySize {
+            name: "x".into(),
+            bytes: 1,
+            stamp: "a\n999 20260101T000000 evil".into(),
+        }]);
+        assert_eq!(out.lines().count(), 1);
+    }
+    #[test]
+    fn chief_lane1_prune_fingerprint_binds_original_path() {
+        let mut a = PrunePlan::default();
+        a.candidates.push(PruneCandidate {
+            name: "x".into(),
+            original_path: PathBuf::from("/a/x"),
+            deletion_date: "d".into(),
+            bytes: 1,
+            reason: PruneReason::OverSizeCap,
+        });
+        let mut b = a.clone();
+        b.candidates[0].original_path = PathBuf::from("/b/x");
+        assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+    #[test]
+    fn chief_lane1_payload_size_bound_counts_before_stacking() {
+        let dir = temp_dir("lane1-sizebound");
+        for i in 0..50 {
+            fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+        }
+        let size = trash_payload_size(&dir, 5);
+        assert!(size.truncated);
+        assert!(size.files <= 5, "{size:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

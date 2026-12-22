@@ -2091,9 +2091,16 @@ mod tests {
     #[test]
     fn name_audit_dialog_fix_all_is_one_undo_step() {
         let base = temp_dir("na");
-        std::fs::write(base.join("CON.txt"), b"x").unwrap();
-        std::fs::write(base.join("bad:name.txt"), b"x").unwrap();
-        std::fs::write(base.join("trailing. "), b"x").unwrap();
+        // Names Windows itself cannot hold (colon = ADS syntax,
+        // trailing dot/space stripped on create) only exist on
+        // Unix; on Windows use flagged-but-creatable names.
+        #[cfg(not(windows))]
+        let bad_names = ["CON.txt", "bad:name.txt", "trailing. "];
+        #[cfg(windows)]
+        let bad_names = ["COM\u{00b9}.txt", " leading.txt", ".empty.txt"];
+        for name in bad_names {
+            std::fs::write(base.join(name), b"x").unwrap();
+        }
         std::fs::write(base.join("fine.txt"), b"x").unwrap();
         let mut app = App::new();
         app.navigate(base.clone());
@@ -2109,17 +2116,19 @@ mod tests {
         // First fix-all arms confirmation, second executes.
         app.name_audit_action("fixall", &mut window);
         assert!(app.name_audit.as_ref().unwrap().confirm_fix_all);
-        assert!(base.join("CON.txt").exists());
+        assert!(base.join(bad_names[0]).exists());
         app.name_audit_action("fixall", &mut window);
         wait_audit(&mut app);
-        assert!(!base.join("CON.txt").exists());
-        assert!(!base.join("bad:name.txt").exists());
+        for name in bad_names {
+            assert!(!base.join(name).exists(), "{name} still present");
+        }
         assert!(base.join("fine.txt").exists());
         assert_eq!(app.undo_stack.undo_depth(), 1);
         // One undo restores every original name.
         app.undo_stack.undo().unwrap();
-        assert!(base.join("CON.txt").exists());
-        assert!(base.join("bad:name.txt").exists());
+        for name in bad_names {
+            assert!(base.join(name).exists(), "{name} not restored");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

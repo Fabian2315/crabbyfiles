@@ -54,10 +54,12 @@ pub const MAX_SHIFT: i32 = 8_192;
 pub const MAX_CORNERS: usize = 4_096;
 
 fn luma(px: u32) -> f32 {
+    // Alpha-weighted: invisible stored RGB must not match.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
-    0.299 * r + 0.587 * g + 0.114 * b
+    (0.299 * r + 0.587 * g + 0.114 * b) * a
 }
 
 fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
@@ -175,9 +177,12 @@ fn score_at(
             }
             let denom = (di * dt).sqrt();
             if denom <= f64::EPSILON {
-                // Flat template or flat patch: identical flats
-                // correlate perfectly, anything else not at all.
-                if (mi - mt).abs() < 0.5 {
+                // Only two identical flats correlate perfectly.
+                // Exactly one flat side has undefined (zero)
+                // correlation however close the means are: a
+                // flat template does not match a checkerboard
+                // whose mean happens to equal it.
+                if di <= f64::EPSILON && dt <= f64::EPSILON && (mi - mt).abs() < 0.5 {
                     1.0
                 } else {
                     0.0
@@ -376,7 +381,7 @@ pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) ->
             }
             let denom = (dr * dm).sqrt();
             let score = if denom <= f64::EPSILON {
-                if (mr - mm).abs() < 0.5 {
+                if dr <= f64::EPSILON && dm <= f64::EPSILON && (mr - mm).abs() < 0.5 {
                     1.0
                 } else {
                     0.0

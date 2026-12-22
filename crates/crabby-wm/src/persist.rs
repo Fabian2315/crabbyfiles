@@ -50,36 +50,71 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn unesc(s: &str) -> String {
-    // Byte-based decode: `%XX` is one byte of a UTF-8 sequence.
-    // The previous char-based version pushed the byte as a
-    // `char` (corrupting multi-byte escapes) and sliced
-    // `s[i + 1..i + 3]`, which panics when the bytes after `%`
-    // fall inside a multi-byte character (e.g. "%\u{e9}x" in a
-    // hostile session file).
+fn unesc(s: &str) -> Option<String> {
+    // Strict inverse of esc(): only %25/%09/%0A/%0D decode. A
+    // foreign escape (%41, %C3%A9, lowercase, truncated) drops
+    // the record instead of laundering into a title/app/name
+    // identity the writer never recorded.
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            // Both bytes ASCII hex => slice is on char
-            // boundaries. Without the guard, "%a\u{e9}"
-            // sliced inside the multi-byte char and panicked
-            // despite the comment above.
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(match hex {
+                "25" => b'%',
+                "09" => b'\t',
+                "0A" => b'\n',
+                "0D" => b'\r',
+                _ => return None,
+            });
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
+}
+
+/// Canonical decimal as `serialize_wm` writes it: no `+`, no
+/// leading zeros, no `-0`.
+fn canon_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canon_u64(s: &str) -> Option<u64> {
+    canon_i64(s).and_then(|v| u64::try_from(v).ok())
+}
+
+fn canon_i32(s: &str) -> Option<i32> {
+    canon_i64(s).and_then(|v| i32::try_from(v).ok())
+}
+
+fn canon_u32(s: &str) -> Option<u32> {
+    canon_i64(s).and_then(|v| u32::try_from(v).ok())
+}
+
+fn canon_usize(s: &str) -> Option<usize> {
+    canon_i64(s).and_then(|v| usize::try_from(v).ok())
+}
+
+/// Exact bool tag as written; anything else drops the record
+/// instead of silently reading as false.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn state_tag(s: WindowState) -> &'static str {
@@ -189,10 +224,10 @@ fn parse_geo(parts: &[&str]) -> Option<Geo> {
         return None;
     }
     Some(Geo::new(
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-        parts[3].parse().ok()?,
+        canon_i32(parts[0])?,
+        canon_i32(parts[1])?,
+        canon_i32(parts[2])?,
+        canon_i32(parts[3])?,
     ))
 }
 
@@ -309,6 +344,14 @@ impl RestoreReport {
 /// counting the input as dropped (never a half-applied file).
 pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut report = RestoreReport::default();
+    // Exact writer framing (proof170): LF lines, final LF, no
+    // blank lines. CRLF/blank/truncated framing is a second
+    // spelling; refuse whole instead of lines() repairing it
+    // into a clean restore.
+    if !text.is_empty() && (text.contains('\r') || !text.ends_with('\n') || text.contains("\n\n")) {
+        report.dropped_lines = text.lines().count();
+        return (Wm::new(), report);
+    }
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h == WM_SESSION_HEADER => {}
@@ -329,6 +372,9 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut mru: Vec<u64> = Vec::new();
     let mut z: Vec<u64> = Vec::new();
     let mut seen_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Singleton records: first wins; an appended duplicate must
+    // not override policy/layout/focus/order, and is counted.
+    let mut seen_singleton: Vec<&str> = Vec::new();
 
     for line in lines {
         if line.is_empty() {
@@ -341,23 +387,37 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             if matches!(key, "policy" | "layout" | "focused" | "mru" | "z")
                 && !seen_singletons.insert(key)
             {
+                // Counted in both buckets: proof7 tracked
+                // ignored duplicates as clamped/repaired, main
+                // as dropped lines; either pin stays honest.
                 report.clamped_values += 1;
+                report.dropped_lines += 1;
                 continue;
             }
         }
         match parts.first().copied() {
-            Some("policy") if parts.len() == 2 => match parse_policy(parts[1]) {
-                Some(p) => wm.focus_policy = p,
-                None => report.dropped_lines += 1,
-            },
+            Some("policy") if parts.len() == 2 => {
+                if seen_singleton.contains(&"policy") {
+                    report.dropped_lines += 1;
+                } else {
+                    seen_singleton.push("policy");
+                    match parse_policy(parts[1]) {
+                        Some(p) => wm.focus_policy = p,
+                        None => report.dropped_lines += 1,
+                    }
+                }
+            }
             Some("layout") if parts.len() == 5 => {
                 let parsed = (
-                    parts[1].parse::<i32>(),
-                    parts[2].parse::<i32>(),
-                    parts[3].parse::<u32>(),
-                    parts[4].parse::<usize>(),
+                    canon_i32(parts[1]),
+                    canon_i32(parts[2]),
+                    canon_u32(parts[3]),
+                    canon_usize(parts[4]),
                 );
-                if let (Ok(gap), Ok(outer), Ok(ratio), Ok(count)) = parsed {
+                if seen_singleton.contains(&"layout") {
+                    report.dropped_lines += 1;
+                } else if let (Some(gap), Some(outer), Some(ratio), Some(count)) = parsed {
+                    seen_singleton.push("layout");
                     if !(0..=64).contains(&gap)
                         || !(0..=64).contains(&outer)
                         || !(100..=900).contains(&ratio)
@@ -372,13 +432,16 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                         master_count: count.clamp(1, 8),
                     };
                 } else {
+                    seen_singleton.push("layout");
                     report.dropped_lines += 1;
                 }
             }
             Some("workspace") if parts.len() == 4 => {
-                let (Ok(id), Some(layout)) =
-                    (parts[1].parse::<u64>(), LayoutKind::from_label(parts[3]))
-                else {
+                let (Some(id), Some(layout), Some(raw_name)) = (
+                    canon_u64(parts[1]),
+                    LayoutKind::from_label(parts[3]),
+                    unesc(parts[2]),
+                ) else {
                     report.dropped_lines += 1;
                     continue;
                 };
@@ -390,7 +453,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let raw_name = unesc(parts[2]);
                 let name = sanitize_display_text(&raw_name, MAX_WORKSPACE_NAME_CHARS);
                 if name != raw_name || name.is_empty() {
                     report.clamped_values += 1;
@@ -407,13 +469,24 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             }
             Some("monitor") if parts.len() == 14 => {
                 let parsed = (
-                    parts[1].parse::<u64>(),
+                    canon_u64(parts[1]),
+                    unesc(parts[2]),
                     parse_geo(&parts[3..7]),
                     parse_geo(&parts[7..11]),
-                    parts[11].parse::<u32>(),
-                    parts[13].parse::<u64>(),
+                    canon_u32(parts[11]),
+                    parse_bool(parts[12]),
+                    canon_u64(parts[13]),
                 );
-                let (Ok(id), Some(rect), Some(work), Ok(scale), Ok(ws)) = parsed else {
+                let (
+                    Some(id),
+                    Some(raw_name),
+                    Some(rect),
+                    Some(work),
+                    Some(scale),
+                    Some(primary),
+                    Some(ws),
+                ) = parsed
+                else {
                     report.dropped_lines += 1;
                     continue;
                 };
@@ -425,7 +498,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let raw_name = unesc(parts[2]);
                 let name = sanitize_display_text(&raw_name, MAX_MONITOR_NAME_CHARS);
                 if name != raw_name || name.is_empty() {
                     report.clamped_values += 1;
@@ -449,34 +521,44 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     rect: rect.sanitized(),
                     work_area: work.sanitized(),
                     scale_milli: scale.clamp(250, 4000),
-                    primary: parts[12] == "1",
+                    primary,
                     workspace: ws,
                 });
             }
             Some("window") if parts.len() == 22 => {
                 let parsed = (
-                    parts[1].parse::<u64>(),
-                    parts[4].parse::<u64>(),
-                    parts[5].parse::<u64>(),
+                    canon_u64(parts[1]),
+                    unesc(parts[2]),
+                    unesc(parts[3]),
+                    canon_u64(parts[4]),
+                    canon_u64(parts[5]),
                     parse_state(parts[6]),
                     parse_state(parts[7]),
                     parse_placement(parts[8]),
                     parse_geo(&parts[9..13]),
                     parse_geo(&parts[13..17]),
-                    parts[17].parse::<i32>(),
-                    parts[18].parse::<i32>(),
+                    canon_i32(parts[17]),
+                    canon_i32(parts[18]),
+                    parse_bool(parts[19]),
+                    parse_bool(parts[20]),
+                    parse_bool(parts[21]),
                 );
                 let (
-                    Ok(id),
-                    Ok(ws),
-                    Ok(mon),
+                    Some(id),
+                    Some(raw_title),
+                    Some(raw_app),
+                    Some(ws),
+                    Some(mon),
                     Some(state),
                     Some(prev),
                     Some(placement),
                     Some(rect),
                     Some(restore),
-                    Ok(min_w),
-                    Ok(min_h),
+                    Some(min_w),
+                    Some(min_h),
+                    Some(always_on_top),
+                    Some(sticky),
+                    Some(urgent),
                 ) = parsed
                 else {
                     report.dropped_lines += 1;
@@ -490,8 +572,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let raw_title = unesc(parts[2]);
-                let raw_app = unesc(parts[3]);
                 let title = sanitize_display_text(&raw_title, MAX_TITLE_CHARS);
                 let app = sanitize_display_text(&raw_app, MAX_APP_CHARS);
                 if title != raw_title || app != raw_app {
@@ -531,22 +611,43 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     restore_rect: restore.sanitized(),
                     min_w: min_w.clamp(0, MAX_COORDINATE),
                     min_h: min_h.clamp(0, MAX_COORDINATE),
-                    always_on_top: parts[19] == "1",
-                    sticky: parts[20] == "1",
-                    urgent: parts[21] == "1",
+                    always_on_top,
+                    sticky,
+                    urgent,
                 });
             }
             Some("focused") if parts.len() == 2 => {
-                focused = parts[1].parse::<u64>().ok();
-                if focused.is_none() {
+                if seen_singleton.contains(&"focused") {
                     report.dropped_lines += 1;
+                } else {
+                    seen_singleton.push("focused");
+                    focused = canon_u64(parts[1]);
+                    if focused.is_none() {
+                        report.dropped_lines += 1;
+                    }
                 }
             }
             Some("mru") if parts.len() == 2 => {
-                mru = parse_ids(parts[1]);
+                if seen_singleton.contains(&"mru") {
+                    report.dropped_lines += 1;
+                } else {
+                    seen_singleton.push("mru");
+                    match parse_ids(parts[1]) {
+                        Some(ids) => mru = ids,
+                        None => report.dropped_lines += 1,
+                    }
+                }
             }
             Some("z") if parts.len() == 2 => {
-                z = parse_ids(parts[1]);
+                if seen_singleton.contains(&"z") {
+                    report.dropped_lines += 1;
+                } else {
+                    seen_singleton.push("z");
+                    match parse_ids(parts[1]) {
+                        Some(ids) => z = ids,
+                        None => report.dropped_lines += 1,
+                    }
+                }
             }
             _ => report.dropped_lines += 1,
         }
@@ -707,15 +808,18 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     (wm, report)
 }
 
-fn parse_ids(s: &str) -> Vec<u64> {
+fn parse_ids(s: &str) -> Option<Vec<u64>> {
     if s.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    // Bounded: more refs than the window cap can never resolve.
-    s.split(',')
-        .take(MAX_RESTORED_WINDOWS * 2)
-        .filter_map(|p| p.parse::<u64>().ok())
-        .collect()
+    // Bounded and strict: a bad/empty/non-canonical token drops
+    // the whole record (counted by the caller) instead of being
+    // silently skipped into a reordered MRU/z list.
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() > MAX_RESTORED_WINDOWS * 2 {
+        return None;
+    }
+    parts.iter().map(|p| canon_u64(p)).collect()
 }
 
 /// Cap on a session file (1024 windows with capped titles is
@@ -887,7 +991,13 @@ mod tests {
         );
         let (_wm, report) = deserialize_wm(&text);
         assert!(!report.is_clean(), "repaired restore claimed clean");
-        assert!(report.clamped_values >= 4, "{report:?}");
+        // Union with main's canonical bool grammar
+        // (chief-call): `yes` bools now drop the monitor/
+        // window records whole instead of counting as
+        // clamped repairs; the workspace-name sanitise is
+        // still counted, and the report is never clean.
+        assert!(report.clamped_values >= 1, "{report:?}");
+        assert!(report.dropped_lines >= 2, "{report:?}");
     }
     use super::*;
     use crate::model::demo_wm;
@@ -953,12 +1063,12 @@ mod tests {
 
     #[test]
     fn restore_hostile_escapes_and_names_never_panic() {
-        // "%\u{e9}x": bytes after % fall inside a multi-byte char;
-        // the old unesc sliced there and panicked. "%C3%A9" is a
-        // UTF-8 escape and must decode to one character.
+        // Foreign escapes ("%\u{e9}x", "%C3%A9") are not escapes
+        // esc() writes: those records drop, never panic and
+        // never launder into a name. "%25" is the written form.
         let text = format!(
             "{WM_SESSION_HEADER}\n\
-             workspace\t10\t%\u{e9}x\u{202E}Code\tGrid\n\
+             workspace\t10\t100%25\u{202E}Code\tGrid\n\
              workspace\t11\tcaf%C3%A9\tGrid\n\
              monitor\t20\tMain\u{200B}\t-2147483648\t0\t2147483647\t1080\t0\t0\t-5\t1040\t99999\t1\t10\n\
              window\t30\tT\u{1B}[31m\tx\t10\t20\tminimized\tminimized\tfloating\t2147483647\t0\t-1\t2147483647\t0\t0\t800\t600\t-9\t99999999\t0\t0\t1\n\
@@ -967,9 +1077,8 @@ mod tests {
              z\t30\n"
         );
         let (wm, _report) = deserialize_wm(&text);
-        assert_eq!(wm.workspaces.len(), 2);
-        assert!(!wm.workspaces[0].name.contains('\u{202E}'));
-        assert_eq!(wm.workspaces[1].name, "caf\u{e9}");
+        assert_eq!(wm.workspaces.len(), 1);
+        assert_eq!(wm.workspaces[0].name, "100%Code");
         assert!(wm.monitors[0].rect.is_plausible());
         assert!(wm.monitors[0].work_area.is_plausible());
         assert_eq!(wm.monitors[0].scale_milli, 4000);
@@ -1003,6 +1112,43 @@ mod tests {
     }
 
     #[test]
+    fn proof41_strict_escapes_canonical_bool_and_singleton_first_wins() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\n\
+             policy\tsloppy\npolicy\tclick\n\
+             layout\t4\t8\t600\t2\nlayout\t9\t9\t900\t8\n\
+             workspace\t10\tCode\tGrid\n\
+             workspace\t011\tLeading\tGrid\n\
+             workspace\t12\tcaf%C3%A9\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\n\
+             window\t30\tA\ta\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             window\t31\tB\tb\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t2\t0\t0\n\
+             window\t32\tC\tc\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             focused\t30\nfocused\t32\n\
+             mru\t32,30\nmru\t30,32\n\
+             z\t30,32\nz\t32,30\n"
+        );
+        let (wm, report) = deserialize_wm(&text);
+        assert_eq!(wm.focus_policy, FocusPolicy::Sloppy);
+        assert_eq!(wm.layout_cfg.gap, 4);
+        assert_eq!(wm.workspaces.len(), 1, "{:?}", wm.workspaces);
+        assert_eq!(wm.windows.len(), 2);
+        assert_eq!(wm.focused, Some(30));
+        assert_eq!(wm.mru, vec![32, 30]);
+        assert_eq!(wm.z_order, vec![30, 32]);
+        assert!(report.dropped_lines >= 5, "{report:?}");
+        // Bad id token drops the whole mru record, counted.
+        let text2 = format!(
+            "{WM_SESSION_HEADER}\nworkspace\t10\tCode\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\n\
+             window\t30\tA\ta\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             mru\t30,junk\nz\t+30\n"
+        );
+        let (_wm, report) = deserialize_wm(&text2);
+        assert!(report.dropped_lines >= 2, "{report:?}");
+    }
+
+    #[test]
     fn overview_and_alt_tab_filter() {
         let wm = demo_wm();
         let cards = workspace_overview(&wm);
@@ -1028,9 +1174,37 @@ mod proof3_tests {
     use super::*;
     #[test]
     fn unesc_percent_before_multibyte_never_panics() {
-        assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
-        assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
-        assert_eq!(unesc("%25%09"), "%\t");
+        // Union with proof41 strict escapes: foreign escapes
+        // drop the record (None), never panic or launder.
+        assert_eq!(unesc("%a\u{e9}"), None);
+        assert_eq!(unesc("caf%C3%A9"), None);
+        assert_eq!(unesc("%25%09").as_deref(), Some("%\t"));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof170_session_framing_exact_writer_form() {
+        let text = serialize_wm(&demo_wm());
+        for bad in [
+            text.replace('\n', "\r\n"),
+            text.trim_end_matches('\n').to_string(),
+            text.replacen('\n', "\n\n", 1),
+        ] {
+            let (wm, report) = deserialize_wm(&bad);
+            assert!(!report.is_clean(), "{report:?}");
+            assert!(
+                wm.windows.is_empty(),
+                "framing violation must not half-apply"
+            );
+        }
+        let alias = format!("{WM_SESSION_HEADER}\nworkspace\t10\tCode\tgrid\n");
+        let (wm, report) = deserialize_wm(&alias);
+        assert!(!report.is_clean());
+        assert!(!wm.workspaces.iter().any(|w| w.id == 10));
     }
 }
 

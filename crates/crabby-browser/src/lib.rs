@@ -235,9 +235,10 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
-    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
-    EventDetailValue, PageRuntime, ScriptReport, ScrollRequest,
+    dispatch_page_event, dispatch_page_event_detailed, dispatch_scroll_events,
+    drain_page_animations, run_document_scripts, run_document_scripts_with_runtime,
+    sw_drop_all_worker_realms, DispatchOutcome, ElementScrollMetrics, EventDetailValue,
+    PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,

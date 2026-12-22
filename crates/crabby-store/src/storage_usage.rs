@@ -295,9 +295,8 @@ impl StorageUsage {
                     .ok_or_else(|| format!("storage usage record {line:?} is malformed"))?;
                 sizes.push((
                     UsageCategory::parse(token)?,
-                    bytes
-                        .parse()
-                        .map_err(|_| format!("storage usage record {line:?} has bad bytes"))?,
+                    crate::parse_canonical_u64(bytes)
+                        .ok_or_else(|| format!("storage usage record {line:?} has bad bytes"))?,
                 ));
             }
             // Re-validate through record(): hand-edited
@@ -305,9 +304,8 @@ impl StorageUsage {
             usage.record(
                 &unesc(parts[0])?,
                 sizes,
-                parts[2]
-                    .parse()
-                    .map_err(|_| format!("storage usage record {line:?} has a bad time"))?,
+                crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("storage usage record {line:?} has a bad time"))?,
             )?;
         }
         Ok(usage)
@@ -371,10 +369,8 @@ pub fn parse_sizes(spec: &str) -> Result<Vec<(UsageCategory, u64)>, String> {
             .ok_or_else(|| format!("size {pair:?} is not category=bytes"))?;
         sizes.push((
             UsageCategory::parse(token.trim())?,
-            bytes
-                .trim()
-                .parse()
-                .map_err(|_| format!("size {pair:?} has bad bytes"))?,
+            crate::parse_canonical_u64(bytes)
+                .ok_or_else(|| format!("size {pair:?} has bad bytes"))?,
         ));
     }
     Ok(sizes)
@@ -388,19 +384,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in storage-usage file"))?;
-            out.push(byte as char);
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    crate::unesc_canonical(text, false)
 }
 
 pub fn usage_path(home: &Path) -> PathBuf {

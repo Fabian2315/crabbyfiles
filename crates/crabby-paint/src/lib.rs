@@ -312,6 +312,12 @@ pub mod poisson;
 pub mod pro_tools;
 pub mod procedural;
 pub mod project;
+pub mod proof2;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
 pub mod pyramid;
 pub mod quantize;
 pub mod raster;
@@ -410,7 +416,7 @@ pub use analyze::{
     average_hash, canny_edges, clahe, difference_hash, equalize_histogram, hamming_distance,
     hash_similarity, laplacian_edges, perceptual_hash, plan_batch, plan_poster, plan_print,
     BatchInput, BatchItemPlan, BatchOp, BatchPlan, EdgeMap, PaperSize, PosterPlan, PrintFit,
-    PrintPlan, Similarity, MAX_BATCH_ITEMS, MAX_TEMPLATE_CHARS,
+    PrintPlan, Similarity, MAX_ANALYZE_PIXELS, MAX_BATCH_ITEMS, MAX_BATCH_OPS, MAX_TEMPLATE_CHARS,
 };
 pub use cmyk::{
     cmyk_to_argb, halftone_plate, halftone_preview, limit_total_ink, merge_channels,
@@ -424,8 +430,8 @@ pub use codecs::{
 };
 pub use effects::{
     apply_blend_if, apply_clipping_mask, apply_effects, drop_shadow, inner_shadow, outer_glow,
-    stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_RADIUS,
-    MAX_EFFECT_STACK,
+    stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_PIXELS,
+    MAX_EFFECT_RADIUS, MAX_EFFECT_STACK,
 };
 pub use filters::{
     anisotropic_diffusion, bilateral, box_kernel, convolve, convolve_separable, gaussian_kernel_1d,
@@ -545,6 +551,7 @@ pub use poisson::{
     alpha_matte, composite_matte, membrane_fill, seamless_clone, PoissonMode, PoissonReport,
     Trimap, MAX_POISSON_ITERATIONS, MAX_POISSON_PIXELS, MAX_POISSON_WORK,
 };
+pub use proof2::{audit_alpha, canonical_argb, canonicalize_canvas, is_canonical_argb, AlphaAudit};
 pub use tone_curve::{
     apply_channel_luts, apply_gains, estimate_white_balance, histogram_match_luts, match_histogram,
     tone_map_canvas, tone_map_rgb, transfer_color, ChannelCurves, ToneCurve, ToneMapOperator,

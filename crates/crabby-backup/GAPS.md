@@ -508,4 +508,18 @@ only; daemon dispatch/enforcement and real
 desktop/email/webhook delivery remain open and
 nothing is sent.
 
-Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). No catalog is searched and nothing is restored; deriving match counts from real manifests remains open.
+Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). Refresh now derives match counts from real manifests (chief/1541-lane4): `--catalog-search <job-dir> --catalog-refresh` and agent `catalog_search_record` with spec `refresh` recompute every query against the job's snapshot manifests (files = matching file/symlink/empty-dir entries in the latest snapshot; snapshots = snapshots holding a match; jobs = this job's id/name; substring patterns, anchored glob when `*`/`?` present; snapshot/state updated, stale cleared, atomic, malformed manifest refuses). Manifests only: no file bytes are read and nothing is restored. GUI refresh button and cross-job catalog search remain open.
+
+Leap-48 retention/restore-point integrity (chief lane 4,
+2026-12-21): GFS/simple retention future-snapshot and
+duplicate/empty-id keep-wins fixes with seeded naive-model
+tests, schedule next_after fail-closed on invalid values,
+partial-snapshot list/discard (lock-held, explicit only --
+no daemon auto-discard, mtime age gate is forgeable) and
+catalog-consistency reporting, prune executor duplicate-id/
+mismatch refusal, restore non-empty-target conflict naming,
+KeepBoth reserved-destination renames, and chunk/legacy
+hash-verified restore preflight (corrupt/missing refuses
+before any write). GUI/CLI/agent surfaces for the partial
+and catalog reports are not wired yet; real Windows/macOS
+proof remains owed.

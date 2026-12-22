@@ -183,11 +183,21 @@ pub fn parse_content_disposition(value: &str) -> (bool, Option<String>) {
     let is_attachment = first.eq_ignore_ascii_case("attachment");
     let mut filename = None;
     let mut filename_star = None;
+    let mut seen_filename = false;
+    let mut seen_filename_star = false;
     for part in &parts[1..] {
         if let Some((name, raw)) = part.split_once('=') {
+            // First occurrence wins: a duplicate parameter
+            // must not swap the suggested name.
             match name.trim().to_ascii_lowercase().as_str() {
-                "filename" => filename = Some(unquote(raw)),
-                "filename*" => filename_star = decode_rfc5987(&unquote(raw)),
+                "filename" if !seen_filename => {
+                    seen_filename = true;
+                    filename = Some(unquote(raw));
+                }
+                "filename*" if !seen_filename_star => {
+                    seen_filename_star = true;
+                    filename_star = decode_rfc5987(&unquote(raw));
+                }
                 _ => {}
             }
         }
@@ -292,7 +302,14 @@ fn ensure_extension(filename: String, mime: &str) -> String {
 /// Names that can execute on some platform. The UI warns;
 /// the file is still saved under its real name.
 pub fn is_executable_name(filename: &str) -> bool {
+    // Windows strips trailing dots/spaces and treats
+    // name:stream as an alternate data stream, so
+    // "setup.exe.", "setup.exe " and "setup.exe::$DATA" all
+    // name the executable: judge the name Windows would use.
     let lower = filename.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(['.', ' ']);
+    let lower = lower.split(':').next().unwrap_or(lower);
+    let lower = lower.trim_end_matches(['.', ' ']).to_string();
     let ext = lower.rsplit('.').next().unwrap_or("");
     if matches!(
         ext,
@@ -755,10 +772,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn validators_from_headers(headers: &[(String, String)]) -> (Option<String>, Option<String>) {
     let mut etag = None;
     let mut last_modified = None;
+    let mut seen_etag = false;
+    let mut seen_last_modified = false;
     for (name, value) in headers {
-        if etag.is_none() && name.eq_ignore_ascii_case("etag") {
+        // First occurrence wins even when it cleans to
+        // nothing: a later duplicate must not swap in a
+        // validator the held bytes do not belong to.
+        if !seen_etag && name.eq_ignore_ascii_case("etag") {
+            seen_etag = true;
             etag = crate::library::clean_validator(Some(value));
-        } else if last_modified.is_none() && name.eq_ignore_ascii_case("last-modified") {
+        } else if !seen_last_modified && name.eq_ignore_ascii_case("last-modified") {
+            seen_last_modified = true;
             last_modified = crate::library::clean_validator(Some(value));
         }
     }
@@ -774,17 +798,29 @@ pub struct ContentRange {
 }
 
 pub fn parse_content_range(value: &str) -> Option<ContentRange> {
+    // Exact grammar: canonical decimal numbers (no sign, no
+    // leading zeros) and no interior padding repaired into a
+    // range the server did not quite send.
+    fn canonical_u64(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse().ok()
+    }
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
-    let end: u64 = end.trim().parse().ok()?;
+    let start = canonical_u64(start)?;
+    let end = canonical_u64(end)?;
     if end < start {
         return None;
     }
-    let total = match total.trim() {
+    let total = match total {
         "*" => None,
-        n => Some(n.parse().ok()?),
+        n => Some(canonical_u64(n)?),
     };
     if let Some(total) = total {
         if end >= total {
@@ -818,11 +854,20 @@ pub fn range_verdict(
     match status {
         200 => RangeVerdict::RestartFromBody,
         206 => {
-            let Some(cr) = headers
+            // Exactly one Content-Range: duplicates are
+            // ambiguous even when one of them lines up, and
+            // appending on an ambiguous answer can splice
+            // two versions.
+            let mut ranges = headers
                 .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("content-range"))
-                .and_then(|(_, v)| parse_content_range(v))
-            else {
+                .filter(|(n, _)| n.eq_ignore_ascii_case("content-range"));
+            let Some((_, value)) = ranges.next() else {
+                return RangeVerdict::Reject;
+            };
+            if ranges.next().is_some() {
+                return RangeVerdict::Reject;
+            }
+            let Some(cr) = parse_content_range(value) else {
                 return RangeVerdict::Reject;
             };
             if cr.start != held_bytes {
@@ -1196,5 +1241,67 @@ mod tests {
         assert!(PartDownload::resume(&dir, "c.txt", 8).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0025_download_headers_hostile() {
+        // Content-Range numbers are canonical: no sign, no
+        // leading zeros, no interior padding repaired into a
+        // range the server did not quite send.
+        for bad in [
+            "bytes 0400-0999/01000",
+            "bytes +400-999/1000",
+            "bytes 400 - 999 / 1000",
+            "bytes\t400-999/1000",
+            "bytes 400-999/+1000",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad:?}");
+        }
+        // Duplicate Content-Range headers are ambiguous even
+        // when one of them lines up: never append on them.
+        let dup = headers(&[
+            ("content-range", "bytes 400-999/1000"),
+            ("content-range", "bytes 0-999/1000"),
+        ]);
+        assert_eq!(
+            range_verdict(206, &dup, 400, Some(1000)),
+            RangeVerdict::Reject
+        );
+        // First validator occurrence wins even when it cleans
+        // to nothing: a later header must not swap in the
+        // validator the held bytes belong to.
+        let h = headers(&[
+            ("etag", "\u{202e}"),
+            ("etag", "\"v2\""),
+            ("last-modified", ""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+        assert_eq!(validators_from_headers(&h), (None, None));
+        // Duplicate filename parameters: the first wins, for
+        // both the plain and RFC 5987 spellings.
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename=\"first.pdf\"; filename=\"second.pdf\""
+            ),
+            (true, Some("first.pdf".to_string()))
+        );
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename*=UTF-8''first.pdf; filename*=UTF-8''second.pdf"
+            ),
+            (true, Some("first.pdf".to_string()))
+        );
+        // Windows strips trailing dots/spaces and treats
+        // name:stream as an alternate data stream: the
+        // executable warning must see through both.
+        for name in [
+            "setup.exe.",
+            "setup.exe ",
+            "setup.exe::$DATA",
+            "setup.exe:foo",
+        ] {
+            assert!(is_executable_name(name), "{name}");
+        }
+        assert!(!is_executable_name("setup.pdf."));
     }
 }

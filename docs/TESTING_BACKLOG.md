@@ -99,6 +99,20 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer file-operations safety (2026-12-20, chief lane1)
+- [ ] Real-Windows/macOS proof: parallel copy/move replace over
+      destination symlinks and junctions, staged-replace restore
+      after a cross-device failure, batch-rename rollback when a
+      final name is claimed mid-batch, 255-byte unique-name and
+      rename-suffix truncation on NTFS/APFS (unit evidence only)
+- [ ] Real-volume proof: copy/move into own subfolder via
+      symlinked/junctioned destination parents on Windows/macOS,
+      trash restore into a destination inside the payload
+- [ ] Large-tree proof: parallel expansion depth/cycle bound and
+      trash payload-size entry bound on a 100k-entry tree
+      (latency + memory), prune revalidation against a trash
+      mutated between plan and apply
+
 ## Explorer operation journal/recovery (2026-12-19, chief lane next12)
 - [ ] Real-crash proof: kill/power-loss mid batch-rename and
       mid transfer on real Windows/macOS/Linux volumes, then
@@ -532,9 +546,11 @@ app, the testing still owed before the app can be called done.
       unit-covered, not benchmarked at 2M+ records); oversize
       manifest/history refusal at the real caps (512 MiB /
       4 MiB tail unit-covered at reduced scale)
-- [ ] Restore fidelity: mode/mtime, hard links, symlinks,
+- [x] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
-      clean tree and diff
+      clean tree and diff (2026-12-21, #771: Linux tree-diff
+      test covers all five plus anchored/dir-only/negated
+      excludes; Windows/Mac semantics remain the item below)
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
@@ -568,6 +584,13 @@ app, the testing still owed before the app can be called done.
       images, tracked changes if claimed)
 
 ### Store (chief)
+
+- [x] Dependency resolver vs brute-force model (#823,
+      2026-12-21): 400 seeded catalogs agree on
+      satisfiable/unsatisfiable, chosen versions satisfy every
+      range/minimum, conflicts name both packages, cyclic and
+      600-deep graphs terminate with named blockers; gaps found
+      fixed in the same change (see CHANGELOG)
 
 - [x] Standard end gate for the completed app (2026-12-17
       whole-app run: fmt clean for touched crates, one
@@ -5461,3 +5484,30 @@ app, the testing still owed before the app can be called done.
       high-DPI; Windows/macOS/Linux real-host equivalents
       for every leg above. Previews and stored prefs here
       claim none of it.
+
+## Files compare/duplicates naive-model bundle (2026-12-21, chief/1641-lane1, #826)
+- [x] Offline targeted tests: `cargo test -p crabby-core --offline
+      -- chief1641 folder_compare dup cleanup` — 110 passed,
+      0 failed (16 new chief1641 tests: 120 generated compare
+      tree pairs x 3 hash modes, 150 generated dup-candidate
+      sets, 25 generated finder trees, plus pinned symlink /
+      case-collision / hash-failure / non-UTF-8 / cap /
+      saturation cases). Permission-based fixtures (unreadable
+      file/folder) self-skip under a privileged runner.
+- [ ] Real-host proof still owed: case-insensitive volume
+      behavior (Windows/macOS default) for the new sync
+      conflicts, non-UTF-8 names on Windows, symlink mtime
+      granularity on real Windows/macOS, and large-tree
+      compare/duplicate scans on real hardware.
+## Task Manager canonical process-tree model (2026-12-21, chief lane 5)
+- [ ] Real Windows proof: critical-process refusal
+      (lsass/csrss/smss/System rows) in GUI + agent guard,
+      end-tree plan refusal, and whether the Windows sampler
+      can report process start times so reused-parent links
+      can be severed there too (today start_ticks=0 keeps
+      the link, documented)
+- [ ] Real macOS proof: parentless-row classification
+      (launchd/kernel_task shapes) does not protect ordinary
+      processes; start-time availability as above
+- [ ] GUI Light/Dark/Glass screenshot: protected-process
+      refusal status line (no UI layout change this bundle)

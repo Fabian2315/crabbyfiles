@@ -118,6 +118,11 @@ fn throttle_state_path(state_dir: &Path, entry_id: u64) -> PathBuf {
 /// parameters (otpauth defaults for legacy secret-only
 /// entries). Errors never echo the secret.
 fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
+    // Id 0 is the unassigned sentinel: every unsaved entry
+    // would share the same state files.
+    if entry.id == 0 {
+        return Err("vault entry has no assigned id; save it before TOTP enrollment".into());
+    }
     let mut secret_b32 = entry
         .totp_secret_base32
         .clone()
@@ -130,7 +135,11 @@ fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
         }
     }
     let secret = decoded.map_err(|e| e.to_string())?;
-    let account = if entry.username.trim().is_empty() {
+    // Only an exactly-empty username falls back to the title:
+    // a whitespace-only username is a distinct padded identity
+    // and TotpAccount refuses it, rather than silently binding
+    // to the title identity.
+    let account = if entry.username.is_empty() {
         entry.title.as_str()
     } else {
         entry.username.as_str()
@@ -138,9 +147,12 @@ fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
     let params = entry
         .effective_totp_params()
         .ok_or_else(|| "vault entry has no TOTP secret enrolled".to_string())?;
+    // No trimming: title/username are the binding identity,
+    // and a whitespace-padded rename must fail closed as
+    // foreign state, not trim back into the enrolled identity.
     TotpAccount::new(
-        entry.title.trim(),
-        account.trim(),
+        &entry.title,
+        account,
         secret,
         params.algorithm,
         params.digits,
@@ -260,6 +272,11 @@ fn decode_throttle(account: &TotpAccount, entry_id: u64, bytes: &[u8]) -> Result
     // was not written by this code, MAC or not.
     if (failures > FREE_FAILURES) != locked_until_unix.is_some() {
         return Err(corrupt("inconsistent lockout"));
+    }
+    // The writer sets locked-until = now + lockout_delay, so a
+    // deadline below the delay itself was never written here.
+    if locked_until_unix.is_some_and(|until| until < lockout_delay(failures)) {
+        return Err(corrupt("inconsistent lockout deadline"));
     }
     let mac = hex_decode_32(mac_hex).ok_or_else(|| corrupt("bad MAC"))?;
     let body = format!(
@@ -839,5 +856,81 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn proof29_unassigned_entry_id_zero_refused() {
+        let dir = temp_dir("idzero");
+        let mut e = entry();
+        e.id = 0;
+        assert!(enroll_entry(&dir, &e).is_err());
+        assert!(verify_entry(&dir, &e, &code_at(NOW), NOW).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof138_tests {
+    use super::*;
+
+    #[test]
+    fn proof138_whitespace_only_username_is_not_empty_fallback() {
+        // Only an exactly-empty username falls back to the title
+        // as account identity. A whitespace-only username is a
+        // distinct (padded) identity and must fail closed, not
+        // silently bind to the title identity.
+        let dir = std::env::temp_dir().join(format!("crabby-proof138-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, user) in [" ", "\t", "\u{a0}", "\u{2003}"].iter().enumerate() {
+            let mut e = VaultEntry::new_login("Example Bank", user, "pw", 1_700_000_010);
+            e.id = 100 + i as u64;
+            e.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+            assert!(
+                enroll_entry(&dir, &e).is_err(),
+                "username {user:?} enrolled"
+            );
+            assert!(!replay_state_path(&dir, e.id).exists());
+        }
+        // Exactly-empty username still falls back to the title.
+        let mut e = VaultEntry::new_login("Example Bank", "", "pw", 1_700_000_010);
+        e.id = 200;
+        e.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        enroll_entry(&dir, &e).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof138_throttle_lockout_deadline_consistent_with_delay() {
+        // Writer sets locked-until = now + lockout_delay(failures),
+        // so a deadline below the delay itself was never written
+        // by this code, MAC or not.
+        let mut e = VaultEntry::new_login("Example Bank", "user@example.com", "pw", 1_700_000_010);
+        e.id = 7;
+        e.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        let account = account_for_entry(&e).unwrap();
+        for (failures, locked) in [(4, Some(0)), (4, Some(4)), (5, Some(9)), (20, Some(299))] {
+            let bytes = encode_throttle(
+                &account,
+                7,
+                &Throttle {
+                    consecutive_failures: failures,
+                    locked_until_unix: locked,
+                },
+            );
+            assert!(
+                decode_throttle(&account, 7, &bytes).is_err(),
+                "failures={failures} locked={locked:?} accepted"
+            );
+        }
+        let bytes = encode_throttle(
+            &account,
+            7,
+            &Throttle {
+                consecutive_failures: 4,
+                locked_until_unix: Some(5),
+            },
+        );
+        assert!(decode_throttle(&account, 7, &bytes).is_ok());
     }
 }

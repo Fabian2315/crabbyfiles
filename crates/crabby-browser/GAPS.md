@@ -11,11 +11,23 @@ what is real today; this file is the owed list.
   over layout element offsets), and
   `documentElement/body.scrollTop/scrollLeft` read/write,
   clamped by the laid-out viewport overflow (a propagated
-  `hidden` axis refuses, as in browsers). Still owed: smooth
-  scroll animation (behavior accepted, applied instantly),
-  element scroll boxes (`el.scrollTop` on overflow elements
-  reports 0), scroll events, and the Light/Dark/Glass trio
-  for a scroll fixture.
+  `hidden` axis refuses, as in browsers). Element scroll
+  boxes landed after that: `el.scrollTop/scrollLeft`
+  read/write, `el.scrollTo/scroll/scrollBy` (numeric +
+  options), shell-synced `clientWidth/clientHeight/
+  scrollWidth/scrollHeight` with metric clamping, every
+  window/element request queued in order for the shell
+  (applied + relaid out same frame), and coalesced
+  non-bubbling `scroll`/`scrollend` events (capture
+  ancestors see them; `onscroll` property handlers work on
+  elements/window/document) at load/dispatch checkpoints
+  for programmatic and shell wheel/drag/keyboard scrolls.
+  Still owed: smooth scroll animation (behavior accepted,
+  applied instantly, so `scrollend` fires at the same
+  checkpoint), forced layout on metric reads (metrics are
+  0 until the shell's first layout sync), `scrollIntoView`
+  scrolling ancestor scroll boxes (page only today), and
+  the Light/Dark/Glass trio for a scroll fixture.
 - Cookies: curated Public Suffix List subset
   (`src/public_suffix.rs`, exact/wildcard/exception rules,
   private suffixes like `github.io`, US state second-level)

@@ -52,7 +52,6 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Registered-item strings / property dicts from a hostile app
 /// or watcher are capped before any allocation-heavy work.
-#[cfg(unix)]
 const MAX_REGISTERED: usize = 512;
 const MAX_PROPS: usize = 128;
 const MAX_MENU_DEPTH: u8 = 6;
@@ -83,13 +82,15 @@ pub fn valid_bus_name(name: &str) -> bool {
     }
     if let Some(unique) = name.strip_prefix(':') {
         let mut parts = unique.split('.');
+        // Canonical unique-name numbers: no leading zeros.
+        let canon = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
         return matches!(
             (parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), None)
-                if !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
+            (Some(a), Some(b), None) if canon(a) && canon(b)
         );
     }
     name.contains('.')
@@ -119,8 +120,13 @@ pub fn valid_object_path(path: &str) -> bool {
 /// (`service/path`, service may itself contain no `/`) into
 /// (service, path). A bare service means the default path.
 pub fn parse_registered(entry: &str) -> Option<(String, String)> {
-    let entry = entry.trim();
-    if entry.is_empty() || entry.len() > 512 || entry.chars().any(|c| c.is_control()) {
+    // No silent trim: surrounding whitespace/control is a
+    // malformed registration string, not a service name.
+    if entry.is_empty()
+        || entry.len() > 512
+        || entry.trim() != entry
+        || entry.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let (service, path) = match entry.find('/') {
@@ -224,18 +230,29 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         Value::Array { items, .. } => items,
         _ => return Vec::new(),
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut poisoned: Vec<String> = Vec::new();
     for item in items.iter().take(MAX_PROPS) {
         if let Value::DictEntry(k, val) = item {
             if let Some(key) = as_str(k) {
-                if key.len() > 128 || out.iter().any(|(k, _)| k == key) {
+                if key.len() > 128 || poisoned.iter().any(|k| k == key) {
                     continue;
                 }
                 let inner = match &**val {
                     Value::Variant { value, .. } => bounded_clone(value, 0),
                     other => bounded_clone(other, 0),
                 };
-                out.push((key.to_string(), inner));
+                // Differing duplicate keys poison the property
+                // (proof175): first-wins let one spelling shadow
+                // another; identical duplicates collapse.
+                match out.iter().position(|(k, _)| k == key) {
+                    Some(i) if out[i].1 == inner => {}
+                    Some(i) => {
+                        out.remove(i);
+                        poisoned.push(key.to_string());
+                    }
+                    None => out.push((key.to_string(), inner)),
+                }
             }
         }
     }
@@ -243,11 +260,21 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
 }
 
 fn prop<'a>(props: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
-    // First occurrence wins, matching prop_pairs' dedup: a
-    // duplicate later key (e.g. a second Status=NeedsAttention
-    // after Status=Passive) must not flip an already-read
-    // property when callers hand us a raw pair list.
-    props.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    // Differing duplicates poison the property (proof175,
+    // prop_pairs parity): neither Status spelling is evidence
+    // when a raw pair list carries both. Identical duplicates
+    // keep the value.
+    let mut found: Option<&Value> = None;
+    for (k, v) in props {
+        if k == key {
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev == v => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 /// Build a (not yet sanitized) TrayItem from SNI properties.
@@ -336,7 +363,7 @@ pub fn parse_menu_layout(values: &[Value]) -> Vec<TrayMenuEntry> {
     // the item cap alone cannot bound a branching hostile tree.
     let mut budget = 512usize;
     if let Some(root) = values.get(1) {
-        walk_menu(root, 0, true, &mut out, &mut budget);
+        walk_menu(root, 0, true, None, &mut Vec::new(), &mut out, &mut budget);
     }
     out
 }
@@ -345,6 +372,8 @@ fn walk_menu(
     node: &Value,
     depth: u8,
     is_root: bool,
+    root_id: Option<i32>,
+    poisoned_ids: &mut Vec<i32>,
     out: &mut Vec<TrayMenuEntry>,
     budget: &mut usize,
 ) {
@@ -381,10 +410,17 @@ fn walk_menu(
         .chars()
         .filter(|c| {
             !c.is_control()
+                && (*c as u32 & 0xffff) < 0xfffe
                 && !matches!(
                     c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{feff}'
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         })
         .collect();
@@ -402,16 +438,31 @@ fn walk_menu(
         Some(Value::Bool(b)) => *b,
         Some(_) => false,
     };
-    // Duplicate ids make a click ambiguous: first entry wins.
-    if !is_root && (separator || !label.trim().is_empty()) && !out.iter().any(|e| e.id == id) {
-        out.push(TrayMenuEntry {
+    // Duplicate ids make a click ambiguous: differing
+    // duplicates drop both (proof175), identical collapse. A
+    // child reusing the root id is refused: that id addresses
+    // the menu root itself (AboutToShow/click), not an entry.
+    if !is_root
+        && Some(id) != root_id
+        && (separator || !label.trim().is_empty())
+        && !poisoned_ids.contains(&id)
+    {
+        let entry = TrayMenuEntry {
             id,
             label: label.trim().to_string(),
             enabled,
             visible,
             separator,
             depth,
-        });
+        };
+        match out.iter().position(|e| e.id == id) {
+            Some(i) if out[i] == entry => {}
+            Some(i) => {
+                out.remove(i);
+                poisoned_ids.push(id);
+            }
+            None => out.push(entry),
+        }
     }
     if let Some(Value::Array { items, .. }) = fields.get(2) {
         for child in items.iter().take(MAX_MENU_ITEMS * 2) {
@@ -419,6 +470,8 @@ fn walk_menu(
                 child,
                 if is_root { 0 } else { depth + 1 },
                 false,
+                if is_root { Some(id) } else { root_id },
+                poisoned_ids,
                 out,
                 budget,
             );
@@ -1328,24 +1381,40 @@ impl SniTransport {
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn fetch_item(&mut self, _service: &str, _path: &str) {}
+    fn check_coords(x: i32, y: i32) -> Result<(), String> {
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+            return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
+        }
+        Ok(())
+    }
     pub fn poll(&mut self, _timeout: Duration) -> bool {
         false
     }
-    pub fn activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn secondary_activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn secondary_activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn context_menu(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn context_menu(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn scroll(
         &mut self,
         _item: &TrayItem,
-        _delta: i32,
+        delta: i32,
         _horizontal: bool,
     ) -> Result<(), String> {
+        Self::check_scroll_delta(delta)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn menu_click(&mut self, _item: &TrayItem, _entry_id: i32) -> Result<(), String> {
@@ -1646,8 +1715,8 @@ mod proof_tests {
         ];
         let entries = parse_menu_layout(&layout);
         assert!(entries.iter().all(|e| e.label.chars().count() <= 256));
-        // Duplicate ids: only the first entry with an id is kept,
-        // so a click can never be ambiguous.
+        // Differing duplicate ids drop both (proof175), so a
+        // click can never be ambiguous.
         let mk = |id: i32, label: &str| {
             variant(Value::Struct(vec![
                 Value::Int32(id),
@@ -1673,7 +1742,7 @@ mod proof_tests {
         let entries = parse_menu_layout(&layout);
         assert_eq!(
             entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
-            vec!["First", "Third"]
+            vec!["Third"]
         );
     }
 
@@ -1849,7 +1918,7 @@ mod proof2_tests {
     }
 
     #[test]
-    fn duplicate_property_first_wins() {
+    fn duplicate_property_differing_poisons() {
         let props = vec![
             ("Status".to_string(), Value::String("Passive".into())),
             ("Status".to_string(), Value::String("NeedsAttention".into())),
@@ -1858,7 +1927,7 @@ mod proof2_tests {
         ];
         let item = item_from_props(":1.42", "/StatusNotifierItem", &props);
         assert_eq!(item.status, TrayStatus::Passive);
-        assert_eq!(item.title, "Mail");
+        assert_eq!(item.title, "", "differing duplicates poison (proof175)");
     }
 
     #[test]
@@ -2067,5 +2136,133 @@ mod proof2_tests {
         assert!(SniTransport::check_scroll_delta(-10_000).is_ok());
         assert!(SniTransport::check_scroll_delta(10_001).is_err());
         assert!(SniTransport::check_scroll_delta(-10_001).is_err());
+    }
+    #[test]
+    fn proof62_registered_no_trim_and_menu_label_format_free() {
+        assert_eq!(parse_registered(" org.example.App"), None);
+        assert_eq!(parse_registered("org.example.App\n"), None);
+        assert_eq!(parse_registered(":01.42/StatusNotifierItem"), None);
+        assert_eq!(parse_registered(":1.042/StatusNotifierItem"), None);
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        let layout = vec![
+            Value::UInt32(1),
+            entry(
+                0,
+                "",
+                vec![entry(1, "A\u{061c}B\u{206a}C\u{e0041}D\u{fe0f}E", vec![])],
+            ),
+        ];
+        assert_eq!(parse_menu_layout(&layout)[0].label, "ABCDE");
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        fn variant(v: Value) -> Value {
+            Value::variant(v).unwrap()
+        }
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let layout = vec![
+                Value::UInt32(1),
+                entry(0, "", vec![entry(1, &format!("a{c}b"), vec![])]),
+            ];
+            assert_eq!(parse_menu_layout(&layout)[0].label, "ab", "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    fn variant(v: Value) -> Value {
+        Value::variant(v).unwrap()
+    }
+    fn node(id: i32, label: &str, children: Vec<Value>) -> Value {
+        Value::Struct(vec![
+            Value::Int32(id),
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("label".into()),
+                    variant(Value::String(label.into())),
+                )],
+            ),
+            Value::array("v", children),
+        ])
+    }
+    #[test]
+    fn proof175_differing_duplicate_props_and_menu_ids_poison() {
+        // Differing duplicate SNI properties are ambiguous, not
+        // first-wins: Title falls back empty, Status Passive.
+        let props = vec![
+            ("Status".to_string(), Value::String("NeedsAttention".into())),
+            ("Status".to_string(), Value::String("Passive".into())),
+            ("Title".to_string(), Value::String("Mail".into())),
+            ("Title".to_string(), Value::String("Spoofed".into())),
+            ("Id".to_string(), Value::String("mail".into())),
+            ("Id".to_string(), Value::String("mail".into())),
+        ];
+        let item = item_from_props(":1.75", "/StatusNotifierItem", &props);
+        assert_eq!(item.status, TrayStatus::Passive);
+        assert_eq!(item.title, "");
+        assert_eq!(item.app_id, "mail", "identical duplicates keep");
+        // Differing duplicate menu ids drop both; a child reusing
+        // the root id (0, the AboutToShow/click root) is refused.
+        let root = node(
+            0,
+            "",
+            vec![
+                variant(node(5, "Open", vec![])),
+                variant(node(5, "Delete everything", vec![])),
+                variant(node(0, "Root spoof", vec![])),
+                variant(node(6, "Quit", vec![])),
+                variant(node(6, "Quit", vec![])),
+            ],
+        );
+        let entries = parse_menu_layout(&[Value::UInt32(1), root]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].label, "Quit");
     }
 }

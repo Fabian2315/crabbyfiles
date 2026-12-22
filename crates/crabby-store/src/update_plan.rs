@@ -301,7 +301,15 @@ impl UpdatePlan {
 }
 
 fn fingerprint(lines: &[String]) -> String {
-    hex_encode(&foundation::crypto::sha256(lines.join("\n").as_bytes()))
+    // Length-prefix every line: a field containing a newline
+    // or separator must not be able to forge a line boundary
+    // and collide with a different plan's canonical form.
+    let mut canonical = Vec::new();
+    for line in lines {
+        canonical.extend_from_slice(&(line.len() as u64).to_le_bytes());
+        canonical.extend_from_slice(line.as_bytes());
+    }
+    hex_encode(&foundation::crypto::sha256(&canonical))
 }
 
 /// True when `presented` is the fingerprint of exactly this
@@ -515,35 +523,25 @@ fn finish_plan(
     total_download_bytes: u64,
     total_peak_bytes: u64,
 ) -> UpdatePlan {
+    // Bind the whole signed manifest (every entry's artifact
+    // size/SHA-256/URL/notes/deltas/floor/revocations/relations,
+    // expiry and rollout wave), the totals, and every row /
+    // guarded entry / step in full: changing the artifact
+    // behind the same app+version must not replay an approval
+    // given for a different plan.
     let mut lines = vec![
         format!("channel:{}", policy.channel.name()),
-        format!(
-            "manifest:{}@{}",
-            manifest.map(|m| m.channel.as_str()).unwrap_or("none"),
-            manifest.map(|m| m.generated_at.as_str()).unwrap_or("none")
-        ),
+        format!("manifest:{manifest:?}"),
+        format!("totals:{total_download_bytes}:{total_peak_bytes}"),
     ];
     for r in &rows {
-        lines.push(format!(
-            "row:{}:{}->{}:{}:{}",
-            r.offer.app_id,
-            r.offer.installed,
-            r.offer.available,
-            r.decision.label(),
-            r.proceeds
-        ));
+        lines.push(format!("row:{r:?}"));
     }
     for g in &guarded {
-        lines.push(format!(
-            "guarded:{}:{}:{}",
-            g.app_id, g.installed, g.manifest_version
-        ));
+        lines.push(format!("guarded:{g:?}"));
     }
     for s in &steps {
-        lines.push(format!(
-            "step:{}:{}:{}:{}",
-            s.app_id, s.to_version, s.action, s.download_bytes
-        ));
+        lines.push(format!("step:{s:?}"));
     }
     for b in &blockers {
         lines.push(format!("blocker:{b}"));
@@ -890,20 +888,25 @@ pub fn plan_rollback_detailed(
         request.now_unix,
     );
     let target_retained = retention.retains(request.target);
+    // Bind the base plan in full (artifact URL, steps and
+    // warnings included), the whole signed manifest, the
+    // migration assessment, and every retention decision with
+    // its reason.
     let mut lines = vec![
-        format!("rollback:{}:{}->{}", base.app_id, base.from, base.to),
-        format!("artifact:{}:{}", base.size_bytes, base.sha256_hex),
+        format!("rollback:{base:?}"),
+        format!("manifest:{manifest:?}"),
         format!("channel:{}", policy_channel.name()),
         format!(
-            "migration:{}:{}:{:?}",
+            "migration:{}:{}:{:?}:{migration:?}",
             request.migration.schema_migrated_forward,
             request.migration.backup_taken,
             request.migration.downgrade_migration_supported
         ),
         format!("target-retained:{target_retained}"),
+        format!("retention-current:{}", retention.current),
     ];
     for d in &retention.decisions {
-        lines.push(format!("retention:{}:{}", d.version, d.keep));
+        lines.push(format!("retention:{d:?}"));
     }
     Ok(DetailedRollbackPlan {
         base,
@@ -1615,5 +1618,72 @@ mod tests {
         assert_eq!(report.total_delta_saving_bytes, 750);
         assert!(report.report_text().contains("plan only"));
         assert!(build_updates_report(&[]).summary().contains("0 update(s)"));
+    }
+
+    #[test]
+    fn proof56_fingerprint_binds_artifact_identity() {
+        let installed = vec![("crabby-notes".to_string(), v("1.0.0"))];
+        let policy = UpdatePolicy::default();
+        let base = manifest("stable", vec![entry("crabby-notes", "1.2.0")]);
+        let plan = build_update_plan(&installed, Some(&base), true, &policy, &[], 1_000);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        // Same app/version/size, different artifact identity or
+        // signed-manifest terms: an approval for the base plan
+        // must not verify against any of these.
+        let mut variants: Vec<Manifest> = Vec::new();
+        let mut m = base.clone();
+        m.entries[0].sha256_hex = "cd".repeat(32);
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].release_notes = "different notes".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.expires_at = Some("2027-01-18T00:00:00Z".into());
+        variants.push(m);
+        let mut m = base.clone();
+        m.rollout_percent = Some(100);
+        variants.push(m);
+        for variant in &variants {
+            let other = build_update_plan(&installed, Some(variant), true, &policy, &[], 1_000);
+            assert_ne!(
+                plan.confirmation_fingerprint, other.confirmation_fingerprint,
+                "variant {variant:?} replayed the base approval"
+            );
+            assert!(!verify_update_confirmation(
+                &other,
+                &plan.confirmation_fingerprint
+            ));
+        }
+        // Rollback approval likewise binds the artifact URL,
+        // not only size+hash.
+        let mut h = VersionHistory::default();
+        h.record(v("1.0.0"), 100, true);
+        h.record(v("1.1.0"), 200, true);
+        h.record(v("1.2.0"), 300, false);
+        let (installed_v, target_v) = (v("1.2.0"), v("1.1.0"));
+        let req = RollbackRequest {
+            app_id: "crabby-notes",
+            installed: &installed_v,
+            target: &target_v,
+            history: &h,
+            retention: RetentionPolicy::default(),
+            migration: MigrationFlags::default(),
+            user_confirmed: true,
+            data_risk_acknowledged: true,
+            now_unix: 400,
+        };
+        let rb = manifest("stable", vec![entry("crabby-notes", "1.1.0")]);
+        let rb_plan = plan_rollback_detailed(&req, &rb, true, &Channel::Stable).unwrap();
+        let mut rb_other = rb.clone();
+        rb_other.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        let rb_other_plan =
+            plan_rollback_detailed(&req, &rb_other, true, &Channel::Stable).unwrap();
+        assert_ne!(
+            rb_plan.confirmation_fingerprint,
+            rb_other_plan.confirmation_fingerprint
+        );
     }
 }

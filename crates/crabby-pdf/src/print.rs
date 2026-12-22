@@ -430,7 +430,7 @@ impl PrintSettings {
             .map(|p| p.len())
             .unwrap_or(0);
         let sheets = self.sheet_count(page_count);
-        format!(
+        let base = format!(
             "{} page{} x {} cop{} on {} ({} sheet{})",
             pages,
             if pages == 1 { "" } else { "s" },
@@ -443,7 +443,14 @@ impl PrintSettings {
             self.paper.label(),
             sheets,
             if sheets == 1 { "" } else { "s" },
-        )
+        );
+        // Never a plain ready-looking line for a job
+        // validate() refuses (booklet one-sided, bad N-up,
+        // forged copies, over the side cap).
+        match self.validate(page_count).into_iter().next() {
+            Some(problem) => format!("{base}; not printable: {problem}"),
+            None => base,
+        }
     }
 }
 
@@ -519,14 +526,8 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
             return Err("Empty item in page range".into());
         }
         if let Some((a, b)) = part.split_once('-') {
-            let a: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
-            let b: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
+            let a = parse_page_number(a.trim())?;
+            let b = parse_page_number(b.trim())?;
             check_page(a, page_count)?;
             check_page(b, page_count)?;
             let span = a.abs_diff(b).saturating_add(1);
@@ -549,9 +550,7 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
                 }
             }
         } else {
-            let p: usize = part
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
+            let p = parse_page_number(part)?;
             check_page(p, page_count)?;
             expanded = expanded.saturating_add(1);
             if expanded > MAX_EXPANDED_PAGES {
@@ -569,6 +568,16 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
         return Err("No pages selected".into());
     }
     Ok(pages)
+}
+
+/// Digits only: Rust's `usize` parser also accepts a
+/// leading `+`, which no page-range grammar admits.
+fn parse_page_number(text: &str) -> Result<usize, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Bad page number in range".to_string());
+    }
+    text.parse()
+        .map_err(|_| "Bad page number in range".to_string())
 }
 
 fn check_page(page_1based: usize, page_count: usize) -> Result<(), String> {
@@ -828,5 +837,30 @@ mod proof17_tests {
             big.validate(100_000)
         );
         assert!(big.job_plan(1_000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_range_signs_and_summary_false_ready() {
+        // Rust's usize parser accepts a leading '+': a typed
+        // range is digits, '-' and ',' only.
+        assert!(parse_range("+1-3", 10).is_err());
+        assert!(parse_range("1-+3", 10).is_err());
+        assert_eq!(parse_range("01-03", 10).unwrap(), vec![0, 1, 2]);
+        // Summary must not present an unprintable job as a
+        // plain ready-looking line.
+        let mut s = PrintSettings::default();
+        s.layout = PrintLayout::Booklet;
+        s.duplex = Duplex::OneSided;
+        let summary = s.summary(8);
+        assert!(
+            summary.to_lowercase().contains("not printable"),
+            "{summary}"
+        );
+        let ok = PrintSettings::default().summary(3);
+        assert!(!ok.to_lowercase().contains("not printable"), "{ok}");
     }
 }

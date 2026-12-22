@@ -803,6 +803,16 @@ pub fn translate_linux(req: LinuxRequest) -> Result<CommonRequest, KernelError> 
             if flags & !linux_flags::KNOWN != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            // Append/truncate semantics this subset cannot
+            // honour in the requested mode are refused, never
+            // silently dropped (O_APPEND on a read mode) or
+            // widened into a mutation (O_TRUNC on O_RDONLY).
+            if flags & linux_flags::O_APPEND != 0 && flags & 0b11 != linux_flags::O_WRONLY {
+                return Err(KernelError::InvalidArgument);
+            }
+            if flags & linux_flags::O_TRUNC != 0 && flags & 0b11 == linux_flags::O_RDONLY {
+                return Err(KernelError::InvalidArgument);
+            }
             let access = match flags & 0b11 {
                 linux_flags::O_RDONLY => AccessMode::Read,
                 linux_flags::O_WRONLY => {
@@ -1124,6 +1134,11 @@ struct UndoRecord {
 pub struct DispatchOutcome {
     pub value: i64,
     pub capability: Option<CapabilityToken>,
+    /// Open deduped to an identical grant the binding already
+    /// held: the token predates this call, so a caller doing
+    /// internal cleanup (the agent gateway) must not revoke
+    /// authority it did not mint here.
+    pub capability_preexisting: bool,
     pub handle: Option<ForeignHandle>,
     pub undo: Option<UndoToken>,
 }
@@ -1133,6 +1148,7 @@ impl DispatchOutcome {
         DispatchOutcome {
             value,
             capability: None,
+            capability_preexisting: false,
             handle: None,
             undo: None,
         }
@@ -1278,6 +1294,13 @@ impl PersonalityKernel {
         owner: Personality,
         shared: bool,
     ) -> Result<KernelObjectId, KernelError> {
+        // Process objects are born with a binding (register_process
+        // / spawn): a bare one carries the sentinel owner pid 0,
+        // no live process behind it, yet WAIT/QUERY would treat
+        // it as a child that can exit and be reaped.
+        if kind == ObjectKind::Process {
+            return Err(KernelError::InvalidArgument);
+        }
         self.check_no_duplicate_name(name, None)?;
         let id = self.alloc_object(Object {
             id: 0,
@@ -1343,6 +1366,9 @@ impl PersonalityKernel {
         owner: Personality,
         shared: bool,
     ) -> Result<KernelObjectId, KernelError> {
+        if kind == ObjectKind::Process {
+            return Err(KernelError::InvalidArgument);
+        }
         let dir = self.object(directory.0).ok_or(KernelError::NotFound)?;
         if dir.kind != ObjectKind::Directory {
             return Err(KernelError::WrongKind);
@@ -1465,6 +1491,23 @@ impl PersonalityKernel {
         let obj = self.object(object.0).ok_or(KernelError::NotFound)?;
         if obj.owner != binding.personality && !obj.shared {
             return Err(KernelError::AccessDenied);
+        }
+        // Rights must fit the object kind: WAIT on a file or
+        // SPAWN on anything but a directory mints a token no
+        // dispatch can honour -- false-ready authority.
+        let allowed = match obj.kind {
+            ObjectKind::Directory => Rights(
+                Rights::READ.0
+                    | Rights::WRITE.0
+                    | Rights::CREATE.0
+                    | Rights::SPAWN.0
+                    | Rights::QUERY.0,
+            ),
+            ObjectKind::File => Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::QUERY.0),
+            ObjectKind::Process => Rights(Rights::WAIT.0 | Rights::QUERY.0),
+        };
+        if !rights.is_subset_of(allowed) {
+            return Err(KernelError::InvalidArgument);
         }
         self.install_grant(binding, object.0, rights, None)
     }
@@ -2185,6 +2228,12 @@ impl PersonalityKernel {
                 create_exclusive,
                 truncate,
             } => {
+                // Exclusive is a creation disposition; without
+                // create it must not quietly open the existing
+                // file the caller demanded not exist.
+                if create_exclusive && !create {
+                    return Err(KernelError::InvalidArgument);
+                }
                 let grant = self.require_token(binding, token)?;
                 let dir = self.object(grant.object).ok_or(KernelError::NotFound)?;
                 if dir.kind != ObjectKind::Directory {
@@ -2269,25 +2318,28 @@ impl PersonalityKernel {
                 // would hand back authority that dies with a
                 // parent the opener never presented (or is
                 // already ancestry-dead).
-                let capability = match self.grants.iter().enumerate().find(|(i, g)| {
-                    g.is_some_and(|g| {
-                        g.live
-                            && g.parent.is_none()
-                            && self.grant_chain_live(*i)
-                            && g.object == object_id
-                            && g.rights == rights
-                            && g.pid == binding.pid
-                            && g.personality == binding.personality
-                    })
-                }) {
-                    Some((i, Some(g))) => {
-                        self.token_for(i as u16, g.generation, object_id, rights, binding)
-                    }
-                    _ => self.install_grant(binding, object_id, rights, None)?,
-                };
+                let (capability, capability_preexisting) =
+                    match self.grants.iter().enumerate().find(|(i, g)| {
+                        g.is_some_and(|g| {
+                            g.live
+                                && g.parent.is_none()
+                                && self.grant_chain_live(*i)
+                                && g.object == object_id
+                                && g.rights == rights
+                                && g.pid == binding.pid
+                                && g.personality == binding.personality
+                        })
+                    }) {
+                        Some((i, Some(g))) => (
+                            self.token_for(i as u16, g.generation, object_id, rights, binding),
+                            true,
+                        ),
+                        _ => (self.install_grant(binding, object_id, rights, None)?, false),
+                    };
                 let handle = self.install_handle(binding, object_id)?;
                 let mut out = DispatchOutcome::value(handle.raw as i64);
                 out.capability = Some(capability);
+                out.capability_preexisting = capability_preexisting;
                 out.handle = Some(handle);
                 out.undo = undo.take();
                 Ok(out)
@@ -2825,7 +2877,11 @@ pub mod agent {
             // internal capability is revoked too, or every
             // file_op leaks a grant slot for the kernel's life.
             let _ = kernel.dispatch(self.binding, cap, CommonRequest::Close { handle }, sink);
-            if let Some(cap) = cap {
+            // Revoke only a grant minted for this call: Open
+            // dedupes to an identical pre-existing grant, and
+            // revoking that would kill authority the binding
+            // held before the gateway acted.
+            if let Some(cap) = cap.filter(|_| !opened.capability_preexisting) {
                 kernel.revoke(cap);
             }
             if result.is_err() {
@@ -3521,6 +3577,69 @@ mod tests {
                 .err(),
             Some(KernelError::NotFound)
         );
+    }
+
+    #[test]
+    fn proof20_gateway_read_must_not_revoke_preexisting_grant() {
+        // The agent binding already holds an identical READ
+        // grant (its own Open). Open dedupes to that token, so
+        // the gateway's internal cleanup must not revoke a
+        // capability it did not mint for this call.
+        let mut f = fixture();
+        let mut host = HostAuthority::new(0xA6E7);
+        let mut gateway = AgentGateway::new(AGENT, 0xA6E7);
+        let root = f
+            .kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = f.kernel.mint_capability(AGENT, root, DIR_RIGHTS).unwrap();
+        gateway.grant_directory(dir);
+        let write = SemanticAction::WriteFile {
+            name: b"agent.txt",
+            len: 4,
+        };
+        let confirmation = host.confirm_bound(write, AGENT, root);
+        gateway
+            .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
+            .unwrap();
+        // Agent's own open: READ|QUERY grant + handle, kept.
+        let opened = f
+            .kernel
+            .dispatch(
+                AGENT,
+                Some(dir),
+                CommonRequest::Open {
+                    name: normalize_posix_path(b"agent.txt").unwrap(),
+                    access: AccessMode::Read,
+                    create: false,
+                    create_exclusive: false,
+                    truncate: false,
+                },
+                &mut f.sink,
+            )
+            .unwrap();
+        let (cap, handle) = (opened.capability.unwrap(), opened.handle.unwrap());
+        // Gateway read of the same file dedupes to `cap`.
+        let read = gateway
+            .execute(
+                &mut f.kernel,
+                SemanticAction::ReadFile {
+                    name: b"agent.txt",
+                    len: 100,
+                },
+                None,
+                &mut f.sink,
+            )
+            .unwrap();
+        assert_eq!(read.value, 4);
+        // The pre-existing grant and handle still work.
+        let again = f.kernel.dispatch(
+            AGENT,
+            Some(cap),
+            CommonRequest::Read { handle, len: 100 },
+            &mut f.sink,
+        );
+        assert_eq!(again.map(|o| o.value), Ok(4), "pre-existing grant revoked");
     }
 
     #[test]
@@ -4461,5 +4580,122 @@ mod proof12_tests {
                 .is_ok(),
             "re-open handed back a dead deduped grant"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    extern crate std;
+    use super::*;
+
+    const LINUX: ProcessBinding = ProcessBinding::new(10, Personality::Linux);
+    const DIR_RIGHTS: Rights =
+        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+
+    fn setup() -> (PersonalityKernel, CapabilityToken, KernelObjectId) {
+        let mut kernel = PersonalityKernel::new(0x1234_5678_9abc_def0);
+        kernel.register_process(LINUX).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = kernel.mint_capability(LINUX, root, DIR_RIGHTS).unwrap();
+        (kernel, dir, root)
+    }
+
+    #[test]
+    fn proof30b_linux_append_trunc_mode_mismatch_refused() {
+        for flags in [
+            linux_flags::O_RDONLY | linux_flags::O_APPEND,
+            linux_flags::O_RDWR | linux_flags::O_APPEND,
+            linux_flags::O_RDONLY | linux_flags::O_TRUNC,
+        ] {
+            assert!(
+                translate_linux(LinuxRequest::Open {
+                    path: b"f.txt",
+                    flags
+                })
+                .is_err(),
+                "flags {flags:#o} translated with append/trunc silently dropped or widened"
+            );
+        }
+        assert!(matches!(
+            translate_linux(LinuxRequest::Open {
+                path: b"f.txt",
+                flags: linux_flags::O_WRONLY | linux_flags::O_APPEND,
+            }),
+            Ok(CommonRequest::Open {
+                access: AccessMode::Append,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn proof30b_open_exclusive_without_create_refused() {
+        let (mut kernel, dir, _root) = setup();
+        let mut sink = NullAuditSink;
+        let create = translate_linux(LinuxRequest::Open {
+            path: b"f.txt",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        kernel
+            .dispatch(LINUX, Some(dir), create, &mut sink)
+            .unwrap();
+        let forged = CommonRequest::Open {
+            name: normalize_posix_path(b"f.txt").unwrap(),
+            access: AccessMode::ReadWrite,
+            create: false,
+            create_exclusive: true,
+            truncate: false,
+        };
+        assert_eq!(
+            kernel.dispatch(LINUX, Some(dir), forged, &mut sink).err(),
+            Some(KernelError::InvalidArgument),
+            "exclusive-without-create opened the existing file"
+        );
+    }
+
+    #[test]
+    fn proof30b_register_bare_process_object_refused() {
+        let (mut kernel, _dir, root) = setup();
+        assert!(
+            kernel
+                .register_object(ObjectKind::Process, None, Personality::Linux, false)
+                .is_err(),
+            "bare process object registered with sentinel owner pid"
+        );
+        assert!(
+            kernel
+                .register_object_in(root, ObjectKind::Process, None, Personality::Linux, false)
+                .is_err(),
+            "bare process object registered in a directory"
+        );
+    }
+
+    #[test]
+    fn proof30b_mint_rights_must_fit_object_kind() {
+        let (mut kernel, _dir, root) = setup();
+        let file = kernel
+            .register_object(
+                ObjectKind::File,
+                Some(normalize_posix_path(b"f.txt").unwrap()),
+                Personality::Linux,
+                false,
+            )
+            .unwrap();
+        assert!(
+            kernel.mint_capability(LINUX, file, Rights::WAIT).is_err(),
+            "WAIT minted on a file"
+        );
+        assert!(
+            kernel.mint_capability(LINUX, file, Rights::SPAWN).is_err(),
+            "SPAWN minted on a file"
+        );
+        assert!(
+            kernel.mint_capability(LINUX, root, Rights::WAIT).is_err(),
+            "WAIT minted on a directory"
+        );
+        assert!(kernel.mint_capability(LINUX, file, Rights::READ).is_ok());
     }
 }

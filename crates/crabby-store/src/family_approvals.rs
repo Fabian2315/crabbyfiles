@@ -25,7 +25,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -58,9 +61,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -69,26 +71,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -149,11 +132,11 @@ impl FamilyApproval {
             return Err(format!("approval spec {spec:?} wants id|profile|app|role|state|requested-day|expiry-day|price-cents"));
         }
         let entry = FamilyApproval {
-            id: parts[0].trim().into(),
-            profile: parts[1].trim().into(),
-            app: parts[2].trim().into(),
-            role: parts[3].trim().into(),
-            state: parts[4].trim().into(),
+            id: parts[0].into(),
+            profile: parts[1].into(),
+            app: parts[2].into(),
+            role: parts[3].into(),
+            state: parts[4].into(),
             requested_day: num(parts[5], "approval requested-day")?,
             expiry_day: num(parts[6], "approval expiry-day")?,
             price_cents: num(parts[7], "approval price-cents")?,
@@ -257,14 +240,16 @@ impl FamilyApprovalsBook {
         entries: &str,
     ) -> Result<FamilyApprovalsBook, String> {
         let mut book = FamilyApprovalsBook {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "family approvals as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -273,13 +258,12 @@ impl FamilyApprovalsBook {
     /// (role must match the recorded approver, request must
     /// be pending and unexpired), `expire:<id>`, `cancel:<id>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("decide:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
                 return Err("approval decide wants decide:<id>:<approved|denied>:<role>".into());
             }
-            let (id, decision, role) = (parts[0], parts[1].trim(), parts[2].trim());
+            let (id, decision, role) = (parts[0], parts[1], parts[2]);
             one_of(decision, &["approved", "denied"], "approval decision")?;
             one_of(role, &ROLES, "approval approver role")?;
             let as_of = self.as_of_day;
@@ -320,7 +304,7 @@ impl FamilyApprovalsBook {
                 let entry = self
                     .entries
                     .iter_mut()
-                    .find(|e| e.id == id.trim())
+                    .find(|e| e.id == id)
                     .ok_or_else(|| format!("no approval {id:?} recorded; refusing"))?;
                 if entry.state != "pending" {
                     return Err(format!("approval {id:?} is {} and cannot become {target}; refusing illegal transition", entry.state));

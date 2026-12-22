@@ -97,19 +97,47 @@ impl ViewTransform {
     /// viewport is centred (pan 0); a larger axis may pan only until
     /// its edge meets the viewport edge, never past it into void.
     pub fn clamp_pan(&mut self, vp: Rect, img_w: u32, img_h: u32) {
+        // Non-finite scale/pan (hostile state) must not
+        // propagate: NaN pan survived clamp and poisoned
+        // every later transform.
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            self.scale = 1.0;
+        }
         let (dw, dh) = self.displayed_size(img_w, img_h);
         let max_x = ((dw - vp.width()) / 2.0).max(0.0);
         let max_y = ((dh - vp.height()) / 2.0).max(0.0);
-        self.pan.x = self.pan.x.clamp(-max_x, max_x);
-        self.pan.y = self.pan.y.clamp(-max_y, max_y);
+        let clamp_axis = |v: f32, max: f32| {
+            if v.is_finite() && max.is_finite() {
+                v.clamp(-max, max)
+            } else {
+                0.0
+            }
+        };
+        self.pan.x = clamp_axis(self.pan.x, max_x);
+        self.pan.y = clamp_axis(self.pan.y, max_y);
     }
 
     /// Multiply scale by `factor`, keeping the image point under
     /// `anchor` (screen logical px) fixed under the cursor — the
     /// behaviour that makes wheel zoom feel right.
     pub fn zoom_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, factor: f32) {
-        if img_w == 0 || img_h == 0 || factor <= 0.0 {
+        if img_w == 0
+            || img_h == 0
+            || !factor.is_finite()
+            || factor <= 0.0
+            || !anchor.x.is_finite()
+            || !anchor.y.is_finite()
+        {
             return;
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            self.scale = 1.0;
+        }
+        if !self.pan.x.is_finite() {
+            self.pan.x = 0.0;
+        }
+        if !self.pan.y.is_finite() {
+            self.pan.y = 0.0;
         }
         let old = self.scale;
         let new = (old * factor).clamp(MIN_SCALE, MAX_SCALE);
@@ -130,13 +158,22 @@ impl ViewTransform {
 
     /// Set an absolute scale (1.0 = 100%), zooming around `anchor`.
     pub fn set_scale_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, scale: f32) {
-        if self.scale > 0.0 {
+        if scale.is_finite() && scale > 0.0 && self.scale.is_finite() && self.scale > 0.0 {
             self.zoom_at(vp, img_w, img_h, anchor, scale / self.scale);
         }
     }
 
     /// Image-space (rotated) coordinates under a screen point.
     pub fn screen_to_image(&self, vp: Rect, img_w: u32, img_h: u32, p: Point) -> Point {
+        if !self.scale.is_finite()
+            || self.scale <= 0.0
+            || !self.pan.x.is_finite()
+            || !self.pan.y.is_finite()
+            || !p.x.is_finite()
+            || !p.y.is_finite()
+        {
+            return Point::ZERO;
+        }
         let (rw, rh) = self.rotation.dims(img_w, img_h);
         let c = vp.center();
         Point::new(
@@ -148,7 +185,13 @@ impl ViewTransform {
 
 pub fn fit_scale(vp: Rect, img_w: u32, img_h: u32, rotation: Rotation) -> f32 {
     let (rw, rh) = rotation.dims(img_w, img_h);
-    if rw == 0 || rh == 0 || vp.width() <= 0.0 || vp.height() <= 0.0 {
+    if rw == 0
+        || rh == 0
+        || !vp.width().is_finite()
+        || !vp.height().is_finite()
+        || vp.width() <= 0.0
+        || vp.height() <= 0.0
+    {
         return 1.0;
     }
     (vp.width() / rw as f32)
@@ -202,10 +245,30 @@ pub fn blit_transformed(
     t: &ViewTransform,
     device_scale: f32,
 ) {
-    if img.width == 0 || img.height == 0 || t.scale <= 0.0 {
+    if img.width == 0
+        || img.height == 0
+        || !t.scale.is_finite()
+        || t.scale <= 0.0
+        // A non-finite pan/viewport used to slip past the
+        // clip math (NaN comparisons are all false) and
+        // paint the corner pixel across the viewport.
+        || !t.pan.x.is_finite()
+        || !t.pan.y.is_finite()
+        || !vp.left().is_finite()
+        || !vp.top().is_finite()
+        || !vp.width().is_finite()
+        || !vp.height().is_finite()
+        || vp.width() <= 0.0
+        || vp.height() <= 0.0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
         return;
     }
-    let k = device_scale.max(0.25);
+    let k = if device_scale.is_finite() {
+        device_scale.clamp(0.25, 16.0)
+    } else {
+        1.0
+    };
     let rect = t.display_rect(vp, img.width, img.height);
     let clip = match rect.intersect(vp) {
         Some(r) => r,
@@ -254,7 +317,11 @@ pub fn blit_fit(fb: &mut Framebuffer, img: &Image, rect: Rect, device_scale: f32
     let sy = rect.height() / img.height as f32;
     let scale = if cover { sx.max(sy) } else { sx.min(sy) };
     let t = ViewTransform {
-        scale: scale.clamp(MIN_SCALE, MAX_SCALE),
+        scale: if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            1.0
+        },
         pan: Point::ZERO,
         rotation: Rotation::Deg0,
     };

@@ -495,10 +495,16 @@ mod tests {
         // Oversized info file: bounded read skips it.
         let big = format!("[Trash Info]\nPath=/tmp/x\n{}", "A".repeat(200_000));
         fs::write(base.join("Trash/info/big.trashinfo"), big).unwrap();
-        // One honest entry still lists.
+        // One honest entry still lists. The original path
+        // must be absolute in the host's spelling: `/tmp/...`
+        // is only rooted, not absolute, on Windows.
+        #[cfg(not(windows))]
+        let ok_path = "/tmp/ok.txt";
+        #[cfg(windows)]
+        let ok_path = "C:/tmp/ok.txt";
         fs::write(
             base.join("Trash/info/ok.trashinfo"),
-            "[Trash Info]\nPath=/tmp/ok.txt\nDeletionDate=2026-01-01T00:00:00\n",
+            format!("[Trash Info]\nPath={ok_path}\nDeletionDate=2026-01-01T00:00:00\n"),
         )
         .unwrap();
         let listed = trash.list().unwrap();

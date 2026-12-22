@@ -318,18 +318,27 @@ fn truncate_bytes(s: &str, cap: usize) -> String {
     s[..end].to_string()
 }
 
-/// Does the text before the marker on this line contain a
-/// comment opener?
-fn in_comment_prefix(prefix: &str) -> bool {
-    let p = prefix.trim_end();
-    // Block-comment continuation lines: leading `*`.
-    let t = p.trim_start();
-    if t.starts_with('*') && !t.starts_with("**") {
-        return true;
-    }
+/// Earliest byte end of any comment opener in `line`, or
+/// `usize::MAX` when none. Computed once per line: testing
+/// every marker's whole prefix with nine `contains` scans
+/// was quadratic on marker-flood lines.
+fn earliest_comment_opener_end(line: &str) -> usize {
     ["//", "#", "/*", "<!--", "--", ";", "%", "\"", "'"]
         .iter()
-        .any(|opener| p.contains(opener))
+        .filter_map(|opener| line.find(opener).map(|at| at + opener.len()))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+/// Does the text before the marker at `start` contain a
+/// comment opener (or open a block-comment continuation)?
+fn in_comment_prefix(line: &str, start: usize, opener_end: usize) -> bool {
+    if opener_end <= start {
+        return true;
+    }
+    // Block-comment continuation lines: leading `*`.
+    let t = line[..start].trim_start();
+    t.starts_with('*') && !t.starts_with("**")
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -480,6 +489,7 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
         let line_no = idx + 1;
         let bytes = line.as_bytes();
         let mut i = 0usize;
+        let mut opener_end: Option<usize> = None;
         while i < bytes.len() {
             if !bytes[i].is_ascii_alphabetic() {
                 i += 1;
@@ -501,7 +511,8 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             // '!' or whitespace is required so `TODOS:` and
             // identifiers never match (token scan covers that);
             // a bare marker at end of line still counts.
-            let in_comment = in_comment_prefix(&line[..start]);
+            let opener_end = *opener_end.get_or_insert_with(|| earliest_comment_opener_end(line));
+            let in_comment = in_comment_prefix(line, start, opener_end);
             if options.only_comments && !in_comment {
                 continue;
             }
@@ -509,13 +520,23 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             let (message, owner, priority, explicit, due) =
                 parse_tail(kind, &line[i..], line_no, &mut diags);
             report.stats.diagnostics += diags.len();
-            report.diagnostics.extend(diags);
+            for diag in diags {
+                if report.diagnostics.len() < MAX_ANNOTATIONS {
+                    report.diagnostics.push(diag);
+                } else {
+                    report.truncated = true;
+                }
+            }
             if message.is_empty() {
                 report.stats.diagnostics += 1;
-                report.diagnostics.push(AnnotationDiagnostic {
-                    line: line_no,
-                    message: format!("{} marker has no message", kind.label()),
-                });
+                if report.diagnostics.len() < MAX_ANNOTATIONS {
+                    report.diagnostics.push(AnnotationDiagnostic {
+                        line: line_no,
+                        message: format!("{} marker has no message", kind.label()),
+                    });
+                } else {
+                    report.truncated = true;
+                }
             }
             report.stats.total += 1;
             match kind {
@@ -754,5 +775,22 @@ mod tests {
         assert!(r.truncated);
         let _ = scan(&"TODO(".repeat(50_000));
         let _ = scan("");
+    }
+    #[test]
+    fn proof4_marker_flood_bounded_diagnostics() {
+        // One long line of prose markers (only_comments default):
+        // prefix rescans made this quadratic; diagnostics capped.
+        let text = "TODO ".repeat(100_000);
+        let r = scan(&text);
+        assert_eq!(r.stats.total, 0);
+        let text2 = "// TODO\n".repeat(50_000);
+        let r2 = scan(&text2);
+        assert!(
+            r2.diagnostics.len() <= MAX_ANNOTATIONS,
+            "{}",
+            r2.diagnostics.len()
+        );
+        assert!(r2.truncated);
+        assert_eq!(r2.stats.diagnostics, 50_000);
     }
 }

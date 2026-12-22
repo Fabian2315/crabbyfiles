@@ -107,7 +107,7 @@ exception left behind after a crate rename makes it stale.
 | Field | Type | Notes |
 |---|---|---|
 | `targets` | string[] | Non-empty subset of `windows`, `linux`, `macos`. |
-| `status` | string | Honest release state, pinned to reality: `released-prerelease-unsigned` (Files today), `not-yet-standalone-released` (the other 18), nothing `released-signed`. A manifest edit alone must not mint a release; update the pin and this doc when one ships. |
+| `status` | string | Honest release state, pinned to reality: `released-prerelease-unsigned` (all 19 apps since v0.2.0, 2026-12-19, Windows+Linux), nothing `released-signed`. A manifest edit alone must not mint a release; update the pin and this doc when one ships. |
 
 ### `[listing]` — store/directory metadata
 
@@ -192,8 +192,8 @@ tool together.
 - Status fields use fixed vocabularies **and are pinned to the
   state actually reached**: associations
   `proposed-owner-confirm` only (nothing registered), platforms
-  Files `released-prerelease-unsigned` / others
-  `not-yet-standalone-released` (nothing signed), website Files
+  all 19 `released-prerelease-unsigned` since v0.2.0 (nothing
+  signed), website Files
   `live-as-homepage` / others `planned` (no app page live),
   `default_for` empty, long description
   `owner-fill-in|hand-written`. Reaching a new state updates the
