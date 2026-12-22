@@ -444,10 +444,15 @@ Real today:
   allowAllRequests/upgradeScheme/redirect/modifyHeaders
   actions, domain/initiator/method/tab/resource-type
   conditions, priority + action-precedence evaluation with
-  redirect resolution. The registry above owns dynamic/
-  session pools and cross-extension evaluation; still not
-  wired into the live network stack and no compiled index
-  yet (see GAPS.md).
+  redirect resolution, through a compiled rule index
+  (`CompiledRuleIndex`: `requestDomains` buckets, an
+  Aho-Corasick automaton over required `urlFilter`/
+  `regexFilter` literals, always-checked fallback; candidate
+  narrowing only, full condition check per candidate,
+  fingerprint refresh if a pool mutates behind its index).
+  The registry above owns dynamic/session pools and
+  cross-extension evaluation; still not wired into the live
+  network stack (see GAPS.md).
 - **Cross-origin isolation + embedding policies**
   (`src/transport_security.rs`, with HSTS/Referrer-Policy/
   nosniff): COOP/COEP parsed from the document response,
@@ -613,7 +618,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   dynamic/session rules, cross-extension evaluation,
   persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
-  ruleset parse/validate + request evaluation model.
+  ruleset parse/validate, compiled rule index, request
+  evaluation model.
 - `src/transport_security.rs` -- HSTS, Referrer-Policy,
   nosniff, COOP/COEP/CORP, Permissions-Policy,
   X-Frame-Options.

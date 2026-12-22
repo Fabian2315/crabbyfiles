@@ -154,6 +154,35 @@ version (currently 0.2.0, pre-release; packaging prep on
   delete paths still target home/fallback trash, Windows/
   macOS keep the OS bin, no real removable-volume proof yet
   (VM seeded/hostile tests only).
+### Browser: compiled declarativeNetRequest rule index (2026-12-22)
+- **DNR evaluation no longer scans every rule**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  GAPS-owed compiled rule index. `CompiledRuleIndex`
+  (`crates/crabby-browser/src/declarative_net.rs`) buckets
+  each pool by positive `requestDomains` (host + dot-boundary
+  suffix lookup), by a required literal substring of its
+  `urlFilter`/`regexFilter` in an Aho-Corasick automaton
+  (conservative regex literal extraction: alternation, group
+  and class contents, and optional/repeat quantifiers never
+  contribute a literal a match could lack), or always-checked
+  when neither discriminates. The registry compiles an index
+  per enabled static/dynamic/session pool and evaluates
+  through it: candidates are a superset in original pool
+  order and every candidate still passes the full condition
+  check, so decisions, suppressed-rule reporting, and
+  truncation match the linear scan exactly (seeded
+  differential sweep + hostile cases; 30,000-rule pools
+  narrow to a handful of candidates). A pool mutated behind
+  its index is fingerprint-detected and re-indexed on next
+  evaluation; index caps (automaton nodes, domain entries)
+  fall back to always-checked whole, never partially
+  bucketed. `rule_index_stats()` exposes the aggregate
+  index shape for health/summary UI.
+- Honest limits: still no extension runtime and registry
+  decisions are not wired into the live fetch path; rules
+  with no discriminating positive constraint remain
+  always-checked by design; VM tests only, real-Windows
+  Browser proof still owed (not claimed).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

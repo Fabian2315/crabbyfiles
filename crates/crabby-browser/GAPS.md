@@ -256,15 +256,30 @@ what is real today; this file is the owed list.
   allowAllRequests grants), permission-gated matched-rule
   feedback, content-script/web-accessible/`chrome-extension://`
   queries, and bounded persistence that re-validates on
-  load. Still owed: everything that makes an extension run
+  load. The compiled rule index landed on top of the
+  registry (2026-12-22, `CompiledRuleIndex` in
+  `src/declarative_net.rs`): every pool (enabled static,
+  dynamic, session) is bucketed by positive
+  `requestDomains`, by a required literal substring of its
+  `urlFilter`/`regexFilter` in an Aho-Corasick automaton, or
+  always-checked when neither discriminates (no filter,
+  sub-3-char literal, regex with no provably required
+  literal, index-cap overflow); evaluation narrows to a
+  candidate superset in original pool order and still runs
+  the full condition check on each candidate, so decisions,
+  suppressed reporting, and truncation are identical to the
+  linear scan (differentially tested, seeded + hostile;
+  30,000-rule pools narrow to a handful of candidates). A
+  pool mutated behind its index is fingerprint-detected and
+  re-indexed on next evaluation. Still owed: everything
+  that makes an extension run
   -- content-script injection, background service-worker
   hosting, the `chrome.*`/`browser.*` API surface,
   options/popup/action UI, update checks, per-extension
   storage isolation, an install/consent UI driving the
   registry, wiring registry decisions into the live fetch
   path (evaluation returns a decision; nothing is blocked
-  or rewritten yet), a compiled rule index (evaluation is a
-  linear scan), and `_metadata/` verified-contents proof
+  or rewritten yet), and `_metadata/` verified-contents proof
   checking (inventoried with a warning today). Inspecting,
   unpacking, or registering a package executes nothing. The
   declarativeNetRequest static-ruleset model landed on top

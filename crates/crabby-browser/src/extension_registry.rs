@@ -18,15 +18,19 @@
 //! returns a decision for the network stack; wiring that
 //! decision into the live fetch path is owed with the runtime,
 //! so nothing is blocked or rewritten by this module alone.
-//! Evaluation is a linear scan over enabled rules (no compiled
-//! index yet), and the caps below are labeled subset limits
-//! where they differ from Chrome.
+//! Evaluation runs through a compiled rule index per pool
+//! ([`crate::declarative_net::CompiledRuleIndex`]): candidate
+//! narrowing only, every candidate still fully checked, and a
+//! pool mutated behind its index is re-indexed on the next
+//! evaluation rather than narrowed by stale buckets. The caps
+//! below are labeled subset limits where they differ from
+//! Chrome.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::declarative_net::{
-    parse_ruleset, resolve_redirect, Decision, HeaderOp, RequestContext, ResourceType, Rule,
-    RuleAction, Ruleset, MAX_RULES,
+    parse_ruleset, resolve_redirect, CompiledRuleIndex, Decision, HeaderOp, RequestContext,
+    ResourceType, Rule, RuleAction, RuleIndexStats, Ruleset, MAX_RULES,
 };
 use crate::extension_package::{
     is_valid_extension_id, PackageFormat, PackageReport, SignatureStatus,
@@ -52,7 +56,8 @@ pub const MAX_SESSION_RULES: usize = 5_000;
 /// limit for the dynamic/session pool).
 pub const MAX_DYNAMIC_SESSION_REGEX_RULES: usize = 1_000;
 /// Enabled static rules across the whole registry (labeled
-/// subset cap; evaluation is a linear scan).
+/// subset cap; evaluation is index-narrowed, but index memory
+/// and always-checked rules still scale with rule count).
 pub const MAX_ENABLED_STATIC_RULES_TOTAL: usize = 300_000;
 /// Matched-rule feedback entries retained (ring; oldest drop).
 pub const MAX_MATCHED_RULE_HISTORY: usize = 1_000;
@@ -167,6 +172,11 @@ pub struct InstalledRuleset {
     pub enabled: bool,
     pub rules: Ruleset,
     pub source_json: String,
+    /// Compiled candidate index over `rules.rules`. Kept in
+    /// sync by the registry; if `rules` is mutated directly,
+    /// the next evaluation detects the fingerprint mismatch
+    /// and recompiles before narrowing.
+    pub index: CompiledRuleIndex,
 }
 
 /// One package file in the installed inventory. Bytes are not
@@ -202,6 +212,11 @@ pub struct InstalledExtension {
     pub static_rulesets: Vec<InstalledRuleset>,
     pub dynamic_rules: Vec<Rule>,
     pub session_rules: Vec<Rule>,
+    /// Candidate indexes over the dynamic/session pools, same
+    /// refresh-on-mutation contract as
+    /// [`InstalledRuleset::index`].
+    dynamic_index: CompiledRuleIndex,
+    session_index: CompiledRuleIndex,
     pub files: Vec<InstalledFile>,
     manifest_json: String,
     dynamic_rule_json: Vec<Json>,
@@ -686,12 +701,15 @@ impl ExtensionRegistry {
                         .map(|r| r.enabled)
                 })
                 .unwrap_or(loaded.enabled);
+            let rules = loaded.report.ruleset.clone();
+            let index = rules.compile_index();
             static_rulesets.push(InstalledRuleset {
                 id: loaded.id.clone(),
                 path: loaded.path.clone(),
                 enabled,
-                rules: loaded.report.ruleset.clone(),
+                rules,
                 source_json,
+                index,
             });
         }
         let enabled_rulesets = static_rulesets.iter().filter(|r| r.enabled).count();
@@ -786,6 +804,8 @@ impl ExtensionRegistry {
                 granted_permissions,
                 granted_host_patterns,
                 static_rulesets,
+                dynamic_index: CompiledRuleIndex::compile(&dynamic_rules),
+                session_index: CompiledRuleIndex::compile(&session_rules),
                 dynamic_rules,
                 session_rules,
                 files,
@@ -1120,9 +1140,11 @@ impl ExtensionRegistry {
         }
         let count = next_rules.len();
         if dynamic {
+            ext.dynamic_index = CompiledRuleIndex::compile(&next_rules);
             ext.dynamic_rules = next_rules;
             ext.dynamic_rule_json = next_json;
         } else {
+            ext.session_index = CompiledRuleIndex::compile(&next_rules);
             ext.session_rules = next_rules;
             ext.session_rule_json = next_json;
         }
@@ -1130,6 +1152,38 @@ impl ExtensionRegistry {
     }
 
     // ------------------------------------------------------------ evaluation
+
+    /// Aggregate compiled-index shape over the pools
+    /// evaluation consults (enabled extensions; enabled
+    /// static rulesets plus dynamic/session). Indexes are
+    /// refreshed first, so the counts describe the rules as
+    /// they are now, not as they were at install. For health /
+    /// summary UI: a large `always_checked` share means most
+    /// rules carry no discriminating positive constraint and
+    /// evaluation still scans them.
+    pub fn rule_index_stats(&mut self) -> RuleIndexStats {
+        let mut total = RuleIndexStats::default();
+        let mut add = |stats: RuleIndexStats| {
+            total.rules += stats.rules;
+            total.always_checked += stats.always_checked;
+            total.domain_indexed += stats.domain_indexed;
+            total.literal_indexed += stats.literal_indexed;
+            total.domain_buckets += stats.domain_buckets;
+            total.domain_entries += stats.domain_entries;
+            total.automaton_nodes += stats.automaton_nodes;
+        };
+        for ext in self.extensions.values_mut().filter(|e| e.enabled) {
+            for ruleset in ext.static_rulesets.iter_mut().filter(|r| r.enabled) {
+                ruleset.index.refresh(&ruleset.rules.rules);
+                add(ruleset.index.stats());
+            }
+            ext.dynamic_index.refresh(&ext.dynamic_rules);
+            add(ext.dynamic_index.stats());
+            ext.session_index.refresh(&ext.session_rules);
+            add(ext.session_index.stats());
+        }
+        total
+    }
 
     /// Evaluate one request across every enabled extension.
     ///
@@ -1189,6 +1243,53 @@ impl ExtensionRegistry {
             }
         }
 
+        // Phase 1 (mutable): refresh each enabled pool's
+        // compiled index if its rules changed behind the
+        // registry's back, and collect candidate indices per
+        // pool. Phase 2 (immutable) then walks exactly those
+        // candidates in the original extension/pool/rule
+        // order, so matched/suppressed ordering and truncation
+        // are identical to the old linear scan; non-candidates
+        // provably cannot match (see CompiledRuleIndex).
+        // (source, static-ruleset position when static, candidates)
+        let mut pool_candidates: Vec<Vec<(RuleSource, Option<usize>, Vec<u32>)>> =
+            Vec::with_capacity(self.extensions.len());
+        for ext in self.extensions.values_mut() {
+            if !ext.enabled {
+                pool_candidates.push(Vec::new());
+                continue;
+            }
+            let mut pools: Vec<(RuleSource, Option<usize>, Vec<u32>)> = Vec::new();
+            for (position, ruleset) in ext
+                .static_rulesets
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, r)| r.enabled)
+            {
+                ruleset.index.refresh(&ruleset.rules.rules);
+                pools.push((
+                    RuleSource::Static {
+                        ruleset_id: ruleset.id.clone(),
+                    },
+                    Some(position),
+                    ruleset.index.candidate_indices(request),
+                ));
+            }
+            ext.dynamic_index.refresh(&ext.dynamic_rules);
+            pools.push((
+                RuleSource::Dynamic,
+                None,
+                ext.dynamic_index.candidate_indices(request),
+            ));
+            ext.session_index.refresh(&ext.session_rules);
+            pools.push((
+                RuleSource::Session,
+                None,
+                ext.session_index.candidate_indices(request),
+            ));
+            pool_candidates.push(pools);
+        }
+
         struct Candidate<'a> {
             ext_id: &'a str,
             source: RuleSource,
@@ -1197,26 +1298,28 @@ impl ExtensionRegistry {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut suppressed: Vec<SuppressedRule> = Vec::new();
         let mut truncated = false;
-        for ext in self.extensions.values() {
+        for (ext, pools) in self.extensions.values().zip(pool_candidates) {
             if !ext.enabled {
                 continue;
             }
             let plain_dnr = ext.has_permission("declarativeNetRequest");
             let host_dnr = ext.has_permission("declarativeNetRequestWithHostAccess");
             let host_access = ext.has_granted_host_access(&request.url);
-            let mut pools: Vec<(RuleSource, &[Rule])> = Vec::new();
-            for ruleset in ext.static_rulesets.iter().filter(|r| r.enabled) {
-                pools.push((
-                    RuleSource::Static {
-                        ruleset_id: ruleset.id.clone(),
-                    },
-                    &ruleset.rules.rules,
-                ));
-            }
-            pools.push((RuleSource::Dynamic, &ext.dynamic_rules));
-            pools.push((RuleSource::Session, &ext.session_rules));
-            for (source, rules) in pools {
-                for rule in rules {
+            for (source, static_position, candidate_indices) in pools {
+                let rules: &[Rule] = match (&source, static_position) {
+                    (RuleSource::Static { .. }, Some(position)) => ext
+                        .static_rulesets
+                        .get(position)
+                        .map(|r| r.rules.rules.as_slice())
+                        .unwrap_or(&[]),
+                    (RuleSource::Dynamic, _) => &ext.dynamic_rules,
+                    (RuleSource::Session, _) => &ext.session_rules,
+                    (RuleSource::Static { .. }, None) => &[],
+                };
+                for rule in candidate_indices
+                    .iter()
+                    .filter_map(|&i| rules.get(i as usize))
+                {
                     if matches!(rule.action, RuleAction::AllowAllRequests)
                         && !request.resource_type.is_frame()
                     {
@@ -1797,12 +1900,14 @@ impl ExtensionRegistry {
                         "registry state ruleset \"{ruleset_id}\" exceeds the rule cap"
                     ));
                 }
+                let index = report.ruleset.compile_index();
                 static_rulesets.push(InstalledRuleset {
                     id: ruleset_id,
                     path,
                     enabled: ruleset_enabled,
                     rules: report.ruleset,
                     source_json,
+                    index,
                 });
             }
             if static_rulesets.iter().filter(|r| r.enabled).count() > MAX_ENABLED_STATIC_RULESETS {
@@ -1836,6 +1941,8 @@ impl ExtensionRegistry {
                     "registry state dynamic rule count mismatch for {id}"
                 ));
             }
+            let dynamic_rules = dynamic_report.ruleset.rules;
+            let dynamic_index = CompiledRuleIndex::compile(&dynamic_rules);
             let mut resolved = resolved.into_iter();
             registry.extensions.insert(
                 id.clone(),
@@ -1854,8 +1961,10 @@ impl ExtensionRegistry {
                     granted_permissions,
                     granted_host_patterns,
                     static_rulesets,
-                    dynamic_rules: dynamic_report.ruleset.rules,
+                    dynamic_rules,
                     session_rules: Vec::new(),
+                    dynamic_index,
+                    session_index: CompiledRuleIndex::default(),
                     files,
                     manifest_json,
                     dynamic_rule_json,
@@ -2748,5 +2857,96 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("not in the package")));
+    }
+
+    #[test]
+    fn evaluation_uses_compiled_index_and_refreshes_on_mutation() {
+        // 2,000 domain-bucketed static rules plus five
+        // host-access-starved redirects on one host: evaluation
+        // must find the one matching block, report the five
+        // suppressed redirects in rule order, and never let the
+        // index narrow away a rule mutated in behind it.
+        let mut rules = String::from("[");
+        for i in 0..2_000u32 {
+            if i > 0 {
+                rules.push(',');
+            }
+            rules.push_str(&format!(
+                r#"{{"id":{},"action":{{"type":"block"}},"condition":{{"requestDomains":["ads{i}.example.com"]}}}}"#,
+                i + 1
+            ));
+        }
+        for i in 0..5u32 {
+            rules.push_str(&format!(
+                r#",{{"id":{},"priority":2,"action":{{"type":"redirect","redirect":{{"url":"https://example.com/blocked"}}}},"condition":{{"urlFilter":"||ads7.example.com/"}}}}"#,
+                3001 + i
+            ));
+        }
+        rules.push(']');
+        let report = package(
+            &manifest("Blocker", "1.0", r#""declarativeNetRequest""#, ""),
+            &rules,
+            EMPTY,
+        );
+        let mut registry = ExtensionRegistry::new();
+        let id = install(&mut registry, &report, "/ext/blocker").extension_id;
+
+        let stats = registry.rule_index_stats();
+        assert_eq!(stats.rules, 2_005);
+        assert_eq!(stats.domain_indexed, 2_000);
+        assert_eq!(stats.literal_indexed, 5);
+        assert_eq!(stats.always_checked, 0);
+
+        let decision = registry.evaluate(&request("https://ads7.example.com/x.js"), 10);
+        assert_eq!(decision.decision, Decision::Block { rule_id: 8 });
+        assert_eq!(
+            decision
+                .suppressed
+                .iter()
+                .map(|s| s.rule_id)
+                .collect::<Vec<_>>(),
+            vec![3001, 3002, 3003, 3004, 3005],
+            "suppressed order is rule order through the index"
+        );
+        let decision = registry.evaluate(&request("https://clean.example.org/x.js"), 11);
+        assert_eq!(decision.decision, Decision::NoMatch);
+        assert!(decision.suppressed.is_empty());
+
+        // Dynamic pool through the index, then a rule pushed
+        // directly into the public pool behind its index.
+        registry
+            .update_dynamic_rules(
+                &id,
+                r#"[{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||dyn.example.com/"}}]"#,
+                &[],
+            )
+            .unwrap();
+        let decision = registry.evaluate(&request("https://dyn.example.com/x.js"), 12);
+        assert_eq!(decision.decision, Decision::Block { rule_id: 1 });
+        assert_eq!(decision.source, Some(RuleSource::Dynamic));
+        {
+            let ext = registry.extensions.get_mut(&id).unwrap();
+            ext.dynamic_rules.push(Rule {
+                id: 2,
+                priority: 1,
+                action: RuleAction::Block,
+                condition: crate::declarative_net::RuleCondition {
+                    request_domains: vec!["sneaky.example.com".into()],
+                    ..crate::declarative_net::RuleCondition::default()
+                },
+            });
+            // And a static rule's filter rewritten in place.
+            ext.static_rulesets[0].rules.rules[0]
+                .condition
+                .request_domains = vec!["moved.example.com".into()];
+        }
+        let decision = registry.evaluate(&request("https://sneaky.example.com/x.js"), 13);
+        assert_eq!(decision.decision, Decision::Block { rule_id: 2 });
+        let decision = registry.evaluate(&request("https://moved.example.com/x.js"), 14);
+        assert_eq!(decision.decision, Decision::Block { rule_id: 1 });
+        let decision = registry.evaluate(&request("https://ads0.example.com/x.js"), 15);
+        assert_eq!(decision.decision, Decision::NoMatch);
+        // Stats refresh too: the pushed rule is counted.
+        assert_eq!(registry.rule_index_stats().rules, 2_007);
     }
 }

@@ -5787,3 +5787,26 @@ app, the testing still owed before the app can be called done.
       owed, not claimed by this bundle).
 - [ ] Light/Dark/Glass screenshots: no UI change in this
       bundle (cache behavior only), nothing owed.
+## Browser compiled DNR rule index (2026-12-22, chief/1011-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib -- declarative_net
+      extension_registry` -- 35 passed, 0 failed (hand cases,
+      domain-bucket suffix/trailing-dot/IPv4, automaton
+      suffix/overlap dedup, case-sensitive candidates,
+      conservative regex-literal extraction incl.
+      alternation/group/class/optional/repeat quantifiers,
+      fingerprint refresh after pool mutation, 30,000-rule
+      domain + literal pools narrowing to a handful of
+      candidates, index-cap fallback, seeded differential
+      sweep vs the linear scan with candidate-superset
+      checks, registry index stats + suppressed order +
+      mutation refresh).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      825 passed, 0 failed (815 base + 10 new); `rustfmt`
+      clean on touched modules; no new warnings in touched
+      files (pre-existing warnings elsewhere untouched).
+- [ ] Real-host proof still owed: registry decisions wired
+      into the live fetch path with a real 30k-rule
+      ad-block ruleset on Windows/macOS/Linux, extension
+      runtime execution, and Roshan's real-Windows Browser
+      TLS ROOT-store retest (not claimed by this bundle).
