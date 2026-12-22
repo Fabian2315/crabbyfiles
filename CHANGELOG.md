@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Tasks: startup-entry parsing — hostile entries + dedupe (#853)
+- **Commands are parsed for display, never executed**: new
+  pure `parse_xdg_exec_command` (quoted/escaped program and
+  arguments, field codes and `$VAR` flagged verbatim, shell
+  metacharacters literal) and `parse_windows_run_command`
+  (CommandLineToArgvW quoting, unquoted-path-with-spaces
+  ambiguity flagged, `%VAR%` verbatim, `.lnk` flagged with
+  target unresolved) in `crabby-task-manager::startup`, with
+  credential-shaped arguments redacted whole-token (a quoted
+  secret containing spaces no longer leaks past its first
+  word). The Run-record parser/dedupe is a pure model; the
+  registry and `StartupApproved` are still not read.
+- **Deterministic dedupe regardless of input order**: XDG
+  shadowing (user > earlier system dir > later, total-order
+  tie-break) and Windows Run records per (scope,
+  case-insensitive value name; same name in HKCU and HKLM
+  both stay listed, conflicting duplicates resolve
+  Disabled-first).
+- **Malformed entries are shown, not hidden or guessed**:
+  BOM/CRLF desktop files parse, `Hidden=TRUE` is honoured,
+  an invalid boolean is named in the row with its fallback,
+  `TryExec` is surfaced with existence honestly not checked
+  (missing executables stay listed so they can be disabled),
+  control/bidi characters in display fields are visibly
+  replaced, and duplicate `OnlyShowIn` desktops collapse.
+- 60+ corpus/hostile cases plus a seeded mutation sweep;
+  `cargo test -p crabby-task-manager startup` green.
+  Real-Windows retest still owed; no live Run-key reading.
+
 ### Files: reserved names with compound extensions (2026-12-20, #754)
 - **Safe-name suggestions check the first-dot stem**: `CON.a.b`
   now becomes `CON_.a.b`, matching the filename audit's reserved

@@ -110,11 +110,14 @@ pub use report::{
 };
 
 pub use startup::{
-    autostart_dirs_from_env, filter_startup, launch_agent_dirs_from_env, parse_desktop_entry,
-    parse_launch_agent, parse_plist_dict, plist_get, scan_launch_agents_in, scan_startup,
-    scan_startup_in, scan_windows_startup_dirs, set_desktop_key, set_plist_disabled,
-    set_startup_enabled, windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent,
-    PlistValue, StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus,
+    autostart_dirs_from_env, dedupe_windows_run_records, filter_startup,
+    launch_agent_dirs_from_env, parse_desktop_entry, parse_launch_agent, parse_plist_dict,
+    parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command, plist_get,
+    scan_launch_agents_in, scan_startup, scan_startup_in, scan_windows_startup_dirs,
+    set_desktop_key, set_plist_disabled, set_startup_enabled, windows_startup_dirs_from_env,
+    ParsedDesktop, ParsedLaunchAgent, ParsedStartupCommand, PlistValue, StartupCommandIssue,
+    StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus, WindowsRunRecord,
+    WindowsRunScope,
 };
 
 /// Windows priority class (platform layer). Re-exported so the UI

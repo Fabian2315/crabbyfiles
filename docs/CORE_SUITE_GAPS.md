@@ -3000,7 +3000,10 @@ execution above is claimed.
    sampler, the Windows Startup-folder backend (landed
    whole-app run: user/common Startup folders, user-only
    toggle via `Disabled` subfolder; Run keys and
-   `StartupApproved` not read, `.lnk` targets unresolved)
+   `StartupApproved` not read live — a pure Run-record
+   parser/dedupe model landed for #853, `.lnk` targets
+   unresolved, startup commands parsed for display only and
+   never executed)
    and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers
