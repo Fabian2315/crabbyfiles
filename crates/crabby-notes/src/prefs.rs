@@ -1,7 +1,10 @@
 //! Persisted Notes UI preferences: theme, sort order, open
-//! inspector panel, sidebar view, chrome locale and the selected
-//! note, kept in a sidecar beside the store (`<store>.prefs`,
-//! like `<store>.sync-state`).
+//! inspector panel, sidebar view, chrome locale, the selected
+//! note, the window size and the note-list scroll offset, kept
+//! in a sidecar beside the store (`<store>.prefs`, like
+//! `<store>.sync-state`). Window *position* is not persisted:
+//! the platform `WindowConfig` has no position API, so there is
+//! nothing honest to restore it through.
 //!
 //! Safety rules mirror the store/history state files elsewhere in
 //! the suite:
@@ -27,6 +30,21 @@ use crate::i18n::Locale;
 use crate::model::{normalize_tag, Id, SortOrder, Store, View};
 
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
+/// Smallest window the three-pane layout stays usable at; a
+/// saved size below this was not written by this app.
+pub const MIN_WINDOW_WIDTH: u32 = 720;
+pub const MIN_WINDOW_HEIGHT: u32 = 480;
+/// Largest saved dimension accepted (covers 8K/ultrawide; the
+/// platform itself allows more, but a prefs file claiming it is
+/// hostile or corrupt, not a real last-close size).
+pub const MAX_WINDOW_DIMENSION: u32 = 8192;
+/// List scroll is an index into the note list, itself capped at
+/// the 200,000-note store cap.
+pub const MAX_LIST_SCROLL: usize = 200_000;
+/// Rows the keyboard model keeps the selection inside; scroll
+/// restore adjusts by the same page so the selected note is
+/// never restored off-screen.
+pub const LIST_PAGE_ROWS: usize = 6;
 const MAX_LINE_BYTES: usize = 1024;
 const MAX_TAG_BYTES: usize = 128;
 const HEADER: &str = "crabby-notes-prefs\tv1";
@@ -92,6 +110,43 @@ impl PanelPref {
     }
 }
 
+/// A persisted window size in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowSize {
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let ok = (MIN_WINDOW_WIDTH..=MAX_WINDOW_DIMENSION).contains(&width)
+            && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_DIMENSION).contains(&height);
+        ok.then_some(Self { width, height })
+    }
+
+    /// Canonical `WxH`: decimal, no sign, no leading zeros, no
+    /// spaces, inside the accepted bounds. Anything else is
+    /// corruption, never silently clamped into a real size.
+    pub fn parse(value: &str) -> Option<Self> {
+        let (w, h) = value.split_once('x')?;
+        Self::new(parse_canonical_u32(w)?, parse_canonical_u32(h)?)
+    }
+
+    pub fn id(self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+}
+
+fn parse_canonical_u32(value: &str) -> Option<u32> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NotesPrefs {
     pub theme: Option<ThemePref>,
@@ -102,6 +157,8 @@ pub struct NotesPrefs {
     pub locale: Option<Locale>,
     /// `Some(None)` = nothing selected.
     pub selected: Option<Option<Id>>,
+    pub window: Option<WindowSize>,
+    pub list_scroll: Option<usize>,
     /// Unknown lines from a newer build, preserved verbatim.
     preserved: Vec<String>,
 }
@@ -116,6 +173,8 @@ impl NotesPrefs {
         view: View,
         locale: Locale,
         selected: Option<Id>,
+        window: Option<WindowSize>,
+        list_scroll: usize,
     ) -> Self {
         Self {
             theme: Some(theme),
@@ -124,6 +183,8 @@ impl NotesPrefs {
             view: Some(view),
             locale: Some(locale),
             selected: Some(selected),
+            window,
+            list_scroll: Some(list_scroll.min(MAX_LIST_SCROLL)),
             preserved: Vec::new(),
         }
     }
@@ -166,6 +227,32 @@ impl NotesPrefs {
         }
     }
 
+    /// The saved list scroll resolved against the live list: a
+    /// list that shrank since the save cannot strand the view
+    /// past its end, and the offset moves the minimum amount
+    /// that keeps `selected` inside the visible page.
+    pub fn resolve_list_scroll(
+        &self,
+        store: &Store,
+        view: &View,
+        sort: SortOrder,
+        selected: Option<Id>,
+    ) -> usize {
+        let ids: Vec<Id> = store.list_sorted(view, sort).iter().map(|n| n.id).collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut scroll = self.list_scroll.unwrap_or(0).min(ids.len() - 1);
+        if let Some(index) = selected.and_then(|id| ids.iter().position(|x| *x == id)) {
+            if index < scroll {
+                scroll = index;
+            } else if index >= scroll + LIST_PAGE_ROWS {
+                scroll = index + 1 - LIST_PAGE_ROWS;
+            }
+        }
+        scroll
+    }
+
     pub fn serialize(&self) -> String {
         let mut out = String::from(HEADER);
         out.push('\n');
@@ -192,6 +279,12 @@ impl NotesPrefs {
                 Some(id) => out.push_str(&format!("selected={id}\n")),
                 None => out.push_str("selected=none\n"),
             }
+        }
+        if let Some(window) = self.window {
+            out.push_str(&format!("window={}\n", window.id()));
+        }
+        if let Some(scroll) = self.list_scroll {
+            out.push_str(&format!("list-scroll={scroll}\n"));
         }
         for line in &self.preserved {
             out.push_str(line);
@@ -229,7 +322,14 @@ impl NotesPrefs {
             };
             let known = matches!(
                 key,
-                "theme" | "sort" | "panel" | "view" | "locale" | "selected"
+                "theme"
+                    | "sort"
+                    | "panel"
+                    | "view"
+                    | "locale"
+                    | "selected"
+                    | "window"
+                    | "list-scroll"
             );
             if !known {
                 prefs.preserved.push(line.to_string());
@@ -282,6 +382,19 @@ impl NotesPrefs {
                     } else {
                         Some(parse_id(value)?)
                     })
+                }
+                "window" => {
+                    prefs.window = Some(
+                        WindowSize::parse(value)
+                            .ok_or_else(|| format!("invalid window {value:?}"))?,
+                    )
+                }
+                "list-scroll" => {
+                    let scroll = parse_canonical_u32(value)
+                        .map(|v| v as usize)
+                        .filter(|v| *v <= MAX_LIST_SCROLL)
+                        .ok_or_else(|| format!("invalid list-scroll {value:?}"))?;
+                    prefs.list_scroll = Some(scroll);
                 }
                 _ => unreachable!(),
             }
@@ -431,6 +544,8 @@ mod tests {
             view: Some(View::Tag("work-notes".into())),
             locale: Some(Locale::Fr),
             selected: Some(Some(42)),
+            window: Some(WindowSize::new(1600, 1000).unwrap()),
+            list_scroll: Some(17),
             preserved: vec!["future-key=whatever".into(), "future record".into()],
         }
     }
@@ -565,6 +680,104 @@ mod tests {
         assert_eq!(tag.resolve_view(&store), View::Tag("keep".into()));
         store.delete_tag("keep", 12);
         assert_eq!(tag.resolve_view(&store), View::All);
+    }
+
+    #[test]
+    fn window_and_scroll_hostile_values_are_refused() {
+        for bad in [
+            "window=0x0",
+            "window=719x820",
+            "window=1280x479",
+            "window=8193x820",
+            "window=1280x8193",
+            "window=01280x820",
+            "window=1280X820",
+            "window=1280 x820",
+            "window=-1280x820",
+            "window=+1280x820",
+            "window=1280",
+            "window=1280x",
+            "window=x820",
+            "window=1280x820x1",
+            "window=99999999999999999999x820",
+            "list-scroll=-1",
+            "list-scroll=+3",
+            "list-scroll=007",
+            "list-scroll=200001",
+            "list-scroll=99999999999999999999",
+            "list-scroll=1.5",
+            "window=1280x820\nwindow=1024x768",
+            "list-scroll=1\nlist-scroll=2",
+        ] {
+            let text = format!("{HEADER}\n{bad}\n");
+            assert!(NotesPrefs::parse(&text).is_err(), "accepted {bad:?}");
+        }
+        // Bounds themselves round-trip.
+        for (w, h) in [(720, 480), (8192, 8192), (1280, 820)] {
+            let p = NotesPrefs {
+                window: WindowSize::new(w, h),
+                list_scroll: Some(MAX_LIST_SCROLL),
+                ..Default::default()
+            };
+            assert_eq!(NotesPrefs::parse(&p.serialize()).unwrap(), p);
+        }
+        assert_eq!(WindowSize::new(719, 820), None);
+        assert_eq!(WindowSize::parse("1280x820").unwrap().id(), "1280x820");
+    }
+
+    #[test]
+    fn resolve_scroll_clamps_and_keeps_selection_visible() {
+        let mut store = Store::new();
+        let ids: Vec<Id> = (0..20)
+            .map(|i| store.create_note(&format!("N{i:02}"), "b", None, 100 + i))
+            .collect();
+        let sort = SortOrder::UpdatedDesc;
+        let listed: Vec<Id> = store
+            .list_sorted(&View::All, sort)
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(listed.len(), 20);
+        let _ = ids;
+        // Exact restore when the selection is inside the page.
+        let p = NotesPrefs {
+            list_scroll: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.resolve_list_scroll(&store, &View::All, sort, Some(listed[12])),
+            10
+        );
+        // Selection above the saved offset pulls it up to itself.
+        assert_eq!(
+            p.resolve_list_scroll(&store, &View::All, sort, Some(listed[3])),
+            3
+        );
+        // Selection below the page pulls it down minimally.
+        let p0 = NotesPrefs {
+            list_scroll: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            p0.resolve_list_scroll(&store, &View::All, sort, Some(listed[19])),
+            19 + 1 - LIST_PAGE_ROWS
+        );
+        // A shrunk list cannot strand the view past its end, and
+        // no selection / no saved scroll are plain clamps.
+        let p_big = NotesPrefs {
+            list_scroll: Some(MAX_LIST_SCROLL),
+            ..Default::default()
+        };
+        assert_eq!(
+            p_big.resolve_list_scroll(&store, &View::All, sort, None),
+            19
+        );
+        assert_eq!(
+            NotesPrefs::default().resolve_list_scroll(&store, &View::All, sort, None),
+            0
+        );
+        let empty = Store::new();
+        assert_eq!(p_big.resolve_list_scroll(&empty, &View::All, sort, None), 0);
     }
 
     fn temp_store(tag: &str) -> PathBuf {

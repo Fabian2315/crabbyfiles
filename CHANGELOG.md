@@ -238,6 +238,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   recalculation of the spellings and edge semantics is
   unverified (testing backlog); no GUI function-picker
   entry, no real-hardware proof.
+### Notes: window size + list scroll persistence (2026-12-22)
+- **Notes reopens at the size and list position it closed
+  with** (AI-assisted, Roshan-directed; chief lane 5), closing
+  the documented "window size/position and list scroll are not
+  persisted" gap. The `<store>.prefs` sidecar gains strict
+  canonical `window=WxH` (720x480 to 8192x8192; hostile or
+  out-of-bounds values are corruption, never silently clamped)
+  and `list-scroll=N` (bounded by the store cap) keys, with the
+  existing unknown-line preservation and corrupt-sidecar
+  never-overwrite rules. The saved size seeds the real window
+  config at startup; the saved scroll resolves against the
+  live list so a shrunk list cannot strand the view and the
+  selected note stays visible. Resize/scroll-only changes save
+  after a 700ms debounce, flushed on close/Ctrl+S, so a drag
+  does not rewrite the sidecar every tick; substantive changes
+  still save immediately. Explicit `--window WxH` /
+  `CRABBY_NOTES_WINDOW` wins over the sidecar like
+  `--theme`/`--locale`, and headless `--render` honours the
+  explicit/restored size. Honest limit: window *position* is
+  still not persisted -- the platform `WindowConfig` has no
+  position API (backlogged); demo mode still saves nothing.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -23,15 +23,25 @@ With no `--store`, seeded demo notes are shown (labelled
 persist to that local file (atomic unique-temp create_new 0600
 write, fsync, rename; bounded 128 MiB load) and autosave on
 change. UI preferences — theme, sort order, open inspector
-panel, sidebar view, chrome locale and the selected note —
-persist in a `<store>.prefs` sidecar with the same atomic
-0600 write; explicit `--theme`/`CRABBY_NOTES_THEME` and
-`--locale`/`CRABBY_NOTES_LOCALE` win over it, a saved
+panel, sidebar view, chrome locale, the selected note, the
+window size and the note-list scroll offset — persist in a
+`<store>.prefs` sidecar with the same atomic 0600 write;
+explicit `--theme`/`CRABBY_NOTES_THEME`,
+`--locale`/`CRABBY_NOTES_LOCALE` and
+`--window WxH`/`CRABBY_NOTES_WINDOW` win over it, a saved
 notebook/tag/note that no longer exists falls back to All
-Notes / first listed, unknown lines from a newer build are
-preserved verbatim, and a corrupt sidecar is reported and
-left untouched (preferences are session-only that run). The
-search query is never persisted.
+Notes / first listed, a saved scroll offset resolves against
+the live list (never past its end, selected note kept
+visible), unknown lines from a newer build are preserved
+verbatim, and a corrupt sidecar is reported and left
+untouched (preferences are session-only that run). Saved
+window sizes are strict canonical `WxH` within 720x480 to
+8192x8192 — anything else is corruption, never silently
+clamped; resize/scroll-only changes save after a 700ms
+debounce (flushed on close/Ctrl+S) so a drag does not rewrite
+the sidecar every tick. Window position is not persisted:
+the platform window config has no position API. The search
+query is never persisted.
 
 ## Window
 
@@ -332,8 +342,8 @@ a network service or MCP endpoint.
 - No network sync protocol (folder transport only, folder not
   encrypted by the app; see `SYNC_DESIGN.md`).
 - Preferences persist only beside a real `--store` (demo mode
-  saves nothing); window size/position and list scroll are not
-  persisted.
+  saves nothing). Window size and list scroll persist;
+  window position does not (no platform position API yet).
 - Folder sync refuses libraries past the sync-state cap
   (100,000 notes) or manifest cap (200,000 records incl.
   tombstones) rather than writing unloadable state; the store

@@ -77,7 +77,8 @@ pub use persist::{
 };
 pub use png::encode_png_argb;
 pub use prefs::{
-    load_prefs, prefs_path_for, save_prefs, NotesPrefs, PanelPref, ThemePref, MAX_PREFS_BYTES,
+    load_prefs, prefs_path_for, save_prefs, NotesPrefs, PanelPref, ThemePref, WindowSize,
+    MAX_LIST_SCROLL, MAX_PREFS_BYTES, MAX_WINDOW_DIMENSION, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,

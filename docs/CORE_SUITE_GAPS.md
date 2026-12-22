@@ -62,9 +62,13 @@ nothing here claims real-Windows/Mac proof.
   `<store>.prefs` sidecar (explicit CLI/env wins, vanished
   targets fall back, unknown lines preserved); move targets
   and tag rows page through everything. VM tests only.
-- Still open: window size/position and list scroll not
-  persisted; reminders still do not fire while closed; no
+- Still open: reminders still do not fire while closed; no
   real-hardware proof.
+- Closed (2026-12-22, chief lane 5): window size and list
+  scroll now persist in the same sidecar (strict canonical
+  `window=WxH` / `list-scroll=N`, debounced geometry saves,
+  scroll resolved against the live list, `--window` override).
+  Window position remains open: no platform position API.
 ## Files/PDF info dictionary (2026-12-22, chief lane 1)
 
 - Closed: PDF metadata was read-only in Properties (documented

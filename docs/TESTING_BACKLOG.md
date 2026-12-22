@@ -978,6 +978,15 @@ app, the testing still owed before the app can be called done.
 
 ### Notes (Tejaswi)
 
+- [ ] Notes window/scroll prefs (2026-12-22, chief lane 5):
+      real-host resize-drag then relaunch restores size and
+      list scroll on Windows/macOS/Wayland (VM unit + headless
+      render proof only so far); window position restore
+      stays owed until the platform grows a position API;
+      below ~1152px wide the editor toolbar/chips crowd and
+      overlap (pre-existing responsive gap, seen in 1024x768
+      Light/Dark/Glass renders; 1152x800 and 1280x820 clean)
+
 - [ ] Notes hardening follow-up: real folder-transport sync
       (#254) re-verified against the hardened manifest/apply
       caps and grammar; revision snapshots still do not carry
