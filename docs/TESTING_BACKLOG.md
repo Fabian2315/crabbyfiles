@@ -271,6 +271,10 @@ app, the testing still owed before the app can be called done.
       as unchecked boxes below
 
 ## Explorer PDF info dictionary + XMP sync (2026-12-22, chief lane 1)
+- [ ] XMP Dynamic Media (Album/Track/Composer) against real
+      media-tool packets (Adobe Bridge/Premiere/Audition,
+      ExifTool-written): read/edit/strip, re-opened in an
+      XMP-preferring reader; VM fixture tests only so far
 - [ ] XMP sync against real producers (Acrobat/Chrome/LibreOffice
       packets with extension schemas, linearized PDFs): managed
       properties rewritten, unknown RDF preserved, packet
