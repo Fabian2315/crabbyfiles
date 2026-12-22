@@ -6081,3 +6081,26 @@ app, the testing still owed before the app can be called done.
       duplicate-review/merge UI (no UI in this bundle).
 - [ ] Real-library proof: large real note corpus scan timing
       and threshold tuning on real duplicates (fixtures only).
+
+## Browser extension API dispatch core (2026-12-22, chief/1341-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_api` -- 11 passed,
+      0 failed (catalog uniqueness + deterministic gating
+      order, storage dispatch with onChanged/session access,
+      runtime identity/manifest/getURL/i18n/plans, messaging
+      + ports + externally-connectable, permissions
+      contains/request/resolve/remove, DNR dispatch, alarms
+      schedule/fire/coalesce/persist, action per-tab state/
+      click/persistence + MV2 aliases, completion shaping +
+      lastError, lifecycle cleanup + clock regression,
+      2,000-call seeded hostile dispatch sweep).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      865 passed, 0 failed (854 base + 11 new).
+      `rustfmt` clean on the new module; no new warnings in
+      touched files (13 pre-existing crate warnings remain).
+- [ ] Real-host proof still owed: extension runtime
+      executing code and injecting the JS facade into
+      contexts, shell acting on reload/options/permission/
+      update plans, owed namespaces' backing models, and
+      Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed here).
