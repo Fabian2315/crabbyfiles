@@ -6821,7 +6821,13 @@ fn canonical_cmap_name(name: &str) -> String {
 /// confusable claim span past one hundred
 /// twenty-eight segments, sole-short remainder
 /// variants, a cross-source sub-piece, and a
-/// decoy mixed-enumeration keep proof210).
+/// decoy mixed-enumeration keep proof210, sixteen
+/// interleaved custom split segments, a mixed
+/// confusable claim span past one hundred
+/// forty-four segments, further sole-short
+/// remainder spellings, more cross-source
+/// sub-piece pairings, and a larger strong-decoy
+/// mixed-enumeration keep proof211).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -7352,7 +7358,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // segments multiply past the bound is checked
     // by windowed mixed enumeration -- every
     // contiguous window of at most one hundred
-    // forty-four segments (proof209 one hundred
+    // sixty segments (proof210 one hundred
+    // forty-four, proof209 one hundred
     // twenty-eight, proof208 one hundred twelve,
     // proof207 ninety-six,
     // proof206 eighty, proof205 sixty-four: a
@@ -7504,7 +7511,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         let mut end = start;
         let mut window_product: usize = 1;
-        while end < segments.len() && end - start < 144 {
+        while end < segments.len() && end - start < 160 {
             let next_product = window_product.saturating_mul(strong_choices[end].len());
             if next_product > 256 {
                 break;
@@ -7517,29 +7524,148 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
     }
     windows.sort_unstable();
+    // A window repeated with the same surrounding
+    // literal context spells the same local
+    // variants as its first occurrence (proof211:
+    // a hundred spread strong decoys, each window
+    // repeating the last, charged a whole-name
+    // claimed() check per combination against a
+    // budget sized for a handful of decoys and the
+    // genuinely custom name was refused on
+    // enumeration alone). Each combination is
+    // checked on the window with thirty-two
+    // literal segments of context on either side,
+    // not the whole name: a claim a window reading
+    // completes spells its remaining pieces inside
+    // the window (a mixed span past the window is
+    // the next widening, as before) or in the
+    // context the interleaved/permuted/near-miss
+    // checks can reach, and a claim run inside the
+    // local variant is a claim run of the whole
+    // name. Budgets charge the local work.
+    let mut seen_windows: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Sources for the changed-reading gate below:
+    // each squashed source with its character mask,
+    // and for each distinct changed reading the
+    // sources it spells a piece of, exactly or one
+    // edit away.
+    let mut gate_sources: Option<Vec<(String, u64)>> = None;
+    let mut gate_cache: std::collections::HashMap<String, Vec<(u64, bool)>> =
+        std::collections::HashMap::new();
     for (_, start, end) in windows {
+        let context_start = start.saturating_sub(32);
+        let context_end = segments.len().min(end + 32);
+        let mut window_key = String::new();
+        for segment in &segments[context_start..start] {
+            window_key.push_str(segment);
+            window_key.push('-');
+        }
+        window_key.push('|');
+        for choice in &strong_choices[start..end] {
+            for reading in choice {
+                window_key.push_str(reading);
+                window_key.push(',');
+            }
+            window_key.push(';');
+        }
+        window_key.push('|');
+        for segment in &segments[end..context_end] {
+            window_key.push_str(segment);
+            window_key.push('-');
+        }
+        if !seen_windows.insert(window_key) {
+            continue;
+        }
         // Every reading combination of the window,
-        // substituted into the literal name.
+        // substituted into its literal context.
+        let literal_local = segments[context_start..context_end].join("-");
         let mut indices = vec![0usize; end - start];
         loop {
-            enumerated_work = enumerated_work.saturating_add(canonical.len());
-            if enumerated_work > 4_194_304 {
-                return true;
-            }
-            let mut variant = String::with_capacity(canonical.len());
-            for (index, segment) in segments.iter().enumerate() {
-                if index > 0 {
+            let mut variant = String::new();
+            for index in context_start..context_end {
+                if index > context_start {
                     variant.push('-');
                 }
                 if (start..end).contains(&index) {
                     variant.push_str(&strong_choices[index][indices[index - start]]);
                 } else {
-                    variant.push_str(segment);
+                    variant.push_str(segments[index]);
                 }
             }
-            if variant != canonical && !variants.contains(&variant) && seen.insert(variant.clone())
-            {
-                checked_work = checked_work.saturating_add(segments.len());
+            enumerated_work = enumerated_work.saturating_add(variant.len());
+            if enumerated_work > 4_194_304 {
+                return true;
+            }
+            // A combination whose changed readings
+            // spell no claim piece of a source the
+            // local variant's own characters cover is
+            // no new claim: the literal local variant
+            // spells none the whole name does not,
+            // and a claim a changed reading completes
+            // spells its source's characters in the
+            // window or its context (proof211: spread
+            // strong decoys reading `msx`, whose
+            // sources need characters no decoy window
+            // spells, each charged a claimed() check
+            // per combination). A longer changed
+            // reading, which could spell a known
+            // segment or a family tail rather than a
+            // piece, is never gated out.
+            let changed: Vec<&str> = (start..end)
+                .filter(|index| strong_choices[*index][indices[index - start]] != segments[*index])
+                .map(|index| strong_choices[index][indices[index - start]].as_str())
+                .collect();
+            let gate_passes = changed.iter().any(|reading| reading.len() > 5) || {
+                let local_mask = alnum_mask(&variant);
+                let gate_sources = gate_sources.get_or_insert_with(|| {
+                    KNOWN_PREDEFINED_CMAP_NAMES
+                        .iter()
+                        .copied()
+                        .chain(["identity-h", "identity-v", "identity"])
+                        .chain(FAMILY_CMAP_BASES.iter().copied())
+                        .map(|known| {
+                            let squashed = known.replace('-', "");
+                            let mask = alnum_mask(&squashed);
+                            (squashed, mask)
+                        })
+                        .collect()
+                });
+                changed.iter().any(|reading| {
+                    let candidates = gate_cache.entry(reading.to_string()).or_insert_with(|| {
+                        gate_sources
+                            .iter()
+                            .filter_map(|(source, source_mask)| {
+                                if source.contains(reading) {
+                                    Some((*source_mask, true))
+                                } else if (0..source.len()).any(|start| {
+                                    (start + reading.len().saturating_sub(1)
+                                        ..=(start + reading.len() + 1).min(source.len()))
+                                        .any(|end| {
+                                            end > start
+                                                && edit_distance_one(reading, &source[start..end])
+                                        })
+                                }) {
+                                    Some((*source_mask, false))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    });
+                    candidates.iter().any(|(source_mask, exact_piece)| {
+                        // An edited piece has spent
+                        // the claim's one edit, so
+                        // the local variant must spell
+                        // every character of its
+                        // source; an exact piece may
+                        // leave one character to an
+                        // edit elsewhere.
+                        (source_mask & !local_mask).count_ones() <= u32::from(*exact_piece)
+                    })
+                })
+            };
+            if variant != literal_local && gate_passes && seen.insert(variant.clone()) {
+                checked_work = checked_work.saturating_add(context_end - context_start);
                 if checked_work > 65_536 {
                     return true;
                 }
@@ -7781,12 +7907,37 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // exact, confusable or one edit away. Bounded:
     // past the bound the sole-remainder gate is
     // not consulted.
-    let shortish_segments: Vec<(usize, &str)> = segments
-        .iter()
-        .enumerate()
-        .filter(|(_, segment)| segment.len() <= 6)
-        .map(|(position, segment)| (position, *segment))
-        .collect();
+    // Repeated shortish segments collapse to two
+    // positions each (proof211: seventy repeated
+    // `custom` segments padded the sole-remainder
+    // gate past its bound and the claim escaped
+    // unchecked; two positions keep a sole segment
+    // spelled like the buried segment itself
+    // available at another position).
+    let mut shortish_segments: Vec<(usize, &str)> = Vec::new();
+    let mut shortish_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (position, segment) in segments.iter().enumerate() {
+        if segment.len() <= 6 {
+            let count = shortish_counts.entry(segment).or_insert(0);
+            if *count < 2 {
+                shortish_segments.push((position, segment));
+            }
+            *count += 1;
+        }
+    }
+    let shortish_distinct = shortish_counts.len();
+    // A sole segment's length against the remaining
+    // material it could spell: within one character,
+    // or two short when the remaining material ends
+    // in its writing-mode letter, which the sole
+    // segment may omit on top of a deleted character
+    // (`90s` for `90sjh`, proof211).
+    let sole_near = |remaining: &str, sole: &str| {
+        sole.len().abs_diff(remaining.len()) <= 1
+            || (sole.len() + 2 == remaining.len()
+                && matches!(remaining.as_bytes().last(), Some(b'h' | b'v')))
+    };
     let remainder_matches = |remaining: &str, sole: &str| {
         if remaining == sole {
             return true;
@@ -7794,8 +7945,9 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // The sole segment may spell the remaining
         // material without its writing-mode letter
         // (`90sj` for `90sjh` beside a buried
-        // `msrk`).
-        let remaining = if remaining.len() == sole.len() + 1
+        // `msrk`), and with a further character
+        // deleted (`90s`, proof211).
+        let remaining = if remaining.len() > sole.len()
             && matches!(remaining.as_bytes().last(), Some(b'h' | b'v'))
         {
             &remaining[..remaining.len() - 1]
@@ -7811,7 +7963,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // edit from every two-character remainder
         // (`eu` buried in `custom` leaving `ch`
         // beside the exact `euc-custom-h` pin).
-        if sole.len() < 2 || sole.len() < remaining.len() {
+        if sole.len() < 2 {
             return false;
         }
         // Confusable equivalence either way round
@@ -7836,8 +7988,16 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // segment, `nx` for `n`): a two-character
         // remainder is one edit from a quarter of
         // the alphabet-soup segment pairs (`ch`
-        // beside `gh`, proof210).
+        // beside `gh`, proof210). A sole segment one
+        // character short of a longer remainder
+        // (`90s`/`ro`, proof211) or one character
+        // past a two-character remainder (`chx` for
+        // `ch`) is one edit by length alone, so the
+        // edit itself is a deletion/insertion, not a
+        // substitution into alphabet soup.
         let edited_ok = (remaining.len() >= 3 && sole.len() >= 3)
+            || (remaining.len() >= 3 && sole.len() + 1 == remaining.len())
+            || (remaining.len() == 2 && sole.len() == 3)
             || (remaining.len() == 1 && sole.len() == 2 && sole.contains(remaining));
         remaining_norm == sole_norm
             || (edited_ok && edit_distance_one(&remaining_norm, &sole_norm))
@@ -7847,6 +8007,215 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 })
             })
     };
+    // Distinct short segments with occurrence
+    // counts, for the multi-piece remaining check
+    // below.
+    let mut short_piece_segments: Vec<(&str, usize)> = Vec::new();
+    let mut short_piece_index: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for segment in &short_segments {
+        match short_piece_index.get(segment) {
+            Some(index) => short_piece_segments[*index].1 += 1,
+            None => {
+                short_piece_index.insert(segment, short_piece_segments.len());
+                short_piece_segments.push((segment, 1));
+            }
+        }
+    }
+    // Whether short segments spell a buried piece's
+    // remaining source material whole in several
+    // pieces, exactly one of them edited or
+    // confusable (`hnx` for `hn` beside `ku` and
+    // `a`, completing hankaku with a buried `ka`,
+    // proof211): the exact multi-piece spelling is
+    // left to the extraction checks, and a custom
+    // tail's short segments are no such cover --
+    // every piece must spell part of the remaining
+    // material and together they partition it
+    // exactly. Bounded by the
+    // distinct short segments and memoised on the
+    // remaining counts.
+    // Memoised by piece and remaining material:
+    // a name repeating a segment does not
+    // regenerate the cover at every position
+    // (proof211 perf: hundreds of repeated custom
+    // segments each re-ran the cover for every
+    // piece they bury).
+    let multi_cache: std::cell::RefCell<std::collections::HashMap<(String, String), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let multi_piece_remaining = |piece: &str, _source: &str, remaining: &str| {
+        let key = (piece.to_string(), remaining.to_string());
+        if let Some(result) = multi_cache.borrow().get(&key) {
+            return *result;
+        }
+        let result = multi_piece_remaining_inner(piece, remaining, &short_piece_segments);
+        multi_cache.borrow_mut().insert(key, result);
+        result
+    };
+    fn multi_piece_remaining_inner(
+        piece: &str,
+        remaining: &str,
+        short_piece_segments: &[(&str, usize)],
+    ) -> bool {
+        if remaining.len() < 3 || short_piece_segments.len() > 64 {
+            return false;
+        }
+        let remaining_counts = alnum_counts(remaining);
+        let subset = |text: &str| {
+            let counts = alnum_counts(text);
+            (0..36).all(|i| counts[i] <= remaining_counts[i])
+        };
+        // One item per short-segment occurrence (at
+        // most three of a spelling), each with the
+        // source substrings it spells exactly or
+        // with one edit.
+        let mut items: Vec<Vec<(String, bool)>> = Vec::new();
+        for (segment, count) in short_piece_segments {
+            if segment.contains(piece) {
+                continue;
+            }
+            let mut matches: Vec<(String, bool)> = Vec::new();
+            if subset(segment) {
+                matches.push((segment.to_string(), false));
+            }
+            if segment.len() >= 3 {
+                // The edited piece spells part of the
+                // remaining material with one edit
+                // (`hnx` for the `hn` of `hanku`, no
+                // substring of the source or the
+                // remainder): its target is a one-edit
+                // variant of the segment, or of a
+                // confusable reading of it, whose
+                // characters the remainder spells.
+                let mut bases = vec![segment.to_string()];
+                for reading in confusable_segment_readings(segment).unwrap_or_default() {
+                    if reading != *segment {
+                        if subset(&reading) && !matches.iter().any(|(known, _)| known == &reading) {
+                            matches.push((reading.clone(), true));
+                        }
+                        bases.push(reading);
+                    }
+                }
+                let remaining_chars: Vec<char> = {
+                    let mut chars: Vec<char> = remaining.chars().collect();
+                    chars.sort_unstable();
+                    chars.dedup();
+                    chars
+                };
+                for base in &bases {
+                    let mut variants: Vec<String> = Vec::new();
+                    for position in 0..base.len() {
+                        variants.push(format!("{}{}", &base[..position], &base[position + 1..]));
+                        for c in &remaining_chars {
+                            if *c != base.as_bytes()[position] as char {
+                                variants.push(format!(
+                                    "{}{}{}",
+                                    &base[..position],
+                                    c,
+                                    &base[position + 1..]
+                                ));
+                            }
+                        }
+                    }
+                    for position in 0..=base.len() {
+                        for c in &remaining_chars {
+                            variants.push(format!(
+                                "{}{}{}",
+                                &base[..position],
+                                c,
+                                &base[position..]
+                            ));
+                        }
+                    }
+                    for target in variants {
+                        if target.len() >= 2
+                            && target != *segment
+                            && subset(&target)
+                            && !matches.iter().any(|(known, _)| known == &target)
+                        {
+                            matches.push((target, true));
+                        }
+                    }
+                }
+            }
+            if !matches.is_empty() {
+                for _ in 0..(*count).min(3) {
+                    items.push(matches.clone());
+                }
+            }
+        }
+        fn cover(
+            items: &[Vec<(String, bool)>],
+            index: usize,
+            counts: [u32; 36],
+            edited_used: bool,
+            pieces: usize,
+            has_long: bool,
+            dead: &mut std::collections::HashSet<(usize, [u32; 36], bool, bool, bool)>,
+        ) -> bool {
+            if counts.iter().all(|count| *count == 0) {
+                return pieces >= 2 && edited_used && has_long;
+            }
+            if index == items.len() {
+                return false;
+            }
+            let key = (index, counts, edited_used, pieces >= 2, has_long);
+            if dead.contains(&key) {
+                return false;
+            }
+            // Skip this occurrence, or spell one of
+            // its matched substrings with it.
+            let mut found = cover(
+                items,
+                index + 1,
+                counts,
+                edited_used,
+                pieces,
+                has_long,
+                dead,
+            );
+            if !found {
+                for (target, edited) in &items[index] {
+                    if *edited && edited_used {
+                        continue;
+                    }
+                    let target_counts = alnum_counts(target);
+                    if !(0..36).all(|i| target_counts[i] <= counts[i]) {
+                        continue;
+                    }
+                    let mut next = counts;
+                    for i in 0..36 {
+                        next[i] -= target_counts[i];
+                    }
+                    if cover(
+                        items,
+                        index + 1,
+                        next,
+                        edited_used || *edited,
+                        pieces + 1,
+                        has_long || target.len() >= 2,
+                        dead,
+                    ) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                dead.insert(key);
+            }
+            found
+        }
+        cover(
+            &items,
+            0,
+            remaining_counts,
+            false,
+            0,
+            false,
+            &mut std::collections::HashSet::new(),
+        )
+    }
     let mut single_counts = [0u32; 36];
     for segment in &segments {
         if segment.len() == 1 {
@@ -7886,7 +8255,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             // itself spelled confusably or as a
             // five-character edited spelling,
             // `r0ma`/`romxa`, likewise escaped).
-            let leaves_sole_short = shortish_segments.len() <= 64
+            let leaves_sole_short = shortish_distinct <= 64
                 && (0..segment.len().saturating_sub(1)).any(|start| {
                     (start + 2..=(start + 5).min(segment.len())).any(|end| {
                         let window = &segment[start..end];
@@ -7936,7 +8305,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                         !remaining.is_empty()
                                             && shortish_segments.iter().any(|(position, sole)| {
                                                 *position != index
-                                                    && sole.len().abs_diff(remaining.len()) <= 1
+                                                    && sole_near(&remaining, sole)
                                                     && remainder_matches(&remaining, sole)
                                             })
                                     })
@@ -8074,6 +8443,24 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // escaped). The shorter/non-crossing pieces
         // are gated below on the other segments
         // spelling every remaining character.
+        // Pieces that are a proper substring of a
+        // longer piece this segment spells, for the
+        // cross-source multi-piece gate below.
+        let sub_pieces: std::collections::HashSet<String> = if short_segment {
+            found
+                .iter()
+                .chain(edited.iter())
+                .filter(|piece| {
+                    found
+                        .iter()
+                        .chain(edited.iter())
+                        .any(|longer| longer.len() > piece.len() && longer.contains(piece.as_str()))
+                })
+                .cloned()
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let short_piece = |piece: &String| {
             crossing_pieces.contains(piece)
                 || pieces.get(piece).is_some_and(|sources| {
@@ -8086,7 +8473,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                             // crossing nor leaving at most
                             // two characters).
                             || (segment.contains(piece.as_str())
-                                && shortish_segments.len() <= 64
+                                && shortish_distinct <= 64
                                 && source.match_indices(piece.as_str()).any(|(offset, _)| {
                                     let remaining = format!(
                                         "{}{}",
@@ -8097,9 +8484,27 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                         && shortish_segments.iter().any(|(position, sole)| {
                                             *position != index
                                                 && sole.len() >= 2
-                                                && sole.len().abs_diff(remaining.len()) <= 1
+                                                && sole_near(&remaining, sole)
                                                 && remainder_matches(&remaining, sole)
                                         })
+                                }))
+                            // Or short pieces one of
+                            // them edited spell the
+                            // remaining material whole
+                            // (proof211: `ka` inside
+                            // `kata` beside `hnx`, `ku`
+                            // and `a` was filtered out
+                            // here, so the cross-source
+                            // claim was never extracted
+                            // or returned).
+                            || (sub_pieces.contains(piece)
+                                && source.match_indices(piece.as_str()).any(|(offset, _)| {
+                                    let remaining = format!(
+                                        "{}{}",
+                                        &source[..offset],
+                                        &source[offset + piece.len()..]
+                                    );
+                                    multi_piece_remaining(piece, source, &remaining)
                                 }))
                     })
                 })
@@ -8231,8 +8636,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 .iter()
                 .chain(edited.iter())
                 .any(|longer| longer.len() > piece.len() && longer.contains(piece.as_str()));
-            let collect_gated = (found.contains(piece) && shortish_segments.len() <= 64)
-                || (has_longer && !(shortish_segments.len() > 64 && short_segments.is_empty()));
+            let collect_gated = (found.contains(piece) && shortish_distinct <= 64)
+                || (has_longer && !(shortish_distinct > 64 && short_segments.is_empty()));
             let mut gated_sources: Vec<String> = Vec::new();
             let mut any_gated = false;
             for source in sources {
@@ -8270,10 +8675,13 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                     // segment, confusably or edited
                     // (proof210 sole-short
                     // remainder variants).
-                    || (shortish_segments.len() <= 64
+                    || (shortish_distinct <= 64
                         && shortish_segments.iter().any(|(position, sole)| {
                             *position != index
-                                && sole.len().abs_diff(remaining.len()) <= 1
+                                && sole_near(
+                                    std::str::from_utf8(&remaining).unwrap_or(""),
+                                    sole,
+                                )
                                 && remainder_matches(
                                     std::str::from_utf8(&remaining).unwrap_or(""),
                                     sole,
@@ -8321,18 +8729,18 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             // `kata` on roman, beside the exact
             // custom tail) is no cross-source claim.
             let remaining_spelled_by_segments = |source: &String| {
-                if shortish_segments.len() > 64 && short_segments.is_empty() {
+                if shortish_distinct > 64 && short_segments.is_empty() {
                     return false;
                 }
                 source.match_indices(piece.as_str()).any(|(offset, _)| {
                     let remaining =
                         format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
                     !remaining.is_empty()
-                        && ((shortish_segments.len() <= 64
+                        && ((shortish_distinct <= 64
                             && shortish_segments.iter().any(|(position, sole)| {
                                 *position != index
                                     && sole.len() >= 2
-                                    && sole.len().abs_diff(remaining.len()) <= 1
+                                    && sole_near(&remaining, sole)
                                     && remainder_matches(&remaining, sole)
                             }))
                             || short_segments
@@ -8382,25 +8790,31 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             // the claim itself in two pieces
             // (proof210: `msrk` buried beside `9osj`,
             // `eu` beside `ch`, `an` inside `hank`
-            // beside `rom`): substituting the piece
-            // spells no checkable name, the remainder
-            // segment being no known segment and the
-            // two pieces in squashed order no near
-            // miss, so the extraction alone escaped.
+            // beside `rom`; proof211: `90s`/`ro`/`chx`
+            // so spelling it, or short pieces one of
+            // them edited, `hnx` beside `ku` and `a`
+            // completing hankaku with a sub-piece of
+            // a longer buried piece): substituting
+            // the piece spells no checkable name, the
+            // remainder segment being no known
+            // segment and the pieces in squashed
+            // order no near miss, so the extraction
+            // alone escaped.
             if found.contains(piece)
                 && segment.len() >= piece.len() + 2
-                && shortish_segments.len() <= 64
+                && shortish_distinct <= 64
                 && gated_sources.iter().any(|source| {
                     source.match_indices(piece.as_str()).any(|(offset, _)| {
                         let remaining =
                             format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
                         remaining.len() >= 2
-                            && shortish_segments.iter().any(|(position, sole)| {
+                            && (shortish_segments.iter().any(|(position, sole)| {
                                 *position != index
                                     && sole.len() >= 2
-                                    && sole.len().abs_diff(remaining.len()) <= 1
+                                    && sole_near(&remaining, sole)
                                     && remainder_matches(&remaining, sole)
-                            })
+                            }) || (sub_pieces.contains(piece)
+                                && multi_piece_remaining(piece, source, &remaining)))
                     })
                 })
             {
@@ -8467,7 +8881,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                         // beside an extracted `an` segment)
                         // is no sole-remainder claim.
                         let sole_remainder = (found.contains(&piece) || piece.len() >= 4)
-                            && shortish_segments.len() <= 64
+                            && shortish_distinct <= 64
                             && source.match_indices(piece.as_str()).any(|(offset, _)| {
                                 let remaining = format!(
                                     "{}{}",
@@ -8477,7 +8891,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                 !remaining.is_empty()
                                     && shortish_segments.iter().any(|(position, sole)| {
                                         *position != index
-                                            && sole.len().abs_diff(remaining.len()) <= 1
+                                            && sole_near(&remaining, sole)
                                             && remainder_matches(&remaining, sole)
                                     })
                             });
@@ -8914,7 +9328,8 @@ fn evaluate_split_run(
 /// (proof202), eight (proof203), nine (proof204),
 /// ten (proof205), eleven (proof206), twelve
 /// (proof207), thirteen (proof208), fourteen
-/// (proof209), or fifteen (proof210).
+/// (proof209), fifteen (proof210), or sixteen
+/// (proof211).
 /// The squashed shape is covered too: the whole squashed name, or
 /// a distinctive known name's segments concatenated
 /// in a permuted order behind a prefix
@@ -8966,7 +9381,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     // proof202, eight proof203, nine proof204,
     // ten proof205, eleven proof206, twelve
     // proof207, thirteen proof208, fourteen
-    // proof209, fifteen proof210):
+    // proof209, fifteen proof210, sixteen
+    // proof211):
     // can the run's segments be ordered to spell a
     // known/bare name or a family
     // base, exactly or one edit away, plus its
@@ -9234,13 +9650,13 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 }
             }
             let mut min_segment_letters = segment_letters[letter_positions[li]];
-            // The fifteen largest segment letter counts
+            // The sixteen largest segment letter counts
             // in the window, descending: skipping that
             // many segments can remove at most their
             // sum, which bounds how wide the window can
             // grow before no skip count can bring its
             // remaining letters under the cap.
-            let mut top_segment_letters = [0u32; 15];
+            let mut top_segment_letters = [0u32; 16];
             top_segment_letters[0] = segment_letters[letter_positions[li]];
             for lj in li..letter_positions.len() {
                 if lj > li {
@@ -9256,8 +9672,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     }
                     let added_letters = segment_letters[letter_positions[lj]];
                     min_segment_letters = min_segment_letters.min(added_letters);
-                    if added_letters > top_segment_letters[14] {
-                        let mut position = 14;
+                    if added_letters > top_segment_letters[15] {
+                        let mut position = 15;
                         while position > 0 && top_segment_letters[position - 1] < added_letters {
                             top_segment_letters[position] = top_segment_letters[position - 1];
                             position -= 1;
@@ -9341,7 +9757,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // proof208, the fourteen-skip
                 // enumeration in proof209 and the
                 // fifteen-skip enumeration in
-                // proof210:
+                // proof210, the sixteen-skip
+                // enumeration in proof211:
                 // the skip
                 // enumeration over a
                 // hostile many-distinct-segment window
@@ -9370,7 +9787,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // Each skip count's gate, settled once
                 // per window (proof206 perf) rather
                 // than at every enumeration block.
-                let mut skip_gates = [false; 16];
+                let mut skip_gates = [false; 17];
                 for (skips, gate) in skip_gates.iter_mut().enumerate().skip(1) {
                     let skips = skips as u32;
                     let remaining_low = run_letters.saturating_sub(skips * top_segment_letters[0]);
@@ -9430,9 +9847,9 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     lj
                 };
                 // Interleaved custom segments skipped,
-                // one (proof195) through fifteen
-                // (proof210: fourteen in proof209, so a
-                // split claim with fifteen four-letter
+                // one (proof195) through sixteen
+                // (proof211: fifteen in proof210, so a
+                // split claim with sixteen four-letter
                 // custom segments interleaved between
                 // its pieces, one of them edited or the
                 // pieces read under a mixed confusable
@@ -9464,7 +9881,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // order the nested per-count enumerations
                 // generated them, so the budget charges
                 // the same evaluations in the same order.
-                for skips in 1..=15usize {
+                for skips in 1..=16usize {
                     if window_segments < skips + 2 || !skip_possible(skips as u32) {
                         continue;
                     }
@@ -9547,7 +9964,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                         }
                     }
                 }
-                // Even skipping the fifteen largest
+                // Even skipping the sixteen largest
                 // segments, a wider window's remaining
                 // letters only grow past the cap.
                 if run_letters.saturating_sub(top_segment_letters.iter().sum::<u32>()) > letter_cap
@@ -25865,6 +26282,188 @@ mod tests {
         let keep = [
             format!("{decoys}-H"),
             format!("{decoys}-Custom-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(&[], &keep.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "decoy mixed enumeration unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof211_sixteen_interleaved_custom_split_cmap_names() {
+        // Sixteen four-letter custom segments
+        // interleaved between split pieces (proof210
+        // owed: its split run skipped fifteen).
+        let refused = [
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-NA",
+            "NA-Xxxx-KA-Yyyy-TA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-KA",
+            "KA-Xxxx-Yyyy-TA-Zzzz-KA-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-NA",
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-NX",
+            "KB-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-NA",
+            "90-Xxxx-Rn5x-Yyyy-5j-Zzzz-Rk-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-H",
+            "KA-TA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-KA-Gggg-NA",
+            "KA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-TA-KA-Gggg-NA",
+        ];
+        let keep = [
+            "Ab-Cd-Ef-Gh-H",
+            "Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-H",
+            "Custom-Ab-Cd-Ef-Gh-Ij-Kl-Mn-Op-Qr-St-Name-H",
+            "Acme-Custom-Extra-Name-H",
+            "Identityish-H",
+            "Uni-Custom-H",
+            "EUC-Custom-H",
+            "78-Custom-H",
+        ];
+        proof196_assert_refused(&refused, &keep);
+    }
+
+    #[test]
+    fn proof211_mixed_confusable_claim_span_past_one_hundred_forty_four_segments_cmap_names() {
+        // Mixed confusable split claim pieces more
+        // than one hundred forty-four segments apart
+        // (proof210 owed: its windowed mixed
+        // enumeration substituted only windows of at
+        // most one hundred forty-four segments).
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = format!("L0-{spread}-L0-{spread}-L0-{spread}-L0-{spread}");
+        let digits = vec!["2"; 142].join("-");
+        let claim = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let digits = vec!["2"; 150].join("-");
+        let wide = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let sparse = vec!["2-2-2-2-2-2-2-2-Custom"; 16].join("-");
+        let sparse = format!("90-Rn5x-{sparse}-5j-Rk-H");
+        let refused = [
+            format!("{decoys}-{claim}"),
+            claim,
+            wide,
+            sparse.clone(),
+            format!("{decoys}-{sparse}"),
+        ];
+        let keep = [
+            format!("{decoys}-{}", vec!["Custom"; 145].join("-")),
+            vec!["Custom"; 160].join("-"),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Identityish-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof211_sole_short_remainder_variants_cmap_names() {
+        // Further sole-short remainder spellings
+        // (proof210 owed): a sole remainder one
+        // character short of the remaining material
+        // (`90s`/`9os`/`905` for `90sj`, `ro` for
+        // `rom`), a sole segment spelling a
+        // two-character remainder with one inserted
+        // character (`chx`/`xch` for `ch`), and the
+        // same claims padded past the sole-remainder
+        // gate's shortish-segment bound with repeated
+        // custom segments. The same buried spellings
+        // with only a custom tail keep, as do the
+        // lenient pins.
+        let pad = vec!["Custom"; 70].join("-");
+        let refused = [
+            "QxzMsrkQxz-90s".to_string(),
+            "QxzMsrkQxz-9os".to_string(),
+            "QxzMsrkQxz-905".to_string(),
+            "QxzHankQxz-Ro".to_string(),
+            "QxzEuQxz-Chx".to_string(),
+            "QxzEuQxz-Xch".to_string(),
+            format!("QxzMsrkQxz-9osj-{pad}"),
+            format!("QxzEuQxz-Ch-{pad}"),
+            format!("QxzMsrkQxz-90s-{pad}"),
+        ];
+        let keep = [
+            "QxzMsrkQxz-Custom-H".to_string(),
+            "QxzEuQxz-Custom".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof211_cross_source_subpiece_cmap_names() {
+        // More cross-source sub-piece pairings
+        // (proof210 owed): the remaining material
+        // spelled by short pieces one of which is
+        // edited or confusable, by a sole segment
+        // under a pair-confusable or edited
+        // spelling, or padded past the
+        // shortish-segment bound. The same buried
+        // spellings with only a custom tail keep,
+        // as do the lenient pins.
+        let pad = vec!["Custom"; 70].join("-");
+        let refused = [
+            "QxzKataQxz-Hnx-Ku-A".to_string(),
+            "QxzKataQxz-Hn-Kux-A".to_string(),
+            "QxzKataQxz-Hn-Ku-Ax".to_string(),
+            "QxzKataQxz-Hn-Ku".to_string(),
+            "QxzHankQxz-R0m".to_string(),
+            "QxzHankQxz-Romx".to_string(),
+            "QxzHankQxz-Rorn".to_string(),
+            "QxzIdenQxz-Etx-B5-H".to_string(),
+            "QxzIdenQxz-Et-B5-Hx".to_string(),
+            format!("QxzKataQxz-Hn-Ku-A-{pad}"),
+            format!("QxzHankQxz-Rom-{pad}"),
+        ];
+        let keep = [
+            "QxzKataQxz-Custom-H".to_string(),
+            "QxzHankQxz-Custom-H".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof211_decoy_mixed_enumeration_keep_cmap_names() {
+        // Larger decoy counts keep in bounded time
+        // (proof210 owed: one hundred weak decoys
+        // were seeded): two hundred fifty weak
+        // decoys,
+        // and spread strong decoys whose readings
+        // spell a claim piece (`rn5x` reading
+        // `msx`) with no claim anywhere.
+        let started = std::time::Instant::now();
+        let spread = vec!["Custom"; 6].join("-");
+        let weak = vec![format!("L0-{spread}"); 250].join("-");
+        let strong = vec![format!("Rn5x-{spread}"); 100].join("-");
+        let keep = [
+            format!("{weak}-H"),
+            format!("{strong}-H"),
+            format!("{strong}-Custom-H"),
             "Identityish-H".to_string(),
             "78-Custom-H".to_string(),
             "EUC-Custom-H".to_string(),
