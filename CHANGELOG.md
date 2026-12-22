@@ -35,6 +35,36 @@ version (currently 0.2.0, pre-release; packaging prep on
   undo falls back to manual restore from the named stash;
   per-file conflict prompts inside a merge are still not
   offered (top-level prompt only, as Explorer).
+### Backup: retention vs brute-force model, failed/incomplete, zoned buckets (2026-12-22, #851)
+- **Failed/incomplete snapshots no longer displace usable
+  ones**: `SnapshotMeta` gains `complete`; a snapshot that did
+  not complete or failed verification never wins a
+  daily/weekly/monthly/yearly bucket, a keep-last slot, or
+  the newest slot ahead of a usable snapshot, so a streak of
+  failed runs cannot thin away good history. Protections
+  still win (pinned/locked/future/minimum-age), and when
+  nothing usable exists the newest snapshot overall is still
+  never pruned. Duplicate-id completeness conflicts merge to
+  incomplete with an anomaly; kept incomplete snapshots warn
+  (`incomplete-kept`).
+- **Local-calendar GFS buckets**: new `plan_prune_in_zone`
+  (plus zoned compare/project) buckets tiers by a
+  `TimeZone` local calendar (fixed offset or US/EU DST), so
+  evening backups count toward their local day/week/month
+  across DST transitions; `plan_prune` remains UTC. Hostile
+  zone offsets are refused by name and calendar math is
+  i128-exact for timestamps up to `u64::MAX`.
+- **Proven against an independent brute-force keep-set
+  model**: 420 seeded generated histories (duplicate
+  timestamps, clock skew, pins/locks, failed/incomplete,
+  five zones, DST/month/year/leap anchors) agree on action
+  and keep reasons; newest-usable and pinned always kept,
+  asserted separately.
+- Honest limit: the agent dry-run still reports on-disk
+  manifests as complete/unverified (partial runs are the
+  retention-integrity discard path, not listed snapshots),
+  and no host surface passes a zone yet — zoned planning is
+  library-level until a caller wires the user's zone.
 
 ### Files: reserved names with compound extensions (2026-12-20, #754)
 - **Safe-name suggestions check the first-dot stem**: `CON.a.b`

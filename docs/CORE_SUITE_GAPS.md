@@ -441,7 +441,7 @@ whole wired surfaces and were NOT rebuilt:
 | Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
-| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate) |
+| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |
 | Backup job cloning | Wired (job_templates.rs Leap-37 clone/instantiate plans) |
 | Backup notification rules | ABSENT (hooks exist, no notification-rule hits) — BUILT |
 | Store wishlists depth | Wired (wishlist.rs Leap-32 collections) |

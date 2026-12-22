@@ -257,8 +257,9 @@ pub mod planning;
 pub mod retention;
 pub mod retention_integrity;
 pub use retention::{
-    compare_policies, plan_prune, project_prune, GateSeverity, KeepReason, PlanVerdict, PolicyDiff,
-    PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
+    compare_policies, compare_policies_in_zone, plan_prune, plan_prune_in_zone, project_prune,
+    project_prune_in_zone, GateSeverity, KeepReason, PlanVerdict, PolicyDiff, PruneAction,
+    PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
 pub use retention_integrity::{
