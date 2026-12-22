@@ -1323,6 +1323,16 @@ impl Wm {
     pub fn snap(&mut self, id: u64, zone: SnapZone) -> Result<(), String> {
         let area = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
+            // Snap must not silently un-minimize or exit
+            // fullscreen: that made a minimized window visible
+            // without focus repair and stranded restore_rect
+            // (set_state(Normal) then no-ops). Restore first.
+            if matches!(w.state, WindowState::Minimized | WindowState::Fullscreen) {
+                return Err(format!(
+                    "window {id} is {:?}; restore it before snapping",
+                    w.state
+                ));
+            }
             self.monitor(w.monitor)
                 .map(|m| m.work_area)
                 .ok_or("window has no monitor")?
@@ -1406,16 +1416,25 @@ impl Wm {
                     } else {
                         w.prev_state
                     };
-                    if w.state == WindowState::Normal {
-                        // A snapped window returns to its snap
-                        // geometry, not the pre-snap rect it
-                        // keeps for unsnap.
-                        w.rect = match w.placement {
-                            Placement::Snapped(zone) if zone != SnapZone::Maximize => {
-                                snap_rect(zone, area, gap)
-                            }
-                            _ => w.restore_rect,
-                        };
+                    match w.state {
+                        WindowState::Normal => {
+                            // A snapped window returns to its snap
+                            // geometry, not the pre-snap rect it
+                            // keeps for unsnap.
+                            w.rect = match w.placement {
+                                Placement::Snapped(zone) if zone != SnapZone::Maximize => {
+                                    snap_rect(zone, area, gap)
+                                }
+                                _ => w.restore_rect,
+                            };
+                        }
+                        // Restoring into Maximized/Fullscreen must
+                        // apply that state's geometry, not keep
+                        // whatever (possibly forged/restored)
+                        // small rect the minimized window carried.
+                        WindowState::Maximized => w.rect = area,
+                        WindowState::Fullscreen => w.rect = full,
+                        WindowState::Minimized => {}
                     }
                 }
                 (_, WindowState::Normal) => {
@@ -2175,6 +2194,44 @@ mod tests {
             .map(|w| w.rect)
             .collect();
         assert!(!overlaps(&tiled), "demo tiles overlap: {tiled:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_snap_refuses_minimized_and_fullscreen() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.set_state(id, WindowState::Fullscreen).unwrap();
+        let rect = wm.window(id).unwrap().rect;
+        assert!(wm.snap(id, SnapZone::LeftHalf).is_err());
+        assert_eq!(wm.window(id).unwrap().state, WindowState::Fullscreen);
+        assert_eq!(wm.window(id).unwrap().rect, rect);
+        // Restore path still coherent after the refused snap.
+        wm.set_state(id, WindowState::Normal).unwrap();
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        assert!(wm.snap(id, SnapZone::RightHalf).is_err());
+        assert_eq!(wm.window(id).unwrap().state, WindowState::Minimized);
+    }
+    #[test]
+    fn proof9_restore_to_fullscreen_applies_full_geometry() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        // Forged/restored: minimized with prev_state Fullscreen
+        // but a small rect.
+        {
+            let w = wm.window_mut(id).unwrap();
+            w.state = WindowState::Minimized;
+            w.prev_state = WindowState::Fullscreen;
+            w.rect = Geo::new(10, 10, 200, 100);
+        }
+        wm.set_state(id, WindowState::Normal).unwrap();
+        let w = wm.window(id).unwrap();
+        assert_eq!(w.state, WindowState::Fullscreen);
+        let mon = wm.monitor(w.monitor).unwrap();
+        assert_eq!(w.rect, mon.rect);
     }
 }
 

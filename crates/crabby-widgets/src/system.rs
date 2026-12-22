@@ -155,7 +155,11 @@ pub fn parse_cpu_count(stat: &str) -> usize {
             continue;
         };
         let name = parts.first().copied().unwrap_or("");
-        if let Some(n) = name.strip_prefix("cpu").and_then(canonical_u64) {
+        if let Some(n) = name
+            .strip_prefix("cpu")
+            .and_then(canonical_u64)
+            .filter(|n| *n < 4096)
+        {
             // A bare `cpu0` with no counters is not a CPU line.
             let counters: Vec<u64> = match parts[1..]
                 .iter()
@@ -177,6 +181,9 @@ pub fn parse_cpu_count(stat: &str) -> usize {
                     poisoned.push(n);
                 }
             }
+            if seen.len() >= 1024 {
+                break;
+            }
         }
     }
     seen.len()
@@ -186,6 +193,22 @@ pub fn parse_cpu_count(stat: &str) -> usize {
 /// interval has no elapsed ticks (or counters went backwards),
 /// so the UI can say "sampling" instead of inventing a number.
 pub fn cpu_busy_percent(prev: &CpuTimes, now: &CpuTimes) -> Option<f32> {
+    // Any counter going backwards is a reset/forged sample,
+    // not a reading: idle growing faster than total used to
+    // saturate into a false 0% busy.
+    let pairs = [
+        (prev.user, now.user),
+        (prev.nice, now.nice),
+        (prev.system, now.system),
+        (prev.idle, now.idle),
+        (prev.iowait, now.iowait),
+        (prev.irq, now.irq),
+        (prev.softirq, now.softirq),
+        (prev.steal, now.steal),
+    ];
+    if pairs.iter().any(|(a, b)| b < a) {
+        return None;
+    }
     let total_delta = now.total().checked_sub(prev.total())?;
     if total_delta == 0 {
         return None;
@@ -318,7 +341,12 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     if total == 0 || run > total || canonical_u64(pid)? == 0 {
         return None;
     }
-    Some((a, b, c))
+    // Absurd load is corrupt, not a reading (proof9 cap on
+    // top of main canonical shape).
+    [a, b, c]
+        .iter()
+        .all(|v| *v <= 1_000_000.0)
+        .then_some((a, b, c))
 }
 
 /// Uptime seconds (first field of `/proc/uptime`).
@@ -328,8 +356,10 @@ pub fn parse_uptime(text: &str) -> Option<f64> {
         return None;
     };
     let up = canonical_decimal(up)?;
-    canonical_decimal(idle)?;
-    Some(up)
+    let idle = canonical_decimal(idle)?;
+    // Century-plus uptime/idle is corrupt (proof9 cap).
+    let century = 100.0 * 365.25 * 86_400.0;
+    (up <= century && idle <= century).then_some(up)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,6 +421,11 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
                 poisoned.push(name.to_string());
             }
             continue;
+        }
+        // Flood cap (proof9): duplicates/floods must not crowd
+        // out or shadow real rows.
+        if out.len() >= 256 {
+            break;
         }
         out.push((
             NetInterface {
@@ -968,5 +1003,102 @@ mod proof176_tests {
                 "{status:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_meminfo_duplicates_units_and_overavailable_refused() {
+        // Duplicate keys: ambiguous, last must not silently win.
+        assert!(
+            parse_meminfo("MemTotal: 1000 kB\nMemTotal: 2000 kB\nMemAvailable: 500 kB\n").is_none()
+        );
+        // Malformed duplicate must not erase the valid value
+        // into a false None-or-wrong reading either way: refuse.
+        assert!(
+            parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 500 kB\nMemAvailable: junk kB\n")
+                .is_none()
+        );
+        // Wrong unit is not kB.
+        assert!(parse_meminfo("MemTotal: 1000 MB\nMemAvailable: 500 MB\n").is_none());
+        assert!(parse_meminfo("MemTotal: 1000\nMemAvailable: 500\n").is_none());
+        // Available > total is corrupt, not clamped to "0 used".
+        assert!(parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 1500 kB\n").is_none());
+        // Extra trailing junk on a value line.
+        assert!(parse_meminfo("MemTotal: 1000 kB extra\nMemAvailable: 500 kB\n").is_none());
+        assert!(parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 500 kB\n").is_some());
+    }
+    #[test]
+    fn proof9_cpu_busy_idle_delta_over_total_is_none() {
+        let prev = CpuTimes {
+            user: 0,
+            nice: 0,
+            system: 0,
+            idle: 0,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        let now = CpuTimes { idle: 100, ..prev };
+        // total delta 100, idle delta 100 -> 0% is honest here.
+        assert_eq!(cpu_busy_percent(&prev, &now), Some(0.0));
+        // Forged: idle grows more than total (other counters
+        // went backwards) -> not a 0% reading.
+        let prev2 = CpuTimes {
+            user: 100,
+            idle: 0,
+            ..prev
+        };
+        let now2 = CpuTimes {
+            user: 0,
+            idle: 150,
+            ..prev
+        };
+        assert_eq!(cpu_busy_percent(&prev2, &now2), None);
+    }
+    #[test]
+    fn proof9_battery_percent_out_of_range_and_status_spoof_refused() {
+        assert!(parse_battery("BAT0", "Battery", "250", "Discharging").is_none());
+        assert!(parse_battery("BAT0", "Battery", "-5", "Discharging").is_none());
+        assert!(parse_battery("BAT0", "Battery", "50", "Discharging\u{202e}Full").is_none());
+        assert!(parse_battery("BAT0", "Battery", "50", &"x".repeat(500)).is_none());
+        assert!(parse_battery("BAT0", "Battery", "50", "Discharging").is_some());
+    }
+    #[test]
+    fn proof9_net_dev_duplicates_and_flood_capped() {
+        let line = "  eth0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        let dup = format!("{line}{line}");
+        assert_eq!(parse_net_dev(&dup).len(), 1, "duplicate interface kept");
+        let mut flood = String::new();
+        for i in 0..5000 {
+            flood.push_str(&format!(
+                "  if{i}: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n"
+            ));
+        }
+        assert!(parse_net_dev(&flood).len() <= 256);
+        // Extra counters beyond the 16 are a different format.
+        let extra = "  eth0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n";
+        assert!(parse_net_dev(extra).is_empty());
+    }
+    #[test]
+    fn proof9_loadavg_uptime_trailing_junk_and_huge_refused() {
+        assert!(parse_loadavg("0.5 0.5 0.5 junk").is_none());
+        assert!(parse_loadavg("1e30 0.5 0.5").is_none());
+        assert!(parse_loadavg("0.5 0.5 0.5 2/123 4567").is_some());
+        assert!(parse_uptime("123.4 junk").is_none());
+        assert!(parse_uptime("1e30 1").is_none());
+        assert!(parse_uptime("123.4 100.0").is_some());
+    }
+    #[test]
+    fn proof9_cpu_count_dedupes_and_times_refuse_extra_fields() {
+        assert_eq!(
+            parse_cpu_count("cpu 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n"),
+            2
+        );
+        assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8 9 10 11\n").is_none());
+        assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\n").is_some());
     }
 }
