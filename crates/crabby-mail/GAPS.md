@@ -68,9 +68,13 @@ Known gaps / not proven:
   UTF-8. ISO-2022-CN(-EXT) landed 2026-12-22 (GB2312-80 +
   CNS 11643 planes 1-7, SO/SI + SS2/SS3 single-shifts;
   ISO-IR-165 recognised but unmapped, pairs decode as
-  U+FFFD in sync). Still owed: JIS X 0213 ISO-2022-JP
-  states, ISO-IR-165 mapping, and real-provider CJK
-  mailbox proof. Date labels
+  U+FFFD in sync). JIS X 0213 landed 2026-12-22
+  (ISO-2022-JP-3/2004 states ESC $ ( O/P/Q,
+  EUC-JISX0213/EUC-JIS-2004, Shift_JISX0213/Shift_JIS-2004;
+  2000 vs 2004 revision split honoured, decode-only, 0x8F
+  codes outside assigned plane-2 rows refused rather than
+  read as JIS X 0212). Still owed: ISO-IR-165 mapping and
+  real-provider CJK mailbox proof. Date labels
   are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
