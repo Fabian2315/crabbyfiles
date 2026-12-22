@@ -802,6 +802,13 @@ app, the testing still owed before the app can be called done.
       corner cases, multi-aggregation PIVOTBY header layout,
       subtotal label placement and PERCENTOF relative_to
       parent bases against real Excel
+- [ ] LET/LAMBDA/MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY/
+      ISOMITTED (chief lane 4, 2026-12-22): Excel/LibreOffice
+      recalculation of the `_xlfn.` / `COM.MICROSOFT.*`
+      spellings (incl. optional-parameter `[x]` in ODS) and
+      edge semantics (omitted-initial REDUCE/SCAN seeding,
+      unused error LET bindings, MAP shape mismatch,
+      recursive-LAMBDA limits) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 

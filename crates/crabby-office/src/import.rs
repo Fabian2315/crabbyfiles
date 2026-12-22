@@ -3496,7 +3496,33 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     i += 1;
                 }
             }
-            '[' => return None,
+            '[' => {
+                // Optional LAMBDA parameter `[x]` (Leap-50)
+                // in argument position copies verbatim; any
+                // other bracket is an external/structured
+                // reference the evaluator cannot run.
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '.'))
+                {
+                    j += 1;
+                }
+                let prev_ok = out
+                    .chars()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c == '(' || c == ',');
+                if j > i + 1
+                    && chars.get(j) == Some(&']')
+                    && prev_ok
+                    && matches!(chars.get(j + 1), Some(',') | Some(')'))
+                {
+                    out.extend(&chars[i..=j]);
+                    i = j + 1;
+                } else {
+                    return None;
+                }
+            }
             // Excel's file spellings for the implicit-
             // intersection operator and the spill-range
             // reference: `_xlfn.SINGLE(x)` is `@x` and
@@ -3598,6 +3624,15 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "GROUPBY",
                     "PIVOTBY",
                     "PERCENTOF",
+                    "LET",
+                    "LAMBDA",
+                    "MAP",
+                    "REDUCE",
+                    "SCAN",
+                    "BYROW",
+                    "BYCOL",
+                    "MAKEARRAY",
+                    "ISOMITTED",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4689,10 +4724,36 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
             }
             '[' if array_depth > 0 => return None, // no refs in a constant
             '[' => {
-                // Bracketed reference: [.A1], [$Sheet1.$A$1],
-                // [.A1:.A3], ['My Sheet'.A1]...
+                // Optional LAMBDA parameter `[x]` (Leap-50)
+                // in argument position copies verbatim
+                // (a bracketed reference always carries a
+                // `.`/`$`/quote sheet part, never a bare
+                // identifier between `(`/`;` and `;`/`)`).
                 let end = chars[i..].iter().position(|c| *c == ']')? + i;
                 let inner: String = chars[i + 1..end].iter().collect();
+                let prev_ok = out
+                    .chars()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c == '(' || c == ',');
+                if inner
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+                    && prev_ok
+                    && matches!(chars.get(end + 1), Some(';') | Some(')'))
+                {
+                    out.push('[');
+                    out.push_str(&inner);
+                    out.push(']');
+                    i = end + 1;
+                    continue;
+                }
+                // Bracketed reference: [.A1], [$Sheet1.$A$1],
+                // [.A1:.A3], ['My Sheet'.A1]...
                 let converted = convert_odf_ref(&inner)?;
                 out.push_str(&converted);
                 i = end + 1;
@@ -4799,6 +4860,15 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "GROUPBY",
                     "PIVOTBY",
                     "PERCENTOF",
+                    "LET",
+                    "LAMBDA",
+                    "MAP",
+                    "REDUCE",
+                    "SCAN",
+                    "BYROW",
+                    "BYCOL",
+                    "MAKEARRAY",
+                    "ISOMITTED",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -7073,6 +7143,38 @@ mod tests {
             )
             .as_deref(),
             Some("PIVOTBY(A1:A6,B1:B6,C1:C6,SUM,0)")
+        // Leap-50 LET/LAMBDA family strips back to live
+        // functions from both spellings.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.LET(x,5,_xlfn.LAMBDA(y,x+y)(2))").as_deref(),
+            Some("LET(x,5,LAMBDA(y,x+y)(2))")
+        );
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(x,x*x))+_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))"
+            )
+            .as_deref(),
+            Some("MAP(A1:A3,LAMBDA(x,x*x))+REDUCE(0,A1:A3,LAMBDA(a,v,a+v))")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.LAMBDA([x],_xlfn.ISOMITTED(x))()").as_deref(),
+            Some("LAMBDA([x],ISOMITTED(x))()")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.LET(x;5;x*2)").as_deref(),
+            Some("LET(x,5,x*2)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby(
+                "of:=COM.MICROSOFT.SCAN(0;[.A1:.A3];COM.MICROSOFT.LAMBDA(a;v;a+v))"
+            )
+            .as_deref(),
+            Some("SCAN(0,A1:A3,LAMBDA(a,v,a+v))")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.LAMBDA([x];COM.MICROSOFT.ISOMITTED(x))()")
+                .as_deref(),
+            Some("LAMBDA([x],ISOMITTED(x))()")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(

@@ -1607,6 +1607,15 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "GROUPBY"
                         | "PIVOTBY"
                         | "PERCENTOF"
+                        | "LET"
+                        | "LAMBDA"
+                        | "MAP"
+                        | "REDUCE"
+                        | "SCAN"
+                        | "BYROW"
+                        | "BYCOL"
+                        | "MAKEARRAY"
+                        | "ISOMITTED"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2098,6 +2107,15 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "GROUPBY" => "COM.MICROSOFT.GROUPBY",
                         "PIVOTBY" => "COM.MICROSOFT.PIVOTBY",
                         "PERCENTOF" => "COM.MICROSOFT.PERCENTOF",
+                        "LET" => "COM.MICROSOFT.LET",
+                        "LAMBDA" => "COM.MICROSOFT.LAMBDA",
+                        "MAP" => "COM.MICROSOFT.MAP",
+                        "REDUCE" => "COM.MICROSOFT.REDUCE",
+                        "SCAN" => "COM.MICROSOFT.SCAN",
+                        "BYROW" => "COM.MICROSOFT.BYROW",
+                        "BYCOL" => "COM.MICROSOFT.BYCOL",
+                        "MAKEARRAY" => "COM.MICROSOFT.MAKEARRAY",
+                        "ISOMITTED" => "COM.MICROSOFT.ISOMITTED",
                         _ => &upper,
                     });
                     i = next;
@@ -6787,6 +6805,37 @@ mod tests {
         assert_eq!(
             crabby_formula_to_odf("TEXTAFTER(A1,\"-\")&VALUETOTEXT(B1,1)"),
             "COM.MICROSOFT.TEXTAFTER([.A1];\"-\")&COM.MICROSOFT.VALUETOTEXT([.B1];1)"
+        );
+        // Leap-50 LET/LAMBDA family: post-2007 names,
+        // _xlfn. in XLSX, COM.MICROSOFT.* in ODS.
+        assert_eq!(
+            xlsx_formula_text("LET(x,5,LAMBDA(y,x+y)(2))"),
+            "_xlfn.LET(x,5,_xlfn.LAMBDA(y,x+y)(2))"
+        );
+        assert_eq!(
+            xlsx_formula_text("SUM(MAP(A1:A3,LAMBDA(x,x)))+REDUCE(0,A1:A3,LAMBDA(a,v,a+v))"),
+            "SUM(_xlfn.MAP(A1:A3,_xlfn.LAMBDA(x,x)))+_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))"
+        );
+        assert_eq!(
+            xlsx_formula_text("SCAN(0,A1:A3,LAMBDA(a,v,a+v))+BYROW(A1:B2,LAMBDA(rw,SUM(rw)))"),
+            "_xlfn.SCAN(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))+_xlfn.BYROW(A1:B2,_xlfn.LAMBDA(rw,SUM(rw)))"
+        );
+        assert_eq!(
+            xlsx_formula_text("BYCOL(A1:B2,LAMBDA(cl,SUM(cl)))+MAKEARRAY(2,2,LAMBDA(rw,cl,rw+cl))"),
+            "_xlfn.BYCOL(A1:B2,_xlfn.LAMBDA(cl,SUM(cl)))+_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(rw,cl,rw+cl))"
+        );
+        assert_eq!(
+            xlsx_formula_text("LAMBDA([x],ISOMITTED(x))()"),
+            "_xlfn.LAMBDA([x],_xlfn.ISOMITTED(x))()"
+        );
+        assert_eq!(xlsx_formula_text("MYLET(A1)"), "MYLET(A1)");
+        assert_eq!(
+            crabby_formula_to_odf("LET(x,5,x*2)"),
+            "COM.MICROSOFT.LET(x;5;x*2)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("MAP(A1:A3,LAMBDA(x,x*x))"),
+            "COM.MICROSOFT.MAP([.A1:.A3];COM.MICROSOFT.LAMBDA(x;x*x))"
         );
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");

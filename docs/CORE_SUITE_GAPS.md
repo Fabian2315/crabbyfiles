@@ -19,10 +19,25 @@ nothing here claims real-Windows/Mac proof.
   PERCENTOF bases, record-weighted totals, blank empty
   intersections. VM tests only.
 - Still open: `LAMBDA(...)`/`VSTACK(...)` aggregators refused
-  `#VALUE!` (no LAMBDA values yet), Excel/LibreOffice
+  `#VALUE!` (LAMBDA aggregators not wired into
+  GROUPBY/PIVOTBY yet), Excel/LibreOffice
   recalculation and multi-aggregation header layout
   unverified, no GUI function-picker entry, no
   real-hardware proof.
+## Office/Sheets LET/LAMBDA family (2026-12-22, chief lane 4)
+
+- Closed: `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/
+  `BYCOL`/`MAKEARRAY`/`ISOMITTED` were absent (no
+  evaluation, no spill registration, no `_xlfn.`/
+  `COM.MICROSOFT.*` spellings). Now real evaluated
+  functions: sequential LET bindings, LAMBDA closures with
+  optional parameters/`ISOMITTED`, recursive LET-bound
+  lambdas under depth/total-call caps, and the MAP-family
+  helpers over the spill engine. VM tests only.
+- Still open: defined-name LAMBDAs cannot be stored, bare
+  eta function names are not callables, Excel/LibreOffice
+  recalculation unverified, no GUI function-picker entry,
+  no real-hardware proof.
 
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 

@@ -205,6 +205,39 @@ version (currently 0.2.0, pre-release; packaging prep on
   no real-server Digest proof yet (RFC 7616 section 3.9
   shapes + independently computed vectors + mock-stream
   tests only).
+### Office: Sheets LET/LAMBDA family (2026-12-22)
+- **Sheets gains `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/
+  `BYROW`/`BYCOL`/`MAKEARRAY`/`ISOMITTED` as real evaluated
+  functions** (AI-assisted, Roshan-directed; chief lane 4,
+  Leap-50), closing a whole absent surface: no evaluation,
+  no spill registration, and no `_xlfn.` XLSX /
+  `COM.MICROSOFT.*` ODS spellings, so modern Excel
+  LET/LAMBDA formulas imported as dead names. LET binds
+  sequentially (scalar/array/LAMBDA values, shadowing,
+  error values bound so `IFERROR` can catch them, 126-pair
+  cap); LAMBDA defines/invokes with closures (captured
+  bindings substituted in), optional `[x]` parameters with
+  `ISOMITTED`, currying and branch-selected lambdas, and
+  recursive LET-bound lambdas under nested-depth (96) and
+  total-call (2,000,000 per top-level cell) caps that
+  refuse `#NUM!` instead of hanging on hostile
+  self-application or exponential recursion. MAP (several
+  same-shape arrays), BYROW/BYCOL (row/column slices),
+  MAKEARRAY (1-based row/column), REDUCE (row-major fold,
+  array/LAMBDA accumulator, omitted initial seeds from the
+  first element) and SCAN (running accumulator, same shape)
+  run over the existing spill engine, with element errors
+  as error cells inside landed spills. An uncalled LAMBDA
+  is `#CALC!`; wrong arity, shape mismatch and non-LAMBDA
+  callables refuse `#VALUE!`. All nine names carry
+  `_xlfn.` in `.xlsx` and `COM.MICROSOFT.*` in `.ods` and
+  strip back to live functions on import. Honest limits:
+  defined-name (Name Manager) LAMBDAs still cannot be
+  stored (defined names are ranges here), bare eta
+  function names are not callables, and Excel/LibreOffice
+  recalculation of the spellings and edge semantics is
+  unverified (testing backlog); no GUI function-picker
+  entry, no real-hardware proof.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
