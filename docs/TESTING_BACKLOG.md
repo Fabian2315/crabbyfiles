@@ -536,6 +536,20 @@ app, the testing still owed before the app can be called done.
       IMAP account sync landing new mail with the reply
       draining via SMTP exactly once per sender per window,
       and restart-mid-window no-double-reply on real hardware.
+- [ ] Mail IMAP shared folders owed proof (2026-12-22,
+      chief lane 3): offline mock-stream tests cover
+      NAMESPACE parse/classify, ACL rights/identifiers/
+      effective rights and GET/SET/DELETE/LIST/MYRIGHTS
+      wire forms, METADATA get/set with literal values and
+      LONGENTRIES, capability gates sending nothing, and a
+      hostile prefix/mutation sweep; still owed a real
+      Cyrus/Dovecot shared-folder account (namespace
+      prefixes vs LIST, ACL changes visible from another
+      client, negative rights, METADATA private/shared
+      round trip incl. server annotations), a
+      shared-folder GUI/sharing dialog with
+      Light/Dark/Glass screenshots, and the Mail
+      real-Windows launch retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
