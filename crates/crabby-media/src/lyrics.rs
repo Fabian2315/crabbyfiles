@@ -472,7 +472,7 @@ fn id3_skip_description(encoding: u8, body: &[u8], start: usize) -> Option<usize
 fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
     // Shared normalization: unsynchronisation and
     // extended headers are decoded/stripped exactly;
-    // v2.2/unknown majors, reserved header flags, and
+    // unknown majors, reserved header flags, and
     // non-syncsafe sizes are not extracted rather than
     // extracted wrong (see track::id3_tag_frames).
     let (version, tag) = crate::track::id3_tag_frames(head)?;
@@ -489,7 +489,10 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         let Some(body) = tag.get(at + 10..at + 10 + size) else {
             break;
         };
-        if id == b"SYLT" && body.len() > 6 && crate::track::id3_frame_body_plain(tag[at + 9]) {
+        if id == b"SYLT"
+            && body.len() > 6
+            && crate::track::id3_frame_body_plain(version, tag[at + 8], tag[at + 9])
+        {
             // encoding, language(3), timestamp format,
             // content type, description, then
             // (text, u32 timestamp) entries. An unknown
@@ -558,7 +561,7 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         if id == b"USLT"
             && body.len() > 4
             && unsynced.is_none()
-            && crate::track::id3_frame_body_plain(tag[at + 9])
+            && crate::track::id3_frame_body_plain(version, tag[at + 8], tag[at + 9])
         {
             let encoding = body[0];
             if encoding > 3 {
@@ -1299,5 +1302,68 @@ mod proof221b_tests {
         let mut uslt = vec![9u8];
         uslt.extend_from_slice(b"eng\0hello lyric");
         assert!(embedded_from_bytes(&tag(3, 0, &frame(3, b"USLT", &uslt))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof222b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn proof222b_id3_grouped_and_v22_lyrics() {
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"eng\0hello lyric");
+        // Grouping identity prefix: stripped, lyrics read.
+        let mut grouped = vec![5u8];
+        grouped.extend_from_slice(&uslt);
+        let head = tag(3, 0, &frame(3, b"USLT", 0x20, &grouped));
+        let lyrics = embedded_from_bytes(&head).expect("grouped USLT");
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // Compressed USLT is skipped; a later plain one wins.
+        let mut body = frame(3, b"USLT", 0x80, &uslt);
+        let mut real = vec![3u8];
+        real.extend_from_slice(b"eng\0real lyric");
+        body.extend_from_slice(&frame(3, b"USLT", 0, &real));
+        let lyrics = embedded_from_bytes(&tag(3, 0, &body)).expect("plain USLT");
+        assert_eq!(lyrics.lines[0].text, "real lyric");
+        // v2.2 ULT (6-byte frame header) reaches lyrics too.
+        let mut ult = vec![0u8];
+        ult.extend_from_slice(b"eng\0v22 lyric");
+        let mut raw = b"ULT".to_vec();
+        raw.extend_from_slice(&[
+            ((ult.len() >> 16) & 0xff) as u8,
+            ((ult.len() >> 8) & 0xff) as u8,
+            (ult.len() & 0xff) as u8,
+        ]);
+        raw.extend_from_slice(&ult);
+        let lyrics = embedded_from_bytes(&tag(2, 0, &raw)).expect("v2.2 ULT");
+        assert_eq!(lyrics.lines[0].text, "v22 lyric");
     }
 }
