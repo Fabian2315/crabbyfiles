@@ -6833,7 +6833,15 @@ fn canonical_cmap_name(name: &str) -> String {
 /// segments, further sole-short remainder
 /// spellings, more cross-source sub-piece
 /// pairings, and a still larger strong-decoy
-/// mixed-enumeration keep proof212).
+/// mixed-enumeration keep proof212, eighteen
+/// interleaved custom split segments, a mixed
+/// confusable claim span past one hundred
+/// seventy-six segments, completing pieces
+/// outside the window context, letter-led
+/// sole-prefix remainders, three edited
+/// cross-source pieces, digit-suffix
+/// aggregate-cover decoys, and still larger
+/// decoy keeps proof213).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -7364,8 +7372,9 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // segments multiply past the bound is checked
     // by windowed mixed enumeration -- every
     // contiguous window of at most one hundred
-    // seventy-six segments (proof211 one hundred
-    // sixty, proof210 one hundred forty-four,
+    // ninety-two segments (proof212 one hundred
+    // seventy-six, proof211 one hundred sixty,
+    // proof210 one hundred forty-four,
     // proof209 one hundred
     // twenty-eight, proof208 one hundred twelve,
     // proof207 ninety-six,
@@ -7518,7 +7527,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         let mut end = start;
         let mut window_product: usize = 1;
-        while end < segments.len() && end - start < 176 {
+        while end < segments.len() && end - start < 192 {
             let next_product = window_product.saturating_mul(strong_choices[end].len());
             if next_product > 256 {
                 break;
@@ -7557,13 +7566,13 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // sources it spells a piece of, exactly or one
     // edit away.
     let mut gate_sources: Option<Vec<(String, u64)>> = None;
-    let mut gate_cache: std::collections::HashMap<String, Vec<(u64, bool)>> =
+    let mut gate_cache: std::collections::HashMap<String, Vec<(usize, u64, bool)>> =
         std::collections::HashMap::new();
     fn gate_candidates<'a>(
-        cache: &'a mut std::collections::HashMap<String, Vec<(u64, bool)>>,
+        cache: &'a mut std::collections::HashMap<String, Vec<(usize, u64, bool)>>,
         sources: &mut Option<Vec<(String, u64)>>,
         reading: &str,
-    ) -> &'a Vec<(u64, bool)> {
+    ) -> &'a Vec<(usize, u64, bool)> {
         let sources: &Vec<(String, u64)> = sources.get_or_insert_with(|| {
             KNOWN_PREDEFINED_CMAP_NAMES
                 .iter()
@@ -7580,9 +7589,10 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         cache.entry(reading.to_string()).or_insert_with(|| {
             sources
                 .iter()
-                .filter_map(|(source, source_mask)| {
+                .enumerate()
+                .filter_map(|(source_index, (source, source_mask))| {
                     if source.contains(reading) {
-                        Some((*source_mask, true))
+                        Some((source_index, *source_mask, true))
                     } else if (0..source.len()).any(|start| {
                         (start + reading.len().saturating_sub(1)
                             ..=(start + reading.len() + 1).min(source.len()))
@@ -7590,7 +7600,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                 end > start && edit_distance_one(reading, &source[start..end])
                             })
                     }) {
-                        Some((*source_mask, false))
+                        Some((source_index, *source_mask, false))
                     } else {
                         None
                     }
@@ -7598,6 +7608,160 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 .collect()
         })
     }
+    // Completing pieces outside a window's
+    // thirty-two-segment context (proof213,
+    // dropped in proof212): spread strong decoys
+    // between the mixed pieces break every
+    // window's product before it reaches the
+    // completing pieces, and those pieces sit
+    // past every such window's context, so no
+    // local variant spells the claim whole, at
+    // any window width. For each source a changed
+    // reading spells a piece of, and whose
+    // characters the whole name spells, the
+    // subsequence of segments spelling a piece of
+    // that source -- exactly, under a changed
+    // reading, or one edit away at three
+    // characters or more -- is checked whole, in
+    // name order, with repeated piece texts
+    // capped at three occurrences so spread
+    // decoys spelling the same piece neither
+    // multiply the subsequence nor spell a claim
+    // by repetition. Custom segments spelling no
+    // piece drop out, which is exactly the
+    // interleaving the split checks already skip;
+    // a subsequence spelling no claim keeps, as
+    // the decoy names do. Both readings of a
+    // segment that spells a piece literally and
+    // under a changed reading are tried, changed
+    // first and literal first.
+    if windowed {
+        let mut whole_union_mask = 0u64;
+        for (segment, choices) in segments.iter().zip(&strong_choices) {
+            whole_union_mask |= alnum_mask(segment);
+            for reading in choices {
+                whole_union_mask |= alnum_mask(reading);
+            }
+        }
+        let mut changed_readings: Vec<&str> = Vec::new();
+        let mut seen_readings: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (segment, choices) in segments.iter().zip(&strong_choices) {
+            for reading in choices {
+                if reading != segment && seen_readings.insert(reading.as_str()) {
+                    changed_readings.push(reading.as_str());
+                }
+            }
+        }
+        let mut candidate_sources: Vec<usize> = Vec::new();
+        for reading in changed_readings {
+            let candidates: Vec<(usize, u64, bool)> =
+                gate_candidates(&mut gate_cache, &mut gate_sources, reading).clone();
+            for (source_index, source_mask, _) in candidates {
+                if (source_mask & !whole_union_mask).count_ones() <= 1
+                    && !candidate_sources.contains(&source_index)
+                {
+                    candidate_sources.push(source_index);
+                }
+            }
+        }
+        for source_index in candidate_sources {
+            let source = gate_sources
+                .as_ref()
+                .map(|sources| sources[source_index].0.clone())
+                .unwrap_or_default();
+            let edited_piece = |text: &str| {
+                text.len() >= 3
+                    && (0..source.len()).any(|piece_start| {
+                        (piece_start + text.len().saturating_sub(1)
+                            ..=(piece_start + text.len() + 1).min(source.len()))
+                            .any(|piece_end| {
+                                piece_end - piece_start >= 2
+                                    && edit_distance_one(text, &source[piece_start..piece_end])
+                            })
+                    })
+            };
+            for prefer_changed in [true, false] {
+                let mut choice_cache: std::collections::HashMap<&str, Option<String>> =
+                    std::collections::HashMap::new();
+                let mut subsequence: Vec<(String, bool)> = Vec::new();
+                let mut text_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for (segment, choices) in segments.iter().zip(&strong_choices) {
+                    let chosen = choice_cache
+                        .entry(segment)
+                        .or_insert_with(|| {
+                            let exact_changed = choices
+                                .iter()
+                                .find(|reading| {
+                                    reading.as_str() != *segment
+                                        && source.contains(reading.as_str())
+                                })
+                                .cloned();
+                            let exact_literal = if source.contains(segment) {
+                                Some(segment.to_string())
+                            } else {
+                                None
+                            };
+                            let edited_changed = choices
+                                .iter()
+                                .find(|reading| {
+                                    reading.as_str() != *segment && edited_piece(reading)
+                                })
+                                .cloned();
+                            let edited_literal = if edited_piece(segment) {
+                                Some(segment.to_string())
+                            } else {
+                                None
+                            };
+                            if prefer_changed {
+                                exact_changed
+                                    .or(exact_literal)
+                                    .or(edited_changed)
+                                    .or(edited_literal)
+                            } else {
+                                exact_literal
+                                    .or(exact_changed)
+                                    .or(edited_literal)
+                                    .or(edited_changed)
+                            }
+                        })
+                        .clone();
+                    let Some(chosen) = chosen else {
+                        continue;
+                    };
+                    let count = text_counts.entry(chosen.clone()).or_insert(0);
+                    if *count >= 3 {
+                        continue;
+                    }
+                    *count += 1;
+                    let changed = chosen != *segment;
+                    subsequence.push((chosen, changed));
+                }
+                if subsequence.len() > 48 {
+                    let tail: Vec<(String, bool)> = subsequence.split_off(subsequence.len() - 24);
+                    subsequence.truncate(24);
+                    subsequence.extend(tail);
+                }
+                if subsequence.len() < 3 || !subsequence.iter().any(|(_, changed)| *changed) {
+                    continue;
+                }
+                let variant = subsequence
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                if seen.insert(variant.clone()) && claimed(&variant) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Piece-cover contributions by segment text and
+    // source, for the aggregate-cover gate below.
+    let mut piece_cover_cache: std::collections::HashMap<
+        String,
+        std::collections::HashMap<usize, u64>,
+    > = std::collections::HashMap::new();
     for (_, start, end) in windows {
         let context_start = start.saturating_sub(32);
         let context_end = segments.len().min(end + 32);
@@ -7624,15 +7788,105 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 union_mask |= alnum_mask(reading);
             }
         }
+        // Aggregate cover is no completing piece
+        // (proof213: digit-suffix strong decoys
+        // whose context spelled a source's
+        // characters only inside custom segments
+        // spelling no piece of it passed the mask
+        // gate at every window and the custom name
+        // was refused on the enumeration budget):
+        // a candidate source the union mask covers
+        // must also be covered, to the same
+        // tolerance, by the characters of the
+        // distinct segment texts in the window and
+        // its context that spell a piece of it,
+        // exactly or one edit away. A claim a
+        // window reading completes spells its
+        // remaining material as such pieces, or
+        // buried in a segment the extraction below
+        // substitutes whole.
+        let mut piece_cover: std::collections::HashMap<usize, u64> =
+            std::collections::HashMap::new();
+        let mut window_texts: Vec<&str> = Vec::new();
         let window_gate_passes = (start..end).any(|index| {
             strong_choices[index].iter().any(|reading| {
-                reading != segments[index]
-                    && (reading.len() > 5
-                        || gate_candidates(&mut gate_cache, &mut gate_sources, reading)
-                            .iter()
-                            .any(|(source_mask, exact_piece)| {
-                                (source_mask & !union_mask).count_ones() <= u32::from(*exact_piece)
-                            }))
+                if reading == segments[index] {
+                    return false;
+                }
+                if reading.len() > 5 {
+                    return true;
+                }
+                let candidates: Vec<(usize, u64, bool)> =
+                    gate_candidates(&mut gate_cache, &mut gate_sources, reading).clone();
+                candidates
+                    .iter()
+                    .any(|(source_index, source_mask, exact_piece)| {
+                        if (source_mask & !union_mask).count_ones() > u32::from(*exact_piece) {
+                            return false;
+                        }
+                        let cover = *piece_cover.entry(*source_index).or_insert_with(|| {
+                            if window_texts.is_empty() {
+                                let mut seen_texts: std::collections::HashSet<&str> =
+                                    std::collections::HashSet::new();
+                                for position in context_start..context_end {
+                                    if (start..end).contains(&position) {
+                                        for choice in &strong_choices[position] {
+                                            if seen_texts.insert(choice.as_str()) {
+                                                window_texts.push(choice.as_str());
+                                            }
+                                        }
+                                    } else if seen_texts.insert(segments[position]) {
+                                        window_texts.push(segments[position]);
+                                    }
+                                }
+                            }
+                            let source = gate_sources
+                                .as_ref()
+                                .map(|sources| sources[*source_index].0.clone())
+                                .unwrap_or_default();
+                            let mut cover = 0u64;
+                            for text in &window_texts {
+                                let contribution = piece_cover_cache
+                                    .entry(text.to_string())
+                                    .or_default()
+                                    .entry(*source_index)
+                                    .or_insert_with(|| {
+                                        if source.contains(text) {
+                                            alnum_mask(text)
+                                        } else if text.len() >= 2 {
+                                            let mut best = 0u64;
+                                            for piece_start in 0..source.len() {
+                                                for piece_end in piece_start
+                                                    + text.len().saturating_sub(1)
+                                                    ..=(piece_start + text.len() + 1)
+                                                        .min(source.len())
+                                                {
+                                                    if piece_end > piece_start
+                                                        && edit_distance_one(
+                                                            text,
+                                                            &source[piece_start..piece_end],
+                                                        )
+                                                    {
+                                                        let mask = alnum_mask(
+                                                            &source[piece_start..piece_end],
+                                                        );
+                                                        if mask.count_ones() > best.count_ones() {
+                                                            best = mask;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            best
+                                        } else {
+                                            0
+                                        }
+                                    });
+                                cover |= *contribution;
+                            }
+                            cover
+                        });
+                        (source_mask & !cover).count_ones() <= u32::from(*exact_piece)
+                    })
             })
         });
         if !window_gate_passes {
@@ -7702,7 +7956,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 changed.iter().any(|reading| {
                     gate_candidates(&mut gate_cache, &mut gate_sources, reading)
                         .iter()
-                        .any(|(source_mask, exact_piece)| {
+                        .any(|(_, source_mask, exact_piece)| {
                             // An edited piece has spent
                             // the claim's one edit, so
                             // the local variant must spell
@@ -7989,9 +8243,11 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     let sole_near = |remaining: &str, sole: &str| {
         sole.len().abs_diff(remaining.len()) <= 2
             || (sole.len() + 3 == remaining.len()
-                && matches!(remaining.as_bytes().last(), Some(b'h' | b'v')))
+                && (matches!(remaining.as_bytes().last(), Some(b'h' | b'v'))
+                    || remaining.starts_with(sole)))
     };
     let remainder_matches = |remaining: &str, sole: &str| {
+        let original_remaining = remaining;
         if remaining == sole {
             return true;
         }
@@ -8061,11 +8317,18 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // (`90js`/`orm`), is the same claim spelled
         // short, padded or transposed; a custom tail
         // segment spells none of those shapes.
-        // The prefix shape is evidence only for a
-        // digit-led remainder (`90` for `90sj`): a
-        // letter-led prefix is ordinary word material
-        // (`wp` beside a buried `mbol` leaving `wpsy`
-        // in the `symbolic-wp` pin). Shapes are tried
+        // A two-character prefix is evidence only
+        // for a digit-led remainder (`90` for
+        // `90sj`) or a remainder three characters
+        // longer (`ha` for `hanku`, proof213): a
+        // two-character letter-led prefix of a
+        // four-character remainder is ordinary word
+        // material (`wp` beside a buried `mbol`
+        // leaving `wpsy` in the `symbolic-wp` pin).
+        // A three-character prefix of a remainder
+        // two longer (`han` for `hanku`, `tit` for
+        // `tityh`) is the same claim spelled short.
+        // Shapes are tried
         // against the remainder with and without its
         // writing-mode letter (`90sjxx` for `90sjh`).
         let shape_matches = |rem_norm: &str| {
@@ -8078,9 +8341,15 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 });
             transposed
                 || (sole_norm.len() >= 2
-                    && sole_norm.as_bytes()[0].is_ascii_digit()
-                    && rem_norm.len() == sole_norm.len() + 2
-                    && rem_norm.starts_with(&sole_norm))
+                    && rem_norm.starts_with(&sole_norm)
+                    && ((sole_norm.as_bytes()[0].is_ascii_digit()
+                        && rem_norm.len() == sole_norm.len() + 2)
+                        || (sole_norm.len() >= 3 && rem_norm.len() == sole_norm.len() + 2)
+                        || (sole_norm.len() == 2
+                            && rem_norm.len() == sole_norm.len() + 3
+                            && sole
+                                .bytes()
+                                .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')))))
                 || (rem_norm.len() >= 2
                     && sole_norm.len() == rem_norm.len() + 2
                     && (sole_norm.starts_with(rem_norm) || sole_norm.ends_with(rem_norm)))
@@ -8094,6 +8363,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         remaining_norm == sole_norm
             || shape_matches(&remaining_norm)
             || shape_matches(&stripped_norm)
+            || shape_matches(&normalise(original_remaining))
             || (edited_ok && edit_distance_one(&remaining_norm, &sole_norm))
             || confusable_segment_readings(sole).is_some_and(|readings| {
                 readings.iter().any(|reading| {
@@ -8118,11 +8388,12 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     }
     // Whether short segments spell a buried piece's
     // remaining source material whole in several
-    // pieces, one or two of them edited or
+    // pieces, one, two or three of them edited or
     // confusable (`hnx` for `hn` beside `ku` and
     // `a`, completing hankaku with a buried `ka`,
     // proof211; `hnx` and `kux` both edited,
-    // proof212): the exact multi-piece spelling is
+    // proof212; three edited pieces, proof213):
+    // the exact multi-piece spelling is
     // left to the extraction checks, and a custom
     // tail's short segments are no such cover --
     // every piece must spell part of the remaining
@@ -8173,7 +8444,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             if subset(segment) {
                 matches.push((segment.to_string(), false));
             }
-            if segment.len() >= 3 {
+            if segment.len() >= 2 {
                 // The edited piece spells part of the
                 // remaining material with one edit
                 // (`hnx` for the `hn` of `hanku`, no
@@ -8223,7 +8494,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                         }
                     }
                     for target in variants {
-                        if target.len() >= 2
+                        if (target.len() >= 2
+                            || (target.len() == 1 && segment.starts_with(&target)))
                             && target != *segment
                             && subset(&target)
                             && !matches.iter().any(|(known, _)| known == &target)
@@ -8254,7 +8526,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             if index == items.len() {
                 return false;
             }
-            let key = (index, counts, edited_used.min(2), pieces >= 2, has_long);
+            let key = (index, counts, edited_used.min(3), pieces >= 2, has_long);
             if dead.contains(&key) {
                 return false;
             }
@@ -8271,7 +8543,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             );
             if !found {
                 for (target, edited) in &items[index] {
-                    if *edited && edited_used >= 2 {
+                    if *edited && edited_used >= 3 {
                         continue;
                     }
                     let target_counts = alnum_counts(target);
@@ -9424,7 +9696,8 @@ fn evaluate_split_run(
 /// ten (proof205), eleven (proof206), twelve
 /// (proof207), thirteen (proof208), fourteen
 /// (proof209), fifteen (proof210), sixteen
-/// (proof211), or seventeen (proof212).
+/// (proof211), seventeen (proof212), or
+/// eighteen (proof213).
 /// The squashed shape is covered too: the whole squashed name, or
 /// a distinctive known name's segments concatenated
 /// in a permuted order behind a prefix
@@ -9477,7 +9750,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     // ten proof205, eleven proof206, twelve
     // proof207, thirteen proof208, fourteen
     // proof209, fifteen proof210, sixteen
-    // proof211, seventeen proof212):
+    // proof211, seventeen proof212, eighteen
+    // proof213):
     // can the run's segments be ordered to spell a
     // known/bare name or a family
     // base, exactly or one edit away, plus its
@@ -9745,13 +10019,13 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 }
             }
             let mut min_segment_letters = segment_letters[letter_positions[li]];
-            // The seventeen largest segment letter counts
+            // The eighteen largest segment letter counts
             // in the window, descending: skipping that
             // many segments can remove at most their
             // sum, which bounds how wide the window can
             // grow before no skip count can bring its
             // remaining letters under the cap.
-            let mut top_segment_letters = [0u32; 17];
+            let mut top_segment_letters = [0u32; 18];
             top_segment_letters[0] = segment_letters[letter_positions[li]];
             for lj in li..letter_positions.len() {
                 if lj > li {
@@ -9767,8 +10041,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     }
                     let added_letters = segment_letters[letter_positions[lj]];
                     min_segment_letters = min_segment_letters.min(added_letters);
-                    if added_letters > top_segment_letters[16] {
-                        let mut position = 16;
+                    if added_letters > top_segment_letters[17] {
+                        let mut position = 17;
                         while position > 0 && top_segment_letters[position - 1] < added_letters {
                             top_segment_letters[position] = top_segment_letters[position - 1];
                             position -= 1;
@@ -9855,7 +10129,8 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // proof210, the sixteen-skip
                 // enumeration in proof211, the
                 // seventeen-skip enumeration in
-                // proof212:
+                // proof212, the eighteen-skip
+                // enumeration in proof213:
                 // the skip
                 // enumeration over a
                 // hostile many-distinct-segment window
@@ -9884,7 +10159,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // Each skip count's gate, settled once
                 // per window (proof206 perf) rather
                 // than at every enumeration block.
-                let mut skip_gates = [false; 18];
+                let mut skip_gates = [false; 19];
                 for (skips, gate) in skip_gates.iter_mut().enumerate().skip(1) {
                     let skips = skips as u32;
                     let remaining_low = run_letters.saturating_sub(skips * top_segment_letters[0]);
@@ -9944,9 +10219,9 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     lj
                 };
                 // Interleaved custom segments skipped,
-                // one (proof195) through seventeen
-                // (proof212: sixteen in proof211, so a
-                // split claim with seventeen four-letter
+                // one (proof195) through eighteen
+                // (proof213: seventeen in proof212, so a
+                // split claim with eighteen four-letter
                 // custom segments interleaved between
                 // its pieces, one of them edited or the
                 // pieces read under a mixed confusable
@@ -9978,7 +10253,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 // order the nested per-count enumerations
                 // generated them, so the budget charges
                 // the same evaluations in the same order.
-                for skips in 1..=17usize {
+                for skips in 1..=18usize {
                     if window_segments < skips + 2 || !skip_possible(skips as u32) {
                         continue;
                     }
@@ -10061,7 +10336,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                         }
                     }
                 }
-                // Even skipping the seventeen largest
+                // Even skipping the eighteen largest
                 // segments, a wider window's remaining
                 // letters only grow past the cap.
                 if run_letters.saturating_sub(top_segment_letters.iter().sum::<u32>()) > letter_cap
@@ -26774,6 +27049,303 @@ mod tests {
                     "Rn5x-{}-{}-Custom-Custom-Custom-Custom",
                     rotations[i % 6],
                     rotations[(i / 6) % 6]
+                )
+            })
+            .collect();
+        let distinct = distinct.join("-");
+        let keep = [
+            format!("{weak}-H"),
+            format!("{strong}-H"),
+            format!("{distinct}-H"),
+            format!("{distinct}-Custom-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(&[], &keep.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "decoy mixed enumeration unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof213_eighteen_interleaved_custom_split_cmap_names() {
+        // Eighteen four-letter custom segments
+        // interleaved between split pieces (proof212
+        // owed: its split run skipped seventeen).
+        let refused = [
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-NA",
+            "NA-Xxxx-KA-Yyyy-TA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-KA",
+            "KA-Xxxx-Yyyy-TA-Zzzz-KA-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-NA",
+            "KA-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-NX",
+            "KB-Xxxx-TA-Yyyy-KA-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-NA",
+            "90-Xxxx-Rn5x-Yyyy-5j-Zzzz-Rk-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-H",
+            "KA-TA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-KA-Gggg-Ffff-Eeee-NA",
+            "KA-Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-TA-KA-Gggg-Ffff-Eeee-NA",
+        ];
+        let keep = [
+            "Ab-Cd-Ef-Gh-H",
+            "Xxxx-Yyyy-Zzzz-Wwww-Uuuu-Qqqq-Pppp-Oooo-Nnnn-Tttt-Ssss-Rrrr-Vvvv-Jjjj-Mmmm-Gggg-Ffff-Eeee-H",
+            "Custom-Ab-Cd-Ef-Gh-Ij-Kl-Mn-Op-Qr-St-Name-H",
+            "Acme-Custom-Extra-Name-H",
+            "Identityish-H",
+            "Uni-Custom-H",
+            "EUC-Custom-H",
+            "78-Custom-H",
+        ];
+        proof196_assert_refused(&refused, &keep);
+    }
+
+    #[test]
+    fn proof213_mixed_confusable_claim_span_past_one_hundred_seventy_six_segments_cmap_names() {
+        // Mixed confusable split claim pieces more
+        // than one hundred seventy-six segments apart
+        // (proof212 owed: its windowed mixed
+        // enumeration substituted only windows of at
+        // most one hundred seventy-six segments).
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = format!("L0-{spread}-L0-{spread}-L0-{spread}-L0-{spread}");
+        let digits = vec!["2"; 174].join("-");
+        let claim = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let digits = vec!["2"; 182].join("-");
+        let wide = format!("90-Xx-Rn5x-Yy-{digits}-Zz-5j-Ww-Uu-Qq-Pp-Oo-Nn-Tt-Rk-H");
+        let sparse = vec!["2-2-2-2-2-2-2-2-Custom"; 18].join("-");
+        let sparse = format!("90-Rn5x-{sparse}-5j-Rk-H");
+        let strong = vec![format!("Rn5x-{spread}"); 8].join("-");
+        let filler = vec!["Custom"; 40].join("-");
+        let refused = [
+            format!("{decoys}-{claim}"),
+            claim,
+            wide,
+            sparse.clone(),
+            format!("{decoys}-{sparse}"),
+        ];
+        let keep = [
+            format!("{decoys}-{}", vec!["Custom"; 177].join("-")),
+            vec!["Custom"; 192].join("-"),
+            format!("90-{strong}-{filler}-Custom-H"),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Identityish-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof213_completing_pieces_outside_context_cmap_names() {
+        // Completing pieces outside the windowed
+        // enumeration's thirty-two-segment context
+        // (proof212 owed, dropped there): spread
+        // strong decoys between the mixed pieces
+        // break every window's product before it
+        // reaches the completing pieces, and those
+        // pieces sit more than thirty-two segments
+        // from every window that spells the first
+        // pieces, so no local variant spells the
+        // claim whole. The same decoys with only a
+        // custom tail keep.
+        let spread = vec!["Custom"; 6].join("-");
+        let decoys = vec![format!("Rn5x-{spread}"); 10].join("-");
+        let filler = vec!["Custom"; 40].join("-");
+        let refused = [
+            format!("90-Rn5x-{decoys}-5j-Rk-H"),
+            format!("5j-Rk-{decoys}-90-Rn5x-H"),
+            format!("90-Rn5x-{filler}-{decoys}-5j-Rk-H"),
+            format!("90-Rn5x-{decoys}-{filler}-5j-Rk-H"),
+            format!("Rn5x-{decoys}-90-5j-Rk-H"),
+        ];
+        let keep = [
+            format!("90-Rn5x-{decoys}-Custom-H"),
+            format!("{decoys}-Custom-H"),
+            format!("90-{decoys}-Custom-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof213_letter_led_sole_prefix_remainder_cmap_names() {
+        // Letter-led sole-prefix remainders
+        // (proof212 owed: its prefix shape took only
+        // a digit-led remainder, `90` for `90sj`): a
+        // sole segment spelling the first three
+        // characters of a letter-led remainder two
+        // characters longer (`han` for `hanku`, `tit`
+        // for `tityh`), or the first two characters
+        // of a remainder three longer (`ha`, `ti`).
+        // The `wp` pin, two characters of a
+        // four-character remainder, keeps, as do the
+        // same buried spellings with a custom tail.
+        let distinct: Vec<String> = (0..70)
+            .map(|i| {
+                format!(
+                    "Q{}{}z",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pad = distinct.join("-");
+        let refused = [
+            "QxzKataQxz-Han".to_string(),
+            "QxzKataQxz-Ha".to_string(),
+            "QxzIdenQxz-Tit".to_string(),
+            "QxzIdenQxz-Ti".to_string(),
+            format!("QxzKataQxz-Han-{pad}"),
+            format!("QxzIdenQxz-Tit-{pad}"),
+        ];
+        let keep = [
+            "QxzKataQxz-Custom-H".to_string(),
+            "QxzIdenQxz-Custom-H".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof213_cross_source_three_edited_pieces_cmap_names() {
+        // Three edited cross-source pieces
+        // (proof212 owed: its multi-piece cover took
+        // at most two edited pieces): the remaining
+        // material spelled by short pieces three of
+        // which are edited, or padded past the
+        // distinct short-segment bound. The same
+        // buried spellings with only a custom tail
+        // keep, as do the lenient pins.
+        let distinct: Vec<String> = (0..70)
+            .map(|i| {
+                format!(
+                    "Q{}{}z",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
+            .collect();
+        let pad = distinct.join("-");
+        let refused = [
+            "QxzKataQxz-Hnx-Kux-Ax".to_string(),
+            "QxzKataQxz-Hnx-Kux-Xa".to_string(),
+            "QxzKataQxz-Xhn-Kux-Ax".to_string(),
+            "QxzKataQxz-Ax-Hnx-Kux".to_string(),
+            "QxzUnigQxz-Bux-Tfx-8hx".to_string(),
+            "QxzIdenQxz-Tix-Tyx-Hx".to_string(),
+            "QxzIdenQxz-Tix-Tyx-Xh".to_string(),
+            "QxzKataQxz-Xhn-Xku-Xa".to_string(),
+            "QxzAdobQxz-Ejx-Apx-Anx-1".to_string(),
+            "QxzIdenQxz-Etx-B5-Hx".to_string(),
+            format!("QxzKataQxz-Hnx-Kux-Ax-{pad}"),
+            format!("QxzKataQxz-Hnx-Ku-A-{pad}"),
+        ];
+        let keep = [
+            "QxzKataQxz-Custom-H".to_string(),
+            "QxzHankQxz-Custom-H".to_string(),
+            format!("{pad}-Custom-H"),
+            "Identityish-H".to_string(),
+            "AcmeIdentityish-H".to_string(),
+            "Symbolic-Wp".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+            "Uni-Custom-H".to_string(),
+            "Acme-Custom-H".to_string(),
+            "Romance-H".to_string(),
+        ];
+        proof196_assert_refused(
+            &refused.iter().map(String::as_str).collect::<Vec<_>>(),
+            &keep.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn proof213_digit_suffix_aggregate_cover_decoy_keep_cmap_names() {
+        // Digit-suffix strong decoys whose literal
+        // context covers a source's characters only
+        // in aggregate -- inside short custom
+        // segments spelling no piece of it -- keep
+        // in bounded time: the aggregate cover is
+        // no completing piece, so no window
+        // enumerates on it. `r0m2` reads `rom2`, an
+        // edited piece of `roman`, and the short
+        // segments around it spell `a` and `n` only
+        // inside custom segments.
+        let started = std::time::Instant::now();
+        let aggregate_segments = [
+            "Qaaz", "Qanz", "Qarz", "Qnrz", "Qorz", "Qmrz", "Qaoz", "Qmoz", "Qnaz", "Qraz", "Qnoz",
+            "Qroz",
+        ];
+        let aggregate: Vec<String> = (0..150)
+            .map(|i| {
+                format!(
+                    "R0m2-{}-{}-Qaaz-Qnrz-Qorz",
+                    aggregate_segments[i % 12],
+                    aggregate_segments[(i / 12) % 12]
+                )
+            })
+            .collect();
+        let aggregate = aggregate.join("-");
+        let spread = vec!["Custom"; 6].join("-");
+        let digit_suffix = vec![format!("M5x2-{spread}"); 200].join("-");
+        let weak_suffix = vec![format!("L02-{spread}"); 200].join("-");
+        let keep = [
+            format!("{aggregate}-Custom-H"),
+            format!("{aggregate}-Custom"),
+            format!("{digit_suffix}-H"),
+            format!("{weak_suffix}-H"),
+            "Identityish-H".to_string(),
+            "78-Custom-H".to_string(),
+            "EUC-Custom-H".to_string(),
+        ];
+        proof196_assert_refused(&[], &keep.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "aggregate-cover decoy enumeration unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof213_decoy_mixed_enumeration_keep_cmap_names() {
+        // Still larger decoy counts keep in bounded
+        // time (proof212 owed: five hundred weak,
+        // two hundred identical strong and one
+        // hundred fifty distinct-context strong
+        // decoys were seeded): one thousand weak,
+        // four hundred identical strong, and three
+        // hundred distinct-context strong decoys,
+        // with no claim anywhere.
+        let started = std::time::Instant::now();
+        let spread = vec!["Custom"; 6].join("-");
+        let weak = vec![format!("L0-{spread}"); 1000].join("-");
+        let strong = vec![format!("Rn5x-{spread}"); 400].join("-");
+        let rotations = ["Custom", "Ustomc", "Stomcu", "Tomcus", "Omcust", "Mcusto"];
+        let distinct: Vec<String> = (0..300)
+            .map(|i| {
+                format!(
+                    "Rn5x-{}-{}-{}-Custom-Custom-Custom",
+                    rotations[i % 6],
+                    rotations[(i / 6) % 6],
+                    rotations[(i / 36) % 6]
                 )
             })
             .collect();
