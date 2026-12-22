@@ -425,8 +425,19 @@ what is real today; this file is the owed list.
   connect port routing with sender validation, alarms
   scheduling/firing, action/browserAction/pageAction
   per-tab state with click planning, i18n predefined
-  messages, and tabs messaging; namespaces without a
-  backing model (cookies, history, bookmarks, downloads,
+  messages, tabs messaging, and (2026-12-22,
+  `src/extension_cookies.rs`) `cookies.get`/`getAll`/`set`/
+  `remove`/`getAllCookieStores` into a backing model over
+  the real jar: normal + incognito stores, host-access
+  gating per granted match pattern, domain/path/secure/
+  session/name filters, CHIPS `partitionKey`, `sameSite`
+  incl. `unspecified`/`no_restriction`, host-only vs domain
+  cookies, expiration/session shaping, `onChanged` change
+  planning (explicit/overwrite/expired_overwrite/expired/
+  evicted) gated per listener extension, a tab-to-store
+  registry, and bounded persistence re-validated on load
+  with incognito never persisted. Namespaces still without
+  a backing model (history, bookmarks, downloads,
   notifications, contextMenus, webNavigation, webRequest,
   management, identity, scripting, tabs/windows inventory,
   and the rest of the catalog) refuse by name after gating.
@@ -434,7 +445,11 @@ what is real today; this file is the owed list.
   and injects the JS facade into contexts (dispatch is a
   model; plans for reload/options/permission-prompt/update
   check are returned for the shell), the owed namespaces'
-  backing models, `i18n.getMessage` locale-catalog loading,
+  backing models, live fetch/`document.cookie` sync with
+  the cookies store and web `Set-Cookie` onChanged firing
+  (the API host owns the store and exposes its jars for the
+  shell to adopt; that adoption is not wired yet),
+  `i18n.getMessage` locale-catalog loading,
   `runtime.getContexts`, native messaging, and
   real-Windows proof.
   The install/consent/management flow model landed beside

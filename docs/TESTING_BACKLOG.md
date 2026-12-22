@@ -6327,3 +6327,28 @@ app, the testing still owed before the app can be called done.
 - [ ] GUI pin/unpin surface (health dialog) screenshots
       Light/Dark/Glass owed; CLI + agent paths only in
       this bundle.
+## Browser extension cookies backing model (2026-12-22, chief/1641-1222-lane2b resumed 18:11)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib -- extension_cookies extension_api`
+      -- 23 passed, 0 failed (11 new `extension_cookies`:
+      host-only/domain round trip, host-access gating,
+      getAll filters, overwrite/expired_overwrite/remove
+      causes, expiry purge + cap eviction causes, incognito
+      isolation + store listing, sameSite/prefix/public-
+      suffix rules, CHIPS partitionKey, hostile inputs,
+      persistence normal-only re-validated, 2,000-step seeded
+      hostile sweep; 1 new dispatch test: set/get/getAll/
+      remove/getAllCookieStores shaping, onChanged gated per
+      listener extension, strict detail validation, expiry
+      purge deliveries). Full `crabby-browser --lib`:
+      944 passed, 0 failed (932 base + 12 new); `rustfmt`
+      clean on touched modules, no new warnings (13
+      pre-existing crate warnings remain). Logs:
+      `~/workspace/chief-1811-1222-lane2-tests.log`,
+      `~/workspace/chief-1811-1222-lane2-full.log`.
+- [ ] Real-host proof still owed: shell adopting the API
+      host's jars into the live fetch/`document.cookie`
+      path, web `Set-Cookie` onChanged firing, extension
+      runtime executing code against the dispatch, and
+      Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed here).

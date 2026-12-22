@@ -7,6 +7,34 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: extension cookies backing model (2026-12-22)
+- **`chrome.cookies` now dispatches into a real backing
+  model** (AI-assisted, Roshan-directed; chief lane 2),
+  closing the documented "namespaces without a backing
+  model (cookies, ...)" gap for cookies in
+  `crates/crabby-browser` (`src/extension_cookies.rs` over
+  the real `netstate::CookieJar`, dispatch in
+  `src/extension_api.rs`). Normal + incognito stores the
+  shell adopts, host-access gating per granted match
+  pattern (a cookie is visible only when a grant covers its
+  own domain/path; unfiltered `getAll` scopes to granted
+  domains), `get` longest-path/earliest-created, `getAll`
+  url/name/domain/path/secure/session/store filters, CHIPS
+  `partitionKey` (`{}` = unpartitioned only), `sameSite`
+  unspecified/no_restriction/lax/strict, host-only vs
+  leading-dot domain cookies, session/expiration shaping,
+  `onChanged` change planning with explicit/overwrite/
+  expired_overwrite/expired/evicted causes gated per
+  listener extension, a tab-to-store registry behind
+  `getAllCookieStores`, and bounded persistence re-validated
+  on load with incognito and session cookies never written.
+  Honest limits: decision/model layer -- the API host owns
+  the store and exposes its jars for the shell to adopt;
+  live fetch/`document.cookie` sync, web `Set-Cookie`
+  onChanged firing, executing extension code, and
+  real-Windows Browser/TLS proof remain owed and are not
+  claimed.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
