@@ -188,6 +188,19 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer PDF info dictionary (2026-12-22, chief lane 1)
+- [ ] Real-producer corpus: PDFs from Acrobat/Chrome/LibreOffice/
+      qpdf (xref streams, object streams, linearized, hybrid)
+      read/edit/strip, then re-opened in a strict reader;
+      Ghostscript 10.02 + poppler pdfinfo verified 2026-12-22,
+      rest still owed
+- [ ] Signed/encrypted real files: refusal wording in Properties
+      dialog; `/ByteRange` text inside a content stream false-
+      positive check
+- [ ] Properties dialog PDF Details tab Light/Dark/Glass +
+      real-Windows/Mac proof; agent `files.properties` on a real
+      profile
+
 ## Explorer file-operations safety (2026-12-20, chief lane1)
 - [ ] Real-Windows/macOS proof: parallel copy/move replace over
       destination symlinks and junctions, staged-replace restore
@@ -417,6 +430,11 @@ app, the testing still owed before the app can be called done.
       push/EventSource, vacation GUI and JMAP quota fetch
       landed in Leap-24; live proof for them is the next
       item.)
+- [ ] Mail ISO-2022-CN owed proof (2026-12-22, chief lane 3):
+      offline unit tests cover GB2312/CNS planes 1-7 state
+      machine, single-shifts, hostile resync; still owed a real
+      ISO-2022-CN mailbox corpus (Thunderbird/Apple Mail produced
+      .eml) and ISO-IR-165 mapping if a corpus ever shows it.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
       another-client conflict and stateMismatch race),
@@ -699,6 +717,10 @@ app, the testing still owed before the app can be called done.
       LibreOffice; open theirs in Crabby)
 - [ ] Formula correctness cross-check (Sheets *IFS, MATCH/INDEX,
       wildcards) against LibreOffice results
+- [ ] TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the `_xlfn.` /
+      `COM.MICROSOFT.*` spellings and edge semantics (empty
+      delimiter, match_end, blank coercion) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 
@@ -1223,6 +1245,14 @@ app, the testing still owed before the app can be called done.
       Windows toast/macOS UNUserNotificationCenter transport,
       AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
       screenshot trio visual QA
+- [ ] Notifications timezone clock (2026-12-22): quiet hours
+      across a real DST transition on a host with system
+      tzdata (GUI + --serve-dbus + --post agreeing), --tz on
+      Windows/macOS where zoneinfo files may be absent
+      (fixed-offset fallback labelling), and a zone file
+      update picked up without restart (currently read once
+      at startup; offset re-evaluated per tick from the
+      loaded transitions/footer)
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode
