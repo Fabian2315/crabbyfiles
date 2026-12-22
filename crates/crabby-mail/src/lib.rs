@@ -289,6 +289,11 @@ pub use carddav_transport::{
     CardDavSession, CardDavSyncModel, CardDavSyncRow, DavAuth, DavEndpoint, DavResponse, DavResult,
     DavTransportError, SyncRoundReport as CardDavSyncRoundReport,
 };
+pub mod dav_digest;
+pub use dav_digest::{
+    best_digest_challenge, parse_www_authenticate, DigestAlgorithm, DigestChallenge,
+    DigestResponder, WwwChallenge,
+};
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,

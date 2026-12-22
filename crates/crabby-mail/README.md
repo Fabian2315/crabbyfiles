@@ -478,3 +478,31 @@ other than `from`/`to` and invalid header field names are
 validation errors; variables flag form refused by name; single
 leading BOM accepted. Honest limits unchanged: no real
 ManageSieve server proof, no vacation sending from the parser.
+
+## CardDAV Digest authentication (2026-12-22)
+
+`src/dav_digest.rs` + transport wiring in
+`src/carddav_transport.rs`: RFC 7235 `WWW-Authenticate`
+challenge parsing (bounded; duplicate known params refused,
+never first-wins) and an RFC 7616 Digest responder — MD5 /
+MD5-sess / SHA-256 / SHA-256-sess (SHA-256 preferred when
+both are offered), `qop=auth` preferred with `auth-int`
+(entity-body hash) accepted and other qop values refused by
+name, RFC 2069 no-qop form, `stale=true` re-challenges
+retried a bounded number of times while a non-stale
+re-challenge after an answer is a wrong-password rejection
+with no retry loop, `charset=UTF-8` `username*` (RFC 8187)
+and `userhash=true` honoured, nonce-count increments per
+request under one nonce and never wraps. `DavAuth::Digest`
+never sends the password; the GUI's `DavAuth::Basic` session
+upgrades to Digest when a 401 offers it, so Digest-only
+servers (many Radicale/DAViCal/Baikal deployments) now work
+with no UI change; a Bearer token is never downgraded into
+a Digest password hash. The session reports the scheme the
+server accepted (`auth_scheme()`). Calendar's CalDAV
+responder gained the same `userhash` handling and a
+password-redacted `Debug`. Honest limits: no SHA-512-256
+(named refusal), no `auth-conf`, challenge `domain` ignored
+(credentials stay pinned to the configured origin), MD5
+only where the server mandates it, and no real-server proof
+yet — RFC 7616 worked example plus mock-stream tests only.

@@ -79,8 +79,12 @@ Known gaps / not proven:
   deletes toggle, conflict/failure rows) and dials for real
   on a worker thread (foundation TLS, plain loopback only,
   discovery when unconfigured, address book/state/server
-  sidecars, password never persisted). Still owed: Digest
-  auth, OAuth, and real-server proof.
+  sidecars, password never persisted). Digest auth landed
+  2026-12-22 (`src/dav_digest.rs`: RFC 7616 MD5/SHA-256,
+  -sess, qop auth/auth-int, stale, charset username*,
+  userhash; Basic sessions upgrade on a Digest 401, Bearer
+  never downgrades; no SHA-512-256). Still owed: OAuth
+  flow and real-server proof.
 - DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
   disposition parsing and a safe follow-up planner in
   `src/dsn.rs` (delayed is never final, permanent failures are
