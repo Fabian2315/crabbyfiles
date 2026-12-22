@@ -754,20 +754,31 @@ pub fn session_from_properties(
 
 /// Pick the session to show: Playing > Paused > Stopped,
 /// bus name ascending as the deterministic tie-break.
-pub fn select_session(mut sessions: Vec<MediaSession>) -> Option<MediaSession> {
-    // Bounded work on a forged/hostile list, then invalid
-    // sessions never win over a real one and a duplicated
-    // player collapses to its best-ranked entry.
-    sessions.truncate(64);
-    sessions.retain(|s| s.validate().is_ok());
-    sessions.sort_by(|a, b| {
-        a.state
-            .rank()
-            .cmp(&b.state.rank())
-            .then_with(|| a.bus_name.cmp(&b.bus_name))
-    });
-    sessions.dedup_by(|a, b| a.bus_name == b.bus_name);
-    sessions.into_iter().next()
+pub fn select_session(sessions: Vec<MediaSession>) -> Option<MediaSession> {
+    // Filter before any cap (proof17): truncating first let
+    // invalid sessions crowd the one valid player out.
+    // Tracking the best valid session directly is the same
+    // Playing > Paused > Stopped, bus-name-ascending pick
+    // (a duplicated player collapses to its best-ranked
+    // entry; exact ties keep the first seen) without
+    // sorting or capping a forged/hostile list.
+    let mut best: Option<MediaSession> = None;
+    for session in sessions {
+        if session.validate().is_err() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some(current) => {
+                (session.state.rank(), &session.bus_name)
+                    < (current.state.rank(), &current.bus_name)
+            }
+        };
+        if better {
+            best = Some(session);
+        }
+    }
+    best
 }
 
 /// MPRIS player names from a ListNames reply: filtered,

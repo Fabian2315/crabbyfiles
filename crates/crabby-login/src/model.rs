@@ -313,6 +313,15 @@ impl PowerMenu {
                 .map(|deadline| now_unix > deadline)
                 .unwrap_or(false)
     }
+    /// True while a confirmation is still pending at
+    /// `now_unix`: confirming and not past its deadline.
+    /// A deadline-less legacy request stays pending (it
+    /// has no expiry to pass); an expired one is no
+    /// longer confirmable, so snapshot/diagnostics must
+    /// not report it as pending (proof17).
+    pub(crate) fn confirmation_pending(&self, now_unix: i64) -> bool {
+        matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix)
+    }
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
@@ -668,7 +677,19 @@ impl SecureEntry {
                         | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
                         | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
                         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}')
+                        | '\u{e0100}'..='\u{e01ef}'
+                        // Extra invisible/filler chars (proof17),
+                        // mirroring sanitize_display_text plus
+                        // braille blank: Mongolian free variation
+                        // selectors, interlinear annotation,
+                        // shorthand/musical/Egyptian format
+                        // controls, object replacement and
+                        // Hangul fillers.
+                        | '\u{180b}'..='\u{180d}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d182}'
+                        | '\u{13430}'..='\u{1343f}' | '\u{fffc}'
+                        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                        | '\u{2800}')
             }
         };
         if !ok || self.chars >= kind.max_len() {

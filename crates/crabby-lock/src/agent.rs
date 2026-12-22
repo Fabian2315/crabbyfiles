@@ -132,7 +132,9 @@ impl AgentApi {
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => battery.percent.map(|p| p.min(100)),
+                // Forged out-of-range percent is unknown,
+                // not clamped to a plausible 100% (proof17).
+                _ => battery.percent.filter(|p| *p <= 100),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {

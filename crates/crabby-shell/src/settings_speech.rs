@@ -213,7 +213,13 @@ impl SpeechProfile {
     /// backend supplies an engine: a chosen microphone that
     /// the backend reports as calibrated.
     pub fn has_calibrated_microphone(&self) -> bool {
-        self.microphone_name.is_some() && self.calibration == CalibrationState::Calibrated
+        // An empty/invalid microphone name (forged pub-field
+        // state) is not a calibrated microphone, however the
+        // calibration is labelled.
+        self.microphone_name
+            .as_deref()
+            .is_some_and(valid_microphone_name)
+            && self.calibration == CalibrationState::Calibrated
     }
 }
 
@@ -294,13 +300,19 @@ impl SpeechSettings {
     /// disables recognition, so the settings never claim to
     /// be enabled with nothing to recognize through.
     pub fn remove_profile(&mut self, name: &str) -> Result<SpeechProfile, SpeechError> {
+        // Lookup matches uniqueness (case-insensitive), as in
+        // `profile` below.
         let idx = self
             .profiles
             .iter()
-            .position(|p| p.name == name)
+            .position(|p| p.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
-        if self.active_profile.as_deref() == Some(name) {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase() == removed.name.to_lowercase())
+        {
             self.active_profile = None;
             self.enabled = false;
         }
@@ -308,7 +320,11 @@ impl SpeechSettings {
     }
 
     pub fn profile(&self, name: &str) -> Option<&SpeechProfile> {
-        self.profiles.iter().find(|p| p.name == name)
+        // Names are unique case-insensitively, so lookup is
+        // too: "sam" must find the profile stored as "Sam".
+        self.profiles
+            .iter()
+            .find(|p| p.name.to_lowercase() == name.to_lowercase())
     }
 
     pub fn active(&self) -> Option<&SpeechProfile> {
@@ -322,17 +338,26 @@ impl SpeechSettings {
     /// microphone (or to none) is refused rather than
     /// silently breaking the enabled state.
     pub fn set_active_profile(&mut self, name: Option<&str>) -> Result<(), SpeechError> {
-        if let Some(name) = name {
-            let profile = self
-                .profile(name)
-                .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
-            if self.enabled && !profile.has_calibrated_microphone() {
-                return Err(SpeechError::ActiveProfileNotCalibrated(name.into()));
+        // Store the canonical spelling of the profile that
+        // actually exists, not the caller's case variant.
+        let canonical = match name {
+            Some(name) => {
+                let profile = self
+                    .profile(name)
+                    .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
+                if self.enabled && !profile.has_calibrated_microphone() {
+                    return Err(SpeechError::ActiveProfileNotCalibrated(name.into()));
+                }
+                Some(profile.name.clone())
             }
-        } else if self.enabled {
-            return Err(SpeechError::NoActiveProfile);
-        }
-        self.active_profile = name.map(|n| n.to_string());
+            None => {
+                if self.enabled {
+                    return Err(SpeechError::NoActiveProfile);
+                }
+                None
+            }
+        };
+        self.active_profile = canonical;
         Ok(())
     }
 

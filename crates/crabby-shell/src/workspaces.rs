@@ -336,31 +336,34 @@ mod tests {
 
     fn manager() -> WorkspaceManager {
         let mut m = WorkspaceManager::new(4);
-        m.add_window(1, "Files", "crabbyfiles", Some(0));
-        m.add_window(2, "Terminal", "xterm", Some(0));
-        m.add_window(3, "Browser", "firefox", Some(1));
-        m.focus(1);
+        m.add_window(101, "Files", "crabbyfiles", Some(0));
+        m.add_window(102, "Terminal", "xterm", Some(0));
+        m.add_window(103, "Browser", "firefox", Some(1));
+        m.focus(101);
         m
     }
 
     #[test]
     fn alt_tab_cycles_mru_and_commits() {
         let mut m = manager();
-        // MRU: 1 (focused), 3, 2. First Tab -> 3.
+        // MRU: 101 (focused), 102, 103 (on a hidden workspace,
+        // so adding it did not focus it). First Tab -> 102.
         let mut s = m.begin_alt_tab(false).unwrap();
-        assert_eq!(s.selected(), Some(3));
+        assert_eq!(s.selected(), Some(102));
         s.cycle(true);
-        assert_eq!(s.selected(), Some(2));
+        assert_eq!(s.selected(), Some(103));
         s.cycle(true);
-        assert_eq!(s.selected(), Some(1));
+        assert_eq!(s.selected(), Some(101));
         s.cycle(false);
-        assert_eq!(s.selected(), Some(2));
-        assert_eq!(m.commit_alt_tab(&s), Some(2));
-        assert_eq!(m.focused(), Some(2));
+        assert_eq!(s.selected(), Some(103));
+        s.cycle(false);
+        assert_eq!(s.selected(), Some(102));
+        assert_eq!(m.commit_alt_tab(&s), Some(102));
+        assert_eq!(m.focused(), Some(102));
         assert_eq!(m.current(), 0);
         // Reverse begin lands on the least recent.
         let s = m.begin_alt_tab(true).unwrap();
-        assert_eq!(s.selected(), Some(3));
+        assert_eq!(s.selected(), Some(103));
         assert!(WorkspaceManager::new(2).begin_alt_tab(false).is_none());
     }
 
@@ -368,26 +371,26 @@ mod tests {
     fn workspaces_move_sticky_urgent() {
         let mut m = manager();
         assert!(m.switch_workspace(1));
-        assert_eq!(m.focused(), Some(3));
+        assert_eq!(m.focused(), Some(103));
         assert!(!m.switch_workspace(9));
         m.switch_relative(1);
         assert_eq!(m.current(), 2);
         m.switch_relative(-1);
         assert_eq!(m.current(), 1);
         // Move focused window away; focus stays (window leaves).
-        assert!(m.move_window(3, Some(2)));
+        assert!(m.move_window(103, Some(2)));
         assert_eq!(m.windows_on(1).len(), 0);
         // Sticky shows everywhere.
-        assert!(m.move_window(3, None));
+        assert!(m.move_window(103, None));
         assert_eq!(m.windows_on(0).len(), 3);
         assert_eq!(m.windows_on(3).len(), 1);
-        m.set_urgent(2);
+        m.set_urgent(102);
         assert_eq!(m.urgent_count(0), 1);
-        m.focus(2);
+        m.focus(102);
         assert_eq!(m.urgent_count(0), 0);
         assert_eq!(m.current(), 0);
         // Close focused -> MRU fallback.
-        m.close_window(2);
+        m.close_window(102);
         assert!(m.focused().is_some());
         assert!(!m.close_window(99));
     }
@@ -404,40 +407,40 @@ mod tests {
     fn adapter_and_wm_model_agree() {
         // Single source: shell view and WM model never drift.
         let mut m = manager();
-        m.set_minimized(2, true);
-        assert!(m.get(2).unwrap().minimized);
-        assert_eq!(m.wm().window(2).unwrap().state, WindowState::Minimized);
+        m.set_minimized(102, true);
+        assert!(m.get(102).unwrap().minimized);
+        assert_eq!(m.wm().window(102).unwrap().state, WindowState::Minimized);
         assert_eq!(m.mru(), m.wm().mru);
         assert_eq!(m.count(), m.wm().workspaces.len());
         // Focusing a minimized window restores it (model rule).
-        assert!(m.focus(2));
-        assert!(!m.get(2).unwrap().minimized);
+        assert!(m.focus(102));
+        assert!(!m.get(102).unwrap().minimized);
     }
     #[test]
     fn proof6_empty_restored_model_never_panics_or_fakes_sticky() {
         // Forged/restored WM with no workspaces at all.
         let mut m = WorkspaceManager::from_wm(Wm::new());
         assert!(m.count() >= 1, "shell invariant: at least one workspace");
-        m.add_window(1, "Files", "files", Some(0));
+        m.add_window(101, "Files", "files", Some(0));
         m.switch_relative(1);
         m.switch_relative(-1);
         assert!(
-            !m.move_window(1, Some(99)),
+            !m.move_window(101, Some(99)),
             "out of range refuses, not clamps"
         );
-        assert_eq!(m.get(1).unwrap().workspace, Some(0));
+        assert_eq!(m.get(101).unwrap().workspace, Some(0));
         // Even if the pub model is emptied afterwards, ops
         // refuse/no-op instead of underflowing.
         m.wm_mut().workspaces.clear();
-        m.add_window(2, "Ghost", "ghost", Some(0));
+        m.add_window(102, "Ghost", "ghost", Some(0));
         m.switch_relative(1);
-        assert!(!m.move_window(1, Some(0)));
+        assert!(!m.move_window(101, Some(0)));
         // A non-sticky window whose workspace id is unknown
         // must not masquerade as sticky (shown everywhere).
         let mut m = manager();
-        m.wm_mut().window_mut(1).unwrap().workspace = 999_999;
-        assert!(!m.windows_on(0).iter().any(|w| w.id == 1));
-        assert!(!m.windows_on(1).iter().any(|w| w.id == 1));
+        m.wm_mut().window_mut(101).unwrap().workspace = 999_999;
+        assert!(!m.windows_on(0).iter().any(|w| w.id == 101));
+        assert!(!m.windows_on(1).iter().any(|w| w.id == 101));
         assert_eq!(m.urgent_count(0), 0);
     }
 }

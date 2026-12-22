@@ -382,6 +382,40 @@ fn fold_for_sensitivity(text: &str) -> String {
             'χ' | 'Χ' => 'x',
             _ => c,
         };
+        // Ligatures spell keywords visually (proof17: the
+        // fi ligature in "verification"), so expand them;
+        // U+2212 minus groups a digit code like a hyphen.
+        match c {
+            '\u{fb00}' => {
+                out.push_str("ff");
+                continue;
+            }
+            '\u{fb01}' => {
+                out.push_str("fi");
+                continue;
+            }
+            '\u{fb02}' => {
+                out.push_str("fl");
+                continue;
+            }
+            '\u{fb03}' => {
+                out.push_str("ffi");
+                continue;
+            }
+            '\u{fb04}' => {
+                out.push_str("ffl");
+                continue;
+            }
+            '\u{fb05}' | '\u{fb06}' => {
+                out.push_str("st");
+                continue;
+            }
+            '\u{2212}' => {
+                out.push('-');
+                continue;
+            }
+            _ => {}
+        }
         if c.is_control()
             || matches!(
                 c,
@@ -553,8 +587,9 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '\u{a0}'
                 | '\u{b7}'
                 | '\u{2022}'
-                | '\u{2013}'
-                | '\u{2014}'
+                // Hyphen/dash family (incl. en/em dash and
+                // U+2212, folded to '-' above) groups codes.
+                | '\u{2010}'..='\u{2015}' | '\u{2212}'
                 // Unicode spaces (thin space proof15, and
                 // its kin) separate digit groups visually.
                 | '\u{1680}'
@@ -997,7 +1032,19 @@ impl SecureEntry {
                         | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
                         | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
                         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}')
+                        | '\u{e0100}'..='\u{e01ef}'
+                        // Extra invisible/filler chars (proof17),
+                        // mirroring sanitize_display_text plus
+                        // braille blank: Mongolian free variation
+                        // selectors, interlinear annotation,
+                        // shorthand/musical/Egyptian format
+                        // controls, object replacement and
+                        // Hangul fillers.
+                        | '\u{180b}'..='\u{180d}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d182}'
+                        | '\u{13430}'..='\u{1343f}' | '\u{fffc}'
+                        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                        | '\u{2800}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -1647,9 +1694,12 @@ impl Default for AutoLockPolicy {
 
 impl AutoLockPolicy {
     pub fn idle_label(&self) -> String {
-        match self.idle_minutes {
+        // Label the policy that will actually be enforced:
+        // a forged 481 (or 0) is sanitised to 480 (or 1),
+        // so the label must not describe the raw value
+        // (proof17).
+        match self.sanitized().idle_minutes {
             None => "Never".into(),
-            Some(0) => "Immediately".into(),
             Some(1) => "1 minute".into(),
             Some(m) if m < 60 => format!("{m} minutes"),
             Some(m) if m % 60 == 0 => {
@@ -3158,7 +3208,7 @@ mod proof17_tests {
             "unicode-minus digit code not sensitive: {body:?}"
         );
         // The fi ligature spells the keyword visually.
-        let title = format!("ver{}cation", char::from_u32(0xfb01).unwrap());
+        let title = format!("veri{}cation", char::from_u32(0xfb01).unwrap());
         assert!(
             notification_is_sensitive("Chat", &title, "hello", ""),
             "ligature keyword spelling not sensitive: {title:?}"

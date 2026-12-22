@@ -319,8 +319,9 @@ pub fn accessibility_tree(
         "Battery".into(),
         match (battery.state, battery.percent) {
             (BatteryState::NoBattery, _) => "No battery, AC power".into(),
-            (_, Some(p)) => format!("{} percent", p.min(100)),
-            (_, None) => "Battery unknown".into(),
+            // Forged >100% is unknown, not clamped (proof17).
+            (_, Some(p)) if p <= 100 => format!("{p} percent"),
+            (_, _) => "Battery unknown".into(),
         },
         if battery.is_low() {
             "Battery is low".into()
@@ -568,7 +569,7 @@ pub fn diagnose(
         out.push(diag(
             DiagnosticSeverity::Warning,
             "battery-percent-out-of-range",
-            "Battery percent is above 100 and will be clamped".into(),
+            "Battery percent is above 100 and is treated as unknown".into(),
         ));
     }
     if let Some(mins) = battery.minutes_remaining {

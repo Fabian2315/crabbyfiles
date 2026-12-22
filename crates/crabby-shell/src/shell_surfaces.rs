@@ -2590,7 +2590,19 @@ impl WindowSurface {
                     let title: String = title.chars().take(256).collect();
                     let app: String = app.chars().take(128).collect();
                     self.manager.add_window(*id, &title, &app, *workspace);
-                    ("add window", Ok(format!("Window {id} tracked: {title}")))
+                    // The model refuses ids colliding with a
+                    // workspace/monitor; never report tracked
+                    // for a window that is not there.
+                    if self.manager.get(*id).is_some() {
+                        ("add window", Ok(format!("Window {id} tracked: {title}")))
+                    } else {
+                        (
+                            "add window",
+                            Err(format!(
+                                "window id {id} collides with a workspace/monitor id"
+                            )),
+                        )
+                    }
                 }
             }
             WindowAction::Focus { id } => (
@@ -18345,7 +18357,10 @@ mod tests {
     #[test]
     fn window_surface_honest_close_legs() {
         let mut w = WindowSurface::in_memory();
-        for (id, title, app, ws) in [(1, "Files", "crabbyfiles", 0), (2, "Terminal", "xterm", 1)] {
+        for (id, title, app, ws) in [
+            (101, "Files", "crabbyfiles", 0),
+            (102, "Terminal", "xterm", 1),
+        ] {
             let out = w.apply(
                 WindowAction::AddWindow {
                     id,
@@ -18368,15 +18383,15 @@ mod tests {
             false,
         );
         assert_eq!(out.status, SurfaceStatus::Refused);
-        let out = w.apply(WindowAction::Focus { id: 1 }, false);
+        let out = w.apply(WindowAction::Focus { id: 101 }, false);
         assert!(out.is_applied(), "{}", out.message);
         assert_eq!(w.current(), 0);
         let out = w.apply(WindowAction::Focus { id: 99 }, false);
         assert_eq!(out.status, SurfaceStatus::Refused);
         // Close without a host channel is Partial, never Applied.
-        let out = w.apply(WindowAction::Close { id: 2 }, false);
+        let out = w.apply(WindowAction::Close { id: 102 }, false);
         assert_eq!(out.status, SurfaceStatus::Partial, "{}", out.message);
-        assert!(w.get(2).is_none());
+        assert!(w.get(102).is_none());
         let out = w.apply(WindowAction::SwitchWorkspace { workspace: 9 }, false);
         assert_eq!(out.status, SurfaceStatus::Refused);
     }
@@ -18638,7 +18653,7 @@ mod tests {
         }
         let ws = wm.workspaces[0].id;
         let mon = wm.monitors[0].id;
-        for (id, app) in [(1u64, "editor"), (2, "browser")] {
+        for (id, app) in [(101u64, "editor"), (102, "browser")] {
             wm.upsert_external_window(crabby_wm::ExternalWindow {
                 id,
                 title: app.into(),
@@ -18654,7 +18669,7 @@ mod tests {
                 always_on_top: false,
             });
         }
-        wm.focus(1);
+        wm.focus(101);
         wm
     }
 
@@ -18691,7 +18706,7 @@ mod tests {
         let mut surface = LayoutSurface::load(&dir);
         assert_eq!(surface.list().len(), 1);
         // Move editor away, restore brings it back in the model.
-        wm.window_mut(1).unwrap().rect = crabby_wm::model::Geo::new(500, 400, 800, 600);
+        wm.window_mut(101).unwrap().rect = crabby_wm::model::Geo::new(500, 400, 800, 600);
         let plan = surface.preview_restore("Work", &wm, &installed).unwrap();
         assert_eq!(plan.moves(), 2);
         let out = surface.apply(

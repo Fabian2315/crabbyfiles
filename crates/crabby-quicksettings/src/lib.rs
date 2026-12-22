@@ -93,7 +93,10 @@ pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let h = i32::from(b[1] - b'0') * 10 + i32::from(b[2] - b'0');
     let m = i32::from(b[3] - b'0') * 10 + i32::from(b[4] - b'0');
-    if h > 14 || m > 59 || (h == 14 && m > 0) {
+    // Real-world offsets run -12:00..=+14:00: the cap is
+    // sign-aware, not a symmetric 14 hours (proof17).
+    let max_h = if b[0] == b'-' { 12 } else { 14 };
+    if h > max_h || m > 59 || (h == max_h && m > 0) {
         return None;
     }
     let sign = if b[0] == b'-' { -1 } else { 1 };

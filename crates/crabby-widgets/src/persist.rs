@@ -560,22 +560,26 @@ fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfi
         None => {}
         Some(v) => {
             let todos = v.as_arr().ok_or("config field \"todos\" is not an array")?;
-            // Bounded collection before sanitising caps it, so a
-            // hostile file cannot make us build an unbounded vec
-            // (the store byte cap already bounds this, belt and
-            // braces for direct deserialize_board callers).
+            // Filter before the cap (proof17): spoof-only
+            // to-dos must not crowd a real one out, however
+            // many precede it. The store byte cap bounds the
+            // scan; malformed entries anywhere in the list
+            // stay corruption, and only the first MAX_TODOS
+            // non-empty cleaned to-dos are collected.
             let mut parsed = Vec::new();
-            for t in todos.iter().take(crate::model::MAX_TODOS * 4) {
+            for t in todos {
                 let text = t
                     .get("text")
                     .and_then(Json::as_str)
-                    .ok_or("to-do entry has no string text")?
-                    .to_string();
+                    .ok_or("to-do entry has no string text")?;
                 let done = match t.get("done") {
                     None => false,
                     Some(d) => d.as_bool().ok_or("to-do \"done\" is not a boolean")?,
                 };
-                parsed.push(TodoItem { text, done });
+                let text = crate::model::sanitised_todo_text(text);
+                if !text.is_empty() && parsed.len() < crate::model::MAX_TODOS {
+                    parsed.push(TodoItem { text, done });
+                }
             }
             cfg.todos = parsed;
         }

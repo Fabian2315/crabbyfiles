@@ -93,7 +93,11 @@ impl DriftKind {
                 if *actual { "on" } else { "off" }
             ),
             DriftKind::Brightness { model, actual } => {
-                format!("Brightness: panel shows {model}%, hardware is {actual}%")
+                format!(
+                    "Brightness: panel shows {}%, hardware is {}%",
+                    (*model).min(100),
+                    (*actual).min(100)
+                )
             }
             DriftKind::PowerProfile { model, actual } => format!(
                 "Power profile: panel shows {}, governor implies {}",
@@ -170,11 +174,14 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         // floor: clamping it up to the floor reported a
         // model at the floor as in sync with a dark screen.
         let actual = actual.min(100);
-        if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
-            entries.push(DriftKind::Brightness {
-                model: state.brightness,
-                actual,
-            });
+        // Likewise the model side: a forged pub-field value
+        // over 100 must never be announced (or, under
+        // EnforceModel, enforced) raw (proof17). The slider
+        // accessor caps only the top, preserving the
+        // model-floor vs actual-0 distinction above.
+        let model = state.slider(Slider::Brightness);
+        if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
+            entries.push(DriftKind::Brightness { model, actual });
         }
     }
     // An out-of-range minute is a broken clock reading, not
@@ -274,9 +281,10 @@ pub fn reconcile(
                     outcome.model_updated = true;
                 }
                 ReconcilePolicy::EnforceModel => {
-                    outcome
-                        .changes_to_confirm
-                        .push(Change::Slider(Slider::Brightness, state.brightness));
+                    outcome.changes_to_confirm.push(Change::Slider(
+                        Slider::Brightness,
+                        state.slider(Slider::Brightness),
+                    ));
                 }
             },
             DriftKind::PowerProfile { actual, .. } => match policy {

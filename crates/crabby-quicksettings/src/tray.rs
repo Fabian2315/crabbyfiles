@@ -371,11 +371,17 @@ impl TrayItem {
         // first entry wins, later duplicates are dropped here
         // as well as in the dbusmenu parser, so persisted or
         // directly-constructed items cannot reintroduce them.
+        // Filter/dedupe before the cap (proof17): a scan
+        // window closed before filtering let empty/duplicate
+        // junk crowd a real Quit out of the menu. The
+        // iterator is lazy, so scanning stops once the cap
+        // fills with kept entries; an all-junk menu scans
+        // only the already-allocated input, each label
+        // sanitised with a bounded scan.
         let mut seen_menu_ids: Vec<i32> = Vec::new();
         self.menu_entries = self
             .menu_entries
             .iter()
-            .take(MAX_MENU_ITEMS * 4)
             .map(|e| TrayMenuEntry {
                 id: e.id,
                 label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
@@ -403,10 +409,10 @@ impl TrayItem {
                 .map(|e| e.label.clone())
                 .collect();
         }
+        // Same filter-before-cap on the label-only path.
         self.menu_items = self
             .menu_items
             .iter()
-            .take(MAX_MENU_ITEMS * 4)
             .map(|m| sanitize_text(m, MAX_MENU_ITEM_CHARS))
             .filter(|m| !m.is_empty())
             .take(MAX_MENU_ITEMS)

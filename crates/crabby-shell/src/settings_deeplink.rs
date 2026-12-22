@@ -286,6 +286,14 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
                     }
                     _ => return Err("settings row belongs to a different category".into()),
                 }
+            } else if native_row_crosses_category(r, category) {
+                // Bare native row (`notifications.dnd`) naming a
+                // module hosted in another category: refuse,
+                // exactly as the `ext.*` form does, instead of
+                // landing the row on the wrong page (or, under a
+                // module head, re-homing it under that module).
+                // Unknown prefixes stay plausible rows and parse.
+                return Err("settings row belongs to a different category".into());
             } else if settings_registry::page_for_module(page).is_some()
                 && category_slug(category) != page
                 && !r.starts_with("ext.")
@@ -312,6 +320,45 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
         slug: category_slug(category),
         row,
     })
+}
+
+/// Whether a bare native row id (`<module>.<row>`) names a
+/// known module that is not hosted in `category`. Hosted =
+/// a registry page in this category, or a core page in this
+/// category naming the module as its extension (the same
+/// rule the `ext.*` branch applies). A prefix that names no
+/// known module is an unknown-but-plausible row, not a
+/// cross-category one.
+fn native_row_crosses_category(row: &str, category: Category) -> bool {
+    // An exact core page id is hosted by that page's category
+    // even when its prefix names a module hosted elsewhere
+    // (`devices.printers` is the Printers page; the devices
+    // module lives under Bluetooth).
+    if let Some(page) = settings_core::CORE_PAGES
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(row))
+    {
+        return page.category != category;
+    }
+    let Some((prefix, _)) = row.split_once('.') else {
+        return false;
+    };
+    let known = settings_registry::PAGES
+        .iter()
+        .any(|p| p.module.eq_ignore_ascii_case(prefix))
+        || settings_core::CORE_PAGES
+            .iter()
+            .any(|p| p.ext_module.is_some_and(|m| m.eq_ignore_ascii_case(prefix)));
+    if !known {
+        return false;
+    }
+    let hosted = settings_registry::PAGES
+        .iter()
+        .any(|p| p.module.eq_ignore_ascii_case(prefix) && p.category == category)
+        || settings_core::CORE_PAGES.iter().any(|p| {
+            p.ext_module.is_some_and(|m| m.eq_ignore_ascii_case(prefix)) && p.category == category
+        });
+    !hosted
 }
 
 /// All canonical links, for help text and catalog checks.

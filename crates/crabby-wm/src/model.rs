@@ -1023,7 +1023,12 @@ impl Wm {
         });
         self.z_order.push(id);
         self.retile(workspace);
-        self.focus(id);
+        // Focus refuses a window on a workspace its monitor is
+        // not showing; the window still belongs in the MRU
+        // (least-recent end) so Alt-Tab/persist see it.
+        if !self.focus(id) && !self.mru.contains(&id) {
+            self.mru.push(id);
+        }
         Ok(id)
     }
 
@@ -1033,6 +1038,27 @@ impl Wm {
     /// sync layer sets it from the active window). Placement
     /// is Floating because we did not tile this window.
     pub fn upsert_external_window(&mut self, ext: ExternalWindow) {
+        // Refuse hostile records whole (no partial update):
+        // id 0 is the missing sentinel; an unknown workspace
+        // or monitor cannot be placed; more than one of
+        // minimized/maximized/fullscreen is a contradictory
+        // state the single-state machine cannot represent
+        // (priority-guessing would silently pick one); and
+        // ids share one allocation space, so an id colliding
+        // with a workspace or monitor is not a window id.
+        let state_flags = [ext.minimized, ext.maximized, ext.fullscreen]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        if ext.id == 0
+            || self.workspace(ext.workspace).is_none()
+            || self.monitor(ext.monitor).is_none()
+            || state_flags > 1
+            || self.workspaces.iter().any(|w| w.id == ext.id)
+            || self.monitors.iter().any(|m| m.id == ext.id)
+        {
+            return;
+        }
         // Keep model-allocated ids clear of external ids.
         if ext.id >= self.next_id {
             self.next_id = ext.id.wrapping_add(1);
@@ -1456,6 +1482,20 @@ impl Wm {
         let Some(w) = self.window(id) else {
             return false;
         };
+        // Refuse a window on a workspace its monitor is not
+        // showing (sticky excepted, unknown monitor included):
+        // keyboard focus must not rest on an invisible window.
+        // Checked before any mutation, so state — including a
+        // minimized hidden window's state — is untouched.
+        // Callers that mean "go there" switch workspace first
+        // (Alt-Tab commit, shell adapter focus). A minimized
+        // window on the shown workspace still restores below.
+        let shown = self
+            .monitor(w.monitor)
+            .is_some_and(|m| w.sticky || m.workspace == w.workspace);
+        if !shown {
+            return false;
+        }
         if w.state == WindowState::Minimized {
             // Focusing a minimized window restores it (taskbar /
             // Alt-Tab convention).

@@ -255,7 +255,7 @@ impl Change {
     pub fn describe(&self) -> String {
         match self {
             Change::Toggle(t, on) => format!("{} {}", t.label(), if *on { "on" } else { "off" }),
-            Change::Slider(s, v) => format!("{} {v}%", s.label()),
+            Change::Slider(s, v) => format!("{} {}%", s.label(), (*v).min(100)),
             Change::Muted(m) => {
                 if *m {
                     "Mute output".into()
@@ -429,14 +429,20 @@ impl QuickState {
                     Slider::Brightness => (
                         vec![
                             "Ask logind to set the backlight (SetBrightness, unprivileged for the active seat)".into(),
-                            format!("Panel goes from {}% to {v}%", self.brightness),
+                            format!(
+                                "Panel goes from {}% to {v}%",
+                                self.slider(Slider::Brightness)
+                            ),
                         ],
                         format!("brightnessctl set {v}%  (via logind in the real backend)"),
                     ),
                     Slider::Volume => (
                         vec![
                             "Ask PipeWire/WirePlumber to set the default sink volume".into(),
-                            format!("Output goes from {}% to {v}%", self.volume),
+                            format!(
+                                "Output goes from {}% to {v}%",
+                                self.slider(Slider::Volume)
+                            ),
                         ],
                         format!("wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%"),
                     ),
@@ -459,7 +465,7 @@ impl QuickState {
                     } else {
                         "Unmute output".into()
                     },
-                    format!("Volume stays at {}%.", self.volume),
+                    format!("Volume stays at {}%.", self.slider(Slider::Volume)),
                     vec!["Ask PipeWire/WirePlumber to toggle sink mute".into()],
                     format!(
                         "wpctl set-mute @DEFAULT_AUDIO_SINK@ {}",

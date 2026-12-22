@@ -89,7 +89,9 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
 /// icon to substitute, and inventing one would be worse; `%%`
 /// becomes a literal `%`. An argument that becomes empty after
 /// stripping is dropped, unless it was explicitly quoted
-/// (`""` is a real empty argv entry, preserved in place).
+/// (`""` is a real empty argv entry, preserved in place); a
+/// quoted field code (`"%f"`) is refused instead of being
+/// repaired into that empty entry (proof17).
 /// Stripping must not manufacture an option-like argument
 /// (`%f--force`, `--%f`): that is refused, not repaired.
 ///
@@ -206,6 +208,14 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             if i == 0 {
                 return Err("session Exec program is empty after field-code stripping".into());
             }
+            if was_quoted && stripped_code {
+                // `"%f"` is not `""`: stripping must not
+                // manufacture an empty argv entry the
+                // session file never wrote (proof17).
+                return Err(
+                    "session Exec quoted field code would manufacture an empty argument".into(),
+                );
+            }
             if was_quoted {
                 // Explicit `""`: a real empty argv entry.
                 // Preserve it rather than shifting the
@@ -275,9 +285,12 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     }
     // `env` injects loader/identity variables around
     // greetd's env validation; refused here too, not only
-    // in parse_exec_argv.
-    if is_wrapper_program(program) || program.starts_with('-') {
-        return Err("session program wrapper/env/loader is refused".into());
+    // in parse_exec_argv. Same for an assignment-shaped
+    // (`foo=bar`) program name (proof17): resolving must
+    // not resurrect what parse_exec_argv refuses, even
+    // when such an executable file exists.
+    if is_wrapper_program(program) || program.starts_with('-') || program.contains('=') {
+        return Err("session program wrapper/env/loader/assignment-shaped name is refused".into());
     }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a

@@ -720,30 +720,31 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     };
     wm.mru = clean_ids(mru, &mut report);
     wm.z_order = clean_ids(z, &mut report);
-    // Every window appears in z-order (append missing on top).
+    // Every window appears in z-order (append missing on top)
+    // and in the MRU. Each append is a repair and counted:
+    // blanked/truncated mru/z lists while windows exist are
+    // damage, never a clean restore.
     for id in &win_ids {
         if !wm.z_order.contains(id) {
             wm.z_order.push(*id);
+            report.dropped_refs += 1;
         }
         if !wm.mru.contains(id) {
             wm.mru.push(*id);
+            report.dropped_refs += 1;
         }
     }
     wm.focused = match focused {
-        Some(id)
-            if wm
-                .window(id)
-                .is_some_and(|w| w.state != WindowState::Minimized) =>
-        {
-            Some(id)
-        }
+        Some(id) if wm.window(id).is_some_and(|w| wm.is_visible(w)) => Some(id),
         Some(_) => {
-            // Missing or minimized: focus cannot rest there.
+            // Missing, minimized, or on a hidden workspace:
+            // focus cannot rest there. Repair to the most
+            // recent visible window (or none), counted.
             report.dropped_refs += 1;
-            wm.mru.iter().copied().find(|id| {
-                wm.window(*id)
-                    .is_some_and(|w| w.state != WindowState::Minimized)
-            })
+            wm.mru
+                .iter()
+                .copied()
+                .find(|id| wm.window(*id).is_some_and(|w| wm.is_visible(w)))
         }
         None => None,
     };

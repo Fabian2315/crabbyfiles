@@ -353,7 +353,7 @@ impl BatteryInfo {
 
 /// Parse one battery from its sysfs file contents. `type` must
 /// be `Battery` (mains adapters report `Mains` and are not
-/// batteries); capacity is clamped to 0..=100.
+/// batteries); capacity over 100 is refused, never clamped.
 pub fn parse_battery(
     name: &str,
     type_text: &str,
@@ -363,15 +363,15 @@ pub fn parse_battery(
     if type_text.strip_suffix('\n').unwrap_or(type_text) != "Battery" {
         return None;
     }
-    // Drivers may report slightly over 100 while calibrating
-    // (clamped), but a wildly out-of-range capacity is
-    // corrupt, not a full battery. Status is an allowlist:
+    // A capacity over 100 is corrupt evidence, not a full
+    // battery to clamp into plausibility (proof17: refuse,
+    // never clamp). Status is an allowlist:
     // raw sysfs text must not carry spoof/control payloads
     // into the UI.
     let percent: i64 = canonical_u64(capacity_text.strip_suffix('\n').unwrap_or(capacity_text))?
         .try_into()
         .ok()?;
-    if !(0..=110).contains(&percent) {
+    if !(0..=100).contains(&percent) {
         return None;
     }
     let status = status_text.strip_suffix('\n').unwrap_or(status_text);
@@ -395,7 +395,7 @@ pub fn parse_battery(
     }
     Some(BatteryInfo {
         name: name.to_string(),
-        percent: percent.min(100) as u8,
+        percent: percent as u8,
         status: status.to_string(),
     })
 }
@@ -559,15 +559,11 @@ Inter-|   Receive                                                |  Transmit
         let b = parse_battery("BAT0", "Battery\n", "87\n", "Discharging\n").unwrap();
         assert_eq!(b.percent, 87);
         assert!(!b.is_charging() && !b.is_full());
-        assert!(parse_battery("BAT0", "Battery", "101", "Charging")
-            .unwrap()
-            .is_charging());
-        assert_eq!(
-            parse_battery("BAT0", "Battery", "101", "Full")
-                .unwrap()
-                .percent,
-            100
-        );
+        // Over-100 capacity is refused, not clamped to a
+        // plausible full battery (proof17; this fixture
+        // previously encoded the loose clamp contract).
+        assert_eq!(parse_battery("BAT0", "Battery", "101", "Charging"), None);
+        assert_eq!(parse_battery("BAT0", "Battery", "101", "Full"), None);
         // Mains adapters are not batteries; junk capacity is absent.
         assert_eq!(parse_battery("AC", "Mains", "100", "Full"), None);
         assert_eq!(parse_battery("BAT0", "Battery", "?", "Full"), None);
@@ -793,8 +789,8 @@ mod proof17_tests {
 
     #[test]
     fn proof17_battery_capacity_over_100_refused() {
-        let full = parse_battery("BAT0", "Battery", "100", "Discharging")
-            .expect("100% battery refused");
+        let full =
+            parse_battery("BAT0", "Battery", "100", "Discharging").expect("100% battery refused");
         assert_eq!(full.percent, 100);
         assert!(
             parse_battery("BAT0", "Battery", "101", "Discharging").is_none(),

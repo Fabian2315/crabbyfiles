@@ -17,8 +17,11 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{
-    AccessibilitySettings, GreeterController, GreeterPhase, LocalePicker, PowerMenu, PowerPhase,
+    AccessibilitySettings, GreeterController, GreeterPhase, LocalePicker, PowerMenu,
 };
+// Tests construct PowerMenu phases directly via `super::*`.
+#[cfg(test)]
+use crate::model::PowerPhase;
 use crate::shell::{self, AccessNode, Diagnostic};
 
 /// Bound so refusal-spam cannot grow the audit trail without
@@ -143,7 +146,7 @@ impl AgentApi {
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
             accessibility_active: a11y.active_count(),
-            power_confirmation_pending: matches!(power.phase, PowerPhase::Confirming(_)),
+            power_confirmation_pending: power.confirmation_pending(now_unix),
             preview_only: true,
         })
     }

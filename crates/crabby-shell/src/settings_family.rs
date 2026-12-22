@@ -240,7 +240,13 @@ impl ChildProfile {
     }
 
     pub fn is_category_blocked(&self, category: &str) -> bool {
-        self.blocked_categories.iter().any(|c| c == category)
+        // Case-insensitive: a category recorded as "Gambling"
+        // still blocks the lowercase spelling a store/backend
+        // reports (a case miss would unblock it).
+        let category = category.trim().to_lowercase();
+        self.blocked_categories
+            .iter()
+            .any(|c| c.trim().to_lowercase() == category)
     }
 
     /// Whether `app` may launch for this child. An empty
@@ -383,6 +389,10 @@ impl FamilySettings {
         }
         let mut settings = FamilySettings::default();
         let mut skipped = 0usize;
+        // Duplicate approval scalar: first valid wins, later
+        // copies counted (an appended line must not turn
+        // parent approval off).
+        let mut seen_approval = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -392,7 +402,11 @@ impl FamilySettings {
                 let (key, value) = line.split_once('=')?;
                 match key {
                     "family.require_parent_approval_for_purchases" => {
+                        if seen_approval {
+                            return None;
+                        }
                         settings.require_parent_approval_for_purchases = parse_bool(value)?;
+                        seen_approval = true;
                         Some(())
                     }
                     "family.child" => {

@@ -619,7 +619,7 @@ pub fn diagnose(
         )),
         EntryFeedback::Ready => {}
     }
-    if matches!(power.phase, PowerPhase::Confirming(_)) {
+    if power.confirmation_pending(now_unix) {
         out.push(diag(
             DiagnosticSeverity::Info,
             "power-confirmation-pending",

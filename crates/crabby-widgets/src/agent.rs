@@ -11,7 +11,8 @@
 //! granting any permission bit.
 
 use crate::model::{
-    Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize, BOARD_COLUMNS,
+    sanitised_todo_text, Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind,
+    WidgetSize, BOARD_COLUMNS,
 };
 use crate::shell::{
     access_descriptors, board_health, focus_order, layout_report, BoardHealth, LayoutReport,
@@ -589,6 +590,18 @@ impl AgentApi {
         now: i64,
     ) -> Result<usize, String> {
         self.gate_control("add_todo", confirmed, now)?;
+        // Verbatim-or-refuse (proof17, like configure_widget):
+        // overlong or spoof-bearing text must not report
+        // applied while a truncated/stripped version lands.
+        // Surrounding whitespace is the one accepted
+        // normalisation (the board trims user-typed text).
+        if sanitised_todo_text(text) != text.trim() {
+            let e = format!(
+                "to-do for widget {id} would not apply verbatim (overlong or unclean text); refused"
+            );
+            self.log(now, "add_todo", e.clone(), false, "no state changed");
+            return Err(e);
+        }
         match self.board.add_todo(id, text) {
             Ok(len) => {
                 self.log(
@@ -958,6 +971,9 @@ mod proof17_tests {
             "spoof to-do changed the list"
         );
         // A normal to-do still applies.
-        assert_eq!(api.add_todo(notes, "pay rent", true, NOW).unwrap(), before + 1);
+        assert_eq!(
+            api.add_todo(notes, "pay rent", true, NOW).unwrap(),
+            before + 1
+        );
     }
 }

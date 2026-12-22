@@ -2164,6 +2164,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             Ok(())
         }
     }
+    // Canonical decimal only (proof17): no `+` sign, no
+    // leading zeros, no negative zero -- one spelling per
+    // value, whether inline (`--now=1`) or separate.
+    fn canonical_number(v: &str) -> bool {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
+    }
     while let Some(arg) = it.next() {
         count += 1;
         let (key, inline) = match arg.split_once('=') {
@@ -2191,6 +2200,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             };
             if v.is_empty() {
                 return Err(format!("{name} needs a non-empty value"));
+            }
+            // Inline values get the same strictness as
+            // separate ones (proof17): `--render=--demo`
+            // is a missing value, not a flag-shaped path.
+            // A lone `-` and a negative number for the
+            // numeric flags stay accepted, as separate.
+            if v.starts_with('-')
+                && v != "-"
+                && !(neg && v.len() > 1 && v[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("{name} needs a value"));
             }
             Ok(v)
         };
@@ -2230,7 +2250,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(seen_state, "--state")?;
                 seen_state = true;
                 let v = value(&mut it, "--state", false)?;
-                a.state = match v.to_ascii_lowercase().as_str() {
+                // Documented lowercase state names only
+                // (proof17): no case-folded aliases.
+                a.state = match v.as_str() {
                     "locked" => SeedState::Locked,
                     "pin" => SeedState::Pin,
                     "password" => SeedState::Password,
@@ -2244,6 +2266,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                }
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
@@ -2259,6 +2284,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                }
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
