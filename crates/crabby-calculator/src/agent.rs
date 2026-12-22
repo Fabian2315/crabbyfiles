@@ -14,7 +14,7 @@ use crate::analysis::{
 };
 use crate::calc::{Calculator, HistoryEntry};
 use crate::convert::{convert, convert_named, find_unit, parse_quantity, BitOp, WordSize};
-use crate::engine::{evaluate, evaluate_with_x, AngleMode};
+use crate::engine::{evaluate, evaluate_with_x, is_multi_arg_function, AngleMode};
 use crate::graph::{find_roots, integrate};
 
 /// Shared suite types (crabby-agent-types), re-exported under the
@@ -4468,6 +4468,13 @@ fn sanitize(text: &str, max_chars: usize) -> String {
 fn recursion_depth(expr: &str) -> usize {
     // Extra (non-parenthesis) recursion per parenthesis level.
     let mut levels: Vec<usize> = vec![0];
+    // Parallel stack: whether each level's parenthesis opens
+    // a multi-argument call, where a comma separates
+    // arguments instead of grouping thousands inside a
+    // number (the engine tokenizer's rule). Without it a
+    // grouping comma reset the current run, so a power
+    // chain spelled `1^0,001^0,001...` estimated shallow.
+    let mut paren_multi: Vec<bool> = vec![false];
     let mut max_depth = 0usize;
     let mut expect_operand = true;
     let chars: Vec<char> = expr.chars().collect();
@@ -4478,12 +4485,31 @@ fn recursion_depth(expr: &str) -> usize {
         match c {
             c if c.is_whitespace() => {}
             '(' => {
+                // Identifier immediately before the paren
+                // (whitespace aside), as the tokenizer sees
+                // it: `2min(` is a multi-argument call, a
+                // digit prefix being implicit multiplication.
+                let mut j = i - 1;
+                while j > 0 && chars[j - 1].is_whitespace() {
+                    j -= 1;
+                }
+                let name_end = j;
+                while j > 0 && (chars[j - 1].is_ascii_alphanumeric() || chars[j - 1] == '_') {
+                    j -= 1;
+                }
+                let name: String = chars[j..name_end]
+                    .iter()
+                    .collect::<String>()
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .to_ascii_lowercase();
+                paren_multi.push(is_multi_arg_function(&name));
                 levels.push(0);
                 expect_operand = true;
             }
             ')' => {
                 if levels.len() > 1 {
                     levels.pop();
+                    paren_multi.pop();
                 }
                 expect_operand = false;
             }
@@ -4562,11 +4588,46 @@ fn recursion_depth(expr: &str) -> usize {
                 if !expect_operand {
                     *levels.last_mut().unwrap() = 0;
                 }
-                // Consume the number, including a thousands comma
-                // run and an exponent sign, so neither is mistaken
-                // for a binary operator that unwinds the run.
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                    i += 1;
+                // Consume the number, including a thousands
+                // grouping run and an exponent sign, so
+                // neither is mistaken for a separator or
+                // binary operator that unwinds the run.
+                // Grouping follows the engine tokenizer:
+                // outside a multi-argument call, a first
+                // group of 1-3 digits then groups of exactly
+                // three, never after a decimal point. A
+                // comma that does not group (`min(1,234)`,
+                // `1,5`) stays a separator and resets below.
+                let mut seen_dot = c == '.';
+                let mut seen_comma = false;
+                let mut group_digits = usize::from(c.is_ascii_digit());
+                while i < chars.len() {
+                    let d = chars[i];
+                    if d.is_ascii_digit() {
+                        group_digits += 1;
+                        i += 1;
+                    } else if d == ','
+                        && paren_multi.last() != Some(&true)
+                        && !seen_dot
+                        && if seen_comma {
+                            group_digits == 3
+                        } else {
+                            (1..=3).contains(&group_digits)
+                        }
+                        && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit())
+                        && matches!(chars.get(i + 2), Some(n) if n.is_ascii_digit())
+                        && matches!(chars.get(i + 3), Some(n) if n.is_ascii_digit())
+                        && !matches!(chars.get(i + 4), Some(n) if n.is_ascii_digit())
+                    {
+                        seen_comma = true;
+                        group_digits = 0;
+                        i += 1;
+                    } else if d == '.' {
+                        seen_dot = true;
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
                 if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
                     i += 1;

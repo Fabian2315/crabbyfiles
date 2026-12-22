@@ -950,7 +950,12 @@ pub fn mdp_policy_iteration(mdp: &Mdp, max_iterations: usize) -> Option<MdpSolut
             let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
             // Switch only on a strict improvement over the
             // incumbent's value; ties keep the incumbent.
-            if best > values[s] + 1e-12 * (1.0 + values[s].abs()) {
+            // The threshold is relative to the Q-value
+            // scale: an absolute 1e-12 floor kept the worse
+            // action (and claimed convergence) when every
+            // reward was ~1e-13.
+            let q_scale = q[s].iter().fold(values[s].abs(), |a, &x| a.max(x.abs()));
+            if best > values[s] + 1e-12 * q_scale {
                 policy[s] = greedy_from_q(&q[s..=s])[0];
                 changed = true;
             }

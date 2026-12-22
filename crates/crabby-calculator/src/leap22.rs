@@ -562,7 +562,10 @@ pub struct DecisionTreeRegressor {
 
 struct RegBuilder<'a> {
     x: &'a [Vec<f64>],
+    /// Targets in units of `y_scale`, so SSEs neither
+    /// underflow at tiny y scale nor overflow at huge.
     y: &'a [f64],
+    y_scale: f64,
     params: TreeParams,
     nodes: Vec<RegNode>,
     importances: Vec<f64>,
@@ -580,11 +583,11 @@ impl RegBuilder<'_> {
         if !fin(mean) {
             return None;
         }
-        // Sum of squared errors about the mean.
+        // Sum of squared errors about the mean (scaled units).
         let sse: f64 = idx.iter().map(|&i| (self.y[i] - mean).powi(2)).sum();
         let slot = self.nodes.len();
         self.nodes.push(RegNode::Leaf {
-            value: mean,
+            value: mean * self.y_scale,
             samples: idx.len(),
         });
         if sse <= 1e-300
@@ -628,7 +631,10 @@ impl RegBuilder<'_> {
                 let right_sum = total_sum - left_sum;
                 let right_sse = (total_sq - left_sq) - right_sum * right_sum / right_n as f64;
                 let reduction = sse - left_sse - right_sse;
-                if reduction > 1e-12 && best.is_none_or(|(g, _, _)| reduction > g) {
+                // Relative to this node's SSE: an absolute
+                // 1e-12 threshold refused a perfect split
+                // whose whole SSE was 5e-15.
+                if reduction > 1e-12 * sse && best.is_none_or(|(g, _, _)| reduction > g) {
                     best = Some((reduction, feature, v / 2.0 + next / 2.0));
                 }
             }
@@ -670,14 +676,22 @@ impl DecisionTreeRegressor {
             return None;
         }
         check_tree_params(&params, features)?;
-        let mean = y.iter().sum::<f64>() / rows as f64;
-        let total_sse: f64 = y.iter().map(|v| (v - mean).powi(2)).sum();
+        // Fit in units of the largest target: raw SSEs
+        // underflowed to zero at 1e-200 y scale (no split
+        // ever looked worthwhile) and overflowed at
+        // 1e200, refusing the fit outright.
+        let y_scale = y.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        let y_scale = if y_scale == 0.0 { 1.0 } else { y_scale };
+        let scaled_y: Vec<f64> = y.iter().map(|v| v / y_scale).collect();
+        let mean = scaled_y.iter().sum::<f64>() / rows as f64;
+        let total_sse: f64 = scaled_y.iter().map(|v| (v - mean).powi(2)).sum();
         if !fin(total_sse) {
             return None;
         }
         let mut builder = RegBuilder {
             x,
-            y,
+            y: &scaled_y,
+            y_scale,
             params,
             nodes: Vec::new(),
             importances: vec![0.0; features],

@@ -3415,7 +3415,18 @@ fn vec3_finite(v: [f64; 3]) -> bool {
     v.iter().all(|x| fin(*x))
 }
 fn vec3_norm(v: [f64; 3]) -> f64 {
-    vec3_dot(v, v).sqrt()
+    // Scaled: the raw squared norm over/underflowed for
+    // components near 1e200 / 1e-200 although the norm
+    // itself is representable.
+    let scale = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if scale == 0.0 {
+        return 0.0;
+    }
+    scale
+        * v.iter()
+            .map(|x| (x / scale) * (x / scale))
+            .sum::<f64>()
+            .sqrt()
 }
 fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -3700,29 +3711,80 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
     if !fin(mu) || mu <= 0.0 || !vec3_finite(r) || !vec3_finite(v) {
         return None;
     }
-    let r_mag = vec3_norm(r);
-    let v2 = vec3_dot(v, v);
-    if r_mag == 0.0 || v2 == 0.0 {
+    // Work with r and v in units of their largest
+    // components: the unscaled norm over/underflowed on
+    // exact circular orbits at 1e200 / 1e-200 scale, and
+    // every quantity below is either scale-invariant
+    // (angles, eccentricity) or recovered from one
+    // dimensionless ratio alpha = mu / (R * V^2).
+    let r_scale = r.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    let v_scale = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if r_scale == 0.0 || v_scale == 0.0 {
         return None;
     }
-    let h = vec3_cross(r, v);
+    let r_hat = [r[0] / r_scale, r[1] / r_scale, r[2] / r_scale];
+    let v_hat = [v[0] / v_scale, v[1] / v_scale, v[2] / v_scale];
+    let r_hat_mag = vec3_norm(r_hat);
+    let v_hat_mag = vec3_norm(v_hat);
+    let h = vec3_cross(r_hat, v_hat);
     let h_mag = vec3_norm(h);
-    if h_mag <= 1e-12 * r_mag * v2.sqrt() {
+    if h_mag <= 1e-12 * r_hat_mag * v_hat_mag {
         return None; // rectilinear trajectory
     }
-    let energy = v2 / 2.0 - mu / r_mag;
-    if energy.abs() <= 1e-12 * mu / r_mag {
+    // alpha via mantissa/exponent parts, so forming it
+    // cannot over/underflow before the ratio is taken.
+    // alpha = inf / ~0 are the gravity-dominated /
+    // kinetic-dominated limits and the formulas below
+    // degrade to those limits.
+    let decompose = |x: f64| {
+        let e = x.log2().floor();
+        (x / e.exp2(), e)
+    };
+    let (mu_m, mu_e) = decompose(mu);
+    let (r_m, r_e) = decompose(r_scale);
+    let (v_m, v_e) = decompose(v_scale);
+    let alpha_m = mu_m / (r_m * v_m * v_m);
+    let alpha_e = mu_e - r_e - 2.0 * v_e;
+    let alpha = if alpha_e > 1023.0 {
+        f64::INFINITY
+    } else if alpha_e < -1074.0 {
+        f64::MIN_POSITIVE
+    } else {
+        let alpha = alpha_m * alpha_e.exp2();
+        if alpha == 0.0 {
+            f64::MIN_POSITIVE
+        } else {
+            alpha
+        }
+    };
+    // 1/a = (1/R) * D with D dimensionless; the parabolic
+    // refusal |energy| <= 1e-12 * mu/r_mag is
+    // |D| <= 2e-12 / r_hat_mag in these units.
+    let d_hat = 2.0 / r_hat_mag - (v_hat_mag * v_hat_mag) / alpha;
+    if d_hat.abs() <= 2e-12 / r_hat_mag {
         return None; // parabolic: a infinite
     }
-    let a = -mu / (2.0 * energy);
-    // Eccentricity vector points at periapsis.
-    let vh = vec3_cross(v, h);
+    let a = r_scale / d_hat;
+    // Eccentricity vector points at periapsis:
+    // (v x h_vec)/mu - r/r_mag in scaled units.
+    let vh = vec3_cross(v_hat, h);
     let e_vec = [
-        vh[0] / mu - r[0] / r_mag,
-        vh[1] / mu - r[1] / r_mag,
-        vh[2] / mu - r[2] / r_mag,
+        vh[0] / alpha - r_hat[0] / r_hat_mag,
+        vh[1] / alpha - r_hat[1] / r_hat_mag,
+        vh[2] / alpha - r_hat[2] / r_hat_mag,
     ];
-    let e = vec3_norm(e_vec);
+    // Norm and direction separately, so a huge or tiny
+    // eccentricity still gives a usable periapsis angle.
+    let e_scale = e_vec.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    let (e, e_hat, e_hat_mag) = if e_scale == 0.0 {
+        (0.0, [0.0; 3], 0.0)
+    } else if !fin(e_scale) {
+        return None;
+    } else {
+        let e_hat = [e_vec[0] / e_scale, e_vec[1] / e_scale, e_vec[2] / e_scale];
+        let e_hat_mag = vec3_norm(e_hat);
+        (e_scale * e_hat_mag, e_hat, e_hat_mag)
+    };
     let inclination = (h[2] / h_mag).clamp(-1.0, 1.0).acos();
     let node = [-h[1], h[0], 0.0];
     let node_mag = vec3_norm(node);
@@ -3745,18 +3807,18 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
     };
     let (arg_periapsis, true_anomaly) = if circular {
         let nu = if equatorial {
-            angle_from([1.0, 0.0, 0.0], 1.0, r, r_mag)
+            angle_from([1.0, 0.0, 0.0], 1.0, r_hat, r_hat_mag)
         } else {
-            angle_from(node, node_mag, r, r_mag)
+            angle_from(node, node_mag, r_hat, r_hat_mag)
         };
         (0.0, nu)
     } else {
         let argp = if equatorial {
-            angle_from([1.0, 0.0, 0.0], 1.0, e_vec, e)
+            angle_from([1.0, 0.0, 0.0], 1.0, e_hat, e_hat_mag)
         } else {
-            angle_from(node, node_mag, e_vec, e)
+            angle_from(node, node_mag, e_hat, e_hat_mag)
         };
-        let nu = angle_from(e_vec, e, r, r_mag);
+        let nu = angle_from(e_hat, e_hat_mag, r_hat, r_hat_mag);
         (argp, nu)
     };
     let el = OrbitalElements {
@@ -3767,7 +3829,14 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
         arg_periapsis,
         true_anomaly,
     };
-    (fin(el.semi_major_axis) && fin(el.eccentricity)).then_some(el)
+    (fin(el.semi_major_axis)
+        && el.semi_major_axis != 0.0
+        && fin(el.eccentricity)
+        && fin(el.inclination)
+        && fin(el.raan)
+        && fin(el.arg_periapsis)
+        && fin(el.true_anomaly))
+    .then_some(el)
 }
 
 /// Hohmann transfer between coplanar circular orbits.

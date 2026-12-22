@@ -1096,7 +1096,24 @@ impl Tape {
         let x = self.value_of(a)?;
         fin(n)?;
         let value = x.powf(n);
-        let deriv = if n == 0.0 { 0.0 } else { n * x.powf(n - 1.0) };
+        // (n/x)·x^n, not n·x^(n-1): the latter overflowed
+        // through x^-1 for tiny x and n although the true
+        // derivative is ~1. The log form rescues the cases
+        // where the ratio or the value over/underflows
+        // before the product can cancel (x = 1e-200, n = 2:
+        // value underflows to 0, derivative is 2e-200).
+        let deriv = if n == 0.0 {
+            0.0
+        } else if x == 0.0 {
+            n * x.powf(n - 1.0)
+        } else {
+            let direct = (n / x) * value;
+            if direct != 0.0 && direct.is_finite() || x < 0.0 {
+                direct
+            } else {
+                n.signum() * (n.abs().ln() + (n - 1.0) * x.ln()).exp()
+            }
+        };
         self.unary(a, value, deriv)
     }
 
@@ -1107,7 +1124,20 @@ impl Tape {
             return None;
         }
         let value = x.powf(y);
-        self.binary(a, b, value, y * x.powf(y - 1.0), value * x.ln())
+        // (y/x)·x^y, not y·x^(y-1), for the same reason as
+        // pow_const; log form when the direct product
+        // over/underflows before cancelling.
+        let da = if y == 0.0 {
+            0.0
+        } else {
+            let direct = (y / x) * value;
+            if direct != 0.0 && direct.is_finite() {
+                direct
+            } else {
+                y.signum() * (y.abs().ln() + (y - 1.0) * x.ln()).exp()
+            }
+        };
+        self.binary(a, b, value, da, value * x.ln())
     }
 
     pub fn exp(&mut self, a: Var) -> Option<Var> {
@@ -2773,9 +2803,22 @@ pub fn cornish_fisher_var_es(
         return None;
     }
     let var = -(mean + volatility * z_cf);
-    let (_, es_normal) = parametric_var_es(mean, volatility, confidence)?;
+    // Normal ES at zero mean, so the ES-VaR gap below is
+    // formed without cancelling a huge mean first.
+    let (_, es_normal) = parametric_var_es(0.0, volatility, confidence)?;
     let ratio = if z != 0.0 { z_cf / z } else { 1.0 };
-    let es = -mean + (es_normal + mean) * ratio;
+    let es = -mean + es_normal * ratio;
+    // Expansion breakdown: at extreme skewness the
+    // adjusted quantile crosses to the wrong side of zero
+    // (ratio < 0) and the scaled ES lands below VaR, both
+    // hugely negative. ES >= VaR for any loss
+    // distribution, so refuse rather than report the pair.
+    // es - var = es_normal·ratio + volatility·z_cf.
+    let gap = es_normal * ratio + volatility * z_cf;
+    let gap_scale = (es_normal * ratio).abs() + (volatility * z_cf).abs();
+    if gap < -1e-12 * gap_scale {
+        return None;
+    }
     Some((fin(var)?, fin(es)?))
 }
 
